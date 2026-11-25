@@ -82,6 +82,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: fcvm
+      # Fail on a runner whose kernel is not a host kernel this checkout or main builds: a
+      # stock kernel, or an image older than the last host kernel change (#1563, #2125).
+      - name: Runner kernel check
+        working-directory: fcvm
+        run: ./scripts/check-runner-kernel.py
       - uses: ./fcvm/.github/actions/checkout-deps
       - name: Install Rust
         run: |
@@ -131,11 +136,15 @@ jobs:
           printf '[storage]\ndriver = "overlay"\ngraphroot = "/mnt/fcvm-btrfs/containers/storage"\n' > ~/.config/containers/storage.conf
           podman system migrate || true
       - name: Create test log directory
-        run: sudo rm -rf /tmp/fcvm-test-logs && mkdir -p /tmp/fcvm-test-logs
+        id: test-logs
+        run: |
+          sudo rm -rf /tmp/fcvm-test-logs
+          mkdir -p /tmp/fcvm-test-logs
       - name: Clean test data
         working-directory: fcvm
         run: make clean-test-data || true
       - name: setup-fcvm
+        id: setup
         working-directory: fcvm
         run: make setup-fcvm
       - name: Run lifecycle chaos fuzz
@@ -144,8 +153,10 @@ jobs:
           FUSE_BACKEND_RS: ${{ github.workspace }}/fuse-backend-rs
           FUSER: ${{ github.workspace }}/fuser
         run: make fuzz SEEDS=20 OPS=25
+      # Runs when the chaos fuzz above failed, and only when setup finished: with
+      # `always()` it also ran after a failed runner kernel check or a failed build.
       - name: Run the fuzz gym's full cross product
-        if: always()
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         working-directory: fcvm
         env:
           FUSE_BACKEND_RS: ${{ github.workspace }}/fuse-backend-rs
@@ -153,7 +164,8 @@ jobs:
           FCVM_GYM_SAMPLES: '16'
         run: FCVM_GYM_SHARD="$(( 10#$(date -u +%j) % 7 ))/7" make fuzz-gym
       - name: Upload test logs
-        if: failure()
+        # Only this job's files: not when the job failed before it emptied the directory (#2164).
+        if: ${{ failure() && steps.test-logs.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-logs-${{ github.run_id }}
@@ -182,6 +194,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: fcvm
+      # No benchmark numbers from a kernel other than the host kernel this checkout builds:
+      # not a stock kernel, and not the previous build while a new image rolls out.
+      - name: Runner kernel check
+        working-directory: fcvm
+        run: ./scripts/check-runner-kernel.py --current-only
       - uses: ./fcvm/.github/actions/checkout-deps
       - name: Install Rust
         run: |
