@@ -28,6 +28,7 @@
 
 pub mod overlay;
 pub mod reap;
+pub mod shots;
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -2394,9 +2395,19 @@ mod tests {
             reqbench.contains("viewport=getattr(args, \"viewport\""),
             "reqbench.py forwards no viewport to a clone's driver"
         );
+        // the frame socket's images: the driver keeps the bytes it decoded when asked, and
+        // reqbench asks for them on a clone's driver when its caller does
+        assert!(
+            reqbench.contains("keep_image=getattr(args, \"keep_image\", False)"),
+            "reqbench.py forwards no keep_image to a clone's driver"
+        );
+        assert!(
+            read("cdpdrive.py").contains("if getattr(args, \"keep_image\", False):"),
+            "cdpdrive.py keeps no image"
+        );
         // and the worker asks for each of them
         let worker = read("renders_worker.py");
-        for used in ["on_answer", "viewport=opts.viewport"] {
+        for used in ["on_answer", "viewport=opts.viewport", "\"--shot-file\""] {
             assert!(
                 worker.contains(used),
                 "renders_worker.py does not use {used}"
