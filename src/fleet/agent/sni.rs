@@ -15,6 +15,11 @@
 //! id at a time: a place that reports a new id (a relaunch under another slot) takes the port
 //! from the id it had.
 //!
+//! A renders host's frame socket is learned from the hello (`renders`, its `ipv4` and
+//! `v4_port`) under `renders-<host>`, and a source is relayed to it at most
+//! [`MAX_RELAYED_PER_SOURCE_FRAMES`] connections at once, the socket's own per-source limit:
+//! it sees every IPv4 viewer come from this host.
+//!
 //! A connection is refused (closed without a byte sent) when its first bytes are not a TLS
 //! ClientHello, when the hello names no server, when the name is not a `-v4` launch name, or
 //! when no place on this host reports its id.
@@ -64,6 +69,10 @@ pub const MAX_RELAYED_PER_SOURCE_PLACE: usize = 32;
 /// [`MAX_CONNECTIONS`] / 32, so one client needs 32 sources to fill the front. Eight viewers
 /// behind one address, each with 3 sockets to each of 9 places, hold 216.
 pub const MAX_RELAYED_PER_SOURCE: usize = 256;
+/// Connections from one source relayed to a renders host's frame socket: the socket's own
+/// limit (fleet/PROTOCOL.md, "The frame socket"), which it cannot apply to the front's
+/// connections.
+pub const MAX_RELAYED_PER_SOURCE_FRAMES: usize = crate::fleet::renders::frames::MAX_PER_SOURCE;
 
 /// The front's per-source caps (tests use smaller ones).
 #[derive(Debug, Clone, Copy)]
@@ -71,12 +80,14 @@ struct Limits {
     hello_per_source: usize,
     relayed_per_source_place: usize,
     relayed_per_source: usize,
+    relayed_per_source_frames: usize,
 }
 
 const LIMITS: Limits = Limits {
     hello_per_source: MAX_HELLO_PER_SOURCE,
     relayed_per_source_place: MAX_RELAYED_PER_SOURCE_PLACE,
     relayed_per_source: MAX_RELAYED_PER_SOURCE,
+    relayed_per_source_frames: MAX_RELAYED_PER_SOURCE_FRAMES,
 };
 
 /// What the first bytes of a connection say.
@@ -312,6 +323,22 @@ impl Front {
                     v4_port,
                 }
             }
+            mut hello @ AgentMsg::Hello { .. } => {
+                if let AgentMsg::Hello {
+                    host,
+                    renders: Some(r),
+                    ..
+                } = &mut hello
+                {
+                    if let (Some(_), Some(port), Some(id)) =
+                        (&r.ipv4, r.v4_port, fleet_core::state::renders_id(host))
+                    {
+                        self.route(&id, port);
+                        r.v4_port = Some(self.public_port);
+                    }
+                }
+                hello
+            }
             other => other,
         }
     }
@@ -394,9 +421,14 @@ impl Front {
             .relayed
             .take(source, self.limits.relayed_per_source)
             .context("its source has as many connections relayed as it may")?;
+        let cap = if id.starts_with("renders-") {
+            self.limits.relayed_per_source_frames
+        } else {
+            self.limits.relayed_per_source_place
+        };
         let _to_place = self
             .relayed_to_place
-            .take((source, id), self.limits.relayed_per_source_place)
+            .take((source, id), cap)
             .context("its source has as many connections relayed to this place as it may")?;
         let mut place = tokio::time::timeout(
             BACKEND_TIMEOUT,
@@ -829,6 +861,7 @@ mod tests {
             hello_per_source: 2,
             relayed_per_source_place: 8,
             relayed_per_source: 8,
+            relayed_per_source_frames: 8,
         };
         let front = Front::bind_limited("127.0.0.1:0".parse().unwrap(), 443, None, limits)
             .await
@@ -864,6 +897,80 @@ mod tests {
 
     const NAME_SLOT_1: &str = "slot-1-abcdefgh-v4.fcvm.dev";
 
+    /// A renders host's hello names its frame socket's IPv4 path: the front routes the
+    /// socket's launch name to the port and the hello goes on with 443; a source is relayed to
+    /// it at most the socket's own per-source limit, 8.
+    #[tokio::test]
+    async fn the_frame_socket_is_routed_from_the_hello_and_held_to_its_limit() {
+        assert_eq!(MAX_RELAYED_PER_SOURCE_FRAMES, 8);
+        let limits = Limits {
+            relayed_per_source_frames: 3,
+            ..LIMITS
+        };
+        let front = Front::bind_limited("127.0.0.1:0".parse().unwrap(), 443, None, limits)
+            .await
+            .unwrap();
+        let (port, accepted) = holding_place().await;
+        let hello = |ipv4: Option<&str>| AgentMsg::Hello {
+            host: "renders-host-1".into(),
+            arch: "aarch64".into(),
+            gpus: vec![],
+            capacity: 0,
+            store_ready_at: None,
+            boot: Default::default(),
+            phones: vec![],
+            phone_actions: vec![],
+            potato_players: 0,
+            potato_cpus: 0,
+            potato_confined: false,
+            windows: 0,
+            windows_actions: vec![],
+            minecraft: 0,
+            minecraft_server: None,
+            renders: Some(fleet_core::renders::RendersHost {
+                ipv6: Some("2001:db8::1".into()),
+                ipv4: ipv4.map(str::to_string),
+                v4_port: Some(port),
+                ..Default::default()
+            }),
+        };
+        // without an IPv4 address the hello passes as it is and nothing is routed
+        assert_eq!(front.publish(hello(None)), hello(None));
+        assert_eq!(
+            front.backend("renders-renders-host-1-abcdefgh-v4.fcvm.dev"),
+            None
+        );
+        let AgentMsg::Hello { renders, .. } = front.publish(hello(Some("192.0.2.10"))) else {
+            panic!("not the hello");
+        };
+        assert_eq!(renders.unwrap().v4_port, Some(443));
+        let id = "renders-renders-host-1";
+        assert_eq!(
+            front.backend(&format!("{id}-abcdefgh-v4.fcvm.dev")),
+            Some(port)
+        );
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            let (relayed, c) = ask(&front, "127.0.0.1", id).await;
+            assert!(
+                relayed,
+                "a connection within the frame socket's limit was refused"
+            );
+            held.push(c);
+        }
+        assert!(
+            !ask(&front, "127.0.0.1", id).await.0,
+            "a fourth connection from one source to the frame socket was relayed"
+        );
+        assert!(
+            ask(&front, "127.0.0.2", id).await.0,
+            "another source was refused"
+        );
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 4);
+        drop(held);
+        wait_until_nothing_is_held(&front).await;
+    }
+
     /// One source has at most its cap of connections relayed to one place and its cap in all;
     /// one past either is closed without a byte and never reaches the place, another source is
     /// still relayed, and a closed connection gives its places back.
@@ -873,6 +980,7 @@ mod tests {
             hello_per_source: 8,
             relayed_per_source_place: 2,
             relayed_per_source: 3,
+            relayed_per_source_frames: 2,
         };
         let front = Front::bind_limited("127.0.0.1:0".parse().unwrap(), 443, None, limits)
             .await

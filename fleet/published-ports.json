@@ -9,7 +9,8 @@
       {"mode": "slot", "offset": 0, "count": 8, "what": "a GPU slot: a wall renderer or a phone, by its GPU's index in the host's inventory"},
       {"mode": "windows", "offset": 8, "count": 4, "what": "a Windows sandbox's bridge, by the sandbox's index on its host"},
       {"mode": "minecraft", "offset": 12, "count": 4, "what": "a Minecraft server's view socket, by the server's index on its host"},
-      {"mode": "aggregate", "offset": 16, "count": 1, "what": "the host's aggregator (--aggregate-tls-port)"}
+      {"mode": "aggregate", "offset": 16, "count": 1, "what": "the host's aggregator (--aggregate-tls-port)"},
+      {"mode": "renders", "offset": 17, "count": 1, "what": "a renders host's frame socket (pages mode)"}
     ]
   }
 }

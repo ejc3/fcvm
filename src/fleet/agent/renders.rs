@@ -43,6 +43,39 @@ pub const AGENT_BOUNDS: Bounds = Bounds {
     failed_clone_logs: 50,
 };
 
+/// Have the module serve its frame socket with TLS (`tls_file`, the renderers' certificate),
+/// and say where in the hello: on port 443 of `ipv6` (the host's address in its prefix), and on
+/// `v4_port` of `publish_ip`, whose public address is `ipv4`. The hello carries `ipv4` and
+/// `v4_port` only together; the IPv4 front reports the port as its own (`sni.rs`).
+pub fn serve_frames(
+    module: &mut FleetRendersBenchArgs,
+    host: &mut RendersHost,
+    tls_file: PathBuf,
+    ipv6: Option<std::net::Ipv6Addr>,
+    publish_ip: &str,
+    v4_port: Option<u16>,
+    ipv4: Option<String>,
+) {
+    if let Some(a) = ipv6 {
+        module
+            .frames_tls_listen
+            .push(format!("[{a}]:{}", super::tls::PORT));
+        host.ipv6 = Some(a.to_string());
+    }
+    if let Some(port) = v4_port {
+        module
+            .frames_tls_listen
+            .push(format!("{}:{port}", super::bracket(publish_ip)));
+        if let Some(ip) = ipv4 {
+            host.ipv4 = Some(ip);
+            host.v4_port = Some(port);
+        }
+    }
+    if !module.frames_tls_listen.is_empty() {
+        module.frames_tls_file = Some(tls_file);
+    }
+}
+
 /// The time between two of the agent's own summaries.
 pub const REPORT_EVERY: Duration = Duration::from_secs(5);
 /// How long after a module that failed the next one starts, while the order says run.
@@ -611,6 +644,65 @@ mod tests {
             let parsed: CoordMsg = serde_json::from_value(order.clone()).unwrap();
             assert!(matches!(parsed, CoordMsg::Renders { .. }), "{order}");
         }
+    }
+
+    /// With a certificate the module serves its frame socket on the host's IPv6 address and the
+    /// declared IPv4 port, and the hello names the addresses the coordinator mints the names
+    /// for; without an address the hello names none.
+    #[test]
+    fn the_agent_serves_frames_where_its_hello_says() {
+        let argv = [
+            "--out=o",
+            "--run-dir=r",
+            "--bench=b",
+            "--corpus=c",
+            "--urls=https://a.test/",
+            "--snapshot-tag=t",
+        ]
+        .map(String::from);
+        let mut module = crate::fleet::renders::agent_args(&argv).unwrap();
+        let mut h = host();
+        serve_frames(
+            &mut module,
+            &mut h,
+            "/run/x/tls.json".into(),
+            Some("2001:db8:1:2:3::1".parse().unwrap()),
+            "0.0.0.0",
+            Some(20217),
+            Some("192.0.2.10".into()),
+        );
+        assert_eq!(
+            module.frames_tls_listen,
+            ["[2001:db8:1:2:3::1]:443", "0.0.0.0:20217"]
+        );
+        assert_eq!(module.frames_tls_file, Some("/run/x/tls.json".into()));
+        assert!(crate::fleet::renders::serves_frames(&module));
+        assert_eq!(h.ipv6.as_deref(), Some("2001:db8:1:2:3::1"));
+        assert_eq!(
+            (h.ipv4.as_deref(), h.v4_port),
+            (Some("192.0.2.10"), Some(20217))
+        );
+        // no public IPv4 address: the port is served, the hello names no IPv4 path
+        let mut module = crate::fleet::renders::agent_args(&argv).unwrap();
+        let mut h = host();
+        serve_frames(
+            &mut module,
+            &mut h,
+            "f".into(),
+            None,
+            "0.0.0.0",
+            Some(20217),
+            None,
+        );
+        assert_eq!(module.frames_tls_listen, ["0.0.0.0:20217"]);
+        assert_eq!((h.ipv6, h.ipv4, h.v4_port), (None, None, None));
+        // no address at all: no frame socket
+        let mut module = crate::fleet::renders::agent_args(&argv).unwrap();
+        let mut h = host();
+        serve_frames(&mut module, &mut h, "f".into(), None, "0.0.0.0", None, None);
+        assert!(!crate::fleet::renders::serves_frames(&module));
+        assert_eq!(module.frames_tls_file, None);
+        assert_eq!(h, host());
     }
 
     /// The agent's module leaves SIGTERM and SIGINT to the process (the session's source

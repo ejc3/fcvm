@@ -43,6 +43,8 @@ pub enum Mode {
     Windows,
     Minecraft,
     Aggregate,
+    /// A renders host's frame socket (pages mode).
+    Renders,
 }
 
 static DECLARED: LazyLock<Declared> = LazyLock::new(|| {
@@ -161,7 +163,13 @@ mod tests {
             next += r.count as u32;
         }
         assert!(d.gpu_host_ipv4.base as u32 + next <= u16::MAX as u32 + 1);
-        for m in [Mode::Slot, Mode::Windows, Mode::Minecraft, Mode::Aggregate] {
+        for m in [
+            Mode::Slot,
+            Mode::Windows,
+            Mode::Minecraft,
+            Mode::Aggregate,
+            Mode::Renders,
+        ] {
             assert_eq!(ranges.iter().filter(|r| r.mode == m).count(), 1, "{m:?}");
         }
     }
@@ -201,6 +209,14 @@ mod tests {
             .chain(&none.windows)
             .chain(&none.minecraft)
             .all(Option::is_none));
+    }
+
+    /// A renders host's frame socket has one port, after the aggregator's.
+    #[test]
+    fn the_frame_socket_has_the_renders_port() {
+        let base = declared().gpu_host_ipv4.base;
+        assert_eq!(port(base, Mode::Renders, 0).unwrap(), base + 17);
+        assert!(port(base, Mode::Renders, 1).is_err());
     }
 
     #[test]
