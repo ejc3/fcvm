@@ -205,6 +205,9 @@ pub enum FleetCommand {
     /// Wait for a pages-mode module to go, then remove everything it made
     #[command(hide = true)]
     RendersReap(FleetRendersReapArgs),
+    /// Serve a pages-mode module's renders and screenshots to viewers, fed on standard input
+    #[command(hide = true)]
+    RendersFrames(FleetRendersFramesArgs),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -1162,6 +1165,16 @@ pub struct FleetRendersBenchArgs {
     /// Values for the Setup lists that the module cannot read itself (`side.name=value`)
     #[arg(long = "setup")]
     pub setup: Vec<String>,
+    /// Serve the frame socket (fleet/PROTOCOL.md, "The frame socket") without TLS on this
+    /// address: for host-local readers and the host checks (repeatable)
+    #[arg(long)]
+    pub frames_listen: Vec<String>,
+    /// Serve the frame socket with TLS on this address (repeatable), with the certificate in
+    /// --frames-tls-file (`tls.json`, the renderers' file)
+    #[arg(long = "frames-tls-listen", requires = "frames_tls_file")]
+    pub frames_tls_listen: Vec<String>,
+    #[arg(long)]
+    pub frames_tls_file: Option<std::path::PathBuf>,
     /// Wait at this stage until the module is ended: the host checks' option
     /// (renders_teardown_check.py, renders_agent_check.py). Under the agent, an order to stop
     /// or the end of the connection ends a module held at a stage of its start (`cgroups` to
@@ -1187,6 +1200,24 @@ pub struct FleetRendersReapArgs {
     pub deadline_ms: u64,
     #[arg(long)]
     pub report: Option<std::path::PathBuf>,
+}
+
+/// `fcvm fleet renders-frames`: started by a pages-mode module, which feeds it on standard
+/// input and whose end of input ends it
+#[derive(Args, Debug)]
+pub struct FleetRendersFramesArgs {
+    /// The module's image store (`<run dir>/shots`)
+    #[arg(long)]
+    pub store: std::path::PathBuf,
+    /// Serve without TLS on this address (repeatable)
+    #[arg(long)]
+    pub listen: Vec<String>,
+    /// Serve with TLS on this address (repeatable)
+    #[arg(long = "tls-listen", requires = "tls_file")]
+    pub tls_listen: Vec<String>,
+    /// The certificate file (`tls.json`), read again every 2 s
+    #[arg(long)]
+    pub tls_file: Option<std::path::PathBuf>,
 }
 
 /// `fcvm fleet lambda-tile`: a Lambda tile's runtime (fleet/PROTOCOL.md, "Lambda tile").

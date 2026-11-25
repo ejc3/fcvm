@@ -1,0 +1,430 @@
+//! The module's side of the frame socket: a latest-value [`Cell`] that the module's loop
+//! writes each completed render and each report into without waiting, and [`supervise`], the
+//! task that keeps the frame process (`fcvm fleet renders-frames`, [`super::frames`]) running
+//! and writes the cell's changes to it.
+//!
+//! The cell keeps, per tile, the latest render and the number of renders the tile has
+//! completed, and the latest report: nothing grows with the renders. The task writes only
+//! what changed since its last write, so a frame process that reads slowly delays the task
+//! and nothing else, and still learns every tile's count, from which it says how many renders
+//! a viewer was not sent.
+//!
+//! A frame process that exits (its certificate absent, its port taken, a crash) is started
+//! again after 1 s, doubling to 30 s, and is given the roster and every tile's latest; the
+//! module renders on meanwhile and counts the starts in its samples (`frames_restarts`).
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use fleet_core::renders::RendersPage;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::Notify;
+
+use super::frames::{Feed, Render};
+use crate::fleet::cpuset::Join;
+
+#[derive(Default)]
+struct Latest {
+    /// Per tile: its completed renders, and the latest of them.
+    tiles: Vec<(u64, Option<Render>)>,
+    changed: Vec<bool>,
+    stats: Option<(u64, serde_json::Value)>,
+    stats_changed: bool,
+}
+
+/// What the module publishes, latest value only.
+pub struct Cell {
+    latest: Mutex<Latest>,
+    wake: Notify,
+}
+
+impl Cell {
+    pub fn new(tiles: usize) -> Arc<Cell> {
+        Arc::new(Cell {
+            latest: Mutex::new(Latest {
+                tiles: vec![(0, None); tiles],
+                changed: vec![false; tiles],
+                stats: None,
+                stats_changed: false,
+            }),
+            wake: Notify::new(),
+        })
+    }
+
+    /// One completed render of `tile`. Never waits: it replaces the tile's latest under the
+    /// lock and wakes the task.
+    pub fn render(&self, tile: usize, render: Render) {
+        let mut l = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        let (n, latest) = &mut l.tiles[tile];
+        *n += 1;
+        *latest = Some(render);
+        l.changed[tile] = true;
+        drop(l);
+        self.wake.notify_one();
+    }
+
+    /// The module's latest report.
+    pub fn stats(&self, at: u64, report: serde_json::Value) {
+        let mut l = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        l.stats = Some((at, report));
+        l.stats_changed = true;
+        drop(l);
+        self.wake.notify_one();
+    }
+
+    /// The lines that bring a frame process up to date: what changed since the last call, or
+    /// everything (`all`, a process just started).
+    pub fn take(&self, all: bool) -> Vec<Feed> {
+        let mut l = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        let Latest {
+            tiles,
+            changed,
+            stats,
+            stats_changed,
+        } = &mut *l;
+        for ((n, latest), changed) in tiles.iter().zip(changed.iter_mut()) {
+            if let Some(render) = latest.as_ref().filter(|_| all || *changed) {
+                out.push(Feed::Render {
+                    n: *n,
+                    render: render.clone(),
+                });
+            }
+            *changed = false;
+        }
+        if let Some((at, report)) = stats.as_ref().filter(|_| all || *stats_changed) {
+            out.push(Feed::Stats {
+                at: *at,
+                report: report.clone(),
+            });
+        }
+        *stats_changed = false;
+        out
+    }
+
+    /// Wait until something was published since the last [`Cell::take`].
+    pub async fn changed(&self) {
+        self.wake.notified().await
+    }
+}
+
+/// How the frame process is started.
+#[derive(Debug, Clone)]
+pub struct Spec {
+    /// The fcvm binary.
+    pub exe: PathBuf,
+    /// `renders-frames`' options (`--store`, the listeners).
+    pub args: Vec<String>,
+    /// Its cgroup, `renders-harness/frames` (none in tests).
+    pub join: Option<Join>,
+    pub log: PathBuf,
+    pub pages: Vec<RendersPage>,
+}
+
+impl Spec {
+    fn command(&self) -> std::process::Command {
+        let mut cmd = std::process::Command::new(&self.exe);
+        cmd.args(["fleet", "renders-frames"]).args(&self.args);
+        cmd
+    }
+}
+
+/// Write `lines` to `to`, one JSON object a line.
+pub async fn write_lines<W: tokio::io::AsyncWrite + Unpin>(
+    to: &mut W,
+    lines: &[Feed],
+) -> Result<()> {
+    let mut text = String::new();
+    for line in lines {
+        text.push_str(&serde_json::to_string(line)?);
+        text.push('\n');
+    }
+    to.write_all(text.as_bytes()).await?;
+    to.flush().await?;
+    Ok(())
+}
+
+/// Feed `to` from `cell` until a write fails or `ended` resolves: the roster, everything the
+/// cell holds, then what changes.
+pub async fn feed<W, E>(cell: &Cell, pages: &[RendersPage], to: &mut W, ended: E) -> Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    E: std::future::Future<Output = String>,
+{
+    tokio::pin!(ended);
+    let roster = Feed::Roster {
+        pages: pages.to_vec(),
+    };
+    let mut lines = vec![roster];
+    lines.extend(cell.take(true));
+    loop {
+        if !lines.is_empty() {
+            tokio::select! {
+                why = &mut ended => bail!("{why}"),
+                r = write_lines(to, &lines) => r?,
+            }
+        }
+        tokio::select! {
+            why = &mut ended => bail!("{why}"),
+            _ = cell.changed() => {}
+        }
+        lines = cell.take(false);
+    }
+}
+
+/// Start the frame process and feed it.
+async fn run_once(spec: &Spec, cell: &Cell) -> Result<()> {
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&spec.log)
+        .with_context(|| format!("opening {}", spec.log.display()))?;
+    let mut cmd = spec.command();
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    if let Some(join) = &spec.join {
+        join.confine(&mut cmd);
+    }
+    let mut child = tokio::process::Command::from(cmd)
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("starting the frame process ({})", spec.exe.display()))?;
+    let mut stdin = child.stdin.take().context("the frame process's stdin")?;
+    let exited = async {
+        match child.wait().await {
+            Ok(status) => format!("the frame process exited ({status})"),
+            Err(e) => format!("waiting for the frame process: {e}"),
+        }
+    };
+    feed(cell, &spec.pages, &mut stdin, exited).await
+}
+
+/// Keep the frame process running and fed, for as long as the task runs. The module aborts it
+/// (and so kills the process) before it lets its reaper go.
+pub async fn supervise(spec: Spec, cell: Arc<Cell>, restarts: Arc<AtomicU64>) {
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let started = Instant::now();
+        if let Err(e) = run_once(&spec, &cell).await {
+            tracing::warn!(target: "renders", error = %format!("{e:#}"), retry_in = ?backoff, "the frame socket stopped; starting it again");
+        }
+        restarts.fetch_add(1, Ordering::Relaxed);
+        if started.elapsed() >= Duration::from_secs(60) {
+            backoff = Duration::from_secs(1);
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(30));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fleet::renders::frames::tests::{connect, next, pages, render, serve};
+    use crate::fleet::renders::frames::{Frames, LIMITS};
+    use futures_util::StreamExt;
+    use tokio::io::AsyncBufReadExt;
+
+    /// The lines a reader of the feed gets, as they are written.
+    fn lines<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
+        from: R,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<Feed> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut lines = tokio::io::BufReader::new(from).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let _ = tx.send(serde_json::from_str(&line).unwrap());
+            }
+        });
+        rx
+    }
+
+    /// The cell keeps one render a tile with the tile's count, and the latest report: a
+    /// process just started gets the roster and all of it, a running one what changed.
+    #[tokio::test]
+    async fn the_feed_carries_each_tiles_latest_and_its_count() {
+        let p = pages(2);
+        let cell = Cell::new(4);
+        for seq in 1..=5 {
+            cell.render(1, render(0, &p[1], seq, true));
+        }
+        cell.stats(7, serde_json::json!({"at": 7}));
+        let (mut to, from) = tokio::io::duplex(1 << 16);
+        let mut got = lines(from);
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let feeding = {
+            let (cell, p) = (cell.clone(), p.clone());
+            tokio::spawn(async move {
+                feed(&cell, &p, &mut to, async move {
+                    let _ = stopped.await;
+                    "stopped".to_string()
+                })
+                .await
+            })
+        };
+        let roster = got.recv().await.unwrap();
+        assert_eq!(roster, Feed::Roster { pages: p.clone() });
+        assert!(
+            matches!(got.recv().await.unwrap(), Feed::Render { n: 5, render } if render.seq == 5)
+        );
+        assert!(matches!(
+            got.recv().await.unwrap(),
+            Feed::Stats { at: 7, .. }
+        ));
+        cell.render(2, render(1, &p[0], 9, false));
+        match got.recv().await.unwrap() {
+            Feed::Render { n, render } => assert_eq!((n, render.seq, render.ok), (1, 9, false)),
+            other => panic!("{other:?}"),
+        }
+        let _ = stop.send(());
+        assert!(feeding.await.unwrap().is_err());
+        // a process started again gets everything once more
+        let again = cell.take(true);
+        assert_eq!(again.len(), 3, "{again:?}");
+        assert!(cell.take(false).is_empty());
+    }
+
+    /// Neither a frame process that stops reading its feed nor a viewer that stops reading its
+    /// socket delays a render's publication, and neither holds more than a render a tile. The
+    /// publisher yields as the module's loop does, so the feeder and the viewers run between
+    /// its publications.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_viewer_that_stops_reading_does_not_delay_a_render() {
+        let p = pages(14);
+        let tiles = 2 * p.len();
+        let total = 20_000u64;
+        // The module's hop: a feed whose reader does not read. The roster alone fills the pipe.
+        let cell = Cell::new(tiles);
+        let (mut to, from) = tokio::io::duplex(256);
+        {
+            let (cell, p) = (cell.clone(), p.clone());
+            tokio::spawn(async move {
+                feed(&cell, &p, &mut to, std::future::pending::<String>()).await
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let started = Instant::now();
+        for k in 0..total {
+            let tile = (k as usize) % tiles;
+            cell.render(
+                tile,
+                render(tile / p.len(), &p[tile % p.len()], k + 1, true),
+            );
+            if k % 64 == 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+        let took = started.elapsed();
+        assert!(
+            took < Duration::from_secs(2),
+            "{total} publications took {took:?}"
+        );
+        // Read now: what was pending, then each tile's latest once, its count exact.
+        let mut got = lines(from);
+        let mut latest = vec![0u64; tiles];
+        let mut render_lines = 0;
+        while latest.iter().any(|n| *n < total / tiles as u64) {
+            let line = tokio::time::timeout(Duration::from_secs(10), got.recv())
+                .await
+                .expect("the feed caught up")
+                .unwrap();
+            if let Feed::Render { n, render } = line {
+                let page = p.iter().position(|x| x.id == render.page).unwrap();
+                let side = usize::from(render.side == "kitesurf");
+                latest[side * p.len() + page] = n;
+                render_lines += 1;
+            }
+        }
+        // the roster's write was the one under way; then one line a tile
+        assert!(
+            render_lines <= tiles,
+            "{render_lines} render lines for {total} renders: the feed queued them"
+        );
+
+        // The frame process's hop: a viewer that never reads.
+        let store = tempfile::tempdir().unwrap();
+        let frames = Frames::new(p.clone(), store.path().to_path_buf(), LIMITS);
+        let addr = serve(&frames).await;
+        let stalled = connect(addr, None, None).await.unwrap();
+        let connected = Instant::now();
+        let started = Instant::now();
+        for k in 0..2 * total {
+            let tile = (k as usize) % tiles;
+            frames.apply(Feed::Render {
+                n: k / tiles as u64 + 1,
+                render: render(tile / p.len(), &p[tile % p.len()], k + 1, true),
+            });
+            if k % 64 == 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+        let took = started.elapsed();
+        assert!(
+            took < Duration::from_secs(2),
+            "{} applications took {took:?}",
+            2 * total
+        );
+        // Another viewer is served at once: every tile's latest.
+        let mut other = connect(addr, None, None).await.unwrap();
+        assert_eq!(next(&mut other).await["type"], "hello");
+        for _ in 0..tiles {
+            let r = next(&mut other).await;
+            assert!(r["seq"].as_u64().unwrap() > 2 * total - tiles as u64, "{r}");
+        }
+        // The stalled one, read now, was sent what its time allows, not what was published.
+        let mut stalled = stalled;
+        let mut sent = 0u64;
+        while let Ok(Some(Ok(m))) =
+            tokio::time::timeout(Duration::from_millis(300), stalled.next()).await
+        {
+            if matches!(&m, tokio_tungstenite::tungstenite::Message::Text(t) if t.contains("\"render\""))
+            {
+                sent += 1;
+            }
+        }
+        let windows = connected.elapsed().as_millis() as u64 / 500 + 2;
+        assert!(
+            sent <= tiles as u64 * windows,
+            "{sent} renders sent to a viewer that read none of them ({} published)",
+            2 * total
+        );
+    }
+
+    /// A frame process that exits is started again (its feed with it) and counted.
+    #[tokio::test]
+    async fn a_frame_process_that_exits_is_started_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("frames.sh");
+        let seen = dir.path().join("seen");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\nhead -n 1 >> {}\nexit 3\n", seen.display()),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let spec = Spec {
+            exe: script,
+            args: vec![],
+            join: None,
+            log: dir.path().join("frames.log"),
+            pages: pages(1),
+        };
+        let restarts = Arc::new(AtomicU64::new(0));
+        let task = tokio::spawn(supervise(spec, Cell::new(2), restarts.clone()));
+        let until = Instant::now() + Duration::from_secs(10);
+        while restarts.load(Ordering::Relaxed) < 2 {
+            assert!(Instant::now() < until, "not started again");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        task.abort();
+        let _ = task.await;
+        let text = std::fs::read_to_string(&seen).unwrap();
+        assert!(text.lines().count() >= 2, "{text}");
+        assert!(text.lines().all(|l| l.contains("\"roster\"")), "{text}");
+    }
+}

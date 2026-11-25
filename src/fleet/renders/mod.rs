@@ -26,6 +26,8 @@
 //! clone reserves its memory in 2 MiB pages when it starts, so the side starts one only
 //! while the pool has room for it and counts the times it had to wait.
 
+pub mod feed;
+pub mod frames;
 pub mod overlay;
 pub mod reap;
 pub mod shots;
@@ -35,6 +37,8 @@ use std::io::Write as _;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -626,6 +630,8 @@ struct WorkerSpec {
     /// The fcvm side's: the binary, the memory server, the store, where a clone joins.
     fcvm: Option<(PathBuf, u32, PathBuf, PathBuf)>,
     run_id: String,
+    /// The image store's staging directory, when the module serves frames.
+    staging: Option<PathBuf>,
 }
 
 fn spawn_worker(
@@ -645,6 +651,10 @@ fn spawn_worker(
         .args(["--timeout", &spec.timeout_s.to_string()])
         .args(["--viewport", &spec.viewport])
         .env(crate::cgroup::PARENT_ENV, "none");
+    if let Some(dir) = &spec.staging {
+        cmd.arg("--shot-file")
+            .arg(shots::staging_file(dir, side, index));
+    }
     if let Some((fcvm, serve_pid, data_root, procs)) = &spec.fcvm {
         cmd.args(["--run-id", &spec.run_id])
             .arg("--out-dir")
@@ -743,6 +753,29 @@ struct Module {
     inject_files: Vec<PathBuf>,
     /// Where each report written to `report.json` also goes (the agent's connection).
     reports: Option<mpsc::UnboundedSender<RendersReport>>,
+    /// The frame socket's feed and its image store, when the module serves frames.
+    frames: Option<Arc<feed::Cell>>,
+    shots: Option<shots::ShotStore>,
+    /// Times the frame process was started again.
+    frames_restarts: Arc<AtomicU64>,
+    /// The frame socket's plain listener as a URL, for the reports.
+    frame_url: Option<String>,
+}
+
+/// What a render's answering line says of its screenshot.
+struct Image {
+    sha256: String,
+    bytes: Option<u64>,
+    /// The worker wrote it to its staging file.
+    staged: bool,
+}
+
+fn image_of(row: &Value) -> Option<Image> {
+    Some(Image {
+        sha256: row["sha256"].as_str()?.to_string(),
+        bytes: row["bytes"].as_u64(),
+        staged: row["shot"] == json!(true),
+    })
 }
 
 impl Module {
@@ -865,13 +898,22 @@ impl Module {
         }
     }
 
-    /// Tell the wall a render's answer, once.
-    fn answer(&mut self, side: usize, index: usize, ok: bool, ms: f64, error: Option<String>) {
+    /// Tell the wall a render's answer, once, and the frame socket when the module serves one.
+    fn answer(
+        &mut self,
+        side: usize,
+        index: usize,
+        ok: bool,
+        ms: f64,
+        error: Option<String>,
+        image: Option<Image>,
+    ) {
         let s = &mut self.sides[side];
         let Some(job) = s.workers[index].job.as_mut().filter(|j| !j.answered) else {
             return;
         };
         job.answered = true;
+        let (page, level, seq) = (job.page, job.level, job.seq);
         s.in_flight = s.in_flight.saturating_sub(1);
         if ok {
             s.failed_in_a_row = 0;
@@ -881,14 +923,41 @@ impl Module {
                 s.wait_until = Some(Instant::now() + WAIT_AFTER_FAILURES);
             }
         }
+        let at = now_ms();
+        let error = (!ok).then(|| error.unwrap_or_else(|| "failed".to_string()));
         self.wall.render(&Completed {
             side,
-            page: job.page,
-            at: now_ms(),
+            page,
+            at,
             ms,
-            level: job.level,
-            error: (!ok).then(|| error.unwrap_or_else(|| "failed".to_string())),
+            level,
+            error: error.clone(),
         });
+        let Some(cell) = &self.frames else {
+            return;
+        };
+        let image = image.filter(|_| ok);
+        if let (Some(store), Some(i)) = (self.shots.as_mut(), image.as_ref().filter(|i| i.staged)) {
+            let staged = store.staging(side, index);
+            if let Err(e) = store.put(side, page, &i.sha256, &staged) {
+                tracing::warn!(target: "renders", side = SIDES[side], index, "the screenshot is not in the store: {e:#}");
+            }
+        }
+        cell.render(
+            side * self.pages.len() + page,
+            frames::Render {
+                side: SIDES[side].to_string(),
+                page: self.pages[page].id.clone(),
+                seq,
+                at,
+                ms,
+                ok,
+                bytes: image.as_ref().and_then(|i| i.bytes),
+                sha256: image.map(|i| i.sha256),
+                level,
+                error,
+            },
+        );
     }
 
     fn record(&mut self, side: usize, job: &Job, row: &Value) {
@@ -923,7 +992,7 @@ impl Module {
             }
             let ms = row["ms"].as_f64().unwrap_or(0.0);
             let error = row["error"].as_str().map(str::to_string);
-            self.answer(side, index, ok, ms, error);
+            self.answer(side, index, ok, ms, error, image_of(&row));
             if row["answered"] != json!(true) {
                 if let Some(job) = self.sides[side].workers[index].job.take() {
                     self.record(side, &job, &row);
@@ -950,6 +1019,7 @@ impl Module {
             false,
             0.0,
             Some("the worker exited".to_string()),
+            None,
         );
         if let Some(job) = self.sides[side].workers[index].job.take() {
             let row = json!({"ok": false, "error": "the worker exited"});
@@ -1060,6 +1130,13 @@ impl Module {
                 self.harness_pressure.pop_front();
             }
         }
+        if let Some(cell) = &self.frames {
+            sample["frames_restarts"] = json!(self.frames_restarts.load(Ordering::Relaxed));
+            match serde_json::to_value(self.wall_report()) {
+                Ok(report) => cell.stats(now, report),
+                Err(e) => tracing::warn!(target: "renders", "the report for the frame socket: {e}"),
+            }
+        }
         sample["engines_up"] = json!(up);
         sample["recycles"] = json!(self.recycles);
         sample["restarts"] = json!(self.restarts);
@@ -1136,6 +1213,7 @@ impl Module {
     fn wall_report(&self) -> RendersReport {
         let mut report = self.wall.report(now_ms(), None, None);
         report.harness = Some(self.harness_health());
+        report.frame_url = self.frame_url.clone();
         report
     }
 
@@ -1161,6 +1239,9 @@ impl Module {
             "respawns": {SIDES[0]: self.sides[0].respawns, SIDES[1]: self.sides[1].respawns},
             "levels": {SIDES[0]: self.sides[0].level, SIDES[1]: self.sides[1].level},
         });
+        if self.frames.is_some() {
+            doc["module"]["frames_restarts"] = json!(self.frames_restarts.load(Ordering::Relaxed));
+        }
         doc
     }
 
@@ -1617,12 +1698,22 @@ async fn run(
         mut serve,
         mut replays,
         addrs,
+        frames,
     } = tokio::select! {
         started = &mut start => started?,
         why = stop_ordered(orders) => {
             tracing::info!(target: "renders", "ending at {why}, before the module was started");
             return Ok(());
         }
+    };
+    // The frame socket: a task of the run's own, ended below before the reaper is let go.
+    let frames_task = match (frames, module.frames.clone()) {
+        (Some(spec), Some(cell)) => Some(tokio::spawn(feed::supervise(
+            spec,
+            cell,
+            module.frames_restarts.clone(),
+        ))),
+        _ => None,
     };
     // One request a second to each side's replay, timed from this side of the socket.
     for (side, addr) in addrs.iter().enumerate() {
@@ -1705,8 +1796,13 @@ async fn run(
         })
     }
     .await;
-    // Whatever ended the loop: no engine start goes on past this line.
+    // Whatever ended the loop: no engine start goes on past this line, and no start of the
+    // frame process.
     module.starting.shutdown().await;
+    if let Some(task) = frames_task {
+        task.abort();
+        let _ = task.await;
+    }
     let ended = ended?;
     tracing::info!(target: "renders", "ending at {ended}");
     module.records.flush();
@@ -1740,6 +1836,8 @@ struct Started {
     serve: Option<Child>,
     replays: Vec<Child>,
     addrs: [Ipv4Addr; 2],
+    /// How the frame process is started, when the module serves frames.
+    frames: Option<feed::Spec>,
 }
 
 /// The start: the cgroups, the replays, the snapshot when it is absent, the memory server,
@@ -1788,6 +1886,16 @@ async fn start(
         .map_err(anyhow::Error::msg)?;
     let drivers = drivers_group.join(None).map_err(anyhow::Error::msg)?;
     let fcvm_join = fcvm_group.join(None).map_err(anyhow::Error::msg)?;
+    // The frame socket's process, in a cgroup of the harness's own, and its image store.
+    let frames_group = if serves_frames(args) {
+        Some(
+            harness
+                .child("frames", &cpus_harness)
+                .map_err(anyhow::Error::msg)?,
+        )
+    } else {
+        None
+    };
     status.set("cgroups").await;
 
     let want_fcvm = args.max_fcvm > 0;
@@ -2046,6 +2154,11 @@ async fn start(
     // The workers. The fcvm side has half as many again as its most renders in flight,
     // and two more: a clone's teardown outlasts its answer.
     let run_id = format!("{:x}", now_ms() % 0xff_ffff);
+    let store = match &frames_group {
+        Some(_) => Some(shots::ShotStore::create(run_dir, &pages)?),
+        None => None,
+    };
+    let staging = store.as_ref().map(|s| s.staging_dir().to_path_buf());
     let worker_spec = |fcvm| WorkerSpec {
         bench: args.bench.clone(),
         logs: logs.to_path_buf(),
@@ -2053,6 +2166,7 @@ async fn start(
         viewport: args.viewport.clone(),
         fcvm,
         run_id: run_id.clone(),
+        staging: staging.clone(),
     };
     let counts = [
         if want_fcvm { fcvm_workers(max_fcvm) } else { 0 },
@@ -2132,11 +2246,24 @@ async fn start(
         wall.setup(side, values);
     }
     let [replay_fcvm, replay_engines] = replay_groups;
-    let harness_parts = vec![
+    let mut harness_parts = vec![
         ("replay-fcvm", replay_fcvm),
         ("replay-engines", replay_engines),
         ("drivers", drivers_group),
     ];
+    let frames = match (&frames_group, &store) {
+        (Some(group), Some(store)) => Some(feed::Spec {
+            exe: exe.to_path_buf(),
+            args: frames_args(args, store.dir()),
+            join: Some(group.join(None).map_err(anyhow::Error::msg)?),
+            log: logs.join("frames.log"),
+            pages: pages.clone(),
+        }),
+        _ => None,
+    };
+    if let Some(group) = frames_group {
+        harness_parts.push(("frames", group));
+    }
     let module = Module {
         pages,
         wall,
@@ -2170,6 +2297,12 @@ async fn start(
         served: Served::default(),
         inject_files,
         reports,
+        frames: frames
+            .as_ref()
+            .map(|s| feed::Cell::new(SIDES.len() * s.pages.len())),
+        shots: store,
+        frames_restarts: Arc::new(AtomicU64::new(0)),
+        frame_url: frame_url(args),
     };
     Ok(Started {
         module,
@@ -2178,7 +2311,37 @@ async fn start(
         serve,
         replays,
         addrs,
+        frames,
     })
+}
+
+/// Whether the module serves the frame socket.
+pub fn serves_frames(args: &FleetRendersBenchArgs) -> bool {
+    !args.frames_listen.is_empty() || !args.frames_tls_listen.is_empty()
+}
+
+/// `fcvm fleet renders-frames`' options for the module run with `args`.
+fn frames_args(args: &FleetRendersBenchArgs, store: &Path) -> Vec<String> {
+    let mut out = vec!["--store".to_string(), store.display().to_string()];
+    for addr in &args.frames_listen {
+        out.push("--listen".into());
+        out.push(addr.clone());
+    }
+    for addr in &args.frames_tls_listen {
+        out.push("--tls-listen".into());
+        out.push(addr.clone());
+    }
+    if let Some(file) = &args.frames_tls_file {
+        out.push("--tls-file".into());
+        out.push(file.display().to_string());
+    }
+    out
+}
+
+/// The plain listener's WebSocket URL, for the reports, when its address names a host.
+fn frame_url(args: &FleetRendersBenchArgs) -> Option<String> {
+    let addr: SocketAddr = args.frames_listen.first()?.parse().ok()?;
+    (!addr.ip().is_unspecified()).then(|| format!("ws://{addr}/frames"))
 }
 
 #[cfg(test)]
@@ -2470,6 +2633,26 @@ mod tests {
             .expect("the starts are ended");
         let returned = run.find("let ended = ended?;").unwrap();
         assert!(stop < returned, "ended before an error leaves run()");
+    }
+
+    /// The frame process is started by a task of `run`, never of the start, and the task is
+    /// ended before `run` returns, with the engine starts: a start of the process that ran on
+    /// would put it into a cgroup the reaper is removing.
+    #[test]
+    fn the_frame_process_is_ended_before_the_reaper_is_let_go() {
+        let source = include_str!("mod.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap()];
+        let run = &source[source.find("\nasync fn run(\n").unwrap()..];
+        let run = &run[..run.find("\n}\n").unwrap()];
+        let spawned = run
+            .find("tokio::spawn(feed::supervise(")
+            .expect("run starts it");
+        let shutdown = run.find("module.starting.shutdown().await;").unwrap();
+        let abort = run.find("task.abort();").expect("run ends it");
+        let awaited = run.find("let _ = task.await;").unwrap();
+        let returned = run.find("let ended = ended?;").unwrap();
+        assert!(spawned < shutdown && shutdown < abort && abort < awaited && awaited < returned);
+        assert_eq!(source.matches("feed::supervise(").count(), 1);
     }
 
     /// The run directory is claimed after the start's sweep (which ends an earlier run's

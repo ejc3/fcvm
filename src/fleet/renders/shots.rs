@@ -37,6 +37,11 @@ pub fn image_path(dir: &Path, side: &str, page: &str, sha: &str) -> PathBuf {
     dir.join(side).join(page).join(format!("{sha}.jpg"))
 }
 
+/// Worker `index` of `side`'s staging file in the staging directory `dir`.
+pub fn staging_file(dir: &Path, side: usize, index: usize) -> PathBuf {
+    dir.join(format!("{}-{index}.jpg", SIDES[side]))
+}
+
 pub struct ShotStore {
     dir: PathBuf,
     staging: PathBuf,
@@ -68,9 +73,13 @@ impl ShotStore {
         &self.dir
     }
 
+    pub fn staging_dir(&self) -> &Path {
+        &self.staging
+    }
+
     /// The staging file of worker `index` of `side`.
     pub fn staging(&self, side: usize, index: usize) -> PathBuf {
-        self.staging.join(format!("{}-{index}.jpg", SIDES[side]))
+        staging_file(&self.staging, side, index)
     }
 
     /// Move `staged` into the store as the latest image of tile (`side`, `page`), and remove
