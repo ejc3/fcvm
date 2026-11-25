@@ -20,6 +20,12 @@ to --out; the exit status is 1 when any fails.
   overlay          after an overlay order (a text and a Chromium-only transform), a report
                    names the order's `seq`, the fcvm side's injected file holds the text and the
                    transform's style, the kitesurf side's the text and not the style
+  frames           with --frames ADDR:PORT (the module's plain frame socket listener,
+                   `--renders-arg=--frames-listen=...`): a WebSocket there gets the hello with
+                   the module's pages, then a `render` with `ok` for every tile of each side;
+                   each tile's image (`GET /shot/...`) is a JPEG of --viewport; a larger `want`
+                   lowers the rate of `render` messages; and one connection more than the
+                   per-source limit is refused with 503 and its JSON reason
   stop             `run: false` while rendering: nothing is left (the census, with the
                    module's cgroups), the agent is up and answers a further order, and
                    `run: true` renders again
@@ -34,10 +40,14 @@ a host that is otherwise idle, as the teardown check.
 """
 
 import argparse
+import base64
+import http.client
 import json
 import os
 import queue
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -100,6 +110,242 @@ def inject_problems(fcvm, kitesurf, overlay=OVERLAY, style=OVERLAY_STYLE):
     if style in kitesurf:
         problems.append("the kitesurf side's file holds the Chromium-only transform")
     return problems
+
+
+class Refused(Exception):
+    """A WebSocket upgrade answered with something other than 101."""
+
+    def __init__(self, status, body):
+        super().__init__(f"{status}: {body[:200]!r}")
+        self.status, self.body = status, body
+
+
+class Ws:
+    """A WebSocket client of the frame socket, enough for the check: text frames in, masked
+    text frames out, no extensions."""
+
+    def __init__(self, addr, path="/frames", timeout=10.0):
+        host, port = split_addr(addr)
+        self.sock = socket.create_connection((host, port), timeout)
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.sock.sendall((f"GET {path} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\n"
+                           f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+                           "Sec-WebSocket-Version: 13\r\n\r\n").encode())
+        self.buf = b""
+        while b"\r\n\r\n" not in self.buf:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise ConnectionError("closed during the upgrade")
+            self.buf += chunk
+        head, self.buf = self.buf.split(b"\r\n\r\n", 1)
+        lines = head.decode(errors="replace").split("\r\n")
+        status = int(lines[0].split()[1])
+        if status != 101:
+            length = 0
+            for line in lines[1:]:
+                name, _, value = line.partition(":")
+                if name.strip().lower() == "content-length":
+                    length = int(value)
+            while len(self.buf) < length:
+                chunk = self.sock.recv(65536)
+                if not chunk:
+                    break
+                self.buf += chunk
+            self.sock.close()
+            raise Refused(status, self.buf[:length].decode(errors="replace"))
+
+    def _read(self, n):
+        while len(self.buf) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise ConnectionError("the frame socket closed")
+            self.buf += chunk
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def recv(self, timeout):
+        """The next text message as JSON, or None when none arrives within `timeout`."""
+        self.sock.settimeout(timeout)
+        try:
+            data = b""
+            while True:
+                b0, b1 = self._read(2)
+                n = b1 & 0x7F
+                if n == 126:
+                    (n,) = struct.unpack(">H", self._read(2))
+                elif n == 127:
+                    (n,) = struct.unpack(">Q", self._read(8))
+                payload = self._read(n)
+                op = b0 & 0x0F
+                if op == 8:
+                    raise ConnectionError("the frame socket sent a close")
+                if op == 9:
+                    self._send(0xA, payload)
+                    continue
+                if op in (1, 0):
+                    data += payload
+                    if b0 & 0x80:
+                        return json.loads(data)
+        except socket.timeout:
+            return None
+
+    def _send(self, op, payload):
+        mask = os.urandom(4)
+        n = len(payload)
+        head = bytes([0x80 | op])
+        if n < 126:
+            head += bytes([0x80 | n])
+        elif n < 1 << 16:
+            head += bytes([0x80 | 126]) + struct.pack(">H", n)
+        else:
+            head += bytes([0x80 | 127]) + struct.pack(">Q", n)
+        self.sock.sendall(head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+
+    def send(self, obj):
+        self._send(1, json.dumps(obj).encode())
+
+    def close(self):
+        try:
+            self._send(8, b"")
+        except OSError:
+            pass
+        self.sock.close()
+
+
+def split_addr(addr):
+    host, _, port = addr.rpartition(":")
+    return host.strip("[]"), int(port)
+
+
+def jpeg_size(data):
+    """(width, height) of a JPEG from its first frame header, or None."""
+    if not data.startswith(b"\xff\xd8"):
+        return None
+    i = 2
+    while i + 9 < len(data):
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        marker = data[i + 1]
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+            i += 2
+            continue
+        (seglen,) = struct.unpack(">H", data[i + 2:i + 4])
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            h, w = struct.unpack(">HH", data[i + 5:i + 9])
+            return w, h
+        i += 2 + seglen
+    return None
+
+
+def fetch(addr, path, timeout=10.0):
+    """GET `path` from the frame socket's host: status, content type, body."""
+    host, port = split_addr(addr)
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        return resp.status, resp.getheader("Content-Type", ""), resp.read()
+    finally:
+        conn.close()
+
+
+def frame_hello_problems(hello, pages):
+    """What is wrong with the frame socket's hello for a module of `pages` pages."""
+    if not hello or hello.get("type") != "hello":
+        return [f"the first message is {hello!r}, not the hello"]
+    problems = []
+    if hello.get("v") != 1:
+        problems.append(f"version {hello.get('v')!r}")
+    if len(hello.get("pages") or []) != pages:
+        problems.append(f"{len(hello.get('pages') or [])} pages in the hello, not {pages}")
+    if hello.get("sides") != ["fcvm", "kitesurf"]:
+        problems.append(f"sides {hello.get('sides')!r}")
+    if "{sha256}" not in str(hello.get("shot")):
+        problems.append(f"no image path template: {hello.get('shot')!r}")
+    return problems
+
+
+def shot_path(hello, render):
+    return (hello["shot"].replace("{side}", render["side"]).replace("{page}", render["page"])
+            .replace("{sha256}", render["sha256"]))
+
+
+def render_rate(ws, seconds):
+    """`render` messages a second on `ws` over `seconds`."""
+    until = time.monotonic() + seconds
+    count = 0
+    while (left := until - time.monotonic()) > 0:
+        msg = ws.recv(left)
+        if msg and msg.get("type") == "render":
+            count += 1
+    return count / seconds
+
+
+def frames_case(addr, pages, sides, viewport, timeout, window_s=5.0):
+    """The frame socket on the host, as a viewer sees it (the `frames` case)."""
+    problems = []
+    ws = Ws(addr)
+    try:
+        hello = ws.recv(30)
+        problems += frame_hello_problems(hello, pages)
+        if problems:
+            return {"ok": False, "problems": problems}
+        want_size = tuple(int(x) for x in viewport.split("x"))
+        tiles = {(s, p["id"]) for s in sides for p in hello["pages"]}
+        shown, tried = {}, {}
+        until = time.monotonic() + timeout
+        while set(shown) != tiles and time.monotonic() < until:
+            msg = ws.recv(max(0.1, until - time.monotonic()))
+            if not msg or msg.get("type") != "render" or not msg.get("ok"):
+                continue
+            tile = (msg["side"], msg["page"])
+            if tile not in tiles or tile in shown:
+                continue
+            status, ctype, body = fetch(addr, shot_path(hello, msg))
+            tried[tile] = tried.get(tile, 0) + 1
+            if status == 200 and ctype == "image/jpeg":
+                shown[tile] = jpeg_size(body)
+            elif status != 404:
+                # a 404 is a busy tile that moved on four images since; its next render is tried
+                problems.append(f"{tile}: GET answered {status} {ctype}")
+        missing = sorted(tiles - set(shown))
+        if missing:
+            problems.append(f"no image for {len(missing)} tiles, first {missing[0]}")
+        wrong = sorted(f"{t}: {size}" for t, size in shown.items() if size != want_size)
+        if wrong:
+            problems.append(f"images not of {viewport}: {wrong[:3]}")
+        before = render_rate(ws, window_s)
+        ws.send({"type": "want", "per_tile_ms": 5000})
+        ws.recv(1.0)
+        after = render_rate(ws, window_s)
+        if not (before > 0 and after < before / 2):
+            problems.append(f"want did not lower the rate: {before:.1f}/s, then {after:.1f}/s")
+        extra, refusal = [], None
+        try:
+            while len(extra) < 64:
+                extra.append(Ws(addr))
+        except Refused as error:
+            refusal = error
+        finally:
+            for w in extra:
+                w.close()
+        held = len(extra) + 1
+        if refusal is None or refusal.status != 503:
+            problems.append(f"{held} connections from one source and no 503")
+        else:
+            try:
+                reason = json.loads(refusal.body).get("error", "")
+            except ValueError:
+                reason = ""
+            if "address" not in reason:
+                problems.append(f"the refusal's body names no per-source limit: {refusal.body!r}")
+            if held != 8:
+                problems.append(f"refused after {held} connections, not 8")
+        return {"ok": not problems, "problems": problems, "tiles": len(shown),
+                "rate": [round(before, 1), round(after, 1)], "held": held}
+    finally:
+        ws.close()
 
 
 class Agent:
@@ -285,6 +531,11 @@ class Check:
                 return {"ok": not problems, "problems": problems}
             rows.append(self.run_case("overlay", overlay))
 
+            if self.opts.frames:
+                rows.append(self.run_case("frames", lambda: frames_case(
+                    self.opts.frames, self.opts.pages, self.sides, self.opts.viewport, self.opts.timeout_s,
+                    self.opts.frames_window_s)))
+
             def stop():
                 pid = census_of.stage_now(self.opts.status).get("pid")
                 unit_cg = self.unit_cgroup()
@@ -375,6 +626,11 @@ def parse(argv=None):
     p.add_argument("--stages", default="start,cgroups,replays,serve-starting,serve,engines-starting,"
                                        "engines,workers,running,running:TERM")
     p.add_argument("--port", action="append", default=[], metavar="ADDR:PORT")
+    p.add_argument("--frames", default="", metavar="ADDR:PORT",
+                   help="the module's plain frame socket listener: run the frames case")
+    p.add_argument("--frames-window-s", type=float, default=5.0,
+                   help="seconds over which the frames case counts render messages, before and after want")
+    p.add_argument("--viewport", default="1280x720")
     p.add_argument("--state-dir", default="")
     p.add_argument("--vm-dir", default="")
     p.add_argument("--data-dir", default="")

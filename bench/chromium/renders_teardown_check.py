@@ -41,7 +41,7 @@ import time
 PROGRAMS = (
     r"corpus_serve\.py", r"renders_worker\.py", r"guardexec\.py", r"wpt-engine\.mjs",
     r"(^|/)workerd( |$)", r"(^|/)firecracker( |$)", r"fcvm snapshot (run|serve)",
-    r"(^|/)pasta( |$)", r"fleet renders-(bench|reap)",
+    r"(^|/)pasta( |$)", r"fleet renders-(bench|reap|frames)",
 )
 
 

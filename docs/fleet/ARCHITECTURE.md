@@ -2446,6 +2446,27 @@ is left.
 - **The kernel rule.** The module refuses to run on a kernel without the bridge teardown fix
   (`kernel_has_bridge_fix`).
 
+### The frame socket
+
+With `--frames-listen` or `--frames-tls-listen` (the agent passes the TLS one; see "In the fleet
+agent") the module serves each completed render and the screenshots to viewers, as
+fleet/PROTOCOL.md, "The frame socket", describes. Nothing on a render's clock changes: the
+worker asks the driver for the bytes it already decoded and writes them to its staging file once
+the answer is in hand, before the line that answers.
+
+| who | owns | ends it |
+|---|---|---|
+| a worker | its staging file (`<run dir>/shots-incoming/<side>-<index>.jpg`), written after each answer | the module's rename |
+| the module's loop | the image store (`<run dir>/shots/<side>/<page>/<sha256>.jpg`): it renames a staged image in on the line that answers, and removes a tile's images past its four most recent; and the feed cell (per tile the latest render and its count, and the latest report), which it writes without waiting | the reaper, with the run directory |
+| the frames task (`renders::feed::supervise`, spawned by `run`) | the frame process (`fcvm fleet renders-frames`, in `renders-harness/frames`), which it starts again after 1 s, doubling to 30 s, when it exits, and feeds from the cell on its standard input | `run` aborts and awaits it before the reaper is let go; the process is killed with its handle, reads end of input when the module is gone, and is in a cgroup the reaper kills |
+| the frame process | its listeners and one task per viewer: the latest render of each tile, the latest stats, and per viewer the count and time of the last render sent of each tile | end of input, or the reaper |
+
+The module's loop never writes to a socket or a pipe, and a viewer that stops reading waits in its
+own send: the frame process holds one render per tile, not a queue, and counts what a viewer was
+not sent (`skipped`) from the tile's count. A frame process that cannot start (no certificate, the
+port taken) is retried while the module renders on; the retries are counted as `frames_restarts`
+in the samples and `report.json`.
+
 ### Start and end
 
 Stages, written to `--status-file` as the module reaches each: `start` (the reaper is
@@ -2459,7 +2480,9 @@ Nothing the module starts is trusted to end itself. Before anything else it star
 it went, the reaper kills the three cgroups, waits until they are empty, removes them, runs
 fcvm's own sweeps for what killed clones leave (owner records, state files), removes the
 sockets of the snapshot's memory servers that are gone and the run directory, and writes what
-it found to `teardown.json`. The same sweep runs when a module starts. The module ends every
+it found to `teardown.json` (what it found and removed, and what is still there: `cgroups_left`,
+`resources_left`, `sockets_left`, `run_dir_left`; a sweep is clean only when all of those are
+empty or zero). The same sweep runs when a module starts. The module ends every
 engine start that is under way before it lets the reaper go, and the reaper writes
 `cgroup.kill` again for as long as a cgroup is populated.
 
@@ -2529,7 +2552,11 @@ starts nothing of the mode.
   census): the hello and no report before the first order; renders on both sides; an overlay
   order end to end (the report's `overlay_seq`, each side's injected file); `run: false` while
   rendering and while held at `HOLD_STAGES` (nothing left, the agent up and rendering again);
-  SIGKILL of the agent at each stage and SIGTERM while rendering (nothing left). One line per
+  SIGKILL of the agent at each stage and SIGTERM while rendering (nothing left, the frame
+  process, its port and the image store included); and with the frame socket on a plain loopback
+  listener (`FRAMES`, default `127.0.0.1:28790`), the `frames` case: the hello, a `render` with
+  `ok` for every tile, each tile's image a JPEG of the viewport, a larger `want` lowering the rate,
+  and a ninth connection from one source refused with 503. One line per
   case, all of them in `<OUT>.agent-check.json`; the exit status is 1 when any fails.
 - **Reports** go only after the connection's first `renders` order (the dialing agent keeps
   that rule per connection), about every 5 s: the module's own while its loop runs (every
@@ -2538,6 +2565,14 @@ starts nothing of the mode.
   `withheld` with its error, and is started again after 60 s while the order says run, or at
   once on any new order. An agent started again right after it was killed reports `withheld`
   (the run directory's lock) until the killed module's reaper has finished its sweep.
+- **The frame socket.** With a certificate (`--tls-secret` or `--tls-file`) the agent has the
+  module serve its frame socket with TLS: on port 443 of `<prefix>::1` with an IPv6 prefix (the
+  address the agent puts on the host, as for a GPU host's aggregator; `--renders` therefore
+  refuses `--aggregate-tls-port` beside a prefix), and with `--tls-publish-base` on the
+  `renders` port of `fleet/published-ports.json` of `--publish-ip`. Its hello carries `ipv6`,
+  and with `--public-ipv4-from-imds` `ipv4` and `v4_port`, which the IPv4 front rewrites to 443
+  as it records the route `renders-<host>`; the coordinator names both from them. The front
+  relays at most 8 connections from one source to the socket, its per-source limit.
 - **Records are bounded** under the agent, which runs as long as its host (`AGENT_BOUNDS`):
   `renders.jsonl` is rotated at 64 MiB and `samples.jsonl` at 16 MiB, each keeping one
   previous file (`.1`), and only the newest 50 failed clones' logs are kept (a log is counted

@@ -1680,7 +1680,8 @@ replay on two sides at once, each on its own equal set of pinned CPUs: `fcvm` (e
 restores a new microVM running Chromium and discards it) and `kitesurf` (Kitesurf engines on
 workerd). Each side searches for the number of renders in flight its CPUs carry. Every figure
 is measured on the host from completed renders. Screenshots and per-render events go from the
-host to the page on the host's frame socket; the coordinator carries the summary below.
+host to the page on the host's frame socket ("The frame socket", below); the coordinator carries
+the summary below.
 
 `state.renders` is absent while no host runs the mode. With one:
 
@@ -1732,6 +1733,118 @@ In the recent-actions list a pages intent shows what was parsed and committed an
 a committed `renders_overlay` its text as kept, a committed `renders_transform` its `name`, and
 `{}` for a `renders_clear` and for any of the three that was refused. Its args as sent can hold
 text nobody checked.
+
+#### The frame socket
+
+A renders host serves one endpoint for viewers (version 1), over TLS with the fleet's wildcard
+certificate, from `fcvm fleet renders-frames`, a process of its own that the host module starts
+in `renders-harness/frames` and feeds on its standard input (`src/fleet/renders/frames.rs`):
+
+- `state.renders.frame_url`: the WebSocket `wss://renders-<host>-<token>.<subzone>/frames`, on
+  port 443 of the host's address `<prefix>::1` (the address a GPU host's aggregator takes).
+- `state.renders.frame_url_v4`: the same socket by its IPv4-only name, through the host's IPv4
+  front ("The IPv4 front"), which routes `renders-<host>-<token>-v4` to the socket's port in the
+  `renders` range of `fleet/published-ports.json`.
+- Images are fetched over HTTPS from the same host name and port as the socket the page is
+  connected to: `wss:` becomes `https:` and the path the image's path.
+
+The coordinator carries no frames. Everything a viewer needs when it cannot reach the host (the
+roster, the URLs, the last report and its age) is in `/live` `state.renders`. The socket runs
+while the host's module runs (an order to run, up to the order to stop).
+
+Messages are JSON text frames, each an object with a `type`. Either end ignores a `type` it does
+not know and fields it does not know. Host to viewer:
+
+- `hello`, once, first. `pages` is the roster in the wall's order, the same as
+  `state.renders.pages`; `shot` is the path template of an image.
+
+  ```json
+  {"type":"hello","v":1,"pages":[{"id":"example.com","url":"https://example.com/"}],"sides":["fcvm","kitesurf"],"shot":"/shot/{side}/{page}/{sha256}.jpg"}
+  ```
+
+- `render`, one per completed render this connection is sent. `seq` counts the side's renders;
+  `at` is when the answer arrived (Unix ms, the host's clock); `ms` is the render's time; `level`
+  is the side's renders in flight then; `sha256` and `bytes` are the screenshot's (absent when
+  `ok` is false, which carries `error`, a short text, instead); `skipped` is how many renders of
+  this tile completed since the last one this connection was sent. Right after the hello, each
+  tile that has rendered is sent its latest render, with `skipped` 0.
+
+  ```json
+  {"type":"render","side":"fcvm","page":"example.com","seq":123,"at":1795623530696,"ms":288.8,"ok":true,"sha256":"75d7c3b8a4f0e1d2c3b4a5968778695a4b3c2d1e0f1a2b3c4d5e6f708192a3b4","bytes":17377,"level":15,"skipped":0}
+  ```
+
+- `stats`, about once a second (and once right after the hello): `report` has the shape of
+  `state.renders.report` (sides, tiles, search state, `overlay_seq`).
+
+  ```json
+  {"type":"stats","at":1795623531000,"report":{"at":1795623531000,"sides":{"fcvm":{"search":{"in_flight":15,"phase":"adding"},"renders_per_s":41.5,"cpus_busy":38.2,"done":1200,"failed":0,"since":1795623400000}},"tiles":[{"page":"example.com","side":"fcvm","state":"rendering","renders_per_s":3.1,"last_ms":288.8,"last_at":1795623530696,"done":90,"failed":0}]}}
+  ```
+
+Viewer to host:
+
+- `want`: the least time between two `render` messages of one tile on this connection. Default
+  500; a smaller value is raised to 100 (and a larger one lowered to an hour). A viewer that
+  shows fewer or smaller tiles asks for a larger value. Any other message is ignored; one over
+  4 KiB closes the connection.
+
+  ```json
+  {"type":"want","per_tile_ms":500}
+  ```
+
+`GET /shot/<side>/<page>/<sha256>.jpg` answers `200`, `Content-Type: image/jpeg`,
+`Cache-Control: public, max-age=31536000, immutable`: the screenshot as the renderer returned it
+(1280x720, JPEG quality 80; 17 to 160 KB a page in the recorded campaign). Each tile keeps its four
+most recent distinct images: an image the tile no longer shows is there until the tile has moved
+on four images further (four other images have been its latest since), and answers `404` after
+that. The same image again is not a further one. Any other path answers `404`; a path with `..`,
+an empty part, or a `sha256` that is not 64 hex digits is `400`. There is no thumbnail in version
+1: the page fetches an image only when a tile's `sha256` changes, and no more often than its own
+cap for the tile.
+
+The host never waits on a viewer. The module publishes each completed render into a latest-value
+cell (per tile, the latest render and the count of the tile's renders) and a task of its own
+writes the changes to the frame process, which keeps the latest render of each tile and the
+latest stats. A connection holds, per tile, the count of the last render it was sent and when: a
+newer render of the tile replaces the pending one and adds to `skipped`, so memory per connection
+is bounded by the roster's size, never by the renders. A message not sent within 20 s ends the
+connection.
+
+At most 256 connections in total and 8 from one source (an IPv4 address, or an IPv6 /64). A
+connection over either limit is refused before the upgrade with `503`, `Cache-Control: no-store`
+and a JSON body that says which: `{"error":"too many connections from this address"}` or
+`{"error":"the frame socket is full"}`. Private and link-local sources count against the 256 only:
+the IPv4 front connects from the host's own address for every IPv4 viewer, and itself closes, without
+a byte, a ninth connection from one source to this socket (and its other caps). Image requests are
+not counted. No `Origin` is refused, as at the fleet's other host sockets (the renderers and the
+aggregator): every response carries `Access-Control-Allow-Origin: *`.
+
+A frame process that exits (its certificate absent or not loadable, its port taken) is started
+again after 1 s, doubling to 30 s; the module renders on meanwhile and counts the starts in its
+samples and `report.json` (`frames_restarts`). The images are under the module's run directory and
+the process is in the module's harness cgroup, so the module's reaper removes both however the
+module ends.
+
+What the page does with it:
+
+- A tile shows the image of its last `render` with `ok`, the render's `ms`, and one mark per
+  `render` in its strip. `skipped` renders are drawn as skipped marks, never as fewer renders.
+- Every figure (renders a second, CPU per render, in flight, the search's state, failed counts)
+  comes from `stats.report` or, without the socket, from `state.renders.report` with its age. The
+  page never counts messages to make a figure.
+- Without the socket: each tile says `Cannot reach this tile. Trying again.` and shows the last
+  report's numbers with their age. Nothing is blank.
+- A tile's image, state by state:
+  - no `render` with `ok` for the tile yet: `Waiting for the first render` with the clock;
+  - a `render` arrived and its image is being fetched for the first time: the tile keeps
+    `Waiting for the first render` with the clock until the image has loaded, then shows it. The
+    render's time and its mark on the strip show at once (they need no image);
+  - a later image is being fetched: the tile keeps showing the image it has until the new one has
+    loaded, then swaps. It never shows an empty frame between two images;
+  - a fetch fails (a network error, or `404` because the tile has moved four images on): the tile
+    keeps the image it has, if any, and fetches the image of the tile's newest `render` at its
+    next turn under the cap. With no image yet, or after three fetches in a row have failed, the
+    tile says `Cannot reach this tile. Trying again.` over what it has, and goes on trying at the
+    cap; the text goes when a fetch succeeds.
 
 ## Agent
 

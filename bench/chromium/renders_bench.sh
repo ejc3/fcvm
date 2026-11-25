@@ -35,6 +35,8 @@
 #   UNIT, RUN_DIR, STATUS, FCVM, URLS, CORPUS
 #   AFTER_S, STAGE_TIMEOUT_S   the checks' seconds of rendering before a kill, and per stage
 #   HOLD_STAGES, CASES          agent-check: stages to stop at, and which cases to run
+#   FRAMES       agent-check: where the module serves its frame socket without TLS
+#                (default 127.0.0.1:28790; empty: no frames case)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -89,6 +91,7 @@ agent_args() {
         --base-port 1 --sysfs-root "$OUT.no-sysfs" --renders
     local o
     while IFS= read -r -d '' o; do printf '%s\0' "--renders-arg=$o"; done < <(module_opts)
+    [ -z "${FRAMES-127.0.0.1:28790}" ] || printf '%s\0' "--renders-arg=--frames-listen=${FRAMES-127.0.0.1:28790}"
 }
 
 # The unit's properties, for the benchmark command and the agent alike.
@@ -118,6 +121,7 @@ census_args() {  # what renders_teardown_check.py counts, for both checks
         --data-dir "$data" --snapshot-tag "$TAG"
     for a in 127.0.0.1 127.0.0.3; do for p in 80 443; do printf '%s\0' --port "$a:$p"; done; done
     printf '%s\0' --port 127.0.0.1:53
+    [ -z "${FRAMES-127.0.0.1:28790}" ] || printf '%s\0' --port "${FRAMES-127.0.0.1:28790}"
     for n in $(seq 0 $(( ${MAX_ENGINES:-48} - 1 ))); do printf '%s\0' --port "127.0.0.1:$((28800 + n))"; done
 }
 
@@ -140,8 +144,10 @@ case "$mode" in
         while IFS= read -r -d '' a; do agent+=("$a"); done < <(agent_args)
         engines=(--engines)
         [ "${MAX_ENGINES:-48}" != 0 ] || engines=()
+        frames=()
+        [ -z "${FRAMES-127.0.0.1:28790}" ] || frames=(--frames "${FRAMES-127.0.0.1:28790}" --viewport "${VIEWPORT:-1280x720}")
         mkdir -p "$(dirname "$OUT")"
-        python3 "$HERE/renders_agent_check.py" "${count[@]}" "${engines[@]}" \
+        python3 "$HERE/renders_agent_check.py" "${count[@]}" "${engines[@]}" "${frames[@]}" \
             --pages "$(printf '%s' "$URLS" | tr ',' '\n' | grep -c .)" --stages "$stages" \
             --hold-stages "${HOLD_STAGES:-replays,serve,engines-starting}" --cases "${CASES:-running,held,kill}" \
             --after-s "${AFTER_S:-20}" --timeout-s "${STAGE_TIMEOUT_S:-1800}" \

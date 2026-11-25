@@ -5,12 +5,17 @@ serialises and parses (renders_agent_protocol.jsonl, pinned by the agent's
 against a stand-in agent process, its arguments, and renders_bench.sh's agent command line.
 """
 
+import base64
 import json
 import os
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -82,6 +87,167 @@ class Census(unittest.TestCase):
         self.assertEqual(left["reaper"], [])
         left = check.census_of.leftovers(opts, empty, empty, {**clean, "sockets_left": 2}, [])
         self.assertEqual(left["reaper"], ["sockets_left=2"])
+
+
+def tiny_jpeg(width, height):
+    """A JPEG's start and frame header: enough for jpeg_size."""
+    return (b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+            + b"\xff\xc0\x00\x11\x08" + struct.pack(">HH", height, width) + b"\x03" + b"\x00" * 9
+            + b"\xff\xd9")
+
+
+class StandInFrames:
+    """The frame socket as fleet/PROTOCOL.md "The frame socket" describes it, small: a hello,
+    renders of every tile held to each connection's want, the images, and 8 connections at
+    most (the source being loopback for all of them)."""
+
+    def __init__(self, pages, size=(1280, 720), per_source=8, missing_first=()):
+        import socketserver
+        self.pages = pages
+        self.size = size
+        self.per_source = per_source
+        self.missing_first = set(missing_first)
+        self.open = 0
+        self.lock = threading.Lock()
+        self.seq = 0
+        stand_in = self
+
+        class Handler(socketserver.BaseRequestHandler):
+            def handle(self):
+                stand_in.serve(self.request)
+
+        self.server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.addr = f"127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def serve(self, sock):
+        import hashlib
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = sock.recv(4096)
+            if not chunk:
+                return
+            head += chunk
+        line = head.split(b"\r\n")[0].decode()
+        path = line.split()[1]
+        if path.startswith("/shot/"):
+            side, page, file = path[len("/shot/"):].split("/")
+            sha = file[:-4]
+            if (side, page) in self.missing_first:
+                self.missing_first.discard((side, page))
+                sock.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                return
+            body = tiny_jpeg(*self.size) + sha.encode()
+            sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                         + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+            return
+        key = [l.split(b":", 1)[1].strip() for l in head.split(b"\r\n") if l.lower().startswith(b"sec-websocket-key")][0]
+        with self.lock:
+            if self.open >= self.per_source:
+                body = json.dumps({"error": "too many connections from this address"}).encode()
+                sock.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+                             b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+                return
+            self.open += 1
+        try:
+            accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+            sock.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                         b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+            self.run(sock)
+        except OSError:
+            pass
+        finally:
+            with self.lock:
+                self.open -= 1
+
+    def send(self, sock, obj):
+        data = json.dumps(obj).encode()
+        n = len(data)
+        head = bytes([0x81]) + (bytes([n]) if n < 126 else bytes([126]) + struct.pack(">H", n))
+        sock.sendall(head + data)
+
+    def run(self, sock):
+        self.send(sock, {"type": "hello", "v": 1, "pages": self.pages, "sides": ["fcvm", "kitesurf"],
+                         "shot": "/shot/{side}/{page}/{sha256}.jpg"})
+        per_tile = 0.5
+        last = {}
+        sock.settimeout(0.01)
+        tiles = [(s, p["id"]) for s in ("fcvm", "kitesurf") for p in self.pages]
+        while True:
+            try:
+                data = sock.recv(4096)
+                if not data:
+                    return
+                if data[0] & 0x0F == 8:
+                    return
+                n = data[1] & 0x7F
+                mask, payload = data[2:6], data[6:6 + n]
+                msg = json.loads(bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+                if msg.get("type") == "want":
+                    per_tile = max(0.1, msg["per_tile_ms"] / 1000)
+            except socket.timeout:
+                pass
+            now = time.monotonic()
+            for side, page in tiles:
+                if now - last.get((side, page), 0) >= per_tile:
+                    last[(side, page)] = now
+                    with self.lock:
+                        self.seq += 1
+                        seq = self.seq
+                    self.send(sock, {"type": "render", "side": side, "page": page, "seq": seq, "at": 1,
+                                     "ms": 300.0, "ok": True, "sha256": f"{seq:064x}", "bytes": 10,
+                                     "level": 1, "skipped": 0})
+
+
+class FramesCase(unittest.TestCase):
+    PAGES = [{"id": "example.com", "url": "https://example.com/"},
+             {"id": "news.example.org-front", "url": "https://news.example.org/front"}]
+
+    def stand_in(self, **kw):
+        frames = StandInFrames(self.PAGES, **kw)
+        self.addCleanup(frames.stop)
+        return frames
+
+    def run_case(self, frames, viewport="1280x720"):
+        return check.frames_case(frames.addr, 2, ["fcvm", "kitesurf"], viewport, 20, window_s=1.0)
+
+    def test_a_frame_socket_as_documented_passes(self):
+        # a busy tile's first image already gone is tried again at its next render
+        row = self.run_case(self.stand_in(missing_first=[("fcvm", "example.com")]))
+        self.assertEqual(row["problems"], [])
+        self.assertTrue(row["ok"])
+        self.assertEqual((row["tiles"], row["held"]), (4, 8))
+        self.assertLess(row["rate"][1], row["rate"][0] / 2)
+
+    def test_images_of_another_size_are_caught(self):
+        row = self.run_case(self.stand_in(size=(800, 600)))
+        self.assertFalse(row["ok"])
+        self.assertIn("images not of 1280x720", " ".join(row["problems"]))
+
+    def test_a_socket_without_the_per_source_limit_is_caught(self):
+        row = self.run_case(self.stand_in(per_source=1000))
+        self.assertFalse(row["ok"])
+        self.assertIn("no 503", " ".join(row["problems"]))
+
+    def test_a_socket_that_refuses_too_soon_is_caught(self):
+        row = self.run_case(self.stand_in(per_source=4))
+        self.assertIn("refused after 4 connections, not 8", " ".join(row["problems"]))
+
+    def test_the_hello_is_read_as_documented(self):
+        hello = {"type": "hello", "v": 1, "pages": self.PAGES, "sides": ["fcvm", "kitesurf"],
+                 "shot": "/shot/{side}/{page}/{sha256}.jpg"}
+        self.assertEqual(check.frame_hello_problems(hello, 2), [])
+        self.assertIn("2 pages in the hello, not 1", " ".join(check.frame_hello_problems(hello, 1)))
+        self.assertTrue(check.frame_hello_problems(None, 2))
+        self.assertEqual(check.shot_path(hello, {"side": "fcvm", "page": "example.com", "sha256": "ab"}),
+                         "/shot/fcvm/example.com/ab.jpg")
+        self.assertEqual(check.jpeg_size(tiny_jpeg(1280, 720)), (1280, 720))
+        self.assertIsNone(check.jpeg_size(b"not a jpeg"))
 
 
 class StandInAgent(unittest.TestCase):
@@ -182,6 +348,8 @@ class Launcher(unittest.TestCase):
         own = [a for a in args if not a.startswith("--renders-arg=")]
         for flag in ("--host", "--image", "--base-port", "--sysfs-root"):
             self.assertIn(flag, own)
+        # the frame socket on a plain loopback listener, for the frames case
+        self.assertIn("--frames-listen=127.0.0.1:28790", renders)
 
 
 if __name__ == "__main__":
