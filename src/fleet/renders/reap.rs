@@ -11,7 +11,7 @@
 //! | the cgroups | rmdir, children first |
 //! | a killed clone's runtime directory | fcvm's owner records (`reclaim::reclaim_abandoned`) |
 //! | a killed clone's and a killed memory server's state file | fcvm's stale-state sweep |
-//! | a killed memory server's socket | by name: the snapshot's sockets whose process is gone |
+//! | a killed memory server's socket | by name: the snapshot's sockets whose process is gone (one whose process is alive, or that cannot be removed, is counted in `sockets_left`) |
 //! | the run directory (certificates, logs, injected files) | `remove_dir_all`, when the path was claimed (`RunLock::claim`) |
 //!
 //! Listening ports, network namespaces and 2 MiB page reservations go with the processes.
@@ -32,8 +32,12 @@ use serde::{Deserialize, Serialize};
 use crate::cli::FleetRendersReapArgs;
 use crate::fleet::cpuset;
 
-/// What a sweep found and what it could not remove.
+/// What a sweep found and what it could not remove. `cgroups_populated`, `owners`,
+/// `resources` and `sockets` count what it found or removed; `cgroups_left`,
+/// `resources_left`, `sockets_left` and `run_dir_left` what is still there after it, and
+/// [`Reaped::clean`] requires each of those to be empty, zero or false.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Reaped {
     /// Cgroups that held a process when the sweep began.
     pub cgroups_populated: usize,
@@ -44,8 +48,11 @@ pub struct Reaped {
     pub resources: usize,
     /// Owner resources that could not be undone yet.
     pub resources_left: usize,
-    /// Memory server sockets of the snapshot whose process was gone.
+    /// Memory server sockets of the snapshot whose process was gone, removed.
     pub sockets: usize,
+    /// The snapshot's memory server sockets still there: their process is alive, or the
+    /// removal failed.
+    pub sockets_left: usize,
     /// Whether the run directory is still there.
     pub run_dir_left: bool,
 }
@@ -53,7 +60,10 @@ pub struct Reaped {
 impl Reaped {
     /// Nothing of the module is left.
     pub fn clean(&self) -> bool {
-        self.cgroups_left.is_empty() && self.resources_left == 0 && !self.run_dir_left
+        self.cgroups_left.is_empty()
+            && self.resources_left == 0
+            && self.sockets_left == 0
+            && !self.run_dir_left
     }
 }
 
@@ -78,22 +88,31 @@ fn socket_owner(name: &str, tag: &str) -> Option<(u32, u64)> {
     Some((pid.parse().ok()?, start.parse().ok()?))
 }
 
+/// What [`remove_dead_sockets`] did with the snapshot's memory server sockets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Sockets {
+    removed: usize,
+    left: usize,
+}
+
 /// Remove the snapshot's memory server sockets in `dir` whose process is gone.
-fn remove_dead_sockets(dir: &Path, tag: &str, alive: &dyn Fn(u32, u64) -> bool) -> usize {
+fn remove_dead_sockets(dir: &Path, tag: &str, alive: &dyn Fn(u32, u64) -> bool) -> Sockets {
+    let mut out = Sockets::default();
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
+        return out;
     };
-    let mut removed = 0;
     for e in entries.flatten() {
         let name = e.file_name();
         let Some((pid, start)) = socket_owner(&name.to_string_lossy(), tag) else {
             continue;
         };
         if !alive(pid, start) && std::fs::remove_file(e.path()).is_ok() {
-            removed += 1;
+            out.removed += 1;
+        } else {
+            out.left += 1;
         }
     }
-    removed
+    out
 }
 
 /// Remove everything a module with this target made. Idempotent.
@@ -127,11 +146,13 @@ pub async fn sweep(target: &Target) -> Reaped {
     crate::state::StateManager::new(crate::paths::state_dir())
         .sweep_stale()
         .await;
-    out.sockets = remove_dead_sockets(
+    let sockets = remove_dead_sockets(
         &crate::paths::data_dir(),
         &target.snapshot_tag,
         &|pid, start| crate::utils::process_start_time(pid) == Some(start),
     );
+    out.sockets = sockets.removed;
+    out.sockets_left = sockets.left;
 
     out.run_dir_left = remove_run_dir(&target.run_dir);
     out
@@ -431,8 +452,8 @@ mod tests {
         ] {
             std::fs::write(dir.path().join(name), "").unwrap();
         }
-        let removed = remove_dead_sockets(dir.path(), "gold", &|pid, _| pid == 43);
-        assert_eq!(removed, 1);
+        let swept = remove_dead_sockets(dir.path(), "gold", &|pid, _| pid == 43);
+        assert_eq!(swept.removed, 1);
         let mut left: Vec<String> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -602,6 +623,35 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "{held}");
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+    }
+
+    /// A socket whose owner is alive stays, and so does one whose removal failed: both are
+    /// counted as left, and a sweep that leaves one is not clean.
+    #[test]
+    fn a_socket_the_sweep_could_not_remove_is_counted_as_left() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["uffd-gold-42-1000.sock", "uffd-gold-43-2000.sock"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        // a dead owner's entry that remove_file cannot remove (a directory)
+        std::fs::create_dir(dir.path().join("uffd-gold-44-3000.sock")).unwrap();
+        let swept = remove_dead_sockets(dir.path(), "gold", &|pid, _| pid == 43);
+        assert_eq!(
+            swept,
+            Sockets {
+                removed: 1,
+                left: 2
+            }
+        );
+        assert!(!dir.path().join("uffd-gold-42-1000.sock").exists());
+        assert!(!Reaped {
+            sockets_left: 1,
+            ..Default::default()
+        }
+        .clean());
+        // the report keeps the count beside the others, as an integer
+        let line = serde_json::to_value(Reaped::default()).unwrap();
+        assert_eq!(line["sockets_left"], serde_json::json!(0));
     }
 
     #[test]

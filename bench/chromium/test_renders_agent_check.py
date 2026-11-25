@@ -70,6 +70,20 @@ class Messages(unittest.TestCase):
         self.assertEqual(len(check.inject_problems("", "")), 3)
 
 
+class Census(unittest.TestCase):
+    """What the census reads of the reaper's report (teardown.json)."""
+
+    def test_a_socket_the_reaper_left_is_counted(self):
+        import argparse
+        opts = argparse.Namespace(port=[], data_dir="", snapshot_tag="", run_dir="/nonexistent/run")
+        empty = {"processes": {}, "namespaces": set(), "states": set(), "vms": set(), "pages": 0}
+        clean = {"cgroups_left": [], "resources_left": 0, "sockets_left": 0, "run_dir_left": False}
+        left = check.census_of.leftovers(opts, empty, empty, clean, [])
+        self.assertEqual(left["reaper"], [])
+        left = check.census_of.leftovers(opts, empty, empty, {**clean, "sockets_left": 2}, [])
+        self.assertEqual(left["reaper"], ["sockets_left=2"])
+
+
 class StandInAgent(unittest.TestCase):
     def agent(self, early=False):
         command = [sys.executable, "-c", STAND_IN, json.dumps(HELLO), json.dumps(REPORT),
