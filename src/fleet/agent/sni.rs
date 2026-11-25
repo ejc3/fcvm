@@ -17,8 +17,8 @@
 //!
 //! A renders host's frame socket is learned from the hello (`renders`, its `ipv4` and
 //! `v4_port`) under `renders-<host>`, and a source is relayed to it at most
-//! [`MAX_RELAYED_PER_SOURCE_FRAMES`] connections at once, the socket's own per-source limit:
-//! it sees every IPv4 viewer come from this host.
+//! [`MAX_RELAYED_PER_SOURCE_FRAMES`] connections at once, the socket's own per-source cap on
+//! connections: it sees every IPv4 viewer come from this host.
 //!
 //! A connection is refused (closed without a byte sent) when its first bytes are not a TLS
 //! ClientHello, when the hello names no server, when the name is not a `-v4` launch name, or
@@ -70,9 +70,10 @@ pub const MAX_RELAYED_PER_SOURCE_PLACE: usize = 32;
 /// behind one address, each with 3 sockets to each of 9 places, hold 216.
 pub const MAX_RELAYED_PER_SOURCE: usize = 256;
 /// Connections from one source relayed to a renders host's frame socket: the socket's own
-/// limit (fleet/PROTOCOL.md, "The frame socket"), which it cannot apply to the front's
-/// connections.
-pub const MAX_RELAYED_PER_SOURCE_FRAMES: usize = crate::fleet::renders::frames::MAX_PER_SOURCE;
+/// per-source cap on connections of any kind (fleet/PROTOCOL.md, "The frame socket"), which it
+/// cannot apply to the front's connections. A viewer holds its WebSocket and up to six image
+/// connections, so 64 is eight viewers behind one address (8 x 7 = 56) with a margin.
+pub const MAX_RELAYED_PER_SOURCE_FRAMES: usize = crate::fleet::renders::wire::MAX_OPEN_PER_SOURCE;
 
 /// The front's per-source caps (tests use smaller ones).
 #[derive(Debug, Clone, Copy)]
@@ -898,16 +899,13 @@ mod tests {
     const NAME_SLOT_1: &str = "slot-1-abcdefgh-v4.fcvm.dev";
 
     /// A renders host's hello names its frame socket's IPv4 path: the front routes the
-    /// socket's launch name to the port and the hello goes on with 443; a source is relayed to
-    /// it at most the socket's own per-source limit, 8.
+    /// socket's launch name to the port and the hello goes on with 443. A source is relayed to
+    /// it what two viewers behind one address hold (a WebSocket and six image connections
+    /// each), and at most the socket's per-source cap, 64.
     #[tokio::test]
     async fn the_frame_socket_is_routed_from_the_hello_and_held_to_its_limit() {
-        assert_eq!(MAX_RELAYED_PER_SOURCE_FRAMES, 8);
-        let limits = Limits {
-            relayed_per_source_frames: 3,
-            ..LIMITS
-        };
-        let front = Front::bind_limited("127.0.0.1:0".parse().unwrap(), 443, None, limits)
+        assert_eq!(MAX_RELAYED_PER_SOURCE_FRAMES, 64);
+        let front = Front::bind_limited("127.0.0.1:0".parse().unwrap(), 443, None, LIMITS)
             .await
             .unwrap();
         let (port, accepted) = holding_place().await;
@@ -950,23 +948,27 @@ mod tests {
             Some(port)
         );
         let mut held = Vec::new();
-        for _ in 0..3 {
+        for n in 0..MAX_RELAYED_PER_SOURCE_FRAMES {
             let (relayed, c) = ask(&front, "127.0.0.1", id).await;
             assert!(
                 relayed,
-                "a connection within the frame socket's limit was refused"
+                "connection {} from one source was refused (two viewers hold 14)",
+                n + 1
             );
             held.push(c);
         }
         assert!(
             !ask(&front, "127.0.0.1", id).await.0,
-            "a fourth connection from one source to the frame socket was relayed"
+            "a connection past the cap from one source to the frame socket was relayed"
         );
         assert!(
             ask(&front, "127.0.0.2", id).await.0,
             "another source was refused"
         );
-        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 4);
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            MAX_RELAYED_PER_SOURCE_FRAMES + 1
+        );
         drop(held);
         wait_until_nothing_is_held(&front).await;
     }
