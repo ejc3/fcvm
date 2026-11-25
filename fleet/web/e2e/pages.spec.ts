@@ -109,7 +109,8 @@ test("a host that cannot be reached: every tile and the centre say so, with the 
   await expect(page.locator('[data-testid="pg-tile"] [data-testid="pg-img"]').first()).toBeVisible({ timeout: 20_000 });
   await admin("/mock/renders", { down: true });
   const tiles = page.getByTestId("pg-tile");
-  const total = await tiles.count();
+  const total = 2 * (await mockRenders())!.pages.length;
+  await expect(tiles).toHaveCount(total);
   await expect(page.locator(`[data-testid="pg-tile"][data-status="${UNREACHABLE}"]`)).toHaveCount(total, { timeout: 20_000 });
   await expect(page.getByTestId("pg-centre-status")).toContainText(UNREACHABLE);
   // the last report's numbers stay, with the images last seen dimmed under the words
@@ -120,9 +121,12 @@ test("a host that cannot be reached: every tile and the centre say so, with the 
 
 test("a draining host (state.renders.draining): every tile says so while its socket is still trying, before any name has failed", async ({ page }) => {
   // the host holds every handshake unanswered: the first name's attempt lasts its 5 s deadline
+  const r = (await mockRenders())!;
   await admin("/mock/renders", { draining: true, hang: true });
   await openPages(page);
-  await expect(page.locator(`[data-testid="pg-tile"][data-status="${UNREACHABLE}"]`)).toHaveCount(await page.getByTestId("pg-tile").count(), { timeout: 3000 });
+  // every tile is there before any is counted
+  await expect(page.getByTestId("pg-tile")).toHaveCount(2 * r.pages.length);
+  await expect(page.locator(`[data-testid="pg-tile"][data-status="${UNREACHABLE}"]`)).toHaveCount(2 * r.pages.length, { timeout: 3000 });
   expect(await page.evaluate(() => window.__pages!.frames.getState().link)).toMatchObject({ phase: "connecting", round: 0, family: "v6" });
   await admin("/mock/renders", { reset: true });
 });

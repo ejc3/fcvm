@@ -506,7 +506,8 @@ describe("review fixes: the view", () => {
     const v = pagesView(input({ frames: f }));
     expect(v.centre.rate?.values[0]).toBe("23.0");
     expect(v.centre.age).toBe("1 s ago");
-    const live = pagesView(input({ frames: framesReduce(f, parseFrameMsg(JSON.stringify({ type: "stats", at: T0 + HOST_AHEAD, report: fresh }))!, T0) }));
+    const newer = { ...fresh, at: fresh.at + 1000 };
+    const live = pagesView(input({ frames: framesReduce(f, parseFrameMsg(JSON.stringify({ type: "stats", at: T0 + HOST_AHEAD + 1000, report: newer }))!, T0) }));
     expect(live.centre.rate?.values[0]).toBe("99.0");
     expect(live.centre.age).toBeNull();
   });

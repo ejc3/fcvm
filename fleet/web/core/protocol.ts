@@ -1616,7 +1616,8 @@ function parseRendersSide(v: unknown, where: string): RendersSide {
       phase: str(se, "phase", sw),
       backed_off,
       limit: numOrNull(se, "limit", sw),
-      curve: arr(se, "curve", sw).slice(0, MAX_CURVE_POINTS).map((p, i) => {
+      // the last levels: the highest, where the limit is
+      curve: arr(se, "curve", sw).slice(-MAX_CURVE_POINTS).map((p, i) => {
         const pw = `${sw}.curve[${i}]`;
         if (!isObj(p)) throw new ProtocolError(`${pw} is not an object`);
         return { in_flight: num(p, "in_flight", pw), renders_per_s: num(p, "renders_per_s", pw), render_ms: num(p, "render_ms", pw) };

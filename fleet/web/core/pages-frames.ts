@@ -81,6 +81,8 @@ export function parseFrameMsg(text: string): FrameMsg | null {
       if (!Array.isArray(pages)) throw new ProtocolError("hello.pages is not an array");
       const sides = v["sides"];
       if (!Array.isArray(sides) || sides.some((s) => typeof s !== "string")) throw new ProtocolError("hello.sides is not a list of names");
+      // the two sides the page knows, once each, whatever the list's length
+      const known = SIDES.filter((x) => (sides as string[]).includes(x));
       return {
         type: "hello",
         v: num(v, "v", w),
@@ -88,7 +90,7 @@ export function parseFrameMsg(text: string): FrameMsg | null {
           if (!isObj(p)) throw new ProtocolError(`hello.pages[${i}] is not an object`);
           return { id: str(p, "id", `hello.pages[${i}]`), url: str(p, "url", `hello.pages[${i}]`) };
         }),
-        sides: sides as string[],
+        sides: known,
         shot: str(v, "shot", w),
       };
     }
@@ -202,12 +204,34 @@ export function hostNowOf(s: FramesState, localNow: number): number | null {
  * drops a render for any other side or page: the host's messages add nothing the wall does not
  * show.
  */
+function isRepeat(prev: TileFrames | undefined, m: RenderFrame): boolean {
+  return prev !== undefined && m.seq === prev.seq && m.at === prev.at;
+}
+
+/**
+ * Whether a message is news from the host: a report newer than the one kept, or a render of a
+ * roster tile that is not a repeat. Only news keeps a socket alive and counts toward a stable one.
+ */
+export function frameIsFresh(s: FramesState, m: FrameMsg, roster: ReadonlySet<string> | null): boolean {
+  switch (m.type) {
+    case "hello":
+      return false;
+    case "stats":
+      return s.stats === null || m.report.at > s.stats.at;
+    case "render":
+      return (roster === null || roster.has(tileKey(m.side, m.page))) && !isRepeat(s.tiles[tileKey(m.side, m.page)], m);
+  }
+}
+
 export function framesReduce(s: FramesState, m: FrameMsg, localNow: number, roster: ReadonlySet<string> | null = null): FramesState {
   switch (m.type) {
     case "hello":
       // A new connection: what an earlier one sent stays until this one replaces it.
       return { ...s, hello: m };
     case "stats":
+      // Only a report newer than the one kept renews it: the host sends its latest to every new
+      // connection whatever its age, and a stalled host's old report must not read as live.
+      if (s.stats !== null && m.report.at <= s.stats.at) return s;
       return { ...s, stats: m.report, statsAt: localNow, offsets: withOffset(s, m.at, localNow) };
     case "render": {
       const key = tileKey(m.side, m.page);
@@ -215,13 +239,14 @@ export function framesReduce(s: FramesState, m: FrameMsg, localNow: number, rost
       const prev = s.tiles[key];
       const marks: Mark[] = [...(prev?.marks ?? [])];
       // A render this tile already had (the host sends each tile's latest again on a new
-      // connection) is no new render: its image stands, it adds no mark.
-      if (prev === undefined || m.seq > prev.seq) {
+      // connection) has its seq and its time: it adds no mark. A lower seq at a later time is a
+      // new render from a host whose count started over.
+      if (!isRepeat(prev, m)) {
         for (let i = 0; i < m.skipped; i++) marks.push({ at: m.at, ms: m.ms, kind: "skipped" });
         marks.push({ at: m.at, ms: m.ms, kind: m.ok ? "ok" : "failed" });
       }
       const tile: TileFrames = {
-        seq: Math.max(m.seq, prev?.seq ?? m.seq),
+        seq: m.seq,
         at: m.at,
         ms: m.ms,
         ok: m.ok,
@@ -237,6 +262,18 @@ export function framesReduce(s: FramesState, m: FrameMsg, localNow: number, rost
 }
 
 // ---- images ---------------------------------------------------------------------------
+//
+// A tile's image fetch. One fetch a tile at a time, each with a token; an answer whose token is
+// not the tile's pending one is dropped.
+//
+// | the fetch                                   | the tile                                                         |
+// |---------------------------------------------|------------------------------------------------------------------|
+// | settles in time (loads)                     | shows it; failures 0; free for the next hash under the cap       |
+// | settles in time (errors)                    | keeps what it shows; one failure; free, the hash again at the cap |
+// | never settles                               | at IMAGE_FETCH_DEADLINE_MS: handlers dropped, one failure, free   |
+// | settles after a newer hash arrived          | shows the one it fetched; the newer one is fetched under the cap  |
+// | settles or errors after its deadline        | nothing (its token is no longer pending)                          |
+// | settles after stop(), or stop() then start() | nothing (stop and start drop every pending token)                |
 
 export interface TileImage {
   /** The image the tile should show: its last render that succeeded. */
@@ -249,24 +286,59 @@ export interface TileImage {
   failed: string | null;
   /** The address of `loaded`: what the tile draws. */
   loadedSrc: string | null;
-  /** Fetches that failed in a row (a network error, or 404 once the tile moved on); 0 after one loads. */
+  /** Fetches that failed in a row (a network error, a 404 once the tile moved on, or no answer by the deadline); 0 after one loads. */
   failures: number;
+  /** The fetch out now: its hash, its token, and when it is given up. */
+  pending: { sha: string; token: number; until: number } | null;
 }
 
-export const NO_IMAGE: TileImage = { want: null, shown: null, fetchedAt: null, loaded: null, failed: null, loadedSrc: null, failures: 0 };
+export const NO_IMAGE: TileImage = { want: null, shown: null, fetchedAt: null, loaded: null, failed: null, loadedSrc: null, failures: 0, pending: null };
 
 /** Failed fetches in a row after which a tile that has an image says it cannot reach it. */
 export const IMAGE_FAILURES_SAID = 3;
 
 /**
+ * A fetch with no answer by then is given up. The cap between two fetches of a tile is 1 s (3 s
+ * on a phone); an image of 17 to 160 KB that takes eight times the phone's cap is lost.
+ */
+export const IMAGE_FETCH_DEADLINE_MS = 8000;
+
+/**
  * Which image to fetch now: a hash the tile does not show yet, or the one whose fetch failed, no
- * sooner than `capMs` after the last fetch. With nothing to fetch now, `at` is when the next one may go (null: nothing waits).
+ * sooner than `capMs` after the last fetch, and none while one is out (`at` is then its deadline).
+ * With nothing to fetch now, `at` is when the next one may go (null: nothing waits).
  */
 export function imageDue(img: TileImage, now: number, capMs: number): { sha: string | null; at: number | null } {
+  if (img.pending !== null) return { sha: null, at: img.pending.until };
   // nothing new, unless the last fetch of it failed: then it is tried again at its next turn
   if (img.want === null || (img.want === img.shown && img.failed !== img.want)) return { sha: null, at: null };
   if (img.fetchedAt === null || now - img.fetchedAt >= capMs) return { sha: img.want, at: now };
   return { sha: null, at: img.fetchedAt + capMs };
+}
+
+/** A fetch of `sha` goes out with `token`. */
+export function imageFetched(img: TileImage, sha: string, token: number, now: number): TileImage {
+  return { ...img, shown: sha, fetchedAt: now, pending: { sha, token, until: now + IMAGE_FETCH_DEADLINE_MS } };
+}
+
+/** A fetch's answer; dropped unless `token` is the pending one. */
+export function imageSettled(img: TileImage, token: number, result: "load" | "error", src: string | null): TileImage {
+  const p = img.pending;
+  if (p === null || p.token !== token) return img;
+  if (result === "load") return { ...img, loaded: p.sha, loadedSrc: src, failed: img.failed === p.sha ? null : img.failed, failures: 0, pending: null };
+  return { ...img, failed: p.sha, failures: img.failures + 1, pending: null };
+}
+
+/** At or past its deadline, the pending fetch is given up as one failure. */
+export function imageExpire(img: TileImage, now: number): TileImage {
+  const p = img.pending;
+  if (p === null || now < p.until) return img;
+  return { ...img, failed: p.sha, failures: img.failures + 1, pending: null };
+}
+
+/** stop() and start(): every pending fetch's answer is dropped from then on. */
+export function imageReset(img: TileImage): TileImage {
+  return img.pending === null ? img : { ...img, pending: null };
 }
 
 // ---- the socket ------------------------------------------------------------------------
@@ -278,6 +350,25 @@ export interface LinkUrls {
   v4: string | null;
 }
 
+/*
+ * The socket's attempts. Each attempt uses one name; the names of a round are tried in order (the
+ * family that last held a stable socket first, else IPv6, then IPv4), and a round in which every
+ * name failed ends with a wait of reconnectDelayMs(round) before the next.
+ *
+ * | the attempt                                                  | next                  | round                 |
+ * |--------------------------------------------------------------|-----------------------|-----------------------|
+ * | handshake fails (refused, closed with no response)           | the other name at once; after the last, the wait | kept, +1 after a wait |
+ * | handshake not answered within frameOpenDeadlineMs(round)     | the same as a failure |                       |
+ * | opens, closes before fresh messages spanned STABLE_OPEN_MS   | the same as a failure |                       |
+ * | opens, no fresh message for LINK_SILENT_MS (closed by us)    | the same as a failure |                       |
+ * | opens, only messages it has already (a stalled host's latest)| the same as a failure (they are not fresh) |  |
+ * | opens, fresh messages for STABLE_OPEN_MS, then closes        | the same name at once | starts over at 0      |
+ * | opens, fresh messages for STABLE_OPEN_MS, then silent        | the same name at once | starts over at 0      |
+ *
+ * Fresh: a report newer than the one kept, or a render that is not a repeat (frameIsFresh). So a
+ * socket that never delivers news is a failure however long it stays open, and tiles say they
+ * cannot reach the host once a whole round has failed: within two attempts.
+ */
 export interface LinkState {
   phase: "none" | "connecting" | "open" | "waiting";
   family: LinkFamily | null;
@@ -292,10 +383,13 @@ export interface LinkState {
   preferred: LinkFamily | null;
   /** When the phase began (local ms). */
   since: number;
+  /** While open: the first and the last fresh message (local ms), or null before one. */
+  freshFrom: number | null;
+  freshLast: number | null;
 }
 
 export function linkInit(): LinkState {
-  return { phase: "none", family: null, url: null, index: 0, round: 0, until: null, preferred: null, since: 0 };
+  return { phase: "none", family: null, url: null, index: 0, round: 0, until: null, preferred: null, since: 0, freshFrom: null, freshLast: null };
 }
 
 /** The families to try, in order: the one that opened last, else IPv6 before IPv4; only those with a name. */
@@ -308,7 +402,7 @@ function attemptAt(s: LinkState, urls: LinkUrls, index: number, round: number, n
   const order = linkOrder(urls, s.preferred);
   const family = order[index];
   if (family === undefined) return { ...linkInit(), preferred: s.preferred, since: now };
-  return { ...s, phase: "connecting", family, url: urls[family], index, round, until: null, since: now };
+  return { ...s, phase: "connecting", family, url: urls[family], index, round, until: null, since: now, freshFrom: null, freshLast: null };
 }
 
 /** Start connecting (or start over with new names). */
@@ -317,15 +411,35 @@ export function linkStart(s: LinkState, urls: LinkUrls, now: number): LinkState 
 }
 
 /**
- * A socket that stays open this long has worked: its close starts the names over at once. One
- * that closes sooner (a host that accepts and drops, or a front over its limit) is a failure, and
- * the round's waits apply.
+ * A socket whose fresh messages have spanned this long has worked: its close starts the names over
+ * at once, its family first. Any other close is a failure, and the round's waits apply.
  */
 export const STABLE_OPEN_MS = 5000;
+/**
+ * An open socket with no fresh message for this long is closed by the page. The host sends its
+ * report about once a second.
+ */
+export const LINK_SILENT_MS = 5000;
 
-/** The round of failures is kept until the socket has stayed open STABLE_OPEN_MS (linkClosed). */
+/** The round of failures and the order of names are kept until the socket has proved stable (linkClosed). */
 export function linkOpened(s: LinkState, now: number): LinkState {
-  return { ...s, phase: "open", until: null, preferred: s.family, since: now };
+  return { ...s, phase: "open", until: null, since: now, freshFrom: null, freshLast: null };
+}
+
+/** A fresh message on the open socket. */
+export function linkHeard(s: LinkState, now: number): LinkState {
+  if (s.phase !== "open") return s;
+  return { ...s, freshFrom: s.freshFrom ?? now, freshLast: now };
+}
+
+/** When the page closes the open socket for silence: LINK_SILENT_MS after its last fresh message, or after it opened. */
+export function linkSilentAt(s: LinkState): number | null {
+  if (s.phase !== "open") return null;
+  return (s.freshLast ?? s.since) + LINK_SILENT_MS;
+}
+
+function stable(s: LinkState): boolean {
+  return s.freshFrom !== null && s.freshLast !== null && s.freshLast - s.freshFrom >= STABLE_OPEN_MS;
 }
 
 /** The attempt failed, or did not open in time: the next name at once, or a wait after the last. */
@@ -341,10 +455,16 @@ export function linkRetry(s: LinkState, urls: LinkUrls, now: number): LinkState 
   return attemptAt(s, urls, 0, s.round, now);
 }
 
-/** An open socket closed: after STABLE_OPEN_MS open, the same family again at once; sooner, a failure. */
+/** An open socket closed (by the host, or by the page for silence): see the table above. */
 export function linkClosed(s: LinkState, urls: LinkUrls, now: number): LinkState {
-  if (now - s.since >= STABLE_OPEN_MS) return attemptAt(s, urls, 0, 0, now);
+  if (stable(s)) return attemptAt({ ...s, preferred: s.family }, urls, 0, 0, now);
   return linkFailed(s, urls, now);
+}
+
+/** One message from the socket: the model, and the link told when it was news. */
+export function pagesStep(st: { frames: FramesState; link: LinkState }, m: FrameMsg, now: number, roster: ReadonlySet<string> | null): { frames: FramesState; link: LinkState } {
+  const fresh = frameIsFresh(st.frames, m, roster);
+  return { frames: framesReduce(st.frames, m, now, roster), link: fresh ? linkHeard(st.link, now) : st.link };
 }
 
 /**

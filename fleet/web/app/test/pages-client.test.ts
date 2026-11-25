@@ -7,6 +7,7 @@ import type { Duplex } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocketServer } from "ws";
 import type { Renders } from "../../core/protocol.ts";
+import { IMAGE_FETCH_DEADLINE_MS, LINK_SILENT_MS } from "../../core/pages-frames.ts";
 import { PagesClient } from "../_wall/pages-client.ts";
 
 let server: http.Server | null = null;
@@ -152,12 +153,13 @@ describe("review fixes: the client", () => {
     expect(n).toBeGreaterThanOrEqual(2);
   });
 
-  it("a socket that goes silent is closed and opened again", async () => {
+  it("a socket that opens and stays silent is a failure: after LINK_SILENT_MS the other name, not the same one again", async () => {
     const h = await host();
-    client = new PagesClient({ silentMs: 300 });
+    client = new PagesClient();
     client.update(renders(h.port));
-    await until(() => h.upgrades() >= 2, 3000);
-  });
+    await until(() => client!.opens.length >= 2, LINK_SILENT_MS + 3000);
+    expect(client.opens.map((o) => o.family)).toEqual(["v6", "v4"]);
+  }, 20_000);
 
   it("one fetch a tile at a time: a slow first image cannot land over a newer one", async () => {
     (globalThis as { Image?: unknown }).Image = FakeImage;
@@ -191,7 +193,7 @@ describe("review fixes: the client", () => {
     await until(() => client!.getState().link.phase === "open");
   });
 
-  it("after stop nothing it started tells a listener or arms a timer", async () => {
+  it("stop() drops the image out: its handlers are off, and nothing reaches a listener", async () => {
     (globalThis as { Image?: unknown }).Image = FakeImage;
     const h = await host();
     client = new PagesClient();
@@ -203,9 +205,58 @@ describe("review fixes: the client", () => {
     let heard = 0;
     client.subscribe(() => heard++);
     client.stop();
-    FakeImage.made[0]!.onload!();
+    expect([FakeImage.made[0]!.onload, FakeImage.made[0]!.onerror]).toEqual([null, null]);
     await new Promise((r) => setTimeout(r, 250));
     expect(heard).toBe(0);
-    expect(FakeImage.made.length).toBe(1);
   });
+
+  it("after stop() then start() a tile fetches at once: the fetch from before is not waited for, and its answer is dropped", async () => {
+    (globalThis as { Image?: unknown }).Image = FakeImage;
+    const h = await host();
+    client = new PagesClient();
+    client.setWant(500, 0);
+    client.update(renders(h.port));
+    await until(() => h.sockets.length === 1 && client!.getState().link.phase === "open");
+    h.sockets[0]!.send(renderMsg({ seq: 1, sha256: SHA("a") }));
+    await until(() => FakeImage.made.length === 1);
+    const before = FakeImage.made[0]!.onload!;
+    client.stop();
+    client.start();
+    client.update(renders(h.port));
+    await until(() => h.sockets.length === 2 && client!.getState().link.phase === "open");
+    h.sockets[1]!.send(renderMsg({ seq: 2, at: 2, sha256: SHA("b") }));
+    await until(() => FakeImage.made.length === 2, 1000);
+    // a browser that still ran the old handler: its answer is not the pending fetch's
+    before();
+    expect(client.getState().images["fcvm/example.com"]!.loaded).toBeNull();
+    FakeImage.made[1]!.onload!();
+    await until(() => client!.getState().images["fcvm/example.com"]?.loaded === SHA("b"));
+  });
+
+  it("a fetch that never settles is given up at IMAGE_FETCH_DEADLINE_MS: one failure, and the tile fetches its newest image", async () => {
+    (globalThis as { Image?: unknown }).Image = FakeImage;
+    const h = await host();
+    client = new PagesClient();
+    client.setWant(500, 0);
+    client.update(renders(h.port));
+    await until(() => h.sockets.length === 1 && client!.getState().link.phase === "open");
+    h.sockets[0]!.send(renderMsg({ seq: 1, sha256: SHA("a") }));
+    await until(() => FakeImage.made.length === 1);
+    for (let i = 2; i < 12; i++) h.sockets[0]!.send(renderMsg({ seq: i, at: i, sha256: SHA(i % 2 ? "c" : "b") }));
+    await until(() => FakeImage.made.length === 2, IMAGE_FETCH_DEADLINE_MS + 2000);
+    expect(FakeImage.made[0]!.onload).toBeNull();
+    expect(FakeImage.made[1]!.src).toContain(SHA("c"));
+    expect(client.getState().images["fcvm/example.com"]!.failures).toBe(1);
+  }, 20_000);
+
+  it("update() after stop() does not connect", async () => {
+    const h = await host();
+    client = new PagesClient();
+    client.stop();
+    client.update(renders(h.port));
+    await new Promise((r) => setTimeout(r, 300));
+    expect(h.upgrades()).toBe(0);
+    expect(client.getState().link.phase).toBe("none");
+  });
+
 });

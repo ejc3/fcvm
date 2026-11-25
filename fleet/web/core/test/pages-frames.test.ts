@@ -6,6 +6,7 @@ import {
   imageDue,
   linkClosed,
   linkFailed,
+  linkHeard,
   linkInit,
   linkOpened,
   linkReach,
@@ -102,7 +103,7 @@ describe("the tile model", () => {
 });
 
 describe("an image is fetched when its hash changes, and no more often than the cap", () => {
-  const img = { want: SHA, shown: null, fetchedAt: null, loaded: null, failed: null, loadedSrc: null, failures: 0 };
+  const img = { want: SHA, shown: null, fetchedAt: null, loaded: null, failed: null, loadedSrc: null, failures: 0, pending: null };
   it("fetches a new hash at once the first time", () => {
     expect(imageDue(img, 1000, 1000)).toEqual({ sha: SHA, at: 1000 });
   });
@@ -146,6 +147,8 @@ describe("the socket: the IPv6 name, then the IPv4 one", () => {
     l = linkOpened(l, 150);
     expect(l).toMatchObject({ phase: "open", family: "v4" });
     expect(linkReach(l)).toBe("open");
+    // fresh messages for STABLE_OPEN_MS: it worked
+    l = linkHeard(linkHeard(l, 160), 160 + STABLE_OPEN_MS);
     l = linkClosed(l, both, 150 + STABLE_OPEN_MS);
     expect(l).toMatchObject({ phase: "connecting", family: "v4" });
     expect(linkReach(l)).toBe("connecting");
@@ -209,9 +212,10 @@ describe("review fixes: a socket that opens and closes at once waits like a fail
     l = linkFailed(l, both, l.since + 10);
     expect(l.phase).toBe("waiting");
     expect(l.until! - l.since).toBeGreaterThan(first);
-    // a socket that stayed open: the round starts over, the same family at once
+    // a socket whose fresh messages spanned STABLE_OPEN_MS: the round starts over, the same family at once
     l = linkOpened(linkRetry(l, both, l.until!), l.until! + 5);
-    l = linkClosed(l, both, l.since + STABLE_OPEN_MS);
+    l = linkHeard(linkHeard(l, l.since + 1), l.since + 1 + STABLE_OPEN_MS);
+    l = linkClosed(l, both, l.since + STABLE_OPEN_MS + 2);
     expect(l).toMatchObject({ phase: "connecting", round: 0 });
     expect(linkReach(l)).toBe("connecting");
   });

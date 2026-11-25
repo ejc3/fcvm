@@ -2606,19 +2606,25 @@ socket (`core/pages-frames.ts`: `hello`, `render`, `stats` from the host; `want`
 - **The socket.** The IPv6 name first, the IPv4 name (`frame_url_v4`) at once when it fails or has
   not opened in 5 s, then a wait (0.5 s doubling to 10 s) and both again. The family that opened is
   tried first after a close. A connection closed before the upgrade with no response (the host's
-  IPv4 front does that to a ninth connection from one source) is a failure like any other, and so
-  is a socket that closes within 5 s of opening: the round's waits apply, and the round starts over
-  only after a socket has stayed open 5 s. An open socket with no message for 5 s (the host sends
-  `stats` about once a second) is closed and opened again, and stats older than that are not
-  shown as live: the figures fall back to `/live`'s report with its age.
+  IPv4 front does that to a ninth connection from one source) is a failure like any other. So is
+  an open socket that closes, or that the page closes after 5 s with no fresh message, before its
+  fresh messages (a report newer than the one kept, a render that is not a repeat) have spanned
+  5 s: a host that accepts and says nothing new is tried like one that refuses. Only a socket that
+  delivered news for 5 s starts the round over. The whole table is a comment in
+  `core/pages-frames.ts` ("The socket's attempts") and `core/test/pages-lifecycles.test.ts` runs
+  each row with the production constants. A report no newer than the one kept (the host sends its
+  latest to every new connection) does not renew it, so a stalled host's report is not shown as
+  live: after 5 s the figures fall back to `/live`'s report with its age.
 - **What the host sends is bounded where it is read.** A render for a side or a page outside the
   coordinator's roster is dropped before it is kept or fetched; `skipped` is clamped to the marks a
-  tile keeps; curves, tiles, sides, setup entries and the hello's pages are capped in the parser
+  tile keeps; a render is a repeat only with the tile's last `seq` and `at` (a replaced host's
+  count starts over); curves, tiles, sides, setup entries and the hello's pages are capped in the parser
   (`MAX_PAGES`, `MAX_CURVE_POINTS`, `MAX_SETUP_ENTRIES` in `core/protocol.ts`).
 - **The images.** A tile's image is fetched only when its `render` carries a new `sha256`, at most
   once a second a tile (every 3 s on a screen 600 px wide or less, which also sends
-  `want` with 2000 ms a tile instead of 500), one fetch a tile at a time. It is loaded off screen
-  and drawn once it has loaded, so a tile never shows an empty frame. A failed fetch keeps the image the tile has and
+  `want` with 2000 ms a tile instead of 500), one fetch a tile at a time, each with a token and an
+  8 s deadline ("A tile's image fetch" in `core/pages-frames.ts`, tested row by row). It is loaded
+  off screen and drawn once it has loaded, so a tile never shows an empty frame. A failed fetch keeps the image the tile has and
   is tried again at the next turn under the cap.
 - **States.** Every tile has a state and a reason in the owner's words (`core/pages-text.ts`): no
   image yet ("Waiting for the first render" with a clock); the host's socket unreachable on both
