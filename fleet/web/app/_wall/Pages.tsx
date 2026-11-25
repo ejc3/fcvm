@@ -8,7 +8,7 @@
 // shares.
 
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent } from "react";
-import { pagesView, SITE, type HalfView, type MarkView, type PageTileView, type PagesView, type Pair } from "../../core/index.ts";
+import { pagesText, pagesView, SITE, type CurveSideView, type HalfView, type MarkView, type PageTileView, type PagesView, type Pair } from "../../core/index.ts";
 import { WallClient } from "./wall-client.ts";
 import { PagesClient } from "./pages-client.ts";
 import { VerifyCard } from "./Turnstile.tsx";
@@ -94,18 +94,11 @@ function Tile({ t }: { t: PageTileView }) {
       </div>
       <Strip marks={t.marks} side={t.side} />
       <div className="pg-count">
-        <span data-testid="pg-count" data-pt="">
-          {t.count}
-        </span>
-        {t.failed ? (
-          <span className="failed" data-pt="">
-            {t.failed}
+        {t.line.map((x, i) => (
+          <span key={i} className={i === 0 ? undefined : x === t.failed ? "failed" : undefined} data-testid={i === 0 ? "pg-count" : x === t.ms ? "pg-ms" : "pg-failed-count"} data-pt="">
+            {x}
           </span>
-        ) : t.ms ? (
-          <span data-testid="pg-ms" data-pt="">
-            {t.ms}
-          </span>
-        ) : null}
+        ))}
       </div>
     </article>
   );
@@ -170,17 +163,18 @@ function Values({ p, testid }: { p: Pair; testid: string }) {
   );
 }
 
-function Curve({ points, side }: { points: { in_flight: number; renders_per_s: number; render_ms: number }[]; side: string }) {
-  if (points.length < 2) return <svg className="pg-curve" viewBox="0 0 100 40" aria-hidden="true" />;
-  const maxX = Math.max(...points.map((p) => p.in_flight));
-  const maxR = Math.max(...points.map((p) => p.renders_per_s)) || 1;
-  const maxM = Math.max(...points.map((p) => p.render_ms)) || 1;
-  const x = (v: number) => 4 + (v / maxX) * 92;
-  const line = (f: (p: (typeof points)[number]) => number) => points.map((p) => `${x(p.in_flight).toFixed(1)},${(36 - f(p) * 32).toFixed(1)}`).join(" ");
+function Curve({ c, side }: { c: CurveSideView; side: string }) {
+  if (c.rate === null || c.time === null) {
+    return (
+      <p className="pg-curve waiting" data-side={side} data-pt="">
+        {c.waiting}
+      </p>
+    );
+  }
   return (
     <svg className="pg-curve" viewBox="0 0 100 40" preserveAspectRatio="none" aria-hidden="true" data-side={side}>
-      <polyline className="rate" points={line((p) => p.renders_per_s / maxR)} />
-      <polyline className="time" points={line((p) => p.render_ms / maxM)} />
+      <polyline className="rate" points={c.rate} />
+      <polyline className="time" points={c.time} />
     </svg>
   );
 }
@@ -277,8 +271,8 @@ function Centre({ v }: { v: PagesView }) {
       {c.curve ? (
         <figure className="pg-curves">
           <div className="pair">
-            <Curve points={c.curve.sides[0]} side="fcvm" />
-            <Curve points={c.curve.sides[1]} side="kitesurf" />
+            <Curve c={c.curve.sides[0]} side="fcvm" />
+            <Curve c={c.curve.sides[1]} side="kitesurf" />
           </div>
           <figcaption data-pt="">{c.curve.caption}</figcaption>
         </figure>
@@ -355,12 +349,20 @@ function Reference({ v }: { v: PagesView }) {
   return (
     <section className="pg-reference" data-testid="pg-reference" aria-labelledby="pg-reference-h">
       <h2 id="pg-reference-h" data-pt="">
-        {r.heading.before}
-        <a href={r.href} target="_blank" rel="noopener noreferrer">
-          {r.heading.link}
-        </a>
-        {r.heading.after}
+        {r.heading}
       </h2>
+      <p className="pg-not-live" data-testid="pg-not-live" data-pt="">
+        {r.notLive.before}
+        <a href={r.href} target="_blank" rel="noopener noreferrer">
+          {r.notLive.link}
+        </a>
+        {r.notLive.after}
+      </p>
+      {r.rows === null ? (
+        <p className="pg-no-run" data-testid="pg-no-run" data-pt="">
+          {r.none}
+        </p>
+      ) : (
       <table data-testid="pg-table">
         <caption>
           <span className="cap" data-pt="">
@@ -393,6 +395,7 @@ function Reference({ v }: { v: PagesView }) {
           ))}
         </tbody>
       </table>
+      )}
       <p className="pg-hosted" data-pt="">
         {r.line.before}
         <a href={r.href} target="_blank" rel="noopener noreferrer">
@@ -412,13 +415,16 @@ export function Pages({ coordUrl, directUrl }: { coordUrl: string; directUrl: st
   const fs = useSyncExternalStore(frames.subscribe, frames.getState, frames.getState);
   const [now, setNow] = useState(0);
   const [setup, setSetup] = useState<string | null>(null);
+  const [whatIs, setWhatIs] = useState(false);
   const phone = useMedia("(max-width: 600px)");
   const viewRef = useRef<PagesView | null>(null);
 
   useEffect(() => {
-    document.title = "One VM per page";
+    document.title = pagesText.TITLE;
   }, []);
   useEffect(() => {
+    // Strict Mode runs this effect, its cleanup and the effect again with the same clients: both start again.
+    frames.start();
     client.start();
     setNow(localNow());
     const id = setInterval(() => setNow(localNow()), TICK_MS);
@@ -472,7 +478,19 @@ export function Pages({ coordUrl, directUrl }: { coordUrl: string; directUrl: st
             <ModeSwitch current="pages" />
           </div>
         </div>
+        <button type="button" className="btn pg-what" aria-expanded={whatIs} aria-controls="pg-what-is" onClick={() => setWhatIs((x) => !x)} data-testid="pg-what" data-pt="">
+          {view.whatIs.label}
+        </button>
       </header>
+      {whatIs ? (
+        <section className="pg-what-is" id="pg-what-is" data-testid="pg-what-is" aria-label={view.whatIs.label}>
+          {view.whatIs.lines.map((l) => (
+            <p key={l} data-pt="">
+              {l}
+            </p>
+          ))}
+        </section>
+      ) : null}
       <p className="pages-landing">
         <span className="wide" data-pt="">
           {view.landing}

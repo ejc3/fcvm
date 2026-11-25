@@ -2,7 +2,10 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { framesInit, framesReduce, linkFailed, linkInit, linkOpened, linkStart, NO_IMAGE, parseFrameMsg, tileKey, type FramesState, type LinkState, type TileImage } from "../pages-frames.ts";
 import {
+  curveLines,
   FILLED_PERCENT,
+  referenceView,
+  PAGES_STATS_STALE_MS,
   SEARCH_HOLD_MS,
   IMAGE_CAP_MS,
   IMAGE_CAP_MS_PHONE,
@@ -416,9 +419,9 @@ describe("Setup and the recorded table", () => {
     const rows = referenceRows();
     const f = held.sides.fcvm;
     const k = held.sides.kitesurf;
-    expect(rows.map((r) => r.label)).toEqual(["Renders a second", "One of each page", "CPU per render, mean", "In flight", "Failed"]);
+    expect(rows!.map((r) => r.label)).toEqual(["Renders a second", "One of each page", "CPU per render, mean", "In flight", "Failed"]);
     const n = (x: number, d = 0) => x.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
-    expect(rows.map((r) => r.values)).toEqual([
+    expect(rows!.map((r) => r.values)).toEqual([
       [n(f.rendersPerS, 1), n(k.rendersPerS, 1)],
       [`${n(f.pageMeanMs)} ms`, `${n(k.pageMeanMs)} ms`],
       [`${n(f.cpuMsPerRender)} ms`, `${n(k.cpuMsPerRender)} ms`],
@@ -489,5 +492,93 @@ describe("the renders host is no host of the wall's", () => {
     const awake = (r: Renders | null) => fleetWith(r, { fleet: { ...fleet().fleet, hosts: [] } });
     expect(noneListedText(awake(renders({ draining: true })), "runs none", "phones")).toBe(noneListedText(awake(null), "runs none", "phones"));
     expect(noneListedText(awake(renders()), "runs none", "phones")).toBe("No GPU host is up yet. The phones start when one is.");
+  });
+});
+
+describe("review fixes: the view", () => {
+  it("stats older than PAGES_STATS_STALE_MS are not the socket's: the figures fall back to /live's report, with its age", () => {
+    const fresh = report();
+    fresh.sides["fcvm"] = side({ renders_per_s: 99 });
+    // the socket's last stats arrived PAGES_STATS_STALE_MS + 1 ago; /live's copy arrived 1 s ago
+    let f = framesInit();
+    f = framesReduce(f, parseFrameMsg(JSON.stringify(hello))!, T0);
+    f = framesReduce(f, parseFrameMsg(JSON.stringify({ type: "stats", at: T0 + HOST_AHEAD, report: fresh }))!, T0 - PAGES_STATS_STALE_MS - 1);
+    const v = pagesView(input({ frames: f }));
+    expect(v.centre.rate?.values[0]).toBe("23.0");
+    expect(v.centre.age).toBe("1 s ago");
+    const live = pagesView(input({ frames: framesReduce(f, parseFrameMsg(JSON.stringify({ type: "stats", at: T0 + HOST_AHEAD, report: fresh }))!, T0) }));
+    expect(live.centre.rate?.values[0]).toBe("99.0");
+    expect(live.centre.age).toBeNull();
+  });
+
+  it("a tile with failed renders shows its time and the failed count beside it", () => {
+    const r = report();
+    r.tiles = r.tiles.map((t) => (t.page === "example.com" && t.side === "fcvm" ? { ...t, failed: 2 } : t));
+    const t = tile(pagesView(input({ frames: framesWith(hello, { type: "stats", at: T0 + HOST_AHEAD, report: r }) })), "fcvm", "example.com");
+    expect(t.line).toEqual(["VM 40", "100 ms", "2 failed"]);
+  });
+
+  it("nothing blank: a side with under two levels says so on its curve; a roster with no pages says so", () => {
+    const r = report();
+    r.sides["fcvm"] = side({}, { curve: [{ in_flight: 1, renders_per_s: 1, render_ms: 1 }, { in_flight: 2, renders_per_s: 2, render_ms: 2 }] });
+    r.sides["kitesurf"] = side({}, { curve: [{ in_flight: 1, renders_per_s: 1, render_ms: 1 }] });
+    const c = pagesView(input({ frames: framesWith(hello, { type: "stats", at: T0 + HOST_AHEAD, report: r }) })).centre.curve!;
+    expect(c.sides[0].waiting).toBeNull();
+    expect(c.sides[0].rate).not.toBeNull();
+    expect(c.sides[1]).toMatchObject({ rate: null, waiting: T.NOT_IN_TEXT.curveWaiting });
+    const none = pagesView(input({ state: stateWith(fleetWith(renders({ pages: [] }))) }));
+    expect(none.halves).toEqual([]);
+    expect(none.empty).toBe(T.NOT_IN_TEXT.noPages);
+  });
+
+  it("curve lines: no NaN when every level is 0, and no spread of a long list", () => {
+    const zero = curveLines([{ in_flight: 0, renders_per_s: 0, render_ms: 0 }, { in_flight: 0, renders_per_s: 0, render_ms: 0 }])!;
+    expect(`${zero.rate} ${zero.time}`).not.toMatch(/NaN|Infinity/);
+    const long = Array.from({ length: 300_000 }, (_, i) => ({ in_flight: i, renders_per_s: i, render_ms: i }));
+    expect(() => curveLines(long)).not.toThrow();
+  });
+
+  it("What is this?: TEXT.md's lines, the CPUs from the data and the hold from the search's constant", () => {
+    const w = pagesView(input()).whatIs;
+    expect(w.label).toBe("What is this?");
+    expect(w.lines).toEqual([
+      `The ${PAGES.length} pages are the ones Cloudflare published Kitesurf figures for, captured once and replayed from this host. Each name links to the live site.`,
+      "Left: each render restores a Firecracker microVM from a snapshot of running, unmodified Chromium. The restore is inside every time shown.",
+      "Right: Kitesurf from Cloudflare's public repository, a release build on workerd, warmed before the first render. It is not Cloudflare's hosted Browser Run, whose isolate limits are not public.",
+      "Each side has the same 40 pinned CPUs and raises its renders in flight until they are full or render time spikes, then backs off. After a back-off a side holds for 5 minutes, then tries one more.",
+      "Text or a transform you add is put into the pages before they are rendered. Some transforms are applied on the left only: Kitesurf doesn't render them.",
+    ]);
+  });
+
+  it("under the wall: Recorded runs, the not-live line, and no table when the reference has no held row", () => {
+    const ref = pagesView(input()).reference;
+    expect(ref.heading).toBe("Recorded runs");
+    expect(T.linkedText(ref.notLive)).toBe("Not live. From the benchmark report.");
+    expect(ref.rows).not.toBeNull();
+    const empty = referenceView({ ...RENDERS_REFERENCE, regimes: {} });
+    expect(empty.rows).toBeNull();
+    expect(empty.none).toBe("No recorded run of this setup yet.");
+  });
+
+  it("a rate-limit refusal reads as the limit; other refusals say why", () => {
+    let s = stateWith(fleetWith(renders()));
+    s = reduce(s, { type: "intent-sent", intent: { type: "intent", id: "r1", name: "renders_transform", args: { name: "mirror" } }, at: T0 });
+    s = reduce(s, { type: "message", text: JSON.stringify({ type: "receipt", id: "r1", outcome: "refused", reason: "one change every 2 s", version: 1 }), at: T0 });
+    expect(pagesView(input({ state: s })).controls!.refused).toBe("One change every 2 s.");
+  });
+
+  it("the table's row labels TEXT.md does not give are listed apart, and the tab title is the mode's title", () => {
+    expect([T.NOT_IN_TEXT.oneOfEachPage, T.NOT_IN_TEXT.failedRow]).toEqual(["One of each page", "Failed"]);
+    expect([T.ROW_ONE_OF_EACH, T.ROW_FAILED]).toEqual([T.NOT_IN_TEXT.oneOfEachPage, T.NOT_IN_TEXT.failedRow]);
+    const page = readFileSync(new URL("../../app/page.tsx", import.meta.url), "utf8");
+    const comp = readFileSync(new URL("../../app/_wall/Pages.tsx", import.meta.url), "utf8");
+    expect(page).toMatch(/pages: pagesText\.TITLE/);
+    expect(comp).toMatch(/document\.title = pagesText\.TITLE/);
+  });
+
+  it("the hold the page adds to a back-off is the search's own default (renders_search.rs)", () => {
+    const src = readFileSync(new URL("../../../core/src/renders_search.rs", import.meta.url), "utf8");
+    const m = /impl Default for SearchParams[\s\S]*?hold_ms: ([\d_]+),/.exec(src);
+    expect(Number(m![1]!.replace(/_/g, ""))).toBe(SEARCH_HOLD_MS);
   });
 });

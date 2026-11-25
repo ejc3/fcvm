@@ -210,6 +210,13 @@ describe("the mock's faults", () => {
     r.fault({ reset: true });
   });
 
+  it("hang holds every handshake unanswered until reset", async () => {
+    r.fault({ hang: true });
+    expect((await collect(r.frameUrlV4(), 400)).opened).toBe(false);
+    r.fault({ reset: true });
+    expect((await collect(r.frameUrlV4(), 400)).opened).toBe(true);
+  });
+
   it("down refuses both names; absent takes the mode away", async () => {
     r.fault({ down: true });
     expect((await collect(r.frameUrlV4(), 300)).opened).toBe(false);

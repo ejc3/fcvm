@@ -101,7 +101,7 @@ test("a refused change says why", async ({ page }) => {
     window.__pages!.client.act("renders_transform", { name: "flip" });
     window.__pages!.client.act("renders_transform", { name: "skew" });
   });
-  await expect(page.getByTestId("pg-refused")).toHaveText("Not shown: one change every 2 s.");
+  await expect(page.getByTestId("pg-refused")).toHaveText("One change every 2 s.");
 });
 
 test("a host that cannot be reached: every tile and the centre say so, with the last numbers", async ({ page }) => {
@@ -118,15 +118,13 @@ test("a host that cannot be reached: every tile and the centre say so, with the 
   await expect(page.locator(`[data-testid="pg-tile"][data-status="${UNREACHABLE}"]`)).toHaveCount(0, { timeout: 30_000 });
 });
 
-test("a draining host (state.renders.draining) whose socket has gone: every tile says so", async ({ page }) => {
-  await admin("/mock/renders", { draining: true });
+test("a draining host (state.renders.draining): every tile says so while its socket is still trying, before any name has failed", async ({ page }) => {
+  // the host holds every handshake unanswered: the first name's attempt lasts its 5 s deadline
+  await admin("/mock/renders", { draining: true, hang: true });
   await openPages(page);
-  await expect(page.locator('[data-testid="pg-tile"] [data-testid="pg-img"]').first()).toBeVisible({ timeout: 20_000 });
-  expect((await mockRenders()) as unknown as { draining?: boolean }).toMatchObject({ draining: true });
-  // the host goes on serving while it drains: the tiles are live
-  await expect(page.locator(`[data-testid="pg-tile"][data-status="${UNREACHABLE}"]`)).toHaveCount(0);
-  await admin("/mock/renders", { down: true });
-  await expect(page.locator(`[data-testid="pg-tile"][data-status="${UNREACHABLE}"]`)).toHaveCount(await page.getByTestId("pg-tile").count(), { timeout: 10_000 });
+  await expect(page.locator(`[data-testid="pg-tile"][data-status="${UNREACHABLE}"]`)).toHaveCount(await page.getByTestId("pg-tile").count(), { timeout: 3000 });
+  expect(await page.evaluate(() => window.__pages!.frames.getState().link)).toMatchObject({ phase: "connecting", round: 0, family: "v6" });
+  await admin("/mock/renders", { reset: true });
 });
 
 test("with no IPv6 the IPv4 name is used", async ({ page }) => {
@@ -156,12 +154,13 @@ test("an image that does not load says so; a slow one waits with the clock", asy
 test("the recorded table: RENDERS_REFERENCE's held regime, and the one line under it", async ({ page }) => {
   await openPages(page);
   const ref = page.getByTestId("pg-reference");
-  await expect(ref.locator("h2")).toHaveText("Not live. From the benchmark report.");
-  await expect(ref.locator("h2 a")).toHaveAttribute("href", "https://ejc3.github.io/fcvm/shared-nothing-renders.html");
+  await expect(ref.locator("h2")).toHaveText("Recorded runs");
+  await expect(page.getByTestId("pg-not-live")).toHaveText("Not live. From the benchmark report.");
+  await expect(page.getByTestId("pg-not-live").locator("a")).toHaveAttribute("href", "https://ejc3.github.io/fcvm/shared-nothing-renders.html");
   await expect(ref.locator("caption .cap")).toHaveText("This setup, on the replay");
   await expect(page.getByTestId("pg-table-sub")).toHaveText(`${RENDERS_REFERENCE.campaign}, ${RENDERS_REFERENCE.date}, ${RENDERS_REFERENCE.instanceType}, kernel ${RENDERS_REFERENCE.kernel}; both sides running at their limit.`);
   const rows = await page.getByTestId("pg-table-row").evaluateAll((trs) => trs.map((tr) => [...tr.children].map((c) => c.textContent)));
-  expect(rows).toEqual(referenceRows().map((r) => [r.label, ...r.values]));
+  expect(rows).toEqual(referenceRows()!.map((r) => [r.label, ...r.values]));
   await expect(ref.locator(".pg-hosted")).toHaveText("Cloudflare's hosted Browser Run on the live sites: see the benchmark report.");
   await expect(ref.locator(".pg-hosted a")).toHaveText("benchmark report");
 });
@@ -172,6 +171,8 @@ test("every word on the page is one of the mode's", async ({ page }) => {
   await page.getByTestId("pg-setup-fcvm").click();
   await page.getByTestId("pg-setup-kitesurf").click();
   await expect(page.getByTestId("pg-setup-list-kitesurf")).toBeVisible();
+  await page.getByTestId("pg-what").click();
+  await expect(page.getByTestId("pg-what-is")).toBeVisible();
   const found = await page.evaluate(() => {
     const root = document.querySelector('[data-testid="pages"]')!;
     const pt = [...root.querySelectorAll("[data-pt]")].map((e) => (e.textContent ?? "").trim());

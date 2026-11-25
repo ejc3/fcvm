@@ -113,6 +113,16 @@ export const setupRecycled = (n: string) => `engines recycled at ${n} GiB`;
 export const setupInFlight = (n: string) => `${n} renders in flight`;
 export const setupPinned = (k: string) => `${k} pinned CPUs a side`;
 
+// ---- What is this? ---------------------------------------------------------------------------
+
+export const WHAT_IS = "What is this?";
+export const whatIs1 = (n: string) => `The ${n} pages are the ones Cloudflare published Kitesurf figures for, captured once and replayed from this host. Each name links to the live site.`;
+export const WHAT_IS_2 = "Left: each render restores a Firecracker microVM from a snapshot of running, unmodified Chromium. The restore is inside every time shown.";
+export const WHAT_IS_3 = "Right: Kitesurf from Cloudflare's public repository, a release build on workerd, warmed before the first render. It is not Cloudflare's hosted Browser Run, whose isolate limits are not public.";
+export const whatIs4 = (k: string, m: string) =>
+  `Each side has the same ${k} pinned CPUs and raises its renders in flight until they are full or render time spikes, then backs off. After a back-off a side holds for ${m} minutes, then tries one more.`;
+export const WHAT_IS_OVERLAY = "Text or a transform you add is put into the pages before they are rendered. Some transforms are applied on the left only: Kitesurf doesn't render them.";
+
 // ---- under the wall ----------------------------------------------------------------------------
 
 export const REPORT_URL = "https://ejc3.github.io/fcvm/shared-nothing-renders.html";
@@ -122,23 +132,13 @@ export interface Linked {
   link: string;
   after: string;
 }
+export const RECORDED_RUNS = "Recorded runs";
 export const NOT_LIVE: Linked = { before: "Not live. From the ", link: "benchmark report", after: "." };
 export const TABLE_CAPTION = "This setup, on the replay";
 export const tableSub = (campaign: string, date: string, instance: string, kernel: string) => `${campaign}, ${date}, ${instance}, kernel ${kernel}; both sides running at their limit.`;
+export const NO_RECORDED_RUN = "No recorded run of this setup yet.";
 export const HOSTED_LINE: Linked = { before: "Cloudflare's hosted Browser Run on the live sites: see the ", link: "benchmark report", after: "." };
 export const linkedText = (l: Linked) => `${l.before}${l.link}${l.after}`;
-
-/**
- * The table's row labels. TEXT.md names the table's columns and caption but not its rows; these
- * are its centre's labels for the same figures, and, for the one the centre does not show (the
- * mean over the pages of each page's median), "One of each page" from the council's synthesis.
- */
-export const ROW_RATE = RENDERS_A_SECOND;
-export const ROW_ONE_OF_EACH = "One of each page";
-export const ROW_CPU = CPU_PER_RENDER;
-export const ROW_IN_FLIGHT = IN_FLIGHT;
-export const ROW_FAILED = "Failed";
-export const ofCount = (a: string, b: string) => `${a} of ${b}`;
 
 // ---- strings TEXT.md does not give ---------------------------------------------------------------
 
@@ -156,18 +156,44 @@ export const NOT_IN_TEXT = {
   /** The coordinator's socket, as every other mode says it. */
   connecting: "Connecting to the fleet.",
   cannotReachFleet: "Cannot reach the fleet yet. Trying again.",
+  /** The recorded table's rows TEXT.md does not name: the mean of the pages' medians, and the failures. */
+  oneOfEachPage: "One of each page",
+  failedRow: "Failed",
+  /** A side's curve before its search has measured two levels. */
+  curveWaiting: "Waiting for two levels to be measured.",
+  /** A host that runs the mode and lists no pages yet. */
+  noPages: "Waiting for the host's list of pages.",
 } as const;
+
+/** The table's row labels: the centre's labels for the same figures, and two TEXT.md does not give. */
+export const ROW_RATE = RENDERS_A_SECOND;
+export const ROW_ONE_OF_EACH = NOT_IN_TEXT.oneOfEachPage;
+export const ROW_CPU = CPU_PER_RENDER;
+export const ROW_IN_FLIGHT = IN_FLIGHT;
+export const ROW_FAILED = NOT_IN_TEXT.failedRow;
+export const ofCount = (a: string, b: string) => `${a} of ${b}`;
 
 // ---- matching ------------------------------------------------------------------------------------
 
-const VALUE = "[^\\s]+(?: [^\\s]+)*";
+/**
+ * What a template's argument may be: a number (digits, grouping commas, a decimal part), one word
+ * with no space (a page id, a commit, a kernel), a transform's button label, or any text (the host's
+ * reason, a page size). Numeric arguments are numbers only, so a sentence a template does not give
+ * fails the check.
+ */
+const KINDS = {
+  n: "\\d[\\d,]*(?:\\.\\d+)?",
+  w: "\\S+",
+  l: `(?:${Object.values(TRANSFORM_LABELS).join("|")})`,
+  t: "[^\\s]+(?: [^\\s]+)*",
+} as const;
+type Kind = keyof typeof KINDS;
 const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-/** A template as a pattern: each argument any non-empty text. */
-function pattern(fn: (...a: string[]) => string, arity: number): RegExp {
-  const marks = Array.from({ length: arity }, (_, i) => `\u0000${i}\u0000`);
-  const filled = fn(...marks);
-  let out = esc(filled);
-  for (const m of marks) out = out.replace(esc(m), `(${VALUE})`);
+/** A template as a pattern, each argument of its kind. */
+function pattern(fn: (...a: string[]) => string, kinds: Kind[]): RegExp {
+  const marks = kinds.map((_, i) => `\u0000${i}\u0000`);
+  let out = esc(fn(...marks));
+  kinds.forEach((k, i) => (out = out.replace(esc(marks[i]!), `(${KINDS[k]})`)));
   return new RegExp(`^${out}$`);
 }
 
@@ -198,72 +224,82 @@ const LITERALS: string[] = [
   GROUP_CHROMIUM,
   ...Object.values(TRANSFORM_LABELS),
   SETUP_RELEASE,
+  WHAT_IS,
+  WHAT_IS_2,
+  WHAT_IS_3,
+  WHAT_IS_OVERLAY,
+  RECORDED_RUNS,
   linkedText(NOT_LIVE),
   NOT_LIVE.link,
   TABLE_CAPTION,
+  NO_RECORDED_RUN,
   linkedText(HOSTED_LINE),
-  ROW_ONE_OF_EACH,
-  ROW_FAILED,
+  NOT_IN_TEXT.oneOfEachPage,
+  NOT_IN_TEXT.failedRow,
   NOT_IN_TEXT.justNow,
   NOT_IN_TEXT.noHost,
   NOT_IN_TEXT.connecting,
   NOT_IN_TEXT.cannotReachFleet,
+  NOT_IN_TEXT.curveWaiting,
+  NOT_IN_TEXT.noPages,
 ];
 
 const TEMPLATES: RegExp[] = [
-  pattern(fcvmHeader, 1),
-  pattern(notApplied, 1),
-  pattern(tileName, 1),
-  pattern(tileAria, 1),
-  pattern(rate, 1),
-  pattern(every, 1),
-  pattern(vmCount, 1),
-  pattern(renderCount, 1),
-  pattern(msText, 1),
-  pattern(failedCount, 1),
-  pattern(stoppedFor, 1),
-  pattern(unsupported, 1),
-  pattern(live, 1),
-  pattern(ofPages, 1),
-  pattern(limitFound, 1),
-  pattern(holdingAt, 1),
-  pattern(backedOffTime, 2),
-  pattern(backedOffCpus, 1),
-  pattern(holdLine, 3),
-  pattern(microVms, 1),
-  pattern(engines, 1),
-  pattern(failedLine, 4),
-  pattern(legendFilled, 1),
-  pattern(notShown, 1),
-  pattern(oneChangeEvery, 1),
-  pattern(setupVcpu, 1),
-  pattern(setupMem, 1),
-  pattern(setupPageSize, 1),
-  pattern(setupOneSnapshot, 1),
-  pattern(setupKernel, 1),
-  pattern(setupFcvm, 1),
-  pattern(setupCommit, 1),
-  pattern(setupWorkerd, 1),
+  pattern(fcvmHeader, ["n"]),
+  pattern(notApplied, ["l"]),
+  pattern(tileName, ["w"]),
+  pattern(tileAria, ["w"]),
+  pattern(rate, ["n"]),
+  pattern(every, ["n"]),
+  pattern(vmCount, ["n"]),
+  pattern(renderCount, ["n"]),
+  pattern(msText, ["n"]),
+  pattern(failedCount, ["n"]),
+  pattern(stoppedFor, ["n"]),
+  pattern(unsupported, ["t"]),
+  pattern(live, ["n"]),
+  pattern(ofPages, ["n"]),
+  pattern(limitFound, ["n"]),
+  pattern(holdingAt, ["n"]),
+  pattern(backedOffTime, ["n", "n"]),
+  pattern(backedOffCpus, ["n"]),
+  pattern(holdLine, ["n", "n", "n"]),
+  pattern(microVms, ["n"]),
+  pattern(engines, ["n"]),
+  pattern(failedLine, ["n", "n", "n", "n"]),
+  pattern(legendFilled, ["n"]),
+  pattern(notShown, ["t"]),
+  pattern(oneChangeEvery, ["n"]),
+  pattern(setupVcpu, ["n"]),
+  pattern(setupMem, ["n"]),
+  pattern(setupPageSize, ["t"]),
+  pattern(setupOneSnapshot, ["n"]),
+  pattern(setupKernel, ["w"]),
+  pattern(setupFcvm, ["w"]),
+  pattern(setupCommit, ["w"]),
+  pattern(setupWorkerd, ["w"]),
   /^\d[\d,]* engines?$/,
-  pattern(setupReplay, 1),
-  pattern(setupWarmed, 1),
-  pattern(setupRecycled, 1),
-  pattern(setupInFlight, 1),
-  pattern(setupPinned, 1),
-  pattern(tableSub, 4),
-  pattern(ofCount, 2),
-  pattern(NOT_IN_TEXT.ago, 1),
+  pattern(setupReplay, ["w"]),
+  pattern(setupWarmed, ["n"]),
+  pattern(setupRecycled, ["n"]),
+  pattern(setupInFlight, ["n"]),
+  pattern(setupPinned, ["n"]),
+  pattern(whatIs1, ["n"]),
+  pattern(whatIs4, ["n", "n"]),
+  pattern(tableSub, ["w", "w", "w", "w"]),
+  pattern(ofCount, ["n", "n"]),
+  /^\d+ (?:s|min|h) ago$/,
   // The band: its text, its transform, or both, then the time left.
-  /^On every page: (?:".+" · )?(?:[A-Z][a-z]+ · )?\d+ s left$/,
+  new RegExp(`^On every page: (?:".+" · )?(?:${KINDS.l} · )?\\d+ s left$`),
 ];
 
-/** A bare value the page shows beside a label: a number with or without a unit, a clock, a count. */
+/** A bare value the page shows beside a label: a number with or without a unit, a clock. */
 const BARE_VALUE = /^(?:\d[\d,]*(?:\.\d+)?(?: (?:ms|s))?|\d+:\d\d)$/;
 
 /**
- * Whether `s` (trimmed) is one of the mode's strings: a literal, a template filled in, or a bare
- * value. Data the page shows as it came (a page's id, the host's reason, an instance type in the
- * Setup list) is checked by its caller, not here.
+ * Whether `s` (trimmed) is one of the mode's strings: a literal, a template filled in with
+ * arguments of their kinds, or a bare value. Data the page shows as it came (an instance type in
+ * the Setup list, the host's withheld reason) is checked by its caller, not here.
  */
 export function isPageText(s: string): boolean {
   const t = s.trim();

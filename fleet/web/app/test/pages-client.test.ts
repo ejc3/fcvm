@@ -82,3 +82,130 @@ describe("the page's frame socket", () => {
     wss.close();
   });
 });
+
+/** A stand-in for the browser's Image in Node: each load is finished by the test. */
+class FakeImage {
+  static made: FakeImage[] = [];
+  onload: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  decoding = "";
+  src = "";
+  constructor() {
+    FakeImage.made.push(this);
+  }
+}
+
+const SHA = (c: string) => c.repeat(64);
+const hello = { type: "hello", v: 1, pages: [{ id: "example.com", url: "https://example.com/" }], sides: ["fcvm", "kitesurf"], shot: "/shot/{side}/{page}/{sha256}.jpg" };
+const renderMsg = (over: Record<string, unknown>) => JSON.stringify({ type: "render", side: "fcvm", page: "example.com", seq: 1, at: 1, ms: 100, ok: true, sha256: SHA("a"), bytes: 1, level: 1, skipped: 0, ...over });
+
+/** A host that upgrades and lets the test send; returns the open sockets. */
+async function host(): Promise<{ port: number; sockets: import("ws").WebSocket[]; upgrades: () => number }> {
+  const wss = new WebSocketServer({ noServer: true });
+  const sockets: import("ws").WebSocket[] = [];
+  let n = 0;
+  const port = await listen((socket, req, head) => {
+    n++;
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      sockets.push(ws);
+      ws.send(JSON.stringify(hello));
+    });
+  });
+  return { port, sockets, upgrades: () => n };
+}
+
+describe("review fixes: the client", () => {
+  const realImage = (globalThis as { Image?: unknown }).Image;
+  afterEach(() => {
+    (globalThis as { Image?: unknown }).Image = realImage;
+    FakeImage.made = [];
+  });
+
+  it("renders for pages outside the roster add no image and start no fetch", async () => {
+    (globalThis as { Image?: unknown }).Image = FakeImage;
+    const h = await host();
+    client = new PagesClient();
+    client.update(renders(h.port));
+    await until(() => h.sockets.length === 1 && client!.getState().link.phase === "open");
+    for (let i = 0; i < 10_000; i++) h.sockets[0]!.send(renderMsg({ page: `made-up-${i}`, seq: i }));
+    h.sockets[0]!.send(renderMsg({ side: "other", seq: 10_001 }));
+    h.sockets[0]!.send(renderMsg({ seq: 10_002 }));
+    await until(() => FakeImage.made.length === 1);
+    await new Promise((r) => setTimeout(r, 200));
+    expect(FakeImage.made.length).toBe(1);
+    expect(Object.keys(client.getState().frames.tiles)).toEqual(["fcvm/example.com"]);
+    expect(Object.keys(client.getState().images)).toEqual(["fcvm/example.com"]);
+  });
+
+  it("a host that upgrades and closes at once is not retried in a tight loop", async () => {
+    let n = 0;
+    const wss = new WebSocketServer({ noServer: true });
+    const port = await listen((socket, req, head) => {
+      n++;
+      wss.handleUpgrade(req, socket, head, (ws) => ws.close());
+    });
+    client = new PagesClient();
+    client.update(renders(port));
+    await new Promise((r) => setTimeout(r, 3000));
+    // 0.5 s then 1 s then 2 s between rounds of two names: at most three rounds in 3 s
+    expect(n).toBeLessThanOrEqual(6);
+    expect(n).toBeGreaterThanOrEqual(2);
+  });
+
+  it("a socket that goes silent is closed and opened again", async () => {
+    const h = await host();
+    client = new PagesClient({ silentMs: 300 });
+    client.update(renders(h.port));
+    await until(() => h.upgrades() >= 2, 3000);
+  });
+
+  it("one fetch a tile at a time: a slow first image cannot land over a newer one", async () => {
+    (globalThis as { Image?: unknown }).Image = FakeImage;
+    const h = await host();
+    client = new PagesClient();
+    client.setWant(500, 0);
+    client.update(renders(h.port));
+    await until(() => h.sockets.length === 1 && client!.getState().link.phase === "open");
+    h.sockets[0]!.send(renderMsg({ seq: 1, sha256: SHA("a") }));
+    await until(() => FakeImage.made.length === 1);
+    h.sockets[0]!.send(renderMsg({ seq: 2, sha256: SHA("b") }));
+    await new Promise((r) => setTimeout(r, 100));
+    // B waits for A: no second fetch while A is on its way
+    expect(FakeImage.made.length).toBe(1);
+    FakeImage.made[0]!.onload!();
+    await until(() => FakeImage.made.length === 2);
+    expect(FakeImage.made[1]!.src).toContain(SHA("b"));
+    FakeImage.made[1]!.onload!();
+    await until(() => client!.getState().images["fcvm/example.com"]?.loaded === SHA("b"));
+    expect(client.getState().images["fcvm/example.com"]!.failures).toBe(0);
+  });
+
+  it("stop, then start again (React's effect, cleanup, effect): it connects", async () => {
+    const h = await host();
+    client = new PagesClient();
+    client.start();
+    client.update(renders(h.port));
+    client.stop();
+    client.start();
+    client.update(renders(h.port));
+    await until(() => client!.getState().link.phase === "open");
+  });
+
+  it("after stop nothing it started tells a listener or arms a timer", async () => {
+    (globalThis as { Image?: unknown }).Image = FakeImage;
+    const h = await host();
+    client = new PagesClient();
+    client.setWant(500, 0);
+    client.update(renders(h.port));
+    await until(() => h.sockets.length === 1 && client!.getState().link.phase === "open");
+    h.sockets[0]!.send(renderMsg({ seq: 1 }));
+    await until(() => FakeImage.made.length === 1);
+    let heard = 0;
+    client.subscribe(() => heard++);
+    client.stop();
+    FakeImage.made[0]!.onload!();
+    await new Promise((r) => setTimeout(r, 250));
+    expect(heard).toBe(0);
+    expect(FakeImage.made.length).toBe(1);
+  });
+});

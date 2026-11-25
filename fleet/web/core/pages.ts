@@ -21,6 +21,11 @@ export const FILLED_PERCENT = 10;
  * side backed off, not when its hold ends, so the page adds this to `backed_off.at`.
  */
 export const SEARCH_HOLD_MS = 300_000;
+/**
+ * The socket's `stats` come about once a second; older than this, the page treats the socket as
+ * silent (the client also closes it) and shows /live's report, with its age.
+ */
+export const PAGES_STATS_STALE_MS = 5000;
 /** The strip's window: one time scale on every tile. */
 export const STRIP_WINDOW_MS = 10_000;
 /** Lanes the strip stacks renders in flight in. */
@@ -80,6 +85,8 @@ export interface PageTileView {
   count: string;
   ms: string | null;
   failed: string | null;
+  /** The count line as drawn: the count, the last render's time, and the failed count beside it. */
+  line: string[];
   /** What is happening, when the tile does not show a live image. */
   status: string | null;
   clock: string | null;
@@ -128,7 +135,7 @@ export interface CentreView {
   cpu: Pair | null;
   around: [string | null, string | null];
   failed: string | null;
-  curve: { caption: string; sides: [{ in_flight: number; renders_per_s: number; render_ms: number }[], { in_flight: number; renders_per_s: number; render_ms: number }[]] } | null;
+  curve: { caption: string; sides: [CurveSideView, CurveSideView] } | null;
   legend: string[];
 }
 
@@ -152,14 +159,30 @@ export interface ControlsView {
   refused: string | null;
 }
 
+export interface CurveSideView {
+  /** SVG polyline points on a 100 x 40 box: renders a second, and render time; null under two levels. */
+  rate: string | null;
+  time: string | null;
+  /** What the side's curve waits for, while it has under two levels. */
+  waiting: string | null;
+}
+
 export interface ReferenceView {
-  heading: T.Linked;
+  heading: string;
+  notLive: T.Linked;
   href: string;
   caption: string;
   sub: string;
   columns: [string, string];
-  rows: Pair[];
+  /** The held regime's rows; null when the reference has none, and `none` says so. */
+  rows: Pair[] | null;
+  none: string | null;
   line: T.Linked;
+}
+
+export interface WhatIsView {
+  label: string;
+  lines: string[];
 }
 
 export interface PagesView {
@@ -175,6 +198,7 @@ export interface PagesView {
   overlay: string | null;
   controls: ControlsView | null;
   reference: ReferenceView;
+  whatIs: WhatIsView;
   sleep: SleepView | null;
   verify: ReturnType<typeof verifyView>;
   want: number;
@@ -183,10 +207,29 @@ export interface PagesView {
 
 // ---- the recorded table ------------------------------------------------------------------
 
-/** The table under the wall: `RENDERS_REFERENCE.regimes.held`, both sides at their limit. */
-export function referenceRows(): Pair[] {
-  const f = RENDERS_REFERENCE.regimes.held.sides.fcvm;
-  const k = RENDERS_REFERENCE.regimes.held.sides.kitesurf;
+interface ReferenceSide {
+  rendersPerS: number;
+  pageMeanMs: number;
+  cpuMsPerRender: number;
+  inFlight: number;
+  failed: number;
+  renders: number;
+}
+/** The generated reference as the page reads it (core/renders-reference.gen.ts). */
+export interface Reference {
+  campaign: string;
+  date: string;
+  instanceType: string;
+  kernel: string;
+  regimes: { held?: { sides: { fcvm: ReferenceSide; kitesurf: ReferenceSide } } } & Record<string, unknown>;
+}
+
+/** The table under the wall: the reference's `held` regime, both sides at their limit; null without one. */
+export function referenceRows(ref: Reference = RENDERS_REFERENCE): Pair[] | null {
+  const held = ref.regimes.held;
+  if (!held) return null;
+  const f = held.sides.fcvm;
+  const k = held.sides.kitesurf;
   return [
     { label: T.ROW_RATE, values: [n1(f.rendersPerS), n1(k.rendersPerS)] },
     { label: T.ROW_ONE_OF_EACH, values: [T.msText(n0(f.pageMeanMs)), T.msText(n0(k.pageMeanMs))] },
@@ -196,16 +239,48 @@ export function referenceRows(): Pair[] {
   ];
 }
 
-function referenceView(): ReferenceView {
+export function referenceView(ref: Reference = RENDERS_REFERENCE): ReferenceView {
+  const rows = referenceRows(ref);
   return {
-    heading: T.NOT_LIVE,
+    heading: T.RECORDED_RUNS,
+    notLive: T.NOT_LIVE,
     href: T.REPORT_URL,
     caption: T.TABLE_CAPTION,
-    sub: T.tableSub(RENDERS_REFERENCE.campaign, RENDERS_REFERENCE.date, RENDERS_REFERENCE.instanceType, RENDERS_REFERENCE.kernel),
+    sub: T.tableSub(ref.campaign, ref.date, ref.instanceType, ref.kernel),
     columns: [T.SIDE_NAMES.fcvm, T.SIDE_NAMES.kitesurf],
-    rows: referenceRows(),
+    rows,
+    none: rows === null ? T.NO_RECORDED_RUN : null,
     line: T.HOSTED_LINE,
   };
+}
+
+/**
+ * A side's curve as SVG polyline points on a 100 x 40 box: renders a second and render time,
+ * each scaled to its own largest value. Maxima by a loop (a spread of a long list throws), and a
+ * scale of at least 1, so levels or values that are all 0 give no NaN.
+ */
+export function curveLines(points: readonly { in_flight: number; renders_per_s: number; render_ms: number }[]): { rate: string; time: string } | null {
+  if (points.length < 2) return null;
+  let maxX = 0;
+  let maxR = 0;
+  let maxM = 0;
+  for (const p of points) {
+    if (p.in_flight > maxX) maxX = p.in_flight;
+    if (p.renders_per_s > maxR) maxR = p.renders_per_s;
+    if (p.render_ms > maxM) maxM = p.render_ms;
+  }
+  const sx = maxX > 0 ? maxX : 1;
+  const sr = maxR > 0 ? maxR : 1;
+  const sm = maxM > 0 ? maxM : 1;
+  const x = (v: number) => (4 + (Math.max(0, v) / sx) * 92).toFixed(1);
+  const y = (v: number) => (36 - (Math.max(0, v)) * 32).toFixed(1);
+  const line = (f: (p: (typeof points)[number]) => number) => points.map((p) => `${x(p.in_flight)},${y(f(p))}`).join(" ");
+  return { rate: line((p) => p.renders_per_s / sr), time: line((p) => p.render_ms / sm) };
+}
+
+function curveSide(points: readonly { in_flight: number; renders_per_s: number; render_ms: number }[]): CurveSideView {
+  const c = curveLines(points);
+  return c === null ? { rate: null, time: null, waiting: T.NOT_IN_TEXT.curveWaiting } : { ...c, waiting: null };
 }
 
 // ---- pieces -------------------------------------------------------------------------------
@@ -348,7 +423,9 @@ function controlsOf(s: ClientState, r: Renders, srvNow: number, overlayOn: boole
   for (let i = s.notices.length - 1; i >= 0; i--) {
     const n = s.notices[i]!;
     if (n.kind === "refused" && n.intent.startsWith("renders_")) {
-      refused = T.notShown(n.reason ?? "refused");
+      // The rate limit reads as the limit; any other refusal says why the change was not shown.
+      const limit = /^one change every (\d+) s$/.exec(n.reason ?? "");
+      refused = limit ? T.oneChangeEvery(limit[1]!) : T.notShown(n.reason ?? "refused");
       break;
     }
   }
@@ -374,7 +451,8 @@ export function pagesView(inp: PagesInput): PagesView {
   const current = st?.renders ?? null;
   const r = current ?? inp.lastRenders;
   const reach = linkReach(inp.link);
-  const fromSocket = reach === "open" && inp.frames.stats !== null && current !== null;
+  const statsFresh = inp.frames.statsAt !== null && inp.now - inp.frames.statsAt <= PAGES_STATS_STALE_MS;
+  const fromSocket = reach === "open" && inp.frames.stats !== null && statsFresh && current !== null;
   const report = fromSocket ? inp.frames.stats : (r?.report ?? null);
   // How old the numbers are when they are not the socket's: the coordinator's copy's age.
   const reportAge = !fromSocket && r !== null && r.report_at !== null ? Math.max(0, srvNow - r.report_at) : null;
@@ -391,7 +469,15 @@ export function pagesView(inp: PagesInput): PagesView {
   const sooner = soonerBy(report, pages.map((p) => p.id));
 
   const empty =
-    st === null ? (s.connection === "closed" ? T.NOT_IN_TEXT.cannotReachFleet : T.NOT_IN_TEXT.connecting) : r === null ? T.NOT_IN_TEXT.noHost : null;
+    st === null
+      ? s.connection === "closed"
+        ? T.NOT_IN_TEXT.cannotReachFleet
+        : T.NOT_IN_TEXT.connecting
+      : r === null
+        ? T.NOT_IN_TEXT.noHost
+        : r.pages.length === 0
+          ? T.NOT_IN_TEXT.noPages
+          : null;
 
   const tileOf = (side: Side, page: { id: string; url: string }): PageTileView => {
     const key = tileKey(side, page.id);
@@ -414,6 +500,9 @@ export function pagesView(inp: PagesInput): PagesView {
       tileClock = clock(inp.now - inp.link.since);
     }
     const done = rt?.done ?? 0;
+    const count = side === "fcvm" ? T.vmCount(n0(done)) : T.renderCount(n0(done));
+    const ms = lastMs !== null ? T.msText(n0(lastMs)) : null;
+    const failed = rt && rt.failed > 0 ? T.failedCount(n0(rt.failed)) : null;
     return {
       key,
       side,
@@ -423,9 +512,10 @@ export function pagesView(inp: PagesInput): PagesView {
       aria: T.tileAria(page.id),
       meter: rt ? meterOf(rt.renders_per_s) : null,
       filled: !chromiumOnly && sooner.get(page.id) === side,
-      count: side === "fcvm" ? T.vmCount(n0(done)) : T.renderCount(n0(done)),
-      ms: lastMs !== null ? T.msText(n0(lastMs)) : null,
-      failed: rt && rt.failed > 0 ? T.failedCount(n0(rt.failed)) : null,
+      count,
+      ms,
+      failed,
+      line: [count, ...(ms !== null ? [ms] : []), ...(failed !== null ? [failed] : [])],
       status,
       clock: tileClock,
       age: status !== null && reportAge !== null && rt ? ago(reportAge) : null,
@@ -436,7 +526,7 @@ export function pagesView(inp: PagesInput): PagesView {
   };
 
   const sides = report?.sides ?? {};
-  const halves: HalfView[] = r === null
+  const halves: HalfView[] = r === null || r.pages.length === 0
     ? []
     : SIDES.map((side) => {
         const sd = sides[side];
@@ -465,7 +555,8 @@ export function pagesView(inp: PagesInput): PagesView {
   const centre: CentreView = {
     live: r !== null && report !== null ? T.live(n0(r.cpus)) : null,
     status: r === null ? null : cut ? T.UNREACHABLE : report === null ? T.WAITING : null,
-    age: cut && reportAge !== null && report !== null ? ago(reportAge) : null,
+    // the figures are /live's copy whenever they are not the socket's: say how old
+    age: reportAge !== null && report !== null ? ago(reportAge) : null,
     withheld: report?.withheld ? { text: report.withheld, data: true } : null,
     inFlight: f && k ? { label: T.IN_FLIGHT, values: [n0(f.search.in_flight), n0(k.search.in_flight)], limits: pair((x) => (x.search.limit !== null ? T.limitFound(n0(x.search.limit)) : null)) } : null,
     states: [stateLine(f, hostNow), stateLine(k, hostNow)],
@@ -475,7 +566,7 @@ export function pagesView(inp: PagesInput): PagesView {
     cpu: chromiumOnly ? null : both(T.CPU_PER_RENDER, (x) => (x.cpu_ms_per_render !== null ? T.msText(n0(x.cpu_ms_per_render)) : null)),
     around: [f ? T.microVms(n0(f.done + f.failed)) : null, k && k.engines !== null ? T.engines(n0(k.engines)) : null],
     failed: f && k ? T.failedLine(...failedTotal(f), ...failedTotal(k)) : null,
-    curve: f && k && (f.search.curve.length > 1 || k.search.curve.length > 1) ? { caption: T.CURVE_CAPTION, sides: [f.search.curve, k.search.curve] } : null,
+    curve: f && k ? { caption: T.CURVE_CAPTION, sides: [curveSide(f.search.curve), curveSide(k.search.curve)] } : null,
     legend: [T.legendFilled(String(FILLED_PERCENT)), T.LEGEND_STRIP],
   };
 
@@ -492,6 +583,16 @@ export function pagesView(inp: PagesInput): PagesView {
     overlay: overlay !== null && (overlay.text !== null || overlay.transform !== null) ? T.band(overlay.text, label(overlay.transform), n0(Math.ceil((overlay.until - srvNow) / 1000))) : null,
     controls: current !== null ? controlsOf(s, current, srvNow, overlay !== null, overlay?.transform ?? null) : null,
     reference: referenceView(),
+    whatIs: {
+      label: T.WHAT_IS,
+      lines: [
+        ...(pages.length > 0 ? [T.whatIs1(n0(pages.length))] : []),
+        T.WHAT_IS_2,
+        T.WHAT_IS_3,
+        ...(r !== null ? [T.whatIs4(n0(r.cpus), n0(SEARCH_HOLD_MS / 60_000))] : []),
+        T.WHAT_IS_OVERLAY,
+      ],
+    },
     sleep,
     verify: verifyView(s),
     want: inp.phone ? WANT_MS_PHONE : WANT_MS,

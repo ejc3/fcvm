@@ -24,6 +24,8 @@
 .pages-top { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 12px 24px; padding: 14px 0 8px; }
 .pages-page .brand h1 { font-size: 24px; }
 .pages-switch { max-width: 100%; }
+.pg-what { align-self: flex-start; }
+.pg-what-is { max-width: 80ch; margin: 0 0 14px; padding: 12px 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); display: flex; flex-direction: column; gap: 8px; font-size: 15px; }
 .pages-landing { max-width: 110ch; font-size: 15px; color: var(--muted); margin-bottom: 12px; }
 .pages-landing .narrow { display: none; }
 .pages-sleep { margin-bottom: 12px; }
@@ -110,13 +112,16 @@
 .pg-curve[data-side="fcvm"] polyline.rate { stroke: var(--fcvm); }
 .pg-curve[data-side="kitesurf"] polyline.rate { stroke: var(--kitesurf); }
 .pg-curve polyline.time { stroke: var(--text); stroke-dasharray: 3 2; }
+.pg-curve.waiting { margin: 0; display: flex; align-items: center; padding: 4px 6px; font-size: 14px; color: var(--muted); }
 .pg-curves figcaption { font-size: 14px; color: var(--muted); margin-top: 4px; }
 .pg-legend { margin: 0; padding-left: 18px; font-size: 14px; color: var(--muted); display: flex; flex-direction: column; gap: 4px; }
 
 /* ---- under the wall --------------------------------------------------------------------------- */
 
 .pg-reference { margin-top: 28px; padding-top: 16px; border-top: 1px solid var(--line); max-width: 720px; }
-.pg-reference h2 { font-size: 17px; font-weight: 600; margin-bottom: 10px; }
+.pg-reference h2 { font-size: 17px; font-weight: 600; margin-bottom: 4px; }
+.pg-not-live { font-size: 15px; color: var(--muted); margin-bottom: 12px; }
+.pg-no-run { font-size: 15px; }
 .pg-reference a { color: var(--fcvm-soft, var(--text)); text-underline-offset: 3px; }
 .pg-reference table { width: 100%; border-collapse: collapse; font-size: 15px; }
 .pg-reference caption { caption-side: top; text-align: left; padding-bottom: 8px; }

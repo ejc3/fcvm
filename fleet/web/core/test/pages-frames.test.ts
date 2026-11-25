@@ -14,12 +14,13 @@ import {
   MARKS_KEPT,
   parseFrameMsg,
   shotUrl,
+  STABLE_OPEN_MS,
   tileKey,
   wantMessage,
   type FrameMsg,
   type LinkUrls,
 } from "../pages-frames.ts";
-import { ProtocolError } from "../protocol.ts";
+import { MAX_CURVE_POINTS, MAX_PAGES, MAX_SETUP_ENTRIES, parseRendersReport, ProtocolError } from "../protocol.ts";
 
 const HELLO = { type: "hello", v: 1, pages: [{ id: "example.com", url: "https://example.com/" }], sides: ["fcvm", "kitesurf"], shot: "/shot/{side}/{page}/{sha256}.jpg" };
 const SHA = "a".repeat(64);
@@ -145,10 +146,10 @@ describe("the socket: the IPv6 name, then the IPv4 one", () => {
     l = linkOpened(l, 150);
     expect(l).toMatchObject({ phase: "open", family: "v4" });
     expect(linkReach(l)).toBe("open");
-    l = linkClosed(l, both, 5000);
+    l = linkClosed(l, both, 150 + STABLE_OPEN_MS);
     expect(l).toMatchObject({ phase: "connecting", family: "v4" });
     expect(linkReach(l)).toBe("connecting");
-    l = linkFailed(l, both, 5100);
+    l = linkFailed(l, both, 250 + STABLE_OPEN_MS);
     expect(l).toMatchObject({ phase: "connecting", family: "v6" });
   });
 
@@ -156,5 +157,86 @@ describe("the socket: the IPv6 name, then the IPv4 one", () => {
     expect(linkStart(linkInit(), { v6: null, v4: "wss://h-v4/frames" }, 0)).toMatchObject({ family: "v4" });
     expect(linkStart(linkInit(), { v6: null, v4: null }, 0)).toMatchObject({ phase: "none" });
     expect(linkReach(linkInit())).toBe("none");
+  });
+});
+
+describe("review fixes: the frame model is bounded and ignores what is not its own", () => {
+  const T0 = 1_000;
+
+  it("a render's skipped count is clamped in the parser, so a huge one cannot hang the page", () => {
+    const m = parse(render({ skipped: 1e15 }));
+    expect(m.type === "render" && m.skipped).toBe(MARKS_KEPT);
+    const t0 = Date.now();
+    const s = framesReduce(framesReduce(framesInit(), parse(HELLO), T0), m, T0);
+    expect(Date.now() - t0).toBeLessThan(500);
+    expect(s.tiles[tileKey("fcvm", "example.com")]!.marks).toHaveLength(MARKS_KEPT);
+  });
+
+  it("a render for a side or a page outside the roster adds no tile", () => {
+    const roster = new Set([tileKey("fcvm", "example.com"), tileKey("kitesurf", "example.com")]);
+    let s = framesReduce(framesInit(), parse(HELLO), T0);
+    for (let i = 0; i < 10_000; i++) s = framesReduce(s, parse(render({ page: `made-up-${i}`, seq: i })), T0, roster);
+    s = framesReduce(s, parse(render({ side: "other" })), T0, roster);
+    expect(Object.keys(s.tiles)).toEqual([]);
+    s = framesReduce(s, parse(render()), T0, roster);
+    expect(Object.keys(s.tiles)).toEqual([tileKey("fcvm", "example.com")]);
+  });
+
+  it("a render sent again after a reconnect (the same seq) adds no mark, and keeps the image", () => {
+    let s = framesReduce(framesReduce(framesInit(), parse(HELLO), T0), parse(render({ seq: 5 })), T0);
+    s = framesReduce(s, parse(render({ seq: 5, sha256: SHA2 })), T0);
+    const t = s.tiles[tileKey("fcvm", "example.com")]!;
+    expect(t.marks).toHaveLength(1);
+    expect(t.lastOkSha).toBe(SHA2);
+    s = framesReduce(s, parse(render({ seq: 6 })), T0);
+    expect(s.tiles[tileKey("fcvm", "example.com")]!.marks).toHaveLength(2);
+  });
+});
+
+describe("review fixes: a socket that opens and closes at once waits like a failure", () => {
+  const both: LinkUrls = { v6: "wss://h/frames", v4: "wss://h-v4/frames" };
+
+  it("closed soon after it opened: not straight back, and the waits grow; closed after staying open: at once", () => {
+    let l = linkOpened(linkStart(linkInit(), both, 0), 10);
+    l = linkClosed(l, both, 110); // open 100 ms
+    // the other name at once, as after any failure, then a wait
+    expect(l).toMatchObject({ phase: "connecting", family: "v4" });
+    l = linkFailed(l, both, 120);
+    expect(l.phase).toBe("waiting");
+    const first = l.until! - 120;
+    l = linkOpened(linkRetry(l, both, l.until!), l.until! + 5);
+    l = linkClosed(l, both, l.since + 100);
+    l = linkFailed(l, both, l.since + 10);
+    expect(l.phase).toBe("waiting");
+    expect(l.until! - l.since).toBeGreaterThan(first);
+    // a socket that stayed open: the round starts over, the same family at once
+    l = linkOpened(linkRetry(l, both, l.until!), l.until! + 5);
+    l = linkClosed(l, both, l.since + STABLE_OPEN_MS);
+    expect(l).toMatchObject({ phase: "connecting", round: 0 });
+    expect(linkReach(l)).toBe("connecting");
+  });
+});
+
+describe("review fixes: what the host sends is capped where it is read", () => {
+  it("curve points, tiles, sides, setup entries and pages", () => {
+    const side = (setup: Record<string, string>) => ({
+      search: { in_flight: 1, phase: "adding", curve: Array.from({ length: 10_000 }, (_, i) => ({ in_flight: i, renders_per_s: 1, render_ms: 1 })) },
+      renders_per_s: 1, cpus_busy: 1, done: 1, failed: 0, since: 0, setup,
+    });
+    const many = Object.fromEntries(Array.from({ length: 1000 }, (_, i) => [`k${i}`, "v"]));
+    const r = parseRendersReport(
+      {
+        at: 1,
+        sides: { fcvm: side(many), kitesurf: side({}), other: side({}) },
+        tiles: Array.from({ length: 100_000 }, (_, i) => ({ page: `p${i}`, side: "fcvm", state: "rendering", renders_per_s: 1, done: 1, failed: 0 })),
+      },
+      "report",
+    );
+    expect(Object.keys(r.sides).sort()).toEqual(["fcvm", "kitesurf"]);
+    expect(r.sides["fcvm"]!.search.curve.length).toBe(MAX_CURVE_POINTS);
+    expect(Object.keys(r.sides["fcvm"]!.setup).length).toBe(MAX_SETUP_ENTRIES);
+    expect(r.tiles.length).toBe(2 * MAX_PAGES);
+    const hello = parse({ ...HELLO, pages: Array.from({ length: 10_000 }, (_, i) => ({ id: `p${i}`, url: "https://example.com/" })) });
+    expect(hello.type === "hello" && hello.pages.length).toBe(MAX_PAGES);
   });
 });

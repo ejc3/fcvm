@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import { headers } from "next/headers";
-import { NO_FLEET } from "../core/index.ts";
+import { NO_FLEET, pagesText } from "../core/index.ts";
 import { pageDirectLiveUrl, pageLiveUrl } from "../core/live-proxy.ts";
 import { Phones } from "./_wall/Phones.tsx";
 import { Potato } from "./_wall/Potato.tsx";
@@ -16,7 +16,7 @@ import { Wall } from "./_wall/Wall.tsx";
 export const dynamic = "force-dynamic";
 
 /** Each mode's tab title, in the server-rendered head: a title set only after hydration was replaced by the layout's. */
-const MODE_TITLES: Readonly<Record<string, string>> = { phones: "Phones", potato: "Hot potato", windows: "Windows", minecraft: "Minecraft", pages: "One VM per page" };
+const MODE_TITLES: Readonly<Record<string, string>> = { phones: "Phones", potato: "Hot potato", windows: "Windows", minecraft: "Minecraft", pages: pagesText.TITLE };
 
 export async function generateMetadata({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }): Promise<Metadata> {
   const { mode } = await searchParams;

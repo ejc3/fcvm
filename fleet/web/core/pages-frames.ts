@@ -4,7 +4,7 @@
 // images; every rule about them is here.
 
 import { reconnectDelayMs } from "./net.ts";
-import { parseRendersReport, ProtocolError, type RendersPage, type RendersReport } from "./protocol.ts";
+import { MAX_PAGES, parseRendersReport, ProtocolError, type RendersPage, type RendersReport } from "./protocol.ts";
 
 /** The two sides, in the wall's order. */
 export const SIDES = ["fcvm", "kitesurf"] as const;
@@ -84,7 +84,7 @@ export function parseFrameMsg(text: string): FrameMsg | null {
       return {
         type: "hello",
         v: num(v, "v", w),
-        pages: pages.map((p, i) => {
+        pages: pages.slice(0, MAX_PAGES).map((p, i) => {
           if (!isObj(p)) throw new ProtocolError(`hello.pages[${i}] is not an object`);
           return { id: str(p, "id", `hello.pages[${i}]`), url: str(p, "url", `hello.pages[${i}]`) };
         }),
@@ -112,7 +112,8 @@ export function parseFrameMsg(text: string): FrameMsg | null {
         sha256: ok && typeof sha === "string" ? sha : null,
         bytes: typeof bytes === "number" && Number.isFinite(bytes) ? bytes : null,
         level: num(v, "level", w),
-        skipped: typeof skipped === "number" && Number.isInteger(skipped) && skipped > 0 ? skipped : 0,
+        // At most the marks a tile keeps: more would be dropped anyway, and a count is a loop.
+        skipped: typeof skipped === "number" && Number.isInteger(skipped) && skipped > 0 ? Math.min(skipped, MARKS_KEPT) : 0,
         error: typeof error === "string" ? error : null,
       };
     }
@@ -196,7 +197,12 @@ export function hostNowOf(s: FramesState, localNow: number): number | null {
   return localNow + Math.max(...s.offsets);
 }
 
-export function framesReduce(s: FramesState, m: FrameMsg, localNow: number): FramesState {
+/**
+ * One message into the model. `roster`, the coordinator's tiles (`tileKeys` in core/pages.ts),
+ * drops a render for any other side or page: the host's messages add nothing the wall does not
+ * show.
+ */
+export function framesReduce(s: FramesState, m: FrameMsg, localNow: number, roster: ReadonlySet<string> | null = null): FramesState {
   switch (m.type) {
     case "hello":
       // A new connection: what an earlier one sent stays until this one replaces it.
@@ -205,12 +211,17 @@ export function framesReduce(s: FramesState, m: FrameMsg, localNow: number): Fra
       return { ...s, stats: m.report, statsAt: localNow, offsets: withOffset(s, m.at, localNow) };
     case "render": {
       const key = tileKey(m.side, m.page);
+      if (roster !== null && !roster.has(key)) return s;
       const prev = s.tiles[key];
       const marks: Mark[] = [...(prev?.marks ?? [])];
-      for (let i = 0; i < m.skipped; i++) marks.push({ at: m.at, ms: m.ms, kind: "skipped" });
-      marks.push({ at: m.at, ms: m.ms, kind: m.ok ? "ok" : "failed" });
+      // A render this tile already had (the host sends each tile's latest again on a new
+      // connection) is no new render: its image stands, it adds no mark.
+      if (prev === undefined || m.seq > prev.seq) {
+        for (let i = 0; i < m.skipped; i++) marks.push({ at: m.at, ms: m.ms, kind: "skipped" });
+        marks.push({ at: m.at, ms: m.ms, kind: m.ok ? "ok" : "failed" });
+      }
       const tile: TileFrames = {
-        seq: m.seq,
+        seq: Math.max(m.seq, prev?.seq ?? m.seq),
         at: m.at,
         ms: m.ms,
         ok: m.ok,
@@ -305,8 +316,16 @@ export function linkStart(s: LinkState, urls: LinkUrls, now: number): LinkState 
   return attemptAt(s, urls, 0, 0, now);
 }
 
+/**
+ * A socket that stays open this long has worked: its close starts the names over at once. One
+ * that closes sooner (a host that accepts and drops, or a front over its limit) is a failure, and
+ * the round's waits apply.
+ */
+export const STABLE_OPEN_MS = 5000;
+
+/** The round of failures is kept until the socket has stayed open STABLE_OPEN_MS (linkClosed). */
 export function linkOpened(s: LinkState, now: number): LinkState {
-  return { ...s, phase: "open", round: 0, until: null, preferred: s.family, since: now };
+  return { ...s, phase: "open", until: null, preferred: s.family, since: now };
 }
 
 /** The attempt failed, or did not open in time: the next name at once, or a wait after the last. */
@@ -322,9 +341,10 @@ export function linkRetry(s: LinkState, urls: LinkUrls, now: number): LinkState 
   return attemptAt(s, urls, 0, s.round, now);
 }
 
-/** An open socket closed: the same family again at once. */
+/** An open socket closed: after STABLE_OPEN_MS open, the same family again at once; sooner, a failure. */
 export function linkClosed(s: LinkState, urls: LinkUrls, now: number): LinkState {
-  return attemptAt(s, urls, 0, 0, now);
+  if (now - s.since >= STABLE_OPEN_MS) return attemptAt(s, urls, 0, 0, now);
+  return linkFailed(s, urls, now);
 }
 
 /**

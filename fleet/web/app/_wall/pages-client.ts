@@ -14,10 +14,12 @@ import {
   linkRetry,
   linkStart,
   NO_IMAGE,
+  PAGES_STATS_STALE_MS,
   parseFrameMsg,
   ProtocolError,
   shotUrl,
   tileKey,
+  tileKeys,
   wantMessage,
   type FramesState,
   type LinkState,
@@ -46,11 +48,22 @@ export class PagesClient {
   private retry: ReturnType<typeof setTimeout> | null = null;
   private notifyTimer: ReturnType<typeof setTimeout> | null = null;
   private imageTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Tiles whose image is being fetched: one at a time, so an older image never lands over a newer one. */
+  private fetching = new Set<string>();
+  /** The coordinator's tiles: a render for anything else is dropped. */
+  private roster: ReadonlySet<string> = new Set();
+  private silence: ReturnType<typeof setTimeout> | null = null;
+  /** An open socket with no message for this long is closed and opened again. */
+  private readonly silentMs: number;
   private wantMs = 500;
   private capMs = 1000;
   private stopped = false;
   /** Tests (with ?debug=1): socket opens by family. */
   readonly opens: { family: string | null; url: string | null }[] = [];
+
+  constructor(opts: { silentMs?: number } = {}) {
+    this.silentMs = opts.silentMs ?? PAGES_STATS_STALE_MS;
+  }
 
   getState = (): PagesFrameState => this.state;
 
@@ -60,6 +73,8 @@ export class PagesClient {
   };
 
   private set(patch: Partial<PagesFrameState>, urgent = false): void {
+    // After stop() nothing it started (a socket, a late image) may reach a listener or arm a timer.
+    if (this.stopped) return;
     this.state = { ...this.state, ...patch };
     if (urgent) {
       if (this.notifyTimer) clearTimeout(this.notifyTimer);
@@ -77,7 +92,10 @@ export class PagesClient {
   /** The coordinator's `state.renders` (null with no host, or with the fleet asleep). */
   update(r: Renders | null): void {
     if (this.stopped) return;
-    if (r !== null && r !== this.state.lastRenders) this.set({ lastRenders: r });
+    if (r !== null && r !== this.state.lastRenders) {
+      this.roster = new Set(tileKeys(r).map((t) => t.key));
+      this.set({ lastRenders: r });
+    }
     // The names the coordinator publishes for the host's socket (PROTOCOL.md, "Pages mode"), never the report's.
     const urls: LinkUrls = r === null ? { v6: null, v4: null } : { v6: r.frame_url, v4: r.frame_url_v4 };
     const same = urls.v6 === this.urls.v6 && urls.v4 === this.urls.v4;
@@ -104,18 +122,33 @@ export class PagesClient {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(wantMessage(perTileMs));
   }
 
+  /**
+   * Begin, or begin again after stop(): React runs an effect, its cleanup and the effect again in
+   * Strict Mode, and the page keeps this client across them. The next update() connects.
+   */
+  start(): void {
+    this.stopped = false;
+    this.urls = { v6: null, v4: null };
+    this.state = { ...this.state, link: linkInit() };
+  }
+
   stop(): void {
     this.stopped = true;
     this.close();
     if (this.retry) clearTimeout(this.retry);
+    this.retry = null;
     if (this.notifyTimer) clearTimeout(this.notifyTimer);
+    this.notifyTimer = null;
     for (const t of this.imageTimers.values()) clearTimeout(t);
     this.imageTimers.clear();
+    this.fetching.clear();
   }
 
   private close(): void {
     if (this.deadline) clearTimeout(this.deadline);
     this.deadline = null;
+    if (this.silence) clearTimeout(this.silence);
+    this.silence = null;
     if (this.retry) clearTimeout(this.retry);
     this.retry = null;
     const ws = this.ws;
@@ -143,14 +176,28 @@ export class PagesClient {
     this.deadline = setTimeout(() => {
       if (!opened) this.failed();
     }, frameOpenDeadlineMs(l.round));
+    // The host sends stats about once a second: a socket silent for silentMs is dead, closed and opened again.
+    const heard = () => {
+      if (this.silence) clearTimeout(this.silence);
+      this.silence = setTimeout(() => {
+        if (this.ws !== ws) return;
+        this.ws = null;
+        ws.onopen = ws.onclose = ws.onerror = ws.onmessage = null;
+        ws.close();
+        this.set({ link: linkClosed(this.state.link, this.urls, now()) }, true);
+        this.afterClose();
+      }, this.silentMs);
+    };
     ws.onopen = () => {
       opened = true;
       if (this.deadline) clearTimeout(this.deadline);
       this.deadline = null;
       ws.send(wantMessage(this.wantMs));
       this.set({ link: linkOpened(this.state.link, now()) }, true);
+      heard();
     };
     ws.onmessage = (e) => {
+      heard();
       if (typeof e.data !== "string") return;
       let m;
       try {
@@ -160,24 +207,45 @@ export class PagesClient {
         throw err;
       }
       if (m === null) return;
-      this.set({ frames: framesReduce(this.state.frames, m, now()) });
+      // A render for a side or page outside the coordinator's roster is dropped before it is kept or fetched.
+      if (m.type === "render" && !this.roster.has(tileKey(m.side, m.page))) return;
+      this.set({ frames: framesReduce(this.state.frames, m, now(), this.roster) });
       if (m.type === "render" && m.ok && m.sha256 !== null) this.wantImage(tileKey(m.side, m.page), m.side, m.page, m.sha256);
     };
     ws.onclose = () => {
       if (this.ws !== ws) return;
       this.ws = null;
       if (opened) {
+        if (this.silence) clearTimeout(this.silence);
+        this.silence = null;
         this.set({ link: linkClosed(this.state.link, this.urls, now()) }, true);
-        this.open();
+        this.afterClose();
       } else this.failed();
     };
     ws.onerror = () => {
-      // A handshake that fails: a browser then fires close, other runtimes may not. Either is the
-      // attempt's one failure; failed() takes this socket's handlers off, so the other is not heard.
+      // A handshake that fails: a browser fires error then close, Node's WebSocket only error.
+      // Whichever comes first sets this.ws to null and counts the failure; the other finds
+      // this.ws !== ws and returns, so the attempt is counted once.
       if (opened || this.ws !== ws) return;
       this.ws = null;
       this.failed();
     };
+  }
+
+  /** After an open socket closed: connect at once, or wait out the round's delay (linkClosed decides). */
+  private afterClose(): void {
+    const l = this.state.link;
+    if (l.phase === "connecting") this.open();
+    else this.scheduleRetry(l);
+  }
+
+  private scheduleRetry(l: LinkState): void {
+    if (l.phase !== "waiting" || l.until === null) return;
+    this.retry = setTimeout(() => {
+      this.retry = null;
+      this.set({ link: linkRetry(this.state.link, this.urls, now()) }, true);
+      this.open();
+    }, Math.max(0, l.until - now()));
   }
 
   private failed(): void {
@@ -185,13 +253,7 @@ export class PagesClient {
     const l = linkFailed(this.state.link, this.urls, now());
     this.set({ link: l }, true);
     if (l.phase === "connecting") this.open();
-    else if (l.phase === "waiting" && l.until !== null) {
-      this.retry = setTimeout(() => {
-        this.retry = null;
-        this.set({ link: linkRetry(this.state.link, this.urls, now()) }, true);
-        this.open();
-      }, Math.max(0, l.until - now()));
-    }
+    else this.scheduleRetry(l);
   }
 
   // ---- images -------------------------------------------------------------------------------
@@ -211,7 +273,7 @@ export class PagesClient {
 
   /** Fetch the tile's image if one is due under the cap, else wake when it is. */
   private fetchDue(key: string, side: string, page: string): void {
-    if (this.stopped || this.imageTimers.has(key)) return;
+    if (this.stopped || this.imageTimers.has(key) || this.fetching.has(key)) return;
     const t = now();
     const due = imageDue(this.image(key), t, this.capMs);
     if (due.sha === null) {
@@ -231,16 +293,21 @@ export class PagesClient {
     const url = hello && base ? shotUrl(base, hello.shot, side, page, due.sha) : null;
     if (url === null) return;
     const sha = due.sha;
+    this.fetching.add(key);
     this.setImage(key, { ...this.image(key), shown: sha, fetchedAt: t });
     // Loaded off screen, and drawn only once it has: the tile never shows an empty frame.
     const im = new Image();
     im.decoding = "async";
     im.onload = () => {
+      if (this.stopped) return;
+      this.fetching.delete(key);
       const cur = this.image(key);
       this.setImage(key, { ...cur, loaded: sha, loadedSrc: url, failed: cur.failed === sha ? null : cur.failed, failures: 0 });
       this.fetchDue(key, side, page);
     };
     im.onerror = () => {
+      if (this.stopped) return;
+      this.fetching.delete(key);
       const cur = this.image(key);
       this.setImage(key, { ...cur, failed: sha, failures: cur.failures + 1 });
       this.fetchDue(key, side, page);

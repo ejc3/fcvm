@@ -321,6 +321,9 @@ export class MockRenders {
   private unsupported = new Set<string>();
   /** Tiles (`side/page`) whose images answer 404, and a delay before every image answers. */
   private shotsFail = new Set<string>();
+  /** Tests: every handshake is held unanswered, as a host whose packets are dropped. */
+  private hang = false;
+  private held = new Set<import("node:stream").Duplex>();
   private shotsSlowMs = 0;
 
   constructor(opts: MockRendersOptions, host: MockRendersHost) {
@@ -346,6 +349,11 @@ export class MockRenders {
       const url = new URL(req.url ?? "/", "http://mock");
       if (url.pathname !== "/frames") {
         socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
+        return;
+      }
+      if (this.hang) {
+        this.held.add(socket);
+        socket.on("close", () => this.held.delete(socket));
         return;
       }
       // The host is down, gone or asleep, or this viewer has no IPv6 and asked by the IPv6 name.
@@ -753,6 +761,9 @@ export class MockRenders {
       this.unsupported.clear();
       this.shotsFail.clear();
       this.shotsSlowMs = 0;
+      this.hang = false;
+      for (const h of this.held) h.destroy();
+      this.held.clear();
       this.overlay = null;
       this.lastChangeBy.clear();
       this.lastChangeAt = null;
@@ -772,6 +783,7 @@ export class MockRenders {
     if (typeof b["unsupported"] === "string") this.unsupported.add(b["unsupported"]);
     if (typeof b["shots_fail"] === "string") this.shotsFail.add(b["shots_fail"]);
     if (typeof b["shots_ok"] === "string") this.shotsFail.delete(b["shots_ok"]);
+    if (b["hang"] === true) this.hang = true;
     if (typeof b["shots_slow_ms"] === "number") this.shotsSlowMs = Math.max(0, b["shots_slow_ms"]);
     this.host.markDirty();
   }
@@ -815,6 +827,7 @@ export class MockRenders {
 
   async close(): Promise<void> {
     for (const t of this.timers) clearInterval(t);
+    for (const h of this.held) h.destroy();
     for (const c of this.conns) c.ws.terminate();
     this.wss.close();
     await new Promise<void>((r) => this.http.close(() => r()));

@@ -1564,11 +1564,23 @@ function parseRelaunchAll(ra: unknown): RelaunchAll | null {
   };
 }
 
+/**
+ * Pages mode's caps on what a host sends, applied where it is read so nothing the page keeps or
+ * draws grows with a host's lists. The wall has 14 pages; MAX_PAGES leaves four times that.
+ */
+export const MAX_PAGES = 64;
+/** A side's search measures one point a level, and its most renders in flight defaults to 64 (renders_search.rs). */
+export const MAX_CURVE_POINTS = 128;
+/** The build map has nine names (PROTOCOL.md, "`build` names"); a Setup list shows fewer. */
+export const MAX_SETUP_ENTRIES = 32;
+/** The sides a report has. */
+const RENDERS_SIDES = ["fcvm", "kitesurf"];
+
 function strMap(v: unknown, where: string): Record<string, string> {
   if (v === null || v === undefined) return {};
   if (!isObj(v)) throw new ProtocolError(`${where} is not an object`);
   const out: Record<string, string> = {};
-  for (const [k, x] of Object.entries(v)) {
+  for (const [k, x] of Object.entries(v).slice(0, MAX_SETUP_ENTRIES)) {
     if (typeof x !== "string") throw new ProtocolError(`${where}.${k} is not a string`);
     out[k] = x;
   }
@@ -1604,7 +1616,7 @@ function parseRendersSide(v: unknown, where: string): RendersSide {
       phase: str(se, "phase", sw),
       backed_off,
       limit: numOrNull(se, "limit", sw),
-      curve: arr(se, "curve", sw).map((p, i) => {
+      curve: arr(se, "curve", sw).slice(0, MAX_CURVE_POINTS).map((p, i) => {
         const pw = `${sw}.curve[${i}]`;
         if (!isObj(p)) throw new ProtocolError(`${pw} is not an object`);
         return { in_flight: num(p, "in_flight", pw), renders_per_s: num(p, "renders_per_s", pw), render_ms: num(p, "render_ms", pw) };
@@ -1630,14 +1642,14 @@ export function parseRendersReport(v: unknown, where: string): RendersReport {
   const sv = v["sides"];
   if (sv !== null && sv !== undefined) {
     if (!isObj(sv)) throw new ProtocolError(`${where}.sides is not an object`);
-    for (const [k, x] of Object.entries(sv)) sides[k] = parseRendersSide(x, `${where}.sides.${k}`);
+    for (const k of RENDERS_SIDES) if (sv[k] !== undefined && sv[k] !== null) sides[k] = parseRendersSide(sv[k], `${where}.sides.${k}`);
   }
   return {
     at: num(v, "at", where),
     frame_url: strOrNull(v, "frame_url", where),
     frame_url_v4: strOrNull(v, "frame_url_v4", where),
     sides,
-    tiles: arr(v, "tiles", where).map((t, i) => {
+    tiles: arr(v, "tiles", where).slice(0, 2 * MAX_PAGES).map((t, i) => {
       const tw = `${where}.tiles[${i}]`;
       if (!isObj(t)) throw new ProtocolError(`${tw} is not an object`);
       return {
@@ -1671,7 +1683,7 @@ export function parseRenders(v: unknown): Renders | null {
   const tr = obj(v, "transforms", w);
   return {
     host: str(v, "host", w),
-    pages: arr(v, "pages", w).map((p, i) => parseRendersPage(p, `${w}.pages[${i}]`)),
+    pages: arr(v, "pages", w).slice(0, MAX_PAGES).map((p, i) => parseRendersPage(p, `${w}.pages[${i}]`)),
     cpus: num(v, "cpus", w),
     confined: bool(v, "confined", w),
     build: strMap(v["build"], `${w}.build`),

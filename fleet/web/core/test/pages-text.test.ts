@@ -88,6 +88,14 @@ describe("Pages mode's words are TEXT.md's", () => {
     expect([T.setupRecycled("4"), T.setupInFlight("38"), T.setupPinned("40")]).toEqual(["engines recycled at 4 GiB", "38 renders in flight", "40 pinned CPUs a side"]);
   });
 
+  it("What is this? (ruling of 2026-11-25: TEXT.md's lines 1 to 3, line 4 amended, the overlay line)", () => {
+    expect(T.WHAT_IS).toBe("What is this?");
+    expect(T.whatIs1("14")).toBe("The 14 pages are the ones Cloudflare published Kitesurf figures for, captured once and replayed from this host. Each name links to the live site.");
+    expect(T.whatIs4("40", "5")).toBe("Each side has the same 40 pinned CPUs and raises its renders in flight until they are full or render time spikes, then backs off. After a back-off a side holds for 5 minutes, then tries one more.");
+    expect(T.WHAT_IS_OVERLAY).toBe("Text or a transform you add is put into the pages before they are rendered. Some transforms are applied on the left only: Kitesurf doesn't render them.");
+    expect([T.RECORDED_RUNS, T.NO_RECORDED_RUN]).toEqual(["Recorded runs", "No recorded run of this setup yet."]);
+  });
+
   it("under the wall: one table and one line", () => {
     expect(T.linkedText(T.NOT_LIVE)).toBe("Not live. From the benchmark report.");
     expect(T.NOT_LIVE.link).toBe("benchmark report");
@@ -98,7 +106,7 @@ describe("Pages mode's words are TEXT.md's", () => {
   });
 
   it("lists the few strings TEXT.md does not give, and no more", () => {
-    expect(Object.keys(T.NOT_IN_TEXT)).toEqual(["ago", "justNow", "noHost", "connecting", "cannotReachFleet"]);
+    expect(Object.keys(T.NOT_IN_TEXT)).toEqual(["ago", "justNow", "noHost", "connecting", "cannotReachFleet", "oneOfEachPage", "failedRow", "curveWaiting", "noPages"]);
     expect([T.ROW_ONE_OF_EACH, T.ROW_FAILED]).toEqual(["One of each page", "Failed"]);
   });
 });
@@ -110,8 +118,19 @@ describe("isPageText", () => {
     }
   });
   it("refuses anything else", () => {
-    for (const s of ["Loading...", "Connecting", "faster than Kitesurf", "added by a visitor", "Configuration", "Recorded runs", "202 requests a side"]) {
+    for (const s of ["Loading...", "Connecting", "faster than Kitesurf", "added by a visitor", "Configuration", "202 requests a side"]) {
       expect(T.isPageText(s), s).toBe(false);
+    }
+  });
+});
+
+describe("review fix: a numeric template's arguments are numbers", () => {
+  it("refuses a template filled with words where it gives a number", () => {
+    for (const s of ["VM many", "holding at lots; tries more in some min", "No screenshot for a while. Trying again.", "Failed: none of all · none of all", "Live. Many CPUs a side. Each side adds renders in flight until its CPUs are full or render time spikes.", "On every page: Spin · 3 s left", "a while ago"]) {
+      expect(T.isPageText(s), s).toBe(false);
+    }
+    for (const s of ["VM 1,204", "holding at 15; tries 16 in 4 min", "Failed: 0 of 1,622 · 0 of 1,760", "On every page: Spin · 3 s left".replace("Spin", "Skew")]) {
+      expect(T.isPageText(s), s).toBe(true);
     }
   });
 });

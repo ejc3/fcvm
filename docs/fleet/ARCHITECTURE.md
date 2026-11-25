@@ -2606,11 +2606,19 @@ socket (`core/pages-frames.ts`: `hello`, `render`, `stats` from the host; `want`
 - **The socket.** The IPv6 name first, the IPv4 name (`frame_url_v4`) at once when it fails or has
   not opened in 5 s, then a wait (0.5 s doubling to 10 s) and both again. The family that opened is
   tried first after a close. A connection closed before the upgrade with no response (the host's
-  IPv4 front does that to a ninth connection from one source) is a failure like any other.
+  IPv4 front does that to a ninth connection from one source) is a failure like any other, and so
+  is a socket that closes within 5 s of opening: the round's waits apply, and the round starts over
+  only after a socket has stayed open 5 s. An open socket with no message for 5 s (the host sends
+  `stats` about once a second) is closed and opened again, and stats older than that are not
+  shown as live: the figures fall back to `/live`'s report with its age.
+- **What the host sends is bounded where it is read.** A render for a side or a page outside the
+  coordinator's roster is dropped before it is kept or fetched; `skipped` is clamped to the marks a
+  tile keeps; curves, tiles, sides, setup entries and the hello's pages are capped in the parser
+  (`MAX_PAGES`, `MAX_CURVE_POINTS`, `MAX_SETUP_ENTRIES` in `core/protocol.ts`).
 - **The images.** A tile's image is fetched only when its `render` carries a new `sha256`, at most
   once a second a tile (every 3 s on a screen 600 px wide or less, which also sends
-  `want` with 2000 ms a tile instead of 500). It is loaded off screen and drawn once it has
-  loaded, so a tile never shows an empty frame. A failed fetch keeps the image the tile has and
+  `want` with 2000 ms a tile instead of 500), one fetch a tile at a time. It is loaded off screen
+  and drawn once it has loaded, so a tile never shows an empty frame. A failed fetch keeps the image the tile has and
   is tried again at the next turn under the cap.
 - **States.** Every tile has a state and a reason in the owner's words (`core/pages-text.ts`): no
   image yet ("Waiting for the first render" with a clock); the host's socket unreachable on both
@@ -2630,7 +2638,11 @@ socket (`core/pages-frames.ts`: `hello`, `render`, `stats` from the host; `want`
   from `state.renders.cpus`. An item the host sends no name for is left out.
 - **Words.** Every string is in `core/pages-text.ts`; `core/test/pages-text.test.ts` pins each
   one, and the e2e suite checks every word on the page against them.
-- **The recorded table** is `RENDERS_REFERENCE.regimes.held` (`core/renders-reference.gen.ts`).
+- **Under the wall**, "Recorded runs": `RENDERS_REFERENCE.regimes.held` (`core/renders-reference.gen.ts`)
+  as one table, or "No recorded run of this setup yet." when the reference has no held regime.
+- **What is this?** A button beside the title opens TEXT.md's lines, with the pinned CPUs from
+  `state.renders` and the hold from `SEARCH_HOLD_MS`, which a test reads against
+  `renders_search.rs`.
 
 `mock/renders.ts` stands in for the host (`FLEET_MOCK_RENDERS=1`); `e2e/pages.spec.ts` runs against
 it on a desktop screen and a Pixel 7 (`playwright.pages.config.ts`).

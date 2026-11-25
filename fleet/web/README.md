@@ -188,7 +188,7 @@ knobs are at the top of `mock/main.ts`. `POST /mock/renders` sets faults: `{"ipv
 `{"down": true}` (neither name answers), `{"draining": true}` (`state.renders.draining`; the host
 goes on serving), `{"absent": true}` (no host of the
 mode), `{"stopped": "fcvm/<page>"}`, `{"unsupported": "<page>"}`, `{"shots_fail": "<side>/<page>"}`,
-`{"shots_slow_ms": n}`, and `{"reset": true}`.
+`{"shots_slow_ms": n}`, `{"hang": true}` (every handshake held unanswered), and `{"reset": true}`.
 
 ## Production
 
