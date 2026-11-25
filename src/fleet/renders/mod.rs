@@ -31,6 +31,7 @@ pub mod frames;
 pub mod overlay;
 pub mod reap;
 pub mod shots;
+pub mod wire;
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -770,6 +771,27 @@ struct Image {
     staged: bool,
 }
 
+/// The image a render publishes: one the store now holds, moved there from the worker's
+/// staging file. An image the worker did not write, or the store could not take, is published
+/// as none, so no viewer is sent to a path that answers 404.
+fn stored_image(
+    store: Option<&mut shots::ShotStore>,
+    side: usize,
+    index: usize,
+    page: usize,
+    image: Option<Image>,
+) -> Option<Image> {
+    let (store, image) = (store?, image.filter(|i| i.staged)?);
+    let staged = store.staging(side, index);
+    match store.put(side, page, &image.sha256, &staged) {
+        Ok(()) => Some(image),
+        Err(e) => {
+            tracing::warn!(target: "renders", side = SIDES[side], index, "the screenshot is not in the store: {e:#}");
+            None
+        }
+    }
+}
+
 fn image_of(row: &Value) -> Option<Image> {
     Some(Image {
         sha256: row["sha256"].as_str()?.to_string(),
@@ -936,13 +958,7 @@ impl Module {
         let Some(cell) = &self.frames else {
             return;
         };
-        let image = image.filter(|_| ok);
-        if let (Some(store), Some(i)) = (self.shots.as_mut(), image.as_ref().filter(|i| i.staged)) {
-            let staged = store.staging(side, index);
-            if let Err(e) = store.put(side, page, &i.sha256, &staged) {
-                tracing::warn!(target: "renders", side = SIDES[side], index, "the screenshot is not in the store: {e:#}");
-            }
-        }
+        let image = stored_image(self.shots.as_mut(), side, index, page, image.filter(|_| ok));
         cell.render(
             side * self.pages.len() + page,
             frames::Render {
@@ -1593,6 +1609,11 @@ pub async fn session(
         kernel_has_bridge_fix(&release),
         "kernel {release} lacks the bridge teardown fix: no figure is recorded on it"
     );
+    // A frame socket whose certificate this user cannot read is a configuration to fix, said
+    // before anything is made (under the agent, as the report's `withheld`).
+    if let Some(file) = args.frames_tls_file.as_deref() {
+        frames::load_certificate(file)?;
+    }
     let [cpus_fcvm, cpus_engines, cpus_harness] = cpu_sets(args)?;
     let fixed = match args.levels.as_deref() {
         Some([f, k]) => Some([*f, *k]),
@@ -1706,6 +1727,18 @@ async fn run(
             return Ok(());
         }
     };
+    // Under the agent no handler is registered: one stays for the life of the process, and
+    // the agent's SIGTERM must end the agent. Registered before the frame socket's task, so
+    // no early return leaves that task running.
+    let mut signals = if signals == Signals::EndTheModule {
+        use tokio::signal::unix::{signal, SignalKind};
+        Some((
+            signal(SignalKind::terminate())?,
+            signal(SignalKind::interrupt())?,
+        ))
+    } else {
+        None
+    };
     // The frame socket: a task of the run's own, ended below before the reaper is let go.
     let frames_task = match (frames, module.frames.clone()) {
         (Some(spec), Some(cell)) => Some(tokio::spawn(feed::supervise(
@@ -1732,17 +1765,6 @@ async fn run(
         });
     }
 
-    // Under the agent no handler is registered: one stays for the life of the process, and
-    // the agent's SIGTERM must end the agent.
-    let mut signals = if signals == Signals::EndTheModule {
-        use tokio::signal::unix::{signal, SignalKind};
-        Some((
-            signal(SignalKind::terminate())?,
-            signal(SignalKind::interrupt())?,
-        ))
-    } else {
-        None
-    };
     let mut every = tokio::time::interval(Duration::from_secs(1));
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let started = Instant::now();
@@ -1888,11 +1910,14 @@ async fn start(
     let fcvm_join = fcvm_group.join(None).map_err(anyhow::Error::msg)?;
     // The frame socket's process, in a cgroup of the harness's own, and its image store.
     let frames_group = if serves_frames(args) {
-        Some(
-            harness
-                .child("frames", &cpus_harness)
-                .map_err(anyhow::Error::msg)?,
-        )
+        // Memory is counted below the harness for the frame process's limit; the replays and
+        // the drivers get no limit.
+        harness.enable("memory").map_err(anyhow::Error::msg)?;
+        let group = harness
+            .child("frames", &cpus_harness)
+            .map_err(anyhow::Error::msg)?;
+        feed::limit_memory(group.dir())?;
+        Some(group)
     } else {
         None
     };
@@ -2653,6 +2678,53 @@ mod tests {
         let returned = run.find("let ended = ended?;").unwrap();
         assert!(spawned < shutdown && shutdown < abort && abort < awaited && awaited < returned);
         assert_eq!(source.matches("feed::supervise(").count(), 1);
+        // nothing between the spawn and the loop's own block returns early: an error there
+        // would leave the task running
+        let looped = run.find("let ended: Result<&str> = async {").unwrap();
+        let between = &run[spawned..looped];
+        assert!(
+            !between.contains("?;")
+                && !between.contains(")?")
+                && !between.contains("return Ok")
+                && !between.contains("return Err")
+                && !between.contains("bail!("),
+            "an early return between the frame socket's spawn and its abort:\n{between}"
+        );
+        assert!(run.find("signal(SignalKind::terminate())").unwrap() < spawned);
+    }
+
+    /// A render publishes the image only once the store holds it: a staged image moved in is
+    /// published, one the worker did not write or the store could not take is not.
+    #[test]
+    fn a_render_publishes_only_an_image_the_store_holds() {
+        let run = tempfile::tempdir().unwrap();
+        let mut store = shots::ShotStore::create(run.path(), &two_pages()).unwrap();
+        let image = |staged| Image {
+            sha256: "cd".repeat(32),
+            bytes: Some(9),
+            staged,
+        };
+        std::fs::write(store.staging(1, 2), "jpeg").unwrap();
+        let held = stored_image(Some(&mut store), 1, 2, 0, Some(image(true)));
+        assert_eq!(held.map(|i| i.sha256), Some("cd".repeat(32)));
+        // the worker said it wrote no file
+        assert!(stored_image(Some(&mut store), 1, 2, 0, Some(image(false))).is_none());
+        // it said it did, and there is none: the store cannot take it
+        assert!(stored_image(Some(&mut store), 0, 3, 1, Some(image(true))).is_none());
+        // no store: the module serves no frames
+        assert!(stored_image(None, 0, 0, 0, Some(image(true))).is_none());
+    }
+
+    /// The certificate is read before anything is made: a file this user cannot read stops
+    /// the session at its start with the file named.
+    #[test]
+    fn the_frame_sockets_certificate_is_read_before_the_lock() {
+        let source = include_str!("mod.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap()];
+        let session = &source[source.find("pub async fn session(").unwrap()..];
+        let checked = session.find("frames::load_certificate(file)?;").unwrap();
+        let locked = session.find("reap::RunLock::take(").unwrap();
+        assert!(checked < locked);
     }
 
     /// The run directory is claimed after the start's sweep (which ends an earlier run's

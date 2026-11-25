@@ -14,36 +14,36 @@
 //! `skipped` the renders the tile completed in between. A connection that stops reading waits
 //! in its own send; the board does not wait for it and holds nothing more for it, so what a
 //! connection costs is bounded by the roster. A send that does not finish in [`SEND_DEADLINE`]
-//! ends the connection.
+//! ends the connection. Connections are admitted and given deadlines by [`super::wire`].
 
-use std::net::{IpAddr, SocketAddr};
+use std::future::Future;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use axum::extract::connect_info::Connected;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
-use axum::http::{header, StatusCode, Uri};
+use axum::http::{header, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::serve::IncomingStream;
-use axum::Router;
+use axum::{Extension, Router};
 use fleet_core::renders::RendersPage;
 use fleet_core::renders_wall::SIDES;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::io::AsyncBufReadExt;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use super::wire::{self, Admission, Peer, Places, Reads};
 use crate::cli::FleetRendersFramesArgs;
-use crate::network::source_limit::{is_relay_address, Counts, Held, Source};
+use crate::network::source_limit::{Counts, Held, Source};
 
 /// The protocol's version, in the hello.
 pub const VERSION: u32 = 1;
-/// Connections at once, and from one source.
+/// WebSockets at once, and from one source (an IPv4 address or an IPv6 /64).
 pub const MAX_CONNECTIONS: usize = 256;
 pub const MAX_PER_SOURCE: usize = 8;
 /// The least time between two `render` messages of one tile on one connection: the default,
@@ -54,10 +54,21 @@ pub const MIN_PER_TILE_MS: u64 = 100;
 pub const MAX_PER_TILE_MS: u64 = 3_600_000;
 /// A message to a viewer that is not sent within this ends the connection.
 pub const SEND_DEADLINE: Duration = Duration::from_secs(20);
-/// The largest message a viewer may send (`want` is a few dozen bytes).
+/// The largest message, and frame, a viewer may send (`want` is a few dozen bytes). A frame
+/// whose header declares more is refused before its payload is read.
 pub const MAX_VIEWER_MESSAGE: usize = 4096;
+/// The WebSocket's own write buffer, and the most it may hold: a `stats` message is the
+/// largest the host sends (tens of KiB for 14 pages).
+pub const WS_WRITE_BUFFER: usize = 0;
+pub const WS_MAX_WRITE_BUFFER: usize = 256 * 1024;
+/// An image is read from the store and written in pieces of this size, so a viewer that does
+/// not read its response holds one piece, not the image.
+pub const IMAGE_CHUNK: usize = 16 * 1024;
 /// An image's path, as the hello names it.
 pub const SHOT_TEMPLATE: &str = "/shot/{side}/{page}/{sha256}.jpg";
+/// Descriptors the process needs beyond one a connection (the feed, the listeners, the store's
+/// files while they are read).
+pub const SPARE_DESCRIPTORS: u64 = 256;
 
 /// The refusals before the upgrade, in the `503` body's `error`.
 pub const FULL: &str = "the frame socket is full";
@@ -96,16 +107,22 @@ pub enum Feed {
     Stats { at: u64, report: serde_json::Value },
 }
 
-/// The connection limits.
+/// The limits: WebSockets in all and per source, and connections of any kind.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     pub total: usize,
     pub per_source: usize,
+    pub open: usize,
+    pub open_per_source: usize,
+    pub deadlines: wire::Deadlines,
 }
 
 pub const LIMITS: Limits = Limits {
     total: MAX_CONNECTIONS,
     per_source: MAX_PER_SOURCE,
+    open: wire::MAX_OPEN,
+    open_per_source: wire::MAX_OPEN_PER_SOURCE,
+    deadlines: wire::DEADLINES,
 };
 
 /// What every connection reads: each tile's latest render with its count, and the latest
@@ -124,20 +141,11 @@ pub struct Frames {
     board: Mutex<Board>,
     /// Bumped on every change of the board; each connection waits on it.
     changed: watch::Sender<u64>,
+    /// WebSockets, in all and by source.
     total: Arc<Counts<()>>,
     per_source: Arc<Counts<Source>>,
-}
-
-/// Whether connections from `ip` are counted by their source. Relay addresses (private and
-/// link-local) are the host's own: the IPv4 front connects from the host's private address for
-/// every IPv4 viewer and counts them by source itself. Loopback is counted: nothing relays
-/// viewers to this socket over it.
-pub fn counted_by_source(ip: IpAddr) -> bool {
-    let ip = match ip {
-        IpAddr::V6(a) => a.to_ipv4_mapped().map_or(ip, IpAddr::V4),
-        v4 => v4,
-    };
-    ip.is_loopback() || !is_relay_address(ip)
+    /// Connections of any kind, admitted at accept.
+    admission: Arc<Admission>,
 }
 
 /// `per_tile_ms` of a viewer's `want`, raised to [`MIN_PER_TILE_MS`] and lowered to
@@ -159,7 +167,6 @@ fn refused(why: &str) -> Response {
         [
             (header::CONTENT_TYPE, "application/json"),
             (header::CACHE_CONTROL, "no-store"),
-            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
         ],
         json!({ "error": why }).to_string(),
     )
@@ -167,30 +174,17 @@ fn refused(why: &str) -> Response {
 }
 
 fn status(code: StatusCode) -> Response {
-    (
-        code,
-        [
-            (header::CACHE_CONTROL, "no-store"),
-            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
-        ],
-    )
-        .into_response()
+    (code, [(header::CACHE_CONTROL, "no-store")]).into_response()
 }
 
-/// A connection's peer address, for every listener this process serves on.
-#[derive(Debug, Clone, Copy)]
-pub struct Peer(pub SocketAddr);
-
-impl Connected<IncomingStream<'_, tokio::net::TcpListener>> for Peer {
-    fn connect_info(stream: IncomingStream<'_, tokio::net::TcpListener>) -> Self {
-        Peer(*stream.remote_addr())
-    }
-}
-
-impl Connected<IncomingStream<'_, crate::fleet::aggregate::tls::TlsListener>> for Peer {
-    fn connect_info(stream: IncomingStream<'_, crate::fleet::aggregate::tls::TlsListener>) -> Self {
-        Peer(*stream.remote_addr())
-    }
+/// Every response the router makes, the 101 and axum's own rejections included, may be read by
+/// a page of any origin.
+async fn any_origin(mut r: Response) -> Response {
+    r.headers_mut().insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    r
 }
 
 impl Frames {
@@ -212,6 +206,7 @@ impl Frames {
             changed: watch::Sender::new(0),
             total: Counts::new(),
             per_source: Counts::new(),
+            admission: Admission::new(limits.open, limits.open_per_source),
         })
     }
 
@@ -272,12 +267,30 @@ impl Frames {
             .route("/frames", get(frames_route))
             .route("/shot/{*rest}", get(shot_route))
             .fallback(|| async { status(StatusCode::NOT_FOUND) })
+            .layer(axum::middleware::map_response(any_origin))
             .with_state(self.clone())
     }
 
-    /// Take a connection's places, or say why it is refused.
-    fn admit(&self, ip: IpAddr) -> Result<(Held<()>, Option<Held<Source>>), &'static str> {
-        let source = if counted_by_source(ip) {
+    /// Serve on `listener` (with TLS when `tls` is given) until the task is dropped.
+    pub async fn serve(
+        self: &Arc<Self>,
+        listener: tokio::net::TcpListener,
+        tls: Option<Arc<crate::fleet::aggregate::tls::CertFile>>,
+    ) {
+        wire::serve(
+            listener,
+            tls,
+            self.admission.clone(),
+            self.router(),
+            self.limits.deadlines,
+        )
+        .await
+    }
+
+    /// Take a WebSocket's places, or say why it is refused.
+    fn admit(&self, peer: SocketAddr) -> Result<(Held<()>, Option<Held<Source>>), &'static str> {
+        let ip = peer.ip();
+        let source = if wire::counted_by_source(ip) {
             Some(
                 self.per_source
                     .take(Source::of(ip), self.limits.per_source)
@@ -294,9 +307,11 @@ impl Frames {
 async fn frames_route(
     ws: WebSocketUpgrade,
     ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
+    Extension(reads): Extension<Reads>,
+    Extension(connection): Extension<Arc<Places>>,
     State(frames): State<Arc<Frames>>,
 ) -> Response {
-    let places = match frames.admit(peer.ip()) {
+    let places = match frames.admit(peer) {
         Ok(p) => p,
         Err(why) => {
             tracing::debug!(target: "renders", %peer, why, "frame socket refused");
@@ -304,10 +319,15 @@ async fn frames_route(
         }
     };
     ws.max_message_size(MAX_VIEWER_MESSAGE)
+        .max_frame_size(MAX_VIEWER_MESSAGE)
+        .read_buffer_size(MAX_VIEWER_MESSAGE)
+        .write_buffer_size(WS_WRITE_BUFFER)
+        .max_write_buffer_size(WS_MAX_WRITE_BUFFER)
         .on_upgrade(move |socket| async move {
-            // Held for the connection's life; an upgrade that never happens drops them.
-            let _places = places;
-            viewer(socket, frames).await;
+            // Held for the socket's life, the connection's places with them; an upgrade that
+            // never happens drops them.
+            let _held = (places, connection);
+            viewer(Axum(socket), frames, Some(reads)).await;
         })
 }
 
@@ -316,27 +336,67 @@ async fn shot_route(uri: Uri, State(frames): State<Arc<Frames>>) -> Response {
         Ok(p) => p,
         Err(code) => return status(code),
     };
-    match tokio::fs::read(&path).await {
-        Ok(bytes) => (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, "image/jpeg"),
-                (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
-                (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
-            ],
-            bytes,
-        )
-            .into_response(),
+    let file = match tokio::fs::File::open(&path).await {
+        Ok(f) => f,
         // Never stored, or its tile has moved on four images since.
-        Err(_) => status(StatusCode::NOT_FOUND),
+        Err(_) => return status(StatusCode::NOT_FOUND),
+    };
+    let length = file.metadata().await.map(|m| m.len()).ok();
+    let chunks = futures_util::stream::unfold(file, |mut file| async move {
+        use tokio::io::AsyncReadExt;
+        let mut chunk = vec![0u8; IMAGE_CHUNK];
+        match file.read(&mut chunk).await {
+            Ok(0) => None,
+            Ok(n) => {
+                chunk.truncate(n);
+                Some((
+                    Ok::<_, std::io::Error>(axum::body::Bytes::from(chunk)),
+                    file,
+                ))
+            }
+            Err(e) => Some((Err(e), file)),
+        }
+    });
+    let mut response = (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "image/jpeg"),
+            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+        ],
+        axum::body::Body::from_stream(chunks),
+    )
+        .into_response();
+    if let Some(n) = length {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from(n));
     }
+    response
 }
 
-async fn send(socket: &mut WebSocket, text: &str) -> bool {
-    matches!(
-        tokio::time::timeout(SEND_DEADLINE, socket.send(Message::Text(text.into()))).await,
-        Ok(Ok(()))
-    )
+/// What a viewer's loop needs of its socket: the server's side of a WebSocket.
+pub trait ViewerSocket: Send {
+    /// Send one text message; false when it could not be sent.
+    fn send_text(&mut self, text: &str) -> impl Future<Output = bool> + Send;
+    /// The next message: its text, `Some(None)` for one that is not text, `None` at the end.
+    fn recv_text(&mut self) -> impl Future<Output = Option<Option<String>>> + Send;
+}
+
+/// The socket axum upgraded.
+pub struct Axum(pub WebSocket);
+
+impl ViewerSocket for Axum {
+    async fn send_text(&mut self, text: &str) -> bool {
+        self.0.send(Message::Text(text.into())).await.is_ok()
+    }
+
+    async fn recv_text(&mut self) -> Option<Option<String>> {
+        match self.0.recv().await {
+            Some(Ok(Message::Text(t))) => Some(Some(t.to_string())),
+            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => None,
+            Some(Ok(_)) => Some(None),
+        }
+    }
 }
 
 /// A viewer's `render` message: the render, and how many of its tile's renders completed
@@ -348,9 +408,18 @@ pub fn render_message(render: &Render, skipped: u64) -> String {
     v.to_string()
 }
 
+/// Send `text` on `socket`; false when it was not sent within [`SEND_DEADLINE`].
+async fn send<S: ViewerSocket>(socket: &mut S, text: &str) -> bool {
+    matches!(
+        tokio::time::timeout(SEND_DEADLINE, socket.send_text(text)).await,
+        Ok(true)
+    )
+}
+
 /// One connection: the hello, then each tile's latest render (the first with `skipped` 0) and
-/// the stats as they change.
-async fn viewer(mut socket: WebSocket, frames: Arc<Frames>) {
+/// the stats as they change. With the connection's `reads`, an inbound message that has begun
+/// and is not whole within [`wire::MESSAGE_DEADLINE`] ends it.
+pub async fn viewer<S: ViewerSocket>(mut socket: S, frames: Arc<Frames>, reads: Option<Reads>) {
     let mut changed = frames.changed.subscribe();
     if !send(&mut socket, &frames.hello).await {
         return;
@@ -368,9 +437,20 @@ async fn viewer(mut socket: WebSocket, frames: Arc<Frames>) {
     let mut sent_at: Vec<Option<Instant>> = vec![None; sent.len()];
     let mut stats_sent = 0u64;
     let mut per_tile = Duration::from_millis(DEFAULT_PER_TILE_MS);
+    // The bytes read when the last whole message was, and since when more have been read.
+    let read_mark = |r: &Option<Reads>| r.as_ref().map_or(0, Reads::get);
+    let mut mark = read_mark(&reads);
+    let mut partial_since: Option<Instant> = None;
     loop {
         changed.borrow_and_update();
         let now = Instant::now();
+        if read_mark(&reads) > mark {
+            let since = *partial_since.get_or_insert(now);
+            if now.duration_since(since) >= frames.limits.deadlines.message {
+                tracing::debug!(target: "renders", "a viewer's message was not whole within its deadline");
+                return;
+            }
+        }
         let mut due = Vec::new();
         let mut next: Option<Instant> = None;
         let stats = {
@@ -410,27 +490,90 @@ async fn viewer(mut socket: WebSocket, frames: Arc<Frames>) {
             sent[i] = n;
             sent_at[i] = Some(now);
         }
+        // Wake at least once a second to look at the inbound message deadline.
+        let wake = next.map_or(now + Duration::from_secs(1), |t| {
+            t.min(now + Duration::from_secs(1))
+        });
         tokio::select! {
             r = changed.changed() => if r.is_err() {
                 return;
             },
-            _ = tokio::time::sleep_until(next.unwrap_or(now)), if next.is_some() => {}
-            msg = socket.recv() => match msg {
-                Some(Ok(Message::Text(text))) => {
-                    if let Some(ms) = want(&text) {
+            _ = tokio::time::sleep_until(wake) => {}
+            msg = socket.recv_text() => match msg {
+                Some(text) => {
+                    mark = read_mark(&reads);
+                    partial_since = None;
+                    if let Some(ms) = text.as_deref().and_then(want) {
                         per_tile = ms;
                     }
                 }
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
-                Some(Ok(_)) => {}
+                None => return,
             },
         }
     }
 }
 
-/// `fcvm fleet renders-frames`: read the roster, listen, then apply the feed until it ends.
+/// The descriptors this process may open, raised to its hard limit; an error when that leaves
+/// fewer than one a connection and [`SPARE_DESCRIPTORS`].
+fn enough_descriptors(open: usize) -> Result<u64> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: a struct of the size getrlimit writes.
+    anyhow::ensure!(
+        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0,
+        "reading RLIMIT_NOFILE: {}",
+        std::io::Error::last_os_error()
+    );
+    if limit.rlim_cur < limit.rlim_max {
+        limit.rlim_cur = limit.rlim_max;
+        // SAFETY: the values getrlimit returned, the soft one raised to the hard one.
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+    }
+    let need = open as u64 + SPARE_DESCRIPTORS;
+    anyhow::ensure!(
+        limit.rlim_cur >= need,
+        "the frame socket may hold {open} connections and needs {need} descriptors; RLIMIT_NOFILE is {}",
+        limit.rlim_cur
+    );
+    Ok(limit.rlim_cur)
+}
+
+/// The certificate file, or an error that names it, the user that cannot read it and what
+/// must hold for it.
+pub fn load_certificate(
+    file: &std::path::Path,
+) -> Result<Arc<crate::fleet::aggregate::tls::CertFile>> {
+    crate::fleet::aggregate::tls::CertFile::load(file).map_err(|e| {
+        anyhow::anyhow!(
+            "the frame socket's certificate {} cannot be used by uid {} ({e:#}): the agent's user must read it (the agent's --tls-dir, which it writes 0600 as that user)",
+            file.display(),
+            nix::unistd::geteuid()
+        )
+    })
+}
+
+/// `fcvm fleet renders-frames`: the feed on standard input.
 pub async fn cmd(args: FleetRendersFramesArgs) -> Result<()> {
-    let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    let input = tokio::io::BufReader::new(tokio::io::stdin());
+    run(&args, input, |addrs| {
+        for a in addrs {
+            eprintln!("renders frames serving on {a}");
+        }
+    })
+    .await
+}
+
+/// Read the roster from `input`, listen on `args`' addresses (`ready` is told where), then
+/// apply the feed until it ends (the module is gone: `Ok`) or a listener stops.
+pub async fn run<R: AsyncBufRead + Unpin>(
+    args: &FleetRendersFramesArgs,
+    input: R,
+    ready: impl FnOnce(&[SocketAddr]),
+) -> Result<()> {
+    enough_descriptors(LIMITS.open)?;
+    let mut lines = input.lines();
     let first = lines
         .next_line()
         .await?
@@ -441,36 +584,41 @@ pub async fn cmd(args: FleetRendersFramesArgs) -> Result<()> {
         bail!("the feed's first line is not the roster: {first}");
     };
     let frames = Frames::new(pages, args.store.clone(), LIMITS);
-    let mut serving = tokio::task::JoinSet::new();
-    for addr in &args.listen {
+    let certs = match (&args.tls_file, args.tls_listen.is_empty()) {
+        (Some(file), false) => {
+            let certs = load_certificate(file)?;
+            tokio::spawn(
+                certs
+                    .clone()
+                    .watch(crate::fleet::aggregate::tls::RELOAD, "frame socket"),
+            );
+            Some(certs)
+        }
+        (None, false) => bail!("--tls-listen needs --tls-file"),
+        _ => None,
+    };
+    let mut listeners = Vec::new();
+    for (addr, tls) in args
+        .listen
+        .iter()
+        .map(|a| (a, None))
+        .chain(args.tls_listen.iter().map(|a| (a, certs.clone())))
+    {
         let l = tokio::net::TcpListener::bind(addr)
             .await
             .with_context(|| format!("listening on {addr}"))?;
-        eprintln!("renders frames serving on {}", l.local_addr()?);
-        let app = frames
-            .router()
-            .into_make_service_with_connect_info::<Peer>();
-        let addr = addr.clone();
-        serving.spawn(async move { (addr, axum::serve(l, app).await) });
+        listeners.push((l, tls));
     }
-    if !args.tls_listen.is_empty() {
-        use crate::fleet::aggregate::tls;
-        let file = args
-            .tls_file
-            .as_deref()
-            .context("--tls-listen needs --tls-file")?;
-        let certs = tls::CertFile::load(file)?;
-        tokio::spawn(certs.clone().watch(tls::RELOAD));
-        for addr in &args.tls_listen {
-            let l = tls::TlsListener::bind(addr, certs.clone()).await?;
-            eprintln!("renders frames serving with TLS on {}", l.address());
-            let app = frames
-                .router()
-                .into_make_service_with_connect_info::<Peer>();
-            let addr = addr.clone();
-            serving.spawn(async move { (addr, axum::serve(l, app).await) });
-        }
+    let addrs: Vec<SocketAddr> = listeners
+        .iter()
+        .map(|(l, _)| l.local_addr())
+        .collect::<std::io::Result<_>>()?;
+    let mut serving = tokio::task::JoinSet::new();
+    for (l, tls) in listeners {
+        let frames = frames.clone();
+        serving.spawn(async move { frames.serve(l, tls).await });
     }
+    ready(&addrs);
     loop {
         tokio::select! {
             line = lines.next_line() => match line? {
@@ -481,11 +629,7 @@ pub async fn cmd(args: FleetRendersFramesArgs) -> Result<()> {
                 // The module is gone.
                 None => return Ok(()),
             },
-            Some(done) = serving.join_next() => match done {
-                Ok((addr, Ok(()))) => bail!("the listener on {addr} stopped"),
-                Ok((addr, Err(e))) => return Err(anyhow::Error::from(e).context(format!("serving on {addr}"))),
-                Err(e) => return Err(e.into()),
-            },
+            Some(done) = serving.join_next() => bail!("a listener stopped: {done:?}"),
         }
     }
 }
@@ -498,6 +642,45 @@ pub(crate) mod tests {
     use tokio_tungstenite::tungstenite;
 
     pub type Ws = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+    /// The server's side of a WebSocket over any stream, for a viewer's loop in tests.
+    pub struct Tung<S>(pub tokio_tungstenite::WebSocketStream<S>);
+
+    impl<S> ViewerSocket for Tung<S>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+    {
+        async fn send_text(&mut self, text: &str) -> bool {
+            self.0
+                .send(tungstenite::Message::Text(text.into()))
+                .await
+                .is_ok()
+        }
+
+        async fn recv_text(&mut self) -> Option<Option<String>> {
+            match self.0.next().await {
+                Some(Ok(tungstenite::Message::Text(t))) => Some(Some(t.to_string())),
+                Some(Ok(tungstenite::Message::Close(_))) | Some(Err(_)) | None => None,
+                Some(Ok(_)) => Some(None),
+            }
+        }
+    }
+
+    /// A viewer's loop on the server's half of an in-memory pipe of `size` bytes; the client's
+    /// half is returned unread.
+    pub async fn piped_viewer(
+        frames: &Arc<Frames>,
+        size: usize,
+    ) -> (tokio::task::JoinHandle<()>, tokio::io::DuplexStream) {
+        let (server, client) = tokio::io::duplex(size);
+        let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            server,
+            tungstenite::protocol::Role::Server,
+            None,
+        )
+        .await;
+        (tokio::spawn(viewer(Tung(ws), frames.clone(), None)), client)
+    }
 
     pub fn pages(n: usize) -> Vec<RendersPage> {
         (0..n)
@@ -530,10 +713,8 @@ pub(crate) mod tests {
     pub async fn serve(frames: &Arc<Frames>) -> SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = frames
-            .router()
-            .into_make_service_with_connect_info::<Peer>();
-        tokio::spawn(async move { axum::serve(listener, app).await });
+        let frames = frames.clone();
+        tokio::spawn(async move { frames.serve(listener, None).await });
         addr
     }
 
@@ -765,6 +946,7 @@ pub(crate) mod tests {
             Limits {
                 total: 3,
                 per_source: 2,
+                ..LIMITS
             },
         );
         let addr = serve(&frames).await;
@@ -812,7 +994,11 @@ pub(crate) mod tests {
             ("fd00::5", false),
             ("::ffff:127.0.0.1", true),
         ] {
-            assert_eq!(counted_by_source(ip.parse().unwrap()), counted, "{ip}");
+            assert_eq!(
+                wire::counted_by_source(ip.parse().unwrap()),
+                counted,
+                "{ip}"
+            );
         }
     }
 
@@ -881,5 +1067,167 @@ pub(crate) mod tests {
             assert_eq!(code, want, "{path}");
             assert_ne!(body, b"secret", "{path}");
         }
+    }
+
+    /// A send that makes no progress ends the viewer's connection at the send deadline, and the
+    /// publisher does not wait for it meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn a_send_that_makes_no_progress_ends_the_connection() {
+        let (frames, _store, p) = frames(14, LIMITS);
+        // the hello alone (the roster) is more than the pipe holds
+        let (task, client) = piped_viewer(&frames, 256).await;
+        tokio::task::yield_now().await;
+        let started = std::time::Instant::now();
+        for k in 0..20_000u64 {
+            let tile = (k as usize) % 28;
+            frames.apply(Feed::Render {
+                n: k / 28 + 1,
+                render: render(tile / 14, &p[tile % 14], k + 1, true),
+            });
+        }
+        assert!(started.elapsed() < Duration::from_secs(2));
+        tokio::time::sleep(SEND_DEADLINE - Duration::from_secs(1)).await;
+        assert!(!task.is_finished(), "ended before its deadline");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(task.is_finished(), "a blocked send outlived its deadline");
+        drop(client);
+    }
+
+    /// `run`, the process's loop: the roster from its input, its listener served, the feed
+    /// applied, and the end of its input ends it. A first line that is not the roster is an
+    /// error.
+    #[tokio::test]
+    async fn the_feed_loop_serves_its_roster_and_ends_with_its_input() {
+        use tokio::io::AsyncWriteExt;
+        let store = tempfile::tempdir().unwrap();
+        let p = pages(2);
+        let args = FleetRendersFramesArgs {
+            store: store.path().to_path_buf(),
+            listen: vec!["127.0.0.1:0".into()],
+            tls_listen: vec![],
+            tls_file: None,
+        };
+        let (mut to, from) = tokio::io::duplex(1 << 16);
+        let (ready, addrs) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            run(&args, tokio::io::BufReader::new(from), move |a| {
+                let _ = ready.send(a.to_vec());
+            })
+            .await
+        });
+        let feed = |f: Feed| format!("{}\n", serde_json::to_string(&f).unwrap());
+        to.write_all(feed(Feed::Roster { pages: p.clone() }).as_bytes())
+            .await
+            .unwrap();
+        let addr = addrs.await.unwrap()[0];
+        to.write_all(
+            feed(Feed::Render {
+                n: 1,
+                render: render(1, &p[1], 5, true),
+            })
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut ws = connect(addr, None, None).await.unwrap();
+        assert_eq!(
+            next(&mut ws).await["pages"],
+            serde_json::to_value(&p).unwrap()
+        );
+        let r = next(&mut ws).await;
+        assert_eq!(
+            (r["page"].as_str(), r["seq"].as_u64()),
+            (Some(p[1].id.as_str()), Some(5))
+        );
+        drop(to);
+        let ended = tokio::time::timeout(Duration::from_secs(5), task).await;
+        assert!(ended.expect("the end of input ends it").unwrap().is_ok());
+
+        let args = FleetRendersFramesArgs {
+            store: store.path().to_path_buf(),
+            listen: vec![],
+            tls_listen: vec![],
+            tls_file: None,
+        };
+        let input =
+            tokio::io::BufReader::new(&b"{\"type\":\"stats\",\"at\":1,\"report\":{}}\n"[..]);
+        let refused = run(&args, input, |_| {}).await.unwrap_err();
+        assert!(
+            refused.to_string().contains("not the roster"),
+            "{refused:#}"
+        );
+    }
+
+    /// A viewer over TLS with the certificate file the agent writes.
+    #[tokio::test]
+    async fn a_tls_round_trip_with_the_certificate_file() {
+        use tokio::io::AsyncWriteExt;
+        let dir = tempfile::tempdir().unwrap();
+        let ck = rcgen::generate_simple_self_signed(vec!["frames.example.test".into()]).unwrap();
+        let file = dir.path().join("tls.json");
+        std::fs::write(
+            &file,
+            json!({"cert": ck.cert.pem(), "key": ck.signing_key.serialize_pem()}).to_string(),
+        )
+        .unwrap();
+        let args = FleetRendersFramesArgs {
+            store: dir.path().join("shots"),
+            listen: vec![],
+            tls_listen: vec!["127.0.0.1:0".into()],
+            tls_file: Some(file),
+        };
+        let (mut to, from) = tokio::io::duplex(1 << 16);
+        let (ready, addrs) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            run(&args, tokio::io::BufReader::new(from), move |a| {
+                let _ = ready.send(a.to_vec());
+            })
+            .await
+        });
+        let roster = Feed::Roster { pages: pages(1) };
+        to.write_all(format!("{}\n", serde_json::to_string(&roster).unwrap()).as_bytes())
+            .await
+            .unwrap();
+        let addr = addrs.await.unwrap()[0];
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ck.cert.der().clone()).unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect("frames.example.test".try_into().unwrap(), tcp)
+            .await
+            .unwrap();
+        let (mut ws, _) = tokio_tungstenite::client_async("wss://frames.example.test/frames", tls)
+            .await
+            .unwrap();
+        let hello = loop {
+            if let tungstenite::Message::Text(t) = ws.next().await.unwrap().unwrap() {
+                break serde_json::from_str::<serde_json::Value>(&t).unwrap();
+            }
+        };
+        assert_eq!(hello["type"], "hello");
+        drop(to);
+    }
+
+    /// A certificate the process cannot read is an error that names the file and the user.
+    #[test]
+    fn an_unreadable_certificate_names_its_file_and_user() {
+        let dir = tempfile::tempdir().unwrap();
+        // a directory where the file should be: no user can read it as a file
+        let path = dir.path().join("tls.json");
+        std::fs::create_dir(&path).unwrap();
+        let e = format!("{:#}", load_certificate(&path).err().unwrap());
+        assert!(e.contains(&path.display().to_string()), "{e}");
+        assert!(
+            e.contains(&format!("uid {}", nix::unistd::geteuid())),
+            "{e}"
+        );
+        assert!(e.contains("--tls-dir"), "{e}");
     }
 }

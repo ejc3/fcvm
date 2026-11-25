@@ -125,11 +125,45 @@ pub struct Spec {
 }
 
 impl Spec {
+    /// The frame process runs under `SCHED_IDLE`: it shares the harness's CPUs with the replays
+    /// and the drivers, which serve every measured render, and is given a CPU only when none of
+    /// them wants it.
     fn command(&self) -> std::process::Command {
+        use std::os::unix::process::CommandExt;
         let mut cmd = std::process::Command::new(&self.exe);
         cmd.args(["fleet", "renders-frames"]).args(&self.args);
+        // SAFETY: one async-signal-safe syscall in the forked child.
+        unsafe {
+            cmd.pre_exec(|| {
+                let param = libc::sched_param { sched_priority: 0 };
+                if libc::sched_setscheduler(0, libc::SCHED_IDLE, &param) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         cmd
     }
+}
+
+/// The frame process's memory limit (`memory.max` of `renders-harness/frames`). A connection
+/// holds at most hyper's read buffer (16 KiB), rustls's buffers (64 KiB of plaintext to send
+/// and two records, 34 KiB) and one piece of an image (16 KiB): 130 KiB, and a WebSocket up
+/// to 260 KiB more for its message buffers. 2048 connections, 256 of them WebSockets, hold
+/// at most 2048 x 130 KiB + 256 x 260 KiB = 325 MiB; with the process itself and the store's
+/// pages that it reads, 512 MiB. At the limit the kernel kills the process and the feed
+/// starts it again.
+pub const MEMORY_MAX: u64 = 512 << 20;
+
+/// Write [`MEMORY_MAX`] to the cgroup at `dir`, and no swap where the cgroup has the file.
+pub fn limit_memory(dir: &std::path::Path) -> Result<()> {
+    std::fs::write(dir.join("memory.max"), MEMORY_MAX.to_string())
+        .with_context(|| format!("writing {}/memory.max", dir.display()))?;
+    let swap = dir.join("memory.swap.max");
+    if swap.exists() {
+        std::fs::write(&swap, "0").with_context(|| format!("writing {}", swap.display()))?;
+    }
+    Ok(())
 }
 
 /// Write `lines` to `to`, one JSON object a line.
@@ -224,7 +258,7 @@ pub async fn supervise(spec: Spec, cell: Arc<Cell>, restarts: Arc<AtomicU64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fleet::renders::frames::tests::{connect, next, pages, render, serve};
+    use crate::fleet::renders::frames::tests::{connect, next, pages, piped_viewer, render, serve};
     use crate::fleet::renders::frames::{Frames, LIMITS};
     use futures_util::StreamExt;
     use tokio::io::AsyncBufReadExt;
@@ -345,12 +379,12 @@ mod tests {
             "{render_lines} render lines for {total} renders: the feed queued them"
         );
 
-        // The frame process's hop: a viewer that never reads.
+        // The frame process's hop: a viewer whose pipe holds 2 KiB and is not read, so its
+        // sends block at once (the hello alone is about 1 KiB).
         let store = tempfile::tempdir().unwrap();
         let frames = Frames::new(p.clone(), store.path().to_path_buf(), LIMITS);
-        let addr = serve(&frames).await;
-        let stalled = connect(addr, None, None).await.unwrap();
-        let connected = Instant::now();
+        let (blocked, pipe) = piped_viewer(&frames, 2048).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
         let started = Instant::now();
         for k in 0..2 * total {
             let tile = (k as usize) % tiles;
@@ -368,33 +402,81 @@ mod tests {
             "{} applications took {took:?}",
             2 * total
         );
+        assert!(
+            !blocked.is_finished(),
+            "the viewer's send is blocked, not ended"
+        );
         // Another viewer is served at once: every tile's latest.
+        let addr = serve(&frames).await;
         let mut other = connect(addr, None, None).await.unwrap();
         assert_eq!(next(&mut other).await["type"], "hello");
         for _ in 0..tiles {
             let r = next(&mut other).await;
             assert!(r["seq"].as_u64().unwrap() > 2 * total - tiles as u64, "{r}");
         }
-        // The stalled one, read now, was sent what its time allows, not what was published.
-        let mut stalled = stalled;
-        let mut sent = 0u64;
+        // The blocked one, read now: what was in its pipe, then each tile's latest once, with
+        // what it was not sent counted; nothing queued behind the block.
+        let mut client = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            pipe,
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            None,
+        )
+        .await;
+        let mut renders = Vec::new();
+        // longer than a tile's least time between two renders (500 ms)
         while let Ok(Some(Ok(m))) =
-            tokio::time::timeout(Duration::from_millis(300), stalled.next()).await
+            tokio::time::timeout(Duration::from_millis(800), client.next()).await
         {
-            if matches!(&m, tokio_tungstenite::tungstenite::Message::Text(t) if t.contains("\"render\""))
-            {
-                sent += 1;
+            if let tokio_tungstenite::tungstenite::Message::Text(t) = m {
+                let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+                if v["type"] == "render" {
+                    renders.push(v);
+                }
             }
         }
-        let windows = connected.elapsed().as_millis() as u64 / 500 + 2;
         assert!(
-            sent <= tiles as u64 * windows,
-            "{sent} renders sent to a viewer that read none of them ({} published)",
+            renders.len() <= 2 * tiles,
+            "{} renders sent to a viewer that was blocked ({} published)",
+            renders.len(),
             2 * total
+        );
+        let latest = renders
+            .iter()
+            .filter(|r| r["seq"].as_u64().unwrap() > 2 * total - tiles as u64)
+            .count();
+        assert_eq!(latest, tiles, "each tile's latest once: {renders:?}");
+        assert!(
+            renders
+                .iter()
+                .any(|r| r["skipped"].as_u64().unwrap() > 1000),
+            "the renders it was not sent are counted"
         );
     }
 
-    /// A frame process that exits is started again (its feed with it) and counted.
+    /// The frame process's memory limit is the stated number, and swap is off where the
+    /// cgroup has it.
+    #[test]
+    fn the_frame_process_is_given_its_memory_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("memory.max"), "max").unwrap();
+        std::fs::write(dir.path().join("memory.swap.max"), "max").unwrap();
+        limit_memory(dir.path()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("memory.max")).unwrap(),
+            "536870912"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("memory.swap.max")).unwrap(),
+            "0"
+        );
+        let none = tempfile::tempdir().unwrap();
+        std::fs::write(none.path().join("memory.max"), "max").unwrap();
+        limit_memory(none.path()).unwrap();
+        assert!(!none.path().join("memory.swap.max").exists());
+    }
+
+    /// A frame process that exits is started again (its feed with it) and counted. It runs
+    /// under SCHED_IDLE.
     #[tokio::test]
     async fn a_frame_process_that_exits_is_started_again() {
         let dir = tempfile::tempdir().unwrap();
@@ -402,7 +484,10 @@ mod tests {
         let seen = dir.path().join("seen");
         std::fs::write(
             &script,
-            format!("#!/bin/sh\nhead -n 1 >> {}\nexit 3\n", seen.display()),
+            format!(
+                "#!/bin/sh\ngrep -m1 '^policy' /proc/$$/sched >> {seen}\nhead -n 1 >> {seen}\nexit 3\n",
+                seen = seen.display()
+            ),
         )
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -424,7 +509,14 @@ mod tests {
         task.abort();
         let _ = task.await;
         let text = std::fs::read_to_string(&seen).unwrap();
-        assert!(text.lines().count() >= 2, "{text}");
-        assert!(text.lines().all(|l| l.contains("\"roster\"")), "{text}");
+        let (policies, rosters): (Vec<&str>, Vec<&str>) =
+            text.lines().partition(|l| l.starts_with("policy"));
+        assert!(rosters.len() >= 2, "{text}");
+        assert!(rosters.iter().all(|l| l.contains("\"roster\"")), "{text}");
+        // SCHED_IDLE is policy 5
+        assert!(
+            policies.iter().all(|l| l.trim_end().ends_with(" 5")),
+            "{text}"
+        );
     }
 }
