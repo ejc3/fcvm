@@ -177,15 +177,16 @@ the top of `mock/main.ts`, and `POST /mock/potato {"size": n}` starts it over at
 each with the page's latest screenshot, the meter, the count and a strip of one mark per render;
 the centre's figures from the host's report; a text and a transform viewers put on every page;
 each half's Setup list; and under the wall the recorded campaign's table
-(`core/renders-reference.gen.ts`). The roster, the frame socket's names and the last report come
-from `/live`; the page connects to the host's frame socket by its IPv6 name, then its IPv4 one,
+(`core/renders-reference.gen.ts`). The roster, the frame socket's names (`state.renders.frame_url`
+and `frame_url_v4`), `draining` and the last report come from `/live`; the page connects to the host's frame socket by its IPv6 name, then its IPv4 one,
 and fetches a tile's image only when its hash changes, at most once a second a tile (every 3 s on
 a phone, which also asks the host for a render a tile every 2 s instead of every 0.5 s). Every
 word is in `core/pages-text.ts`, the owner's text for the mode, and the suite checks every word on
 the page against it. The mock has no renders host unless `FLEET_MOCK_RENDERS=1` is set, with
 `FLEET_MOCK_RENDERS_PORT` for its frame socket (`<block+4>`); the other `FLEET_MOCK_RENDERS_*`
 knobs are at the top of `mock/main.ts`. `POST /mock/renders` sets faults: `{"ipv6_down": true}`,
-`{"down": true}` (neither name answers), `{"draining": true}`, `{"absent": true}` (no host of the
+`{"down": true}` (neither name answers), `{"draining": true}` (`state.renders.draining`; the host
+goes on serving), `{"absent": true}` (no host of the
 mode), `{"stopped": "fcvm/<page>"}`, `{"unsupported": "<page>"}`, `{"shots_fail": "<side>/<page>"}`,
 `{"shots_slow_ms": n}`, and `{"reset": true}`.
 

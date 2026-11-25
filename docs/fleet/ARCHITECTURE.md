@@ -2598,13 +2598,15 @@ transforms it draws at that commit) and `kitesurf-bundles.txt` (the two bundles'
 ### The page
 
 `fleet/web` draws the mode at `?mode=pages` (`app/_wall/Pages.tsx`, the view model in
-`core/pages.ts`). The roster, the frame socket's two names and the host's last report come from
-`/live` `state.renders`; per-render events and the report once a second come from the host's frame
+`core/pages.ts`). The roster, the frame socket's two names (`state.renders.frame_url` and
+`frame_url_v4`, as the coordinator publishes them; never the report's), `draining` and the host's
+last report come from `/live` `state.renders`; per-render events and the report once a second come from the host's frame
 socket (`core/pages-frames.ts`: `hello`, `render`, `stats` from the host; `want` from the page).
 
 - **The socket.** The IPv6 name first, the IPv4 name (`frame_url_v4`) at once when it fails or has
   not opened in 5 s, then a wait (0.5 s doubling to 10 s) and both again. The family that opened is
-  tried first after a close.
+  tried first after a close. A connection closed before the upgrade with no response (the host's
+  IPv4 front does that to a ninth connection from one source) is a failure like any other.
 - **The images.** A tile's image is fetched only when its `render` carries a new `sha256`, at most
   once a second a tile (every 3 s on a screen 600 px wide or less, which also sends
   `want` with 2000 ms a tile instead of 500). It is loaded off screen and drawn once it has
@@ -2612,7 +2614,8 @@ socket (`core/pages-frames.ts`: `hello`, `render`, `stats` from the host; `want`
   is tried again at the next turn under the cap.
 - **States.** Every tile has a state and a reason in the owner's words (`core/pages-text.ts`): no
   image yet ("Waiting for the first render" with a clock); the host's socket unreachable on both
-  names, the host gone from `/live`, the fleet asleep, or an image that failed with none shown or
+  names, the host draining (`state.renders.draining`) while its socket is not open, the host gone
+  from `/live`, the fleet asleep, or an image that failed with none shown or
   three times in a row ("Cannot reach this tile. Trying again."); a tile the host reports stopped
   ("No screenshot for N s. Trying again."); a page Kitesurf does not support. Without the socket
   the figures are the `/live` report's, with its age.
@@ -2621,6 +2624,10 @@ socket (`core/pages-frames.ts`: `hello`, `render`, `stats` from the host; `want`
   than 10% under the other's. The hold line adds the search's five-minute hold
   (`renders_search.rs`) to `backed_off.at`, because the report does not carry when a hold ends.
   While a Chromium-only transform is set the page compares nothing across the sides.
+- **Setup lists.** TEXT.md's items, each from the host's `build` name for it (PROTOCOL.md, "`build`
+  names"): `vcpus`, `page_size`, `kernel`, `fcvm_commit`, `kitesurf_commit`, `recycle_mib`,
+  `instance_type`, with the engines and renders in flight from the report and the pinned CPUs
+  from `state.renders.cpus`. An item the host sends no name for is left out.
 - **Words.** Every string is in `core/pages-text.ts`; `core/test/pages-text.test.ts` pins each
   one, and the e2e suite checks every word on the page against them.
 - **The recorded table** is `RENDERS_REFERENCE.regimes.held` (`core/renders-reference.gen.ts`).

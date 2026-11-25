@@ -21,7 +21,7 @@ import { MockPhones, type MockPhonesOptions } from "./phones.ts";
 import { MockPotato, type MockPotatoOptions } from "./potato.ts";
 import { MockWindows, type MockWindowsOptions } from "./windows.ts";
 import { MockMinecraft, type MockMinecraftOptions } from "./minecraft.ts";
-import { MockRenders, RENDERS_HOST, type MockRendersOptions } from "./renders.ts";
+import { MockRenders, type MockRendersOptions } from "./renders.ts";
 
 export interface CoordinatorOptions {
   port: number;
@@ -522,11 +522,8 @@ export class MockCoordinator {
         borrowed: t.borrowed && { until: t.borrowed.until },
       })),
       fleet: {
-        hosts: [
-          ...this.hosts.map((h) => ({ name: h.name, arch: "x86_64", gpus: [], draining: h.draining })),
-          // pages mode: a renders host being replaced is listed draining under its name
-          ...(this.renders?.isDraining ? [{ name: RENDERS_HOST, arch: "aarch64", gpus: [], draining: true }] : []),
-        ],
+        // The renders host is no host of the wall's (PROTOCOL.md, "Pages mode"): never listed here.
+        hosts: this.hosts.map((h) => ({ name: h.name, arch: "x86_64", gpus: [], draining: h.draining })),
         gpus: fcvmGpus,
         fcvm_gpus: fcvmGpus,
         ec2_instances: ec2,

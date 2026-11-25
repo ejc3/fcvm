@@ -16,6 +16,7 @@ import {
 } from "../pages.ts";
 import * as T from "../pages-text.ts";
 import { RENDERS_REFERENCE } from "../renders-reference.gen.ts";
+import { noneListedText } from "../view.ts";
 import { parseServerMsg, type FleetState, type Renders, type RendersReport, type RendersSide } from "../protocol.ts";
 import { initialState, reduce, type ClientState } from "../store.ts";
 import { EPOCH, fleet, snapshotText } from "./fixtures.ts";
@@ -71,9 +72,12 @@ function renders(over: Partial<Renders> = {}): Renders {
     pages: PAGES,
     cpus: 40,
     confined: true,
-    build: { instance: "example-instance", kernel: "example-kernel" },
+    build: { instance_type: "example-instance", kernel: "example-kernel" },
     report: report(),
     report_at: T0 - 1000,
+    frame_url: "wss://renders-h1-tok.tiles.example.test/frames",
+    frame_url_v4: "wss://renders-h1-tok-v4.tiles.example.test/frames",
+    draining: false,
     overlay: null,
     transforms: { both: ["mirror", "flip", "rotate", "scale", "zoom", "skew"], chromium_only: ["invert", "tilt", "blur"] },
     max_overlay_chars: 40,
@@ -135,6 +139,10 @@ describe("state.renders", () => {
     expect(r.report!.sides["kitesurf"]!.engines).toBe(48);
     expect(r.report!.tiles[1]).toMatchObject({ page: "example", side: "kitesurf", state: "waiting", last_ms: null });
     expect(r.overlay).toBeNull();
+    expect([r.frame_url, r.frame_url_v4, r.draining]).toEqual([null, null, false]);
+    const named = parseServerMsg(JSON.stringify({ type: "snapshot", version: 1, state: { ...raw, renders: { ...raw.renders, frame_url: "wss://renders-h1-x.example.test/frames", frame_url_v4: "wss://renders-h1-x-v4.example.test/frames", draining: true } } }));
+    if (named.type !== "snapshot") throw new Error("not a snapshot");
+    expect([named.state.renders!.frame_url, named.state.renders!.frame_url_v4, named.state.renders!.draining]).toEqual(["wss://renders-h1-x.example.test/frames", "wss://renders-h1-x-v4.example.test/frames", true]);
   });
 });
 
@@ -212,11 +220,14 @@ describe("every tile says what is happening, with the last report's numbers and 
     expect(v.centre.rate?.values).toEqual(["23.0", "31.0"]);
   });
 
-  it("the host draining and its socket gone: the same", () => {
+  it("the host draining (state.renders.draining): every tile says so before its socket has failed", () => {
     const urls = { v6: "wss://a/frames", v4: "wss://b/frames" };
-    const l = linkFailed(linkFailed(linkStart(linkInit(), urls, T0 - 6000), urls, T0 - 3000), urls, T0 - 1000);
-    const st = fleetWith(renders(), { fleet: { ...fleet().fleet, hosts: [{ name: "h1", draining: true }] } });
-    expect(states(pagesView(input({ state: stateWith(st), link: l, frames: framesInit() })))).toEqual([T.UNREACHABLE]);
+    const connecting = linkStart(linkInit(), urls, T0 - 1000);
+    const draining = pagesView(input({ state: stateWith(fleetWith(renders({ draining: true }))), link: connecting, frames: framesInit() }));
+    expect(states(draining)).toEqual([T.UNREACHABLE]);
+    // the renders host is no host of the wall's: a wall host of the same name draining says nothing here
+    const wallHost = fleetWith(renders(), { fleet: { ...fleet().fleet, hosts: [{ name: "h1", draining: true }] } });
+    expect(states(pagesView(input({ state: stateWith(wallHost), link: connecting, frames: framesInit() })))).toEqual([T.WAITING]);
   });
 
   it("no host of the mode now: the pages last seen say they cannot be reached; never seen, one line", () => {
@@ -371,13 +382,31 @@ describe("the overlay and the transforms", () => {
 });
 
 describe("Setup and the recorded table", () => {
-  it("each half's Setup list from the host's build and its side's setup", () => {
-    const r = renders({ build: { instance: "example-instance", kernel: "example-kernel", fcvm_commit: "abc123", kitesurf_commit: "f00dfeed00112233", workerd: "v1.2" } });
-    r.report!.sides["fcvm"] = side({ setup: { vcpus: "4", memory_mib: "1024", page_size: "2 MiB" } });
-    r.report!.sides["kitesurf"] = side({ engines: 38, setup: { recycle_mib: "4096" } }, { in_flight: 38 });
+  it("each half's Setup list: TEXT.md's items, from the host's build names (PROTOCOL.md), nothing for an item the host does not send", () => {
+    const r = renders({
+      build: {
+        instance_type: "example-instance",
+        kernel: "example-kernel",
+        fcvm_commit: "abc123",
+        kitesurf_commit: "f00dfeed00112233",
+        bundle_sha256: "e".repeat(64),
+        viewport: "1280x720",
+        vcpus: "4",
+        page_size: "2 MiB",
+        recycle_mib: "4096",
+        // names no host sends: never shown
+        instance: "not-this",
+        memory_mib: "1024",
+        workerd: "v1.2",
+        replay_protocol: "HTTP/2",
+        warm_renders: "20",
+      },
+    });
+    r.report!.sides["fcvm"] = side();
+    r.report!.sides["kitesurf"] = side({ engines: 38 }, { in_flight: 38 });
     const v = pagesView(input({ state: stateWith(fleetWith(r)), frames: framesInit(), link: linkInit() }));
-    expect(v.halves[0]!.setup.map((x) => x.text)).toEqual(["4 vCPU", "1024 MiB", "2 MiB pages", `one snapshot for all ${PAGES.length} pages`, "kernel example-kernel", "fcvm abc123", "16 renders in flight", "40 pinned CPUs a side", "example-instance"]);
-    expect(v.halves[1]!.setup.map((x) => x.text)).toEqual(["commit f00dfeed0011", "release build", "workerd v1.2", "38 engines", "engines recycled at 4 GiB", "38 renders in flight", "40 pinned CPUs a side", "example-instance"]);
+    expect(v.halves[0]!.setup.map((x) => x.text)).toEqual(["4 vCPU", "2 MiB pages", `one snapshot for all ${PAGES.length} pages`, "kernel example-kernel", "fcvm abc123", "16 renders in flight", "40 pinned CPUs a side", "example-instance"]);
+    expect(v.halves[1]!.setup.map((x) => x.text)).toEqual(["commit f00dfeed0011", "release build", "38 engines", "engines recycled at 4 GiB", "38 renders in flight", "40 pinned CPUs a side", "example-instance"]);
     expect(v.halves[0]!.header).toBe("Unmodified Chromium in a new 4-vCPU microVM per render.");
     expect(v.halves[1]!.header).toBe("Release build on workerd, kept warm.");
   });
@@ -452,5 +481,13 @@ describe("every string the view holds is one of the mode's", () => {
     strings(pagesView(inp), "", out);
     expect(out.length).toBeGreaterThan(5);
     expect(out.filter((s) => !T.isPageText(s))).toEqual([]);
+  });
+});
+
+describe("the renders host is no host of the wall's", () => {
+  it("other modes' words with only the renders host connected are those with no host at all", () => {
+    const awake = (r: Renders | null) => fleetWith(r, { fleet: { ...fleet().fleet, hosts: [] } });
+    expect(noneListedText(awake(renders({ draining: true })), "runs none", "phones")).toBe(noneListedText(awake(null), "runs none", "phones"));
+    expect(noneListedText(awake(renders()), "runs none", "phones")).toBe("No GPU host is up yet. The phones start when one is.");
   });
 });

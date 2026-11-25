@@ -118,6 +118,17 @@ test("a host that cannot be reached: every tile and the centre say so, with the 
   await expect(page.locator(`[data-testid="pg-tile"][data-status="${UNREACHABLE}"]`)).toHaveCount(0, { timeout: 30_000 });
 });
 
+test("a draining host (state.renders.draining) whose socket has gone: every tile says so", async ({ page }) => {
+  await admin("/mock/renders", { draining: true });
+  await openPages(page);
+  await expect(page.locator('[data-testid="pg-tile"] [data-testid="pg-img"]').first()).toBeVisible({ timeout: 20_000 });
+  expect((await mockRenders()) as unknown as { draining?: boolean }).toMatchObject({ draining: true });
+  // the host goes on serving while it drains: the tiles are live
+  await expect(page.locator(`[data-testid="pg-tile"][data-status="${UNREACHABLE}"]`)).toHaveCount(0);
+  await admin("/mock/renders", { down: true });
+  await expect(page.locator(`[data-testid="pg-tile"][data-status="${UNREACHABLE}"]`)).toHaveCount(await page.getByTestId("pg-tile").count(), { timeout: 10_000 });
+});
+
 test("with no IPv6 the IPv4 name is used", async ({ page }) => {
   await admin("/mock/renders", { ipv6_down: true });
   await openPages(page);

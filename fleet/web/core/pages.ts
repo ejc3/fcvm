@@ -286,6 +286,12 @@ function backoffLine(sd: RendersSide | undefined): string | null {
   return null;
 }
 
+/**
+ * A half's Setup list: TEXT.md's items, each from the host's `build` name for it (PROTOCOL.md,
+ * "Pages mode", `build` names), overridden by the side's live `setup` under the same name. An
+ * item the host sends no value for is left out: memory, workerd's version, the replay's protocol
+ * and the warm-up renders have no name today.
+ */
 function setupOf(side: Side, r: Renders, sd: RendersSide | undefined): SetupItem[] {
   const v: Record<string, string> = { ...r.build, ...(sd?.setup ?? {}) };
   const items: SetupItem[] = [];
@@ -299,7 +305,6 @@ function setupOf(side: Side, r: Renders, sd: RendersSide | undefined): SetupItem
   };
   if (side === "fcvm") {
     add(map("vcpus", T.setupVcpu));
-    add(map("memory_mib", T.setupMem));
     add(map("page_size", T.setupPageSize));
     add(T.setupOneSnapshot(n0(r.pages.length)));
     add(map("kernel", T.setupKernel));
@@ -307,17 +312,13 @@ function setupOf(side: Side, r: Renders, sd: RendersSide | undefined): SetupItem
   } else {
     add(map("kitesurf_commit", (c) => T.setupCommit(c.slice(0, 12))));
     add(T.SETUP_RELEASE);
-    add(map("workerd", T.setupWorkerd));
-    const engines = sd?.engines ?? (has("engines") !== null ? Number(has("engines")) : null);
-    if (engines !== null && Number.isFinite(engines)) add(T.setupEngines(engines));
-    add(map("replay_protocol", T.setupReplay));
-    add(map("warm_renders", T.setupWarmed));
+    if (sd?.engines !== null && sd?.engines !== undefined) add(T.setupEngines(sd.engines));
     const mib = has("recycle_mib");
     if (mib !== null && Number.isFinite(Number(mib))) add(T.setupRecycled(String(Math.round((Number(mib) / 1024) * 10) / 10)));
   }
   if (sd) add(T.setupInFlight(n0(sd.search.in_flight)));
   add(T.setupPinned(n0(r.cpus)));
-  add(has("instance"), true);
+  add(has("instance_type"), true);
   return items;
 }
 
@@ -380,8 +381,8 @@ export function pagesView(inp: PagesInput): PagesView {
   const hostNow = hostNowOf(inp.frames, inp.now) ?? (report !== null && reportAge !== null ? report.at + reportAge : null);
   const overlay = current?.overlay && current.overlay.until > srvNow ? current.overlay : null;
   const chromiumOnly = overlay !== null && overlay.chromium_only && overlay.transform !== null;
-  const hostName = current?.host ?? null;
-  const draining = hostName !== null && (st?.fleet.hosts.some((h) => h.name === hostName && h.draining) ?? false);
+  // The renders host is no host of the wall's (PROTOCOL.md, "Pages mode"): its notice is in this section only.
+  const draining = current?.draining === true;
   const asleep = st !== null && st.fleet.power.state !== "awake";
   // The words a tile and the centre use when the host's socket is not open.
   const cut = current === null || asleep || reach === "unreachable" || reach === "none" || (draining && reach !== "open");

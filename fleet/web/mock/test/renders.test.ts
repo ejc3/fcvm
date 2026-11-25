@@ -15,6 +15,27 @@ import { parseFrameMsg } from "../../core/pages-frames.ts";
 import { parseRenders, parseRendersReport } from "../../core/protocol.ts";
 import { MOCK_PAGES, MockRenders } from "../renders.ts";
 
+/** A Rust struct's field names, from the coordinator's source: the view the page reads. */
+function rustFields(struct: string): { all: string[]; optional: string[] } {
+  const src = readFileSync(new URL("../../../core/src/renders.rs", import.meta.url), "utf8");
+  const start = src.indexOf(`pub struct ${struct} {`);
+  if (start < 0) throw new Error(`no struct ${struct}`);
+  const body = src.slice(start, src.indexOf("\n}", start));
+  const all: string[] = [];
+  const optional: string[] = [];
+  let skip = false;
+  for (const line of body.split("\n")) {
+    if (line.includes("skip_serializing_if")) skip = true;
+    const m = /^\s+pub (\w+):/.exec(line);
+    if (m) {
+      all.push(m[1]!);
+      if (skip) optional.push(m[1]!);
+      skip = false;
+    }
+  }
+  return { all, optional };
+}
+
 const CONTRACT = { file: new URL("./fixtures/frames-contract.md", import.meta.url), heading: "## Messages" };
 
 /**
@@ -189,24 +210,21 @@ describe("the mock's faults", () => {
     r.fault({ reset: true });
   });
 
-  it("down refuses both names; draining answers 503 with a JSON reason", async () => {
+  it("down refuses both names; absent takes the mode away", async () => {
     r.fault({ down: true });
     expect((await collect(r.frameUrlV4(), 300)).opened).toBe(false);
-    r.fault({ reset: true, draining: true });
-    const refused = await new Promise<{ status: number; body: string }>((resolve) => {
-      const ws = new WebSocket(r.frameUrlV4());
-      ws.on("unexpected-response", (_req, res) => {
-        let body = "";
-        res.on("data", (d: Buffer) => (body += d.toString()));
-        res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
-      });
-      ws.on("error", () => {});
-    });
-    expect(refused.status).toBe(503);
-    expect((JSON.parse(refused.body) as { error: string }).error).toBe("the host is draining");
     r.fault({ reset: true, absent: true });
     expect(r.state()).toBeUndefined();
     r.fault({ reset: true });
+  });
+
+  it("draining is state.renders.draining, and the host goes on serving until it is gone", async () => {
+    expect(r.state()!["draining"]).toBeUndefined();
+    r.fault({ draining: true });
+    expect(r.state()!["draining"]).toBe(true);
+    expect((await collect(r.frameUrlV4(), 300)).opened).toBe(true);
+    r.fault({ reset: true });
+    expect(r.state()!["draining"]).toBeUndefined();
   });
 });
 
@@ -232,5 +250,72 @@ describe("the mock's overlay, as the coordinator applies it", () => {
     expect(await r.apply("v1", "renders_clear", {}, reply)).toMatchObject({ outcome: "committed" });
     now += 31_000;
     expect(await r.apply("v1", "renders_clear", {}, reply)).toEqual({ outcome: "refused", reason: reason("t8") });
+  });
+});
+
+describe("the mock's state.renders is main's RendersView", () => {
+  it("has the view's fields and no others, the frame names at its top level, and the overlay's and transforms' fields", async () => {
+    const view = rustFields("RendersView");
+    const st = r.state()!;
+    expect(Object.keys(st).filter((k) => !view.all.includes(k))).toEqual([]);
+    expect(view.all.filter((k) => !view.optional.includes(k) && !(k in st))).toEqual([]);
+    expect([st["frame_url"], st["frame_url_v4"]]).toEqual([r.frameUrl(), r.frameUrlV4()]);
+    // every path the coordinator's vector checks under /view/renders is a field of the view
+    const vector = JSON.parse(readFileSync(new URL("../../../core/tests/vectors/46_renders.json", import.meta.url), "utf8")) as { expect: { checks: Record<string, unknown> }[] };
+    const tops = new Set(vector.expect.flatMap((e) => Object.keys(e.checks)).filter((k) => k.startsWith("/view/renders/")).map((k) => k.split("/")[3]!));
+    expect([...tops].filter((k) => !view.all.includes(k))).toEqual([]);
+    // the overlay and the transforms
+    r.fault({ reset: true });
+    await r.apply("v9", "renders_transform", { name: "blur" }, { refuse: (x: string) => x, committed: (x: string) => x });
+    const o = r.state()!["overlay"] as Record<string, unknown>;
+    const ov = rustFields("OverlayView");
+    expect(Object.keys(o).filter((k) => !ov.all.includes(k))).toEqual([]);
+    expect(Object.keys(r.state()!["transforms"] as object).sort()).toEqual(rustFields("TransformsView").all.sort());
+    expect(parseRenders(r.state())).not.toBeNull();
+    r.fault({ reset: true });
+  });
+});
+
+describe("the mock's frame socket, as the host builds it", () => {
+  it("on connect: hello, then stats at once, then each tile's latest render with skipped 0", async () => {
+    const { msgs } = await collect(r.frameUrlV4(), 300);
+    expect(msgs[0]!["type"]).toBe("hello");
+    expect(msgs[1]!["type"]).toBe("stats");
+    const firstRenders = msgs.slice(2, 2 + MOCK_PAGES.length);
+    expect(firstRenders.every((m) => m["type"] === "render" && m["skipped"] === 0)).toBe(true);
+  });
+
+  it("answers every response with Access-Control-Allow-Origin: *", async () => {
+    for (const path of ["/other", `/shot/fcvm/example.com/${"0".repeat(64)}.jpg`, "/shot/x"]) {
+      const res = await fetch(`http://127.0.0.1:${r.port}${path}`);
+      expect(res.headers.get("access-control-allow-origin"), path).toBe("*");
+    }
+  });
+
+  it("lowers a want above an hour to an hour", async () => {
+    const ws = new WebSocket(r.frameUrlV4());
+    await new Promise((res) => ws.on("open", res));
+    ws.send(JSON.stringify({ type: "want", per_tile_ms: 10 * 3_600_000 }));
+    await new Promise((res) => setTimeout(res, 150));
+    expect(r.wants()).toContain(3_600_000);
+    ws.terminate();
+  });
+
+  it("over IPv4 a ninth connection from one source is closed without a byte", async () => {
+    const open: WebSocket[] = [];
+    for (let i = 0; i < 8; i++) {
+      const ws = new WebSocket(r.frameUrlV4());
+      await new Promise((res) => ws.on("open", res));
+      open.push(ws);
+    }
+    const ninth = await new Promise<{ opened: boolean; response: boolean }>((resolve) => {
+      const ws = new WebSocket(r.frameUrlV4());
+      let response = false;
+      ws.on("unexpected-response", () => (response = true));
+      ws.on("open", () => resolve({ opened: true, response }));
+      ws.on("error", () => resolve({ opened: false, response }));
+    });
+    expect(ninth).toEqual({ opened: false, response: false });
+    for (const ws of open) ws.terminate();
   });
 });

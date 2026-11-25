@@ -54,6 +54,10 @@ const HOLD_MS = 300_000;
 /** Connections at most, and from one source address (the contract's limits). */
 const MAX_CONNECTIONS = 256;
 const MAX_PER_SOURCE = 8;
+/** The host lowers a `want` above this to it. */
+const MAX_WANT_MS = 3_600_000;
+/** A viewer whose socket has not drained for this long is closed. */
+const READ_STALL_MS = 20_000;
 /** Images kept per tile after it moved on. */
 const SHOTS_KEPT = 5;
 const WINDOW_MS = 30_000;
@@ -149,6 +153,8 @@ interface SideState {
 interface Conn {
   ws: WebSocket;
   source: string;
+  /** Since when its send buffer has held bytes, or null while it reads. */
+  stalledSince: number | null;
   perTileMs: number;
   pending: Map<string, RenderMsg>;
   sentAt: Map<string, number>;
@@ -347,11 +353,17 @@ export class MockRenders {
         socket.destroy();
         return;
       }
+      // The host checks no Origin. Over its IPv4 name the host's front closes a connection over a
+      // limit without a byte; over IPv6 the host answers 503 with the reason.
+      const v4 = (req.headers.host ?? "").replace(/:\d+$/, "") === this.opts.publicHostV4;
       const refuse = (why: string) => {
+        if (v4) {
+          socket.destroy();
+          return;
+        }
         const body = JSON.stringify({ error: why });
-        socket.end(`HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+        socket.end(`HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
       };
-      if (this.draining) return refuse("the host is draining");
       const source = req.socket.remoteAddress ?? "";
       if (this.conns.size >= MAX_CONNECTIONS) return refuse(`${MAX_CONNECTIONS} viewers are connected, the most this host takes`);
       if ([...this.conns].filter((c) => c.source === source).length >= MAX_PER_SOURCE) return refuse(`${MAX_PER_SOURCE} connections from this address are open, the most this host takes from one`);
@@ -380,11 +392,6 @@ export class MockRenders {
 
   frameUrlV4(): string {
     return `ws://${this.opts.publicHostV4}:${this.port}/frames`;
-  }
-
-  /** Whether the coordinator lists the host draining (fleet.hosts). */
-  get isDraining(): boolean {
-    return this.draining;
   }
 
   // ---- the renders -------------------------------------------------------------------------
@@ -530,6 +537,14 @@ export class MockRenders {
 
   private flush(now: number): void {
     for (const c of this.conns) {
+      // A viewer that does not read is closed once its socket has not drained for READ_STALL_MS.
+      if (c.ws.bufferedAmount > 0) {
+        c.stalledSince ??= now;
+        if (now - c.stalledSince >= READ_STALL_MS) {
+          c.ws.terminate();
+          continue;
+        }
+      } else c.stalledSince = null;
       for (const [key, msg] of c.pending) {
         const last = c.sentAt.get(key) ?? -Infinity;
         if (now - last < c.perTileMs) continue;
@@ -541,22 +556,30 @@ export class MockRenders {
   }
 
   private connect(ws: WebSocket, source: string): void {
-    const c: Conn = { ws, source, perTileMs: 500, pending: new Map(), sentAt: new Map() };
+    const c: Conn = { ws, source, stalledSince: null, perTileMs: 500, pending: new Map(), sentAt: new Map() };
     this.conns.add(c);
     ws.on("close", () => this.conns.delete(c));
     ws.on("error", () => {});
     ws.on("message", (data) => {
       try {
         const m = JSON.parse(String(data)) as { type?: unknown; per_tile_ms?: unknown };
-        if (m.type === "want" && typeof m.per_tile_ms === "number" && Number.isFinite(m.per_tile_ms)) c.perTileMs = Math.max(100, m.per_tile_ms);
+        if (m.type === "want" && typeof m.per_tile_ms === "number" && Number.isFinite(m.per_tile_ms)) c.perTileMs = Math.min(MAX_WANT_MS, Math.max(100, m.per_tile_ms));
       } catch {
         // a message the host cannot read is ignored
       }
     });
+    // As the host does: hello, the report at once, then each tile's latest render with skipped 0.
+    const now = this.host.now();
     ws.send(JSON.stringify({ type: "hello", v: 1, pages: MOCK_PAGES, sides: [...SIDES], shot: "/shot/{side}/{page}/{sha256}.jpg" }));
-    // each tile's latest render, so the wall fills at once
-    for (const side of SIDES) for (const t of this.sides[side].tiles) if (t.latest) c.pending.set(`${side}/${t.latest.page}`, t.latest);
-    if (this.lastReport) ws.send(JSON.stringify({ type: "stats", at: this.lastReport["at"], report: this.lastReport }));
+    this.lastReport ??= this.report(now);
+    ws.send(JSON.stringify({ type: "stats", at: this.lastReport["at"], report: this.lastReport }));
+    for (const side of SIDES) {
+      for (const t of this.sides[side].tiles) {
+        if (!t.latest) continue;
+        ws.send(JSON.stringify({ ...t.latest, skipped: 0 }));
+        c.sentAt.set(`${side}/${t.latest.page}`, now);
+      }
+    }
   }
 
   private statsTick(): void {
@@ -651,8 +674,23 @@ export class MockRenders {
       pages: MOCK_PAGES,
       cpus: 40,
       confined: true,
-      build: { instance: "example-instance", kernel: "example-kernel", fcvm_commit: "0123456789ab", kitesurf_commit: "fedcba9876543210fedcba9876543210fedcba98", workerd: "v0.0.0-example" },
+      // PROTOCOL.md, "Pages mode", `build` names; made-up values
+      build: {
+        instance_type: "example-instance",
+        kernel: "example-kernel",
+        fcvm_commit: "0123456789ab",
+        kitesurf_commit: "fedcba9876543210fedcba9876543210fedcba98",
+        bundle_sha256: "ab".repeat(32),
+        viewport: "1280x720",
+        vcpus: "4",
+        page_size: "2 MiB",
+        recycle_mib: "4096",
+      },
       ...(this.lastReport !== null && this.reportAt !== null ? { report: this.lastReport, report_at: this.reportAt } : {}),
+      // the names the coordinator publishes for the host's socket
+      frame_url: this.frameUrl(),
+      frame_url_v4: this.frameUrlV4(),
+      ...(this.draining ? { draining: true } : {}),
       ...(o !== null ? { overlay: { ...(o.text !== null ? { text: o.text } : {}), ...(o.transform !== null ? { transform: o.transform } : {}), chromium_only: o.chromium_only, until: o.until, seq: o.seq } } : {}),
       transforms: { both: TRANSFORMS_BOTH, chromium_only: TRANSFORMS_CHROMIUM_ONLY },
       max_overlay_chars: MAX_OVERLAY_CHARS,
@@ -724,10 +762,8 @@ export class MockRenders {
       this.down = b["down"];
       if (this.down) for (const c of this.conns) c.ws.terminate();
     }
-    if (typeof b["draining"] === "boolean") {
-      this.draining = b["draining"];
-      if (this.draining) for (const c of this.conns) c.ws.terminate();
-    }
+    // A spot interruption notice: the host goes on serving until it is gone (`absent`).
+    if (typeof b["draining"] === "boolean") this.draining = b["draining"];
     if (typeof b["absent"] === "boolean") {
       this.absent = b["absent"];
       if (this.absent) for (const c of this.conns) c.ws.terminate();
@@ -748,6 +784,7 @@ export class MockRenders {
   // ---- images -----------------------------------------------------------------------------------
 
   private serve(req: http.IncomingMessage, res: http.ServerResponse): void {
+    res.setHeader("Access-Control-Allow-Origin", "*");
     const path = (req.url ?? "/").split("?", 1)[0]!;
     const parts = path.split("/").slice(1).map((p) => {
       try {

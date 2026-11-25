@@ -777,6 +777,14 @@ export interface Renders {
   report: RendersReport | null;
   /** When the coordinator received `report`, by its clock. */
   report_at: number | null;
+  /**
+   * The host's frame socket and its IPv4-only name, as the coordinator publishes them (the names
+   * under its subzone, else the report's): the page connects to these, never to the report's.
+   */
+  frame_url: string | null;
+  frame_url_v4: string | null;
+  /** The host reported a spot interruption notice. */
+  draining: boolean;
   overlay: RendersOverlay | null;
   transforms: { both: string[]; chromium_only: string[] };
   max_overlay_chars: number;
@@ -1669,6 +1677,9 @@ export function parseRenders(v: unknown): Renders | null {
     build: strMap(v["build"], `${w}.build`),
     report: v["report"] === null || v["report"] === undefined ? null : parseRendersReport(v["report"], `${w}.report`),
     report_at: numOrNull(v, "report_at", w),
+    frame_url: strOrNull(v, "frame_url", w),
+    frame_url_v4: strOrNull(v, "frame_url_v4", w),
+    draining: v["draining"] === undefined || v["draining"] === null ? false : bool(v, "draining", w),
     overlay,
     transforms: { both: strList(tr, "both", `${w}.transforms`), chromium_only: strList(tr, "chromium_only", `${w}.transforms`) },
     max_overlay_chars: num(v, "max_overlay_chars", w),

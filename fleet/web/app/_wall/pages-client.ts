@@ -78,7 +78,8 @@ export class PagesClient {
   update(r: Renders | null): void {
     if (this.stopped) return;
     if (r !== null && r !== this.state.lastRenders) this.set({ lastRenders: r });
-    const urls: LinkUrls = r === null ? { v6: null, v4: null } : { v6: r.report?.frame_url ?? null, v4: r.report?.frame_url_v4 ?? null };
+    // The names the coordinator publishes for the host's socket (PROTOCOL.md, "Pages mode"), never the report's.
+    const urls: LinkUrls = r === null ? { v6: null, v4: null } : { v6: r.frame_url, v4: r.frame_url_v4 };
     const same = urls.v6 === this.urls.v6 && urls.v4 === this.urls.v4;
     this.urls = urls;
     if (urls.v6 === null && urls.v4 === null) {
@@ -171,7 +172,11 @@ export class PagesClient {
       } else this.failed();
     };
     ws.onerror = () => {
-      // onclose follows
+      // A handshake that fails: a browser then fires close, other runtimes may not. Either is the
+      // attempt's one failure; failed() takes this socket's handlers off, so the other is not heard.
+      if (opened || this.ws !== ws) return;
+      this.ws = null;
+      this.failed();
     };
   }
 
