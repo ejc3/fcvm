@@ -1,0 +1,339 @@
+// Pages mode: the renders host's frame socket, version 1 (fleet/PROTOCOL.md, "Pages mode"; until
+// the frame server's PR puts the subsection there, the contract written for both PRs). Pure: the
+// page's glue (app/_wall/pages-client.ts) opens the sockets, keeps the timers and fetches the
+// images; every rule about them is here.
+
+import { reconnectDelayMs } from "./net.ts";
+import { parseRendersReport, ProtocolError, type RendersPage, type RendersReport } from "./protocol.ts";
+
+/** The two sides, in the wall's order. */
+export const SIDES = ["fcvm", "kitesurf"] as const;
+export type Side = (typeof SIDES)[number];
+
+export interface HelloFrame {
+  type: "hello";
+  v: number;
+  pages: RendersPage[];
+  sides: string[];
+  /** The path template of an image: `/shot/{side}/{page}/{sha256}.jpg`. */
+  shot: string;
+}
+
+export interface RenderFrame {
+  type: "render";
+  side: string;
+  page: string;
+  /** Counts the side's renders. */
+  seq: number;
+  /** When the answer arrived (Unix ms, the host's clock). */
+  at: number;
+  ms: number;
+  ok: boolean;
+  sha256: string | null;
+  bytes: number | null;
+  /** The side's renders in flight then. */
+  level: number;
+  /** Renders of this tile that completed since the last one this connection was sent. */
+  skipped: number;
+  error: string | null;
+}
+
+export interface StatsFrame {
+  type: "stats";
+  at: number;
+  report: RendersReport;
+}
+
+export type FrameMsg = HelloFrame | RenderFrame | StatsFrame;
+
+type Obj = Record<string, unknown>;
+const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
+const SHA_RE = /^[0-9a-f]{64}$/;
+
+function num(o: Obj, k: string, w: string): number {
+  const v = o[k];
+  if (typeof v !== "number" || !Number.isFinite(v)) throw new ProtocolError(`${w}.${k} is not a number`);
+  return v;
+}
+function str(o: Obj, k: string, w: string): string {
+  const v = o[k];
+  if (typeof v !== "string") throw new ProtocolError(`${w}.${k} is not a string`);
+  return v;
+}
+
+/**
+ * One text message from the frame socket. Null for a `type` the page does not know (the
+ * contract: either end ignores it); fields it does not know are dropped. Throws ProtocolError on a
+ * known message that is malformed.
+ */
+export function parseFrameMsg(text: string): FrameMsg | null {
+  let v: unknown;
+  try {
+    v = JSON.parse(text);
+  } catch {
+    throw new ProtocolError("frame message is not JSON");
+  }
+  if (!isObj(v)) throw new ProtocolError("frame message is not an object");
+  switch (v["type"]) {
+    case "hello": {
+      const w = "hello";
+      const pages = v["pages"];
+      if (!Array.isArray(pages)) throw new ProtocolError("hello.pages is not an array");
+      const sides = v["sides"];
+      if (!Array.isArray(sides) || sides.some((s) => typeof s !== "string")) throw new ProtocolError("hello.sides is not a list of names");
+      return {
+        type: "hello",
+        v: num(v, "v", w),
+        pages: pages.map((p, i) => {
+          if (!isObj(p)) throw new ProtocolError(`hello.pages[${i}] is not an object`);
+          return { id: str(p, "id", `hello.pages[${i}]`), url: str(p, "url", `hello.pages[${i}]`) };
+        }),
+        sides: sides as string[],
+        shot: str(v, "shot", w),
+      };
+    }
+    case "render": {
+      const w = "render";
+      const ok = v["ok"];
+      if (typeof ok !== "boolean") throw new ProtocolError("render.ok is not true or false");
+      const sha = v["sha256"];
+      if (sha !== undefined && sha !== null && (typeof sha !== "string" || !SHA_RE.test(sha))) throw new ProtocolError("render.sha256 is not 64 hex digits");
+      const bytes = v["bytes"];
+      const skipped = v["skipped"];
+      const error = v["error"];
+      return {
+        type: "render",
+        side: str(v, "side", w),
+        page: str(v, "page", w),
+        seq: num(v, "seq", w),
+        at: num(v, "at", w),
+        ms: num(v, "ms", w),
+        ok,
+        sha256: ok && typeof sha === "string" ? sha : null,
+        bytes: typeof bytes === "number" && Number.isFinite(bytes) ? bytes : null,
+        level: num(v, "level", w),
+        skipped: typeof skipped === "number" && Number.isInteger(skipped) && skipped > 0 ? skipped : 0,
+        error: typeof error === "string" ? error : null,
+      };
+    }
+    case "stats":
+      return { type: "stats", at: num(v, "at", "stats"), report: parseRendersReport(v["report"], "stats.report") };
+    default:
+      return null;
+  }
+}
+
+/** The viewer's one message: the least time between two `render` messages of one tile. */
+export function wantMessage(perTileMs: number): string {
+  return JSON.stringify({ type: "want", per_tile_ms: Math.round(perTileMs) });
+}
+
+/**
+ * An image's address: the socket's host and port over HTTPS (HTTP for a `ws:` socket), and the
+ * hello's path template filled in. Null for a socket address that is not ws or wss.
+ */
+export function shotUrl(socketUrl: string, template: string, side: string, page: string, sha: string): string | null {
+  const m = /^(wss?):\/\/([^/?#]+)/i.exec(socketUrl);
+  if (!m) return null;
+  const scheme = m[1]!.toLowerCase() === "wss" ? "https" : "http";
+  const path = template.replace("{side}", encodeURIComponent(side)).replace("{page}", encodeURIComponent(page)).replace("{sha256}", sha);
+  return `${scheme}://${m[2]}${path.startsWith("/") ? path : `/${path}`}`;
+}
+
+// ---- the tile model -------------------------------------------------------------------
+
+/** Marks kept per tile: more than the strip's window holds on the fastest page. */
+export const MARKS_KEPT = 48;
+
+export interface Mark {
+  /** When the render's answer arrived, the host's clock; a skipped mark has the time of the render after it. */
+  at: number;
+  ms: number;
+  kind: "ok" | "failed" | "skipped";
+}
+
+export interface TileFrames {
+  seq: number;
+  at: number;
+  ms: number;
+  ok: boolean;
+  /** The last render's image; null when it failed. */
+  sha: string | null;
+  /** The image of the last render that succeeded: what the tile shows. */
+  lastOkSha: string | null;
+  error: string | null;
+  level: number;
+  marks: Mark[];
+}
+
+export interface FramesState {
+  hello: HelloFrame | null;
+  tiles: Record<string, TileFrames>;
+  /** The latest `stats` report, and when it arrived (local ms). */
+  stats: RendersReport | null;
+  statsAt: number | null;
+  /** The host's clock minus the local one, from each message's `at`: the largest is the quickest. */
+  offsets: number[];
+}
+
+const OFFSETS_KEPT = 32;
+
+export function tileKey(side: string, page: string): string {
+  return `${side}/${page}`;
+}
+
+export function framesInit(): FramesState {
+  return { hello: null, tiles: {}, stats: null, statsAt: null, offsets: [] };
+}
+
+function withOffset(s: FramesState, hostAt: number, localNow: number): number[] {
+  return [...s.offsets, hostAt - localNow].slice(-OFFSETS_KEPT);
+}
+
+/** The host's clock now, from the messages' times; null before any arrived. */
+export function hostNowOf(s: FramesState, localNow: number): number | null {
+  if (s.offsets.length === 0) return null;
+  return localNow + Math.max(...s.offsets);
+}
+
+export function framesReduce(s: FramesState, m: FrameMsg, localNow: number): FramesState {
+  switch (m.type) {
+    case "hello":
+      // A new connection: what an earlier one sent stays until this one replaces it.
+      return { ...s, hello: m };
+    case "stats":
+      return { ...s, stats: m.report, statsAt: localNow, offsets: withOffset(s, m.at, localNow) };
+    case "render": {
+      const key = tileKey(m.side, m.page);
+      const prev = s.tiles[key];
+      const marks: Mark[] = [...(prev?.marks ?? [])];
+      for (let i = 0; i < m.skipped; i++) marks.push({ at: m.at, ms: m.ms, kind: "skipped" });
+      marks.push({ at: m.at, ms: m.ms, kind: m.ok ? "ok" : "failed" });
+      const tile: TileFrames = {
+        seq: m.seq,
+        at: m.at,
+        ms: m.ms,
+        ok: m.ok,
+        sha: m.sha256,
+        lastOkSha: m.ok && m.sha256 !== null ? m.sha256 : (prev?.lastOkSha ?? null),
+        error: m.error,
+        level: m.level,
+        marks: marks.slice(-MARKS_KEPT),
+      };
+      return { ...s, tiles: { ...s.tiles, [key]: tile }, offsets: withOffset(s, m.at, localNow) };
+    }
+  }
+}
+
+// ---- images ---------------------------------------------------------------------------
+
+export interface TileImage {
+  /** The image the tile should show: its last render that succeeded. */
+  want: string | null;
+  /** The image the page last asked for, and when (local ms). */
+  shown: string | null;
+  fetchedAt: number | null;
+  /** The last image that loaded, and the last that did not. */
+  loaded: string | null;
+  failed: string | null;
+  /** The address of `loaded`: what the tile draws. */
+  loadedSrc: string | null;
+  /** Fetches that failed in a row (a network error, or 404 once the tile moved on); 0 after one loads. */
+  failures: number;
+}
+
+export const NO_IMAGE: TileImage = { want: null, shown: null, fetchedAt: null, loaded: null, failed: null, loadedSrc: null, failures: 0 };
+
+/** Failed fetches in a row after which a tile that has an image says it cannot reach it. */
+export const IMAGE_FAILURES_SAID = 3;
+
+/**
+ * Which image to fetch now: a hash the tile does not show yet, or the one whose fetch failed, no
+ * sooner than `capMs` after the last fetch. With nothing to fetch now, `at` is when the next one may go (null: nothing waits).
+ */
+export function imageDue(img: TileImage, now: number, capMs: number): { sha: string | null; at: number | null } {
+  // nothing new, unless the last fetch of it failed: then it is tried again at its next turn
+  if (img.want === null || (img.want === img.shown && img.failed !== img.want)) return { sha: null, at: null };
+  if (img.fetchedAt === null || now - img.fetchedAt >= capMs) return { sha: img.want, at: now };
+  return { sha: null, at: img.fetchedAt + capMs };
+}
+
+// ---- the socket ------------------------------------------------------------------------
+
+export type LinkFamily = "v6" | "v4";
+
+export interface LinkUrls {
+  v6: string | null;
+  v4: string | null;
+}
+
+export interface LinkState {
+  phase: "none" | "connecting" | "open" | "waiting";
+  family: LinkFamily | null;
+  url: string | null;
+  /** Where in this round's order of families the attempt is. */
+  index: number;
+  /** Rounds in which every name failed, since the socket was last open. */
+  round: number;
+  /** While waiting: when the next round starts (local ms). */
+  until: number | null;
+  /** The family that opened last: tried first. */
+  preferred: LinkFamily | null;
+  /** When the phase began (local ms). */
+  since: number;
+}
+
+export function linkInit(): LinkState {
+  return { phase: "none", family: null, url: null, index: 0, round: 0, until: null, preferred: null, since: 0 };
+}
+
+/** The families to try, in order: the one that opened last, else IPv6 before IPv4; only those with a name. */
+export function linkOrder(urls: LinkUrls, preferred: LinkFamily | null): LinkFamily[] {
+  const base: LinkFamily[] = preferred === "v4" ? ["v4", "v6"] : ["v6", "v4"];
+  return base.filter((f) => urls[f] !== null);
+}
+
+function attemptAt(s: LinkState, urls: LinkUrls, index: number, round: number, now: number): LinkState {
+  const order = linkOrder(urls, s.preferred);
+  const family = order[index];
+  if (family === undefined) return { ...linkInit(), preferred: s.preferred, since: now };
+  return { ...s, phase: "connecting", family, url: urls[family], index, round, until: null, since: now };
+}
+
+/** Start connecting (or start over with new names). */
+export function linkStart(s: LinkState, urls: LinkUrls, now: number): LinkState {
+  return attemptAt(s, urls, 0, 0, now);
+}
+
+export function linkOpened(s: LinkState, now: number): LinkState {
+  return { ...s, phase: "open", round: 0, until: null, preferred: s.family, since: now };
+}
+
+/** The attempt failed, or did not open in time: the next name at once, or a wait after the last. */
+export function linkFailed(s: LinkState, urls: LinkUrls, now: number): LinkState {
+  const order = linkOrder(urls, s.preferred);
+  if (s.index + 1 < order.length) return attemptAt(s, urls, s.index + 1, s.round, now);
+  if (order.length === 0) return { ...linkInit(), preferred: s.preferred, since: now };
+  return { ...s, phase: "waiting", family: null, url: null, until: now + reconnectDelayMs(s.round), round: s.round + 1, since: now };
+}
+
+/** The wait is over: the next round. */
+export function linkRetry(s: LinkState, urls: LinkUrls, now: number): LinkState {
+  return attemptAt(s, urls, 0, s.round, now);
+}
+
+/** An open socket closed: the same family again at once. */
+export function linkClosed(s: LinkState, urls: LinkUrls, now: number): LinkState {
+  return attemptAt(s, urls, 0, 0, now);
+}
+
+/**
+ * What a tile can say of the socket: `connecting` before the first round of names has failed,
+ * `unreachable` after it, `open`, or `none` without a name to connect to.
+ */
+export function linkReach(s: LinkState): "none" | "connecting" | "open" | "unreachable" {
+  if (s.phase === "none") return "none";
+  if (s.phase === "open") return "open";
+  if (s.phase === "connecting" && s.round === 0) return "connecting";
+  return "unreachable";
+}

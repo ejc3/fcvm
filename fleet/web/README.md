@@ -45,6 +45,8 @@ app/       Next.js (App Router). Draws view models and sends actions:
            _wall/Turnstile.tsx      the check before a viewer's first action
            _wall/Phones.tsx         phones mode (?mode=phones): the phones' own image, bezels, an opened phone
            _wall/Potato.tsx         potato mode (?mode=potato): the ring of player VMs, the ladder, drops
+           _wall/Pages.tsx          pages mode (?mode=pages): a tile per page per side, the centre, the overlay
+           _wall/pages-client.ts    pages mode's frame socket to the renders host, and the tiles' images
            _wall/frames.worker.ts   frame sockets, WebCodecs decoders, one OffscreenCanvas
            _wall/wall-client.ts     the coordinator socket and the store
            wall.css                 the surface's own stylesheet (no component library)
@@ -73,7 +75,8 @@ FLEET_WEB_PORT=<block+0>
 FLEET_MOCK_COORD_PORT=<block+1>
 FLEET_MOCK_RENDER_PORT=<block+2>
 FLEET_MOCK_MINECRAFT_PORT=<block+3>  # the mock Minecraft servers' view sockets, with FLEET_MOCK_MINECRAFT
-FLEET_TEST_BASE_PORT=<block+10>      # tests use it and the next three
+FLEET_MOCK_RENDERS_PORT=<block+4>    # the mock renders host's frame socket and images, with FLEET_MOCK_RENDERS
+FLEET_TEST_BASE_PORT=<block+10>      # tests use it and the next four
 FLEET_MEASURE_BASE_PORT=<block+15>   # measure.ts uses it and the next two
 ```
 
@@ -82,11 +85,12 @@ pnpm install
 pnpm dev:mock         # the page on the mock fleet, next dev
 pnpm build && pnpm start:mock    # the same with a production build
 pnpm lint && pnpm typecheck && pnpm test     # 141 unit tests (vitest)
-pnpm build && pnpm test:e2e                  # the wall's browser tests, then phones mode's and potato mode's (Playwright)
+pnpm build && pnpm test:e2e                  # the wall's browser tests, then each mode's suite (Playwright)
 pnpm build && pnpm exec playwright test -c playwright.phones.config.ts   # phones mode only, against a mock with four phones
 pnpm build && pnpm exec playwright test -c playwright.windows.config.ts  # windows mode only, against a mock with four sandboxes, on a desktop and a phone screen
 pnpm build && pnpm exec playwright test -c playwright.minecraft.config.ts  # minecraft mode only, against a mock with four servers, on a desktop and a phone screen
 pnpm build && pnpm exec playwright test -c playwright.potato.config.ts   # potato mode only, against a mock host with eight players
+pnpm build && pnpm exec playwright test -c playwright.pages.config.ts    # pages mode only, against a mock renders host, on a desktop and a phone screen
 FLEET_SCREENSHOT_DIR=$PWD/docs/screenshots pnpm test:e2e   # also rewrites the pictures
 pnpm build && pnpm measure [16 50 100]       # decode and draw cost
 ```
@@ -167,6 +171,23 @@ sleep and wake; the ladder of ring sizes with each size's record and what broke 
 and the Faster and Restart buttons. The mock runs no game unless `FLEET_MOCK_POTATO_PLAYERS=<n>`
 is set; its sleep and wake times and starting pace are the other `FLEET_MOCK_POTATO_*` knobs at
 the top of `mock/main.ts`, and `POST /mock/potato {"size": n}` starts it over at a size.
+
+`/?mode=pages` shows "One VM per page" (PROTOCOL.md, "Pages mode"; docs/fleet/ARCHITECTURE.md,
+"Pages mode", "The page"): one tile per page per side, fcvm on the left and Kitesurf on the right,
+each with the page's latest screenshot, the meter, the count and a strip of one mark per render;
+the centre's figures from the host's report; a text and a transform viewers put on every page;
+each half's Setup list; and under the wall the recorded campaign's table
+(`core/renders-reference.gen.ts`). The roster, the frame socket's names and the last report come
+from `/live`; the page connects to the host's frame socket by its IPv6 name, then its IPv4 one,
+and fetches a tile's image only when its hash changes, at most once a second a tile (every 3 s on
+a phone, which also asks the host for a render a tile every 2 s instead of every 0.5 s). Every
+word is in `core/pages-text.ts`, the owner's text for the mode, and the suite checks every word on
+the page against it. The mock has no renders host unless `FLEET_MOCK_RENDERS=1` is set, with
+`FLEET_MOCK_RENDERS_PORT` for its frame socket (`<block+4>`); the other `FLEET_MOCK_RENDERS_*`
+knobs are at the top of `mock/main.ts`. `POST /mock/renders` sets faults: `{"ipv6_down": true}`,
+`{"down": true}` (neither name answers), `{"draining": true}`, `{"absent": true}` (no host of the
+mode), `{"stopped": "fcvm/<page>"}`, `{"unsupported": "<page>"}`, `{"shots_fail": "<side>/<page>"}`,
+`{"shots_slow_ms": n}`, and `{"reset": true}`.
 
 ## Production
 

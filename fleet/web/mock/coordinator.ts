@@ -21,6 +21,7 @@ import { MockPhones, type MockPhonesOptions } from "./phones.ts";
 import { MockPotato, type MockPotatoOptions } from "./potato.ts";
 import { MockWindows, type MockWindowsOptions } from "./windows.ts";
 import { MockMinecraft, type MockMinecraftOptions } from "./minecraft.ts";
+import { MockRenders, RENDERS_HOST, type MockRendersOptions } from "./renders.ts";
 
 export interface CoordinatorOptions {
   port: number;
@@ -73,6 +74,8 @@ export interface CoordinatorOptions {
   windows?: MockWindowsOptions;
   /** Minecraft servers (minecraft mode), with their view sockets on a port of their own: none unless set. */
   minecraft?: MockMinecraftOptions;
+  /** A renders host (pages mode), with its frame socket on a port of its own: none unless set. */
+  renders?: MockRendersOptions;
   /** Delay of the fake text check. */
   checkMs: number;
   epochUnixMs: number;
@@ -337,6 +340,7 @@ export class MockCoordinator {
   private potato: MockPotato | null = null;
   private windows: MockWindows | null = null;
   private minecraft: MockMinecraft | null = null;
+  private renders: MockRenders | null = null;
 
   constructor(opts: CoordinatorOptions) {
     this.opts = opts;
@@ -382,6 +386,16 @@ export class MockCoordinator {
     if (opts.minecraft && opts.minecraft.count > 0) {
       this.minecraft = new MockMinecraft(opts.minecraft, { now: () => this.now(), later: (ms, fn) => this.later(ms, fn), markDirty: () => this.markDirty() }, start);
     }
+    if (opts.renders) {
+      this.renders = new MockRenders(opts.renders, {
+        now: () => this.now(),
+        later: (ms, fn) => this.later(ms, fn),
+        markDirty: () => this.markDirty(),
+        awake: () => this.power.state === "awake",
+        refusedWords: opts.refusedWords,
+        checkMs: opts.checkMs,
+      });
+    }
     this.nextRaceAt = opts.raceEverySecs > 0 ? start + opts.firstRaceSecs * 1000 : null;
     this.nudge = { holding: "planet", nextHoldAt: start + (opts.holdSecs + opts.travelSecs) * 1000, openedAt: start, votes: new Map() };
     const t0 = sceneT(opts.epochUnixMs, start);
@@ -418,6 +432,7 @@ export class MockCoordinator {
 
   async listen(): Promise<void> {
     await this.minecraft?.listen();
+    await this.renders?.listen();
     return new Promise((resolve) => {
       this.server.listen(this.opts.port, () => {
         this.tickTimer = setInterval(() => this.tick(), 250);
@@ -425,6 +440,11 @@ export class MockCoordinator {
         resolve();
       });
     });
+  }
+
+  /** Tests: the renders host. */
+  get rendersMock(): MockRenders | null {
+    return this.renders;
   }
 
   /** Tests: the Minecraft servers, to read a world as its view socket would send it. */
@@ -502,7 +522,11 @@ export class MockCoordinator {
         borrowed: t.borrowed && { until: t.borrowed.until },
       })),
       fleet: {
-        hosts: this.hosts.map((h) => ({ name: h.name, arch: "x86_64", gpus: [], draining: h.draining })),
+        hosts: [
+          ...this.hosts.map((h) => ({ name: h.name, arch: "x86_64", gpus: [], draining: h.draining })),
+          // pages mode: a renders host being replaced is listed draining under its name
+          ...(this.renders?.isDraining ? [{ name: RENDERS_HOST, arch: "aarch64", gpus: [], draining: true }] : []),
+        ],
         gpus: fcvmGpus,
         fcvm_gpus: fcvmGpus,
         ec2_instances: ec2,
@@ -570,6 +594,7 @@ export class MockCoordinator {
       ...(this.potato ? { potato: this.potato.state() } : {}),
       ...(this.windows ? { windows: this.windows.state() } : {}),
       ...(this.minecraft ? { minecraft: this.minecraft.state() } : {}),
+      ...(this.renders?.state() !== undefined ? { renders: this.renders!.state() } : {}),
     };
   }
 
@@ -906,6 +931,13 @@ export class MockCoordinator {
         cl.camera = easing ? [...kept, next] : [...kept.filter((k) => k.t <= t), { t, x: cur.x, y: cur.y, zoom: cur.zoom }, next];
         this.pushClaim(cl);
         return this.committed(c, "claim camera");
+      }
+      case "renders_overlay":
+      case "renders_transform":
+      case "renders_clear": {
+        const reply = { refuse: (r: string) => this.refuse(c, r), committed: (s: string) => this.committed(c, s) };
+        if (!this.renders) return this.refuse(c, "no host runs the pages now");
+        return (await this.renders.apply<Receipt>(c.viewer, name, args, reply))!;
       }
       default: {
         const reply = { refuse: (r: string) => this.refuse(c, r), committed: (s: string) => this.committed(c, s) };
@@ -1706,6 +1738,13 @@ export class MockCoordinator {
           return { ok: true };
         });
         return;
+      case "/mock/renders":
+        body((b) => {
+          if (!this.renders) throw new Error("the mock runs no renders host (FLEET_MOCK_RENDERS)");
+          this.renders.fault(b);
+          return { ok: true, wants: this.renders.wants() };
+        });
+        return;
       case "/mock/potato":
         body((b) => {
           if (!this.potato) throw new Error("the mock runs no potato players (FLEET_MOCK_POTATO_PLAYERS)");
@@ -1757,6 +1796,7 @@ export class MockCoordinator {
           if (typeof b["ipv6_down"] === "boolean") {
             this.opts.renderers.setV6Down(b["ipv6_down"]);
             this.minecraft?.setV6Down(b["ipv6_down"]);
+            this.renders?.fault({ ipv6_down: b["ipv6_down"] });
           }
           if (typeof b["minecraft_down"] === "boolean") this.minecraft?.setDown(b["minecraft_down"]);
           if (typeof b["minecraft_hang"] === "boolean") this.minecraft?.setHang(b["minecraft_hang"]);
@@ -1887,6 +1927,7 @@ export class MockCoordinator {
     this.potato?.close();
     this.windows?.close();
     await this.minecraft?.close();
+    await this.renders?.close();
     for (const c of this.clients) c.ws.terminate();
     this.wss.close();
     await new Promise<void>((r) => this.server.close(() => r()));

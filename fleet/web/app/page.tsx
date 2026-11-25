@@ -6,6 +6,7 @@ import { Phones } from "./_wall/Phones.tsx";
 import { Potato } from "./_wall/Potato.tsx";
 import { Windows } from "./_wall/Windows.tsx";
 import { Minecraft } from "./_wall/Minecraft.tsx";
+import { Pages } from "./_wall/Pages.tsx";
 import { Wall } from "./_wall/Wall.tsx";
 
 // The coordinator's /live URL is read per request, so one build serves any fleet. With the
@@ -15,7 +16,7 @@ import { Wall } from "./_wall/Wall.tsx";
 export const dynamic = "force-dynamic";
 
 /** Each mode's tab title, in the server-rendered head: a title set only after hydration was replaced by the layout's. */
-const MODE_TITLES: Readonly<Record<string, string>> = { phones: "Phones", potato: "Hot potato", windows: "Windows", minecraft: "Minecraft" };
+const MODE_TITLES: Readonly<Record<string, string>> = { phones: "Phones", potato: "Hot potato", windows: "Windows", minecraft: "Minecraft", pages: "One VM per page" };
 
 export async function generateMetadata({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }): Promise<Metadata> {
   const { mode } = await searchParams;
@@ -33,12 +34,13 @@ export default async function Page({ searchParams }: { searchParams: Promise<Rec
   // The recording shown while the fleet sleeps: static files beside the page, or elsewhere.
   const mediaUrl = process.env.FLEET_MEDIA_URL ?? "/media";
   // `?mode=phones` shows the phones, `?mode=potato` the potato game, `?mode=windows` the
-  // Windows sandboxes and `?mode=minecraft` the Minecraft servers instead of the wall; anything
-  // else is the wall.
+  // Windows sandboxes, `?mode=minecraft` the Minecraft servers and `?mode=pages` the pages instead
+  // of the wall; anything else is the wall.
   const { mode } = await searchParams;
   if (mode === "phones") return <Phones coordUrl={coordUrl} directUrl={directUrl} mediaUrl={mediaUrl} />;
   if (mode === "potato") return <Potato coordUrl={coordUrl} directUrl={directUrl} />;
   if (mode === "windows") return <Windows coordUrl={coordUrl} directUrl={directUrl} />;
   if (mode === "minecraft") return <Minecraft coordUrl={coordUrl} directUrl={directUrl} />;
+  if (mode === "pages") return <Pages coordUrl={coordUrl} directUrl={directUrl} />;
   return <Wall coordUrl={coordUrl} directUrl={directUrl} mediaUrl={mediaUrl} />;
 }

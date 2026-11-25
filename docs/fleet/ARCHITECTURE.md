@@ -2578,7 +2578,7 @@ search run under that label gives no file. No figure is typed;
 `test_renders_reference.py` fails when the file is not what the summary gives. A `WITHDRAWN`
 marker in the campaign's directory, or in the directory of a run the summary cites, withdraws the
 file: the generator and its check stop there, holding the directories' shared locks as
-`campaign_summary.py` does. Nothing in `fleet/web` reads the file yet.
+`campaign_summary.py` does. The page reads it for its one recorded table ("The page" below).
 
 The campaign in the tree, `renders-20261125`, has these regimes:
 
@@ -2594,6 +2594,39 @@ Beside them: `teardown-check.json` (the stage kills, taken in the same session; 
 no kernel or commit), `transforms.json` (the mean
 pixel difference of Kitesurf's screenshots with each transform against its plain ones: which
 transforms it draws at that commit) and `kitesurf-bundles.txt` (the two bundles' digests).
+
+### The page
+
+`fleet/web` draws the mode at `?mode=pages` (`app/_wall/Pages.tsx`, the view model in
+`core/pages.ts`). The roster, the frame socket's two names and the host's last report come from
+`/live` `state.renders`; per-render events and the report once a second come from the host's frame
+socket (`core/pages-frames.ts`: `hello`, `render`, `stats` from the host; `want` from the page).
+
+- **The socket.** The IPv6 name first, the IPv4 name (`frame_url_v4`) at once when it fails or has
+  not opened in 5 s, then a wait (0.5 s doubling to 10 s) and both again. The family that opened is
+  tried first after a close.
+- **The images.** A tile's image is fetched only when its `render` carries a new `sha256`, at most
+  once a second a tile (every 3 s on a screen 600 px wide or less, which also sends
+  `want` with 2000 ms a tile instead of 500). It is loaded off screen and drawn once it has
+  loaded, so a tile never shows an empty frame. A failed fetch keeps the image the tile has and
+  is tried again at the next turn under the cap.
+- **States.** Every tile has a state and a reason in the owner's words (`core/pages-text.ts`): no
+  image yet ("Waiting for the first render" with a clock); the host's socket unreachable on both
+  names, the host gone from `/live`, the fleet asleep, or an image that failed with none shown or
+  three times in a row ("Cannot reach this tile. Trying again."); a tile the host reports stopped
+  ("No screenshot for N s. Trying again."); a page Kitesurf does not support. Without the socket
+  the figures are the `/live` report's, with its age.
+- **Figures.** Every number is the host's: the tiles' and the sides' from `stats` while the socket
+  is open, else from `/live`. "Sooner on" counts the pages where a side's last render time is more
+  than 10% under the other's. The hold line adds the search's five-minute hold
+  (`renders_search.rs`) to `backed_off.at`, because the report does not carry when a hold ends.
+  While a Chromium-only transform is set the page compares nothing across the sides.
+- **Words.** Every string is in `core/pages-text.ts`; `core/test/pages-text.test.ts` pins each
+  one, and the e2e suite checks every word on the page against them.
+- **The recorded table** is `RENDERS_REFERENCE.regimes.held` (`core/renders-reference.gen.ts`).
+
+`mock/renders.ts` stands in for the host (`FLEET_MOCK_RENDERS=1`); `e2e/pages.spec.ts` runs against
+it on a desktop screen and a Pixel 7 (`playwright.pages.config.ts`).
 
 ## Windows mode
 

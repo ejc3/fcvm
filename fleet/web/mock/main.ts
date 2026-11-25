@@ -50,6 +50,13 @@
 //   FLEET_MOCK_POTATO_WAKE_MS    a player's typical wake (350)
 //   FLEET_MOCK_POTATO_SLOW_WAKE_MS       the occasional slow wake (1500)
 //   FLEET_MOCK_POTATO_SLOW_WAKE_PERCENT  how often a wake is slow, in percent (5)
+//   FLEET_MOCK_RENDERS       1: a renders host for pages mode (unset: none, and no `renders` in the snapshot)
+//   FLEET_MOCK_RENDERS_PORT  its frame socket and images (required with FLEET_MOCK_RENDERS; 0 asks the kernel)
+//   FLEET_MOCK_RENDERS_CHANGE_S   least seconds between two overlay changes from one viewer (30)
+//   FLEET_MOCK_RENDERS_GLOBAL_S   least seconds between two changes from anyone (10)
+//   FLEET_MOCK_RENDERS_OVERLAY_S  how long an overlay stays after its last change (120)
+//   FLEET_MOCK_RENDERS_STEP_MS    a searching side adds one render in flight this often (1000)
+//   FLEET_MOCK_RENDERS_SPEED_PERCENT  render times as a percent of the recorded medians (100)
 //   FLEET_MOCK_FPS           frames per second, a divisor of 30 (30): frames land on t = k/30 as the renderer's do
 //   FLEET_MOCK_THREADS       render threads (12)
 //   FLEET_MOCK_MAX_HEIGHT    tallest stream it will encode (1080)
@@ -179,6 +186,20 @@ export async function startMock() {
             forkSnapshotMs: int("FLEET_MOCK_MINECRAFT_SNAPSHOT_MS", 600),
             joinZone: process.env.FLEET_MOCK_MINECRAFT_JOIN_ZONE || null,
             perHost: int("FLEET_MOCK_MINECRAFT_PER_HOST", 8),
+          },
+        }
+      : {}),
+    ...(int("FLEET_MOCK_RENDERS", 0) > 0
+      ? {
+          renders: {
+            port: int("FLEET_MOCK_RENDERS_PORT"),
+            publicHost: env("FLEET_MOCK_HOST", "localhost"),
+            publicHostV4: env("FLEET_MOCK_HOST_V4", "127.0.0.1"),
+            changeIntervalS: int("FLEET_MOCK_RENDERS_CHANGE_S", 30),
+            globalIntervalS: int("FLEET_MOCK_RENDERS_GLOBAL_S", 10),
+            overlayMs: int("FLEET_MOCK_RENDERS_OVERLAY_S", 120) * 1000,
+            stepMs: int("FLEET_MOCK_RENDERS_STEP_MS", 1000),
+            speed: int("FLEET_MOCK_RENDERS_SPEED_PERCENT", 100) / 100,
           },
         }
       : {}),

@@ -23,3 +23,6 @@ export * from "./minecraft.ts";
 export * as fmt from "./format.ts";
 export * from "./minecraft3d.ts";
 export * from "./minecraft-field.ts";
+export * from "./pages.ts";
+export * from "./pages-frames.ts";
+export * as pagesText from "./pages-text.ts";
