@@ -769,6 +769,27 @@ mod tests {
         assert_eq!(module.bench, PathBuf::from("b"));
         assert!(parse(&["--renders"]).is_err());
         assert!(parse(&["--renders-arg=--out=o"]).is_err());
+        // the frame socket's address as a root unit put it there: no prefix, no root
+        let mode = ["--renders", "--renders-arg=--out=o"];
+        let with = |extra: &[&str]| parse(&[&mode[..], extra].concat());
+        let args = with(&["--frames-ipv6=2001:db8::1"]).unwrap();
+        assert_eq!(args.frames_ipv6, Some("2001:db8::1".parse().unwrap()));
+        assert!(
+            with(&["--frames-ipv6-from-imds"])
+                .unwrap()
+                .frames_ipv6_from_imds
+        );
+        for refused in [
+            &["--frames-ipv6=2001:db8::1", "--frames-ipv6-from-imds"][..],
+            &["--frames-ipv6-from-imds", "--ipv6-prefix-from-imds"],
+            &["--frames-ipv6=2001:db8::1", "--ipv6-prefix=2001:db8::/80"],
+        ] {
+            assert!(with(refused).is_err(), "{refused:?}");
+        }
+        assert!(
+            parse(&["--frames-ipv6-from-imds"]).is_err(),
+            "without --renders"
+        );
     }
 
     /// The agent over one connection: the hello says the host runs the mode, the order

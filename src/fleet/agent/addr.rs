@@ -113,6 +113,17 @@ pub async fn add_host_address(addr: Ipv6Addr) -> Result<()> {
     Ok(())
 }
 
+/// Whether `addr` is on one of this host's interfaces, which binding a socket to it tells
+/// without root. The error says what puts it there.
+pub fn check_on_host(addr: Ipv6Addr) -> Result<()> {
+    match std::net::TcpListener::bind((addr, 0)) {
+        Ok(_) => Ok(()),
+        Err(e) => bail!(
+            "the frame socket's address {addr} is not on this host ({e}): the unit run as root before the agent puts it there (ip -6 addr replace {addr}/128 dev <the default IPv6 route's interface> nodad)"
+        ),
+    }
+}
+
 /// fcvm's routed mode needs root, so an agent given a prefix must run as root; refusing at
 /// start beats every VM failing (and being retried) with the same configuration error.
 pub fn check_routed_user(routed: bool, root: bool) -> Result<()> {
@@ -139,6 +150,16 @@ pub fn vm_args(prefix: &Prefix, addr: Ipv6Addr) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An address on the host binds; one that is not says what puts it there.
+    #[test]
+    fn the_frame_sockets_address_must_be_on_the_host() {
+        assert!(check_on_host(Ipv6Addr::LOCALHOST).is_ok());
+        let e = check_on_host("2001:db8:ffff::1".parse().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("ip -6 addr replace 2001:db8:ffff::1/128"), "{e}");
+    }
 
     #[test]
     fn a_routed_agent_must_be_root() {

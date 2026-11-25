@@ -1045,6 +1045,18 @@ pub struct FleetAgentArgs {
     /// the agent the coordinator's orders say when to render and what overlay to serve.
     #[arg(long = "renders-arg", allow_hyphen_values = true, requires = "renders")]
     pub renders_args: Vec<String>,
+
+    /// Pages mode: the frame socket's IPv6 address, already on one of the host's interfaces
+    /// (a unit run as root puts it there before the agent). The agent only binds it, so it may
+    /// run as an unprivileged user; without this (and without --frames-ipv6-from-imds) an
+    /// agent with an IPv6 prefix serves on the prefix's ::1, which it puts on the host itself
+    #[arg(long, requires = "renders", conflicts_with_all = ["frames_ipv6_from_imds", "ipv6_prefix", "ipv6_prefix_from_imds"])]
+    pub frames_ipv6: Option<std::net::Ipv6Addr>,
+
+    /// Pages mode: the frame socket's IPv6 address is `<prefix>::1` of the IPv6 prefix IMDS
+    /// gives the instance's primary interface, already on the host, as --frames-ipv6
+    #[arg(long, requires = "renders", conflicts_with_all = ["ipv6_prefix", "ipv6_prefix_from_imds"])]
+    pub frames_ipv6_from_imds: bool,
 }
 
 /// `fcvm fleet phone-web-proxy`: the phones' web proxy on its own (a warm phone's bake and

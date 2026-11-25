@@ -442,6 +442,16 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
         // With a certificate the module serves its frame socket to viewers: on the host's side
         // of its IPv6 prefix, port 443, and on the declared IPv4 port behind the front.
         if tls_on {
+            // An address a root unit put on the host (the agent only binds it), or the
+            // prefix's ::1, which the agent adds itself and so needs root for.
+            let given = match (args.frames_ipv6, args.frames_ipv6_from_imds) {
+                (Some(a), _) => Some(a),
+                (None, true) => Some(addr::from_imds().await?.aggregator_address()),
+                (None, false) => None,
+            };
+            if let Some(a) = given {
+                addr::check_on_host(a)?;
+            }
             renders_ipv6 = ipv6_prefix.as_ref().map(addr::Prefix::aggregator_address);
             anyhow::ensure!(
                 renders_ipv6.is_none() || args.aggregate_tls_port.is_none(),
@@ -455,7 +465,7 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
                 &mut module,
                 &mut host,
                 args.tls_dir.join(tls::FILE),
-                renders_ipv6,
+                given.or(renders_ipv6),
                 &args.publish_ip,
                 v4_port,
                 public_ipv4.clone(),
