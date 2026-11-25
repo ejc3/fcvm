@@ -1,0 +1,19 @@
+# Pages mode's frame socket addresses (renders-address.sh), as root before the agent, which runs as
+# the build user: <prefix>::1 put on the default IPv6 route's interface, and the agent's address
+# arguments in /run/fcvm-fleet-renders/address.env. The agent requires this unit, so a host whose
+# addresses cannot be read or added starts no agent. Only where a host's boot wrote agent.env, as
+# the agent: a validation boot runs neither.
+[Unit]
+Description=fcvm fleet: pages mode's frame socket addresses, before the agent
+Wants=network-online.target
+After=network-online.target
+Before=fcvm-fleet-renders-agent.service
+ConditionPathExists=/etc/fcvm-fleet/agent.env
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/fcvm-fleet/renders-address.sh
+
+[Install]
+WantedBy=multi-user.target

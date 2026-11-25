@@ -2137,15 +2137,72 @@ class RendersRecipeTests(unittest.TestCase):
         self.assertNotIn("KillMode", unit)
         self.assertIn("XDG_RUNTIME_DIR=/run/user/" + conf["RENDERS_UID"], " ".join(unit["Environment"]))
         self.assertIn("HOME=/home/" + conf["RENDERS_USER"], " ".join(unit["Environment"]))
-        self.assertEqual(unit["EnvironmentFile"], ["/etc/fcvm-fleet/agent.env", "/etc/fcvm-fleet/renders.env"])
+        self.assertEqual(unit["EnvironmentFile"], ["/etc/fcvm-fleet/agent.env", "/etc/fcvm-fleet/renders.env",
+                                                   "-/run/fcvm-fleet-renders/address.env"])
         self.assertEqual(unit["ExecStart"],
-                         ["/usr/local/bin/fcvm fleet agent $FLEET_AGENT_ARGS $RENDERS_AGENT_ARGS $RENDERS_FRAME_ARGS"])
+                         ["/usr/local/bin/fcvm fleet agent $FLEET_AGENT_ARGS $RENDERS_AGENT_ARGS $RENDERS_FRAME_ARGS"
+                          " $RENDERS_ADDRESS_ARGS"])
+        # the certificate's directory is the unit's own runtime directory, the user's alone
+        self.assertEqual((unit["RuntimeDirectory"], unit["RuntimeDirectoryMode"]), (["fcvm-fleet-tls"], ["0700"]))
+        self.assertIn("--tls-dir /run/" + unit["RuntimeDirectory"][0], conf["RENDERS_FRAME_ARGS"])
+        # no capability: the image's sysctl lets the user bind 443
+        self.assertNotIn("AmbientCapabilities", unit)
+        self.assertIn("net.ipv4.ip_unprivileged_port_start=0", (RENDERS / "build.sh").read_text())
         self.assertEqual(unit["ConditionPathExists"], ["/etc/fcvm-fleet/agent.env"])
         for key in ("Requires", "After"):
             words = " ".join(unit[key]).split()
-            for name in ("cve-2026-98432-mitigation.service", "fcvm-fleet-hugepages.service", "fcvm-fleet-store.service"):
+            for name in ("cve-2026-98432-mitigation.service", "fcvm-fleet-hugepages.service", "fcvm-fleet-store.service",
+                         "fcvm-fleet-renders-address.service"):
                 self.assertIn(name, words, key)
         self.assertIn("user@" + conf["RENDERS_UID"] + ".service", " ".join(unit["After"]).split())
+
+    def test_the_address_unit_runs_as_root_before_the_agent_on_a_fleet_host_only(self):
+        unit = unit_settings(RENDERS / "fcvm-fleet-renders-address.service")
+        self.assertEqual(unit["Type"], ["oneshot"])
+        self.assertEqual(unit["ExecStart"], ["/usr/local/lib/fcvm-fleet/renders-address.sh"])
+        self.assertNotIn("User", unit)
+        self.assertIn("fcvm-fleet-renders-agent.service", unit["Before"][0].split())
+        self.assertEqual(unit["ConditionPathExists"], ["/etc/fcvm-fleet/agent.env"])
+        _, phases = renders_phases()
+        for phase in ("prep", "bake"):
+            self.assertIn('"$HERE/renders-address.sh"', phases[phase])
+            self.assertIn('"$HERE/fcvm-fleet-renders-address.service"', phases[phase])
+        self.assertIn("fcvm-fleet-renders-address.service", phases["prep"][phases["prep"].index("systemctl enable "):])
+
+    def address_script(self, files, route="default via fe80::1 dev ens5 proto ra metric 1024\n"):
+        with tempfile.TemporaryDirectory() as tmp:
+            imds = Path(tmp, "imds")
+            for name, text in files.items():
+                Path(imds, name).parent.mkdir(parents=True, exist_ok=True)
+                Path(imds, name).write_text(text)
+            ip = Path(tmp, "ip")
+            ip.write_text('#!/bin/sh\nif [ "$2" = route ]; then printf %s "$ROUTE"; else echo "$@" >> "$LOG"; fi\n')
+            ip.chmod(0o755)
+            env = {"PATH": "/usr/bin:/bin", "IMDS_DIR": str(imds), "IP": str(ip), "OUT": tmp + "/run/address.env",
+                   "LOG": tmp + "/ip.log", "ROUTE": route}
+            done = subprocess.run(["bash", str(RENDERS / "renders-address.sh")], env=env, capture_output=True,
+                                  text=True, timeout=30)
+            out = Path(env["OUT"]).read_text() if Path(env["OUT"]).exists() else None
+            log = Path(env["LOG"]).read_text() if Path(env["LOG"]).exists() else ""
+            return done, out, log
+
+    def test_the_address_unit_puts_the_prefixs_first_address_on_the_host_and_writes_the_agents_words(self):
+        files = {"mac": "0e:00:00:00:00:01", "network/interfaces/macs/0e:00:00:00:00:01/ipv6-prefix": "2001:db8:1:2:3::/80\n",
+                 "local-ipv4": "192.0.2.5"}
+        done, out, log = self.address_script(files)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(log, "-6 addr replace 2001:db8:1:2:3::1/128 dev ens5 nodad\n")
+        self.assertEqual(out, 'RENDERS_ADDRESS_ARGS="--publish-ip 192.0.2.5 --public-ipv4-from-imds --frames-ipv6 2001:db8:1:2:3::1"\n')
+        # what host-check.py frames reads
+        self.assertEqual(host_check().frames_bind_problems(out, lambda h: None), [])
+        # no prefix, no private address, no default IPv6 route: it fails and writes nothing
+        for broken, route in (({**files, "network/interfaces/macs/0e:00:00:00:00:01/ipv6-prefix": ""}, None),
+                              ({**files, "local-ipv4": ""}, None), (files, "")):
+            with self.subTest(route=route):
+                done, out, log = self.address_script(broken, *(() if route is None else (route,)))
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIsNone(out)
+                self.assertEqual(log, "")
 
     def test_the_pool_is_reserved_early_in_boot_and_before_the_store(self):
         unit = unit_settings(RENDERS / "fcvm-fleet-hugepages.service")
@@ -2411,12 +2468,45 @@ class RendersHostCheckTests(unittest.TestCase):
         for refused in ("--levels", "--seconds", "--overlay-text", "--overlay-transform"):
             self.assertFalse(any(w.startswith("--renders-arg=" + refused) for w in words))
 
-    def test_the_agent_environment_leaves_a_place_for_the_frame_servers_options(self):
+    def test_the_agent_environment_holds_the_frame_sockets_fixed_options(self):
         text = self.check.agent_env(self.conf(), RENDERS_RECORD, "https://example.com/")
         lines = [line for line in text.splitlines() if line and not line.startswith("#")]
         self.assertEqual([line.split("=", 1)[0] for line in lines], ["RENDERS_AGENT_ARGS", "RENDERS_FRAME_ARGS"])
-        self.assertEqual(lines[1], "RENDERS_FRAME_ARGS=")
+        self.assertEqual(lines[1], 'RENDERS_FRAME_ARGS="--tls-dir /run/fcvm-fleet-tls --tls-publish-base 20200"')
         self.assertTrue(lines[0].startswith('RENDERS_AGENT_ARGS="--renders ') and lines[0].endswith('"'))
+
+    def test_no_frame_option_is_given_twice_across_the_units_environment(self):
+        """The image owns RENDERS_AGENT_ARGS and RENDERS_FRAME_ARGS (renders.env) and
+        RENDERS_ADDRESS_ARGS (the address unit's file); the user data owns what names the stack.
+        The agent refuses an option given twice, so no option is in two of them."""
+        conf = self.conf()
+        agent = self.check.agent_args(conf, RENDERS_RECORD, "https://example.com/")
+        frame = self.check.frame_args(conf).split()
+        script = (RENDERS / "renders-address.sh").read_text()
+        address = re.search(r'RENDERS_ADDRESS_ARGS="([^"]+)"', script).group(1).split()
+        user_data = ["--dial", "--access-secret", "--tls-secret", "--secret-region", "--spot-notice-url",
+                     "--store-ready-file"]
+        def options(words):
+            return {w.split("=", 1)[0] for w in words if w.startswith("--") and not w.startswith("--renders-arg=")}
+        sets = {"agent": options(agent), "frame": options(frame), "address": options(address),
+                "user data": set(user_data)}
+        for a in sets:
+            for b in sets:
+                if a < b:
+                    self.assertEqual(sets[a] & sets[b], set(), (a, b))
+        self.assertEqual(options(frame), {"--tls-dir", "--tls-publish-base"})
+        self.assertEqual(options(address), {"--publish-ip", "--public-ipv4-from-imds", "--frames-ipv6"})
+
+    def test_the_frame_socket_binds_443_of_both_addresses_as_the_agents_user(self):
+        env = 'RENDERS_ADDRESS_ARGS="--publish-ip 192.0.2.5 --public-ipv4-from-imds --frames-ipv6 2001:db8::1"\n'
+        asked = []
+        self.assertEqual(self.check.frames_bind_problems(env, lambda h: asked.append(h)), [])
+        self.assertEqual(asked, ["192.0.2.5", "2001:db8::1"])
+        refused = self.check.frames_bind_problems(env, lambda h: "Permission denied" if ":" in h else None)
+        self.assertEqual(len(refused), 1)
+        self.assertIn("Permission denied", refused[0])
+        self.assertIn("wrote no address.env", self.check.frames_bind_problems(None, lambda h: None)[0])
+        self.assertIn("is not what", self.check.frames_bind_problems("X=1\n", lambda h: None)[0])
 
     def test_the_page_list_is_the_campaigns(self):
         urls = self.check.campaign_urls(HERE.parents[1] / "bench/chromium/corpus_campaign.sh")
@@ -2529,7 +2619,9 @@ class RendersVerdictTests(unittest.TestCase):
         running = re.findall(r'self\.run_case\("([a-z]+)"', source)
         names = self.all_cases()
         self.assertEqual(names[:len(running)], running)
-        self.assertEqual(running, ["hello", "renders", "overlay", "stop"])
+        # the frames case runs because renders_bench.sh serves the frame socket by default
+        self.assertEqual(running, ["hello", "renders", "overlay", "frames", "stop"])
+        self.assertIn('${FRAMES-' + guest.AGENT_CHECK_FRAMES + '}', (HERE.parents[1] / "bench/chromium/renders_bench.sh").read_text())
         self.assertIn("kill:running:TERM", names)
         self.assertIn("stop:engines-starting", names)
         # the defaults renders_bench.sh hands the check are the check's own
@@ -2561,7 +2653,8 @@ class RendersUnitProofTests(unittest.TestCase):
                     value = "/tmp/validation-agent.env"
                 self.assertIn(key + "=" + value, props)
         self.assertNotIn("EnvironmentFile=/etc/fcvm-fleet/agent.env", props)
-        self.assertEqual(argv[-6:], settings["ExecStart"][0].split())
+        words = settings["ExecStart"][0].split()
+        self.assertEqual(argv[-len(words):], words)
 
     def test_the_census_is_renders_bench_shs(self):
         conf = host_check().read_conf((RENDERS / "renders.conf").read_text())

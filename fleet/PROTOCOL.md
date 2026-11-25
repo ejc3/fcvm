@@ -1878,7 +1878,12 @@ prefix IMDS gives the primary interface), and the agent is given it with `--fram
 <address>` or `--frames-ipv6-from-imds`, binds it, and adds nothing; it refuses to start, naming
 the address and the command that adds it, when the address is not on the host. Port 443 needs no
 capability on the renders image: its `net.ipv4.ip_unprivileged_port_start=0` (for the replays'
-ports 80, 443 and 53) covers both families.
+ports 80, 443 and 53) covers both families. On the image the root unit is
+`fcvm-fleet-renders-address.service` (`fleet/ami/renders/renders-address.sh`), which the agent's
+unit requires: it adds the address and writes the agent's `--publish-ip <private IPv4 address>
+--public-ipv4-from-imds --frames-ipv6 <address>`. The IPv4 front and the frame socket's IPv4 port
+bind the host's private address, not `0.0.0.0`: a wildcard listener on 443 would take the port
+from the module's replays on 127.0.0.1 and 127.0.0.3.
 
 What the page does with it:
 

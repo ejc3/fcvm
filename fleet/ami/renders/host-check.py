@@ -27,7 +27,13 @@ KERNEL = Path("/etc/fcvm-fleet/renders-kernel")
 ENV = Path("/etc/fcvm-fleet/renders.env")
 POOL = Path("/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages")
 SNAPSHOTS = Path("/mnt/fcvm-btrfs/snapshots")
-UNITS = ("fcvm-fleet-hugepages.service", "fcvm-fleet-store.service", "fcvm-fleet-renders-agent.service")
+UNITS = ("fcvm-fleet-hugepages.service", "fcvm-fleet-store.service", "fcvm-fleet-renders-agent.service",
+         "fcvm-fleet-renders-address.service")
+# What fcvm-fleet-renders-address.service writes for the agent's unit.
+ADDRESS_ENV = Path("/run/fcvm-fleet-renders/address.env")
+# Binds port 443 of an address as the user running it, and says why not.
+BIND_443 = ("import socket, sys\nh = sys.argv[1]\nf = socket.AF_INET6 if ':' in h else socket.AF_INET\n"
+            "s = socket.socket(f)\ntry:\n    s.bind((h, 443))\nexcept OSError as e:\n    print(e)\n")
 
 RECORD_FIELDS = ("fcvm_commit", "kitesurf_commit", "bundle_sha256", "kernel_release", "boot_params", "hugepages")
 COMMIT = re.compile(r"[0-9a-f]{40}")
@@ -158,15 +164,42 @@ def agent_args(conf, record, urls):
     return words
 
 
+def frame_args(conf):
+    """renders.conf's RENDERS_FRAME_ARGS, checked as words a systemd environment file can hold."""
+    words = conf["RENDERS_FRAME_ARGS"].split()
+    for word in words:
+        if re.search(r"[\s\"'$`\\]", word):
+            raise ValueError(f"frame argument {word!r} cannot go in a systemd environment file")
+    return " ".join(words)
+
+
+def frames_bind_problems(address_env, bind):
+    """What keeps the agent's user from serving the frame socket on 443 of both families with the
+    addresses fcvm-fleet-renders-address.service wrote (`address_env`, its file's text, None when
+    absent). `bind(host)` binds port 443 of `host` as that user and returns an error or None."""
+    if address_env is None:
+        return ["fcvm-fleet-renders-address.service wrote no address.env"]
+    match = re.fullmatch(r'RENDERS_ADDRESS_ARGS="--publish-ip (\S+) --public-ipv4-from-imds --frames-ipv6 (\S+)"\n',
+                         address_env)
+    if not match:
+        return ["address.env is not what fcvm-fleet-renders-address.service writes"]
+    problems = []
+    for host in match.groups():
+        error = bind(host)
+        if error:
+            problems.append(f"the agent's user cannot bind port 443 of the frame socket's address: {error}")
+    return problems
+
+
 def agent_env(conf, record, urls):
     """/etc/fcvm-fleet/renders.env, read by fcvm-fleet-renders-agent.service."""
     return ("# Written at build by fleet/ami/renders/build.sh (host-check.py agent-env) from renders.conf.\n"
             "# The host's own arguments (the coordinator, the access token) are in agent.env, which the\n"
             "# instance's user data writes.\n"
             'RENDERS_AGENT_ARGS="' + " ".join(agent_args(conf, record, urls)) + '"\n'
-            "# The frame server's options for viewers. Empty until the frame server exists; its change adds\n"
-            "# them here.\n"
-            "RENDERS_FRAME_ARGS=\n")
+            "# The frame socket's options that are the same on every host (renders.conf). Its addresses are\n"
+            "# fcvm-fleet-renders-address.service's, in /run/fcvm-fleet-renders/address.env.\n"
+            'RENDERS_FRAME_ARGS="' + frame_args(conf) + '"\n')
 
 
 def build_record(*, fcvm_commit, kitesurf_commit, index_js, release, conf):
@@ -326,8 +359,19 @@ def main(argv):
         record = json.loads(RECORD.read_text())
         sys.stdout.write(agent_env(conf, record, campaign_urls(Path(conf["RENDERS_SRC"], "bench/chromium/corpus_campaign.sh"))))
         return 0
+    if mode == "frames":
+        # On a fleet host, after fcvm-fleet-renders-address.service: the agent's user binds port
+        # 443 of both of the frame socket's addresses.
+        user = conf["RENDERS_USER"]
+        def bind(host):
+            done = run(["runuser", "-u", user, "--", "python3", "-c", BIND_443, host])
+            return (done.stdout.strip() or f"exit {done.returncode}") if done.returncode or done.stdout.strip() else None
+        text = ADDRESS_ENV.read_text() if ADDRESS_ENV.is_file() else None
+        problems = frames_bind_problems(text, bind)
+        print(json.dumps({"ok": not problems, "problems": problems}))
+        return 1 if problems else 0
     if mode not in ("boot", "host"):
-        raise SystemExit("usage: host-check.py boot|host|record|agent-env")
+        raise SystemExit("usage: host-check.py boot|host|frames|record|agent-env")
     problems = check_boot(conf) if mode == "boot" else check_host(conf)
     for problem in problems:
         print("renders host check: " + problem, file=sys.stderr)

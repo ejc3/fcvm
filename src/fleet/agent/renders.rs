@@ -792,6 +792,59 @@ mod tests {
         );
     }
 
+    /// The renders image's unit gives the agent the user data's words, then renders.env's
+    /// (RENDERS_AGENT_ARGS, RENDERS_FRAME_ARGS from renders.conf), then the address unit's
+    /// (RENDERS_ADDRESS_ARGS): together they parse, with the frame socket's options as the
+    /// image means them, and an option given twice is refused.
+    #[test]
+    fn the_renders_images_agent_words_parse_together() {
+        use clap::Parser;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fleet/ami/renders");
+        let conf = std::fs::read_to_string(root.join("renders.conf")).unwrap();
+        let frame = conf
+            .lines()
+            .find_map(|l| l.strip_prefix("RENDERS_FRAME_ARGS=\""))
+            .and_then(|l| l.strip_suffix('"'))
+            .expect("renders.conf sets RENDERS_FRAME_ARGS");
+        let script = std::fs::read_to_string(root.join("renders-address.sh")).unwrap();
+        let template = script
+            .split("RENDERS_ADDRESS_ARGS=\"")
+            .nth(1)
+            .and_then(|t| t.split('"').next())
+            .expect("renders-address.sh writes RENDERS_ADDRESS_ARGS");
+        let address = template
+            .replacen("%s", "192.0.2.5", 1)
+            .replacen("%s", "2001:db8::1", 1);
+        let user_data =
+            "--dial wss://coord.example.test/agent --access-secret example/agent-token \
+                         --tls-secret example/tls --secret-region example-region";
+        let agent =
+            "--renders --image unused --base-port 1 --host-from-imds --renders-arg=--out=o \
+                     --renders-arg=--run-dir=r --renders-arg=--bench=b --renders-arg=--corpus=c \
+                     --renders-arg=--urls=https://a.test/ --renders-arg=--snapshot-tag=t";
+        let words = |extra: &str| {
+            let line = format!("fcvm fleet agent {user_data} {agent} {frame} {address} {extra}");
+            crate::cli::Cli::try_parse_from(line.split_whitespace().collect::<Vec<_>>())
+        };
+        let cli = words("").unwrap();
+        let crate::cli::Commands::Fleet(fleet) = cli.cmd else {
+            panic!("not the fleet command");
+        };
+        let crate::cli::FleetCommand::Agent(args) = fleet.cmd else {
+            panic!("not the agent");
+        };
+        assert_eq!(args.tls_dir, PathBuf::from("/run/fcvm-fleet-tls"));
+        assert_eq!(args.tls_publish_base, Some(20200));
+        assert_eq!(args.publish_ip, "192.0.2.5");
+        assert!(args.public_ipv4_from_imds && args.renders);
+        assert_eq!(args.frames_ipv6, Some("2001:db8::1".parse().unwrap()));
+        assert!(
+            args.ipv6_prefix.is_none() && !args.ipv6_prefix_from_imds,
+            "no root needed"
+        );
+        assert!(words("--tls-dir /x").is_err(), "an option given twice");
+    }
+
     /// The agent over one connection: the hello says the host runs the mode, the order
     /// reaches the module, the module's report reaches the coordinator, and the end of the
     /// connection ends the module before `serve` returns.

@@ -2596,7 +2596,10 @@ starts nothing of the mode.
   connections). On a renders host the agent runs as `ubuntu`: a unit run as root puts
   `<prefix>::1` on the host first, and the agent is given it with `--frames-ipv6-from-imds`
   (or `--frames-ipv6`), binds it and adds nothing; the certificate goes to a `--tls-dir` of the
-  agent's own.
+  agent's own. On the renders image that unit is `fcvm-fleet-renders-address.service`, which also
+  gives the agent the host's private IPv4 address as `--publish-ip` (a wildcard 443 would collide
+  with the replays' 443 on loopback); renders.conf's `RENDERS_FRAME_ARGS` holds the options that
+  are the same on every host, and the user data only what names the stack.
 - **Records are bounded** under the agent, which runs as long as its host (`AGENT_BOUNDS`):
   `renders.jsonl` is rotated at 64 MiB and `samples.jsonl` at 16 MiB, each keeping one
   previous file (`.1`), and only the newest 50 failed clones' logs are kept (a log is counted
