@@ -50,9 +50,12 @@ pub struct Reaped {
     pub resources_left: usize,
     /// Memory server sockets of the snapshot whose process was gone, removed.
     pub sockets: usize,
-    /// The snapshot's memory server sockets still there: their process is alive, or the
-    /// removal failed.
+    /// The snapshot's memory server sockets the module left: their process is alive in one of
+    /// the module's cgroups, or it is gone and the removal failed.
     pub sockets_left: usize,
+    /// The snapshot's memory server sockets of a live process outside the module's cgroups
+    /// (an operator's `fcvm snapshot serve` of the same tag): someone else's, kept.
+    pub sockets_foreign: usize,
     /// Whether the run directory is still there.
     pub run_dir_left: bool,
 }
@@ -93,10 +96,22 @@ fn socket_owner(name: &str, tag: &str) -> Option<(u32, u64)> {
 struct Sockets {
     removed: usize,
     left: usize,
+    foreign: usize,
+}
+
+/// Whose a memory server socket's process is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    /// Gone: the socket is left over.
+    Gone,
+    /// Alive, in one of the sweep's own cgroups: the module's, and left.
+    Ours,
+    /// Alive elsewhere (an operator's `fcvm snapshot serve` of the same tag): not the module's.
+    Theirs,
 }
 
 /// Remove the snapshot's memory server sockets in `dir` whose process is gone.
-fn remove_dead_sockets(dir: &Path, tag: &str, alive: &dyn Fn(u32, u64) -> bool) -> Sockets {
+fn remove_dead_sockets(dir: &Path, tag: &str, owner: &dyn Fn(u32, u64) -> Owner) -> Sockets {
     let mut out = Sockets::default();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return out;
@@ -106,13 +121,44 @@ fn remove_dead_sockets(dir: &Path, tag: &str, alive: &dyn Fn(u32, u64) -> bool) 
         let Some((pid, start)) = socket_owner(&name.to_string_lossy(), tag) else {
             continue;
         };
-        if !alive(pid, start) && std::fs::remove_file(e.path()).is_ok() {
-            out.removed += 1;
-        } else {
-            out.left += 1;
+        match owner(pid, start) {
+            Owner::Ours => out.left += 1,
+            Owner::Theirs => out.foreign += 1,
+            Owner::Gone => match std::fs::remove_file(e.path()) {
+                Ok(()) => out.removed += 1,
+                // something else removed it first
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => out.left += 1,
+            },
         }
     }
     out
+}
+
+/// Whose the process `pid` started at `start` is: gone, in one of `cgroups` (or below one),
+/// or alive elsewhere.
+fn socket_owner_of(pid: u32, start: u64, cgroups: &[PathBuf]) -> Owner {
+    if crate::utils::process_start_time(pid) != Some(start) {
+        return Owner::Gone;
+    }
+    let path = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        .ok()
+        .and_then(|t| {
+            t.lines()
+                .find_map(|l| l.strip_prefix("0::").map(str::to_string))
+        });
+    match path {
+        Some(p) if in_cgroups(&p, cgroups) => Owner::Ours,
+        // a process whose cgroup cannot be read is not counted as the module's
+        _ => Owner::Theirs,
+    }
+}
+
+/// Whether the cgroup `path` (as `/proc/<pid>/cgroup` names it) is one of `cgroups` (absolute
+/// directories under the cgroup2 mount) or below one.
+fn in_cgroups(path: &str, cgroups: &[PathBuf]) -> bool {
+    let dir = Path::new(crate::cgroup::CGROUP2_ROOT).join(path.trim_start_matches('/'));
+    cgroups.iter().any(|c| dir.starts_with(c))
 }
 
 /// Remove everything a module with this target made. Idempotent.
@@ -149,10 +195,11 @@ pub async fn sweep(target: &Target) -> Reaped {
     let sockets = remove_dead_sockets(
         &crate::paths::data_dir(),
         &target.snapshot_tag,
-        &|pid, start| crate::utils::process_start_time(pid) == Some(start),
+        &|pid, start| socket_owner_of(pid, start, &target.cgroups),
     );
     out.sockets = sockets.removed;
     out.sockets_left = sockets.left;
+    out.sockets_foreign = sockets.foreign;
 
     out.run_dir_left = remove_run_dir(&target.run_dir);
     out
@@ -452,7 +499,13 @@ mod tests {
         ] {
             std::fs::write(dir.path().join(name), "").unwrap();
         }
-        let swept = remove_dead_sockets(dir.path(), "gold", &|pid, _| pid == 43);
+        let swept = remove_dead_sockets(dir.path(), "gold", &|pid, _| {
+            if pid == 43 {
+                Owner::Ours
+            } else {
+                Owner::Gone
+            }
+        });
         assert_eq!(swept.removed, 1);
         let mut left: Vec<String> = std::fs::read_dir(dir.path())
             .unwrap()
@@ -635,12 +688,19 @@ mod tests {
         }
         // a dead owner's entry that remove_file cannot remove (a directory)
         std::fs::create_dir(dir.path().join("uffd-gold-44-3000.sock")).unwrap();
-        let swept = remove_dead_sockets(dir.path(), "gold", &|pid, _| pid == 43);
+        let swept = remove_dead_sockets(dir.path(), "gold", &|pid, _| {
+            if pid == 43 {
+                Owner::Ours
+            } else {
+                Owner::Gone
+            }
+        });
         assert_eq!(
             swept,
             Sockets {
                 removed: 1,
-                left: 2
+                left: 2,
+                foreign: 0
             }
         );
         assert!(!dir.path().join("uffd-gold-42-1000.sock").exists());
@@ -652,6 +712,59 @@ mod tests {
         // the report keeps the count beside the others, as an integer
         let line = serde_json::to_value(Reaped::default()).unwrap();
         assert_eq!(line["sockets_left"], serde_json::json!(0));
+    }
+
+    /// A live memory server of the same tag that is not the module's (outside the sweep's
+    /// cgroups) is someone else's: its socket stays and is counted apart, and the sweep is
+    /// clean. A socket something else removed first is not a failed removal.
+    #[test]
+    fn a_live_server_outside_the_modules_cgroups_is_not_left_by_the_module() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["uffd-gold-42-1000.sock", "uffd-gold-43-2000.sock"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        let swept = remove_dead_sockets(dir.path(), "gold", &|pid, _| {
+            if pid == 43 {
+                Owner::Theirs
+            } else {
+                // removed by something else between the listing and the removal
+                let _ = std::fs::remove_file(dir.path().join("uffd-gold-42-1000.sock"));
+                Owner::Gone
+            }
+        });
+        assert_eq!(
+            swept,
+            Sockets {
+                removed: 0,
+                left: 0,
+                foreign: 1
+            }
+        );
+        assert!(dir.path().join("uffd-gold-43-2000.sock").exists());
+        assert!(Reaped {
+            sockets_foreign: 1,
+            ..Default::default()
+        }
+        .clean());
+        let unit = PathBuf::from("/sys/fs/cgroup/system.slice/fcvm-renders.service");
+        let ours = [unit.join("renders-fcvm"), unit.join("renders-harness")];
+        assert!(in_cgroups(
+            "/system.slice/fcvm-renders.service/renders-fcvm",
+            &ours
+        ));
+        assert!(in_cgroups(
+            "/system.slice/fcvm-renders.service/renders-harness/frames",
+            &ours
+        ));
+        assert!(!in_cgroups(
+            "/system.slice/fcvm-renders.service/agent",
+            &ours
+        ));
+        assert!(!in_cgroups(
+            "/system.slice/fcvm-renders.service/renders-fcvm-other",
+            &ours
+        ));
+        assert!(!in_cgroups("/user.slice/x", &ours));
     }
 
     #[test]
