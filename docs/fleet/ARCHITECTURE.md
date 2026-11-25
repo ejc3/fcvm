@@ -2467,6 +2467,17 @@ not sent (`skipped`) from the tile's count. A frame process that cannot start (n
 port taken) is retried while the module renders on; the retries are counted as `frames_restarts`
 in the samples and `report.json`.
 
+What a viewer can make the frame process hold is bounded by caps on connections of any kind,
+taken at accept before any TLS (2048 in all, 64 from one source: the WebSocket limits, 256 and 8,
+times a viewer's seven connections), by a deadline on every phase of a connection (handshake,
+request head and kept-alive idle, any write, a viewer's message), and by the frames cgroup's
+`memory.max` (512 MiB, from those caps; at the limit the process is killed and started again).
+The numbers and their arithmetic are fleet/PROTOCOL.md's, "The frame socket". The process runs
+under `SCHED_IDLE` on the harness's CPUs, so it runs only when the replays and the drivers leave a
+CPU idle. It is not given a `cpu.max`: that needs the `cpu` controller enabled in the unit and the
+harness, which would make the sides and the harness's other parts scheduling groups of their own,
+a change to how the reference was measured.
+
 ### Start and end
 
 Stages, written to `--status-file` as the module reaches each: `start` (the reaper is
@@ -2572,7 +2583,12 @@ starts nothing of the mode.
   `renders` port of `fleet/published-ports.json` of `--publish-ip`. Its hello carries `ipv6`,
   and with `--public-ipv4-from-imds` `ipv4` and `v4_port`, which the IPv4 front rewrites to 443
   as it records the route `renders-<host>`; the coordinator names both from them. The front
-  relays at most 8 connections from one source to the socket, its per-source limit.
+  relays at most 64 connections from one source to the socket, the socket's own per-source cap
+  on connections (eight viewers behind one address, each with its WebSocket and six image
+  connections). On a renders host the agent runs as `ubuntu`: a unit run as root puts
+  `<prefix>::1` on the host first, and the agent is given it with `--frames-ipv6-from-imds`
+  (or `--frames-ipv6`), binds it and adds nothing; the certificate goes to a `--tls-dir` of the
+  agent's own.
 - **Records are bounded** under the agent, which runs as long as its host (`AGENT_BOUNDS`):
   `renders.jsonl` is rotated at 64 MiB and `samples.jsonl` at 16 MiB, each keeping one
   previous file (`.1`), and only the newest 50 failed clones' logs are kept (a log is counted

@@ -6,6 +6,9 @@ against a stand-in agent process, its arguments, and renders_bench.sh's agent co
 """
 
 import base64
+import contextlib
+import hashlib
+import io
 import json
 import os
 import socket
@@ -101,12 +104,14 @@ class StandInFrames:
     renders of every tile held to each connection's want, the images, and 8 connections at
     most (the source being loopback for all of them)."""
 
-    def __init__(self, pages, size=(1280, 720), per_source=8, missing_first=()):
+    def __init__(self, pages, size=(1280, 720), per_source=8, missing_first=(), wrong_hash=False):
         import socketserver
         self.pages = pages
         self.size = size
         self.per_source = per_source
         self.missing_first = set(missing_first)
+        self.wrong_hash = wrong_hash
+        self.bodies = {}
         self.open = 0
         self.lock = threading.Lock()
         self.seq = 0
@@ -126,7 +131,6 @@ class StandInFrames:
         self.server.server_close()
 
     def serve(self, sock):
-        import hashlib
         head = b""
         while b"\r\n\r\n" not in head:
             chunk = sock.recv(4096)
@@ -142,7 +146,12 @@ class StandInFrames:
                 self.missing_first.discard((side, page))
                 sock.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 return
-            body = tiny_jpeg(*self.size) + sha.encode()
+            body = self.bodies.get(sha)
+            if body is None:
+                sock.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                return
+            if self.wrong_hash:
+                body += b"!"
             sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: "
                          + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
             return
@@ -192,6 +201,8 @@ class StandInFrames:
                     per_tile = max(0.1, msg["per_tile_ms"] / 1000)
             except socket.timeout:
                 pass
+            except ValueError:
+                return  # a frame this small server does not take: the flood's oversized one
             now = time.monotonic()
             for side, page in tiles:
                 if now - last.get((side, page), 0) >= per_tile:
@@ -199,8 +210,11 @@ class StandInFrames:
                     with self.lock:
                         self.seq += 1
                         seq = self.seq
+                        body = tiny_jpeg(*self.size) + str(seq).encode()
+                        sha = hashlib.sha256(body).hexdigest()
+                        self.bodies[sha] = body
                     self.send(sock, {"type": "render", "side": side, "page": page, "seq": seq, "at": 1,
-                                     "ms": 300.0, "ok": True, "sha256": f"{seq:064x}", "bytes": 10,
+                                     "ms": 300.0, "ok": True, "sha256": sha, "bytes": len(body),
                                      "level": 1, "skipped": 0})
 
 
@@ -237,6 +251,53 @@ class FramesCase(unittest.TestCase):
     def test_a_socket_that_refuses_too_soon_is_caught(self):
         row = self.run_case(self.stand_in(per_source=4))
         self.assertIn("refused after 4 connections, not 8", " ".join(row["problems"]))
+
+    def test_an_image_whose_hash_is_not_its_paths_is_caught(self):
+        row = self.run_case(self.stand_in(wrong_hash=True))
+        self.assertIn("sha256 is not the one its path names", " ".join(row["problems"]))
+
+    def test_the_viewer_command_counts_what_it_was_sent(self):
+        frames = self.stand_in()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(check.main(["viewer", frames.addr, "--seconds", "1.5", "--want", "200"]), 0)
+        last = json.loads(out.getvalue().splitlines()[-1])
+        self.assertTrue(last["done"])
+        self.assertGreater(last["renders"], 0)
+        self.assertGreater(last["stats"] + last["renders"], 0)
+        self.assertGreater(last["images"], 0)
+        self.assertEqual(last["image_failures"], 0)
+
+    def test_the_flood_is_held_and_judged(self):
+        frames = self.stand_in(per_source=1000)
+        with tempfile.TemporaryDirectory() as tmp:
+            cg = os.path.join(tmp, "frames")
+            os.makedirs(cg)
+            for name, text in (("memory.max", "536870912"), ("memory.current", "1000"),
+                               ("memory.peak", "2000"), ("memory.events", "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0"),
+                               ("cgroup.procs", "4242\n")):
+                with open(os.path.join(cg, name), "w") as handle:
+                    handle.write(text)
+            with open(os.path.join(tmp, "samples.jsonl"), "w") as handle:
+                handle.write(json.dumps({"frames_restarts": 0}) + "\n")
+            with open(os.path.join(tmp, "report.json"), "w") as handle:
+                json.dump({"at": 1, "sides": {"fcvm": {"renders_per_s": 40.0}, "kitesurf": {"renders_per_s": 30.0}}}, handle)
+            row = check.frames_bound_case(frames.addr, cg, tmp, hold_s=4.0, sources=2, per_source=6, settle_s=0)
+        self.assertEqual(row["problems"], [])
+        self.assertTrue(row["ok"])
+        self.assertEqual(row["held"], 12)
+        self.assertGreater(row["renders"], 0)
+        self.assertGreater(row["fetched"], 0)
+
+    def test_the_floods_verdict_names_each_failure(self):
+        good = dict(limit=100, peak=50, oom=0, pids=(["1"], ["1"]), restarts=(0, 0), renders=3, fetched=1,
+                    rates=(10.0, 9.5))
+        self.assertEqual(check.bound_problems(**good), [])
+        for change, words in ((dict(peak=100), "reached memory.max"), (dict(oom=1), "OOM"),
+                              (dict(pids=(["1"], ["2"])), "frame process changed"),
+                              (dict(restarts=(0, 1)), "frames_restarts"), (dict(renders=0), "no render"),
+                              (dict(fetched=0), "no image"), (dict(rates=(10.0, 8.0)), "rate fell")):
+            self.assertIn(words, " ".join(check.bound_problems(**{**good, **change})), change)
 
     def test_the_hello_is_read_as_documented(self):
         hello = {"type": "hello", "v": 1, "pages": self.PAGES, "sides": ["fcvm", "kitesurf"],

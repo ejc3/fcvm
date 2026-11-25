@@ -35,8 +35,9 @@
 #   UNIT, RUN_DIR, STATUS, FCVM, URLS, CORPUS
 #   AFTER_S, STAGE_TIMEOUT_S   the checks' seconds of rendering before a kill, and per stage
 #   HOLD_STAGES, CASES          agent-check: stages to stop at, and which cases to run
-#   FRAMES       agent-check: where the module serves its frame socket without TLS
-#                (default 127.0.0.1:28790; empty: no frames case)
+#   FRAMES       where the module serves its frame socket without TLS. agent-check: default
+#                127.0.0.1:28790, empty for no frames case; run and start: none unless set
+#   FRAMES_BOUND agent-check: 1 runs the frames-bound case too
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -82,6 +83,7 @@ module_args() {
     module_opts
     [ -z "${LEVELS:-}" ] || printf '%s\0' --levels "$LEVELS"
     [ -z "${SECONDS_RUN:-}" ] || printf '%s\0' --seconds "$SECONDS_RUN"
+    [ -z "${FRAMES:-}" ] || printf '%s\0' --frames-listen "$FRAMES"
 }
 
 # The agent, with harmless values for its own required options: a host name, a renderer
@@ -146,6 +148,7 @@ case "$mode" in
         [ "${MAX_ENGINES:-48}" != 0 ] || engines=()
         frames=()
         [ -z "${FRAMES-127.0.0.1:28790}" ] || frames=(--frames "${FRAMES-127.0.0.1:28790}" --viewport "${VIEWPORT:-1280x720}")
+        [ "${FRAMES_BOUND:-0}" != 1 ] || frames+=(--frames-bound)
         mkdir -p "$(dirname "$OUT")"
         python3 "$HERE/renders_agent_check.py" "${count[@]}" "${engines[@]}" "${frames[@]}" \
             --pages "$(printf '%s' "$URLS" | tr ',' '\n' | grep -c .)" --stages "$stages" \

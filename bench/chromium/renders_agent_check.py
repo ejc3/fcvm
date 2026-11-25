@@ -26,6 +26,13 @@ to --out; the exit status is 1 when any fails.
                    each tile's image (`GET /shot/...`) is a JPEG of --viewport; a larger `want`
                    lowers the rate of `render` messages; and one connection more than the
                    per-source limit is refused with 503 and its JSON reason
+  frames-bound     with --frames and the frames case's listener: past every cap of the frame
+                   socket at once from loopback (connections of every kind from 40 sources,
+                   WebSockets that never read, images never read, an oversized frame), held
+                   past every deadline: the frames cgroup's memory.peak under its memory.max,
+                   no OOM kill, the same frame process, a viewer connected before the flood
+                   still sent renders and able to fetch images, and the module's rate after
+                   the flood at least 0.9 of the rate before (its report.json)
   stop             `run: false` while rendering: nothing is left (the census, with the
                    module's cgroups), the agent is up and answers a further order, and
                    `run: true` renders again
@@ -41,7 +48,9 @@ a host that is otherwise idle, as the teardown check.
 
 import argparse
 import base64
+import hashlib
 import http.client
+import resource
 import json
 import os
 import queue
@@ -124,9 +133,10 @@ class Ws:
     """A WebSocket client of the frame socket, enough for the check: text frames in, masked
     text frames out, no extensions."""
 
-    def __init__(self, addr, path="/frames", timeout=10.0):
+    def __init__(self, addr, path="/frames", timeout=10.0, source=None):
         host, port = split_addr(addr)
-        self.sock = socket.create_connection((host, port), timeout)
+        self.sock = socket.create_connection((host, port), timeout,
+                                             source_address=(source, 0) if source else None)
         key = base64.b64encode(os.urandom(16)).decode()
         self.sock.sendall((f"GET {path} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\n"
                            f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
@@ -305,6 +315,8 @@ def frames_case(addr, pages, sides, viewport, timeout, window_s=5.0):
             status, ctype, body = fetch(addr, shot_path(hello, msg))
             tried[tile] = tried.get(tile, 0) + 1
             if status == 200 and ctype == "image/jpeg":
+                if hashlib.sha256(body).hexdigest() != msg["sha256"]:
+                    problems.append(f"{tile}: the image's sha256 is not the one its path names")
                 shown[tile] = jpeg_size(body)
             elif status != 404:
                 # a 404 is a busy tile that moved on four images since; its next render is tried
@@ -346,6 +358,223 @@ def frames_case(addr, pages, sides, viewport, timeout, window_s=5.0):
                 "rate": [round(before, 1), round(after, 1)], "held": held}
     finally:
         ws.close()
+
+
+def raise_descriptors():
+    """This process's open-file limit raised to its hard limit, for the flood."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft < hard:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+    return resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+
+
+def cgroup_value(dir, name, key=None):
+    """A cgroup file's number, or a key's number in a flat-keyed file; None when absent."""
+    try:
+        with open(os.path.join(dir, name)) as handle:
+            text = handle.read().strip()
+    except OSError:
+        return None
+    if key is None:
+        return None if text == "max" else int(text)
+    for line in text.splitlines():
+        k, _, v = line.partition(" ")
+        if k == key:
+            return int(v)
+    return None
+
+
+def read_procs(cgroup):
+    """The process ids in a cgroup."""
+    try:
+        with open(os.path.join(cgroup, "cgroup.procs")) as handle:
+            return handle.read().split()
+    except OSError:
+        return []
+
+
+def last_sample(samples):
+    """The module's last samples.jsonl line, or {}."""
+    try:
+        with open(samples) as handle:
+            lines = [line for line in handle if line.strip()]
+        return json.loads(lines[-1]) if lines else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def report_rate(report):
+    """renders a second over both sides in the module's report.json, or None."""
+    try:
+        with open(report) as handle:
+            doc = json.load(handle)
+        return sum(side.get("renders_per_s", 0.0) for side in doc.get("sides", {}).values()), doc.get("at")
+    except (OSError, ValueError):
+        return None, None
+
+
+def flood(addr, sources, per_source, image_path):
+    """Open `per_source` connections from each of `sources` (loopback addresses) to the frame
+    socket and keep them: a third WebSockets that never read, a third image requests whose
+    response is never read, a third that send nothing; each source's first WebSocket declares
+    a 1 MiB frame and sends none of it. Returns the sockets, and how many were refused or
+    closed at once."""
+    host, port = split_addr(addr)
+    held, refused = [], 0
+    upgrade = (f"GET /frames HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+               "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").encode()
+    image = f"GET {image_path} HTTP/1.1\r\nHost: {addr}\r\n\r\n".encode()
+    oversized = bytes([0x81, 0x80 | 127]) + (1 << 20).to_bytes(8, "big") + b"\x01\x02\x03\x04"
+    for source in sources:
+        for i in range(per_source):
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                s.bind((source, 0))
+                s.settimeout(5)
+                s.connect((host, port))
+                kind = i % 3
+                if kind == 0:
+                    s.sendall(upgrade)
+                    if i == 0:
+                        time.sleep(0.05)
+                        s.sendall(oversized)
+                elif kind == 1 and image_path:
+                    s.sendall(image)
+                held.append(s)
+            except OSError:
+                refused += 1
+    return held, refused
+
+
+def frames_bound_case(addr, frames_cgroup, out_dir, hold_s=25.0, sources=40, per_source=72, settle_s=6.0):
+    """Every cap of the frame socket at once, held past every deadline (the frames-bound case)."""
+    problems = []
+    fds = raise_descriptors()
+    if fds < sources * per_source + 256:
+        return {"ok": False, "problems": [f"this process may open {fds} files, the flood needs more"]}
+    limit = cgroup_value(frames_cgroup, "memory.max")
+    pids = read_procs(frames_cgroup)
+    restarts = last_sample(os.path.join(out_dir, "samples.jsonl")).get("frames_restarts")
+    rate_before, _ = report_rate(os.path.join(out_dir, "report.json"))
+    if limit is None:
+        problems.append("the frames cgroup has no memory.max")
+    viewer = Ws(addr, source="127.0.0.250")
+    hello = viewer.recv(30)
+    image = None
+    until = time.monotonic() + 60
+    while image is None and time.monotonic() < until:
+        msg = viewer.recv(5)
+        if msg and msg.get("type") == "render" and msg.get("ok"):
+            image = shot_path(hello, msg)
+    if image is None:
+        viewer.close()
+        return {"ok": False, "problems": problems + ["no render with an image before the flood"]}
+    host, port = split_addr(addr)
+    keep = http.client.HTTPConnection(host, port, timeout=10, source_address=("127.0.0.251", 0))
+    flood_sources = [f"127.0.1.{n}" for n in range(1, sources + 1)]
+    held, refused = flood(addr, flood_sources, per_source, image)
+    renders, fetched, failed_fetches, peak_sampled = 0, 0, 0, 0
+    started = time.monotonic()
+    next_fetch = started
+    while (left := hold_s - (time.monotonic() - started)) > 0:
+        msg = viewer.recv(min(left, 1.0))
+        if msg and msg.get("type") == "render":
+            renders += 1
+            if msg.get("ok"):
+                image = shot_path(hello, msg)
+        current = cgroup_value(frames_cgroup, "memory.current")
+        peak_sampled = max(peak_sampled, current or 0)
+        if time.monotonic() >= next_fetch:
+            next_fetch = time.monotonic() + 3
+            try:
+                keep.request("GET", image)
+                resp = keep.getresponse()
+                body = resp.read()
+                fetched += int(resp.status == 200 and jpeg_size(body) is not None)
+                failed_fetches += int(resp.status not in (200, 404))
+            except (OSError, http.client.HTTPException):
+                failed_fetches += 1
+                keep.close()
+    for s in held:
+        s.close()
+    keep.close()
+    viewer.close()
+    peak = cgroup_value(frames_cgroup, "memory.peak") or peak_sampled
+    oom = cgroup_value(frames_cgroup, "memory.events", "oom_kill")
+    pids_after = read_procs(frames_cgroup)
+    # a report written after the flood, over the window that held it
+    time.sleep(settle_s)
+    rate_after, _ = report_rate(os.path.join(out_dir, "report.json"))
+    restarts_after = last_sample(os.path.join(out_dir, "samples.jsonl")).get("frames_restarts")
+    problems += bound_problems(limit=limit, peak=peak, oom=oom, pids=(pids, pids_after),
+                               restarts=(restarts, restarts_after), renders=renders, fetched=fetched,
+                               rates=(rate_before, rate_after))
+    return {"ok": not problems, "problems": problems, "held": len(held), "refused": refused,
+            "memory_peak": peak, "memory_max": limit, "renders": renders, "fetched": fetched,
+            "failed_fetches": failed_fetches, "rate": [rate_before, rate_after]}
+
+
+def bound_problems(limit, peak, oom, pids, restarts, renders, fetched, rates):
+    """What the frames-bound case's measurements say is wrong."""
+    problems = []
+    if limit is not None and (peak is None or peak >= limit):
+        problems.append(f"memory peak {peak} reached memory.max {limit}")
+    if oom:
+        problems.append(f"{oom} OOM kills in the frames cgroup")
+    if pids[0] != pids[1] or not pids[1]:
+        problems.append(f"the frame process changed: {pids[0]} then {pids[1]}")
+    if restarts[0] != restarts[1]:
+        problems.append(f"frames_restarts went from {restarts[0]} to {restarts[1]}")
+    if renders == 0:
+        problems.append("the viewer connected before the flood was sent no render during it")
+    if fetched == 0:
+        problems.append("the viewer fetched no image during the flood")
+    before, after = rates
+    if before is None or after is None or after < 0.9 * before:
+        problems.append(f"the module's rate fell during the flood: {before} then {after} renders/s")
+    return problems
+
+
+def view(argv):
+    """`renders_agent_check.py viewer ADDR --seconds N [--want MS]`: one viewer as the page is,
+    for a measured window. It fetches a tile's image when its sha256 changes, prints a line of
+    counts every 10 s and the totals at the end."""
+    p = argparse.ArgumentParser(prog="renders_agent_check.py viewer")
+    p.add_argument("addr", metavar="ADDR:PORT")
+    p.add_argument("--seconds", type=float, required=True)
+    p.add_argument("--want", type=int, default=0, help="per_tile_ms to ask for (default: the host's)")
+    opts = p.parse_args(argv)
+    ws = Ws(opts.addr)
+    hello = ws.recv(30) or {}
+    if opts.want:
+        ws.send({"type": "want", "per_tile_ms": opts.want})
+    counts = {"renders": 0, "skipped": 0, "stats": 0, "images": 0, "image_failures": 0}
+    shown = {}
+    started = time.monotonic()
+    printed = started
+    try:
+        while (left := opts.seconds - (time.monotonic() - started)) > 0:
+            msg = ws.recv(min(left, 1.0))
+            if msg and msg.get("type") == "stats":
+                counts["stats"] += 1
+            elif msg and msg.get("type") == "render":
+                counts["renders"] += 1
+                counts["skipped"] += msg.get("skipped", 0)
+                tile = (msg["side"], msg["page"])
+                if msg.get("ok") and shown.get(tile) != msg.get("sha256"):
+                    status, _, body = fetch(opts.addr, shot_path(hello, msg))
+                    good = status == 200 and hashlib.sha256(body).hexdigest() == msg["sha256"]
+                    counts["images" if good else "image_failures"] += 1
+                    if good:
+                        shown[tile] = msg["sha256"]
+            if time.monotonic() - printed >= 10:
+                printed = time.monotonic()
+                print(json.dumps({"s": round(printed - started, 1), **counts}), flush=True)
+    finally:
+        ws.close()
+    print(json.dumps({"s": round(time.monotonic() - started, 1), "done": True, **counts}), flush=True)
+    return 0
 
 
 class Agent:
@@ -535,6 +764,10 @@ class Check:
                 rows.append(self.run_case("frames", lambda: frames_case(
                     self.opts.frames, self.opts.pages, self.sides, self.opts.viewport, self.opts.timeout_s,
                     self.opts.frames_window_s)))
+                if self.opts.frames_bound:
+                    frames_cgroup = f"/sys/fs/cgroup{self.unit_cgroup()}/renders-harness/frames"
+                    rows.append(self.run_case("frames-bound", lambda: frames_bound_case(
+                        self.opts.frames, frames_cgroup, os.path.dirname(self.opts.teardown))))
 
             def stop():
                 pid = census_of.stage_now(self.opts.status).get("pid")
@@ -631,6 +864,8 @@ def parse(argv=None):
     p.add_argument("--frames-window-s", type=float, default=5.0,
                    help="seconds over which the frames case counts render messages, before and after want")
     p.add_argument("--viewport", default="1280x720")
+    p.add_argument("--frames-bound", action="store_true",
+                   help="with --frames: run the frames-bound case (a minute of flood from loopback)")
     p.add_argument("--state-dir", default="")
     p.add_argument("--vm-dir", default="")
     p.add_argument("--data-dir", default="")
@@ -652,6 +887,9 @@ def parse(argv=None):
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["viewer"]:
+        return view(argv[1:])
     opts = parse(argv)
     check = Check(opts)
     cases = opts.cases.split(",")

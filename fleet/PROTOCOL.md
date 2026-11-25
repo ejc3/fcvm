@@ -1741,7 +1741,8 @@ certificate, from `fcvm fleet renders-frames`, a process of its own that the hos
 in `renders-harness/frames` and feeds on its standard input (`src/fleet/renders/frames.rs`):
 
 - `state.renders.frame_url`: the WebSocket `wss://renders-<host>-<token>.<subzone>/frames`, on
-  port 443 of the host's address `<prefix>::1` (the address a GPU host's aggregator takes).
+  port 443 of the host's address `<prefix>::1` (the address a GPU host's aggregator takes; on a
+  renders host a unit run as root puts it there, see below).
 - `state.renders.frame_url_v4`: the same socket by its IPv4-only name, through the host's IPv4
   front ("The IPv4 front"), which routes `renders-<host>-<token>-v4` to the socket's port in the
   `renders` range of `fleet/published-ports.json`.
@@ -1809,20 +1810,68 @@ newer render of the tile replaces the pending one and adds to `skipped`, so memo
 is bounded by the roster's size, never by the renders. A message not sent within 20 s ends the
 connection.
 
-At most 256 connections in total and 8 from one source (an IPv4 address, or an IPv6 /64). A
-connection over either limit is refused before the upgrade with `503`, `Cache-Control: no-store`
-and a JSON body that says which: `{"error":"too many connections from this address"}` or
-`{"error":"the frame socket is full"}`. Private and link-local sources count against the 256 only:
-the IPv4 front connects from the host's own address for every IPv4 viewer, and itself closes, without
-a byte, a ninth connection from one source to this socket (and its other caps). Image requests are
-not counted. No `Origin` is refused, as at the fleet's other host sockets (the renderers and the
-aggregator): every response carries `Access-Control-Allow-Origin: *`.
+Limits. A viewer holds one WebSocket and at most six image connections (a browser's parallel
+HTTP/1.1 connections to one host): 7 connections. A source is an IPv4 address or an IPv6 /64.
 
-A frame process that exits (its certificate absent or not loadable, its port taken) is started
-again after 1 s, doubling to 30 s; the module renders on meanwhile and counts the starts in its
-samples and `report.json` (`frames_restarts`). The images are under the module's run directory and
-the process is in the module's harness cgroup, so the module's reaper removes both however the
-module ends.
+| limit | number | why | over it |
+|---|---|---|---|
+| WebSockets in all | 256 | the viewers the socket serves | `503`, `Cache-Control: no-store`, `{"error":"the frame socket is full"}`, before the upgrade |
+| WebSockets from one source | 8 | | `503`, `{"error":"too many connections from this address"}` |
+| connections of any kind in all | 2048 | 256 x 7 = 1792, with a margin for handshakes in progress and a reloading page's old connections | closed at accept, before any TLS: no response |
+| connections of any kind from one source | 64 | 8 x 7 = 56, with the same margin | closed at accept |
+
+Which of these apply depends on the path. Over IPv6 a viewer connects straight to the socket, and
+all four apply to its /64. Over IPv4 it connects through the host's IPv4 front, which connects
+from the host's own (private) address: the socket counts private and link-local sources (10/8,
+172.16/12, 192.168/16, 100.64/10, fc00::/7, fe80::/10, 0/8) against the totals only, and the
+front applies the per-source cap itself, relaying at most 64 connections from one IPv4 address to
+the socket (closing one more without a byte) beside its own caps ("The IPv4 front"). So over IPv4
+a source may hold up to 64 WebSockets, within the 256. Loopback is counted per source: nothing
+relays viewers to the socket over it. Image requests count as connections, not as WebSockets.
+A page turns a refusal of either kind, a `503` or a closed connection, into the tile text `Cannot
+reach this tile. Trying again.` and retries, as it does a failed connect or fetch.
+
+Every phase of a connection has a deadline (`src/fleet/renders/wire.rs`):
+
+| phase | deadline | then |
+|---|---|---|
+| the TLS handshake | 10 s from accept | closed |
+| a request's head, and a kept-alive connection's wait for its next request | 10 s (hyper's header timer; a head is at most 16 KiB) | closed |
+| a write that makes no progress (a response, an image, a WebSocket message) | 20 s | the connection closes |
+| a viewer's message, from its first byte (at most 4 KiB, a frame declaring more is refused at its header) | 10 s | closed |
+| a message to a viewer | 20 s | closed |
+
+An image is read and written in 16 KiB pieces, so a response nobody reads holds one piece. The
+frame process's cgroup (`renders-harness/frames`) has `memory.max` 512 MiB and no swap: a
+connection holds at most about 130 KiB (hyper's read buffer, rustls's buffers, a piece of an
+image) and a WebSocket up to 260 KiB more, so 2048 connections of which 256 are WebSockets hold
+about 325 MiB. At the limit the kernel kills the process and the module starts it again (below).
+The process needs a descriptor a connection and 256 more; it raises its soft open-file limit to
+its hard one and does not start when that is less. It runs under `SCHED_IDLE`: it shares the
+harness's CPUs with the replays and the drivers, which serve every measured render, and runs only
+when none of them wants a CPU.
+
+No `Origin` is refused, as at the fleet's other host sockets (the renderers and the aggregator):
+every response the socket's router makes carries `Access-Control-Allow-Origin: *`, the `101` and
+the router's own rejections included. A connection closed at accept, at a deadline, or by hyper
+for a head it cannot parse gets no such response.
+
+A frame process that exits (a certificate it cannot load, its port taken, its memory limit) is
+started again after 1 s, doubling to 30 s; the module renders on meanwhile and counts the starts in
+its samples and `report.json` (`frames_restarts`). A certificate the module's user cannot read
+stops the module at its start with the file and the user named (`withheld` in the agent's reports).
+The images are under the module's run directory and the process is in the module's harness cgroup,
+so the module's reaper removes both however the module ends.
+
+Running as an unprivileged user (a renders host's agent runs as `ubuntu`): the agent writes the
+certificate it fetches (`--tls-secret`) to `--tls-dir`, a directory of its own (the unit's
+`RuntimeDirectory=`), mode 0600 as its user, which the frame process (the same user) reads. The
+IPv6 address is put on the host by a unit run as root before the agent (`<prefix>::1` of the
+prefix IMDS gives the primary interface), and the agent is given it with `--frames-ipv6
+<address>` or `--frames-ipv6-from-imds`, binds it, and adds nothing; it refuses to start, naming
+the address and the command that adds it, when the address is not on the host. Port 443 needs no
+capability on the renders image: its `net.ipv4.ip_unprivileged_port_start=0` (for the replays'
+ports 80, 443 and 53) covers both families.
 
 What the page does with it:
 
