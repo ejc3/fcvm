@@ -113,14 +113,17 @@ pub async fn add_host_address(addr: Ipv6Addr) -> Result<()> {
     Ok(())
 }
 
-/// Whether `addr` is on one of this host's interfaces, which binding a socket to it tells
-/// without root. The error says what puts it there.
-pub fn check_on_host(addr: Ipv6Addr) -> Result<()> {
-    match std::net::TcpListener::bind((addr, 0)) {
+/// Whether the frame socket can listen on `addr`, which binding it (and letting it go) tells
+/// before the module starts. The error names the address and the OS's reason, and for an
+/// address that is not on the host, what puts it there.
+pub fn probe_listen(addr: std::net::SocketAddr) -> Result<()> {
+    match std::net::TcpListener::bind(addr) {
         Ok(_) => Ok(()),
-        Err(e) => bail!(
-            "the frame socket's address {addr} is not on this host ({e}): the unit run as root before the agent puts it there (ip -6 addr replace {addr}/128 dev <the default IPv6 route's interface> nodad)"
+        Err(e) if e.raw_os_error() == Some(libc::EADDRNOTAVAIL) => bail!(
+            "the frame socket cannot listen on {addr} ({e}): the address is not on this host; the unit run as root before the agent puts it there (ip -6 addr replace {}/128 dev <the default IPv6 route's interface> nodad)",
+            addr.ip()
         ),
+        Err(e) => bail!("the frame socket cannot listen on {addr}: {e}"),
     }
 }
 
@@ -151,14 +154,23 @@ pub fn vm_args(prefix: &Prefix, addr: Ipv6Addr) -> Vec<String> {
 mod tests {
     use super::*;
 
-    /// An address on the host binds; one that is not says what puts it there.
+    /// The frame socket's addresses and ports are bound before the module starts: one not on
+    /// the host says what puts it there, a port taken says so, with the address.
     #[test]
-    fn the_frame_sockets_address_must_be_on_the_host() {
-        assert!(check_on_host(Ipv6Addr::LOCALHOST).is_ok());
-        let e = check_on_host("2001:db8:ffff::1".parse().unwrap())
+    fn the_frame_sockets_addresses_and_ports_are_probed() {
+        assert!(probe_listen("[::1]:0".parse().unwrap()).is_ok());
+        let e = probe_listen("[2001:db8:ffff::1]:20217".parse().unwrap())
             .unwrap_err()
             .to_string();
         assert!(e.contains("ip -6 addr replace 2001:db8:ffff::1/128"), "{e}");
+        assert!(e.contains("[2001:db8:ffff::1]:20217"), "{e}");
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = taken.local_addr().unwrap();
+        let e = probe_listen(at).unwrap_err().to_string();
+        assert!(
+            e.contains(&format!("cannot listen on {at}")) && e.contains("in use"),
+            "{e}"
+        );
     }
 
     #[test]

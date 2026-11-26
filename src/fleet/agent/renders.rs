@@ -770,7 +770,11 @@ mod tests {
         assert!(parse(&["--renders"]).is_err());
         assert!(parse(&["--renders-arg=--out=o"]).is_err());
         // the frame socket's address as a root unit put it there: no prefix, no root
-        let mode = ["--renders", "--renders-arg=--out=o"];
+        let mode = [
+            "--renders",
+            "--renders-arg=--out=o",
+            "--tls-file=/run/x/tls.json",
+        ];
         let with = |extra: &[&str]| parse(&[&mode[..], extra].concat());
         let args = with(&["--frames-ipv6=2001:db8::1"]).unwrap();
         assert_eq!(args.frames_ipv6, Some("2001:db8::1".parse().unwrap()));
@@ -790,6 +794,13 @@ mod tests {
             parse(&["--frames-ipv6-from-imds"]).is_err(),
             "without --renders"
         );
+        // without a certificate there is no frame socket to give an address
+        for alone in ["--frames-ipv6=2001:db8::1", "--frames-ipv6-from-imds"] {
+            let e = parse(&["--renders", "--renders-arg=--out=o", alone])
+                .expect_err("refused without a certificate")
+                .to_string();
+            assert!(e.contains("--tls"), "{alone}: {e}");
+        }
     }
 
     /// The renders image's unit gives the agent the user data's words, then renders.env's
@@ -815,9 +826,12 @@ mod tests {
         let address = template
             .replacen("%s", "192.0.2.5", 1)
             .replacen("%s", "2001:db8::1", 1);
+        // the user data's words, in the shape the infrastructure writes them
         let user_data =
             "--dial wss://coord.example.test/agent --access-secret example/agent-token \
-                         --tls-secret example/tls --secret-region example-region";
+            --tls-secret example/tls --secret-region example-region \
+            --spot-notice-url http://169.254.169.254 \
+            --store-ready-file /var/lib/fcvm-fleet/store-ready";
         let agent =
             "--renders --image unused --base-port 1 --host-from-imds --renders-arg=--out=o \
                      --renders-arg=--run-dir=r --renders-arg=--bench=b --renders-arg=--corpus=c \

@@ -424,6 +424,7 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
         None
     };
     let mut renders_ipv6 = None;
+    let mut frames_probe: Vec<std::net::SocketAddr> = Vec::new();
     let renders = if args.renders {
         let mut module = crate::fleet::renders::agent_args(&args.renders_args)?;
         // Only a host that reads its instance id from the metadata service is on EC2.
@@ -449,9 +450,6 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
                 (None, true) => Some(addr::from_imds().await?.aggregator_address()),
                 (None, false) => None,
             };
-            if let Some(a) = given {
-                addr::check_on_host(a)?;
-            }
             renders_ipv6 = ipv6_prefix.as_ref().map(addr::Prefix::aggregator_address);
             anyhow::ensure!(
                 renders_ipv6.is_none() || args.aggregate_tls_port.is_none(),
@@ -470,6 +468,14 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
                 v4_port,
                 public_ipv4.clone(),
             );
+            frames_probe = module
+                .frames_tls_listen
+                .iter()
+                .map(|a| {
+                    a.parse::<std::net::SocketAddr>()
+                        .with_context(|| format!("the frame socket's listener {a}"))
+                })
+                .collect::<Result<_>>()?;
         }
         // The module runs this binary, as `fcvm fleet renders-bench` does: its reaper is
         // `fleet renders-reap` of the same build.
@@ -559,6 +565,11 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
     // So does the renders module's frame socket.
     if let Some(a) = renders_ipv6 {
         addr::add_host_address(a).await?;
+    }
+    // Every address and port the frame socket listens on, bound once before anything starts,
+    // so an agent that could not serve viewers says so at its start.
+    for a in &frames_probe {
+        addr::probe_listen(*a)?;
     }
     let Some(url) = args.dial else {
         return serve(agent, tokio::io::stdin(), tokio::io::stdout()).await;
