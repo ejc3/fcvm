@@ -759,6 +759,8 @@ struct Module {
     shots: Option<shots::ShotStore>,
     /// Times the frame process was started again.
     frames_restarts: Arc<AtomicU64>,
+    /// Whether the frame process serves now: the reports name its URL only then.
+    frames_serving: Arc<std::sync::atomic::AtomicBool>,
     /// The frame socket's plain listener as a URL, for the reports.
     frame_url: Option<String>,
 }
@@ -1229,7 +1231,10 @@ impl Module {
     fn wall_report(&self) -> RendersReport {
         let mut report = self.wall.report(now_ms(), None, None);
         report.harness = Some(self.harness_health());
-        report.frame_url = self.frame_url.clone();
+        report.frame_url = self
+            .frame_url
+            .clone()
+            .filter(|_| self.frames_serving.load(Ordering::Relaxed));
         report
     }
 
@@ -1740,14 +1745,17 @@ async fn run(
         None
     };
     // The frame socket: a task of the run's own, ended below before the reaper is let go.
-    let frames_task = match (frames, module.frames.clone()) {
+    // Held in a guard that aborts it however `run` ends (a panic included); the normal path
+    // also awaits it below, before the reaper is let go.
+    let mut frames_task = AbortOnDrop(match (frames, module.frames.clone()) {
         (Some(spec), Some(cell)) => Some(tokio::spawn(feed::supervise(
             spec,
             cell,
             module.frames_restarts.clone(),
+            module.frames_serving.clone(),
         ))),
         _ => None,
-    };
+    });
     // One request a second to each side's replay, timed from this side of the socket.
     for (side, addr) in addrs.iter().enumerate() {
         let addr = SocketAddr::from((*addr, args.replay_http_port));
@@ -1821,7 +1829,7 @@ async fn run(
     // Whatever ended the loop: no engine start goes on past this line, and no start of the
     // frame process.
     module.starting.shutdown().await;
-    if let Some(task) = frames_task {
+    if let Some(task) = frames_task.0.take() {
         task.abort();
         let _ = task.await;
     }
@@ -2327,6 +2335,7 @@ async fn start(
             .map(|s| feed::Cell::new(SIDES.len() * s.pages.len())),
         shots: store,
         frames_restarts: Arc::new(AtomicU64::new(0)),
+        frames_serving: Default::default(),
         frame_url: frame_url(args),
     };
     Ok(Started {
@@ -2338,6 +2347,17 @@ async fn start(
         addrs,
         frames,
     })
+}
+
+/// A task aborted when this is dropped: on every way out of the scope that holds it.
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
 }
 
 /// Whether the module serves the frame socket.
@@ -2673,6 +2693,7 @@ mod tests {
             .find("tokio::spawn(feed::supervise(")
             .expect("run starts it");
         let shutdown = run.find("module.starting.shutdown().await;").unwrap();
+        assert!(run.contains("let mut frames_task = AbortOnDrop("));
         let abort = run.find("task.abort();").expect("run ends it");
         let awaited = run.find("let _ = task.await;").unwrap();
         let returned = run.find("let ended = ended?;").unwrap();
@@ -2725,6 +2746,30 @@ mod tests {
         let checked = session.find("frames::load_certificate(file)?;").unwrap();
         let locked = session.find("reap::RunLock::take(").unwrap();
         assert!(checked < locked);
+    }
+
+    /// A panic in the scope that holds the frame socket's task aborts the task.
+    #[tokio::test]
+    async fn the_frame_task_is_aborted_however_its_scope_ends() {
+        let task = tokio::spawn(std::future::pending::<()>());
+        let watch = task.abort_handle();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = AbortOnDrop(Some(task));
+            panic!("the loop failed");
+        }));
+        assert!(panicked.is_err());
+        tokio::task::yield_now().await;
+        assert!(watch.is_finished());
+    }
+
+    /// The reports name the plain listener's URL only while the frame process serves.
+    #[test]
+    fn the_reports_name_the_frame_socket_only_while_it_serves() {
+        let source = include_str!("mod.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap()];
+        let report = &source[source.find("fn wall_report(&self)").unwrap()..];
+        let report = &report[..report.find("\n    }\n").unwrap()];
+        assert!(report.contains(".filter(|_| self.frames_serving.load(Ordering::Relaxed))"));
     }
 
     /// The run directory is claimed after the start's sweep (which ends an earlier run's

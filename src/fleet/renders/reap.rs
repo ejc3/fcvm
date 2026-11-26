@@ -149,7 +149,9 @@ fn socket_owner_of(pid: u32, start: u64, cgroups: &[PathBuf]) -> Owner {
         });
     match path {
         Some(p) if in_cgroups(&p, cgroups) => Owner::Ours,
-        // a process whose cgroup cannot be read is not counted as the module's
+        // A live process whose cgroup cannot be read (it exited between the two reads, or
+        // /proc/<pid>/cgroup is not readable) is counted as someone else's: its socket stays and
+        // the sweep is not made unclean by it. Left this way on purpose (review P3).
         _ => Owner::Theirs,
     }
 }

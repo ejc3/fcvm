@@ -41,8 +41,28 @@ pub const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
 pub const HEADER_DEADLINE: Duration = Duration::from_secs(10);
 pub const WRITE_DEADLINE: Duration = Duration::from_secs(20);
 pub const MESSAGE_DEADLINE: Duration = Duration::from_secs(10);
-/// hyper's read buffer, which bounds a request's head (8 KiB is hyper's least).
+/// hyper's read buffer, which bounds a request's head (8 KiB is hyper's least). hyper reads
+/// no further while it answers a request, so requests a viewer pipelines wait in this buffer
+/// and in the socket's receive buffer, which bound them.
 pub const MAX_HEAD_BUFFER: usize = 16 * 1024;
+/// Each accepted socket's buffers (SO_SNDBUF, SO_RCVBUF), fixed so the kernel does not grow
+/// them (a send buffer autotunes to 4 MiB). The kernel doubles what is set, so a connection's
+/// socket memory is at most 2 x 128 KiB + 2 x 16 KiB = 288 KiB. 128 KiB in flight is 1.3 MB/s
+/// at 100 ms round trip, an image of 160 KiB in about a tenth of a second more.
+pub const SEND_BUFFER: usize = 128 * 1024;
+pub const RECEIVE_BUFFER: usize = 16 * 1024;
+/// New connections from one source: a burst of 64 (eight viewers behind one address each opening
+/// its seven connections) and 16 a second after it. The page opens at most 7 connections and
+/// reconnects after 0.5 s, doubling to 10 s, so eight viewers reconnecting at once need the
+/// burst once and then less than 6 a second at the backoff's cap.
+pub const NEW_PER_SECOND: f64 = 16.0;
+pub const NEW_BURST: f64 = 64.0;
+/// The sources whose rate is remembered; past it the oldest is forgotten.
+pub const RATE_SOURCES: usize = 16_384;
+/// The PROXY protocol v2 header the IPv4 front sends before a viewer's bytes, with the
+/// viewer's address: its signature, and the most of it this socket reads.
+pub const PROXY_SIGNATURE: [u8; 12] = *b"\r\n\r\n\0\r\nQUIT\n";
+pub const MAX_PROXY_HEADER: usize = 16 + 216;
 
 /// The deadlines of a connection's phases.
 #[derive(Debug, Clone, Copy)]
@@ -76,43 +96,130 @@ pub fn counted_by_source(ip: IpAddr) -> bool {
     ip.is_loopback() || !crate::network::source_limit::is_relay_address(ip)
 }
 
-/// Counts of connections, in all and by source (an IPv4 address or an IPv6 /64).
+/// Counts of connections, in all and by source (an IPv4 address or an IPv6 /64), and the rate
+/// of new connections by source.
 pub struct Admission {
     total: Arc<Counts<()>>,
     per_source: Arc<Counts<Source>>,
     caps: (usize, usize),
+    rate: std::sync::Mutex<Buckets>,
+}
+
+/// A token bucket per source, `RATE_SOURCES` of them at most: a new source past that evicts
+/// the one first seen (one queue entry per source, so O(1)).
+struct Buckets {
+    per_second: f64,
+    burst: f64,
+    cap: usize,
+    map: std::collections::HashMap<Source, (f64, tokio::time::Instant, u64)>,
+    order: std::collections::VecDeque<(Source, u64)>,
+    next: u64,
+}
+
+impl Buckets {
+    fn take(&mut self, source: Source, now: tokio::time::Instant) -> bool {
+        if let Some((tokens, at, _)) = self.map.get_mut(&source) {
+            let refill = now.saturating_duration_since(*at).as_secs_f64() * self.per_second;
+            *tokens = (*tokens + refill).min(self.burst);
+            *at = now;
+            if *tokens >= 1.0 {
+                *tokens -= 1.0;
+                return true;
+            }
+            return false;
+        }
+        while self.map.len() >= self.cap {
+            let Some((old, generation)) = self.order.pop_front() else {
+                break;
+            };
+            if self.map.get(&old).is_some_and(|e| e.2 == generation) {
+                self.map.remove(&old);
+            }
+        }
+        self.next += 1;
+        self.map.insert(source, (self.burst - 1.0, now, self.next));
+        self.order.push_back((source, self.next));
+        true
+    }
 }
 
 /// A connection's places in an [`Admission`], given back when the last holder drops them.
 pub struct Places {
-    _total: Held<()>,
+    _total: Option<Held<()>>,
     _source: Option<Held<Source>>,
 }
 
 impl Admission {
     pub fn new(total: usize, per_source: usize) -> Arc<Admission> {
+        Admission::with_rate(total, per_source, NEW_PER_SECOND, NEW_BURST, RATE_SOURCES)
+    }
+
+    pub fn with_rate(
+        total: usize,
+        per_source: usize,
+        per_second: f64,
+        burst: f64,
+        sources: usize,
+    ) -> Arc<Admission> {
         Arc::new(Admission {
             total: Counts::new(),
             per_source: Counts::new(),
             caps: (total, per_source),
+            rate: std::sync::Mutex::new(Buckets {
+                per_second,
+                burst,
+                cap: sources.max(1),
+                map: Default::default(),
+                order: Default::default(),
+                next: 0,
+            }),
         })
     }
 
     /// Places for a connection from `ip`, or why there are none.
     pub fn admit(&self, ip: IpAddr) -> Result<Places, Full> {
-        let source = if counted_by_source(ip) {
-            Some(
-                self.per_source
-                    .take(Source::of(ip), self.caps.1)
-                    .ok_or(Full::Source)?,
-            )
-        } else {
-            None
-        };
+        self.admit_at(ip, tokio::time::Instant::now())
+    }
+
+    pub fn admit_at(&self, ip: IpAddr, now: tokio::time::Instant) -> Result<Places, Full> {
+        let source = self.admit_source(ip, now)?;
+        let total = self.admit_total()?;
+        Ok(Places {
+            _total: total._total,
+            _source: source._source,
+        })
+    }
+
+    /// A place in the total alone: a connection from this host's own address, whose source is
+    /// known once its PROXY header (or its first bytes) is read.
+    pub fn admit_total(&self) -> Result<Places, Full> {
         let total = self.total.take((), self.caps.0).ok_or(Full::Total)?;
         Ok(Places {
-            _total: total,
-            _source: source,
+            _total: Some(total),
+            _source: None,
+        })
+    }
+
+    /// The rate and per-source place of a connection from `ip`.
+    pub fn admit_source(&self, ip: IpAddr, now: tokio::time::Instant) -> Result<Places, Full> {
+        if !counted_by_source(ip) {
+            return Ok(Places {
+                _total: None,
+                _source: None,
+            });
+        }
+        let mut rate = self.rate.lock().unwrap_or_else(|e| e.into_inner());
+        if !rate.take(Source::of(ip), now) {
+            return Err(Full::Rate);
+        }
+        drop(rate);
+        let held = self
+            .per_source
+            .take(Source::of(ip), self.caps.1)
+            .ok_or(Full::Source)?;
+        Ok(Places {
+            _total: None,
+            _source: Some(held),
         })
     }
 }
@@ -122,6 +229,151 @@ impl Admission {
 pub enum Full {
     Total,
     Source,
+    /// The source opened connections faster than [`NEW_PER_SECOND`] past [`NEW_BURST`].
+    Rate,
+}
+
+/// The PROXY protocol v2 header for a connection from `src` to `dst` (IPv4 when both are, an
+/// IPv4 address written as IPv4-mapped beside an IPv6 one).
+pub fn proxy_header(src: SocketAddr, dst: SocketAddr) -> Vec<u8> {
+    let mut out = PROXY_SIGNATURE.to_vec();
+    out.push(0x21); // version 2, PROXY
+    match (src.ip(), dst.ip()) {
+        (IpAddr::V4(s), IpAddr::V4(d)) => {
+            out.extend_from_slice(&[0x11, 0, 12]);
+            out.extend_from_slice(&s.octets());
+            out.extend_from_slice(&d.octets());
+        }
+        (s, d) => {
+            let v6 = |ip: IpAddr| match ip {
+                IpAddr::V4(a) => a.to_ipv6_mapped(),
+                IpAddr::V6(a) => a,
+            };
+            out.extend_from_slice(&[0x21, 0, 36]);
+            out.extend_from_slice(&v6(s).octets());
+            out.extend_from_slice(&v6(d).octets());
+        }
+    }
+    out.extend_from_slice(&src.port().to_be_bytes());
+    out.extend_from_slice(&dst.port().to_be_bytes());
+    out
+}
+
+/// What the start of a connection says of a PROXY protocol v2 header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Proxy {
+    /// The bytes are not a header (or not yet enough to say).
+    None,
+    /// More bytes are needed: the header is this long in all.
+    Need(usize),
+    /// A whole header, `len` bytes, naming the connection's source (none for LOCAL).
+    Header { len: usize, src: Option<SocketAddr> },
+    /// A header this socket does not take.
+    Invalid(&'static str),
+}
+
+/// Read a PROXY protocol v2 header at the start of `buf`. Reads no byte past `buf` and past
+/// [`MAX_PROXY_HEADER`].
+pub fn parse_proxy(buf: &[u8]) -> Proxy {
+    let n = buf.len().min(PROXY_SIGNATURE.len());
+    if buf[..n] != PROXY_SIGNATURE[..n] {
+        return Proxy::None;
+    }
+    let Some(head) = buf.get(..16) else {
+        return Proxy::Need(16);
+    };
+    let len = 16 + u16::from_be_bytes([head[14], head[15]]) as usize;
+    if len > MAX_PROXY_HEADER {
+        return Proxy::Invalid("a PROXY header longer than this socket reads");
+    }
+    let Some(body) = buf.get(16..len) else {
+        return Proxy::Need(len);
+    };
+    if head[12] >> 4 != 2 {
+        return Proxy::Invalid("a PROXY header of another version");
+    }
+    match head[12] & 0x0f {
+        0 => return Proxy::Header { len, src: None }, // LOCAL: the front's own check
+        1 => {}
+        _ => return Proxy::Invalid("a PROXY header with an unknown command"),
+    }
+    let addr = |at: &[u8], port: &[u8]| -> Option<SocketAddr> {
+        let port = u16::from_be_bytes([*port.first()?, *port.get(1)?]);
+        let ip = match at.len() {
+            4 => IpAddr::from(<[u8; 4]>::try_from(at).ok()?),
+            16 => IpAddr::from(<[u8; 16]>::try_from(at).ok()?),
+            _ => return None,
+        };
+        Some(SocketAddr::new(ip, port))
+    };
+    let src = match head[13] {
+        0x11 if body.len() >= 12 => addr(&body[0..4], &body[8..10]),
+        0x21 if body.len() >= 36 => addr(&body[0..16], &body[32..34]),
+        0x11 | 0x21 => return Proxy::Invalid("a PROXY header shorter than its addresses"),
+        _ => return Proxy::Invalid("a PROXY header of another family or protocol"),
+    };
+    match src {
+        Some(src) => Proxy::Header {
+            len,
+            src: Some(src),
+        },
+        None => Proxy::Invalid("a PROXY header whose source does not parse"),
+    }
+}
+
+/// Fix a socket's buffers at [`SEND_BUFFER`] and [`RECEIVE_BUFFER`].
+fn fix_buffers(tcp: &TcpStream) {
+    use std::os::fd::AsRawFd;
+    for (option, size) in [
+        (libc::SO_SNDBUF, SEND_BUFFER),
+        (libc::SO_RCVBUF, RECEIVE_BUFFER),
+    ] {
+        let size = size as libc::c_int;
+        // SAFETY: an int option of the size given, on a descriptor this connection owns.
+        unsafe {
+            libc::setsockopt(
+                tcp.as_raw_fd(),
+                libc::SOL_SOCKET,
+                option,
+                (&size as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+    }
+}
+
+/// The connection's PROXY header, read whole when there is one: the source it names (or the
+/// peer), and the bytes read past it, which the connection is served from first. A connection
+/// from the host's own address (the IPv4 front, or a host-local reader) may carry one; a header
+/// from anywhere else, or one that does not parse, is an error.
+async fn proxy_source(
+    tcp: &mut TcpStream,
+    peer: SocketAddr,
+    from_host: bool,
+) -> io::Result<(SocketAddr, Vec<u8>)> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::with_capacity(64);
+    loop {
+        match parse_proxy(&buf) {
+            Proxy::None => return Ok((peer, buf)),
+            Proxy::Invalid(why) => return Err(io::Error::other(why)),
+            Proxy::Header { len, src } => {
+                if !from_host {
+                    return Err(io::Error::other(
+                        "a PROXY header from a peer other than this host",
+                    ));
+                }
+                return Ok((src.unwrap_or(peer), buf.split_off(len)));
+            }
+            Proxy::Need(_) => {}
+        }
+        let mut chunk = [0u8; 64];
+        let n = tcp.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
 }
 
 /// Bytes read on one connection, for the inbound message deadline.
@@ -138,6 +390,8 @@ impl Reads {
 /// progress for `deadline` fails with `TimedOut`. It counts the bytes read.
 pub struct Wire<T> {
     io: T,
+    /// Bytes read before the stream was wrapped (looking for a PROXY header), read first.
+    prefix: Vec<u8>,
     deadline: Duration,
     stalled: Option<Pin<Box<Sleep>>>,
     reads: Reads,
@@ -147,6 +401,7 @@ impl<T> Wire<T> {
     pub fn new(io: T, deadline: Duration) -> Self {
         Wire {
             io,
+            prefix: Vec::new(),
             deadline,
             stalled: None,
             reads: Reads::default(),
@@ -188,6 +443,13 @@ impl<T: AsyncRead + Unpin> AsyncRead for Wire<T> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if !self.prefix.is_empty() {
+            let n = self.prefix.len().min(buf.remaining());
+            buf.put_slice(&self.prefix[..n]);
+            self.prefix.drain(..n);
+            self.reads.0.fetch_add(n as u64, Ordering::Relaxed);
+            return Poll::Ready(Ok(()));
+        }
         let before = buf.filled().len();
         let r = Pin::new(&mut self.io).poll_read(cx, buf);
         let read = buf.filled().len().saturating_sub(before) as u64;
@@ -251,27 +513,69 @@ pub async fn serve(
                 continue;
             }
         };
-        let places = match admission.admit(peer.ip()) {
-            Ok(p) => Arc::new(p),
+        fix_buffers(&tcp);
+        // A connection from this host's own address (the IPv4 front, which names the viewer in
+        // a PROXY header, or a host-local reader) is admitted by the address it names; any
+        // other by its peer, at once.
+        let from_host = tcp.local_addr().is_ok_and(|l| l.ip() == peer.ip());
+        let admitted = if from_host {
+            admission.admit_total()
+        } else {
+            admission.admit(peer.ip())
+        };
+        let first = match admitted {
+            Ok(p) => p,
             Err(full) => {
                 tracing::debug!(target: "renders", %peer, ?full, "frame socket: closed at accept");
                 continue; // dropping `tcp` closes it
             }
         };
-        let (tls, app) = (tls.clone(), app.clone());
-        tokio::spawn(connection(tcp, peer, tls, app, places, deadlines));
+        let (tls, app, admission) = (tls.clone(), app.clone(), admission.clone());
+        tokio::spawn(async move {
+            let mut tcp = tcp;
+            let (viewer, read) = match tokio::time::timeout(
+                deadlines.handshake,
+                proxy_source(&mut tcp, peer, from_host),
+            )
+            .await
+            {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) => {
+                    tracing::debug!(target: "renders", %peer, error = %e, "frame socket: closed");
+                    return;
+                }
+                Err(_) => return,
+            };
+            let places = if from_host {
+                match admission.admit_source(viewer.ip(), tokio::time::Instant::now()) {
+                    Ok(source) => Arc::new(Places {
+                        _total: first._total,
+                        _source: source._source,
+                    }),
+                    Err(full) => {
+                        tracing::debug!(target: "renders", %viewer, ?full, "frame socket: closed at admission");
+                        return;
+                    }
+                }
+            } else {
+                Arc::new(first)
+            };
+            connection(tcp, read, viewer, tls, app, places, deadlines).await
+        });
     }
 }
 
 async fn connection(
     tcp: TcpStream,
+    read: Vec<u8>,
     peer: SocketAddr,
     tls: Option<Arc<CertFile>>,
     app: Router,
     places: Arc<Places>,
     deadlines: Deadlines,
 ) {
-    let wire = Wire::new(tcp, deadlines.write);
+    let mut wire = Wire::new(tcp, deadlines.write);
+    wire.prefix = read;
     let reads = wire.reads();
     let app = app
         .layer(Extension(places))
@@ -409,9 +713,9 @@ mod tests {
         assert_eq!(next(&mut viewer).await["type"], "hello");
         let mut idle = Vec::new();
         for _ in 0..3 {
-            idle.push(tcp_from(addr, "127.0.0.1").await);
+            idle.push(tcp_from(addr, "127.0.0.5").await);
         }
-        let mut over = tcp_from(addr, "127.0.0.1").await;
+        let mut over = tcp_from(addr, "127.0.0.5").await;
         assert!(
             closed_within(&mut over, Duration::from_secs(2)).await,
             "past the per-source cap"
@@ -591,5 +895,219 @@ mod tests {
             let head = String::from_utf8_lossy(&head).to_lowercase();
             assert!(head.contains("access-control-allow-origin: *"), "{head}");
         }
+    }
+
+    /// A PROXY v2 header round-trips, and every malformed one is named, needs more bytes, or is
+    /// not a header: never a panic, never a read past the buffer or the bound.
+    #[test]
+    fn proxy_headers_are_parsed_or_refused_without_panic() {
+        let v4 = proxy_header(
+            "198.51.100.7:51000".parse().unwrap(),
+            "10.1.2.3:20217".parse().unwrap(),
+        );
+        assert_eq!(
+            parse_proxy(&v4),
+            Proxy::Header {
+                len: 28,
+                src: Some("198.51.100.7:51000".parse().unwrap())
+            }
+        );
+        let v6 = proxy_header(
+            "[2001:db8::7]:443".parse().unwrap(),
+            "[2001:db8::1]:443".parse().unwrap(),
+        );
+        assert_eq!(
+            parse_proxy(&v6),
+            Proxy::Header {
+                len: 52,
+                src: Some("[2001:db8::7]:443".parse().unwrap())
+            }
+        );
+        // bytes after the header are not the header's
+        let mut more = v4.clone();
+        more.extend_from_slice(&[22, 3, 1]);
+        assert_eq!(parse_proxy(&more), parse_proxy(&v4));
+        for n in 0..v4.len() {
+            assert!(matches!(parse_proxy(&v4[..n]), Proxy::Need(_)), "{n} bytes");
+        }
+        let with = |at: usize, byte: u8| {
+            let mut h = v4.clone();
+            h[at] = byte;
+            h
+        };
+        let mut local = v4.clone();
+        local[12] = 0x20;
+        assert_eq!(parse_proxy(&local), Proxy::Header { len: 28, src: None });
+        for (what, h) in [
+            ("version 1", with(12, 0x11)),
+            ("unknown command", with(12, 0x22)),
+            ("unknown family", with(13, 0x31)),
+            ("UDP", with(13, 0x12)),
+        ] {
+            assert!(matches!(parse_proxy(&h), Proxy::Invalid(_)), "{what}");
+        }
+        let mut short = v4[..16].to_vec();
+        short[15] = 4;
+        short.extend_from_slice(&[1, 2, 3, 4]);
+        assert!(
+            matches!(parse_proxy(&short), Proxy::Invalid(_)),
+            "addresses cut short"
+        );
+        let mut long = v4[..16].to_vec();
+        long[14] = 0x03;
+        assert!(
+            matches!(parse_proxy(&long), Proxy::Invalid(_)),
+            "longer than the bound"
+        );
+        assert_eq!(parse_proxy(&[22, 3, 1, 0, 200]), Proxy::None);
+        assert_eq!(parse_proxy(b"GET / HTTP/1.1"), Proxy::None);
+        // random tails behind the signature, and random bytes
+        use rand::Rng;
+        let mut r = rand::rng();
+        for _ in 0..20_000 {
+            let mut b = if r.random_bool(0.8) {
+                PROXY_SIGNATURE.to_vec()
+            } else {
+                vec![]
+            };
+            let n = r.random_range(0..300);
+            b.extend((0..n).map(|_| r.random::<u8>()));
+            match parse_proxy(&b) {
+                Proxy::Header { len, .. } => assert!(len <= b.len() && len <= MAX_PROXY_HEADER),
+                Proxy::Need(len) => assert!(len > b.len() && len <= MAX_PROXY_HEADER),
+                Proxy::None | Proxy::Invalid(_) => {}
+            }
+        }
+    }
+
+    /// A connection from this host (the front) is counted by the address its PROXY header
+    /// names; one from anywhere else that carries a header is closed.
+    #[tokio::test]
+    async fn the_per_source_cap_counts_the_address_a_proxy_header_names() {
+        let (frames, _store) = frames(Limits {
+            open_per_source: 1,
+            ..LIMITS
+        });
+        let addr = serve(&frames).await;
+        let header = |src: &str| proxy_header(src.parse().unwrap(), addr);
+        let mut held = tcp_from(addr, "127.0.0.1").await;
+        held.write_all(&header("198.51.100.7:40000")).await.unwrap();
+        assert!(!closed_within(&mut held, Duration::from_millis(300)).await);
+        let mut same = tcp_from(addr, "127.0.0.1").await;
+        same.write_all(&header("198.51.100.7:40001")).await.unwrap();
+        assert!(
+            closed_within(&mut same, Duration::from_secs(2)).await,
+            "the named source holds its place"
+        );
+        let mut other = tcp_from(addr, "127.0.0.1").await;
+        other
+            .write_all(&header("198.51.100.8:40000"))
+            .await
+            .unwrap();
+        other
+            .write_all(b"GET /nothing HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), other.read_to_end(&mut out))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            out.starts_with(b"HTTP/1.1 404"),
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
+        // from an address that is not this host's own: a header is refused
+        let mut forged = tcp_from(addr, "127.0.0.2").await;
+        forged
+            .write_all(&header("198.51.100.9:40000"))
+            .await
+            .unwrap();
+        assert!(closed_within(&mut forged, Duration::from_secs(2)).await);
+        // and a malformed one from the host
+        let mut bad = tcp_from(addr, "127.0.0.1").await;
+        let mut h = header("198.51.100.10:1");
+        h[12] = 0x11;
+        bad.write_all(&h).await.unwrap();
+        assert!(closed_within(&mut bad, Duration::from_secs(2)).await);
+        drop(held);
+    }
+
+    /// A source opens a burst of connections and then at its rate; past it a connection is
+    /// refused. A table of sources full forgets the first seen.
+    #[test]
+    fn new_connections_past_a_sources_rate_are_refused() {
+        assert_eq!((NEW_PER_SECOND, NEW_BURST), (16.0, 64.0));
+        let a = Admission::with_rate(1000, 1000, 2.0, 3.0, 2);
+        let t0 = tokio::time::Instant::now();
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            held.push(a.admit_at(ip("198.51.100.1"), t0).unwrap());
+        }
+        assert_eq!(a.admit_at(ip("198.51.100.1"), t0).err(), Some(Full::Rate));
+        // half a second at 2 a second is one more
+        held.push(
+            a.admit_at(ip("198.51.100.1"), t0 + Duration::from_millis(500))
+                .unwrap(),
+        );
+        assert_eq!(
+            a.admit_at(ip("198.51.100.1"), t0 + Duration::from_millis(500))
+                .err(),
+            Some(Full::Rate)
+        );
+        // one /64 is one source
+        held.push(a.admit_at(ip("2001:db8:1:2::1"), t0).unwrap());
+        held.push(a.admit_at(ip("2001:db8:1:2::2"), t0).unwrap());
+        held.push(a.admit_at(ip("2001:db8:1:2::3"), t0).unwrap());
+        assert_eq!(
+            a.admit_at(ip("2001:db8:1:2::4"), t0).err(),
+            Some(Full::Rate)
+        );
+        // two sources remembered: a third forgets the first
+        held.push(a.admit_at(ip("198.51.100.3"), t0).unwrap());
+        assert!(a.rate.lock().unwrap().map.len() <= 2);
+        assert!(a
+            .admit_at(ip("198.51.100.1"), t0 + Duration::from_millis(500))
+            .is_ok());
+        // relay addresses are not rated (the front names its viewers)
+        for _ in 0..10 {
+            held.push(a.admit_at(ip("10.0.0.1"), t0).unwrap());
+        }
+    }
+
+    /// Each accepted socket's buffers are fixed; the kernel doubles what is set.
+    #[tokio::test]
+    async fn an_accepted_sockets_buffers_are_fixed() {
+        use std::os::fd::AsRawFd;
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _c = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+        let (s, _) = l.accept().await.unwrap();
+        fix_buffers(&s);
+        let get = |option| {
+            let mut v: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: an int option into an int of the length given.
+            unsafe {
+                libc::getsockopt(
+                    s.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    option,
+                    (&mut v as *mut libc::c_int).cast(),
+                    &mut len,
+                )
+            };
+            v as usize
+        };
+        assert_eq!(get(libc::SO_SNDBUF), 2 * SEND_BUFFER);
+        assert_eq!(get(libc::SO_RCVBUF), 2 * RECEIVE_BUFFER);
+        // the accept loop fixes them before it admits anything
+        let source = include_str!("wire.rs");
+        let serve = &source[source.find("pub async fn serve(").unwrap()..];
+        assert!(
+            serve.find("fix_buffers(&tcp);").unwrap()
+                < serve.find("admission.admit_total()").unwrap()
+        );
     }
 }

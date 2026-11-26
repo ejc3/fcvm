@@ -447,8 +447,23 @@ pub async fn viewer<S: ViewerSocket>(mut socket: S, frames: Arc<Frames>, reads: 
         if read_mark(&reads) > mark {
             let since = *partial_since.get_or_insert(now);
             if now.duration_since(since) >= frames.limits.deadlines.message {
-                tracing::debug!(target: "renders", "a viewer's message was not whole within its deadline");
-                return;
+                // The rest may have arrived while this loop was busy (a send that waited): read
+                // once more before judging.
+                match futures_util::FutureExt::now_or_never(socket.recv_text()) {
+                    Some(Some(text)) => {
+                        mark = read_mark(&reads);
+                        partial_since = None;
+                        if let Some(ms) = text.as_deref().and_then(want) {
+                            per_tile = ms;
+                        }
+                        continue;
+                    }
+                    Some(None) => return,
+                    None => {
+                        tracing::debug!(target: "renders", "a viewer's message was not whole within its deadline");
+                        return;
+                    }
+                }
             }
         }
         let mut due = Vec::new();
@@ -558,8 +573,9 @@ pub fn load_certificate(
 pub async fn cmd(args: FleetRendersFramesArgs) -> Result<()> {
     let input = tokio::io::BufReader::new(tokio::io::stdin());
     run(&args, input, |addrs| {
+        // on standard output, which the module reads to know the socket serves
         for a in addrs {
-            eprintln!("renders frames serving on {a}");
+            println!("{} {a}", super::feed::SERVING);
         }
     })
     .await
@@ -1229,5 +1245,55 @@ pub(crate) mod tests {
             "{e}"
         );
         assert!(e.contains("--tls-dir"), "{e}");
+    }
+
+    /// A masked text frame, as a browser sends it.
+    pub fn masked_text(text: &str) -> Vec<u8> {
+        let mask = [7u8, 1, 2, 3];
+        let mut f = vec![0x81, 0x80 | text.len() as u8];
+        f.extend_from_slice(&mask);
+        f.extend(text.bytes().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+        f
+    }
+
+    /// A `want` whose first part was read, and whose rest arrived while the loop waited in a
+    /// send past the message deadline, is read before the deadline is judged: the viewer stays.
+    #[tokio::test(start_paused = true)]
+    async fn a_message_whose_rest_arrived_while_the_loop_was_busy_is_read_first() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (frames, _store, _) = frames(14, LIMITS);
+        let (server, client) = tokio::io::duplex(4096);
+        let wire = wire::Wire::new(server, Duration::from_secs(3600));
+        let reads = wire.reads();
+        let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            wire,
+            tungstenite::protocol::Role::Server,
+            None,
+        )
+        .await;
+        let task = tokio::spawn(viewer(Tung(ws), frames.clone(), Some(reads.clone())));
+        let (mut rd, mut wr) = tokio::io::split(client);
+        let frame = masked_text(r#"{"type":"want","per_tile_ms":100}"#);
+        // the hello, then the first part of the want, read by the viewer
+        let mut hello = vec![0u8; 512];
+        let _ = rd.read(&mut hello).await.unwrap();
+        wr.write_all(&frame[..10]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(reads.get() >= 10);
+        // a stats message the client does not read: the viewer waits in its send
+        frames.apply(Feed::Stats {
+            at: 1,
+            report: json!({"pad": "x".repeat(8000)}),
+        });
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        assert!(!task.is_finished());
+        wr.write_all(&frame[10..]).await.unwrap();
+        tokio::spawn(async move {
+            let mut sink = vec![0u8; 65536];
+            while rd.read(&mut sink).await.is_ok_and(|n| n > 0) {}
+        });
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!task.is_finished(), "a whole message was judged incomplete");
+        drop(wr);
     }
 }

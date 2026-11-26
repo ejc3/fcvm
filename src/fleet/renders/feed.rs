@@ -14,7 +14,7 @@
 //! module renders on meanwhile and counts the starts in its samples (`frames_restarts`).
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -146,14 +146,17 @@ impl Spec {
     }
 }
 
-/// The frame process's memory limit (`memory.max` of `renders-harness/frames`). A connection
-/// holds at most hyper's read buffer (16 KiB), rustls's buffers (64 KiB of plaintext to send
-/// and two records, 34 KiB) and one piece of an image (16 KiB): 130 KiB, and a WebSocket up
-/// to 260 KiB more for its message buffers. 2048 connections, 256 of them WebSockets, hold
-/// at most 2048 x 130 KiB + 256 x 260 KiB = 325 MiB; with the process itself and the store's
-/// pages that it reads, 512 MiB. At the limit the kernel kills the process and the feed
-/// starts it again.
-pub const MEMORY_MAX: u64 = 512 << 20;
+/// The frame process's memory limit (`memory.max` of `renders-harness/frames`), which counts
+/// the kernel's socket buffers too. A connection holds at most hyper's read buffer (16 KiB),
+/// rustls's buffers (64 KiB of plaintext to send and two records, 34 KiB) and one piece of an
+/// image (16 KiB): 130 KiB in the process, and its socket's buffers, fixed at accept (the
+/// kernel doubles what is set: 2 x 128 KiB to send, 2 x 16 KiB to receive, 288 KiB; pipelined
+/// requests wait there, hyper reads no further while it answers one). A WebSocket holds up to
+/// 260 KiB more for its message buffers. 2048 connections, 256 of them WebSockets, hold at most
+/// 2048 x 418 KiB + 256 x 260 KiB = 901 MiB; with the process itself and the store's pages
+/// that it reads, 1280 MiB. At the limit the kernel kills the process and the feed starts it
+/// again.
+pub const MEMORY_MAX: u64 = 1280 << 20;
 
 /// Write [`MEMORY_MAX`] to the cgroup at `dir`, and no swap where the cgroup has the file.
 pub fn limit_memory(dir: &std::path::Path) -> Result<()> {
@@ -210,7 +213,9 @@ where
 }
 
 /// Start the frame process and feed it.
-async fn run_once(spec: &Spec, cell: &Cell) -> Result<()> {
+/// Start the frame process and feed it. `serving` is true from when it says it serves (a
+/// `renders frames serving on` line on its standard output) until it exits.
+async fn run_once(spec: &Spec, cell: &Cell, serving: &AtomicBool) -> Result<()> {
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -218,7 +223,7 @@ async fn run_once(spec: &Spec, cell: &Cell) -> Result<()> {
         .with_context(|| format!("opening {}", spec.log.display()))?;
     let mut cmd = spec.command();
     cmd.stdin(std::process::Stdio::piped())
-        .stdout(log.try_clone()?)
+        .stdout(std::process::Stdio::piped())
         .stderr(log);
     if let Some(join) = &spec.join {
         join.confine(&mut cmd);
@@ -228,23 +233,61 @@ async fn run_once(spec: &Spec, cell: &Cell) -> Result<()> {
         .spawn()
         .with_context(|| format!("starting the frame process ({})", spec.exe.display()))?;
     let mut stdin = child.stdin.take().context("the frame process's stdin")?;
+    let stdout = child.stdout.take().context("the frame process's stdout")?;
+    let said = async {
+        use tokio::io::AsyncBufReadExt;
+        let mut lines = tokio::io::BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line.starts_with(SERVING) {
+                serving.store(true, Ordering::Relaxed);
+            }
+            tracing::info!(target: "renders", "{line}");
+        }
+        std::future::pending::<()>().await
+    };
     let exited = async {
-        match child.wait().await {
-            Ok(status) => format!("the frame process exited ({status})"),
-            Err(e) => format!("waiting for the frame process: {e}"),
+        tokio::select! {
+            _ = said => unreachable!("the reader never ends"),
+            status = child.wait() => match status {
+                Ok(status) => format!("the frame process exited ({status})"),
+                Err(e) => format!("waiting for the frame process: {e}"),
+            },
         }
     };
-    feed(cell, &spec.pages, &mut stdin, exited).await
+    let fed = feed(cell, &spec.pages, &mut stdin, exited).await;
+    serving.store(false, Ordering::Relaxed);
+    fed
+}
+
+/// What the frame process prints on its standard output once a listener is bound.
+pub const SERVING: &str = "renders frames serving on";
+
+/// The last line of the frame process's log, its standard error.
+fn last_line(log: &std::path::Path) -> String {
+    std::fs::read_to_string(log)
+        .ok()
+        .and_then(|t| {
+            t.lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_default()
 }
 
 /// Keep the frame process running and fed, for as long as the task runs. The module aborts it
 /// (and so kills the process) before it lets its reaper go.
-pub async fn supervise(spec: Spec, cell: Arc<Cell>, restarts: Arc<AtomicU64>) {
+pub async fn supervise(
+    spec: Spec,
+    cell: Arc<Cell>,
+    restarts: Arc<AtomicU64>,
+    serving: Arc<AtomicBool>,
+) {
     let mut backoff = Duration::from_secs(1);
     loop {
         let started = Instant::now();
-        if let Err(e) = run_once(&spec, &cell).await {
-            tracing::warn!(target: "renders", error = %format!("{e:#}"), retry_in = ?backoff, "the frame socket stopped; starting it again");
+        if let Err(e) = run_once(&spec, &cell, &serving).await {
+            tracing::warn!(target: "renders", error = %format!("{e:#}"), last_line = %last_line(&spec.log), retry_in = ?backoff, "the frame socket is not serving; starting it again");
         }
         restarts.fetch_add(1, Ordering::Relaxed);
         if started.elapsed() >= Duration::from_secs(60) {
@@ -463,7 +506,7 @@ mod tests {
         limit_memory(dir.path()).unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.path().join("memory.max")).unwrap(),
-            "536870912"
+            "1342177280"
         );
         assert_eq!(
             std::fs::read_to_string(dir.path().join("memory.swap.max")).unwrap(),
@@ -500,7 +543,13 @@ mod tests {
             pages: pages(1),
         };
         let restarts = Arc::new(AtomicU64::new(0));
-        let task = tokio::spawn(supervise(spec, Cell::new(2), restarts.clone()));
+        let serving = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(supervise(
+            spec,
+            Cell::new(2),
+            restarts.clone(),
+            serving.clone(),
+        ));
         let until = Instant::now() + Duration::from_secs(10);
         while restarts.load(Ordering::Relaxed) < 2 {
             assert!(Instant::now() < until, "not started again");
@@ -514,9 +563,49 @@ mod tests {
         assert!(rosters.len() >= 2, "{text}");
         assert!(rosters.iter().all(|l| l.contains("\"roster\"")), "{text}");
         // SCHED_IDLE is policy 5
+        assert!(!policies.is_empty(), "no policy recorded: {text}");
         assert!(
             policies.iter().all(|l| l.trim_end().ends_with(" 5")),
             "{text}"
+        );
+    }
+
+    /// The frame socket serves from its ready line until it exits; a failed one's warning
+    /// carries its log's last line.
+    #[tokio::test]
+    async fn the_frame_socket_serves_from_its_ready_line_until_it_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("frames.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho 'an earlier line' >&2\nhead -n 1 > /dev/null\necho 'renders frames serving on 127.0.0.1:1'\nsleep 1\necho 'listening on [2001:db8::1]:443: address not available' >&2\nexit 1\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let log = dir.path().join("frames.log");
+        let spec = Spec {
+            exe: script,
+            args: vec![],
+            join: None,
+            log: log.clone(),
+            pages: pages(1),
+        };
+        let serving = Arc::new(AtomicBool::new(false));
+        let task = {
+            let serving = serving.clone();
+            tokio::spawn(async move { run_once(&spec, &Cell::new(2), &serving).await })
+        };
+        let until = Instant::now() + Duration::from_secs(5);
+        while !serving.load(Ordering::Relaxed) {
+            assert!(Instant::now() < until, "never serving");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(task.await.unwrap().is_err());
+        assert!(!serving.load(Ordering::Relaxed), "serving after it exited");
+        assert_eq!(
+            last_line(&log),
+            "listening on [2001:db8::1]:443: address not available"
         );
     }
 }
