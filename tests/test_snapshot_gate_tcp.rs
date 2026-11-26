@@ -840,24 +840,20 @@ const GATE_CHAINS: &str =
 ///
 /// The create then fails and leaves no image. The new agent wrote into the `owed` mark
 /// that it started in a boundary, the resume reports that, and the host fails the create
-/// on the report: an agent that died before the pause is in the image, with the container
-/// systemd killed, and the host cannot tell that death from this one, after the pause.
+/// on the report: an agent that died before the pause is in the image, in the middle of
+/// its restart, and the host cannot tell that death from this one, after the pause.
 ///
-/// What says the gate is open is read on the host, from two logs:
-///
-/// - the resume one-shot's own report, which the host logs when the one-shot succeeds;
-/// - the new agent fetching its boot plan after it started with the boundary owed. That
-///   fetch is a TCP connection out of the guest, which the gate's egress half refuses.
-///
-/// Nothing is asked of the guest after the restart, because it does not live: systemd
-/// killed the container with the agent, the new agent cannot start it again, and the VM
-/// powers off about a second after the plan arrives, as it does after any death of the
-/// agent with no snapshot in sight (#2158). An exec sent then is a race with the
-/// poweroff, which this test lost in 3 runs of 6 while it sent one.
+/// The source is kept (#2158). The unit kills only the agent, so the container stays as
+/// the prepare left it, frozen behind the gate; the resume opens the gate and thaws it,
+/// and the new agent attaches to it. The test reads, in the guest after the restart: no
+/// gate chain in either family, no mark and no manifest, the container the same process
+/// and thawed, and the VM healthy.
 ///
 /// RED BEFORE THE FIX: the guest never reports its gate open (`snapshot create` fails
 /// after its one ask and the gate stays). Before the create failed on the report: it
-/// succeeded and published the image.
+/// succeeded and published the image. Before #2158: the VM powered off about a second
+/// after the restarted agent had its boot plan, its container killed by systemd and the
+/// start of it refused.
 #[tokio::test]
 async fn a_sources_gate_is_reopened_after_its_agent_dies_between_the_prepare_and_the_resume(
 ) -> Result<()> {
@@ -920,7 +916,9 @@ async fn a_sources_gate_is_reopened_after_its_agent_dies_between_the_prepare_and
             "the source's gate is not closed between the prepare and the resume, so nothing \
              would be tested:\n{gated}"
         );
-        // The exec's own shell dies with the agent's cgroup, so its result says nothing.
+        const CONTAINER: &str = "podman inspect -f '{{.State.Pid}}' fcvm-container";
+        let container = common::exec_in_vm(golden_pid, &[CONTAINER]).await?;
+        // The exec's own shell loses its agent, so its result says nothing.
         let _ = common::exec_in_vm(
             golden_pid,
             &["kill -KILL $(systemctl show -p MainPID --value fc-agent)"],
@@ -973,6 +971,50 @@ async fn a_sources_gate_is_reopened_after_its_agent_dies_between_the_prepare_and
         )
         .await
         .context("the restarted agent never got its boot plan through the gate")?;
+
+        // The source is kept: the new agent serves every command once its boot is far
+        // enough along, and finds the container as the prepare left it, thawed since.
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let chains = loop {
+            match common::exec_in_vm(golden_pid, &[GATE_CHAINS]).await {
+                Ok(chains) => break chains,
+                Err(error) => {
+                    anyhow::ensure!(
+                        std::path::Path::new(&format!("/proc/{golden_pid}")).exists(),
+                        "the source VM is gone after its agent restarted: {error:#}"
+                    );
+                    anyhow::ensure!(
+                        Instant::now() < deadline,
+                        "the restarted agent never served an exec: {error:#}"
+                    );
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        };
+        anyhow::ensure!(
+            chains.trim().is_empty(),
+            "the source's gate is still closed:\n{chains}"
+        );
+        let owed = common::exec_in_vm(
+            golden_pid,
+            &["ls /run/fcvm/snapshot-boundary-owed /run/fcvm/snapshot-network.json 2>/dev/null || true"],
+        )
+        .await?;
+        anyhow::ensure!(owed.trim().is_empty(), "the boundary is still marked owed: {owed}");
+        let kept = common::exec_in_vm(
+            golden_pid,
+            &[&format!(
+                "{CONTAINER}; cd /sys/fs/cgroup/system.slice/fc-agent.service/libpod-payload-*/ \
+                 && cat cgroup.freeze && grep '^frozen ' cgroup.events"
+            )],
+        )
+        .await?;
+        anyhow::ensure!(
+            kept.trim() == format!("{}\n0\nfrozen 0", container.trim()),
+            "the source's container is not the process it was, running: {} before, {kept:?} after",
+            container.trim()
+        );
+        common::poll_health_by_pid(golden_pid, 60).await?;
         Ok(())
     }
     .await;

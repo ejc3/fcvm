@@ -81,6 +81,16 @@ pub async fn run() -> Result<()> {
     }
 
     eprintln!("[fc-agent] run_agent starting");
+    // An agent systemd started after an earlier one of this boot died. The unit's
+    // `KillMode=process` left the container, its conmon and everything else that agent
+    // had started running.
+    let restarted = container::note_agent_start();
+    if restarted {
+        eprintln!(
+            "[fc-agent] an agent already ran in this boot: this is a restart, and the \
+             container is kept if it still runs"
+        );
+    }
 
     system::raise_resource_limits();
     system::raise_cgroup_pids_limit();
@@ -280,6 +290,18 @@ pub async fn run() -> Result<()> {
     // and every other mount right after it is made. The record is checked after the
     // last one.
     let mut mount_record = mounts::MountRecord::default();
+    if restarted && !plan.volumes.is_empty() {
+        // The FUSE volumes were served by the agent that died, so what is mounted at
+        // their paths answers every call with ENOTCONN. Detached here, mounted anew
+        // below; the container that held them is run again further down. The mounter's
+        // own "unmount a stale mount" does not see these: it asks whether the path
+        // exists, and a stat of a dead FUSE mount fails.
+        for volume in &plan.volumes {
+            let _ = std::process::Command::new("umount")
+                .args(["-l", &volume.guest_path])
+                .output();
+        }
+    }
     let mounted_fuse_paths = if !plan.volumes.is_empty() {
         eprintln!("[fc-agent] mounting {} FUSE volume(s)", plan.volumes.len());
         let paths = mounts::mount_fuse_volumes(&plan.volumes, &mut mount_record)
@@ -694,7 +716,8 @@ pub async fn run() -> Result<()> {
 
     // A clone shares its source's machine-id / SSH host keys via the reflinked
     // disk. Regenerate them so concurrent clones have distinct identities.
-    if provisioned {
+    // Not on a restart: the machine is the one it was a moment ago.
+    if provisioned && !restarted {
         container::regenerate_identity();
     }
 
@@ -725,8 +748,41 @@ pub async fn run() -> Result<()> {
     } else {
         None
     };
+    // After a restart the container this agent finds is the one the last agent ran.
+    // Running, it is kept: `podman start --attach` attaches to a running container and
+    // returns with its exit status. Not running (its conmon was killed with the agent,
+    // or by anything since), or holding FUSE volumes whose server died with the agent,
+    // it is removed and the workload is run again from the image. Starting it as it is
+    // would be refused on the dead conmon's attach socket, with the VM powered off on
+    // that refusal.
+    let (captured, attached) = match captured {
+        Some(id) if restarted => {
+            if plan.volumes.is_empty() && container::captured_container_runs(&cmd_prefix) {
+                (Some(id), true)
+            } else {
+                eprintln!(
+                    "[fc-agent] WARNING: the container of the agent that died is not kept \
+                     ({}); removing it and running the workload again from its image. Its \
+                     writable layer and its exit status are lost",
+                    if plan.volumes.is_empty() {
+                        "it no longer runs"
+                    } else {
+                        "its FUSE volumes died with that agent"
+                    }
+                );
+                container::remove_container(&cmd_prefix);
+                (None, false)
+            }
+        }
+        other => (other, false),
+    };
     let podman_args = if let Some(id) = captured {
-        eprintln!("[fc-agent] starting captured fcvm-container (clone cold boot)");
+        if attached {
+            eprintln!("[fc-agent] attaching to the running fcvm-container (agent restart)");
+            container::note_container_running(image_healthcheck);
+        } else {
+            eprintln!("[fc-agent] starting captured fcvm-container (clone cold boot)");
+        }
         // `podman run` leaves the id in the id file; `podman start` writes none.
         container::record_captured_container(id);
         container::build_start_args(&plan, user_ref)

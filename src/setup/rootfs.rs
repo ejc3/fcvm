@@ -1616,6 +1616,10 @@ Type=simple
 ExecStart=/usr/local/bin/fc-agent
 Restart=on-failure
 RestartSec=1
+# The agent's death is not the workload's: only the agent is killed and started again,
+# and the container, its conmon and whatever else the agent started keep running. The
+# next agent attaches to the container (fc-agent/src/agent.rs, "same boot").
+KillMode=process
 # Send stdout/stderr to serial console so fcvm host can see fc-agent logs
 StandardOutput=journal+console
 StandardError=journal+console
@@ -1636,6 +1640,10 @@ Type=simple
 ExecStart=/usr/local/bin/fc-agent-strace-wrapper
 Restart=on-failure
 RestartSec=1
+# The agent's death is not the workload's: only the agent is killed and started again,
+# and the container, its conmon and whatever else the agent started keep running. The
+# next agent attaches to the container (fc-agent/src/agent.rs, "same boot").
+KillMode=process
 # Send stdout/stderr directly to kernel console (/dev/ttyS0).
 # Do NOT use journal+console — journald crashes after snapshot restore.
 # Delegate cgroup control so podman can use pids/memory/cpu controllers
@@ -2981,6 +2989,19 @@ fn layer2_setup_confinement_request() -> crate::confine::Request<'static> {
 
 #[cfg(test)]
 mod tests {
+
+    /// Both agent units kill only the agent when it dies (#2158). With systemd's default
+    /// the whole unit cgroup went with it, SIGKILL to the container and its conmon
+    /// included, so any death of the agent ended the workload.
+    #[test]
+    fn the_agents_death_kills_only_the_agent() {
+        for unit in [FC_AGENT_SERVICE, FC_AGENT_SERVICE_STRACE] {
+            let service = &unit[unit.find("[Service]").unwrap()..];
+            let service = &service[..service.find("[Install]").unwrap()];
+            assert_eq!(service.matches("\nKillMode=process\n").count(), 1, "{unit}");
+            assert!(service.contains("\nRestart=on-failure\n"));
+        }
+    }
 
     /// Regenerating the config (`make build` runs `fcvm setup --generate-config --force`)
     /// keeps a host's required confinement and otherwise writes the embedded config.

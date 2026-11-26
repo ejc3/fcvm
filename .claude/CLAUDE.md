@@ -310,7 +310,7 @@ Two files under `/run/fcvm` say whose a closed gate is (`BoundaryMarks`,
   refuses with exit 3 is not asked again.
 - **A source still gated then is left running and reported failed.** The host does not
   end it: the connections it has go on working behind the gate. (A source whose agent
-  died is another matter today: see #2158 below.) The create fails with
+  died is kept too: see #2158 below.) The create fails with
   `source VM <id> is LEFT WITH ITS NETWORK GATE CLOSED`. The VM's state records
   `network_gate_closed` before the first ask, so a create interrupted while it asks, in
   its first try as in any later one, leaves the record, and the try that opens the gate
@@ -324,21 +324,36 @@ Two files under `/run/fcvm` say whose a closed gate is (`BoundaryMarks`,
   does not hold: it can outlive its gate. On Cloud Hypervisor the plan comes over vsock,
   outside the gate, and the restarted agent used to go on to its container start while
   the prepare believed the guest frozen.
-- **The agent's death still ends the VM** (#2158). systemd kills the container with the
-  agent, the next agent's `podman start` of it fails with 125, and the VM powers off
-  about a second after its boot plan arrives, with or without a snapshot in sight. On
-  Cloud Hypervisor the plan comes at once, so the same happens when the hold on the
-  container's start ends. For a death in the middle of a boundary this section buys a
-  gate that is reopened and no source left running behind a closed gate. It does not
-  keep the source; #2158 is to change that.
+- **The agent's death is not the workload's** (#2158). The agent's unit has
+  `KillMode=process`: systemd kills and restarts the agent alone, and the container, its
+  conmon and whatever else the agent started keep running. (With the default, the whole
+  unit cgroup got SIGKILL, podman went on calling the container running, the next agent's
+  `podman start --attach` was refused on the dead conmon's attach socket, and the agent
+  reported that 125 as the container's exit and powered the VM off.) The next agent
+  finds a mark the first agent of the boot wrote under `/run`
+  (`container::note_agent_start`), so it is a restart and not a disk-only clone's cold
+  boot, which the provisioned marker on the disk cannot tell apart: it writes no new
+  machine identity and asks whether the container runs (podman's state and a live
+  conmon, `container::captured_container_runs`). Running, the container is kept and
+  attached to. Not running, or holding FUSE volumes (their server was the agent that
+  died), it is removed and the workload is run again from its image: the writable layer
+  and the old run's exit status are lost. A source whose agent dies in the middle of a
+  boundary is kept the same way: its container stays frozen behind the gate until the
+  resume thaws it. Everything the agent opens by hand is close-on-exec: an exec listener
+  that conmon inherited stayed bound and the next agent could not bind its port, and a
+  lock an orphan holds would make a boundary look in progress for ever. The freeze
+  watchdog's count is carried beside the freeze's record, so a guest whose agent keeps
+  dying still reaches the deadline. Not covered: a restarted agent in a VM with extra
+  disks, pmem or NFS mounts runs those mount steps again, and one in a restored VM is
+  served no boot plan.
 - **A create whose source's agent died in the boundary fails and discards its image.**
   The agent that starts with the boundary owed writes that into the `owed` mark
   (`note_the_agent_restarted_in_a_boundary`), the resume reports it on its stderr, and
   the host fails the create on the report once the gate is open
   (`resume_paused_source`). An agent that died between the prepare's reply and the pause
-  is in the image, dead or starting, with the container systemd killed; on Firecracker a
-  clone of that image would wait for a boot plan behind its closed gate until the host
-  ended it, and the image can be a cached startup snapshot. The host cannot tell that
+  is in the image, dead or in the middle of its restart; on Firecracker a clone of that
+  image would wait for a boot plan behind its closed gate until the host ended it, and
+  the image can be a cached startup snapshot. The host cannot tell that
   death from one after the pause, so both fail.
 - **The hold gives up after 300 looks, one a second, that find the gate closed and
   nobody at work on the boundary, and the agent then goes on to its container start
@@ -415,9 +430,9 @@ Two files under `/run/fcvm` say whose a closed gate is (`BoundaryMarks`,
 
 `a_sources_gate_is_reopened_after_its_agent_dies_between_the_prepare_and_the_resume` and
 `a_restoring_clone_refuses_a_prepare_and_stays_frozen_past_the_watchdogs_deadline`
-(`tests/test_snapshot_gate_tcp.rs`) hold these in a VM. The first reads the host's logs
-only (the one-shot's report, and the new agent's boot plan arriving through the egress
-half): the guest is gone too soon after the restart to be asked anything.
+(`tests/test_snapshot_gate_tcp.rs`) hold these in a VM. The first also reads the guest
+after the restart: the gate gone, no mark, the container the same process and thawed.
+`tests/test_agent_restart.rs` holds the restart with no snapshot in sight.
 
 ### On restore, the gate's egress half opens before the stale sockets are retired
 

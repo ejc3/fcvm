@@ -406,7 +406,9 @@ impl VsockListener {
         let fd = socket(
             AddressFamily::Vsock,
             SockType::Stream,
-            SockFlag::SOCK_NONBLOCK,
+            // Close-on-exec: a listener a child inherits stays bound after the agent
+            // dies, and the agent systemd starts next cannot bind its port (#2158).
+            SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
             None,
         )
         .context("creating vsock listener socket")?;
@@ -510,7 +512,7 @@ pub fn send_status(message: &[u8]) -> bool {
     let fd = match socket(
         AddressFamily::Vsock,
         SockType::Stream,
-        SockFlag::empty(),
+        SockFlag::SOCK_CLOEXEC,
         None,
     ) {
         Ok(fd) => fd,

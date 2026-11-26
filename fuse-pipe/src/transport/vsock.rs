@@ -57,7 +57,8 @@ mod linux {
         /// ```
         pub fn connect(cid: u32, port: u32) -> io::Result<Self> {
             // Create vsock socket
-            let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM, 0) };
+            let fd =
+                unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
             if fd < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -231,7 +232,8 @@ mod linux {
         /// * `port` - The port number to listen on
         pub fn bind(port: u32) -> io::Result<Self> {
             // Create vsock socket
-            let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM, 0) };
+            let fd =
+                unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
             if fd < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -276,10 +278,11 @@ mod linux {
             let mut addr_len = std::mem::size_of::<libc::sockaddr_vm>() as u32;
 
             let client_fd = unsafe {
-                libc::accept(
+                libc::accept4(
                     self.fd,
                     &mut addr as *mut libc::sockaddr_vm as *mut libc::sockaddr,
                     &mut addr_len,
+                    libc::SOCK_CLOEXEC,
                 )
             };
 

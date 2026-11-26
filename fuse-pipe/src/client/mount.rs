@@ -454,7 +454,7 @@ pub fn mount_vsock_with_reconnect<P: AsRef<Path>>(
     debug!(target: "fuse-pipe::client", cid, port, "connected to server via vsock");
 
     use std::os::unix::io::{AsRawFd, FromRawFd};
-    let fd = unsafe { libc::dup(transport.as_raw_fd()) };
+    let fd = unsafe { libc::fcntl(transport.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error().into());
     }
@@ -466,7 +466,7 @@ pub fn mount_vsock_with_reconnect<P: AsRef<Path>>(
     // Called by the multiplexer writer thread when the current socket dies.
     let reconnect_fn: Box<dyn Fn() -> std::io::Result<UnixStream> + Send> = Box::new(move || {
         let transport = VsockTransport::connect(cid, port)?;
-        let new_fd = unsafe { libc::dup(transport.as_raw_fd()) };
+        let new_fd = unsafe { libc::fcntl(transport.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
         if new_fd < 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -530,7 +530,7 @@ pub fn mount_vsock_with_options<P: AsRef<Path>>(
     // VsockTransport wraps a UnixStream internally, extract it for the multiplexer
     // This is safe because VsockTransport is just a UnixStream created from a vsock fd
     use std::os::unix::io::{AsRawFd, FromRawFd};
-    let fd = unsafe { libc::dup(transport.as_raw_fd()) };
+    let fd = unsafe { libc::fcntl(transport.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error().into());
     }

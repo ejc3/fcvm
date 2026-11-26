@@ -775,6 +775,115 @@ pub fn setup_btrfs_storage_if_available(
 /// already here, don't redo (or destroy) it; just regenerate the identity."
 const PROVISIONED_MARKER: &str = "/var/lib/fcvm/provisioned";
 
+/// Written by the first agent of a boot, on the tmpfs `/run`: an agent that finds it is
+/// one systemd started after an earlier agent of the same boot died (#2158).
+///
+/// The provisioned marker cannot say that. It is on the disk, so it reads the same to an
+/// agent restarted in a running guest and to the first agent of a disk-only clone's cold
+/// boot, and the two need opposite things: the clone gets a new machine identity and a
+/// container that is started, the restarted agent finds its machine and its container
+/// as they were and must leave both alone. `/run` is memory: a cold boot starts without
+/// the mark, and a memory snapshot carries it to clones whose agent is the snapshotted
+/// process and does not start again.
+const AGENT_BOOT_MARK: &str = "/run/fcvm/agent-started";
+
+/// Record that an agent runs in this boot. True when one already did: this agent is a
+/// restart.
+pub fn note_agent_start() -> bool {
+    note_agent_start_at(std::path::Path::new(AGENT_BOOT_MARK))
+}
+
+fn note_agent_start_at(mark: &std::path::Path) -> bool {
+    if mark.exists() {
+        return true;
+    }
+    if let Some(parent) = mark.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Err(error) = std::fs::write(mark, b"") {
+        eprintln!(
+            "[fc-agent] WARNING: writing {}: {error}; an agent restarted in this boot will \
+             take itself for the first",
+            mark.display()
+        );
+    }
+    false
+}
+
+/// Whether podman's answer about the captured container (`{{.State.Status}}
+/// {{.State.ConmonPid}}`) describes a container that runs: the state says so and its
+/// conmon is alive. `comm_of` reads a process's name.
+///
+/// The state alone does not say it. A conmon that was killed writes no exit file, and
+/// podman goes on reporting the container as running; `podman start --attach` then
+/// connects to the dead conmon's attach socket and is refused.
+fn container_runs(inspected: &str, comm_of: impl Fn(u32) -> Option<String>) -> bool {
+    let mut fields = inspected.split_whitespace();
+    let (Some("running"), Some(conmon), None) = (fields.next(), fields.next(), fields.next())
+    else {
+        return false;
+    };
+    conmon
+        .parse::<u32>()
+        .ok()
+        .filter(|pid| *pid > 0)
+        .and_then(comm_of)
+        .is_some_and(|comm| comm.trim() == "conmon")
+}
+
+/// The podman command, run as the container's user when there is one.
+fn podman_command(cmd_prefix: &[String]) -> std::process::Command {
+    if cmd_prefix.is_empty() {
+        std::process::Command::new("podman")
+    } else {
+        let mut command = std::process::Command::new(&cmd_prefix[0]);
+        command.args(&cmd_prefix[1..]).arg("podman");
+        command
+    }
+}
+
+/// Whether `fcvm-container` is running right now, with its conmon. Asked by an agent
+/// that was restarted in a running guest, before it decides between attaching to the
+/// container and running the workload again.
+pub fn captured_container_runs(cmd_prefix: &[String]) -> bool {
+    let inspected = podman_command(cmd_prefix)
+        .args([
+            "container",
+            "inspect",
+            "--format",
+            "{{.State.Status}} {{.State.ConmonPid}}",
+            "fcvm-container",
+        ])
+        .output();
+    match inspected {
+        Ok(out) if out.status.success() => {
+            container_runs(&String::from_utf8_lossy(&out.stdout), |pid| {
+                std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Remove `fcvm-container`, running or not, with its writable layer.
+pub fn remove_container(cmd_prefix: &[String]) {
+    let _ = podman_command(cmd_prefix)
+        .args(["rm", "-f", "fcvm-container"])
+        .output();
+}
+
+/// The container was found running by an agent that did not start it: nothing will send
+/// this agent podman's `READY=1`, so it records the start itself. The host is not told
+/// again; its process heard it from the agent that started the container.
+pub fn note_container_running(healthcheck: bool) {
+    let started = if healthcheck {
+        STARTED_WITH_HEALTHCHECK
+    } else {
+        STARTED
+    };
+    CONTAINER_START.store(started, std::sync::atomic::Ordering::Release);
+}
+
 /// True if this boot is from an already-provisioned disk (a disk-only clone).
 pub fn is_provisioned() -> bool {
     std::path::Path::new(PROVISIONED_MARKER).exists()
@@ -1429,7 +1538,7 @@ impl StatusConnector for VsockStatusConnector {
         let sock = socket(
             AddressFamily::Vsock,
             SockType::Stream,
-            SockFlag::empty(),
+            SockFlag::SOCK_CLOEXEC,
             None,
         )?;
         connect(
@@ -2524,23 +2633,86 @@ pub async fn run_async(
     }
 
     // Clean up the container (use user prefix for rootless podman)
-    let prefix = podman_cmd_prefix();
-    if prefix.is_empty() {
-        let _ = std::process::Command::new("podman")
-            .args(["rm", "-f", "fcvm-container"])
-            .output();
-    } else {
-        let _ = std::process::Command::new(&prefix[0])
-            .args(&prefix[1..])
-            .args(["podman", "rm", "-f", "fcvm-container"])
-            .output();
-    }
+    remove_container(podman_cmd_prefix());
 
     Ok(exit_code)
 }
 
 #[cfg(test)]
 mod tests {
+    /// An agent that systemd restarts in a running guest knows it is a restart, and keeps
+    /// the container only when it runs (#2158).
+    ///
+    /// - The first agent of a boot writes a mark under `/run`; the next one finds it.
+    /// - A container runs when podman says so and its conmon is alive. podman's state
+    ///   alone said "running" for a container whose conmon had been killed with the
+    ///   agent, and the start that followed was refused on the dead attach socket: exit
+    ///   125, reported as the container's, and the VM powered off.
+    /// - On a restart the agent does not write a new machine identity, attaches to a
+    ///   container that runs, and removes one that does not (or that held FUSE volumes)
+    ///   before it runs the workload again.
+    ///
+    /// RED BEFORE THE FIX: there was no mark, every agent with a provisioned disk took
+    /// itself for a disk-only clone's first, and nothing looked at conmon.
+    #[test]
+    fn a_restarted_agent_keeps_a_container_that_runs_and_reruns_one_that_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("run").join("agent-started");
+        assert!(!note_agent_start_at(&mark), "the first agent of a boot");
+        assert!(note_agent_start_at(&mark), "the agent started after it");
+        assert!(note_agent_start_at(&mark));
+
+        let conmon = |pid: u32| (pid == 510).then(|| "conmon\n".to_string());
+        assert!(container_runs("running 510\n", conmon));
+        // its conmon is gone, or the pid is another program's now
+        assert!(!container_runs("running 511\n", conmon));
+        assert!(!container_runs("running 510", |_| Some("nginx\n".into())));
+        assert!(!container_runs("running 0", |_| Some("conmon".into())));
+        for not_running in [
+            "exited 510",
+            "created 0",
+            "paused 510",
+            "",
+            "running",
+            "running 510 x",
+        ] {
+            assert!(!container_runs(not_running, conmon), "{not_running:?}");
+        }
+
+        let agent: String = include_str!("agent.rs").split_whitespace().collect();
+        let noted = agent
+            .find("letrestarted=container::note_agent_start();")
+            .unwrap();
+        assert!(
+            noted
+                < agent
+                    .find("network::configure_dns_from_cmdline();")
+                    .unwrap()
+        );
+        assert!(agent.contains("ifprovisioned&&!restarted{container::regenerate_identity();}"));
+        let kept = agent
+            .find("ifplan.volumes.is_empty()&&container::captured_container_runs(&cmd_prefix){(Some(id),true)}")
+            .expect("a restarted agent does not ask whether the container runs");
+        let removed = agent
+            .find("container::remove_container(&cmd_prefix);(None,false)")
+            .unwrap();
+        let started = agent
+            .find("container::build_start_args(&plan,user_ref)")
+            .unwrap();
+        assert!(kept < removed && removed < started);
+        assert!(agent.contains("ifattached{eprintln!(\"[fc-agent]attachingtotherunningfcvm-container(agentrestart)\");container::note_container_running(image_healthcheck);}"));
+        // The stale FUSE mounts are detached before the volumes are mounted anew.
+        let detached = agent
+            .find("ifrestarted&&!plan.volumes.is_empty(){")
+            .unwrap();
+        assert!(
+            detached
+                < agent
+                    .find("mounts::mount_fuse_volumes(&plan.volumes,&mutmount_record)")
+                    .unwrap()
+        );
+    }
+
     /// A silent pull is reported once it has been silent for `PULL_SILENCE`, once per
     /// silence, and again after podman prints and falls silent again.
     #[test]

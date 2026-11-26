@@ -414,13 +414,20 @@ pub(crate) fn watchdog_in(env: &Env, watch: &mut Watch) -> usize {
         *watch = Watch::default();
         return 0;
     };
+    // The looks at a freeze are carried beside its record, for the agent that systemd
+    // starts when this one dies (#2158): the container and its freeze outlive the agent
+    // now, and a count that began again with every agent would never reach the deadline
+    // in a guest whose agent keeps dying.
+    let carried = env.record.with_extension("watch");
     if watch.id != Some(seen.id) {
-        *watch = Watch {
-            id: Some(seen.id),
-            looks: 0,
-            uncounted: 0,
-            asked: 0,
-        };
+        *watch = Watch::carried(&carried)
+            .filter(|carried| carried.id == Some(seen.id))
+            .unwrap_or(Watch {
+                id: Some(seen.id),
+                looks: 0,
+                uncounted: 0,
+                asked: 0,
+            });
     }
     let working = watch.uncounted < UNCOUNTED_LOOKS_CAP && (env.boundary_in_progress)();
     let asking = !working && watch.asked < SOURCE_REOPEN_LOOKS && (env.source_owed)();
@@ -434,17 +441,44 @@ pub(crate) fn watchdog_in(env: &Env, watch: &mut Watch) -> usize {
     };
     if working {
         watch.uncounted += 1;
-        return 0;
-    }
-    if asking {
+    } else if asking {
         watch.asked += 1;
-        return 0;
+    } else {
+        watch.looks = watch.looks.saturating_add(1);
+        if watch.looks >= DEADLINE_LOOKS {
+            let _ = std::fs::remove_file(&carried);
+            return thaw_recorded(env, record);
+        }
     }
-    watch.looks = watch.looks.saturating_add(1);
-    if watch.looks < DEADLINE_LOOKS {
-        return 0;
+    watch.carry(&carried);
+    0
+}
+
+impl Watch {
+    /// The looks an earlier agent of this boot made, as it left them.
+    fn carried(path: &Path) -> Option<Self> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let mut fields = text.split_whitespace().map(str::parse::<u64>);
+        let mut next = || fields.next()?.ok();
+        let id = next()?;
+        let mut count = || next().and_then(|n| u32::try_from(n).ok());
+        Some(Watch {
+            id: Some(id),
+            looks: count()?,
+            uncounted: count()?,
+            asked: count()?,
+        })
     }
-    thaw_recorded(env, record)
+
+    /// Best effort: a count that cannot be written is one a later agent starts again.
+    fn carry(&self, path: &Path) {
+        if let Some(id) = self.id {
+            let _ = std::fs::write(
+                path,
+                format!("{id} {} {} {}\n", self.looks, self.uncounted, self.asked),
+            );
+        }
+    }
 }
 
 /// Freeze the container before the snapshot boundary closes.
@@ -665,6 +699,40 @@ mod tests {
     ///
     /// RED BEFORE THE FIX: the freeze was thawed at the 60th look of a restore.
     /// RED WITHOUT THE CAP: a boundary that stays in progress is never thawed.
+    #[test]
+    fn the_watchdogs_count_is_carried_to_the_agent_started_next() {
+        // The agent dies and systemd starts another, whose watchdog begins with nothing in
+        // memory. The freeze and its record are the same, and so is the count: the thaw
+        // comes at the deadline's look, not a deadline after every restart.
+        //
+        // RED BEFORE THE FIX: each agent counted from zero, so a freeze in a guest whose
+        // agent died every minute was never thawed.
+        let tree = Tree::new();
+        let running = tree.cgroup("libpod-payload-a", false);
+        tree.run(freeze_in);
+        assert_eq!(tree.watchdog(DEADLINE_LOOKS - 20), 0);
+        *tree.watch.borrow_mut() = Watch::default();
+        assert_eq!(tree.watchdog(19), 0);
+        assert!(frozen(&running));
+        *tree.watch.borrow_mut() = Watch::default();
+        assert_eq!(tree.watchdog(1), 1);
+        assert!(!frozen(&running));
+        // the allowances are carried too
+        let asked = Tree::new();
+        let source = asked.cgroup("libpod-payload-a", false);
+        asked.run(freeze_in);
+        asked.owed.set(true);
+        assert_eq!(asked.watchdog(SOURCE_REOPEN_LOOKS), 0);
+        *asked.watch.borrow_mut() = Watch::default();
+        assert_eq!(asked.watchdog(DEADLINE_LOOKS - 1), 0);
+        assert!(frozen(&source));
+        assert_eq!(asked.watchdog(1), 1);
+        // another freeze starts its own count, whatever an earlier one left
+        asked.run(freeze_in);
+        assert_eq!(asked.watchdog(SOURCE_REOPEN_LOOKS + DEADLINE_LOOKS - 1), 0);
+        assert_eq!(asked.watchdog(1), 1);
+    }
+
     #[test]
     fn the_watchdog_leaves_a_freeze_alone_while_its_boundary_is_in_progress() {
         // A source whose boundary is owed, with nobody holding the lock: between two of
