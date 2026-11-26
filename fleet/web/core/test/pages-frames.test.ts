@@ -146,9 +146,12 @@ describe("the socket: the IPv6 name, then the IPv4 one", () => {
     let l = linkFailed(linkStart(linkInit(), both, 0), both, 100);
     l = linkOpened(l, 150);
     expect(l).toMatchObject({ phase: "open", family: "v4" });
-    expect(linkReach(l)).toBe("open");
+    // open, but no news yet: not shown open
+    expect(linkReach(l)).toBe("connecting");
     // fresh messages for STABLE_OPEN_MS: it worked
-    l = linkHeard(linkHeard(l, 160), 160 + STABLE_OPEN_MS);
+    l = linkHeard(l, 160);
+    expect(linkReach(l)).toBe("open");
+    l = linkHeard(l, 160 + STABLE_OPEN_MS);
     l = linkClosed(l, both, 150 + STABLE_OPEN_MS);
     expect(l).toMatchObject({ phase: "connecting", family: "v4" });
     expect(linkReach(l)).toBe("connecting");

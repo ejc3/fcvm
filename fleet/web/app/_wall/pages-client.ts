@@ -22,6 +22,7 @@ import {
   pagesStep,
   parseFrameMsg,
   ProtocolError,
+  shotBase,
   shotUrl,
   tileKey,
   tileKeys,
@@ -34,6 +35,12 @@ import {
 } from "../../core/index.ts";
 
 const now = () => performance.timeOrigin + performance.now();
+
+/** A given-up image: its handlers off and its download cancelled. */
+function drop(im: HTMLImageElement): void {
+  im.onload = im.onerror = null;
+  im.src = "";
+}
 /** Listeners hear of changes at most this often: renders arrive tens of times a second. */
 const NOTIFY_MS = 100;
 
@@ -141,7 +148,7 @@ export class PagesClient {
     this.notifyTimer = null;
     for (const t of this.imageTimers.values()) clearTimeout(t);
     this.imageTimers.clear();
-    for (const im of this.loading.values()) im.onload = im.onerror = null;
+    for (const im of this.loading.values()) drop(im);
     this.loading.clear();
     const images: Record<string, TileImage> = {};
     for (const [k, img] of Object.entries(this.state.images)) images[k] = imageReset(img);
@@ -163,7 +170,7 @@ export class PagesClient {
 
   private open(): void {
     const l = this.state.link;
-    if (this.stopped || l.phase !== "connecting" || l.url === null) return;
+    if (l.phase !== "connecting" || l.url === null) return;
     this.opens.push({ family: l.family, url: l.url });
     let ws: WebSocket;
     try {
@@ -281,7 +288,7 @@ export class PagesClient {
     const expired = imageExpire(this.image(key), t);
     if (expired !== this.image(key)) {
       const im = this.loading.get(key);
-      if (im) im.onload = im.onerror = null;
+      if (im) drop(im);
       this.loading.delete(key);
       this.setImage(key, expired);
     }
@@ -290,9 +297,10 @@ export class PagesClient {
       if (due.at !== null) this.imageTimers.set(key, setTimeout(() => this.fetchDue(key, side, page), Math.max(0, due.at - t)));
       return;
     }
-    const hello = this.state.frames.hello;
-    const base = this.state.link.url;
-    const url = hello && base ? shotUrl(base, hello.shot, side, page, due.sha) : null;
+    // Only over an open socket that has said hello; otherwise nothing is out, and the tile's latest
+    // render, which the host sends again on the next connection, starts it.
+    const where = shotBase(this.state.frames, this.state.link);
+    const url = where ? shotUrl(where.base, where.shot, side, page, due.sha) : null;
     if (url === null) return;
     const token = ++this.nextToken;
     this.setImage(key, imageFetched(this.image(key), due.sha, token, t));

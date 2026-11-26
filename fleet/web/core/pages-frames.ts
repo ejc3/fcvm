@@ -217,7 +217,7 @@ export function frameIsFresh(s: FramesState, m: FrameMsg, roster: ReadonlySet<st
     case "hello":
       return false;
     case "stats":
-      return s.stats === null || m.report.at > s.stats.at;
+      return s.stats === null || m.report.at !== s.stats.at;
     case "render":
       return (roster === null || roster.has(tileKey(m.side, m.page))) && !isRepeat(s.tiles[tileKey(m.side, m.page)], m);
   }
@@ -229,9 +229,10 @@ export function framesReduce(s: FramesState, m: FrameMsg, localNow: number, rost
       // A new connection: what an earlier one sent stays until this one replaces it.
       return { ...s, hello: m };
     case "stats":
-      // Only a report newer than the one kept renews it: the host sends its latest to every new
-      // connection whatever its age, and a stalled host's old report must not read as live.
-      if (s.stats !== null && m.report.at <= s.stats.at) return s;
+      // The report it has, sent again (the host sends its latest to every new connection whatever
+      // its age), renews nothing: a stalled host's report must not read as live. Any other time is
+      // news, a lower one too (a replaced host's clock may be behind).
+      if (s.stats !== null && m.report.at === s.stats.at) return s;
       return { ...s, stats: m.report, statsAt: localNow, offsets: withOffset(s, m.at, localNow) };
     case "render": {
       const key = tileKey(m.side, m.page);
@@ -270,10 +271,12 @@ export function framesReduce(s: FramesState, m: FrameMsg, localNow: number, rost
 // |---------------------------------------------|------------------------------------------------------------------|
 // | settles in time (loads)                     | shows it; failures 0; free for the next hash under the cap       |
 // | settles in time (errors)                    | keeps what it shows; one failure; free, the hash again at the cap |
+// | given up (deadline or stop)                  | its handlers off and its download cancelled (src cleared)        |
 // | never settles                               | at IMAGE_FETCH_DEADLINE_MS: handlers dropped, one failure, free   |
 // | settles after a newer hash arrived          | shows the one it fetched; the newer one is fetched under the cap  |
 // | settles or errors after its deadline        | nothing (its token is no longer pending)                          |
-// | settles after stop(), or stop() then start() | nothing (stop and start drop every pending token)                |
+// | settles after stop(), or stop() then start() | nothing (stop and start drop every pending token); its hash is due again at once |
+// | cannot start (no hello, or no open socket)  | nothing is out; the tile's latest render, sent again on the next connection, starts it |
 
 export interface TileImage {
   /** The image the tile should show: its last render that succeeded. */
@@ -338,7 +341,8 @@ export function imageExpire(img: TileImage, now: number): TileImage {
 
 /** stop() and start(): every pending fetch's answer is dropped from then on. */
 export function imageReset(img: TileImage): TileImage {
-  return img.pending === null ? img : { ...img, pending: null };
+  // the hash it was fetching is not shown: it is due again, at once
+  return img.pending === null ? img : { ...img, pending: null, shown: img.loaded, fetchedAt: null };
 }
 
 // ---- the socket ------------------------------------------------------------------------
@@ -353,21 +357,28 @@ export interface LinkUrls {
 /*
  * The socket's attempts. Each attempt uses one name; the names of a round are tried in order (the
  * family that last held a stable socket first, else IPv6, then IPv4), and a round in which every
- * name failed ends with a wait of reconnectDelayMs(round) before the next.
+ * name failed ends with a wait of reconnectDelayMs(round) before the next. A host with one name
+ * has a round of one attempt. New names (update) start a new round on them at once.
  *
- * | the attempt                                                  | next                  | round                 |
- * |--------------------------------------------------------------|-----------------------|-----------------------|
- * | handshake fails (refused, closed with no response)           | the other name at once; after the last, the wait | kept, +1 after a wait |
- * | handshake not answered within frameOpenDeadlineMs(round)     | the same as a failure |                       |
- * | opens, closes before fresh messages spanned STABLE_OPEN_MS   | the same as a failure |                       |
- * | opens, no fresh message for LINK_SILENT_MS (closed by us)    | the same as a failure |                       |
- * | opens, only messages it has already (a stalled host's latest)| the same as a failure (they are not fresh) |  |
- * | opens, fresh messages for STABLE_OPEN_MS, then closes        | the same name at once | starts over at 0      |
- * | opens, fresh messages for STABLE_OPEN_MS, then silent        | the same name at once | starts over at 0      |
+ * | the attempt                                                   | next                                             | round        | the page shows (linkReach)                     |
+ * |---------------------------------------------------------------|--------------------------------------------------|--------------|------------------------------------------------|
+ * | handshake fails (refused, closed with no response)            | the other name at once; after the last, the wait | kept, +1 after a wait | connecting in round 0, then unreachable |
+ * | handshake not answered within frameOpenDeadlineMs(round)      | as a failure                                     | kept         | as a failure                                    |
+ * | opens, closes before fresh messages spanned STABLE_OPEN_MS    | as a failure                                     | kept         | as a failure; open only after a fresh message   |
+ * | opens, no fresh message for LINK_SILENT_MS (closed by us)     | as a failure                                     | kept         | as a failure; never open                        |
+ * | opens, only messages it has already (a stalled host's latest) | as a failure (they are not fresh)                | kept         | as a failure; never open                        |
+ * | opens, fresh messages for STABLE_OPEN_MS, then closes         | the same name at once                            | starts at 0  | open from the first fresh message, then connecting |
+ * | opens, fresh messages for STABLE_OPEN_MS, then silent         | the same name at once                            | starts at 0  | as above                                        |
  *
- * Fresh: a report newer than the one kept, or a render that is not a repeat (frameIsFresh). So a
- * socket that never delivers news is a failure however long it stays open, and tiles say they
- * cannot reach the host once a whole round has failed: within two attempts.
+ * Fresh: a report at a time other than the one kept, or a render that is not a repeat
+ * (frameIsFresh). linkReach: "open" only for an open socket that has delivered a fresh message;
+ * "connecting" for an attempt before any round has failed; "unreachable" once a round has failed,
+ * through every following attempt, until a fresh message arrives (the round stays above 0 until a
+ * socket has been stable, and only news makes one stable). Tiles and the centre read it:
+ * open, the host's live figures and images; connecting, the images they have, "Waiting for the
+ * first render" on tiles with none, /live's figures with their age; unreachable, "Cannot reach this
+ * tile. Trying again." on every tile and in the centre, over the last image dimmed, with /live's
+ * figures and their age.
  */
 export interface LinkState {
   phase: "none" | "connecting" | "open" | "waiting";
@@ -405,7 +416,7 @@ function attemptAt(s: LinkState, urls: LinkUrls, index: number, round: number, n
   return { ...s, phase: "connecting", family, url: urls[family], index, round, until: null, since: now, freshFrom: null, freshLast: null };
 }
 
-/** Start connecting (or start over with new names). */
+/** Start connecting, or start over with new names: a new round, from the first. */
 export function linkStart(s: LinkState, urls: LinkUrls, now: number): LinkState {
   return attemptAt(s, urls, 0, 0, now);
 }
@@ -473,7 +484,14 @@ export function pagesStep(st: { frames: FramesState; link: LinkState }, m: Frame
  */
 export function linkReach(s: LinkState): "none" | "connecting" | "open" | "unreachable" {
   if (s.phase === "none") return "none";
-  if (s.phase === "open") return "open";
-  if (s.phase === "connecting" && s.round === 0) return "connecting";
-  return "unreachable";
+  if (s.phase === "open" && s.freshFrom !== null) return "open";
+  // A failed round leaves round above 0, and only a stable socket (one with news) sets it back.
+  if (s.phase === "waiting" || s.round > 0) return "unreachable";
+  return "connecting";
+}
+
+/** Where a tile's image is fetched from: the open socket's name and the hello's template; none before both. */
+export function shotBase(frames: FramesState, link: LinkState): { base: string; shot: string } | null {
+  if (link.phase !== "open" || link.url === null || frames.hello === null) return null;
+  return { base: link.url, shot: frames.hello.shot };
 }

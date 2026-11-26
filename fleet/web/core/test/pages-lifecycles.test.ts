@@ -20,11 +20,13 @@ import {
   linkReach,
   linkRetry,
   linkSilentAt,
+  linkHeard,
   linkStart,
   MARKS_KEPT,
   NO_IMAGE,
   pagesStep,
   parseFrameMsg,
+  shotBase,
   STABLE_OPEN_MS,
   tileKey,
   type FramesState,
@@ -55,13 +57,19 @@ type Outcome = "handshake fails" | "handshake never answers" | "opens, closes be
  * message goes through pagesStep, as the client sends it; a close comes from the host, or from the
  * client at linkSilentAt.
  */
-function attempt(l0: LinkState, f0: FramesState, outcome: Outcome, t: number): { l: LinkState; f: FramesState; t: number } {
+function attempt(l0: LinkState, f0: FramesState, outcome: Outcome, t: number, sample: (l: LinkState) => void = () => {}): { l: LinkState; f: FramesState; t: number } {
   let l = l0;
   let f = f0;
   const deliver = (m: ReturnType<typeof msg>, at: number) => {
     const r = pagesStep({ frames: f, link: l }, m, at, ROSTER);
     f = r.frames;
     l = r.link;
+    sample(l);
+  };
+  const opened = (at: number) => {
+    l = linkOpened(l, at);
+    sample(l);
+    return l;
   };
   switch (outcome) {
     case "handshake fails":
@@ -71,18 +79,18 @@ function attempt(l0: LinkState, f0: FramesState, outcome: Outcome, t: number): {
       return { l: linkFailed(l, URLS, end), f, t: end };
     }
     case "opens, closes before stable":
-      l = linkOpened(l, t + 10);
+      opened(t + 10);
       deliver(msg(HELLO), t + 20);
       deliver(stats(f.stats!.at + 1000), t + 30);
       return { l: linkClosed(l, URLS, t + 1000), f, t: t + 1000 };
     case "opens, stays silent": {
-      l = linkOpened(l, t + 10);
+      opened(t + 10);
       const end = linkSilentAt(l)!;
       return { l: linkClosed(l, URLS, end), f, t: end };
     }
     case "opens, fresh messages for STABLE_OPEN_MS, then closes":
     case "opens, fresh messages for STABLE_OPEN_MS, then silent": {
-      l = linkOpened(l, t + 10);
+      opened(t + 10);
       deliver(msg(HELLO), t + 20);
       let at = t + 30;
       let hostAt = f.stats!.at;
@@ -91,7 +99,7 @@ function attempt(l0: LinkState, f0: FramesState, outcome: Outcome, t: number): {
       return { l: linkClosed(l, URLS, end), f, t: end };
     }
     case "opens, only stats and renders it has already": {
-      l = linkOpened(l, t + 10);
+      opened(t + 10);
       // the host's latest on every new connection, whatever its age, and nothing after it
       deliver(msg(HELLO), t + 20);
       deliver(stats(f.stats!.at), t + 30);
@@ -107,14 +115,14 @@ function attempt(l0: LinkState, f0: FramesState, outcome: Outcome, t: number): {
  * one way, from the first name of a round. `next` is the name the next attempt uses at once, or
  * "wait" (the round's delay, then both names again); `reset` is whether the round starts over.
  */
-const LINK_TABLE: { outcome: Outcome; failure: boolean; next: "other name" | "same name"; reset: boolean }[] = [
-  { outcome: "handshake fails", failure: true, next: "other name", reset: false },
-  { outcome: "handshake never answers", failure: true, next: "other name", reset: false },
-  { outcome: "opens, closes before stable", failure: true, next: "other name", reset: false },
-  { outcome: "opens, stays silent", failure: true, next: "other name", reset: false },
-  { outcome: "opens, only stats and renders it has already", failure: true, next: "other name", reset: false },
-  { outcome: "opens, fresh messages for STABLE_OPEN_MS, then closes", failure: false, next: "same name", reset: true },
-  { outcome: "opens, fresh messages for STABLE_OPEN_MS, then silent", failure: false, next: "same name", reset: true },
+const LINK_TABLE: { outcome: Outcome; failure: boolean; news: boolean; next: "other name" | "same name"; reset: boolean }[] = [
+  { outcome: "handshake fails", failure: true, news: false, next: "other name", reset: false },
+  { outcome: "handshake never answers", failure: true, news: false, next: "other name", reset: false },
+  { outcome: "opens, closes before stable", failure: true, news: true, next: "other name", reset: false },
+  { outcome: "opens, stays silent", failure: true, news: false, next: "other name", reset: false },
+  { outcome: "opens, only stats and renders it has already", failure: true, news: false, next: "other name", reset: false },
+  { outcome: "opens, fresh messages for STABLE_OPEN_MS, then closes", failure: false, news: true, next: "same name", reset: true },
+  { outcome: "opens, fresh messages for STABLE_OPEN_MS, then silent", failure: false, news: true, next: "same name", reset: true },
 ];
 
 describe("the frame socket's attempts, row by row (production constants)", () => {
@@ -242,5 +250,136 @@ describe("closure fixes", () => {
   it("N8: hello.sides holds only the two sides, once each", () => {
     const h = msg({ ...HELLO, sides: [...Array.from({ length: 10_000 }, () => "fcvm"), "kitesurf", "other"] });
     expect(h.type === "hello" && h.sides).toEqual(["fcvm", "kitesurf"]);
+  });
+});
+
+/**
+ * What the page shows in each row (table A's last column): linkReach, which tiles and the centre
+ * read. While a socket is open with no news it is not "open"; once a round has failed it is
+ * "unreachable" until a fresh message arrives, through every following attempt.
+ */
+describe("what the page shows, attempt after attempt (production constants)", () => {
+  type Reach = ReturnType<typeof linkReach>;
+  /** Attempts of `outcomes` (the last repeated) for `ms`, every state the link passes through. */
+  function shown(outcomes: Outcome[], ms: number): Reach[] {
+    let l = linkStart(linkInit(), URLS, 0);
+    let f = seen();
+    let t = 0;
+    const out: Reach[] = [linkReach(l)];
+    const sample = (x: LinkState) => out.push(linkReach(x));
+    for (let i = 0; t < ms; i++) {
+      ({ l, f, t } = attempt(l, f, outcomes[Math.min(i, outcomes.length - 1)]!, t, sample));
+      out.push(linkReach(l));
+      if (l.phase === "waiting") {
+        l = linkRetry(l, URLS, l.until!);
+        t = l.since;
+        out.push(linkReach(l));
+      }
+    }
+    return out;
+  }
+  const afterFirstUnreachable = (r: Reach[]) => r.slice(r.indexOf("unreachable"));
+
+  it.each(LINK_TABLE.filter((x) => x.failure && !x.news))("$outcome on both names for 60 s: connecting, then unreachable and never open or connecting again", ({ outcome }) => {
+    const r = shown([outcome], 60_000);
+    expect(r[0]).toBe("connecting");
+    expect(r).toContain("unreachable");
+    expect(afterFirstUnreachable(r).filter((x) => x !== "unreachable")).toEqual([]);
+    expect(r).not.toContain("open");
+  });
+
+  it("opens, closes before stable, on both names for 60 s: open only right after each fresh message, unreachable otherwise once a round has failed", () => {
+    const r = shown(["opens, closes before stable"], 60_000);
+    expect(r[0]).toBe("connecting");
+    // each attempt: opened (unreachable, no news yet), hello (still), the fresh report (open), then closed
+    const after = afterFirstUnreachable(r);
+    expect(after).not.toContain("connecting");
+    for (let i = 1; i < after.length; i++) if (after[i] === "open") expect(after[i - 1]).not.toBe("open");
+  });
+
+  it("a host that accepts and says nothing is never shown open", () => {
+    expect(shown(["opens, stays silent"], 60_000)).not.toContain("open");
+  });
+
+  it("a host that stalls after a stable period: open while it sends news, then unreachable for good", () => {
+    const r = shown(["opens, fresh messages for STABLE_OPEN_MS, then silent", "opens, only stats and renders it has already"], 60_000);
+    expect(r).toContain("open");
+    expect(afterFirstUnreachable(r).filter((x) => x !== "unreachable")).toEqual([]);
+  });
+
+  it("news clears it: the first fresh message on an open socket shows open", () => {
+    let l = linkStart(linkInit(), URLS, 0);
+    l = linkFailed(linkFailed(l, URLS, 10), URLS, 20);
+    expect(linkReach(l)).toBe("unreachable");
+    l = linkOpened(linkRetry(l, URLS, l.until!), l.until! + 1);
+    expect(linkReach(l)).toBe("unreachable");
+    expect(linkReach(linkHeard(l, l.since + 1))).toBe("open");
+  });
+
+  it("the silence close is LINK_SILENT_MS after the last fresh message", () => {
+    const l = linkOpened(linkStart(linkInit(), URLS, 0), 100);
+    expect(linkSilentAt(l)).toBe(100 + LINK_SILENT_MS);
+    expect(linkSilentAt(linkHeard(l, 3000))).toBe(3000 + LINK_SILENT_MS);
+    expect(linkSilentAt(linkHeard(linkHeard(l, 3000), 4500))).toBe(4500 + LINK_SILENT_MS);
+  });
+
+  it("new names mid-attempt: a new round on them at once, from the first, not shown unreachable", () => {
+    let l = linkFailed(linkFailed(linkStart(linkInit(), URLS, 0), URLS, 10), URLS, 20);
+    expect(linkReach(l)).toBe("unreachable");
+    l = linkStart(l, { v6: "wss://new/frames", v4: "wss://new-v4/frames" }, 30);
+    expect(l).toMatchObject({ phase: "connecting", family: "v6", url: "wss://new/frames", round: 0 });
+    expect(linkReach(l)).toBe("connecting");
+  });
+
+  it("a host with one name: a failure is the end of the round, and the page says so at once", () => {
+    const one: LinkUrls = { v6: null, v4: "wss://h-v4/frames" };
+    let l = linkStart(linkInit(), one, 0);
+    expect(l.family).toBe("v4");
+    l = linkFailed(l, one, 10);
+    expect(l).toMatchObject({ phase: "waiting", until: 10 + reconnectDelayMs(0) });
+    expect(linkReach(l)).toBe("unreachable");
+    expect(linkRetry(l, one, l.until!)).toMatchObject({ family: "v4" });
+  });
+});
+
+describe("closure repairs (F3, F4, F6)", () => {
+  const A = "a".repeat(64);
+  const B = "b".repeat(64);
+
+  it("F3: a report is a repeat only at the same time: a lower one (a replaced host's clock) is news, and a huge one does not freeze the rest", () => {
+    const f = seen();
+    expect(framesReduce(f, stats(500), 9000, ROSTER).statsAt).toBe(9000);
+    const huge = framesReduce(f, stats(Number.MAX_VALUE), 9000, ROSTER);
+    expect(framesReduce(huge, stats(2000), 9500, ROSTER).statsAt).toBe(9500);
+    expect(framesReduce(f, stats(1000), 9000, ROSTER).statsAt).toBe(f.statsAt);
+  });
+
+  it("F6: a render with the tile's seq at another time is a new render", () => {
+    let fr = framesReduce(framesInit(), msg(HELLO), 0, ROSTER);
+    fr = framesReduce(fr, render(5, 1000), 0, ROSTER);
+    fr = framesReduce(fr, render(5, 1100), 0, ROSTER);
+    expect(fr.tiles[tileKey("fcvm", "p")]!.marks).toHaveLength(2);
+  });
+
+  it("F4: stop then start mid-fetch: the same hash is fetched again at once", () => {
+    const img = imageReset(imageFetched({ ...NO_IMAGE, want: A, loaded: B, loadedSrc: "https://h/b.jpg" }, A, 1, 0));
+    expect(img).toMatchObject({ pending: null, shown: B });
+    expect(imageDue(img, 0, 1000).sha).toBe(A);
+  });
+
+  it("F6: errors in time: one failure, the tile keeps what it shows, the same hash again at the cap", () => {
+    const img = imageSettled(imageFetched({ ...NO_IMAGE, want: A, loaded: B, loadedSrc: "https://h/b.jpg" }, A, 1, 0), 1, "error", null);
+    expect(img).toMatchObject({ failures: 1, failed: A, pending: null, loaded: B, loadedSrc: "https://h/b.jpg" });
+    expect(imageDue(img, 999, 1000)).toEqual({ sha: null, at: 1000 });
+    expect(imageDue(img, 1000, 1000).sha).toBe(A);
+  });
+
+  it("F6: a fetch starts only over an open socket that has said hello", () => {
+    const hello = framesReduce(framesInit(), msg(HELLO), 0, ROSTER);
+    const open = linkOpened(linkStart(linkInit(), URLS, 0), 1);
+    expect(shotBase(hello, open)).toEqual({ base: URLS.v6, shot: HELLO.shot });
+    expect(shotBase(framesInit(), open)).toBeNull();
+    expect(shotBase(hello, linkStart(linkInit(), URLS, 0))).toBeNull();
+    expect(shotBase(hello, linkFailed(linkFailed(linkStart(linkInit(), URLS, 0), URLS, 1), URLS, 2))).toBeNull();
   });
 });

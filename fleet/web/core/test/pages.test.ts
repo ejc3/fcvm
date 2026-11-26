@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { framesInit, framesReduce, linkFailed, linkInit, linkOpened, linkStart, NO_IMAGE, parseFrameMsg, tileKey, type FramesState, type LinkState, type TileImage } from "../pages-frames.ts";
+import { framesInit, framesReduce, linkFailed, linkHeard, linkInit, linkOpened, linkStart, NO_IMAGE, parseFrameMsg, tileKey, type FramesState, type LinkState, type TileImage } from "../pages-frames.ts";
 import {
   curveLines,
   FILLED_PERCENT,
@@ -101,7 +101,8 @@ const fleetWith = (r: Renders | null, over: Partial<FleetState> = {}) => fleet(2
 
 function openLink(): LinkState {
   const urls = { v6: "wss://renders-h1.example.test/frames", v4: "wss://renders-h1-v4.example.test/frames" };
-  return linkOpened(linkStart(linkInit(), urls, T0 - 5000), T0 - 4000);
+  // open, and it has delivered news
+  return linkHeard(linkOpened(linkStart(linkInit(), urls, T0 - 5000), T0 - 4000), T0 - 3999);
 }
 
 function framesWith(...msgs: object[]): FramesState {

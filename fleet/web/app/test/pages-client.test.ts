@@ -100,8 +100,10 @@ const SHA = (c: string) => c.repeat(64);
 const hello = { type: "hello", v: 1, pages: [{ id: "example.com", url: "https://example.com/" }], sides: ["fcvm", "kitesurf"], shot: "/shot/{side}/{page}/{sha256}.jpg" };
 const renderMsg = (over: Record<string, unknown>) => JSON.stringify({ type: "render", side: "fcvm", page: "example.com", seq: 1, at: 1, ms: 100, ok: true, sha256: SHA("a"), bytes: 1, level: 1, skipped: 0, ...over });
 
+const statsMsg = (at: number) => JSON.stringify({ type: "stats", at, report: { at } });
+
 /** A host that upgrades and lets the test send; returns the open sockets. */
-async function host(): Promise<{ port: number; sockets: import("ws").WebSocket[]; upgrades: () => number }> {
+async function host(sayHello = true): Promise<{ port: number; sockets: import("ws").WebSocket[]; upgrades: () => number }> {
   const wss = new WebSocketServer({ noServer: true });
   const sockets: import("ws").WebSocket[] = [];
   let n = 0;
@@ -109,7 +111,7 @@ async function host(): Promise<{ port: number; sockets: import("ws").WebSocket[]
     n++;
     wss.handleUpgrade(req, socket, head, (ws) => {
       sockets.push(ws);
-      ws.send(JSON.stringify(hello));
+      if (sayHello) ws.send(JSON.stringify(hello));
     });
   });
   return { port, sockets, upgrades: () => n };
@@ -259,4 +261,88 @@ describe("review fixes: the client", () => {
     expect(client.getState().link.phase).toBe("none");
   });
 
+
+  it("F2: a host that sends a newer report every second keeps one socket open past LINK_SILENT_MS", async () => {
+    const h = await host();
+    client = new PagesClient();
+    client.update(renders(h.port));
+    await until(() => h.sockets.length === 1);
+    for (let i = 1; i <= 7; i++) {
+      h.sockets[0]!.send(statsMsg(1000 * i));
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+    expect(h.upgrades()).toBe(1);
+    expect(client.getState().link.phase).toBe("open");
+  }, 20_000);
+
+  it("F5: with no render after the first, a fetch that never settles is followed by a second fetch of the same hash after the deadline", async () => {
+    (globalThis as { Image?: unknown }).Image = FakeImage;
+    const h = await host();
+    client = new PagesClient();
+    client.setWant(500, 0);
+    client.update(renders(h.port));
+    await until(() => h.sockets.length === 1 && client!.getState().link.phase === "open");
+    // keep the socket alive with reports; no other render
+    const keep = setInterval(() => h.sockets[0]!.readyState === 1 && h.sockets[0]!.send(statsMsg(Date.now())), 1000);
+    try {
+      h.sockets[0]!.send(renderMsg({ seq: 1, sha256: SHA("a") }));
+      await until(() => FakeImage.made.length === 1);
+      await until(() => FakeImage.made.length === 2, IMAGE_FETCH_DEADLINE_MS + 2000);
+      expect(FakeImage.made[1]!.src).toContain(SHA("a"));
+    } finally {
+      clearInterval(keep);
+    }
+  }, 20_000);
+
+  it("F7: a given-up image's download is cancelled: src cleared at its deadline and at stop()", async () => {
+    (globalThis as { Image?: unknown }).Image = FakeImage;
+    const h = await host();
+    client = new PagesClient();
+    client.setWant(500, 0);
+    client.update(renders(h.port));
+    await until(() => h.sockets.length === 1 && client!.getState().link.phase === "open");
+    const keep = setInterval(() => h.sockets[0]!.readyState === 1 && h.sockets[0]!.send(statsMsg(Date.now())), 1000);
+    try {
+      h.sockets[0]!.send(renderMsg({ seq: 1, sha256: SHA("a") }));
+      await until(() => FakeImage.made.length === 1);
+      expect(FakeImage.made[0]!.src).toContain(SHA("a"));
+      await until(() => FakeImage.made.length === 2, IMAGE_FETCH_DEADLINE_MS + 2000);
+      expect(FakeImage.made[0]!.src).toBe("");
+      client.stop();
+      expect(FakeImage.made[1]!.src).toBe("");
+    } finally {
+      clearInterval(keep);
+    }
+  }, 20_000);
+
+  it("F6: no fetch before the host's hello; the render sent again with it starts the fetch", async () => {
+    (globalThis as { Image?: unknown }).Image = FakeImage;
+    const h = await host(false);
+    client = new PagesClient();
+    client.setWant(500, 0);
+    client.update(renders(h.port));
+    await until(() => h.sockets.length === 1);
+    h.sockets[0]!.send(renderMsg({ seq: 1, sha256: SHA("a") }));
+    await new Promise((r) => setTimeout(r, 200));
+    expect(FakeImage.made.length).toBe(0);
+    h.sockets[0]!.send(JSON.stringify(hello));
+    h.sockets[0]!.send(renderMsg({ seq: 1, sha256: SHA("a") }));
+    await until(() => FakeImage.made.length === 1);
+  });
+
+  it("F6: new names mid-attempt: the old attempt is closed and the new names are tried at once", async () => {
+    const held: Duplex[] = [];
+    const stuckPort = await listen((socket) => held.push(socket));
+    const stuckServer = server!;
+    server = null;
+    const h = await host();
+    client = new PagesClient();
+    client.update(renders(stuckPort));
+    await until(() => held.length === 1);
+    client.update(renders(h.port));
+    await until(() => client!.getState().link.phase === "open");
+    expect(client.opens.map((o) => o.url)).toEqual([`ws://127.0.0.1:${stuckPort}/frames?n=v6`, `ws://127.0.0.1:${h.port}/frames?n=v6`]);
+    for (const x of held) x.destroy();
+    await new Promise<void>((r) => stuckServer.close(() => r()));
+  });
 });
