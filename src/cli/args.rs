@@ -1186,6 +1186,11 @@ pub struct FleetRendersBenchArgs {
     /// --frames-tls-file (`tls.json`, the renderers' file)
     #[arg(long = "frames-tls-listen", requires = "frames_tls_file")]
     pub frames_tls_listen: Vec<String>,
+    /// Serve the frame socket with TLS on this address behind the host's IPv4 front: only this
+    /// host's own connections, each beginning with a PROXY protocol v2 header naming its viewer
+    /// (repeatable)
+    #[arg(long = "frames-proxied-listen", requires = "frames_tls_file")]
+    pub frames_proxied_listen: Vec<String>,
     #[arg(long)]
     pub frames_tls_file: Option<std::path::PathBuf>,
     /// Wait at this stage until the module is ended: the host checks' option
@@ -1228,6 +1233,9 @@ pub struct FleetRendersFramesArgs {
     /// Serve with TLS on this address (repeatable)
     #[arg(long = "tls-listen", requires = "tls_file")]
     pub tls_listen: Vec<String>,
+    /// Serve with TLS on this address behind the IPv4 front (repeatable)
+    #[arg(long = "proxied-listen", requires = "tls_file")]
+    pub proxied_listen: Vec<String>,
     /// The certificate file (`tls.json`), read again every 2 s
     #[arg(long)]
     pub tls_file: Option<std::path::PathBuf>,

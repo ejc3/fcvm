@@ -43,6 +43,33 @@ pub const AGENT_BOUNDS: Bounds = Bounds {
     failed_clone_logs: 50,
 };
 
+/// The memory limit (`memory.max`, no swap) of the agent's own cgroup, the unit's
+/// `DelegateSubgroup`, on a renders host that serves viewers: the agent process (its IPv4
+/// front among it) and the module's reaper, never the module's cgroups beside it. What the
+/// front can hold:
+///
+/// - [`super::sni::MAX_RENDERS_RELAYED`] (2048) relays to the frame socket, each with two sockets of
+///   fixed buffers, 2 x (128 + 16 + 16 + 128) KiB as the kernel doubles what is set, two
+///   16 KiB relay buffers, and a ClientHello buffer of up to 32 KiB: 640 KiB, 1280 MiB in all;
+/// - the rest of its [`super::sni::MAX_CONNECTIONS`] (6144) in their ClientHello, each with the
+///   kernel's default receive buffer (the middle value of `net.ipv4.tcp_rmem`, 128 KiB, which
+///   does not grow while the front reads only the hello) and the hello's 32 KiB: 960 MiB.
+///
+/// That is 2240 MiB. The agent's own working set is not measured yet: 256 MiB is assumed for
+/// the agent process and the reaper (`renders_agent_check.py` records the cgroup's
+/// `memory.peak` on a host). 3072 MiB leaves 576 MiB over the sum. Hosts that run GPU places
+/// (`fleet/ami/host`) set no limit.
+pub const AGENT_MEMORY_MAX: u64 = 3072 << 20;
+
+/// Turn the memory controller on for the unit's children and give the agent's own cgroup
+/// [`AGENT_MEMORY_MAX`]. Returns that cgroup.
+pub fn limit_agent_memory(unit: &crate::fleet::cpuset::Unit) -> anyhow::Result<PathBuf> {
+    unit.enable("memory").map_err(anyhow::Error::msg)?;
+    let dir = unit.dir().join(unit.own());
+    crate::fleet::renders::feed::limit_memory(&dir, AGENT_MEMORY_MAX)?;
+    Ok(dir)
+}
+
 /// Have the module serve its frame socket with TLS (`tls_file`, the renderers' certificate),
 /// and say where in the hello: on port 443 of `ipv6` (the host's address in its prefix), and on
 /// `v4_port` of `publish_ip`, whose public address is `ipv4`. The hello carries `ipv4` and
@@ -64,14 +91,14 @@ pub fn serve_frames(
     }
     if let Some(port) = v4_port {
         module
-            .frames_tls_listen
+            .frames_proxied_listen
             .push(format!("{}:{port}", super::bracket(publish_ip)));
         if let Some(ip) = ipv4 {
             host.ipv4 = Some(ip);
             host.v4_port = Some(port);
         }
     }
-    if !module.frames_tls_listen.is_empty() {
+    if !module.frames_tls_listen.is_empty() || !module.frames_proxied_listen.is_empty() {
         module.frames_tls_file = Some(tls_file);
     }
 }
@@ -256,6 +283,48 @@ pub async fn run(
 
 #[cfg(test)]
 mod tests {
+    /// The agent's own cgroup gets the stated limit and no swap, on a renders host that serves
+    /// viewers only; the limit covers what the front can hold and the assumed working set.
+    #[test]
+    fn the_agents_own_cgroup_is_limited_on_a_renders_host_that_serves_viewers() {
+        use crate::fleet::agent::sni;
+        use crate::fleet::cpuset::{tests::tree, tests::OWN, Unit};
+        let root = tree("cpuset cpu memory\n", "0-95\n", &[]);
+        let leaf = root.path().join(OWN);
+        std::fs::write(leaf.join("memory.max"), "max").unwrap();
+        std::fs::write(leaf.join("memory.swap.max"), "max").unwrap();
+        let unit = Unit::open(root.path(), std::path::Path::new(OWN), &|_| true).unwrap();
+        assert_eq!(limit_agent_memory(&unit).unwrap(), leaf);
+        assert_eq!(
+            std::fs::read_to_string(leaf.join("memory.max")).unwrap(),
+            (3072u64 << 20).to_string()
+        );
+        assert_eq!(
+            std::fs::read_to_string(leaf.join("memory.swap.max")).unwrap(),
+            "0"
+        );
+        assert!(
+            std::fs::read_to_string(unit.dir().join("cgroup.subtree_control"))
+                .unwrap()
+                .contains("+memory")
+        );
+        // the arithmetic of the doc comment, from the constants
+        let (v, p) = (sni::RENDERS_VIEWER_BUFFERS, sni::RENDERS_PLACE_BUFFERS);
+        let relay = 2 * (v.0 + v.1 + p.0 + p.1) + 2 * sni::RELAY_BUFFER + (32 << 10);
+        assert_eq!(relay, 640 << 10);
+        let hello = (128 << 10) + (32 << 10);
+        let front = sni::MAX_RENDERS_RELAYED * relay
+            + (sni::MAX_CONNECTIONS - sni::MAX_RENDERS_RELAYED) * hello;
+        assert_eq!(front, 2240 << 20);
+        assert!(AGENT_MEMORY_MAX as usize >= front + (256 << 20) + (512 << 20));
+        // set only where the agent runs pages mode with a certificate
+        let agent = include_str!("mod.rs");
+        let at = agent.find("renders::limit_agent_memory(&unit)").unwrap();
+        let guard = &agent[..at];
+        assert!(guard[guard.rfind("if ").unwrap()..].starts_with("if args.renders && tls_on {"));
+        assert_eq!(agent.matches("limit_agent_memory").count(), 1);
+    }
+
     use super::*;
     use fleet_core::renders::{OrderOverlay, RendersPage};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -671,10 +740,9 @@ mod tests {
             Some(20217),
             Some("192.0.2.10".into()),
         );
-        assert_eq!(
-            module.frames_tls_listen,
-            ["[2001:db8:1:2:3::1]:443", "0.0.0.0:20217"]
-        );
+        assert_eq!(module.frames_tls_listen, ["[2001:db8:1:2:3::1]:443"]);
+        // the IPv4 port is the front's: its connections carry PROXY headers
+        assert_eq!(module.frames_proxied_listen, ["0.0.0.0:20217"]);
         assert_eq!(module.frames_tls_file, Some("/run/x/tls.json".into()));
         assert!(crate::fleet::renders::serves_frames(&module));
         assert_eq!(h.ipv6.as_deref(), Some("2001:db8:1:2:3::1"));
@@ -694,7 +762,8 @@ mod tests {
             Some(20217),
             None,
         );
-        assert_eq!(module.frames_tls_listen, ["0.0.0.0:20217"]);
+        assert_eq!(module.frames_proxied_listen, ["0.0.0.0:20217"]);
+        assert!(module.frames_tls_listen.is_empty());
         assert_eq!((h.ipv6, h.ipv4, h.v4_port), (None, None, None));
         // no address at all: no frame socket
         let mut module = crate::fleet::renders::agent_args(&argv).unwrap();

@@ -1924,7 +1924,7 @@ async fn start(
         let group = harness
             .child("frames", &cpus_harness)
             .map_err(anyhow::Error::msg)?;
-        feed::limit_memory(group.dir())?;
+        feed::limit_memory(group.dir(), feed::MEMORY_MAX)?;
         Some(group)
     } else {
         None
@@ -2362,7 +2362,9 @@ impl Drop for AbortOnDrop {
 
 /// Whether the module serves the frame socket.
 pub fn serves_frames(args: &FleetRendersBenchArgs) -> bool {
-    !args.frames_listen.is_empty() || !args.frames_tls_listen.is_empty()
+    !args.frames_listen.is_empty()
+        || !args.frames_tls_listen.is_empty()
+        || !args.frames_proxied_listen.is_empty()
 }
 
 /// `fcvm fleet renders-frames`' options for the module run with `args`.
@@ -2374,6 +2376,10 @@ fn frames_args(args: &FleetRendersBenchArgs, store: &Path) -> Vec<String> {
     }
     for addr in &args.frames_tls_listen {
         out.push("--tls-listen".into());
+        out.push(addr.clone());
+    }
+    for addr in &args.frames_proxied_listen {
+        out.push("--proxied-listen".into());
         out.push(addr.clone());
     }
     if let Some(file) = &args.frames_tls_file {
@@ -2963,6 +2969,40 @@ mod tests {
         .chain(extra)
         .map(|s| s.to_string())
         .collect()
+    }
+
+    /// The frame process gets each listener under its kind: plain, TLS, and TLS behind the
+    /// IPv4 front, which it serves as the front's (`wire::serve`'s `proxied`).
+    #[test]
+    fn the_frame_process_gets_each_listener_under_its_kind() {
+        let args = agent_args(&agent_argv(&[
+            "--frames-listen=127.0.0.1:28790",
+            "--frames-tls-listen=[2001:db8::1]:443",
+            "--frames-proxied-listen=0.0.0.0:20217",
+            "--frames-tls-file=/run/x/tls.json",
+        ]))
+        .unwrap();
+        assert!(serves_frames(&args));
+        let argv = frames_args(&args, Path::new("/run/x/shots"));
+        #[derive(clap::Parser)]
+        #[command(no_binary_name = true)]
+        struct Argv {
+            #[command(flatten)]
+            args: crate::cli::FleetRendersFramesArgs,
+        }
+        use clap::Parser as _;
+        let got = Argv::try_parse_from(&argv).unwrap().args;
+        assert_eq!(got.listen, ["127.0.0.1:28790"]);
+        assert_eq!(got.tls_listen, ["[2001:db8::1]:443"]);
+        assert_eq!(got.proxied_listen, ["0.0.0.0:20217"]);
+        assert_eq!(got.tls_file, Some("/run/x/tls.json".into()));
+        // a proxied listener alone is a frame socket too
+        let only = agent_args(&agent_argv(&[
+            "--frames-proxied-listen=0.0.0.0:20217",
+            "--frames-tls-file=/run/x/tls.json",
+        ]))
+        .unwrap();
+        assert!(serves_frames(&only));
     }
 
     /// Under the agent the module takes renders-bench's options, and refuses the benchmark's

@@ -35,6 +35,19 @@ to --out; the exit status is 1 when any fails.
                    the flood at least --bound-rate-ratio (0.97) of the rate before (its
                    report.json; the row records the measured ratio). A quarter of the flood
                    reads one image fast and then pipelines 200 requests it never reads
+  frames-bound-front  with --frames-bound and --front (renders_bench.sh FRONT=1): the IPv4
+                   path, through the agent's IPv4 front on --front with the frame socket's
+                   launch name --front-name and its certificate --front-ca. From 40 loopback
+                   sources, 72 connections each (past the front's 64 a source and the frame
+                   socket's 2048 in all), every one reads one image as fast as it comes, then
+                   pipelines 200 requests and reads nothing. Held past the write deadline: the
+                   agent's own cgroup's memory.peak under its memory.max and no OOM kill, the
+                   front's connections (its sockets on --front and to --front-place) back to
+                   their count before the flood while the flood's sockets are still open, the
+                   frames cgroup within its limit with the same process, a viewer connected
+                   through the front before the flood still sent renders and able to fetch
+                   images, and the module's rate as in frames-bound. Both frames-bound rows
+                   record the agent's cgroup's memory.peak
   stop             `run: false` while rendering: nothing is left (the census, with the
                    module's cgroups), the agent is up and answers a further order, and
                    `run: true` renders again
@@ -58,6 +71,7 @@ import os
 import queue
 import signal
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -131,14 +145,41 @@ class Refused(Exception):
         self.status, self.body = status, body
 
 
+class Front:
+    """The IPv4 front at `addr`, and the frame socket's launch name and certificate behind it:
+    connections over TLS with that name. With no `ca`, plain connections to `addr` (the tests'
+    stand-in)."""
+
+    def __init__(self, addr, name="", ca=""):
+        self.addr, self.name = addr, name
+        self.context = ssl.create_default_context(cafile=ca) if ca else None
+
+    def connect(self, source=None, timeout=10.0):
+        host, port = split_addr(self.addr)
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        if source:
+            s.bind((source, 0))
+        s.settimeout(timeout)
+        s.connect((host, port))
+        return self.context.wrap_socket(s, server_hostname=self.name) if self.context else s
+
+    @property
+    def host(self):
+        return self.name if self.context else self.addr
+
+
 class Ws:
     """A WebSocket client of the frame socket, enough for the check: text frames in, masked
-    text frames out, no extensions."""
+    text frames out, no extensions. Through `front` (a Front) when given."""
 
-    def __init__(self, addr, path="/frames", timeout=10.0, source=None):
-        host, port = split_addr(addr)
-        self.sock = socket.create_connection((host, port), timeout,
-                                             source_address=(source, 0) if source else None)
+    def __init__(self, addr, path="/frames", timeout=10.0, source=None, front=None):
+        if front is not None:
+            self.sock = front.connect(source, timeout)
+            addr = front.host
+        else:
+            host, port = split_addr(addr)
+            self.sock = socket.create_connection((host, port), timeout,
+                                                 source_address=(source, 0) if source else None)
         key = base64.b64encode(os.urandom(16)).decode()
         self.sock.sendall((f"GET {path} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\n"
                            f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
@@ -416,7 +457,8 @@ def report_rate(report):
 
 
 def read_response(s):
-    """One HTTP response from `s`, read whole as fast as it comes (its body by Content-Length)."""
+    """One HTTP response from `s`, read whole as fast as it comes (its body by Content-Length):
+    its status and body."""
     head = b""
     while b"\r\n\r\n" not in head:
         chunk = s.recv(65536)
@@ -434,6 +476,7 @@ def read_response(s):
         if not chunk:
             break
         body += chunk
+    return int(head.split(b" ", 2)[1]), body[:length]
 
 
 def flood(addr, sources, per_source, image_path, pipelined=200):
@@ -539,6 +582,7 @@ def frames_bound_case(addr, frames_cgroup, out_dir, hold_s=25.0, sources=40, per
     viewer.close()
     peak = cgroup_value(frames_cgroup, "memory.peak") or peak_sampled
     oom = cgroup_value(frames_cgroup, "memory.events", "oom_kill")
+    agent_peak = cgroup_value(agent_cgroup_of(frames_cgroup), "memory.peak")
     pids_after = read_procs(frames_cgroup)
     # a report written after the flood, over the window that held it
     time.sleep(settle_s)
@@ -551,7 +595,161 @@ def frames_bound_case(addr, frames_cgroup, out_dir, hold_s=25.0, sources=40, per
     return {"ok": not problems, "problems": problems, "held": len(held), "refused": refused,
             "memory_peak": peak, "memory_max": limit, "renders": renders, "fetched": fetched,
             "failed_fetches": failed_fetches, "rate": [rate_before, rate_after], "rate_ratio": ratio,
+            "rate_ratio_pass": rate_ratio, "agent_memory_peak": agent_peak}
+
+
+def agent_cgroup_of(frames_cgroup):
+    """The agent's own cgroup (the unit's DelegateSubgroup, `agent`) beside the module's."""
+    return os.path.join(os.path.dirname(os.path.dirname(frames_cgroup)), "agent")
+
+
+# /proc/net/tcp states that hold a socket open: established, SYN received, FIN-WAIT-1 (data still
+# queued), close-wait, last-ack, closing. TIME-WAIT and FIN-WAIT-2 hold no buffer.
+LIVE_TCP_STATES = {"01", "03", "04", "08", "09", "0B"}
+
+
+def tcp_addr(hex_addr):
+    """`0100007F:01BB` in /proc/net/tcp as ("127.0.0.1", 443)."""
+    ip, port = hex_addr.split(":")
+    return socket.inet_ntoa(struct.pack("<I", int(ip, 16))), int(port, 16)
+
+
+def front_sockets(front, place, table="/proc/net/tcp"):
+    """The front's open sockets: those on `front` (its viewers') and those to `place` (its side
+    of each relay to the frame socket), both "ADDR:PORT"."""
+    front, place = split_addr(front), split_addr(place)
+    count = 0
+    with open(table) as handle:
+        next(handle)
+        for line in handle:
+            fields = line.split()
+            local, remote, state = tcp_addr(fields[1]), tcp_addr(fields[2]), fields[3]
+            if state in LIVE_TCP_STATES and (local == front or remote == place):
+                count += 1
+    return count
+
+
+def front_flood(front, sources, per_source, image_path, pipelined=200):
+    """From each of `sources`, `per_source` connections through `front`, each reading one image
+    as fast as it comes and then pipelining `pipelined` image requests whose answers it never
+    reads (its receive buffer then cut to 4 KiB). Returns the sockets and how many were refused."""
+    held, refused = [], 0
+    request = f"GET {image_path} HTTP/1.1\r\nHost: {front.host}\r\n\r\n".encode()
+    for source in sources:
+        for _ in range(per_source):
+            try:
+                s = front.connect(source, timeout=5)
+                s.sendall(request)
+                status, _ = read_response(s)
+                if status != 200:
+                    raise ConnectionError(f"status {status}")
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                s.sendall(request * pipelined)
+                held.append(s)
+            except (OSError, ValueError, IndexError):
+                refused += 1
+    return held, refused
+
+
+def frames_bound_front_case(front, place, frames_cgroup, out_dir, hold_s=25.0, sources=40, per_source=72,
+                            settle_s=6.0, drain_s=35.0, rate_ratio=BOUND_RATE_RATIO):
+    """The frames-bound case through the IPv4 front (frames-bound-front)."""
+    problems = []
+    fds = raise_descriptors()
+    if fds < sources * per_source + 256:
+        return {"ok": False, "problems": [f"this process may open {fds} files, the flood needs more"]}
+    agent_cg = agent_cgroup_of(frames_cgroup)
+    agent_limit = cgroup_value(agent_cg, "memory.max")
+    limit = cgroup_value(frames_cgroup, "memory.max")
+    pids = read_procs(frames_cgroup)
+    restarts = last_sample(os.path.join(out_dir, "samples.jsonl")).get("frames_restarts")
+    rate_before, _ = report_rate(os.path.join(out_dir, "report.json"))
+    if agent_limit is None:
+        problems.append("the agent's own cgroup has no memory.max")
+    viewer = Ws(None, source="127.0.0.250", front=front)
+    hello = viewer.recv(30)
+    image = None
+    until = time.monotonic() + 60
+    while image is None and time.monotonic() < until:
+        msg = viewer.recv(5)
+        if msg and msg.get("type") == "render" and msg.get("ok"):
+            image = shot_path(hello, msg)
+    if image is None:
+        viewer.close()
+        return {"ok": False, "problems": problems + ["no render with an image before the flood"]}
+    keep = front.connect("127.0.0.251")
+    before = front_sockets(front.addr, place)
+    held, refused = front_flood(front, [f"127.0.1.{n}" for n in range(1, sources + 1)], per_source, image)
+    renders, fetched, failed_fetches = 0, 0, 0
+    started = time.monotonic()
+    next_fetch = started
+    while (left := hold_s - (time.monotonic() - started)) > 0:
+        msg = viewer.recv(min(left, 1.0))
+        if msg and msg.get("type") == "render":
+            renders += 1
+            if msg.get("ok"):
+                image = shot_path(hello, msg)
+        if time.monotonic() >= next_fetch:
+            next_fetch = time.monotonic() + 3
+            try:
+                keep.sendall(f"GET {image} HTTP/1.1\r\nHost: {front.host}\r\n\r\n".encode())
+                status, body = read_response(keep)
+                fetched += int(status == 200 and jpeg_size(body) is not None)
+                failed_fetches += int(status not in (200, 404))
+            except (OSError, ValueError, IndexError):
+                failed_fetches += 1
+                keep.close()
+                keep = front.connect("127.0.0.251")
+    # the relays the flood stalled end at the write deadline; the flood's sockets stay open
+    until = time.monotonic() + drain_s
+    while (after := front_sockets(front.addr, place)) > before and time.monotonic() < until:
+        time.sleep(1)
+    drained_s = round(time.monotonic() - started, 1)
+    agent_peak = cgroup_value(agent_cg, "memory.peak")
+    agent_oom = cgroup_value(agent_cg, "memory.events", "oom_kill")
+    peak = cgroup_value(frames_cgroup, "memory.peak")
+    oom = cgroup_value(frames_cgroup, "memory.events", "oom_kill")
+    for s in held:
+        s.close()
+    keep.close()
+    viewer.close()
+    pids_after = read_procs(frames_cgroup)
+    time.sleep(settle_s)
+    rate_after, _ = report_rate(os.path.join(out_dir, "report.json"))
+    restarts_after = last_sample(os.path.join(out_dir, "samples.jsonl")).get("frames_restarts")
+    problems += front_problems(agent_limit, agent_peak, agent_oom, (before, after))
+    problems += bound_problems(limit=limit, peak=peak, oom=oom, pids=(pids, pids_after),
+                               restarts=(restarts, restarts_after), renders=renders, fetched=fetched,
+                               rates=(rate_before, rate_after), ratio=rate_ratio)
+    ratio = round(rate_after / rate_before, 4) if rate_before and rate_after is not None else None
+    return {"ok": not problems, "problems": problems, "held": len(held), "refused": refused,
+            "agent_memory_peak": agent_peak, "agent_memory_max": agent_limit,
+            "front_sockets": [before, after], "drained_s": drained_s, "tcp_rmem": tcp_rmem(),
+            "memory_peak": peak, "memory_max": limit, "renders": renders, "fetched": fetched,
+            "failed_fetches": failed_fetches, "rate": [rate_before, rate_after], "rate_ratio": ratio,
             "rate_ratio_pass": rate_ratio}
+
+
+def tcp_rmem():
+    """net.ipv4.tcp_rmem, whose middle value the agent's memory limit counts on."""
+    try:
+        with open("/proc/sys/net/ipv4/tcp_rmem") as handle:
+            return [int(v) for v in handle.read().split()]
+    except OSError:
+        return None
+
+
+def front_problems(limit, peak, oom, sockets):
+    """What the front arm's measurements of the agent and its front say is wrong."""
+    problems = []
+    if limit is None or peak is None or peak >= limit:
+        problems.append(f"the agent's memory peak {peak} reached its memory.max {limit}")
+    if oom is None or oom:
+        problems.append(f"{oom} OOM kills in the agent's cgroup")
+    before, after = sockets
+    if after > before:
+        problems.append(f"the front holds {after} sockets after the write deadline, {before} before the flood")
+    return problems
 
 
 def bound_problems(limit, peak, oom, pids, restarts, renders, fetched, rates, ratio=BOUND_RATE_RATIO):
@@ -809,6 +1007,11 @@ class Check:
                     rows.append(self.run_case("frames-bound", lambda: frames_bound_case(
                         self.opts.frames, frames_cgroup, os.path.dirname(self.opts.teardown),
                         rate_ratio=self.opts.bound_rate_ratio)))
+                    if self.opts.front:
+                        front = Front(self.opts.front, self.opts.front_name, self.opts.front_ca)
+                        rows.append(self.run_case("frames-bound-front", lambda: frames_bound_front_case(
+                            front, self.opts.front_place, frames_cgroup, os.path.dirname(self.opts.teardown),
+                            rate_ratio=self.opts.bound_rate_ratio)))
 
             def stop():
                 pid = census_of.stage_now(self.opts.status).get("pid")
@@ -909,6 +1112,12 @@ def parse(argv=None):
                    help="the frames-bound case's least ratio of the rate after the flood to the rate before")
     p.add_argument("--frames-bound", action="store_true",
                    help="with --frames: run the frames-bound case (a minute of flood from loopback)")
+    p.add_argument("--front", default="", metavar="ADDR:PORT",
+                   help="with --frames-bound: the agent's IPv4 front; run the frames-bound-front case")
+    p.add_argument("--front-place", default="", metavar="ADDR:PORT",
+                   help="the frame socket's listener behind the front (the module's proxied listener)")
+    p.add_argument("--front-name", default="", help="the frame socket's launch name, for the front")
+    p.add_argument("--front-ca", default="", help="the certificate the front's place presents")
     p.add_argument("--state-dir", default="")
     p.add_argument("--vm-dir", default="")
     p.add_argument("--data-dir", default="")
@@ -923,6 +1132,8 @@ def parse(argv=None):
     opts.command = opts.command[1:] if opts.command[:1] == ["--"] else opts.command
     if not opts.command:
         p.error("no command to start the agent")
+    if opts.front and not (opts.front_place and opts.front_name and opts.front_ca and opts.frames_bound):
+        p.error("--front needs --front-place, --front-name, --front-ca and --frames-bound")
     unknown = set(opts.cases.split(",")) - {"running", "held", "kill"}
     if unknown:
         p.error(f"no case {', '.join(sorted(unknown))}")

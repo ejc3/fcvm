@@ -38,6 +38,14 @@
 #   FRAMES       where the module serves its frame socket without TLS. agent-check: default
 #                127.0.0.1:28790, empty for no frames case; run and start: none unless set
 #   FRAMES_BOUND agent-check: 1 runs the frames-bound case too
+#   FRONT        agent-check, with FRAMES_BOUND=1: 1 puts the agent's IPv4 front in the path and
+#                runs frames-bound-front too. As on the renders image: the front on 443 of the
+#                host's private IPv4 address (FRONT_IP, default the source address of its route
+#                to the internet), the frame socket behind it on --tls-publish-base 20200 + 17,
+#                the public address from the metadata service (--public-ipv4-from-imds, so an
+#                EC2 host with one), and a certificate made for the check (openssl) for
+#                *.agent-check.test, which the check trusts. Port 443 needs the image's
+#                net.ipv4.ip_unprivileged_port_start=0
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -86,6 +94,14 @@ module_args() {
     [ -z "${FRAMES:-}" ] || printf '%s\0' --frames-listen "$FRAMES"
 }
 
+# The front's ports (fleet/published-ports.json: gpu_host_ipv4's sni_port, and its base plus the
+# renders offset for the frame socket behind it) and the frame socket's launch name for the
+# agent's --host.
+FRONT_PORT=443
+FRONT_BASE=20200
+FRONT_PLACE_PORT=20217
+FRONT_NAME=renders-renders-agent-check-abcdefgh-v4.agent-check.test
+
 # The agent, with harmless values for its own required options: a host name, a renderer
 # image and a first port that no slot uses (it finds no GPU under a missing sysfs root).
 agent_args() {
@@ -94,6 +110,22 @@ agent_args() {
     local o
     while IFS= read -r -d '' o; do printf '%s\0' "--renders-arg=$o"; done < <(module_opts)
     [ -z "${FRAMES-127.0.0.1:28790}" ] || printf '%s\0' "--renders-arg=--frames-listen=${FRAMES-127.0.0.1:28790}"
+    if [ "${FRONT:-0}" = 1 ]; then
+        printf '%s\0' --tls-file "$OUT.front/tls.json" --tls-dir "$OUT.front/tls" \
+            --tls-publish-base "$FRONT_BASE" --publish-ip "$FRONT_IP" --public-ipv4-from-imds
+    fi
+}
+
+# The check's certificate (cert.pem, which it trusts) and the agent's tls.json, in $OUT.front.
+front_files() {
+    local dir="$OUT.front"
+    mkdir -p "$dir/tls"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \
+        -subj "/CN=agent-check.test" -addext "subjectAltName=DNS:*.agent-check.test" \
+        -keyout "$dir/key.pem" -out "$dir/cert.pem" 2>/dev/null
+    python3 -c 'import json, sys; print(json.dumps({"cert": open(sys.argv[1]).read(), "key": open(sys.argv[2]).read()}))' \
+        "$dir/cert.pem" "$dir/key.pem" > "$dir/tls.json"
+    chmod 600 "$dir/key.pem" "$dir/tls.json"
 }
 
 # The unit's properties, for the benchmark command and the agent alike.
@@ -140,6 +172,10 @@ case "$mode" in
         ;;
     agent-check)
         stages="${1:-start,cgroups,replays,serve-starting,serve,engines-starting,engines,workers,running,running:TERM}"
+        if [ "${FRONT:-0}" = 1 ] && [ -z "${FRONT_IP:-}" ]; then
+            FRONT_IP=$(ip -4 -o route get 192.0.2.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+            [ -n "$FRONT_IP" ] || { echo "BLOCKED: no private IPv4 address for the front (FRONT_IP)" >&2; exit 2; }
+        fi
         count=() props=() agent=()
         while IFS= read -r -d '' a; do count+=("$a"); done < <(census_args)
         while IFS= read -r -d '' a; do props+=("$a"); done < <(unit_props)
@@ -150,6 +186,13 @@ case "$mode" in
         [ -z "${FRAMES-127.0.0.1:28790}" ] || frames=(--frames "${FRAMES-127.0.0.1:28790}" --viewport "${VIEWPORT:-1280x720}")
         [ "${FRAMES_BOUND:-0}" != 1 ] || frames+=(--frames-bound)
         mkdir -p "$(dirname "$OUT")"
+        if [ "${FRONT:-0}" = 1 ]; then
+            [ "${FRAMES_BOUND:-0}" = 1 ] || { echo "FRONT=1 needs FRAMES_BOUND=1" >&2; exit 2; }
+            command -v openssl >/dev/null 2>&1 || { echo "BLOCKED: 'openssl' missing" >&2; exit 2; }
+            front_files
+            frames+=(--front "$FRONT_IP:$FRONT_PORT" --front-place "$FRONT_IP:$FRONT_PLACE_PORT"
+                     --front-name "$FRONT_NAME" --front-ca "$OUT.front/cert.pem")
+        fi
         python3 "$HERE/renders_agent_check.py" "${count[@]}" "${engines[@]}" "${frames[@]}" \
             --pages "$(printf '%s' "$URLS" | tr ',' '\n' | grep -c .)" --stages "$stages" \
             --hold-stages "${HOLD_STAGES:-replays,serve,engines-starting}" --cases "${CASES:-running,held,kill}" \

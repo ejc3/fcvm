@@ -271,15 +271,18 @@ impl Frames {
             .with_state(self.clone())
     }
 
-    /// Serve on `listener` (with TLS when `tls` is given) until the task is dropped.
+    /// Serve on `listener` (with TLS when `tls` is given) until the task is dropped; a
+    /// `proxied` listener is the IPv4 front's ([`wire::serve`]).
     pub async fn serve(
         self: &Arc<Self>,
         listener: tokio::net::TcpListener,
         tls: Option<Arc<crate::fleet::aggregate::tls::CertFile>>,
+        proxied: bool,
     ) {
         wire::serve(
             listener,
             tls,
+            proxied,
             self.admission.clone(),
             self.router(),
             self.limits.deadlines,
@@ -600,8 +603,9 @@ pub async fn run<R: AsyncBufRead + Unpin>(
         bail!("the feed's first line is not the roster: {first}");
     };
     let frames = Frames::new(pages, args.store.clone(), LIMITS);
-    let certs = match (&args.tls_file, args.tls_listen.is_empty()) {
-        (Some(file), false) => {
+    let tls_listeners = !args.tls_listen.is_empty() || !args.proxied_listen.is_empty();
+    let certs = match (&args.tls_file, tls_listeners) {
+        (Some(file), true) => {
             let certs = load_certificate(file)?;
             tokio::spawn(
                 certs
@@ -610,29 +614,30 @@ pub async fn run<R: AsyncBufRead + Unpin>(
             );
             Some(certs)
         }
-        (None, false) => bail!("--tls-listen needs --tls-file"),
+        (None, true) => bail!("--tls-listen and --proxied-listen need --tls-file"),
         _ => None,
     };
     let mut listeners = Vec::new();
-    for (addr, tls) in args
+    for (addr, tls, proxied) in args
         .listen
         .iter()
-        .map(|a| (a, None))
-        .chain(args.tls_listen.iter().map(|a| (a, certs.clone())))
+        .map(|a| (a, None, false))
+        .chain(args.tls_listen.iter().map(|a| (a, certs.clone(), false)))
+        .chain(args.proxied_listen.iter().map(|a| (a, certs.clone(), true)))
     {
         let l = tokio::net::TcpListener::bind(addr)
             .await
             .with_context(|| format!("listening on {addr}"))?;
-        listeners.push((l, tls));
+        listeners.push((l, tls, proxied));
     }
     let addrs: Vec<SocketAddr> = listeners
         .iter()
-        .map(|(l, _)| l.local_addr())
+        .map(|(l, _, _)| l.local_addr())
         .collect::<std::io::Result<_>>()?;
     let mut serving = tokio::task::JoinSet::new();
-    for (l, tls) in listeners {
+    for (l, tls, proxied) in listeners {
         let frames = frames.clone();
-        serving.spawn(async move { frames.serve(l, tls).await });
+        serving.spawn(async move { frames.serve(l, tls, proxied).await });
     }
     ready(&addrs);
     loop {
@@ -730,7 +735,16 @@ pub(crate) mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let frames = frames.clone();
-        tokio::spawn(async move { frames.serve(listener, None).await });
+        tokio::spawn(async move { frames.serve(listener, None, false).await });
+        addr
+    }
+
+    /// The same on a listener the IPv4 front relays to (no TLS, for the tests).
+    pub async fn serve_proxied(frames: &Arc<Frames>) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let frames = frames.clone();
+        tokio::spawn(async move { frames.serve(listener, None, true).await });
         addr
     }
 
@@ -1121,6 +1135,7 @@ pub(crate) mod tests {
             store: store.path().to_path_buf(),
             listen: vec!["127.0.0.1:0".into()],
             tls_listen: vec![],
+            proxied_listen: vec![],
             tls_file: None,
         };
         let (mut to, from) = tokio::io::duplex(1 << 16);
@@ -1163,6 +1178,7 @@ pub(crate) mod tests {
             store: store.path().to_path_buf(),
             listen: vec![],
             tls_listen: vec![],
+            proxied_listen: vec![],
             tls_file: None,
         };
         let input =
@@ -1190,6 +1206,7 @@ pub(crate) mod tests {
             store: dir.path().join("shots"),
             listen: vec![],
             tls_listen: vec!["127.0.0.1:0".into()],
+            proxied_listen: vec![],
             tls_file: Some(file),
         };
         let (mut to, from) = tokio::io::duplex(1 << 16);

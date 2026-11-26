@@ -158,9 +158,10 @@ impl Spec {
 /// again.
 pub const MEMORY_MAX: u64 = 1280 << 20;
 
-/// Write [`MEMORY_MAX`] to the cgroup at `dir`, and no swap where the cgroup has the file.
-pub fn limit_memory(dir: &std::path::Path) -> Result<()> {
-    std::fs::write(dir.join("memory.max"), MEMORY_MAX.to_string())
+/// Write `bytes` to the cgroup at `dir`'s `memory.max`, and no swap where the cgroup has the
+/// file.
+pub fn limit_memory(dir: &std::path::Path, bytes: u64) -> Result<()> {
+    std::fs::write(dir.join("memory.max"), bytes.to_string())
         .with_context(|| format!("writing {}/memory.max", dir.display()))?;
     let swap = dir.join("memory.swap.max");
     if swap.exists() {
@@ -212,10 +213,21 @@ where
     }
 }
 
-/// Start the frame process and feed it.
+/// Clears the serving flag when dropped: when [`run_once`] returns, and when it is aborted or
+/// panics.
+struct ServingUntilDropped<'a>(&'a AtomicBool);
+
+impl Drop for ServingUntilDropped<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
 /// Start the frame process and feed it. `serving` is true from when it says it serves (a
-/// `renders frames serving on` line on its standard output) until it exits.
+/// `renders frames serving on` line on its standard output) until it exits, or until this
+/// future ends however it ends.
 async fn run_once(spec: &Spec, cell: &Cell, serving: &AtomicBool) -> Result<()> {
+    let _serving = ServingUntilDropped(serving);
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -254,20 +266,32 @@ async fn run_once(spec: &Spec, cell: &Cell, serving: &AtomicBool) -> Result<()> 
             },
         }
     };
-    let fed = feed(cell, &spec.pages, &mut stdin, exited).await;
-    serving.store(false, Ordering::Relaxed);
-    fed
+    feed(cell, &spec.pages, &mut stdin, exited).await
 }
 
 /// What the frame process prints on its standard output once a listener is bound.
 pub const SERVING: &str = "renders frames serving on";
 
-/// The last line of the frame process's log, its standard error.
+/// How much of the end of the frame process's log [`last_line`] reads.
+const LAST_LINE_BYTES: u64 = 4096;
+
+/// The last line of the frame process's log, its standard error, from its last
+/// [`LAST_LINE_BYTES`] (the log grows for as long as the module runs).
 fn last_line(log: &std::path::Path) -> String {
-    std::fs::read_to_string(log)
+    use std::io::{Read, Seek, SeekFrom};
+    let tail = || -> std::io::Result<Vec<u8>> {
+        let mut f = std::fs::File::open(log)?;
+        let len = f.metadata()?.len();
+        f.seek(SeekFrom::Start(len.saturating_sub(LAST_LINE_BYTES)))?;
+        let mut tail = Vec::new();
+        f.take(LAST_LINE_BYTES).read_to_end(&mut tail)?;
+        Ok(tail)
+    };
+    tail()
         .ok()
         .and_then(|t| {
-            t.lines()
+            String::from_utf8_lossy(&t)
+                .lines()
                 .rev()
                 .find(|l| !l.trim().is_empty())
                 .map(str::to_string)
@@ -503,7 +527,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("memory.max"), "max").unwrap();
         std::fs::write(dir.path().join("memory.swap.max"), "max").unwrap();
-        limit_memory(dir.path()).unwrap();
+        limit_memory(dir.path(), MEMORY_MAX).unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.path().join("memory.max")).unwrap(),
             "1342177280"
@@ -514,7 +538,7 @@ mod tests {
         );
         let none = tempfile::tempdir().unwrap();
         std::fs::write(none.path().join("memory.max"), "max").unwrap();
-        limit_memory(none.path()).unwrap();
+        limit_memory(none.path(), MEMORY_MAX).unwrap();
         assert!(!none.path().join("memory.swap.max").exists());
     }
 
@@ -607,5 +631,55 @@ mod tests {
             last_line(&log),
             "listening on [2001:db8::1]:443: address not available"
         );
+    }
+
+    /// The flag is cleared when `run_once` is aborted while the process serves.
+    #[tokio::test]
+    async fn an_aborted_feed_clears_the_serving_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("frames.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nhead -n 1 > /dev/null\necho 'renders frames serving on 127.0.0.1:1'\nexec sleep 30\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let spec = Spec {
+            exe: script,
+            args: vec![],
+            join: None,
+            log: dir.path().join("frames.log"),
+            pages: pages(1),
+        };
+        let serving = Arc::new(AtomicBool::new(false));
+        let task = {
+            let serving = serving.clone();
+            tokio::spawn(async move { run_once(&spec, &Cell::new(2), &serving).await })
+        };
+        let until = Instant::now() + Duration::from_secs(5);
+        while !serving.load(Ordering::Relaxed) {
+            assert!(Instant::now() < until, "never serving");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(
+            !serving.load(Ordering::Relaxed),
+            "serving after the feed was aborted"
+        );
+    }
+
+    /// The warning's line is read from the end of a log of any size: here 1 MiB of bytes that
+    /// are not text before it.
+    #[test]
+    fn the_last_line_is_read_from_the_end_of_a_large_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("frames.log");
+        let mut text = vec![0xffu8; 1 << 20];
+        text.extend_from_slice(b"\nthe frame process's last line\n\n");
+        std::fs::write(&log, &text).unwrap();
+        assert_eq!(last_line(&log), "the frame process's last line");
+        assert_eq!(LAST_LINE_BYTES, 4096);
     }
 }

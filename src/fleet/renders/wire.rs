@@ -321,50 +321,67 @@ pub fn parse_proxy(buf: &[u8]) -> Proxy {
     }
 }
 
-/// Fix a socket's buffers at [`SEND_BUFFER`] and [`RECEIVE_BUFFER`].
-fn fix_buffers(tcp: &TcpStream) {
+/// Set a socket's SO_SNDBUF and SO_RCVBUF to `send` and `receive` bytes (the kernel doubles
+/// each), which also stops the kernel from growing them.
+pub fn set_buffers(fd: std::os::fd::BorrowedFd<'_>, send: usize, receive: usize) -> io::Result<()> {
     use std::os::fd::AsRawFd;
-    for (option, size) in [
-        (libc::SO_SNDBUF, SEND_BUFFER),
-        (libc::SO_RCVBUF, RECEIVE_BUFFER),
-    ] {
-        let size = size as libc::c_int;
-        // SAFETY: an int option of the size given, on a descriptor this connection owns.
-        unsafe {
+    for (option, size) in [(libc::SO_SNDBUF, send), (libc::SO_RCVBUF, receive)] {
+        let size = libc::c_int::try_from(size).map_err(io::Error::other)?;
+        // SAFETY: an int option of the size given, on a descriptor the caller holds open.
+        let r = unsafe {
             libc::setsockopt(
-                tcp.as_raw_fd(),
+                fd.as_raw_fd(),
                 libc::SOL_SOCKET,
                 option,
                 (&size as *const libc::c_int).cast(),
                 std::mem::size_of::<libc::c_int>() as libc::socklen_t,
             )
         };
+        if r != 0 {
+            return Err(io::Error::last_os_error());
+        }
     }
+    Ok(())
 }
 
-/// The connection's PROXY header, read whole when there is one: the source it names (or the
-/// peer), and the bytes read past it, which the connection is served from first. A connection
-/// from the host's own address (the IPv4 front, or a host-local reader) may carry one; a header
-/// from anywhere else, or one that does not parse, is an error.
+/// Fix an accepted socket's buffers at [`SEND_BUFFER`] and [`RECEIVE_BUFFER`].
+fn fix_buffers(tcp: &TcpStream) -> io::Result<()> {
+    use std::os::fd::AsFd;
+    set_buffers(tcp.as_fd(), SEND_BUFFER, RECEIVE_BUFFER)
+}
+
+/// The connection's viewer and the bytes read past any PROXY header, which the connection is
+/// served from first. Behind the IPv4 front (`proxied`) every connection begins with a header
+/// naming its viewer; on any other listener none does. A connection that breaks that rule, or
+/// whose header does not parse, is an error.
 async fn proxy_source(
     tcp: &mut TcpStream,
     peer: SocketAddr,
-    from_host: bool,
+    proxied: bool,
 ) -> io::Result<(SocketAddr, Vec<u8>)> {
     use tokio::io::AsyncReadExt;
     let mut buf = Vec::with_capacity(64);
     loop {
         match parse_proxy(&buf) {
+            Proxy::None if proxied => {
+                return Err(io::Error::other(
+                    "no PROXY header on the IPv4 front's listener",
+                ))
+            }
             Proxy::None => return Ok((peer, buf)),
             Proxy::Invalid(why) => return Err(io::Error::other(why)),
-            Proxy::Header { len, src } => {
-                if !from_host {
-                    return Err(io::Error::other(
-                        "a PROXY header from a peer other than this host",
-                    ));
-                }
-                return Ok((src.unwrap_or(peer), buf.split_off(len)));
+            Proxy::Header { .. } if !proxied => {
+                return Err(io::Error::other(
+                    "a PROXY header on a listener the IPv4 front does not relay to",
+                ))
             }
+            Proxy::Header { src: None, .. } => {
+                return Err(io::Error::other("a PROXY header that names no viewer"))
+            }
+            Proxy::Header {
+                len,
+                src: Some(src),
+            } => return Ok((src, buf.split_off(len))),
             Proxy::Need(_) => {}
         }
         let mut chunk = [0u8; 64];
@@ -495,10 +512,13 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Wire<T> {
 /// Accept on `listener` for as long as the task runs: admit each connection or close it at
 /// once, then serve `app` on it (with TLS when `tls` is given) under the deadlines above. The
 /// request's extensions carry [`ConnectInfo<Peer>`], the connection's [`Reads`] and its
-/// [`Places`], which an upgraded WebSocket holds for its life.
+/// [`Places`], which an upgraded WebSocket holds for its life. A `proxied` listener is the one
+/// the IPv4 front relays to: it takes connections only from this host's own address, each
+/// beginning with a PROXY header that names its viewer, and admits the viewer by that address.
 pub async fn serve(
     listener: TcpListener,
     tls: Option<Arc<CertFile>>,
+    proxied: bool,
     admission: Arc<Admission>,
     app: Router,
     deadlines: Deadlines,
@@ -513,12 +533,17 @@ pub async fn serve(
                 continue;
             }
         };
-        fix_buffers(&tcp);
-        // A connection from this host's own address (the IPv4 front, which names the viewer in
-        // a PROXY header, or a host-local reader) is admitted by the address it names; any
-        // other by its peer, at once.
-        let from_host = tcp.local_addr().is_ok_and(|l| l.ip() == peer.ip());
-        let admitted = if from_host {
+        if let Err(e) = fix_buffers(&tcp) {
+            tracing::debug!(target: "renders", %peer, error = %e, "frame socket: closed, its buffers could not be fixed");
+            continue; // dropping `tcp` closes it
+        }
+        // Behind the front a connection counts against the total at accept and against its
+        // viewer's caps once the header names the viewer; elsewhere against its peer's at once.
+        let admitted = if proxied {
+            if !tcp.local_addr().is_ok_and(|l| l.ip() == peer.ip()) {
+                tracing::debug!(target: "renders", %peer, "frame socket: closed, the front's listener takes only this host's connections");
+                continue;
+            }
             admission.admit_total()
         } else {
             admission.admit(peer.ip())
@@ -533,9 +558,11 @@ pub async fn serve(
         let (tls, app, admission) = (tls.clone(), app.clone(), admission.clone());
         tokio::spawn(async move {
             let mut tcp = tcp;
-            let (viewer, read) = match tokio::time::timeout(
-                deadlines.handshake,
-                proxy_source(&mut tcp, peer, from_host),
+            // One deadline for the PROXY header and the TLS handshake together.
+            let handshake_by = tokio::time::Instant::now() + deadlines.handshake;
+            let (viewer, read) = match tokio::time::timeout_at(
+                handshake_by,
+                proxy_source(&mut tcp, peer, proxied),
             )
             .await
             {
@@ -546,7 +573,7 @@ pub async fn serve(
                 }
                 Err(_) => return,
             };
-            let places = if from_host {
+            let places = if proxied {
                 match admission.admit_source(viewer.ip(), tokio::time::Instant::now()) {
                     Ok(source) => Arc::new(Places {
                         _total: first._total,
@@ -560,11 +587,12 @@ pub async fn serve(
             } else {
                 Arc::new(first)
             };
-            connection(tcp, read, viewer, tls, app, places, deadlines).await
+            connection(tcp, read, viewer, tls, app, places, deadlines, handshake_by).await
         });
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connection(
     tcp: TcpStream,
     read: Vec<u8>,
@@ -573,6 +601,7 @@ async fn connection(
     app: Router,
     places: Arc<Places>,
     deadlines: Deadlines,
+    handshake_by: tokio::time::Instant,
 ) {
     let mut wire = Wire::new(tcp, deadlines.write);
     wire.prefix = read;
@@ -585,7 +614,7 @@ async fn connection(
         None => http(wire, app, deadlines.header).await,
         Some(certs) => {
             let acceptor = tokio_rustls::TlsAcceptor::from(certs.config());
-            match tokio::time::timeout(deadlines.handshake, acceptor.accept(wire)).await {
+            match tokio::time::timeout_at(handshake_by, acceptor.accept(wire)).await {
                 Ok(Ok(stream)) => http(stream, app, deadlines.header).await,
                 Ok(Err(e)) => {
                     tracing::debug!(target: "renders", %peer, error = %e, "TLS handshake failed")
@@ -619,7 +648,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fleet::renders::frames::tests::{connect, next, pages, render, serve};
+    use crate::fleet::renders::frames::tests::{
+        connect, next, pages, render, serve, serve_proxied,
+    };
     use crate::fleet::renders::frames::{Feed, Frames, Limits, LIMITS};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -980,15 +1011,15 @@ mod tests {
         }
     }
 
-    /// A connection from this host (the front) is counted by the address its PROXY header
-    /// names; one from anywhere else that carries a header is closed.
+    /// On the front's listener a connection is counted by the address its PROXY header names;
+    /// one from anywhere but this host is closed.
     #[tokio::test]
     async fn the_per_source_cap_counts_the_address_a_proxy_header_names() {
         let (frames, _store) = frames(Limits {
             open_per_source: 1,
             ..LIMITS
         });
-        let addr = serve(&frames).await;
+        let addr = serve_proxied(&frames).await;
         let header = |src: &str| proxy_header(src.parse().unwrap(), addr);
         let mut held = tcp_from(addr, "127.0.0.1").await;
         held.write_all(&header("198.51.100.7:40000")).await.unwrap();
@@ -1018,7 +1049,7 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&out)
         );
-        // from an address that is not this host's own: a header is refused
+        // from an address that is not this host's own: refused
         let mut forged = tcp_from(addr, "127.0.0.2").await;
         forged
             .write_all(&header("198.51.100.9:40000"))
@@ -1084,7 +1115,7 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let _c = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
         let (s, _) = l.accept().await.unwrap();
-        fix_buffers(&s);
+        fix_buffers(&s).unwrap();
         let get = |option| {
             let mut v: libc::c_int = 0;
             let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
@@ -1106,8 +1137,105 @@ mod tests {
         let source = include_str!("wire.rs");
         let serve = &source[source.find("pub async fn serve(").unwrap()..];
         assert!(
-            serve.find("fix_buffers(&tcp);").unwrap()
+            serve.find("if let Err(e) = fix_buffers(&tcp) {").unwrap()
                 < serve.find("admission.admit_total()").unwrap()
         );
+        // a setsockopt that fails is an error, and the accept loop closes that connection
+        let (r, _w) = nix::unistd::pipe().unwrap();
+        use std::os::fd::AsFd;
+        assert!(set_buffers(r.as_fd(), SEND_BUFFER, RECEIVE_BUFFER).is_err());
+        let refused = &serve[serve.find("if let Err(e) = fix_buffers(&tcp) {").unwrap()..];
+        assert!(refused[..refused.find('}').unwrap()].contains("continue;"));
+    }
+
+    /// The front's listener takes a connection only from this host and only with a PROXY
+    /// header naming a viewer; any other listener takes none, and counts a connection from this
+    /// host by its own address like any other.
+    #[tokio::test]
+    async fn only_the_fronts_listener_takes_a_proxy_header_and_it_takes_nothing_else() {
+        let (frames, _store) = frames(Limits {
+            open_per_source: 1,
+            ..LIMITS
+        });
+        let get = b"GET /nothing HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        let proxied = serve_proxied(&frames).await;
+        // no header from this host
+        let mut bare = tcp_from(proxied, "127.0.0.1").await;
+        bare.write_all(get).await.unwrap();
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), bare.read_to_end(&mut out)).await;
+        assert!(
+            out.is_empty(),
+            "answered without a header: {}",
+            String::from_utf8_lossy(&out)
+        );
+        // a LOCAL header (no viewer)
+        let mut local = tcp_from(proxied, "127.0.0.1").await;
+        let mut h = proxy_header("198.51.100.7:1".parse().unwrap(), proxied);
+        h[12] = 0x20;
+        local.write_all(&h).await.unwrap();
+        assert!(closed_within(&mut local, Duration::from_secs(2)).await);
+        // the plain listener: a header from this host is refused
+        let plain = serve(&frames).await;
+        let mut with = tcp_from(plain, "127.0.0.1").await;
+        with.write_all(&proxy_header("198.51.100.7:1".parse().unwrap(), plain))
+            .await
+            .unwrap();
+        assert!(closed_within(&mut with, Duration::from_secs(2)).await);
+        // and without one it is served, counted against its own address's cap of 1
+        let mut held = tcp_from(plain, "127.0.0.1").await;
+        held.write_all(b"GET /nothing HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut b = [0u8; 12];
+        held.read_exact(&mut b).await.unwrap();
+        assert_eq!(&b, b"HTTP/1.1 404");
+        let mut second = tcp_from(plain, "127.0.0.1").await;
+        assert!(
+            closed_within(&mut second, Duration::from_secs(2)).await,
+            "a second connection from this host's address past its cap was kept"
+        );
+        drop(held);
+    }
+
+    /// The PROXY header and the TLS handshake share one deadline: a header sent at 0.6 of it
+    /// leaves the handshake the rest.
+    #[tokio::test]
+    async fn the_header_and_the_handshake_share_one_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let ck = rcgen::generate_simple_self_signed(vec!["frames.example.test".into()]).unwrap();
+        let file = dir.path().join("tls.json");
+        std::fs::write(
+            &file,
+            serde_json::json!({"cert": ck.cert.pem(), "key": ck.signing_key.serialize_pem()})
+                .to_string(),
+        )
+        .unwrap();
+        let certs = crate::fleet::renders::frames::load_certificate(&file).unwrap();
+        let (frames, _store) = frames(Limits {
+            deadlines: Deadlines {
+                handshake: Duration::from_secs(1),
+                ..DEADLINES
+            },
+            ..LIMITS
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { frames.serve(listener, Some(certs), true).await });
+        let started = tokio::time::Instant::now();
+        let mut c = tcp_from(addr, "127.0.0.1").await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        c.write_all(&proxy_header("198.51.100.7:1".parse().unwrap(), addr))
+            .await
+            .unwrap();
+        // the ClientHello's first bytes, then nothing
+        c.write_all(&[0x16, 0x03, 0x01]).await.unwrap();
+        assert!(closed_within(&mut c, Duration::from_secs(3)).await);
+        let took = started.elapsed();
+        assert!(
+            took < Duration::from_millis(1400),
+            "closed after {took:?}: the handshake had a deadline of its own"
+        );
+        assert_eq!(DEADLINES.handshake, Duration::from_secs(10));
     }
 }

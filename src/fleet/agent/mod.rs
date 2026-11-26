@@ -471,6 +471,7 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
             frames_probe = module
                 .frames_tls_listen
                 .iter()
+                .chain(&module.frames_proxied_listen)
                 .map(|a| {
                     a.parse::<std::net::SocketAddr>()
                         .with_context(|| format!("the frame socket's listener {a}"))
@@ -484,6 +485,15 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
     } else {
         None
     };
+    // A renders host that serves viewers limits the agent's own cgroup, which holds the IPv4
+    // front's connections (`renders::AGENT_MEMORY_MAX`).
+    if args.renders && tls_on {
+        let unit = crate::fleet::cpuset::Unit::for_this_process()
+            .map_err(anyhow::Error::msg)
+            .context("the renders agent's memory limit needs its delegated unit")?;
+        let cgroup = renders::limit_agent_memory(&unit)?;
+        tracing::info!(cgroup = %cgroup.display(), memory_max = renders::AGENT_MEMORY_MAX, "the agent's own cgroup has its memory limit");
+    }
     let agent = Agent {
         renders,
         ipv4_front,

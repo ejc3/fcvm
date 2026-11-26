@@ -1831,11 +1831,13 @@ HTTP/1.1 connections to one host): 7 connections. A source is an IPv4 address or
 The same limits apply on both paths, to the viewer's own address. Over IPv6 a viewer connects
 straight to the socket. Over IPv4 it connects through the host's IPv4 front, which connects from
 the host's own address and begins each connection with a PROXY protocol v2 header naming the
-viewer; the socket reads a header only on a connection from its own address (any other that
-carries one is closed), counts that connection against the total at accept, and applies the
-per-source limits and the rate to the address the header names once it is read (within the TLS
-handshake's 10 s). The front also relays at most 64 connections from one IPv4 address to the
-socket, as a coarse guard beside its own caps ("The IPv4 front"). Private and link-local sources
+viewer. The socket serves the front on a listener of its own (the agent's `--publish-ip` and the
+`renders` port, `--frames-proxied-listen`): there it closes a connection from any other address,
+one without a header and one whose header names no viewer, counts each connection against the
+total at accept, and applies the per-source limits and the rate to the address the header names
+once it is read. Its other listeners close a connection that begins with a header. The header and
+the TLS handshake share the handshake's 10 s. The front also relays at most 64 connections from
+one IPv4 address to the socket, as a coarse guard, and 2048 in all ("The IPv4 front"). Private and link-local sources
 (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7, fe80::/10, 0/8) are not counted per source;
 loopback is (nothing relays viewers to the socket over it). Image requests count as connections,
 not as WebSockets.
@@ -1846,7 +1848,7 @@ Every phase of a connection has a deadline (`src/fleet/renders/wire.rs`):
 
 | phase | deadline | then |
 |---|---|---|
-| the TLS handshake | 10 s from accept | closed |
+| the PROXY header (behind the front) and the TLS handshake | 10 s from accept, for both together | closed |
 | a request's head, and a kept-alive connection's wait for its next request | 10 s (hyper's header timer; a head is at most 16 KiB) | closed |
 | a write that makes no progress (a response, an image, a WebSocket message) | 20 s | the connection closes |
 | a viewer's message, from its first byte (at most 4 KiB, a frame declaring more is refused at its header) | 10 s | closed |
@@ -1868,6 +1870,22 @@ when none of them wants a CPU. On the renders image the NIC's interrupts and its
 transmit steering are on the harness's CPUs too (`fcvm-fleet-renders-nic.service`, checked queue
 by queue by `host-check.py host`; the image runs no irqbalance), so the softirq work viewers cause
 never runs on a side's CPUs.
+
+Over IPv4 the front's two sockets of each connection are the agent's memory, so the front treats a
+relay to the frame socket apart from every other place's (`src/fleet/agent/sni.rs`): both sockets'
+buffers are fixed, the viewer's as the frame socket's own (SO_SNDBUF 128 KiB, SO_RCVBUF 16 KiB) and
+the socket's side the mirror, a write that makes no progress for 20 s either way ends the relay,
+and so does a viewer that does not take what the relay sent it within 20 s after the frame socket
+closed; such a relay is reset at both ends, so nothing stays queued in the kernel. It relays at
+most 2048 such connections at once. On a renders host that serves viewers the agent's own cgroup
+(the unit's `agent` subgroup, which holds the agent and the module's reaper and none of the
+module's cgroups) has `memory.max` 3072 MiB and no swap: 2048 relays of 2 x (128 + 16 + 16 + 128)
+KiB of socket buffers, 32 KiB of relay buffers and 32 KiB of ClientHello each (1280 MiB), and the
+front's other 6144 connections in their ClientHello, each with the kernel's default receive buffer
+(`net.ipv4.tcp_rmem`'s middle value, 128 KiB) and 32 KiB of hello (960 MiB), with 256 MiB
+assumed for the agent itself, not yet measured: `renders_agent_check.py` records the cgroup's
+`memory.peak`. GPU hosts set no limit on the agent, and their places' relays keep the kernel's
+sockets.
 
 No `Origin` is refused, as at the fleet's other host sockets (the renderers and the aggregator):
 every response the socket's router makes carries `Access-Control-Allow-Origin: *`, the `101` and
@@ -2503,7 +2521,9 @@ is 8 base32 characters), and a place of this host reports `<id>`: a GPU slot or 
 (`slot-<n>`, `phone-<n>`), a Windows sandbox (`win-<n>`), a Minecraft server's view socket
 (`mc-<n>`) or the host's aggregator (`agg-<host>`). Every other connection is closed without a
 byte sent: bytes that are not a ClientHello, a hello with no server name, any other name, a
-hello not complete within 10 s or over 16 KiB, and connections past 8192 at once. Every place
+hello not complete within 10 s or over 16 KiB, and connections past 8192 at once (past 2048 to a
+renders host's frame socket, whose relays alone have fixed buffers and a 20 s deadline on write
+progress: "The frame socket"). Every place
 sees the front's connections come from the host's own address, so the front also counts them
 by source (an IPv4 address; `src/fleet/agent/sni.rs`) and closes, without a byte and before
 it dials the place, a connection whose source already has 32 connections in their

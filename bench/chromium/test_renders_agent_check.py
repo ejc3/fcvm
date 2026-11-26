@@ -300,6 +300,74 @@ class FramesCase(unittest.TestCase):
                               (dict(fetched=0), "no image"), (dict(rates=(10.0, 9.6)), "rate fell")):
             self.assertIn(words, " ".join(check.bound_problems(**{**good, **change})), change)
 
+    def cgroups(self, tmp, agent_max="3221225472", agent_peak="400000000", agent_oom="0"):
+        """The frames cgroup and the agent's own beside the module's, as files."""
+        frames = os.path.join(tmp, "unit", "renders-harness", "frames")
+        agent = os.path.join(tmp, "unit", "agent")
+        os.makedirs(frames)
+        os.makedirs(agent)
+        files = {frames: (("memory.max", "1342177280"), ("memory.current", "1000"), ("memory.peak", "2000"),
+                          ("memory.events", "oom 0\noom_kill 0"), ("cgroup.procs", "4242\n")),
+                 agent: (("memory.max", agent_max), ("memory.peak", agent_peak),
+                         ("memory.events", f"oom 0\noom_kill {agent_oom}"))}
+        for dir, pairs in files.items():
+            for name, text in pairs:
+                with open(os.path.join(dir, name), "w") as handle:
+                    handle.write(text)
+        with open(os.path.join(tmp, "samples.jsonl"), "w") as handle:
+            handle.write(json.dumps({"frames_restarts": 0}) + "\n")
+        with open(os.path.join(tmp, "report.json"), "w") as handle:
+            json.dump({"at": 1, "sides": {"fcvm": {"renders_per_s": 40.0}, "kitesurf": {"renders_per_s": 30.0}}}, handle)
+        return frames
+
+    def test_the_front_arm_runs_its_flood_through_the_front_and_reads_the_agents_cgroup(self):
+        # the stand-in in the front's place, plainly: the arm's connections all go to `front`
+        frames = self.stand_in(per_source=1000)
+        front = check.Front(frames.addr)
+        with tempfile.TemporaryDirectory() as tmp:
+            cg = self.cgroups(tmp)
+            row = check.frames_bound_front_case(front, "127.0.0.1:9", cg, tmp, hold_s=4.0, sources=2,
+                                                per_source=6, settle_s=0, drain_s=2.0)
+        self.assertEqual(row["problems"], [])
+        self.assertEqual(row["held"] + row["refused"], 12)
+        self.assertGreater(row["held"], 0)
+        self.assertEqual((row["agent_memory_peak"], row["agent_memory_max"]), (400000000, 3221225472))
+        self.assertGreater(row["renders"], 0)
+        self.assertGreater(row["fetched"], 0)
+        # the direct arm records the agent's peak too
+        with tempfile.TemporaryDirectory() as tmp:
+            cg = self.cgroups(tmp)
+            row = check.frames_bound_case(frames.addr, cg, tmp, hold_s=2.0, sources=1, per_source=4, settle_s=0)
+        self.assertEqual(row["agent_memory_peak"], 400000000)
+
+    def test_the_front_arms_verdict_names_each_failure(self):
+        self.assertEqual(check.front_problems(100, 50, 0, (3, 3)), [])
+        for args, words in (((100, 100, 0, (3, 3)), "reached its memory.max"),
+                            ((None, 50, 0, (3, 3)), "reached its memory.max"),
+                            ((100, 50, 1, (3, 3)), "OOM"),
+                            ((100, 50, None, (3, 3)), "OOM"),
+                            ((100, 50, 0, (3, 4)), "4 sockets after the write deadline")):
+            self.assertIn(words, " ".join(check.front_problems(*args)), args)
+
+    def test_the_fronts_sockets_are_counted_from_the_tcp_table(self):
+        # 10.0.0.5:443 is the front, 10.0.0.5:20217 the frame socket behind it
+        table = (
+            "  sl  local_address rem_address   st tx_queue rx_queue\n"
+            "   0: 0500000A:01BB 00000000:0000 0A 00000000:00000000\n"  # its listener
+            "   1: 0500000A:01BB 0101007F:9C40 01 00000000:00000000\n"  # a viewer's
+            "   2: 0500000A:01BB 0201007F:9C41 04 00040000:00000000\n"  # reset not yet, data queued
+            "   3: 0500000A:01BB 0301007F:9C42 06 00000000:00000000\n"  # time-wait
+            "   4: 0500000A:01BB 0401007F:9C43 05 00000000:00000000\n"  # fin-wait-2
+            "   5: 0500000A:A1B2 0500000A:4EF9 01 00000000:00000000\n"  # its side of a relay
+            "   6: 0500000A:4EF9 0500000A:A1B2 01 00000000:00000000\n"  # the frame socket's side
+            "   7: 0100007F:6F5E 0101007F:9C44 01 00000000:00000000\n"  # someone else's
+        )
+        with tempfile.NamedTemporaryFile("w", suffix=".tcp") as handle:
+            handle.write(table)
+            handle.flush()
+            self.assertEqual(check.front_sockets("10.0.0.5:443", "10.0.0.5:20217", handle.name), 3)
+        self.assertEqual(check.tcp_addr("0500000A:01BB"), ("10.0.0.5", 443))
+
     def test_the_hello_is_read_as_documented(self):
         hello = {"type": "hello", "v": 1, "pages": self.PAGES, "sides": ["fcvm", "kitesurf"],
                  "shot": "/shot/{side}/{page}/{sha256}.jpg"}
@@ -383,7 +451,7 @@ class Launcher(unittest.TestCase):
         with open(os.path.join(HERE, "renders_bench.sh")) as handle:
             text = handle.read()
         picked = []
-        for name in ("module_opts", "agent_args"):
+        for name in ("module_opts", "agent_args", "front_files"):
             start = text.index(f"\n{name}() {{")
             picked.append(text[start:text.index("\n}\n", start) + 3])
         return "".join(picked)
@@ -412,6 +480,35 @@ class Launcher(unittest.TestCase):
             self.assertIn(flag, own)
         # the frame socket on a plain loopback listener, for the frames case
         self.assertIn("--frames-listen=127.0.0.1:28790", renders)
+        self.assertNotIn("--tls-file", own)
+
+    def test_the_front_is_put_in_the_path_as_on_the_renders_image(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**os.environ, "OUT": f"{tmp}/out", "RUN_DIR": f"{tmp}/run", "STATUS": f"{tmp}/s.json",
+                   "HERE": HERE, "CORPUS": f"{tmp}/corpus", "URLS": "https://a.test/", "TAG": "t",
+                   "FRONT": "1", "FRONT_IP": "10.20.30.40"}
+            with open(os.path.join(HERE, "renders_bench.sh")) as handle:
+                text = handle.read()
+            consts = "".join(line + "\n" for line in text.splitlines() if line.startswith("FRONT_"))
+            script = consts + self.functions() + "\nagent_args\n"
+            out = subprocess.run(["bash", "-c", script], env=env, capture_output=True, check=True).stdout
+        args = out.decode().split("\0")[:-1]
+        own = [a for a in args if not a.startswith("--renders-arg=")]
+        after = lambda flag: own[own.index(flag) + 1]
+        self.assertEqual(after("--tls-file"), f"{tmp}/out.front/tls.json")
+        self.assertEqual(after("--publish-ip"), "10.20.30.40")
+        self.assertIn("--public-ipv4-from-imds", own)
+        # the ports and the name are the declared ones and the agent's
+        with open(os.path.join(HERE, "..", "..", "fleet", "published-ports.json")) as handle:
+            ports = json.load(handle)["gpu_host_ipv4"]
+        offset = [r["offset"] for r in ports["ranges"] if r["mode"] == "renders"][0]
+        consts = dict(line.split("=", 1) for line in consts.splitlines())
+        self.assertEqual(int(consts["FRONT_PORT"]), ports["sni_port"])
+        self.assertEqual(int(after("--tls-publish-base")), ports["base"])
+        self.assertEqual(int(consts["FRONT_PLACE_PORT"]), ports["base"] + offset)
+        self.assertEqual(after("--host"), "renders-agent-check")
+        self.assertTrue(consts["FRONT_NAME"].startswith("renders-renders-agent-check-"))
+        self.assertTrue(consts["FRONT_NAME"].endswith("-v4.agent-check.test"))
 
 
 if __name__ == "__main__":
