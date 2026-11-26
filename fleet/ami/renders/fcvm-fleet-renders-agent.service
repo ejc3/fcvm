@@ -20,8 +20,8 @@
 # build user, as that module did; the user's runtime directory exists from boot (lingering).
 [Unit]
 Description=fcvm fleet agent: pages mode's host module
-Requires=cve-2026-98432-mitigation.service fcvm-fleet-hugepages.service fcvm-fleet-store.service fcvm-fleet-renders-address.service
-After=cve-2026-98432-mitigation.service fcvm-fleet-hugepages.service fcvm-fleet-store.service fcvm-fleet-renders-address.service user@1000.service network-online.target
+Requires=cve-2026-98432-mitigation.service fcvm-fleet-hugepages.service fcvm-fleet-store.service fcvm-fleet-renders-address.service fcvm-fleet-renders-nic.service
+After=cve-2026-98432-mitigation.service fcvm-fleet-hugepages.service fcvm-fleet-store.service fcvm-fleet-renders-address.service fcvm-fleet-renders-nic.service user@1000.service network-online.target
 Wants=network-online.target user@1000.service
 ConditionPathExists=/etc/fcvm-fleet/agent.env
 
@@ -32,6 +32,9 @@ EnvironmentFile=/etc/fcvm-fleet/renders.env
 EnvironmentFile=-/run/fcvm-fleet-renders/address.env
 Environment=HOME=/home/ubuntu XDG_RUNTIME_DIR=/run/user/1000 RUST_LOG=info
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# The user data gives only what names the stack: anything else is the image's, and refused here
+# with a message that says so, before the agent parses its arguments.
+ExecStartPre=/usr/bin/python3 /usr/local/lib/fcvm-fleet/host-check.py user-data $FLEET_AGENT_ARGS
 ExecStart=/usr/local/bin/fcvm fleet agent $FLEET_AGENT_ARGS $RENDERS_AGENT_ARGS $RENDERS_FRAME_ARGS $RENDERS_ADDRESS_ARGS
 RuntimeDirectory=fcvm-fleet-tls
 RuntimeDirectoryMode=0700

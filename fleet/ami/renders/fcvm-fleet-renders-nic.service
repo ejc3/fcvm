@@ -1,0 +1,19 @@
+# The NIC's interrupts and its receive and transmit steering on the harness's CPUs
+# (RENDERS_CPUS_HARNESS, host-check.py nic-pin), as root before the agent: the softirq work
+# viewers of the frame socket cause runs there, never on a side's CPUs, as the frame process
+# itself does (SCHED_IDLE on the harness's CPUs). On every boot, a validation boot included, whose
+# host check (host-check.py host) checks every queue. The image runs no irqbalance (build.sh).
+[Unit]
+Description=fcvm fleet: pages mode's NIC interrupts on the harness's CPUs
+After=network-online.target
+Wants=network-online.target
+Before=fcvm-fleet-renders-agent.service
+ConditionPathExists=/etc/fcvm-fleet/renders.conf
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 /usr/local/lib/fcvm-fleet/host-check.py nic-pin
+
+[Install]
+WantedBy=multi-user.target

@@ -2152,8 +2152,10 @@ class RendersRecipeTests(unittest.TestCase):
         for key in ("Requires", "After"):
             words = " ".join(unit[key]).split()
             for name in ("cve-2026-98432-mitigation.service", "fcvm-fleet-hugepages.service", "fcvm-fleet-store.service",
-                         "fcvm-fleet-renders-address.service"):
+                         "fcvm-fleet-renders-address.service", "fcvm-fleet-renders-nic.service"):
                 self.assertIn(name, words, key)
+        self.assertEqual(unit["ExecStartPre"],
+                         ["/usr/bin/python3 /usr/local/lib/fcvm-fleet/host-check.py user-data $FLEET_AGENT_ARGS"])
         self.assertIn("user@" + conf["RENDERS_UID"] + ".service", " ".join(unit["After"]).split())
 
     def test_the_address_unit_runs_as_root_before_the_agent_on_a_fleet_host_only(self):
@@ -2168,6 +2170,20 @@ class RendersRecipeTests(unittest.TestCase):
             self.assertIn('"$HERE/renders-address.sh"', phases[phase])
             self.assertIn('"$HERE/fcvm-fleet-renders-address.service"', phases[phase])
         self.assertIn("fcvm-fleet-renders-address.service", phases["prep"][phases["prep"].index("systemctl enable "):])
+
+    def test_the_nic_unit_runs_as_root_before_the_agent_on_every_boot(self):
+        unit = unit_settings(RENDERS / "fcvm-fleet-renders-nic.service")
+        self.assertEqual(unit["Type"], ["oneshot"])
+        self.assertEqual(unit["ExecStart"], ["/usr/bin/python3 /usr/local/lib/fcvm-fleet/host-check.py nic-pin"])
+        self.assertNotIn("User", unit)
+        self.assertIn("fcvm-fleet-renders-agent.service", unit["Before"][0].split())
+        self.assertEqual(unit["ConditionPathExists"], ["/etc/fcvm-fleet/renders.conf"])
+        _, phases = renders_phases()
+        for phase in ("prep", "bake"):
+            self.assertIn('"$HERE/fcvm-fleet-renders-nic.service"', phases[phase])
+        prep = phases["prep"]
+        self.assertIn("fcvm-fleet-renders-nic.service", prep[prep.index("systemctl enable "):])
+        self.assertIn("systemctl mask irqbalance.service", prep)
 
     def address_script(self, files, route="default via fe80::1 dev ens5 proto ra metric 1024\n"):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2187,18 +2203,35 @@ class RendersRecipeTests(unittest.TestCase):
             return done, out, log
 
     def test_the_address_unit_puts_the_prefixs_first_address_on_the_host_and_writes_the_agents_words(self):
-        files = {"mac": "0e:00:00:00:00:01", "network/interfaces/macs/0e:00:00:00:00:01/ipv6-prefix": "2001:db8:1:2:3::/80\n",
-                 "local-ipv4": "192.0.2.5"}
+        mac = "0e:00:00:00:00:01"
+        key = f"network/interfaces/macs/{mac}/ipv6-prefix"
+        # a made-up global /80 and a private address
+        files = {"mac": mac, key: "2600:1f00:aaaa:bbbb:cccc::/80\n", "local-ipv4": "10.20.30.40"}
         done, out, log = self.address_script(files)
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(log, "-6 addr replace 2001:db8:1:2:3::1/128 dev ens5 nodad\n")
-        self.assertEqual(out, 'RENDERS_ADDRESS_ARGS="--publish-ip 192.0.2.5 --public-ipv4-from-imds --frames-ipv6 2001:db8:1:2:3::1"\n')
-        # what host-check.py frames reads
-        self.assertEqual(host_check().frames_bind_problems(out, lambda h: None), [])
-        # no prefix, no private address, no default IPv6 route: it fails and writes nothing
-        for broken, route in (({**files, "network/interfaces/macs/0e:00:00:00:00:01/ipv6-prefix": ""}, None),
-                              ({**files, "local-ipv4": ""}, None), (files, "")):
-            with self.subTest(route=route):
+        self.assertEqual(log, "-6 addr replace 2600:1f00:aaaa:bbbb:cccc::1/128 dev ens5 nodad\n")
+        self.assertEqual(out, 'RENDERS_ADDRESS_ARGS="--publish-ip 10.20.30.40 --public-ipv4-from-imds'
+                              ' --frames-ipv6 2600:1f00:aaaa:bbbb:cccc::1"\n')
+        # anything else fails, writes nothing and adds no address
+        hostile = [
+            ({**files, key: ""}, None), ({**files, "local-ipv4": ""}, None), (files, ""),
+            ({**files, "local-ipv4": "10.20.30.40\" --dial x"}, None),
+            ({**files, "local-ipv4": "10.20.30.40\nRENDERS_ADDRESS_ARGS=x"}, None),
+            ({**files, "local-ipv4": "10.20.30.40 x"}, None),
+            ({**files, "local-ipv4": "52.1.2.3"}, None),
+            ({**files, "local-ipv4": "127.0.0.1"}, None),
+            ({**files, key: "10.0.0.0/8"}, None), ({**files, key: "::/0"}, None),
+            ({**files, key: "fe80::/80"}, None), ({**files, key: "2001:db8:1:2:3::/80"}, None),
+            ({**files, key: "2600:1f00:aaaa:bbbb::/64"}, None),
+            ({**files, key: "2600:1f00:aaaa:bbbb:cccc::5/80"}, None),
+            ({**files, key: "2600:1f00:aaaa:bbbb:cccc::/80\"x"}, None),
+            ({**files, "mac": "0e:00:00:00:00:01/../x"}, None), ({**files, "mac": "0e:00 00:00:00:01"}, None),
+            ({**files, "mac": "0e:00:00:00:00:0\""}, None),
+            (files, "default via fe80::1 dev a/b proto ra\n"),
+            (files, "default via fe80::1 dev a\"b proto ra\n"),
+        ]
+        for broken, route in hostile:
+            with self.subTest(files=broken, route=route):
                 done, out, log = self.address_script(broken, *(() if route is None else (route,)))
                 self.assertNotEqual(done.returncode, 0)
                 self.assertIsNone(out)
@@ -2497,16 +2530,51 @@ class RendersHostCheckTests(unittest.TestCase):
         self.assertEqual(options(frame), {"--tls-dir", "--tls-publish-base"})
         self.assertEqual(options(address), {"--publish-ip", "--public-ipv4-from-imds", "--frames-ipv6"})
 
-    def test_the_frame_socket_binds_443_of_both_addresses_as_the_agents_user(self):
-        env = 'RENDERS_ADDRESS_ARGS="--publish-ip 192.0.2.5 --public-ipv4-from-imds --frames-ipv6 2001:db8::1"\n'
-        asked = []
-        self.assertEqual(self.check.frames_bind_problems(env, lambda h: asked.append(h)), [])
-        self.assertEqual(asked, ["192.0.2.5", "2001:db8::1"])
-        refused = self.check.frames_bind_problems(env, lambda h: "Permission denied" if ":" in h else None)
-        self.assertEqual(len(refused), 1)
-        self.assertIn("Permission denied", refused[0])
-        self.assertIn("wrote no address.env", self.check.frames_bind_problems(None, lambda h: None)[0])
-        self.assertIn("is not what", self.check.frames_bind_problems("X=1\n", lambda h: None)[0])
+    def test_the_user_data_gives_only_what_names_the_stack(self):
+        shape = ["--dial", "wss://coord.example.test/agent", "--access-secret", "example/agent-token",
+                 "--tls-secret", "example/tls", "--secret-region", "example-region",
+                 "--spot-notice-url", "http://169.254.169.254", "--store-ready-file", "/var/lib/fcvm-fleet/store-ready"]
+        self.assertEqual(self.check.user_data_problems(shape), [])
+        self.assertEqual(self.check.user_data_problems(["--stdio"]), [], "a validation boot's connection")
+        for gpu_host in (["--publish-ip", "0.0.0.0"], ["--ipv6-prefix-from-imds"], ["--tls-publish-base", "20200"],
+                         ["--public-ipv4-from-imds"], ["--tls-dir=/x"]):
+            with self.subTest(gpu_host=gpu_host):
+                problems = self.check.user_data_problems(shape + gpu_host)
+                self.assertEqual(len(problems), 1)
+                self.assertIn(gpu_host[0].split("=")[0] + " in the user data's agent.env is the image's to give",
+                              problems[0])
+
+    def nic_tree(self, root, affinity="80-95", rps=None):
+        proc, sys_ = Path(root, "proc"), Path(root, "sys")
+        (proc / "net").mkdir(parents=True)
+        (proc / "net/route").write_text("Iface\tDestination\tGateway\nens5\t00000000\t0102A8C0\n")
+        dev = sys_ / "class/net/ens5"
+        (dev / "device/msi_irqs").mkdir(parents=True)
+        for n in (24, 25):
+            (dev / "device/msi_irqs" / str(n)).write_text("msix\n")
+            (proc / "irq" / str(n)).mkdir(parents=True)
+            (proc / "irq" / str(n) / "smp_affinity_list").write_text(affinity + "\n")
+        for q in ("rx-0/rps_cpus", "rx-1/rps_cpus", "tx-0/xps_cpus"):
+            (dev / "queues" / q).parent.mkdir(parents=True, exist_ok=True)
+            (dev / "queues" / q).write_text((rps or "00000000,00000000,00000000") + "\n")
+        return proc, sys_
+
+    def test_the_nic_is_pinned_to_the_harness_and_checked_by_queue(self):
+        conf = self.conf()
+        self.assertEqual(conf["RENDERS_CPUS_HARNESS"], "80-95")
+        self.assertEqual(self.check.cpu_mask(set(range(80, 96))), "ffff0000,00000000,00000000")
+        self.assertEqual(self.check.mask_cpus("ffff0000,00000000,00000000"), set(range(80, 96)))
+        with tempfile.TemporaryDirectory() as root:
+            proc, sys_ = self.nic_tree(root, affinity="0-95")
+            before = self.check.nic_problems(conf, proc, sys_)
+            self.assertIn("ens5 interrupt 24 is not on the harness's CPUs", before)
+            self.assertIn("ens5 rx-0 rps_cpus is not the harness's CPUs", before)
+            self.assertEqual(self.check.pin_nic(conf, proc, sys_), [])
+            self.assertEqual(self.check.nic_problems(conf, proc, sys_), [])
+            self.assertEqual((proc / "irq/25/smp_affinity_list").read_text(), "80-95\n")
+            # one queue moved off the harness is named
+            (sys_ / "class/net/ens5/queues/tx-0/xps_cpus").write_text("00000000,00000000,00000001\n")
+            self.assertEqual(self.check.nic_problems(conf, proc, sys_), ["ens5 tx-0 xps_cpus is not the harness's CPUs"])
 
     def test_the_page_list_is_the_campaigns(self):
         urls = self.check.campaign_urls(HERE.parents[1] / "bench/chromium/corpus_campaign.sh")

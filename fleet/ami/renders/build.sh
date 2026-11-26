@@ -142,12 +142,19 @@ X
   install -m 0644 "$HERE/renders.conf" /etc/fcvm-fleet/renders.conf
   install -m 0755 "$HERE/../host/store.sh" "$HERE/../host/s3-cat.py" "$HERE/hugepages.sh" "$HERE/host-check.py" "$HERE/renders-address.sh" /usr/local/lib/fcvm-fleet/
   install -m 0644 "$HERE/../host/fcvm-fleet-store.service" "$HERE/fcvm-fleet-hugepages.service" \
-    "$HERE/fcvm-fleet-renders-agent.service" "$HERE/fcvm-fleet-renders-address.service" /etc/systemd/system/
+    "$HERE/fcvm-fleet-renders-agent.service" "$HERE/fcvm-fleet-renders-address.service" \
+    "$HERE/fcvm-fleet-renders-nic.service" /etc/systemd/system/
   systemctl daemon-reload
   # The pool at the next boot's start, the store after it, and the agent where a host's boot wrote
   # agent.env.
   systemctl enable fcvm-fleet-hugepages.service fcvm-fleet-store.service fcvm-fleet-renders-agent.service \
-    fcvm-fleet-renders-address.service
+    fcvm-fleet-renders-address.service fcvm-fleet-renders-nic.service
+  # irqbalance would move the NIC's interrupts off the harness's CPUs (fcvm-fleet-renders-nic.service):
+  # the image runs none, whether or not the base image carries it.
+  if systemctl cat irqbalance.service >/dev/null 2>&1; then
+    systemctl disable --now irqbalance.service
+    systemctl mask irqbalance.service
+  fi
   # Units a host does not use (host/build.sh prep's list).
   unused=(podman.service podman.socket podman-auto-update.timer podman-auto-update.service \
     podman-restart.service podman-clean-transient.service udisks2.service ModemManager.service \
@@ -224,7 +231,8 @@ bake)
   install -m 0644 "$HERE/renders.conf" /etc/fcvm-fleet/renders.conf
   install -m 0755 "$HERE/../host/store.sh" "$HERE/../host/s3-cat.py" "$HERE/hugepages.sh" "$HERE/host-check.py" "$HERE/renders-address.sh" /usr/local/lib/fcvm-fleet/
   install -m 0644 "$HERE/../host/fcvm-fleet-store.service" "$HERE/fcvm-fleet-hugepages.service" \
-    "$HERE/fcvm-fleet-renders-agent.service" "$HERE/fcvm-fleet-renders-address.service" /etc/systemd/system/
+    "$HERE/fcvm-fleet-renders-agent.service" "$HERE/fcvm-fleet-renders-address.service" \
+    "$HERE/fcvm-fleet-renders-nic.service" /etc/systemd/system/
   systemctl daemon-reload
   [ -s /etc/fcvm-fleet/renders.env ] || { echo "no /etc/fcvm-fleet/renders.env: run the build phase"; exit 1; }
   [ -s /etc/fcvm-fleet/renders-build.json ] || { echo "no /etc/fcvm-fleet/renders-build.json: run the build phase"; exit 1; }
