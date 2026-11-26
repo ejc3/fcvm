@@ -2608,14 +2608,14 @@ socket (`core/pages-frames.ts`: `hello`, `render`, `stats` from the host; `want`
   tried first after a close. A connection closed before the upgrade with no response (the host's
   IPv4 front does that to a ninth connection from one source) is a failure like any other. So is
   an open socket that closes, or that the page closes after 5 s with no fresh message, before its
-  fresh messages (a report newer than the one kept, a render that is not a repeat) have spanned
+  fresh messages (a report at a time other than the kept one's, a render that is not a repeat) have spanned
   5 s: a host that accepts and says nothing new is tried like one that refuses. Only a socket that
   delivered news for 5 s starts the round over. The page shows a socket as open only once it has
   delivered news; after a failed round every tile says it cannot reach the host, through every
   following attempt, until news arrives. A fetch starts only over an open socket that has said
   hello, and a given-up image's download is cancelled. The whole table is a comment in
   `core/pages-frames.ts` ("The socket's attempts") and `core/test/pages-lifecycles.test.ts` runs
-  each row with the production constants. A report no newer than the one kept (the host sends its
+  each row with the production constants. A report at the kept one's time (the host sends its
   latest to every new connection) does not renew it, so a stalled host's report is not shown as
   live: after 5 s the figures fall back to `/live`'s report with its age.
 - **What the host sends is bounded where it is read.** A render for a side or a page outside the

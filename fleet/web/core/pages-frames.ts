@@ -209,7 +209,7 @@ function isRepeat(prev: TileFrames | undefined, m: RenderFrame): boolean {
 }
 
 /**
- * Whether a message is news from the host: a report newer than the one kept, or a render of a
+ * Whether a message is news from the host: a report at a time other than the kept one's, or a render of a
  * roster tile that is not a repeat. Only news keeps a socket alive and counts toward a stable one.
  */
 export function frameIsFresh(s: FramesState, m: FrameMsg, roster: ReadonlySet<string> | null): boolean {

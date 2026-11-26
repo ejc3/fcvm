@@ -24,6 +24,7 @@ import {
   linkStart,
   MARKS_KEPT,
   NO_IMAGE,
+  frameIsFresh,
   pagesStep,
   parseFrameMsg,
   shotBase,
@@ -352,6 +353,10 @@ describe("closure repairs (F3, F4, F6)", () => {
     const huge = framesReduce(f, stats(Number.MAX_VALUE), 9000, ROSTER);
     expect(framesReduce(huge, stats(2000), 9500, ROSTER).statsAt).toBe(9500);
     expect(framesReduce(f, stats(1000), 9000, ROSTER).statsAt).toBe(f.statsAt);
+    // the same rule decides what keeps a socket alive: the reducer and the link must agree
+    expect(frameIsFresh(f, stats(500), ROSTER)).toBe(true);
+    expect(frameIsFresh(huge, stats(2000), ROSTER)).toBe(true);
+    expect(frameIsFresh(f, stats(1000), ROSTER)).toBe(false);
   });
 
   it("F6: a render with the tile's seq at another time is a new render", () => {
