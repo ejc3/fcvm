@@ -16,9 +16,10 @@
 //! from the id it had.
 //!
 //! A renders host's frame socket is learned from the hello (`renders`, its `ipv4` and
-//! `v4_port`) under `renders-<host>`, and a source is relayed to it at most
-//! [`MAX_RELAYED_PER_SOURCE_FRAMES`] connections at once, the socket's own per-source cap on
-//! connections: it sees every IPv4 viewer come from this host.
+//! `v4_port`) under `renders-<host>`. Its connections start with a PROXY protocol v2 header
+//! naming the viewer, so the socket applies its own per-source limits to the viewer's address;
+//! the front relays at most [`MAX_RELAYED_PER_SOURCE_FRAMES`] connections from one source to it
+//! as a coarse guard.
 //!
 //! A connection is refused (closed without a byte sent) when its first bytes are not a TLS
 //! ClientHello, when the hello names no server, when the name is not a `-v4` launch name, or
@@ -422,7 +423,8 @@ impl Front {
             .relayed
             .take(source, self.limits.relayed_per_source)
             .context("its source has as many connections relayed as it may")?;
-        let cap = if id.starts_with("renders-") {
+        let renders = id.starts_with("renders-");
+        let cap = if renders {
             self.limits.relayed_per_source_frames
         } else {
             self.limits.relayed_per_source_place
@@ -442,6 +444,14 @@ impl Front {
             &place,
             format_args!("SNI proxy, place socket"),
         );
+        // The frame socket sees every IPv4 viewer come from this host: it is told the viewer's
+        // address in a PROXY protocol v2 header and applies its per-source limits to that.
+        if renders {
+            let viewer = client.peer_addr()?;
+            place
+                .write_all(&crate::fleet::renders::wire::proxy_header(viewer, local))
+                .await?;
+        }
         place.write_all(&buf).await?;
         tokio::io::copy_bidirectional(&mut client, &mut place).await?;
         Ok(())
@@ -805,6 +815,56 @@ mod tests {
         (port, accepted)
     }
 
+    /// A frame socket's listener: like [`holding_place`], after the PROXY header the front
+    /// sends first, whose sources it records.
+    async fn proxied_place() -> (
+        u16,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<Mutex<Vec<Option<SocketAddr>>>>,
+    ) {
+        use crate::fleet::renders::wire::{parse_proxy, Proxy};
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sources = Arc::new(Mutex::new(Vec::new()));
+        let (count, seen) = (accepted.clone(), sources.clone());
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        match parse_proxy(&buf) {
+                            Proxy::Header { len, src }
+                                if matches!(parse_hello(&buf[len..]), Hello::Name(_)) =>
+                            {
+                                seen.lock().unwrap().push(src);
+                                break;
+                            }
+                            Proxy::Header { .. } | Proxy::Need(_) => {}
+                            _ => {
+                                seen.lock().unwrap().push(None);
+                                return;
+                            }
+                        }
+                        match s.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    if s.write_all(b"x").await.is_err() {
+                        return;
+                    }
+                    while matches!(s.read(&mut chunk).await, Ok(n) if n > 0) {}
+                });
+            }
+        });
+        (port, accepted, sources)
+    }
+
     /// A connection to `front` from `source` (any loopback address).
     async fn connect_from(front: &Front, source: &str) -> TcpStream {
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
@@ -908,7 +968,7 @@ mod tests {
         let front = Front::bind_limited("127.0.0.1:0".parse().unwrap(), 443, None, LIMITS)
             .await
             .unwrap();
-        let (port, accepted) = holding_place().await;
+        let (port, accepted, sources) = proxied_place().await;
         let hello = |ipv4: Option<&str>| AgentMsg::Hello {
             host: "renders-host-1".into(),
             arch: "aarch64".into(),
@@ -968,6 +1028,19 @@ mod tests {
         assert_eq!(
             accepted.load(std::sync::atomic::Ordering::SeqCst),
             MAX_RELAYED_PER_SOURCE_FRAMES + 1
+        );
+        // each connection to the frame socket began with a PROXY header naming its viewer
+        let seen = sources.lock().unwrap().clone();
+        assert_eq!(seen.len(), MAX_RELAYED_PER_SOURCE_FRAMES + 1);
+        assert_eq!(
+            seen.iter()
+                .filter(|s| s.map(|a| a.ip()) == Some("127.0.0.1".parse().unwrap()))
+                .count(),
+            MAX_RELAYED_PER_SOURCE_FRAMES
+        );
+        assert_eq!(
+            seen.last().unwrap().unwrap().ip(),
+            "127.0.0.2".parse::<std::net::IpAddr>().unwrap()
         );
         drop(held);
         wait_until_nothing_is_held(&front).await;
