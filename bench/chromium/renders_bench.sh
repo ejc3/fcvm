@@ -45,7 +45,7 @@
 #                the public address from the metadata service (--public-ipv4-from-imds, so an
 #                EC2 host with one), and a certificate made for the check (openssl) for
 #                *.agent-check.test, which the check trusts. Port 443 needs the image's
-#                net.ipv4.ip_unprivileged_port_start=0
+#                net.ipv4.ip_unprivileged_port_start=0. CASES then also runs `agent` by default
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -183,6 +183,8 @@ case "$mode" in
         engines=(--engines)
         [ "${MAX_ENGINES:-48}" != 0 ] || engines=()
         frames=()
+        cases="${CASES:-running,held,kill}"
+        [ "${FRONT:-0}" != 1 ] || cases="${CASES:-running,held,kill,agent}"
         [ -z "${FRAMES-127.0.0.1:28790}" ] || frames=(--frames "${FRAMES-127.0.0.1:28790}" --viewport "${VIEWPORT:-1280x720}")
         [ "${FRAMES_BOUND:-0}" != 1 ] || frames+=(--frames-bound)
         mkdir -p "$(dirname "$OUT")"
@@ -195,7 +197,7 @@ case "$mode" in
         fi
         python3 "$HERE/renders_agent_check.py" "${count[@]}" "${engines[@]}" "${frames[@]}" \
             --pages "$(printf '%s' "$URLS" | tr ',' '\n' | grep -c .)" --stages "$stages" \
-            --hold-stages "${HOLD_STAGES:-replays,serve,engines-starting}" --cases "${CASES:-running,held,kill}" \
+            --hold-stages "${HOLD_STAGES:-replays,serve,engines-starting}" --cases "$cases" \
             --after-s "${AFTER_S:-20}" --timeout-s "${STAGE_TIMEOUT_S:-1800}" \
             --log "$OUT.agent-check.log" --out "$OUT.agent-check.json" \
             -- sudo systemd-run "${props[@]}" --pipe "$FCVM" "${agent[@]}"

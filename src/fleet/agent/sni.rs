@@ -92,8 +92,9 @@ pub const RENDERS_PLACE_BUFFERS: (usize, usize) = (
     crate::fleet::renders::wire::RECEIVE_BUFFER,
     crate::fleet::renders::wire::SEND_BUFFER,
 );
-/// How long a renders relay may make no progress writing either way, or draining what it sent
-/// the viewer at its end: the frame socket's own write deadline.
+/// How long a renders relay may make no progress writing either way, and how long it may take
+/// in all to drain what it sent the viewer once the frame socket has closed: the frame socket's
+/// own write deadline.
 pub const RENDERS_WRITE_DEADLINE: Duration = crate::fleet::renders::wire::WRITE_DEADLINE;
 /// A renders relay's buffer for each direction.
 pub const RELAY_BUFFER: usize = 16 * 1024;
@@ -617,11 +618,13 @@ async fn relay_with_progress(
             }
         }
     }
-    // What the viewer has not acknowledged, drained while it makes progress.
+    // What the viewer has not acknowledged, drained while it makes progress and within
+    // `deadline` in all: a viewer that acknowledges a byte at a time is reset at the bound.
     let mut left = unacknowledged(client)?;
-    let mut since = tokio::time::Instant::now();
+    let started = tokio::time::Instant::now();
+    let mut since = started;
     while left > 0 {
-        if since.elapsed() >= deadline {
+        if since.elapsed() >= deadline || started.elapsed() >= deadline {
             return Err(stalled());
         }
         tokio::time::sleep(Duration::from_millis(50).min(deadline)).await;
@@ -1488,6 +1491,60 @@ mod tests {
                 "then_close {then_close}"
             );
         }
+    }
+
+    /// Once the frame socket has closed, the relay drains to its viewer within the deadline in
+    /// all: a viewer that reads slowly but steadily is reset at the bound, not served for as long
+    /// as it keeps reading. The frame socket sends what the front's send buffer and the
+    /// viewer's window hold (300 KiB), so the front's writes never wait; the viewer then reads
+    /// 8 KiB every 60 ms, its window opening about twice a second, within the 1 s deadline,
+    /// while the 256 KiB queued for it take about 2 s.
+    #[tokio::test]
+    async fn a_viewer_that_reads_slowly_is_reset_at_the_drain_bound() {
+        let deadline = Duration::from_secs(1);
+        let front = Front::bind_limited(
+            "127.0.0.1:0".parse().unwrap(),
+            443,
+            None,
+            Limits {
+                renders_write_deadline: deadline,
+                ..LIMITS
+            },
+        )
+        .await
+        .unwrap();
+        let sent = 300 << 10;
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        front.route(RENDERS, l.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut b = [0u8; 4096];
+            let _ = s.read(&mut b).await;
+            let _ = s.write_all(&vec![7u8; sent]).await;
+        });
+        let mut viewer = connect_from(&front, "127.0.0.6").await;
+        viewer
+            .write_all(&client_hello(&format!("{RENDERS}-abcdefgh-v4.fcvm.dev")))
+            .await
+            .unwrap();
+        let mut got = 0;
+        let mut b = vec![0u8; 8192];
+        let ended = loop {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            match tokio::time::timeout(Duration::from_secs(10), viewer.read(&mut b)).await {
+                Ok(Ok(0)) => break Ok(()),
+                Ok(Ok(n)) => got += n,
+                Ok(Err(e)) => break Err(e.kind()),
+                Err(_) => panic!("the viewer read nothing for 10 s"),
+            }
+        };
+        assert_eq!(
+            ended,
+            Err(std::io::ErrorKind::ConnectionReset),
+            "the viewer was sent {got} of {sent} bytes and an end"
+        );
+        assert!(got < sent, "the whole {sent} bytes were drained");
+        wait_until_nothing_is_held(&front).await;
     }
 
     /// The front relays at most its cap of connections to the frame socket in all.

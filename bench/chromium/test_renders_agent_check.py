@@ -104,9 +104,15 @@ class StandInFrames:
     renders of every tile held to each connection's want, the images, and 8 connections at
     most (the source being loopback for all of them)."""
 
-    def __init__(self, pages, size=(1280, 720), per_source=8, missing_first=(), wrong_hash=False):
+    def __init__(self, pages, size=(1280, 720), per_source=8, missing_first=(), wrong_hash=False, hold_s=None,
+                 no_images=False):
         import socketserver
         self.pages = pages
+        # with hold_s, an image connection answers every request it is sent (keep-alive) and is
+        # reset after hold_s seconds, as the frame socket's write deadline resets a stalled one
+        self.hold_s = hold_s
+        # with no_images, every image is gone by the time it is asked for (a 404)
+        self.no_images = no_images
         self.size = size
         self.per_source = per_source
         self.missing_first = set(missing_first)
@@ -139,6 +145,9 @@ class StandInFrames:
             head += chunk
         line = head.split(b"\r\n")[0].decode()
         path = line.split()[1]
+        if path.startswith("/shot/") and self.hold_s is not None:
+            self.hold_images(sock, head)
+            return
         if path.startswith("/shot/"):
             side, page, file = path[len("/shot/"):].split("/")
             sha = file[:-4]
@@ -173,6 +182,35 @@ class StandInFrames:
         finally:
             with self.lock:
                 self.open -= 1
+
+    def hold_images(self, sock, data):
+        def reset():
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        timer = threading.Timer(self.hold_s, reset)
+        timer.start()
+        try:
+            while True:
+                while b"\r\n\r\n" not in data:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        return
+                    data += chunk
+                head, data = data.split(b"\r\n\r\n", 1)
+                sha = head.split(b"\r\n")[0].decode().split()[1].rsplit("/", 1)[1][:-4]
+                body = self.bodies.get(sha)
+                if body is None:
+                    sock.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                    continue
+                sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                             + str(len(body)).encode() + b"\r\n\r\n" + body)
+        except OSError:
+            pass
+        finally:
+            timer.cancel()
 
     def send(self, sock, obj):
         data = json.dumps(obj).encode()
@@ -212,7 +250,8 @@ class StandInFrames:
                         seq = self.seq
                         body = tiny_jpeg(*self.size) + str(seq).encode()
                         sha = hashlib.sha256(body).hexdigest()
-                        self.bodies[sha] = body
+                        if not self.no_images:
+                            self.bodies[sha] = body
                     self.send(sock, {"type": "render", "side": side, "page": page, "seq": seq, "at": 1,
                                      "ms": 300.0, "ok": True, "sha256": sha, "bytes": len(body),
                                      "level": 1, "skipped": 0})
@@ -269,7 +308,7 @@ class FramesCase(unittest.TestCase):
         self.assertEqual(last["image_failures"], 0)
 
     def test_the_flood_is_held_and_judged(self):
-        frames = self.stand_in(per_source=1000)
+        frames = self.stand_in(per_source=1000, hold_s=10.0)
         with tempfile.TemporaryDirectory() as tmp:
             cg = os.path.join(tmp, "frames")
             os.makedirs(cg)
@@ -282,7 +321,8 @@ class FramesCase(unittest.TestCase):
                 handle.write(json.dumps({"frames_restarts": 0}) + "\n")
             with open(os.path.join(tmp, "report.json"), "w") as handle:
                 json.dump({"at": 1, "sides": {"fcvm": {"renders_per_s": 40.0}, "kitesurf": {"renders_per_s": 30.0}}}, handle)
-            row = check.frames_bound_case(frames.addr, cg, tmp, hold_s=4.0, sources=2, per_source=6, settle_s=0)
+            row = check.frames_bound_case(frames.addr, cg, tmp, hold_s=4.0, sources=2, per_source_n=6, settle_s=0,
+                                          floor=8)
         self.assertEqual(row["problems"], [])
         self.assertTrue(row["ok"])
         self.assertEqual(row["held"], 12)
@@ -321,24 +361,110 @@ class FramesCase(unittest.TestCase):
         return frames
 
     def test_the_front_arm_runs_its_flood_through_the_front_and_reads_the_agents_cgroup(self):
-        # the stand-in in the front's place, plainly: the arm's connections all go to `front`
-        frames = self.stand_in(per_source=1000)
+        # the stand-in in the front's place, plainly: the arm's connections all go to `front`; it
+        # holds each image connection 6 s, then resets it, as the deadline would
+        frames = self.stand_in(per_source=1000, hold_s=6.0)
         front = check.Front(frames.addr)
         with tempfile.TemporaryDirectory() as tmp:
             cg = self.cgroups(tmp)
-            row = check.frames_bound_front_case(front, "127.0.0.1:9", cg, tmp, hold_s=4.0, sources=2,
-                                                per_source=6, settle_s=0, drain_s=2.0)
+            row = check.frames_bound_front_case(front, "127.0.0.1:9", cg, tmp, hold_s=3.0, sources=2,
+                                                per_source_n=6, settle_s=0, drain_s=10.0, floor=12)
         self.assertEqual(row["problems"], [])
-        self.assertEqual(row["held"] + row["refused"], 12)
-        self.assertGreater(row["held"], 0)
+        self.assertEqual((row["held"], row["refused"]), (12, 0))
+        self.assertGreaterEqual(row["open"][1] - row["open"][0], 12)
+        self.assertLess(row["built_s"], check.WRITE_DEADLINE_S)
         self.assertEqual((row["agent_memory_peak"], row["agent_memory_max"]), (400000000, 3221225472))
         self.assertGreater(row["renders"], 0)
         self.assertGreater(row["fetched"], 0)
         # the direct arm records the agent's peak too
         with tempfile.TemporaryDirectory() as tmp:
             cg = self.cgroups(tmp)
-            row = check.frames_bound_case(frames.addr, cg, tmp, hold_s=2.0, sources=1, per_source=4, settle_s=0)
+            row = check.frames_bound_case(frames.addr, cg, tmp, hold_s=2.0, sources=1, per_source_n=4, settle_s=0,
+                                          floor=1)
         self.assertEqual(row["agent_memory_peak"], 400000000)
+
+    def test_an_empty_flood_fails_either_arm(self):
+        frames = self.stand_in(per_source=1000, hold_s=6.0, no_images=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            cg = self.cgroups(tmp)
+            row = check.frames_bound_front_case(check.Front(frames.addr), "127.0.0.1:9", cg, tmp, hold_s=1.0,
+                                                sources=2, per_source_n=6, settle_s=0, drain_s=1.0, floor=12)
+        self.assertFalse(row["ok"])
+        self.assertEqual(row["held"], 0)
+        self.assertIn("held 0 connections, under its floor of 12 (12 refused)", " ".join(row["problems"]))
+        # the direct arm on a socket that holds nothing open
+        frames = self.stand_in(per_source=1000)
+        with tempfile.TemporaryDirectory() as tmp:
+            cg = self.cgroups(tmp)
+            row = check.frames_bound_case(frames.addr, cg, tmp, hold_s=1.0, sources=2, per_source_n=6, settle_s=0,
+                                          floor=12)
+        self.assertFalse(row["ok"])
+        self.assertIn("by less than its floor of 12", " ".join(row["problems"]))
+
+    def test_a_flood_that_did_not_fill_its_caps_fails(self):
+        good = dict(held=2046, refused=834, floor=2046, before=2, most=2048, built_s=4.0)
+        self.assertEqual(check.flood_problems(**good), [])
+        for change, words in ((dict(held=0, refused=2880, most=2), "held 0 connections, under its floor of 2046 (2880 refused)"),
+                              (dict(held=1500, refused=1380), "held 1500 connections, under its floor"),
+                              (dict(most=2), "rose from 2 to at most 2"),
+                              (dict(most=1000), "by less than its floor of 2046"),
+                              (dict(built_s=20.0), "took 20.0 s to build, past the 20 s write deadline")):
+            self.assertIn(words, " ".join(check.flood_problems(**{**good, **change})), change)
+
+    def test_the_floors_are_the_caps_they_fill(self):
+        root = os.path.join(HERE, "..", "..")
+        def const(path, name):
+            with open(os.path.join(root, path)) as handle:
+                text = handle.read()
+            return text[text.index(f"pub const {name}"):].split("=", 1)[1].split(";", 1)[0].strip()
+        self.assertEqual(int(const("src/fleet/renders/wire.rs", "MAX_OPEN:")), check.FRAMES_MAX_OPEN)
+        self.assertEqual(const("src/fleet/agent/sni.rs", "MAX_RENDERS_RELAYED:"),
+                         "crate::fleet::renders::wire::MAX_OPEN")
+        self.assertEqual(check.FRONT_MAX_RENDERS_RELAYED, check.FRAMES_MAX_OPEN)
+        self.assertEqual(const("src/fleet/renders/wire.rs", "WRITE_DEADLINE:"), "Duration::from_secs(20)")
+        self.assertEqual((check.DIRECT_FLOOR, check.FRONT_FLOOR), (2006, 2046))
+        self.assertEqual(const("src/fleet/agent/renders.rs", "AGENT_MEMORY_MAX:"), "3072 << 20")
+        self.assertEqual(check.AGENT_MEMORY_MAX, 3072 << 20)
+        # the default floods can reach them: 40 sources of 64 past each floor
+        self.assertGreaterEqual(40 * 64, check.FRONT_FLOOR)
+
+    def test_an_image_gone_between_two_reads_is_asked_for_again_by_its_latest_path(self):
+        # the tile has moved on from a.jpg by the time it is asked for
+        client, server = socket.socketpair()
+        current = ["/shot/fcvm/x/a.jpg"]
+
+        def latest():
+            return current[0]
+
+        asked = []
+
+        def serve():
+            data = b""
+            for _ in range(2):
+                while b"\r\n\r\n" not in data:
+                    data += server.recv(4096)
+                head, data = data.split(b"\r\n\r\n", 1)
+                path = head.split()[1].decode()
+                asked.append(path)
+                if path.endswith("a.jpg"):
+                    current[0] = "/shot/fcvm/x/b.jpg"
+                    server.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                else:
+                    server.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    return
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        self.assertEqual(check.get_image(client, "x", latest), 200)
+        t.join(5)
+        self.assertEqual(asked, ["/shot/fcvm/x/a.jpg", "/shot/fcvm/x/b.jpg"])
+        client.close()
+        server.close()
+
+    def test_the_restarted_agent_must_have_its_limit(self):
+        self.assertEqual(check.restart_problems(3072 << 20), [])
+        self.assertIn("memory.max None", " ".join(check.restart_problems(None)))
+        self.assertIn("memory.max 1342177280", " ".join(check.restart_problems(1342177280)))
 
     def test_the_front_arms_verdict_names_each_failure(self):
         self.assertEqual(check.front_problems(100, 50, 0, (3, 3)), [])

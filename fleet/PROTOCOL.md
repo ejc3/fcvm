@@ -1875,17 +1875,20 @@ Over IPv4 the front's two sockets of each connection are the agent's memory, so 
 relay to the frame socket apart from every other place's (`src/fleet/agent/sni.rs`): both sockets'
 buffers are fixed, the viewer's as the frame socket's own (SO_SNDBUF 128 KiB, SO_RCVBUF 16 KiB) and
 the socket's side the mirror, a write that makes no progress for 20 s either way ends the relay,
-and so does a viewer that does not take what the relay sent it within 20 s after the frame socket
-closed; such a relay is reset at both ends, so nothing stays queued in the kernel. It relays at
+and so does a viewer that has not taken all the relay sent it 20 s after the frame socket closed,
+however steadily it reads; such a relay is reset at both ends, so nothing stays queued in the kernel. It relays at
 most 2048 such connections at once. On a renders host that serves viewers the agent's own cgroup
 (the unit's `agent` subgroup, which holds the agent and the module's reaper and none of the
-module's cgroups) has `memory.max` 3072 MiB and no swap: 2048 relays of 2 x (128 + 16 + 16 + 128)
-KiB of socket buffers, 32 KiB of relay buffers and 32 KiB of ClientHello each (1280 MiB), and the
-front's other 6144 connections in their ClientHello, each with the kernel's default receive buffer
-(`net.ipv4.tcp_rmem`'s middle value, 128 KiB) and 32 KiB of hello (960 MiB), with 256 MiB
-assumed for the agent itself, not yet measured: `renders_agent_check.py` records the cgroup's
-`memory.peak`. GPU hosts set no limit on the agent, and their places' relays keep the kernel's
-sockets.
+module's cgroups) has `memory.max` 3072 MiB and no swap. It counts 2048 relays, each with
+2 x (128 + 16 + 16 + 128) KiB of socket buffers, 32 KiB of relay buffers, 32 KiB of ClientHello and
+up to 128 KiB the viewer sent past its hello before the buffers were fixed (the kernel's default
+receive buffer, `net.ipv4.tcp_rmem`'s middle value; the place is known only once the hello is
+read): 1536 MiB. It counts the front's other 6144 connections in their ClientHello, each with
+that default receive buffer and 32 KiB of hello: 960 MiB. With 256 MiB assumed for the agent
+itself, not yet measured (`renders_agent_check.py` records the cgroup's `memory.peak`), that is
+2752 MiB, 320 MiB under the limit. Such an agent refuses to start with anything else for its front
+to relay (GPU slots, phones, Windows sandboxes, Minecraft servers, an aggregator). GPU hosts set no
+limit on the agent, and their places' relays keep the kernel's sockets.
 
 No `Origin` is refused, as at the fleet's other host sockets (the renderers and the aggregator):
 every response the socket's router makes carries `Access-Control-Allow-Origin: *`, the `101` and

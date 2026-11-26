@@ -18,6 +18,7 @@
 
 use crate::cli::FleetRendersBenchArgs;
 use crate::fleet::renders::{Bounds, Signals};
+use anyhow::Context as _;
 use fleet_core::protocol::AgentMsg;
 use fleet_core::renders::{RendersHost, RendersOrder, RendersReport};
 use fleet_core::renders_search::SearchParams;
@@ -50,24 +51,66 @@ pub const AGENT_BOUNDS: Bounds = Bounds {
 ///
 /// - [`super::sni::MAX_RENDERS_RELAYED`] (2048) relays to the frame socket, each with two sockets of
 ///   fixed buffers, 2 x (128 + 16 + 16 + 128) KiB as the kernel doubles what is set, two
-///   16 KiB relay buffers, and a ClientHello buffer of up to 32 KiB: 640 KiB, 1280 MiB in all;
+///   16 KiB relay buffers, a ClientHello buffer of up to 32 KiB, and what the viewer sent past
+///   its hello before the buffers were fixed (the name is known only once the hello is read),
+///   up to the kernel's default receive buffer, 128 KiB: 768 KiB, 1536 MiB in all;
 /// - the rest of its [`super::sni::MAX_CONNECTIONS`] (6144) in their ClientHello, each with the
 ///   kernel's default receive buffer (the middle value of `net.ipv4.tcp_rmem`, 128 KiB, which
 ///   does not grow while the front reads only the hello) and the hello's 32 KiB: 960 MiB.
 ///
-/// That is 2240 MiB. The agent's own working set is not measured yet: 256 MiB is assumed for
+/// That is 2496 MiB. The agent's own working set is not measured yet: 256 MiB is assumed for
 /// the agent process and the reaper (`renders_agent_check.py` records the cgroup's
-/// `memory.peak` on a host). 3072 MiB leaves 576 MiB over the sum. Hosts that run GPU places
-/// (`fleet/ami/host`) set no limit.
+/// `memory.peak` on a host). 3072 MiB leaves 320 MiB over the sum. It holds because such an
+/// agent relays nothing but the frame socket ([`relays_only_the_frame_socket`]). Hosts that run
+/// GPU places (`fleet/ami/host`) set no limit.
 pub const AGENT_MEMORY_MAX: u64 = 3072 << 20;
 
 /// Turn the memory controller on for the unit's children and give the agent's own cgroup
-/// [`AGENT_MEMORY_MAX`]. Returns that cgroup.
+/// [`AGENT_MEMORY_MAX`]. Returns that cgroup. An error names the cgroup, this process's uid and
+/// the OS error.
 pub fn limit_agent_memory(unit: &crate::fleet::cpuset::Unit) -> anyhow::Result<PathBuf> {
-    unit.enable("memory").map_err(anyhow::Error::msg)?;
     let dir = unit.dir().join(unit.own());
-    crate::fleet::renders::feed::limit_memory(&dir, AGENT_MEMORY_MAX)?;
+    let uid = nix::unistd::geteuid();
+    unit.enable("memory").map_err(|e| {
+        anyhow::anyhow!(
+            "limiting the agent's memory in {} as uid {uid}: {e}",
+            dir.display()
+        )
+    })?;
+    crate::fleet::renders::feed::limit_memory(&dir, AGENT_MEMORY_MAX).with_context(|| {
+        format!(
+            "limiting the agent's memory in {} as uid {uid} (an agent subgroup left from a stop that did not finish may belong to another user)",
+            dir.display()
+        )
+    })?;
     Ok(dir)
+}
+
+/// What a renders agent that serves viewers may run beside the module: nothing its IPv4 front
+/// would relay to, since [`AGENT_MEMORY_MAX`] counts only the frame socket's relays.
+pub fn relays_only_the_frame_socket(
+    gpu_slots: usize,
+    phones: usize,
+    windows: bool,
+    minecraft: bool,
+    aggregator: bool,
+) -> anyhow::Result<()> {
+    let others: Vec<&str> = [
+        (gpu_slots > 0, "GPU slots"),
+        (phones > 0, "phones"),
+        (windows, "Windows sandboxes"),
+        (minecraft, "Minecraft servers"),
+        (aggregator, "an aggregator"),
+    ]
+    .into_iter()
+    .filter_map(|(on, what)| on.then_some(what))
+    .collect();
+    anyhow::ensure!(
+        others.is_empty(),
+        "--renders with a certificate runs only pages mode, whose agent's memory limit counts only the frame socket's relays; this agent was also given {}",
+        others.join(", ")
+    );
+    Ok(())
 }
 
 /// Have the module serve its frame socket with TLS (`tls_file`, the renderers' certificate),
@@ -310,19 +353,62 @@ mod tests {
         );
         // the arithmetic of the doc comment, from the constants
         let (v, p) = (sni::RENDERS_VIEWER_BUFFERS, sni::RENDERS_PLACE_BUFFERS);
-        let relay = 2 * (v.0 + v.1 + p.0 + p.1) + 2 * sni::RELAY_BUFFER + (32 << 10);
-        assert_eq!(relay, 640 << 10);
+        // a relay: its fixed buffers, its relay buffers, its hello, and what the viewer sent
+        // past the hello at the kernel's default receive buffer before the buffers were fixed
+        let relay = 2 * (v.0 + v.1 + p.0 + p.1) + 2 * sni::RELAY_BUFFER + (32 << 10) + (128 << 10);
+        assert_eq!(relay, 768 << 10);
         let hello = (128 << 10) + (32 << 10);
         let front = sni::MAX_RENDERS_RELAYED * relay
             + (sni::MAX_CONNECTIONS - sni::MAX_RENDERS_RELAYED) * hello;
-        assert_eq!(front, 2240 << 20);
-        assert!(AGENT_MEMORY_MAX as usize >= front + (256 << 20) + (512 << 20));
+        assert_eq!(front, 2496 << 20);
+        assert_eq!(AGENT_MEMORY_MAX as usize - front - (256 << 20), 320 << 20);
         // set only where the agent runs pages mode with a certificate
         let agent = include_str!("mod.rs");
         let at = agent.find("renders::limit_agent_memory(&unit)").unwrap();
         let guard = &agent[..at];
         assert!(guard[guard.rfind("if ").unwrap()..].starts_with("if args.renders && tls_on {"));
         assert_eq!(agent.matches("limit_agent_memory").count(), 1);
+        // and only for an agent that relays nothing else
+        let checked = agent
+            .find("renders::relays_only_the_frame_socket(")
+            .unwrap();
+        assert!(guard.rfind("if args.renders && tls_on {").unwrap() < checked && checked < at);
+    }
+
+    /// A renders agent with a certificate refuses to run anything else its front would relay.
+    #[test]
+    fn a_renders_agent_relays_nothing_but_the_frame_socket() {
+        relays_only_the_frame_socket(0, 0, false, false, false).unwrap();
+        for (args, what) in [
+            ((1, 0, false, false, false), "GPU slots"),
+            ((0, 1, false, false, false), "phones"),
+            ((0, 0, true, false, false), "Windows sandboxes"),
+            ((0, 0, false, true, false), "Minecraft servers"),
+            ((0, 0, false, false, true), "an aggregator"),
+        ] {
+            let e = relays_only_the_frame_socket(args.0, args.1, args.2, args.3, args.4)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(what), "{e}");
+        }
+    }
+
+    /// A limit that cannot be written names the cgroup, the uid and the OS error.
+    #[test]
+    fn a_limit_that_cannot_be_written_names_the_cgroup_the_uid_and_the_error() {
+        use crate::fleet::cpuset::{tests::tree, tests::OWN, Unit};
+        let root = tree("cpuset cpu memory\n", "0-95\n", &[]);
+        let leaf = root.path().join(OWN);
+        // a directory where the file is: no write can succeed
+        std::fs::create_dir(leaf.join("memory.max")).unwrap();
+        let unit = Unit::open(root.path(), std::path::Path::new(OWN), &|_| true).unwrap();
+        let e = format!("{:#}", limit_agent_memory(&unit).unwrap_err());
+        assert!(e.contains(&leaf.display().to_string()), "{e}");
+        assert!(
+            e.contains(&format!("uid {}", nix::unistd::geteuid())),
+            "{e}"
+        );
+        assert!(e.contains("os error"), "{e}");
     }
 
     use super::*;

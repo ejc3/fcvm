@@ -488,6 +488,13 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
     // A renders host that serves viewers limits the agent's own cgroup, which holds the IPv4
     // front's connections (`renders::AGENT_MEMORY_MAX`).
     if args.renders && tls_on {
+        renders::relays_only_the_frame_socket(
+            gpus.len(),
+            phones.len(),
+            windows.is_some(),
+            minecraft.is_some(),
+            args.aggregate_port.is_some(),
+        )?;
         let unit = crate::fleet::cpuset::Unit::for_this_process()
             .map_err(anyhow::Error::msg)
             .context("the renders agent's memory limit needs its delegated unit")?;
