@@ -286,17 +286,18 @@ class FramesCase(unittest.TestCase):
         self.assertEqual(row["problems"], [])
         self.assertTrue(row["ok"])
         self.assertEqual(row["held"], 12)
+        self.assertEqual((row["rate_ratio"], row["rate_ratio_pass"]), (1.0, check.BOUND_RATE_RATIO))
         self.assertGreater(row["renders"], 0)
         self.assertGreater(row["fetched"], 0)
 
     def test_the_floods_verdict_names_each_failure(self):
         good = dict(limit=100, peak=50, oom=0, pids=(["1"], ["1"]), restarts=(0, 0), renders=3, fetched=1,
-                    rates=(10.0, 9.5))
+                    rates=(10.0, 9.8))
         self.assertEqual(check.bound_problems(**good), [])
         for change, words in ((dict(peak=100), "reached memory.max"), (dict(oom=1), "OOM"),
                               (dict(pids=(["1"], ["2"])), "frame process changed"),
                               (dict(restarts=(0, 1)), "frames_restarts"), (dict(renders=0), "no render"),
-                              (dict(fetched=0), "no image"), (dict(rates=(10.0, 8.0)), "rate fell")):
+                              (dict(fetched=0), "no image"), (dict(rates=(10.0, 9.6)), "rate fell")):
             self.assertIn(words, " ".join(check.bound_problems(**{**good, **change})), change)
 
     def test_the_hello_is_read_as_documented(self):

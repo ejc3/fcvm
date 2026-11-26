@@ -2477,9 +2477,12 @@ in the samples and `report.json`.
 
 What a viewer can make the frame process hold is bounded by caps on connections of any kind,
 taken at accept before any TLS (2048 in all, 64 from one source: the WebSocket limits, 256 and 8,
-times a viewer's seven connections), by a deadline on every phase of a connection (handshake,
-request head and kept-alive idle, any write, a viewer's message), and by the frames cgroup's
-`memory.max` (512 MiB, from those caps; at the limit the process is killed and started again).
+times a viewer's seven connections), a rate of new connections per source (a burst of 64, then 16
+a second), fixed socket buffers, a deadline on every phase of a connection (handshake, request
+head and kept-alive idle, any write, a viewer's message), and the frames cgroup's `memory.max`
+(1280 MiB, from those caps with the socket buffers; at the limit the process is killed and started
+again). Over IPv4 the front names each viewer in a PROXY protocol v2 header, so the per-source
+limits apply to the viewer's address on both paths.
 The numbers and their arithmetic are fleet/PROTOCOL.md's, "The frame socket". The process runs
 under `SCHED_IDLE` on the harness's CPUs, so it runs only when the replays and the drivers leave a
 CPU idle. It is not given a `cpu.max`: that needs the `cpu` controller enabled in the unit and the
@@ -2591,9 +2594,9 @@ starts nothing of the mode.
   `renders` port of `fleet/published-ports.json` of `--publish-ip`. Its hello carries `ipv6`,
   and with `--public-ipv4-from-imds` `ipv4` and `v4_port`, which the IPv4 front rewrites to 443
   as it records the route `renders-<host>`; the coordinator names both from them. The front
-  relays at most 64 connections from one source to the socket, the socket's own per-source cap
-  on connections (eight viewers behind one address, each with its WebSocket and six image
-  connections). On a renders host the agent runs as `ubuntu`: a unit run as root puts
+  relays at most 64 connections from one source to the socket (eight viewers behind one
+  address, each with its WebSocket and six image connections) and sends each one's address
+  first, in a PROXY protocol v2 header, so the socket's own per-source limits apply to it. On a renders host the agent runs as `ubuntu`: a unit run as root puts
   `<prefix>::1` on the host first, and the agent is given it with `--frames-ipv6-from-imds`
   (or `--frames-ipv6`), binds it and adds nothing; the certificate goes to a `--tls-dir` of the
   agent's own. On the renders image that unit is `fcvm-fleet-renders-address.service`, which also

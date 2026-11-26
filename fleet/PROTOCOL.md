@@ -1826,15 +1826,19 @@ HTTP/1.1 connections to one host): 7 connections. A source is an IPv4 address or
 | WebSockets from one source | 8 | | `503`, `{"error":"too many connections from this address"}` |
 | connections of any kind in all | 2048 | 256 x 7 = 1792, with a margin for handshakes in progress and a reloading page's old connections | closed at accept, before any TLS: no response |
 | connections of any kind from one source | 64 | 8 x 7 = 56, with the same margin | closed at accept |
+| new connections from one source | a burst of 64, then 16 a second | eight viewers reconnecting their seven connections at once; the page reconnects after 0.5 s, doubling to 10 s, under 6 a second for eight at the cap | closed at accept |
 
-Which of these apply depends on the path. Over IPv6 a viewer connects straight to the socket, and
-all four apply to its /64. Over IPv4 it connects through the host's IPv4 front, which connects
-from the host's own (private) address: the socket counts private and link-local sources (10/8,
-172.16/12, 192.168/16, 100.64/10, fc00::/7, fe80::/10, 0/8) against the totals only, and the
-front applies the per-source cap itself, relaying at most 64 connections from one IPv4 address to
-the socket (closing one more without a byte) beside its own caps ("The IPv4 front"). So over IPv4
-a source may hold up to 64 WebSockets, within the 256. Loopback is counted per source: nothing
-relays viewers to the socket over it. Image requests count as connections, not as WebSockets.
+The same limits apply on both paths, to the viewer's own address. Over IPv6 a viewer connects
+straight to the socket. Over IPv4 it connects through the host's IPv4 front, which connects from
+the host's own address and begins each connection with a PROXY protocol v2 header naming the
+viewer; the socket reads a header only on a connection from its own address (any other that
+carries one is closed), counts that connection against the total at accept, and applies the
+per-source limits and the rate to the address the header names once it is read (within the TLS
+handshake's 10 s). The front also relays at most 64 connections from one IPv4 address to the
+socket, as a coarse guard beside its own caps ("The IPv4 front"). Private and link-local sources
+(10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7, fe80::/10, 0/8) are not counted per source;
+loopback is (nothing relays viewers to the socket over it). Image requests count as connections,
+not as WebSockets.
 A page turns a refusal of either kind, a `503` or a closed connection, into the tile text `Cannot
 reach this tile. Trying again.` and retries, as it does a failed connect or fetch.
 
@@ -1848,15 +1852,22 @@ Every phase of a connection has a deadline (`src/fleet/renders/wire.rs`):
 | a viewer's message, from its first byte (at most 4 KiB, a frame declaring more is refused at its header) | 10 s | closed |
 | a message to a viewer | 20 s | closed |
 
-An image is read and written in 16 KiB pieces, so a response nobody reads holds one piece. The
-frame process's cgroup (`renders-harness/frames`) has `memory.max` 512 MiB and no swap: a
-connection holds at most about 130 KiB (hyper's read buffer, rustls's buffers, a piece of an
-image) and a WebSocket up to 260 KiB more, so 2048 connections of which 256 are WebSockets hold
-about 325 MiB. At the limit the kernel kills the process and the module starts it again (below).
+An image is read and written in 16 KiB pieces, so a response nobody reads holds one piece. Each
+accepted socket's buffers are fixed (SO_SNDBUF 128 KiB, SO_RCVBUF 16 KiB, which the kernel
+doubles), so a viewer that reads fast and then stops cannot grow its send buffer, and requests it
+pipelines wait in hyper's 16 KiB buffer and the receive buffer (hyper reads no further while it
+answers one). The frame process's cgroup (`renders-harness/frames`) has `memory.max` 1280 MiB and
+no swap, which counts the kernel's socket buffers: a connection holds at most about 130 KiB in the
+process (hyper's read buffer, rustls's buffers, a piece of an image) and 288 KiB of socket
+buffers, and a WebSocket up to 260 KiB more, so 2048 connections of which 256 are WebSockets hold
+about 901 MiB. At the limit the kernel kills the process and the module starts it again (below).
 The process needs a descriptor a connection and 256 more; it raises its soft open-file limit to
 its hard one and does not start when that is less. It runs under `SCHED_IDLE`: it shares the
 harness's CPUs with the replays and the drivers, which serve every measured render, and runs only
-when none of them wants a CPU.
+when none of them wants a CPU. On the renders image the NIC's interrupts and its receive and
+transmit steering are on the harness's CPUs too (`fcvm-fleet-renders-nic.service`, checked queue
+by queue by `host-check.py host`; the image runs no irqbalance), so the softirq work viewers cause
+never runs on a side's CPUs.
 
 No `Origin` is refused, as at the fleet's other host sockets (the renderers and the aggregator):
 every response the socket's router makes carries `Access-Control-Allow-Origin: *`, the `101` and
@@ -1864,8 +1875,13 @@ the router's own rejections included. A connection closed at accept, at a deadli
 for a head it cannot parse gets no such response.
 
 A frame process that exits (a certificate it cannot load, its port taken, its memory limit) is
-started again after 1 s, doubling to 30 s; the module renders on meanwhile and counts the starts in
-its samples and `report.json` (`frames_restarts`). A certificate the module's user cannot read
+started again after 1 s, doubling to 30 s; the module renders on meanwhile, counts the starts in
+its samples and `report.json` (`frames_restarts`), and logs the process's last line of standard
+error with each. The module's reports carry the plain listener's `frame_url` only while the process
+says it serves (its `renders frames serving on` line, until it exits). The names the coordinator
+mints from the hello's addresses stay published meanwhile. The agent binds every address and port
+the socket will listen on once at its start, and does not start, naming the address and the OS's
+reason, when one cannot be bound. A certificate the module's user cannot read
 stops the module at its start with the file and the user named (`withheld` in the agent's reports).
 The images are under the module's run directory and the process is in the module's harness cgroup,
 so the module's reaper removes both however the module ends.
@@ -1876,12 +1892,18 @@ certificate it fetches (`--tls-secret`) to `--tls-dir`, a directory of its own (
 IPv6 address is put on the host by a unit run as root before the agent (`<prefix>::1` of the
 prefix IMDS gives the primary interface), and the agent is given it with `--frames-ipv6
 <address>` or `--frames-ipv6-from-imds`, binds it, and adds nothing; it refuses to start, naming
-the address and the command that adds it, when the address is not on the host. Port 443 needs no
+the address and the command that adds it, when the address is not on the host. The options are
+refused without a certificate (`--tls-secret` or `--tls-file`). Port 443 needs no
 capability on the renders image: its `net.ipv4.ip_unprivileged_port_start=0` (for the replays'
 ports 80, 443 and 53) covers both families. On the image the root unit is
 `fcvm-fleet-renders-address.service` (`fleet/ami/renders/renders-address.sh`), which the agent's
 unit requires: it adds the address and writes the agent's `--publish-ip <private IPv4 address>
---public-ipv4-from-imds --frames-ipv6 <address>`. The IPv4 front and the frame socket's IPv4 port
+--public-ipv4-from-imds --frames-ipv6 <address>`, checking each value the metadata service gives (a
+MAC address, a global unicast IPv6 /80, a private IPv4 address, an interface name the kernel
+allows) and writing nothing on any other. The agent's unit checks the user data's options before
+the agent starts (`host-check.py user-data`): the user data gives only `--dial`, `--access-secret`,
+`--tls-secret`, `--secret-region`, `--spot-notice-url` and `--store-ready-file`, and any other is
+refused with a message that says the image gives it. The IPv4 front and the frame socket's IPv4 port
 bind the host's private address, not `0.0.0.0`: a wildcard listener on 443 would take the port
 from the module's replays on 127.0.0.1 and 127.0.0.3.
 

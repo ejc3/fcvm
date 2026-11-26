@@ -32,7 +32,9 @@ to --out; the exit status is 1 when any fails.
                    past every deadline: the frames cgroup's memory.peak under its memory.max,
                    no OOM kill, the same frame process, a viewer connected before the flood
                    still sent renders and able to fetch images, and the module's rate after
-                   the flood at least 0.9 of the rate before (its report.json)
+                   the flood at least --bound-rate-ratio (0.97) of the rate before (its
+                   report.json; the row records the measured ratio). A quarter of the flood
+                   reads one image fast and then pipelines 200 requests it never reads
   stop             `run: false` while rendering: nothing is left (the census, with the
                    module's cgroups), the agent is up and answers a further order, and
                    `run: true` renders again
@@ -413,12 +415,35 @@ def report_rate(report):
         return None, None
 
 
-def flood(addr, sources, per_source, image_path):
+def read_response(s):
+    """One HTTP response from `s`, read whole as fast as it comes (its body by Content-Length)."""
+    head = b""
+    while b"\r\n\r\n" not in head:
+        chunk = s.recv(65536)
+        if not chunk:
+            raise ConnectionError("closed before a response")
+        head += chunk
+    head, body = head.split(b"\r\n\r\n", 1)
+    length = 0
+    for line in head.decode(errors="replace").split("\r\n")[1:]:
+        name, _, value = line.partition(":")
+        if name.strip().lower() == "content-length":
+            length = int(value)
+    while len(body) < length:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        body += chunk
+
+
+def flood(addr, sources, per_source, image_path, pipelined=200):
     """Open `per_source` connections from each of `sources` (loopback addresses) to the frame
-    socket and keep them: a third WebSockets that never read, a third image requests whose
-    response is never read, a third that send nothing; each source's first WebSocket declares
-    a 1 MiB frame and sends none of it. Returns the sockets, and how many were refused or
-    closed at once."""
+    socket and keep them, a quarter of each kind: WebSockets that never read, image requests
+    whose response is never read, connections that send nothing, and connections that read one
+    image as fast as it comes (so their send buffer has grown, were it not fixed) and then
+    pipeline `pipelined` image requests and read none of the answers. Each source's first
+    WebSocket declares a 1 MiB frame and sends none of it. Returns the sockets, and how many
+    were refused or closed at once."""
     host, port = split_addr(addr)
     held, refused = [], 0
     upgrade = (f"GET /frames HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
@@ -433,7 +458,7 @@ def flood(addr, sources, per_source, image_path):
                 s.bind((source, 0))
                 s.settimeout(5)
                 s.connect((host, port))
-                kind = i % 3
+                kind = i % 4
                 if kind == 0:
                     s.sendall(upgrade)
                     if i == 0:
@@ -441,13 +466,25 @@ def flood(addr, sources, per_source, image_path):
                         s.sendall(oversized)
                 elif kind == 1 and image_path:
                     s.sendall(image)
+                elif kind == 3 and image_path:
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 22)
+                    s.sendall(image)
+                    read_response(s)
+                    s.sendall(image * pipelined)
                 held.append(s)
             except OSError:
                 refused += 1
     return held, refused
 
 
-def frames_bound_case(addr, frames_cgroup, out_dir, hold_s=25.0, sources=40, per_source=72, settle_s=6.0):
+# The least ratio of the module's rate after the flood to the rate before that passes: the
+# recorded campaign's held runs differ by under 0.3 percent run to run (23.56 and 23.58, 31.67 and
+# 31.76 renders a second); a fall ten times that is the flood's doing.
+BOUND_RATE_RATIO = 0.97
+
+
+def frames_bound_case(addr, frames_cgroup, out_dir, hold_s=25.0, sources=40, per_source=72, settle_s=6.0,
+                      rate_ratio=BOUND_RATE_RATIO):
     """Every cap of the frame socket at once, held past every deadline (the frames-bound case)."""
     problems = []
     fds = raise_descriptors()
@@ -509,13 +546,15 @@ def frames_bound_case(addr, frames_cgroup, out_dir, hold_s=25.0, sources=40, per
     restarts_after = last_sample(os.path.join(out_dir, "samples.jsonl")).get("frames_restarts")
     problems += bound_problems(limit=limit, peak=peak, oom=oom, pids=(pids, pids_after),
                                restarts=(restarts, restarts_after), renders=renders, fetched=fetched,
-                               rates=(rate_before, rate_after))
+                               rates=(rate_before, rate_after), ratio=rate_ratio)
+    ratio = round(rate_after / rate_before, 4) if rate_before and rate_after is not None else None
     return {"ok": not problems, "problems": problems, "held": len(held), "refused": refused,
             "memory_peak": peak, "memory_max": limit, "renders": renders, "fetched": fetched,
-            "failed_fetches": failed_fetches, "rate": [rate_before, rate_after]}
+            "failed_fetches": failed_fetches, "rate": [rate_before, rate_after], "rate_ratio": ratio,
+            "rate_ratio_pass": rate_ratio}
 
 
-def bound_problems(limit, peak, oom, pids, restarts, renders, fetched, rates):
+def bound_problems(limit, peak, oom, pids, restarts, renders, fetched, rates, ratio=BOUND_RATE_RATIO):
     """What the frames-bound case's measurements say is wrong."""
     problems = []
     if limit is not None and (peak is None or peak >= limit):
@@ -531,8 +570,9 @@ def bound_problems(limit, peak, oom, pids, restarts, renders, fetched, rates):
     if fetched == 0:
         problems.append("the viewer fetched no image during the flood")
     before, after = rates
-    if before is None or after is None or after < 0.9 * before:
-        problems.append(f"the module's rate fell during the flood: {before} then {after} renders/s")
+    if before is None or after is None or after < ratio * before:
+        problems.append(f"the module's rate fell during the flood: {before} then {after} renders/s "
+                        f"(at least {ratio} of it passes)")
     return problems
 
 
@@ -767,7 +807,8 @@ class Check:
                 if self.opts.frames_bound:
                     frames_cgroup = f"/sys/fs/cgroup{self.unit_cgroup()}/renders-harness/frames"
                     rows.append(self.run_case("frames-bound", lambda: frames_bound_case(
-                        self.opts.frames, frames_cgroup, os.path.dirname(self.opts.teardown))))
+                        self.opts.frames, frames_cgroup, os.path.dirname(self.opts.teardown),
+                        rate_ratio=self.opts.bound_rate_ratio)))
 
             def stop():
                 pid = census_of.stage_now(self.opts.status).get("pid")
@@ -864,6 +905,8 @@ def parse(argv=None):
     p.add_argument("--frames-window-s", type=float, default=5.0,
                    help="seconds over which the frames case counts render messages, before and after want")
     p.add_argument("--viewport", default="1280x720")
+    p.add_argument("--bound-rate-ratio", type=float, default=BOUND_RATE_RATIO,
+                   help="the frames-bound case's least ratio of the rate after the flood to the rate before")
     p.add_argument("--frames-bound", action="store_true",
                    help="with --frames: run the frames-bound case (a minute of flood from loopback)")
     p.add_argument("--state-dir", default="")
