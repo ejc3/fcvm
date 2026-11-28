@@ -925,13 +925,13 @@ static STORE_BINDS: std::sync::Mutex<BTreeMap<String, BTreeSet<String>>> =
 /// what it bound. A bind makes the socket's entry, and on the store that joins a btrfs
 /// transaction, which waits out whatever commit another start's subvolume snapshot forced: 7
 /// sockets a start, 108 ms a clone at C=512. A VM's sockets belong in its runtime directory on
-/// tmpfs. The runtime directory's fallback place in the data directory (`<data>/runtime`, where
+/// tmpfs. The runtime directory's fallback place in the data directory (`<data>/run`, where
 /// there is no tmpfs) is not the store's disk path and is left out.
 fn binds_on_the_store(binds: &BTreeMap<String, BTreeSet<String>>) -> Vec<(String, Vec<String>)> {
     binds
         .iter()
         .filter(|(dir, _)| {
-            (dir.starts_with("<data>/") && !dir.starts_with("<data>/runtime/")) || *dir == "<data>"
+            (dir.starts_with("<data>/") && !dir.starts_with("<data>/run/")) || *dir == "<data>"
         })
         .map(|(dir, bound)| (dir.clone(), bound.iter().cloned().collect()))
         .collect()
@@ -1297,7 +1297,7 @@ mod parsing {
                 BTreeSet::from(["bind vsock.sock_4999 = 0".to_string()]),
             ),
             (
-                "<data>/runtime/boot-<id>/vm/<vm>".to_string(),
+                "<data>/run/boot-<id>/vm/<vm>".to_string(),
                 BTreeSet::from(["bind firecracker.sock = 0".to_string()]),
             ),
             (
@@ -1557,12 +1557,12 @@ mod judging {
                 "<data>/reclaim/1000/<b16>",
             ),
             (
-                "/mnt/store/dl-1/runtime/boot-0123456789abcdef/vm/0123456789abcdef",
-                "<data>/runtime/boot-<id>/vm/<vm>",
+                "/mnt/store/dl-1/run/boot-0123456789abcdef/vm/0123456789abcdef",
+                "<data>/run/boot-<id>/vm/<vm>",
             ),
             (
-                "/mnt/store/dl-1/runtime/boot-0123456789abcdef/vm",
-                "<data>/runtime/boot-<id>/vm",
+                "/mnt/store/dl-1/run/boot-0123456789abcdef/vm",
+                "<data>/run/boot-<id>/vm",
             ),
             // Only in a `vm/` directory: 16 hex digits elsewhere are not a VM's.
             (
@@ -2308,7 +2308,7 @@ mod start {
     /// names its issue and comes out with the fix ([`judge_creates`]).
     ///
     /// `fallback`: the starts keep their VM states in the runtime directory's fallback place,
-    /// `<data>/runtime` (a user with no base).
+    /// `<data>/run` (a user with no base).
     fn create_allowances(fallback: bool) -> Vec<CreateAllowance> {
         if !fallback {
             return Vec::new();
@@ -2321,10 +2321,10 @@ mod start {
         // The directory the VMs' runtime directories are in is one plain directory for the
         // same reason, made on tmpfs everywhere but here.
         [
-            "<data>/runtime/boot-<id>/state/vms/<b16>",
-            "<data>/runtime/boot-<id>/state/names/<b16>",
-            "<data>/runtime/boot-<id>/state/pids/<b16>",
-            "<data>/runtime/boot-<id>/vm",
+            "<data>/run/boot-<id>/state/vms/<b16>",
+            "<data>/run/boot-<id>/state/names/<b16>",
+            "<data>/run/boot-<id>/state/pids/<b16>",
+            "<data>/run/boot-<id>/vm",
         ]
         .map(|dir| CreateAllowance { dir, issue: 2240 })
         .into()
@@ -2576,12 +2576,12 @@ mod start {
             );
             let fallback = creates
                 .iter()
-                .any(|start| start.keys().any(|dir| dir.starts_with("<data>/runtime/")));
+                .any(|start| start.keys().any(|dir| dir.starts_with("<data>/run/")));
             let allowances = create_allowances(fallback);
             for allowance in &allowances {
                 println!(
                     "allowed as a shared directory while states are in the fallback place \
-                     <data>/runtime (#{}): {}; production keeps states on tmpfs under \
+                     <data>/run (#{}): {}; production keeps states on tmpfs under \
                      /run/fcvm-<uid> or a named base",
                     allowance.issue, allowance.dir
                 );

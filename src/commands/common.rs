@@ -328,6 +328,26 @@ fn write_id_map_with_invoker(
     }
 }
 
+/// The user a root run maps at 65536 beside itself: the sudo invoker, else the data
+/// directory's owner when that is not root. A non-root caller maps nobody beside itself.
+///
+/// The owner's VM runtime directories are under its tmpfs base, `/run/fcvm-<uid>`, mode 0700
+/// (`crate::runtime_dir`), and the VMM binds its sockets there from inside this namespace,
+/// where root's capability to override file permissions applies only to a file whose owner
+/// and group are mapped. Root launching a VM of another user's store without sudo (a service,
+/// `su -`) mapped only itself and its subordinate range, and the VMM's bind failed with
+/// EACCES.
+fn namespace_invoker(
+    uid: u32,
+    sudo_invoker: Option<(u32, u32)>,
+    store_owner: Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    if uid != 0 {
+        return None;
+    }
+    sudo_invoker.or(store_owner.filter(|(owner, _)| *owner != 0))
+}
+
 /// Set up UID/GID mappings for a process in a new user namespace.
 ///
 /// Tries extended mappings (UIDs 0-65535) via newuidmap/newgidmap first, which
@@ -348,8 +368,13 @@ async fn setup_namespace_mappings(pid: u32) -> anyhow::Result<()> {
     let gid = nix::unistd::getgid().as_raw();
     let pid_s = pid.to_string();
 
-    // Only a root run has a sudo invoker (`sudo_invoker` is None otherwise).
-    let invoker = crate::setup::sudo_invoker().map(|user| (user.uid.as_raw(), user.gid.as_raw()));
+    // Only a root run has a sudo invoker (`sudo_invoker` is None otherwise). Without one,
+    // root maps the data directory's owner in its place (`namespace_invoker`).
+    let invoker = namespace_invoker(
+        uid,
+        crate::setup::sudo_invoker().map(|user| (user.uid.as_raw(), user.gid.as_raw())),
+        crate::runtime_dir::store_owner(&crate::paths::data_dir()).ok(),
+    );
     if let (0, Some((invoker_uid, invoker_gid))) = (uid, invoker) {
         let read = |path: &str| match std::fs::read_to_string(path) {
             Ok(text) => Some(text),
@@ -371,8 +396,8 @@ async fn setup_namespace_mappings(pid: u32) -> anyhow::Result<()> {
         info!(
             pid,
             ?invoker,
-            "UID/GID mappings written by root with the sudo invoker at 65536: uid_map {}, \
-             gid_map {}",
+            "UID/GID mappings written by root with the sudo invoker, or the store's owner, at \
+             65536: uid_map {}, gid_map {}",
             uid_map.describe("/etc/subuid"),
             gid_map.describe("/etc/subgid"),
         );
@@ -10966,6 +10991,24 @@ mod tests {
         ] {
             assert_ne!(base, changed);
         }
+    }
+
+    /// Root maps the sudo invoker beside itself, else the data directory's owner when that is
+    /// not root; anyone else maps nobody beside itself.
+    #[test]
+    fn root_maps_the_sudo_invoker_else_the_stores_owner() {
+        assert_eq!(
+            namespace_invoker(0, Some((1000, 1000)), Some((1001, 1001))),
+            Some((1000, 1000))
+        );
+        assert_eq!(
+            namespace_invoker(0, None, Some((1001, 1002))),
+            Some((1001, 1002))
+        );
+        assert_eq!(namespace_invoker(0, None, Some((0, 0))), None);
+        assert_eq!(namespace_invoker(0, None, None), None);
+        assert_eq!(namespace_invoker(1000, None, Some((1000, 1000))), None);
+        assert_eq!(namespace_invoker(1000, Some((1001, 1001)), None), None);
     }
 
     /// The holder namespace's id maps: unchanged without a sudo invoker, and with one, the

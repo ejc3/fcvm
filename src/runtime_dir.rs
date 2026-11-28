@@ -23,7 +23,7 @@
 //!    `/run/fcvm-<uid>` exists or the caller is root, who makes it for the owner. `/run`
 //!    is a tmpfs only root can write, so the base is root's to make: `sudo fcvm setup`
 //!    makes it and installs the tmpfiles.d rule that makes it at every boot.
-//! 3. `<data_dir>/runtime` otherwise: on the store, where it needs nothing from root.
+//! 3. `<data_dir>/run` otherwise: on the store, where it needs nothing from root.
 //!
 //! `/dev/shm` and `$XDG_RUNTIME_DIR` are not used. logind removes a regular user's files
 //! in `/dev/shm` when that user's last login session ends (`RemoveIPC`), also while a
@@ -66,7 +66,7 @@
 //! # Ownership
 //!
 //! `/run/fcvm-<uid>` is made mode 0700 by root for the store's owner, and
-//! `<data_dir>/runtime` by the owner or by root for the owner. On every command the
+//! `<data_dir>/run` by the owner or by root for the owner. On every command the
 //! directories fcvm made on the way to the states must be real directories, owned by
 //! that user or root, that nobody else can write. Root can enter a 0700 directory, which
 //! is all the sharing between root and the store's owner needs; what root makes there it
@@ -86,7 +86,7 @@ pub const RUN: &str = "/run";
 pub const TMPFILES_DIR: &str = "/etc/tmpfiles.d";
 /// The directory of a data directory that holds its runtime directories when it has no
 /// base under [`RUN`].
-pub const STORE_PLACE: &str = "runtime";
+pub const STORE_PLACE: &str = "run";
 const BOOT_PREFIX: &str = "boot-";
 /// The directory of a runtime directory that holds the VMs' runtime directories
 /// (`crate::paths::vm_runtime_dir`).
@@ -117,7 +117,7 @@ pub enum Place {
     Named,
     /// Under `/run/fcvm-<uid>`.
     Run,
-    /// `<data_dir>/runtime`.
+    /// `<data_dir>/run`.
     Store,
 }
 
@@ -588,7 +588,7 @@ fn check_dir(path: &Path, owners: &[u32]) -> Result<()> {
 }
 
 /// The owner and group of the data directory.
-fn store_owner(data_dir: &Path) -> Result<(u32, u32)> {
+pub(crate) fn store_owner(data_dir: &Path) -> Result<(u32, u32)> {
     let metadata = std::fs::metadata(data_dir)
         .with_context(|| format!("reading the data directory {}", data_dir.display()))?;
     Ok((metadata.uid(), metadata.gid()))
@@ -651,20 +651,115 @@ fn hand_to(dir: &Path, owner: (u32, u32)) -> Result<()> {
 }
 
 /// Make the directory `dir` with `mode` if it is missing, and when root makes it for
-/// another user's store, give it to that user.
+/// another user's store, give it to that user. One that exists is used as it is.
+///
+/// A directory root makes for another user appears at its name only finished: made under a
+/// staging name beside it, given its mode and its owner there, then renamed into place
+/// without replacing anything (RENAME_NOREPLACE), as the shared state directories are. Made
+/// at its name and given away after, it was root's 0755 for a moment: an owner's start that
+/// saw it then could not make its entry in it (EACCES), and a root killed in between left it
+/// root's for good. A staging directory a killed root left behind holds nothing and is
+/// never read; this boot's place goes with the boot.
 fn make_dir(dir: &Path, mode: u32, owner: (u32, u32), host: &Host) -> Result<()> {
+    if host.euid == 0 && owner.0 != 0 {
+        return make_owned_dir(dir, mode, owner);
+    }
     match std::fs::DirBuilder::new().mode(mode).create(dir) {
         Ok(()) => {
             // The umask cleared some of the bits.
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode))
-                .with_context(|| format!("setting the mode of {}", dir.display()))?;
-            if host.euid == 0 && owner.0 != 0 {
-                hand_to(dir, owner)?;
-            }
-            Ok(())
+                .with_context(|| format!("setting the mode of {}", dir.display()))
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(error) => Err(error).with_context(|| format!("making {}", dir.display())),
+    }
+}
+
+/// [`make_dir`] for a directory root makes for `owner`: staged, given away, then renamed
+/// into place.
+fn make_owned_dir(dir: &Path, mode: u32, owner: (u32, u32)) -> Result<()> {
+    if std::fs::symlink_metadata(dir).is_ok() {
+        return Ok(());
+    }
+    let parent = dir
+        .parent()
+        .with_context(|| format!("{} has no parent", dir.display()))?;
+    let name = dir
+        .file_name()
+        .with_context(|| format!("{} has no name", dir.display()))?;
+    let staging = parent.join(format!(
+        ".{}.staging.{}",
+        name.to_string_lossy(),
+        uuid::Uuid::new_v4()
+    ));
+    let made = (|| -> Result<()> {
+        std::fs::DirBuilder::new()
+            .mode(mode)
+            .create(&staging)
+            .with_context(|| format!("making {}", staging.display()))?;
+        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(mode))
+            .with_context(|| format!("setting the mode of {}", staging.display()))?;
+        hand_to(&staging, owner)?;
+        #[cfg(test)]
+        give_away_hook::run(dir);
+        match rename_noreplace(&staging, dir) {
+            Ok(()) => Ok(()),
+            // Another command made it first.
+            Err(error) if error.raw_os_error() == Some(libc::EEXIST) => Ok(()),
+            Err(error) => Err(error)
+                .with_context(|| format!("renaming {} to {}", staging.display(), dir.display())),
+        }
+    })();
+    let _ = std::fs::remove_dir(&staging);
+    made
+}
+
+/// `rename(from, to)` that fails with EEXIST instead of replacing what is at `to`.
+fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both are NUL-terminated paths that outlive the call.
+    let result = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// A test's look at the moment root has made a directory for its owner and given it away,
+/// before the directory is in place: the closure gets the directory's final path.
+#[cfg(test)]
+mod give_away_hook {
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    /// What a test runs at that moment.
+    pub type Hook = Box<dyn Fn(&Path)>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    pub fn set(hook: Option<Hook>) {
+        HOOK.with(|slot| *slot.borrow_mut() = hook);
+    }
+
+    pub fn run(dir: &Path) {
+        HOOK.with(|slot| {
+            if let Some(hook) = slot.borrow().as_ref() {
+                hook(dir);
+            }
+        });
     }
 }
 
@@ -1091,7 +1186,7 @@ pub fn bind(
     Ok(Some(found(runtime)))
 }
 
-/// What a command that bound `data_dir` to the store's own place (`<data_dir>/runtime`) warns
+/// What a command that bound `data_dir` to the store's own place (`<data_dir>/run`) warns
 /// once per boot: every start of the boot keeps its state, sockets and markers on the store,
 /// where each write joins a btrfs transaction and waits out the commits other starts force,
 /// and `sudo fcvm setup --runtime-dir` puts them on tmpfs from the next boot (or at once, when
@@ -1318,6 +1413,61 @@ mod tests {
         pid
     }
 
+    /// A directory root makes for its store's owner is never at its name before it is the
+    /// owner's with its mode: at the moment it is given away it is not in place yet. Root
+    /// interrupted there (here, a panic) leaves nothing at the name, and the next make of it
+    /// finishes it.
+    ///
+    /// RED ON THE PREVIOUS TREE: the directory was made at its name and given away after, so
+    /// it was there, root's, at the moment of the give-away, and an interrupted make left it.
+    #[test]
+    fn a_directory_root_makes_for_its_owner_appears_only_given_away() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let me = (
+            nix::unistd::getuid().as_raw(),
+            nix::unistd::getgid().as_raw(),
+        );
+        // root in the test makes it for another user; anyone else for themselves, which is
+        // allowed without privilege and takes the same path when `euid` says root.
+        let owner = if me.0 == 0 { (65534, 65534) } else { me };
+        let host = Host {
+            boot_id: "boot-1".to_string(),
+            euid: 0,
+        };
+        let root = tempfile::tempdir().unwrap();
+
+        let dir = root.path().join("vm");
+        let seen = std::rc::Rc::new(std::cell::Cell::new(None));
+        let at_give_away = seen.clone();
+        give_away_hook::set(Some(Box::new(move |dir: &Path| {
+            at_give_away.set(Some(dir.exists()));
+        })));
+        make_dir(&dir, 0o755, owner, &host).unwrap();
+        give_away_hook::set(None);
+        assert_eq!(
+            seen.get(),
+            Some(false),
+            "the directory was at its name when it was given to its owner"
+        );
+        let made = std::fs::metadata(&dir).unwrap();
+        assert_eq!((made.uid(), made.gid()), owner);
+        assert_eq!(made.permissions().mode() & 0o7777, 0o755);
+
+        let interrupted = root.path().join("vm-interrupted");
+        give_away_hook::set(Some(Box::new(|_: &Path| panic!("root killed here"))));
+        let result = std::panic::catch_unwind(|| make_dir(&interrupted, 0o755, owner, &host));
+        give_away_hook::set(None);
+        assert!(result.is_err(), "the hook did not run");
+        assert!(
+            !interrupted.exists(),
+            "an interrupted make left the directory at its name, not yet the owner's"
+        );
+        make_dir(&interrupted, 0o755, owner, &host).unwrap();
+        let made = std::fs::metadata(&interrupted).unwrap();
+        assert_eq!((made.uid(), made.gid()), owner);
+        assert_eq!(made.permissions().mode() & 0o7777, 0o755);
+    }
+
     /// A store bound to its own place is a WARN, once per boot, that names the slow path,
     /// the missing tmpfs base and the command that makes it; and `bind` gives it at warn
     /// level, only for the store's place.
@@ -1406,7 +1556,7 @@ mod tests {
         assert_eq!(
             fixture.locate(&user),
             RuntimeDir {
-                dir: fixture.data.join("runtime").join("boot-boot1"),
+                dir: fixture.data.join(STORE_PLACE).join("boot-boot1"),
                 place: Place::Store,
                 followed: false,
             }
@@ -1531,7 +1681,7 @@ mod tests {
         let bound = bind(&fixture.data, &runtime, Access::Write, &boot)
             .unwrap()
             .unwrap();
-        assert_eq!(bound.dir, fixture.data.join("runtime").join("boot-boot1"));
+        assert_eq!(bound.dir, fixture.data.join(STORE_PLACE).join("boot-boot1"));
         assert_eq!(fixture.binding().place, Place::Store);
         assert!(bound.dir.join("state").is_dir());
         assert!(!fixture.base().exists());
@@ -1599,7 +1749,7 @@ mod tests {
             );
         }
         assert!(
-            !fixture.data.join("runtime").exists(),
+            !fixture.data.join(STORE_PLACE).exists(),
             "nothing is made in the place that was not chosen"
         );
     }
@@ -1664,7 +1814,7 @@ mod tests {
         bind(&moved.data, &located, Access::Write, &after)
             .unwrap()
             .unwrap();
-        assert!(!moved.data.join("runtime").exists());
+        assert!(!moved.data.join(STORE_PLACE).exists());
     }
 
     /// Once bound, a command reads three files by name and lists no directory of the

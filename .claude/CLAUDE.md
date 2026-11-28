@@ -3031,7 +3031,7 @@ the first of:
    fcvm setup --runtime-dir` alone) makes it and installs
    `/etc/tmpfiles.d/fcvm-<uid>.conf`, which makes it at every boot; removing that file
    undoes it;
-3. `<data_dir>/runtime` otherwise: the default for a user with no root step, slower and
+3. `<data_dir>/run` otherwise: the default for a user with no root step, slower and
    safe.
 
 - **Never `/dev/shm`, never `$XDG_RUNTIME_DIR`.** logind's `RemoveIPC` deletes a regular
@@ -3081,10 +3081,10 @@ the first of:
 - **Clearing a runtime directory by hand** while the host stays up leaves its store bound
   to a directory that is gone, and the store's next command refuses: remove
   `<data_dir>/state/runtime` as well (`make clean-test-data` does both). To move a store
-  from `<data_dir>/runtime` to a base made since, without a reboot: stop its VMs and
-  remove `<data_dir>/runtime` and `<data_dir>/state/runtime`.
+  from `<data_dir>/run` to a base made since, without a reboot: stop its VMs and
+  remove `<data_dir>/run` and `<data_dir>/state/runtime`.
 - **Which place a lane runs in.** `make setup-fcvm` runs as the user and makes no base,
-  so the rootless lanes keep their states in `<data_dir>/runtime` and the root lanes
+  so the rootless lanes keep their states in `<data_dir>/run` and the root lanes
   (fcvm as root) under `/run/fcvm-0`. Both places are covered by test whatever the host:
   the unit tests of `src/runtime_dir.rs` bind each, and
   `root_and_the_stores_owner_each_start_on_a_runtime_directory_the_other_made` runs root
@@ -4107,7 +4107,7 @@ data_dir (default: /mnt/fcvm-btrfs, override per nesting level)
 └── snapshots/{name}/             # Firecracker snapshots
     └── disk/                     # the snapshot's disks, a btrfs subvolume (clones snapshot it)
 
-runtime_dir (/run/fcvm-<uid>/<key of data_dir>/boot-<boot>, or <data_dir>/runtime/boot-<boot>)
+runtime_dir (/run/fcvm-<uid>/<key of data_dir>/boot-<boot>, or <data_dir>/run/boot-<boot>)
 ├── store                         # the data directory this serves, and the binding's id
 ├── state/vms/<b>/{vm_id}.json    # VM state files, in buckets
 ├── vm/<16 hex digits of vm_id>/  # a VM's runtime directory, paths::vm_runtime_dir: firecracker.sock,

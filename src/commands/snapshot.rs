@@ -2539,7 +2539,7 @@ async fn cmd_snapshot_serve(args: SnapshotServeArgs) -> Result<()> {
             .join(&args.snapshot_name)
             .join("config.json"),
         &super::common::snapshot_sibling(&paths::snapshot_dir().join(&args.snapshot_name), "lock"),
-        &paths::data_dir(),
+        crate::uffd::SocketAt::Shared(&paths::data_dir()),
         ServeShape {
             backing,
             prefetch,
@@ -4235,18 +4235,11 @@ async fn cmd_snapshot_run_inner(
 
             release_idle_snapshot_memory(&snapshot_name);
 
-            // Just "implicit" — NOT the vm_id. This socket is created inside `data_dir`,
-            // which IS this VM's own runtime directory (`<runtime>/vm/<v>/`), so repeating
-            // the id in the filename buys no uniqueness and costs 9 bytes of a 107-byte
-            // budget.
-            // `UffdServer::new` appends `-{pid}-{pid_start_time}`, which is what actually
-            // makes the name unique, and that identity is unaffected by this.
-            //
-            // Those 9 bytes were not spare. The full path under a root-owned data dir is
-            //   /mnt/fcvm-btrfs/root/vm-disks/vm-<32 hex>/uffd-implicit-vm-<8>-<pid>-<start>.sock
-            // which measured 109 bytes in CI against `sun_path`'s 107 — every hugepage test
-            // failed on BOTH arches, because hugepages force UFFD and so are the only tests
-            // that build this path at all.
+            // The socket goes in `data_dir`, this VM's own runtime directory
+            // (`<runtime>/vm/<v>/`), which no other server uses, under the short private name
+            // (`SocketAt::Private`, `uffd.sock`). The shared name's pid and start time made
+            // the path 110 bytes under the container lane's runtime base, over sun_path's
+            // 107, and every restore through an implicit server failed there.
             let server = setup_try!(UffdServer::new(
                 "implicit".to_string(),
                 &snapshot_config.memory_path,
@@ -4257,7 +4250,7 @@ async fn cmd_snapshot_run_inner(
                     &paths::snapshot_dir().join(&snapshot_name),
                     "lock",
                 ),
-                &data_dir,
+                crate::uffd::SocketAt::Private(&data_dir),
                 ServeShape {
                     backing,
                     prefetch,
@@ -7685,6 +7678,32 @@ mod tests {
                  base, is judged wrongly that way"
             );
         }
+    }
+
+    /// The implicit memory server of a restore binds its socket in the VM's own runtime
+    /// directory under the short private name, not the shared one with the server's pid and
+    /// start time, which the runtime directory's socket budget does not cover.
+    ///
+    /// RED ON THE PREVIOUS TREE: the implicit server bound
+    /// `uffd-implicit-<pid>-<start>.sock` there, 110 bytes under the container lane's runtime
+    /// base, and the prepare's recording restore failed on it (no working set recorded).
+    #[test]
+    fn the_implicit_memory_server_binds_the_private_name_in_the_vm_runtime_directory() {
+        let source = include_str!("snapshot.rs");
+        let code = source.split("#[cfg(test)]").next().unwrap();
+        let start = code
+            .find("\"starting implicit UFFD server for snapshot restore\"")
+            .expect("the implicit server's start");
+        let call = &code[start..];
+        let call = &call[call.find("UffdServer::new(").expect("its UffdServer::new")..];
+        let call = &call[..call
+            .find(".context(\"creating implicit UFFD server\")")
+            .unwrap()];
+        assert!(
+            call.contains("SocketAt::Private(&data_dir)"),
+            "the implicit memory server does not bind the private name in the VM's runtime \
+             directory:\n{call}"
+        );
     }
 
     /// Both places that build a memory server release idle snapshots first (#1066): the

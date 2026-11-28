@@ -1281,6 +1281,24 @@ pub struct UffdServer {
     hole_walk: std::sync::Mutex<Option<File>>,
 }
 
+/// Where a memory server binds its socket.
+#[derive(Debug, Clone, Copy)]
+pub enum SocketAt<'a> {
+    /// In a directory other servers use too (`snapshot serve`, in the data directory): named
+    /// from the snapshot, the server's pid and its start time
+    /// ([`UffdServer::socket_path_for`]), so no two servers' names collide and a client finds a
+    /// server by its identity.
+    Shared(&'a Path),
+    /// In one VM's runtime directory, which no other server uses (the implicit server of a
+    /// restore): [`PRIVATE_SOCKET_NAME`], short enough for the runtime directory's socket
+    /// budget (`crate::paths::check_socket_path_budget_under`), which the shared name's two
+    /// numbers are not (36 bytes at a 7-digit pid and a 9-digit start time).
+    Private(&'a Path),
+}
+
+/// The name of a memory server's socket in a VM's runtime directory ([`SocketAt::Private`]).
+pub const PRIVATE_SOCKET_NAME: &str = "uffd.sock";
+
 impl UffdServer {
     /// The socket path the server run by `(pid, pid_start_time)` binds inside `dir`.
     ///
@@ -1300,13 +1318,13 @@ impl UffdServer {
         dir.join(format!("uffd-{name}-{pid}-{pid_start_time}.sock"))
     }
 
-    /// Create a UFFD server that binds its own unique socket inside `dir`.
+    /// Create a UFFD server that binds its socket where `socket` says.
     pub async fn new(
         snapshot_id: String,
         mem_file_path: &Path,
         generation_config_path: &Path,
         generation_lock_path: &Path,
-        dir: &Path,
+        socket: SocketAt<'_>,
         shape: ServeShape,
     ) -> Result<Self> {
         let ServeShape {
@@ -1345,7 +1363,12 @@ impl UffdServer {
         let my_pid = std::process::id();
         let my_start_time = crate::utils::process_start_time(my_pid)
             .ok_or_else(|| anyhow!("cannot read this process's own start time from /proc"))?;
-        let socket_path = Self::socket_path_for(dir, &snapshot_id, my_pid, my_start_time);
+        let socket_path = match socket {
+            SocketAt::Shared(dir) => {
+                Self::socket_path_for(dir, &snapshot_id, my_pid, my_start_time)
+            }
+            SocketAt::Private(dir) => dir.join(PRIVATE_SOCKET_NAME),
+        };
 
         let path_len = socket_path.as_os_str().len();
         anyhow::ensure!(
@@ -6860,58 +6883,6 @@ mod tests {
         );
     }
 
-    /// The implicit-restore socket must fit in `sun_path` under the LONGEST path fcvm
-    /// actually produces, not the one that happened to be measured.
-    ///
-    /// This is a regression test for a real CI failure: the name carried a redundant
-    /// `-vm-<8>` (redundant because the socket already lives in `vm-disks/<vm_id>/`), the
-    /// path came to 109 bytes against a 107-byte limit, and EVERY hugepage test failed on
-    /// both arches — hugepages force UFFD, so they are the only tests that build this path.
-    ///
-    /// The two numeric fields are why this needs pinning rather than eyeballing:
-    /// `pid` runs to `/proc/sys/kernel/pid_max` (7 digits at the 4194304 default), and
-    /// `pid_start_time` is clock ticks since boot, so at 100 Hz it takes an 8th digit after
-    /// ~27 hours of uptime and a 9th after ~115 days. A CI runner up for a week silently
-    /// eats headroom that a freshly booted dev box never will.
-    #[test]
-    fn implicit_socket_path_fits_sun_path_at_worst_case() {
-        // Deepest real layout: root-owned data dir (the `/root` component only appears
-        // when running as root, which is exactly what Host-Root CI does) + a full 32-hex
-        // vm_id directory.
-        let dir = std::path::Path::new(
-            "/mnt/fcvm-btrfs/root/vm-disks/vm-0bf42fb1345f416da3b18c0c5cda3e92",
-        );
-        // Widest plausible numbers, not today's: pid at the 4194304 default ceiling, and a
-        // 9-digit start_time (~115 days of uptime at 100 Hz).
-        let path = UffdServer::socket_path_for(dir, "implicit", 4_194_304, 999_999_999);
-        let len = path.as_os_str().len();
-        assert!(
-            len <= MAX_UNIX_SOCKET_PATH_LEN,
-            "implicit UFFD socket path is {len} bytes, over the {MAX_UNIX_SOCKET_PATH_LEN}-byte \
-             sun_path limit: {}. Adding to this name breaks every hugepage test on every arch.",
-            path.display()
-        );
-    }
-
-    /// Guard the guard: the assertion above is only meaningful if this construction can
-    /// actually exceed the limit. If a future refactor made the name unconditionally tiny,
-    /// the test above would pass vacuously and stop protecting anything.
-    #[test]
-    fn the_sun_path_limit_is_reachable() {
-        let dir = std::path::Path::new(
-            "/mnt/fcvm-btrfs/root/vm-disks/vm-0bf42fb1345f416da3b18c0c5cda3e92",
-        );
-        // The name this code shipped with in CI, which measured 109 bytes.
-        let path = UffdServer::socket_path_for(dir, "implicit-vm-0bf42", 1_802_889, 1_201_836);
-        assert!(
-            path.as_os_str().len() > MAX_UNIX_SOCKET_PATH_LEN,
-            "the historical over-length name now fits ({} bytes) — either the limit or the \
-             layout changed, and `implicit_socket_path_fits_sun_path_at_worst_case` may be \
-             passing vacuously. Re-derive both from the current layout.",
-            path.as_os_str().len()
-        );
-    }
-
     #[test]
     fn test_mapping_contains_basic() {
         let mapping = GuestRegionUffdMapping {
@@ -7269,7 +7240,7 @@ mod tests {
                 &self.image,
                 &self.config(),
                 &self.lock(),
-                self.sockets.path(),
+                SocketAt::Shared(self.sockets.path()),
                 ServeShape {
                     backing,
                     prefetch,
@@ -10509,7 +10480,7 @@ mod tests {
                 &missing,
                 &missing,
                 &missing,
-                nowhere.path(),
+                SocketAt::Shared(nowhere.path()),
                 ServeShape {
                     backing,
                     prefetch: Prefetch::Off,
@@ -14233,7 +14204,7 @@ mod tests {
                 &image,
                 &dir.path().join("config.json"),
                 &dir.path().join("snapshot.lock"),
-                dir.path(),
+                SocketAt::Shared(dir.path()),
                 ServeShape {
                     backing: UffdBacking::Copy,
                     prefetch: Prefetch::Off,

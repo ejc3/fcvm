@@ -28,7 +28,7 @@ pub const DIRECT_WGET: [&str; 5] = ["env", "http_proxy=http://127.0.0.1:9/", "wg
 /// [`DIRECT_WGET`] followed by `args`.
 /// A data directory for one test, `<base>/<tag><6 hex>`, short enough that a VM's deepest
 /// socket fits `sockaddr_un` when the runtime directory is in the data directory's own place
-/// (`<dir>/runtime/boot-<16>`, `fcvm::paths::check_socket_path_budget_under`, which a launch
+/// (`<dir>/run/boot-<16>`, `fcvm::paths::check_socket_path_budget_under`, which a launch
 /// also runs). Checked here, so a fixture too deep for a lane's base (the container lane's is
 /// the longest) fails with that message rather than as a launch refused partway through the
 /// test.

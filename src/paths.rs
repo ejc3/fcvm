@@ -566,7 +566,7 @@ mod tests {
     const VM_ID: &str = "vm-1036ea9415214256aff023d3e28646a9";
 
     /// The runtime directory a data directory has in the store's own place
-    /// (`<data_dir>/runtime/boot-<16>`).
+    /// (`<data_dir>/run/boot-<16>`).
     fn on_store(data_dir: &Path) -> RuntimeDir {
         RuntimeDir {
             dir: data_dir
@@ -574,6 +574,108 @@ mod tests {
                 .join("boot-0123456789abcdef"),
             place: Place::Store,
             followed: false,
+        }
+    }
+
+    /// A data directory as deep as the container lane's (`/mnt/fcvm-btrfs/container/<8>`) has
+    /// room in the store's own place for every socket a VM binds, as it had when the sockets
+    /// were in the VM's disk directory (106 bytes there).
+    ///
+    /// RED ON THE PREVIOUS TREE: `<data>/runtime/boot-<16>/vm/<16>/vsock.sock_inode_tables`
+    /// was 108 bytes, one over the limit, and test_reclaim's launches failed on it.
+    #[test]
+    fn the_stores_own_place_fits_every_socket_under_a_container_lanes_data_directory() {
+        let data = Path::new("/mnt/fcvm-btrfs/container/0a1b2c3d");
+        check_socket_path_budget_under(&on_store(data), VM_ID)
+            .expect("the store's own place under a container lane's data directory");
+        let longest = format!(
+            "{}/vm/1036ea9415214256/{LONGEST_SOCKET_NAME}",
+            on_store(data).dir.display()
+        );
+        assert!(
+            longest.len() <= SUN_PATH_MAX - 2,
+            "{} bytes leaves under 2 bytes of room: {longest}",
+            longest.len()
+        );
+    }
+
+    /// Every socket a VM's runtime directory can hold is no longer than the name the budget
+    /// measures ([`LONGEST_SOCKET_NAME`]), so a runtime directory the budget accepts has room
+    /// for each of them. The names come from the code, not a list here: every socket file
+    /// name written as a literal in the crate's non-test source (the vsock base, the VMM's API
+    /// socket, the memory server's private socket, the inode-table socket), the vsock base
+    /// with each host-side vsock port the crate declares (`VSOCK_*PORT*` constants), and with
+    /// the highest volume port (`VSOCK_VOLUME_PORT_BASE` and 9999 volumes). A name bound
+    /// somewhere else only makes this stricter.
+    #[test]
+    fn every_socket_of_a_vm_runtime_directory_is_within_the_budgets_name() {
+        let literal =
+            regex::Regex::new(r#""((?:[A-Za-z0-9_.-]*/)*([A-Za-z0-9_-]+\.sock[A-Za-z0-9_]*))""#)
+                .unwrap();
+        let port =
+            regex::Regex::new(r"const (VSOCK_[A-Z_]*PORT[A-Z_]*): u32 = ([0-9_]+);").unwrap();
+        let mut names = std::collections::BTreeSet::new();
+        let mut ports = std::collections::BTreeMap::new();
+        let mut files = vec![std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src"
+        ))];
+        let mut read = 0;
+        while let Some(path) = files.pop() {
+            if path.is_dir() {
+                files.extend(
+                    std::fs::read_dir(&path)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path()),
+                );
+                continue;
+            }
+            let test_file = path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().ends_with("tests.rs"));
+            if path.extension().is_none_or(|ext| ext != "rs") || test_file {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            // The non-test source: up to the file's test module.
+            let code = text.split("#[cfg(test)]\nmod ").next().unwrap();
+            read += 1;
+            for found in literal.captures_iter(code) {
+                names.insert(found[2].to_string());
+            }
+            for found in port.captures_iter(code) {
+                ports.insert(
+                    found[1].to_string(),
+                    found[2].replace('_', "").parse::<u32>().unwrap(),
+                );
+            }
+        }
+        assert!(
+            read > 50,
+            "read {read} source files: the walk did not find the crate"
+        );
+        for required in [
+            "vsock.sock",
+            "firecracker.sock",
+            crate::uffd::PRIVATE_SOCKET_NAME,
+        ] {
+            assert!(
+                names.contains(required),
+                "{required} is not among the source's socket names: {names:?}"
+            );
+        }
+        let volume_base = *ports
+            .get("VSOCK_VOLUME_PORT_BASE")
+            .expect("the volume port base is declared");
+        assert!(ports.len() >= 6, "found only {ports:?}");
+        for number in ports.values().copied().chain([volume_base + 9999]) {
+            names.insert(format!("vsock.sock_{number}"));
+        }
+        for name in &names {
+            assert!(
+                name.len() <= LONGEST_SOCKET_NAME.len(),
+                "{name} is longer than the {LONGEST_SOCKET_NAME} the socket budget measures"
+            );
         }
     }
 
