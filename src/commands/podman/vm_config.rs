@@ -1275,12 +1275,22 @@ pub(crate) const SLOW_CONSOLE_BOOT_ARGS: &str = "loglevel=5 systemd.show_status=
 pub(crate) fn effective_extra_boot_args(
     runtime_config: &crate::commands::common::RuntimeConfig,
 ) -> Option<String> {
+    let in_a_virtual_machine = crate::utils::runs_in_a_virtual_machine();
+    if in_a_virtual_machine {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                boot_args = SLOW_CONSOLE_BOOT_ARGS,
+                "this fcvm runs in a virtual machine, so its guests boot with a quiet serial console"
+            );
+        });
+    }
     extra_boot_args_for(
         runtime_config
             .boot_args
             .clone()
             .or_else(|| std::env::var("FCVM_BOOT_ARGS").ok()),
-        crate::utils::runs_in_a_virtual_machine(),
+        in_a_virtual_machine,
     )
 }
 
