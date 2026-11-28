@@ -3729,7 +3729,11 @@ async fn snapshot_run_direct_test_impl(network: &str) -> Result<()> {
         .await
         .context("loading the clone's state")?;
     if cfg!(target_arch = "x86_64") && clone_state.config.hypervisor.is_firecracker() {
-        let vmm_log_path = clone_state.vm_disk_dir().join("firecracker.log");
+        // In the runtime directory below Debug, the disk directory at Debug.
+        let vmm_log_path = fcvm::firecracker::vmm_log_path(
+            &clone_state.vm_runtime_dir(),
+            &clone_state.vm_disk_dir(),
+        );
         let vmm_log = std::fs::read_to_string(&vmm_log_path)
             .with_context(|| format!("reading {}", vmm_log_path.display()))?;
         anyhow::ensure!(
@@ -5558,12 +5562,15 @@ async fn test_snapshot_clone_free_page_reporting_reaches_the_page_server() -> Re
         // the device anything: a snapshot reads its source and changes nothing in
         // it. Firecracker logs each request that changes something, so its log
         // shows the PUT that attached the device and would show a PATCH.
-        let source_vm_id = fcvm::state::StateManager::new(fcvm::paths::state_dir())
+        let source_state = fcvm::state::StateManager::new(fcvm::paths::state_dir())
             .load_state_by_pid(source_pid)
             .await
-            .context("loading the source VM's state")?
-            .vm_id;
-        let vmm_log_path = fcvm::paths::vm_disk_dir(&source_vm_id).join("firecracker.log");
+            .context("loading the source VM's state")?;
+        // In the runtime directory below Debug, the disk directory at Debug.
+        let vmm_log_path = fcvm::firecracker::vmm_log_path(
+            &source_state.vm_runtime_dir(),
+            &source_state.vm_disk_dir(),
+        );
         let vmm_log = std::fs::read_to_string(&vmm_log_path)
             .with_context(|| format!("reading {}", vmm_log_path.display()))?;
         anyhow::ensure!(

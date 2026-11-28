@@ -8,4 +8,4 @@ pub use config::{
     BalloonDevice, BootSource, Drive, FirecrackerConfig, ImageMode, MachineConfig, MmdsRuntime,
     NetworkMode as FcNetworkMode,
 };
-pub use vm::{check_log_level_env, VmManager};
+pub use vm::{check_log_level_env, vmm_log_path, VmManager, VMM_LOG_NAME};

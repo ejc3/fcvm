@@ -47,8 +47,7 @@ pub async fn cmd_balloon(args: BalloonArgs) -> Result<()> {
     // a snapshot.
     let _snapshot_lock = match args.mib {
         Some(mib) => {
-            let disk = vm_state.vm_disk_dir().join("disks/rootfs.raw");
-            Some(lock_for_set(&disk, mib, &vm, SNAPSHOT_LOCK_WAIT).await?)
+            Some(lock_for_set(&vm_state.vm_runtime_dir(), mib, &vm, SNAPSHOT_LOCK_WAIT).await?)
         }
         None => None,
     };
@@ -88,15 +87,10 @@ pub async fn cmd_balloon(args: BalloonArgs) -> Result<()> {
     Ok(())
 }
 
-/// The VM's snapshot lock for a set, or why the target was not set. `disk_path` is
-/// the VM's root disk, which is how the snapshot paths name the lock.
-async fn lock_for_set(
-    disk_path: &Path,
-    mib: u32,
-    vm: &str,
-    wait: Duration,
-) -> Result<std::fs::File> {
-    acquire_vm_snapshot_lock_within(disk_path, wait)
+/// The VM's snapshot lock for a set, or why the target was not set. `vm_dir` is the
+/// VM's runtime directory, which holds the lock.
+async fn lock_for_set(vm_dir: &Path, mib: u32, vm: &str, wait: Duration) -> Result<std::fs::File> {
+    acquire_vm_snapshot_lock_within(vm_dir, wait)
         .await
         .with_context(|| format!("taking the snapshot lock of VM {vm}"))?
         .with_context(|| {
@@ -296,8 +290,8 @@ mod tests {
     #[tokio::test]
     async fn a_set_gives_up_while_the_snapshot_lock_stays_held_and_says_nothing_was_set() {
         let dir = tempfile::tempdir().unwrap();
-        let disk = dir.path().join("disks/rootfs.raw");
-        let holder = crate::commands::common::acquire_vm_snapshot_lock(&disk)
+        let vm_dir = dir.path();
+        let holder = crate::commands::common::acquire_vm_snapshot_lock(vm_dir)
             .await
             .unwrap();
 
@@ -305,7 +299,7 @@ mod tests {
         let started = std::time::Instant::now();
         let refused = tokio::time::timeout(
             Duration::from_secs(10),
-            lock_for_set(&disk, 96, "'web'", wait),
+            lock_for_set(vm_dir, 96, "'web'", wait),
         )
         .await
         .expect("a set with a 300 ms wait was still waiting for a held lock after 10s");
@@ -324,7 +318,7 @@ mod tests {
         );
 
         drop(holder);
-        lock_for_set(&disk, 96, "'web'", wait)
+        lock_for_set(vm_dir, 96, "'web'", wait)
             .await
             .expect("the lock is free once its holder is done");
     }

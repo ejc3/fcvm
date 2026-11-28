@@ -78,6 +78,33 @@ fn firecracker_log_level(requested: Option<&str>) -> Result<&'static str> {
         })
 }
 
+/// The file name of a VM's VMM log, for both backends.
+pub const VMM_LOG_NAME: &str = "firecracker.log";
+
+/// Where a VM's VMM log goes (`--log-path`, Cloud Hypervisor's `--log-file`): its runtime
+/// directory at the default level and below, its disk directory at `Debug`.
+///
+/// The runtime directory is on tmpfs, so a start creates no entry on the store for the log,
+/// and a log there is memory: at `Info` a busy VM's log grows by kilobytes an hour. At
+/// `Debug` Firecracker's vsock muxer writes one line per packet (gigabytes an hour, see
+/// [`firecracker_log_level`]), so that log stays on the store. A value that names no level
+/// is refused when the VMM starts; until then the log is placed on the store.
+pub fn vmm_log_path(runtime_dir: &Path, disk_dir: &Path) -> PathBuf {
+    vmm_log_path_at(
+        std::env::var(FIRECRACKER_LOG_LEVEL_ENV).ok().as_deref(),
+        runtime_dir,
+        disk_dir,
+    )
+}
+
+fn vmm_log_path_at(requested: Option<&str>, runtime_dir: &Path, disk_dir: &Path) -> PathBuf {
+    let dir = match firecracker_log_level(requested) {
+        Ok("Debug") | Err(_) => disk_dir,
+        Ok(_) => runtime_dir,
+    };
+    dir.join(VMM_LOG_NAME)
+}
+
 /// How long the threads of a confined VMM have to install their seccomp filters after
 /// Firecracker reports the VM built ([`VmManager::verify_confined`]). Measured: the check
 /// waited 0 to 6 ms over the 180 confined starts of each architecture's gate run
@@ -1953,6 +1980,31 @@ mod tests {
             !msg.contains("socket not ready"),
             "launch failure must not be reported as a socket timeout, got: {msg}"
         );
+    }
+
+    /// The VMM log is in the runtime directory (tmpfs) at Info and below, and on the store at
+    /// Debug, where it grows by gigabytes an hour; a value that names no level keeps it on the
+    /// store until the start refuses the value.
+    #[test]
+    fn the_vmm_log_is_on_tmpfs_unless_it_logs_at_debug() {
+        let (runtime, disk) = (
+            Path::new("/run/x/vm/0123"),
+            Path::new("/store/vm-disks/01/vm-1"),
+        );
+        for level in [None, Some(""), Some("Info"), Some("warning"), Some("Error")] {
+            assert_eq!(
+                vmm_log_path_at(level, runtime, disk),
+                runtime.join("firecracker.log"),
+                "{level:?}"
+            );
+        }
+        for level in [Some("Debug"), Some(" debug "), Some("verbose")] {
+            assert_eq!(
+                vmm_log_path_at(level, runtime, disk),
+                disk.join("firecracker.log"),
+                "{level:?}"
+            );
+        }
     }
 
     #[test]

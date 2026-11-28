@@ -1908,8 +1908,9 @@ async fn run_vm_setup_inner(
 
     let vm_name = args.name.clone();
     info!(vm_name = %vm_name, vm_id = %vm_id, "creating VM manager");
-    // VMM debug log (named firecracker.log for both backends for tooling compatibility).
-    let vmm_log_path = disk_dir.join("firecracker.log");
+    // VMM debug log (named firecracker.log for both backends for tooling compatibility), in
+    // the runtime directory unless it is logging at Debug (`vmm_log_path`).
+    let vmm_log_path = crate::firecracker::vmm_log_path(&vm_state.vm_runtime_dir(), disk_dir);
     let _ = std::fs::File::create(&vmm_log_path);
 
     // Select the VMM backend (#632) and its binary.

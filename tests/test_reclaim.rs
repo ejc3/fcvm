@@ -221,7 +221,6 @@ async fn a_launch_inside_the_interval_leaves_a_killed_vm_to_the_launch_after_it(
         ("FCVM_DATA_DIR", data_dir_str.as_str()),
         (fcvm::sweep::EVERY_ENV, "reclaim=3600000"),
     ];
-    let owners = fcvm::reclaim::owner_dir_in(&data_dir)?;
     let result = async {
         let (name, _, _, _) = common::unique_names("reclaim-gate");
         let (mut child, pid) = common::spawn_fcvm_with_env(
@@ -254,6 +253,11 @@ async fn a_launch_inside_the_interval_leaves_a_killed_vm_to_the_launch_after_it(
         .await;
         sigkill(&mut child, pid).await?;
         let runtime_dir = observed?;
+        // A VM start's record, and a launch's sweep turn and stamp, are in the VM owner
+        // directory, in the runtime directory the launch bound the data directory to.
+        let bound = fcvm::runtime_dir::bound_to(&data_dir)?
+            .context("the launch bound the data directory to no runtime directory")?;
+        let owners = fcvm::reclaim::vm_owner_dir_in(&bound)?;
         let recorded = || {
             fcvm::reclaim::record_files(&owners)
                 .iter()

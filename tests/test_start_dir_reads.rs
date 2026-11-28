@@ -939,6 +939,33 @@ fn binds_on_the_store(binds: &BTreeMap<String, BTreeSet<String>>) -> Vec<(String
         .collect()
 }
 
+/// The directories under the data directory where a start may create an entry: its VM's disk
+/// directory, made in its bucket of `vm-disks`, and the clone disk's rename in that directory's
+/// `disks/`, which the snapshot made. A start's other entries belong in the runtime directory
+/// on tmpfs: its owner record (`crate::reclaim::begin_vm`), the VM's snapshot lock and, below
+/// `Debug`, its VMM log. On the store each entry joins a btrfs transaction and waits out the
+/// commit another start's snapshot forced.
+const STORE_CREATES_ALLOWED: [&str; 2] = [
+    "<data>/vm-disks/<b256>",
+    "<data>/vm-disks/<b256>/<vm>/disks",
+];
+
+/// The directories under the data directory (the runtime directory's fallback place in it,
+/// `<data>/run`, left out) where a start created an entry outside [`STORE_CREATES_ALLOWED`],
+/// with the calls.
+fn store_creates_outside_the_disk_directory(
+    labels: &BTreeMap<String, BTreeSet<String>>,
+) -> Vec<(String, Vec<String>)> {
+    labels
+        .iter()
+        .filter(|(dir, _)| {
+            (dir.starts_with("<data>/") && !dir.starts_with("<data>/run/")) || *dir == "<data>"
+        })
+        .filter(|(dir, _)| !STORE_CREATES_ALLOWED.contains(&dir.as_str()))
+        .map(|(dir, made)| (dir.clone(), made.iter().cloned().collect()))
+        .collect()
+}
+
 /// The entry-creating calls each directory key received in the traced starts of this
 /// process ([`creates_of`]), for a finding to name. One test runs per process.
 static CREATE_LABELS: std::sync::Mutex<BTreeMap<String, BTreeSet<String>>> =
@@ -1350,6 +1377,38 @@ mod parsing {
                 "<data>/vm-disks/<b256>/<vm>".to_string(),
                 vec!["bind vsock.sock_4999 = 0".to_string()]
             )]
+        );
+    }
+
+    /// On the store a start may make its disk directory and rename the clone's disk in it;
+    /// an owner record, a snapshot lock or a VMM log there is a finding, and so is anything
+    /// else under the data directory but its runtime directory's fallback place.
+    #[test]
+    fn only_the_disk_directory_and_its_rename_are_allowed_on_the_store() {
+        let labels: BTreeMap<String, BTreeSet<String>> = [
+            ("<data>/vm-disks/<b256>", "mkdirat vm-x = 0"),
+            (
+                "<data>/vm-disks/<b256>/<vm>/disks",
+                "renameat2 rootfs.raw = 0",
+            ),
+            ("<data>/reclaim/1000/<b256>", "openat vm-x.lock = 3"),
+            ("<data>/vm-disks/<b256>/<vm>", "openat snapshot.lock = 4"),
+            ("<data>/run/boot-<id>/vm/<vm>", "openat firecracker.log = 5"),
+            (
+                "/run/fcvm-0/k/boot-<id>/reclaim/0/<b256>",
+                "openat vm-x.lock = 3",
+            ),
+        ]
+        .into_iter()
+        .map(|(dir, call)| (dir.to_string(), BTreeSet::from([call.to_string()])))
+        .collect();
+        let found: Vec<String> = store_creates_outside_the_disk_directory(&labels)
+            .into_iter()
+            .map(|(dir, _)| dir)
+            .collect();
+        assert_eq!(
+            found,
+            ["<data>/reclaim/1000/<b256>", "<data>/vm-disks/<b256>/<vm>"]
         );
     }
 
@@ -2048,8 +2107,9 @@ mod detector {
 mod directory_consumers {
     use std::path::{Path, PathBuf};
 
-    /// What fcvm keeps in a VM's runtime directory and nowhere else.
-    const RUNTIME_FILES: [&str; 7] = [
+    /// What fcvm keeps in a VM's runtime directory and nowhere else. The VMM log is not one:
+    /// at Debug it is in the disk directory.
+    const RUNTIME_FILES: [&str; 8] = [
         "pasta.pid",
         "firecracker.sock",
         "vsock.sock",
@@ -2057,6 +2117,7 @@ mod directory_consumers {
         "container-ready",
         "container-exit",
         "rdp.sock",
+        "snapshot.lock",
     ];
     /// What names a VM's disk directory, in the code that builds a path on it.
     const DISK_DIR: [&str; 5] = [
@@ -2082,7 +2143,7 @@ mod directory_consumers {
     ];
 
     /// A consumer whose shape is the rule's on purpose, with why.
-    const ALLOWED: [(&str, &str, &str); 6] = [
+    const ALLOWED: [(&str, &str, &str); 8] = [
         (
             "src/commands/vm.rs",
             "source_vsock_socket_path = Some(disk_dir.join(\"vsock.sock\"))",
@@ -2107,6 +2168,16 @@ mod directory_consumers {
             "tests/test_race_gym_controller.rs",
             "",
             "lock names the gym masks, not paths it reaps",
+        ),
+        (
+            "tests/test_race_gym_controller.rs",
+            "\"#/snapshot.lock\",",
+            "a lock name the gym masks: a VM runtime directory's snapshot lock",
+        ),
+        (
+            "tests/race_gym/mod.rs",
+            "lock == \"#/snapshot.lock\"",
+            "a lock name the gym masks: a VM runtime directory's snapshot lock",
         ),
         (
             "tests/test_diff_snapshot.rs",
@@ -3054,6 +3125,19 @@ mod start {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone();
+            let made_on_the_store = CREATE_LABELS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            for (dir, calls) in store_creates_outside_the_disk_directory(&made_on_the_store) {
+                report.push_str(&format!(
+                    "a start created an entry on the store in {dir} ({}): only its disk \
+                     directory and the clone disk's rename belong on the store; the owner \
+                     record, the VM's snapshot lock and its VMM log belong in the runtime \
+                     directory\n",
+                    calls.join(", ")
+                ));
+            }
             for (dir, sockets) in binds_on_the_store(&bound) {
                 report.push_str(&format!(
                     "a start bound a Unix socket on the store in {dir} ({}): a bind there joins a \

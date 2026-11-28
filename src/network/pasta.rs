@@ -5005,10 +5005,14 @@ mod tests {
                 let vm_id = format!("vm-{}", uuid::Uuid::new_v4().simple());
                 // Made as a start makes it: binding the store's runtime directory first, so
                 // its place gets its own mode and owner, not this process's umask.
+                let (owner, _) =
+                    crate::reclaim::begin_vm(&vm_id).expect("recording the VM's directories");
                 let dirs = crate::paths::create_vm_runtime_dir(&vm_id)
                     .await
                     .expect("creating the VM's directories");
                 let _ = std::fs::remove_dir_all(&dirs.disk);
+                // The test removes what it made itself.
+                owner.discard().expect("dropping the VM's owner record");
                 let runtime_dir = dirs.runtime;
                 let (holder, holder_pid) = crate::commands::common::spawn_namespace_holder()
                     .await

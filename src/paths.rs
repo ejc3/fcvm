@@ -429,9 +429,23 @@ impl VmDirs {
 /// the first start of a store makes all the buckets, with `vm-disks`' owner and permission
 /// bits, so root's and a user's VMs share them when they share a data directory). One that
 /// exists already is used: a `--disk-dir` launch makes it before it stages the directory.
+///
+/// Refused unless a live owner of this process has recorded the directory
+/// (`crate::reclaim::begin_vm`): after a reboot a sweep removes every disk directory no owner
+/// record names, and that is safe only because each one is recorded before it is made.
 pub async fn create_vm_disk_dir(vm_id: &str) -> anyhow::Result<PathBuf> {
     use anyhow::Context;
     let dir = vm_disk_dir(vm_id);
+    anyhow::ensure!(
+        crate::reclaim::is_recorded(
+            vm_id,
+            &crate::reclaim::Resource::RuntimeDir { path: dir.clone() }
+        ),
+        "refusing to make the disk directory {} of {vm_id}: no owner of this process has \
+         recorded it (crate::reclaim::begin_vm), and a sweep takes a disk directory no record \
+         names for one of an earlier boot",
+        dir.display()
+    );
     let bucket = vm_bucket(vm_id);
     let vm_disks = vm_disks_dir_of(&dir);
     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
@@ -834,6 +848,19 @@ mod tests {
         // An empty id names the directory every VM's runtime directory is in, so nothing
         // may derive a directory to remove from one.
         assert_eq!(vm_runtime_dir_under(runtime, ""), runtime.join("vm"));
+    }
+
+    /// A disk directory no owner of this process has recorded is not made: after a reboot the
+    /// sweep removes every disk directory no record names (`crate::reclaim::begin_vm`).
+    #[tokio::test]
+    async fn a_disk_directory_no_owner_recorded_is_not_made() {
+        let vm_id = format!("vm-{}", uuid::Uuid::new_v4().simple());
+        let error = create_vm_disk_dir(&vm_id).await.unwrap_err().to_string();
+        assert!(
+            error.contains("refusing to make the disk directory"),
+            "{error}"
+        );
+        assert!(!vm_disk_dir(&vm_id).exists());
     }
 }
 

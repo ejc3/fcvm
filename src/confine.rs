@@ -2395,7 +2395,7 @@ mod tests {
         let resolve = inner.find("crate::confine::resolve(").unwrap();
         for effect in [
             "reclaim_abandoned_if_due()",
-            "Owner::begin(",
+            "reclaim::begin_vm(",
             "EarlyPrefill::start(",
         ] {
             assert!(
@@ -2405,7 +2405,7 @@ mod tests {
         }
         let raw = body(snapshot, "async fn cmd_snapshot_run_raw(");
         let resolve = raw.find("crate::confine::resolve(").unwrap();
-        for effect in ["reclaim_abandoned_if_due()", "Owner::begin("] {
+        for effect in ["reclaim_abandoned_if_due()", "reclaim::begin_vm("] {
             assert!(
                 resolve < raw.find(effect).unwrap(),
                 "raw restore: {effect} first"

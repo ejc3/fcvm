@@ -2038,8 +2038,10 @@ How it works:
 - Path printed at end: `📋 Debug log: /tmp/fcvm-test-logs/{name}-{timestamp}.log`
 - CI uploads `/tmp/fcvm-test-logs/` as artifacts (7 day retention)
 - Tests add `--setup` flag automatically, so missing initrd auto-creates
-- Firecracker's own log (`firecracker.log` in the VM's data directory, its last 16 MiB copied
-  to `/tmp/fcvm-firecracker-<vm_id>.log` at teardown) is written at `Info`.
+- Firecracker's own log (`firecracker.log`, in the VM's runtime directory below `Debug` and in its
+  disk directory at `Debug`; its last 16 MiB copied to `/tmp/fcvm-firecracker-<vm_id>.log` at
+  teardown, and by the sweep that reclaims a killed VM's directories) is written at `Info`.
+  On tmpfs it is memory, and a host crash loses the log of every VM running at that moment.
   `FCVM_FIRECRACKER_LOG_LEVEL=Debug` raises it, and then the vsock muxer logs one line per
   packet: 311 MiB for a 75 s FUSE workload in a small VM, and 9.99 GiB in the first 84 minutes
   of a 128 GiB guest whose volumes are FUSE over vsock.
@@ -4098,10 +4100,9 @@ data_dir (default: /mnt/fcvm-btrfs, override per nesting level)
 │   ├── disks/                    # CoW reflink copies or a subvolume snapshot, extra disks, --disk-dir images
 │   ├── disk-dir-staging/         # a --disk-dir copy while its image is built
 │   ├── ch-restore/               # a Cloud Hypervisor clone's copy of its snapshot's files
-│   ├── firecracker.log, ch-console.log, container.log  # the VMM log (unbounded), the CH console, a prepare's output
-│   └── snapshot.lock             # the per-VM snapshot lock
+│   └── ch-console.log, container.log, firecracker.log  # the CH console, a prepare's output, the VMM log at Debug
 ├── state/{layout,runtime}        # which runtime directory holds this store's VM states
-├── reclaim/{euid}/<b>/{id}.json   # what a live fcvm made on the host, in buckets; a dead one's is reclaimed by the first launch 1 s or more after the last sweep began, or the next setup, snapshot import or export (src/reclaim.rs)
+├── reclaim/{euid}/<b>/{id}.json   # what a live fcvm other than a VM start made on the host (image export, setup, snapshot staging), in buckets; a dead one's is reclaimed by the first launch 1 s or more after the last sweep began, or the next setup, snapshot import or export (src/reclaim.rs)
 ├── pmem/{sha}.img                # --pmem copies, one per image content and owner, read-only
 ├── pmem/{sha}.source             # symlink from an image's path and file identity to its copy
 └── snapshots/{name}/             # Firecracker snapshots
@@ -4110,9 +4111,12 @@ data_dir (default: /mnt/fcvm-btrfs, override per nesting level)
 runtime_dir (/run/fcvm-<uid>/<key of data_dir>/boot-<boot>, or <data_dir>/run/boot-<boot>)
 ├── store                         # the data directory this serves, and the binding's id
 ├── state/vms/<b>/{vm_id}.json    # VM state files, in buckets
+├── reclaim/{euid}/<b>/{vm_id}.json  # a VM start's owner record (crate::reclaim::begin_vm); after a reboot the
+│                                 # first sweep removes the disk directories no record names
 ├── vm/<16 hex digits of vm_id>/  # a VM's runtime directory, paths::vm_runtime_dir: firecracker.sock,
 │                                 # vsock.sock and vsock.sock_<port>, pasta.pid, container-ready,
-│                                 # container-exit, the memory server's socket and failure note, rdp/
+│                                 # container-exit, the memory server's socket and failure note, rdp/,
+│                                 # snapshot.lock (the per-VM snapshot lock), firecracker.log below Debug
 └── netpool/<user>/               # the namespace pool's socket and lock
 ```
 

@@ -799,13 +799,15 @@ impl<'a> Run<'a> {
 }
 
 /// Whether a lock (as a lock-wait event names it, masked) belongs to one run: its snapshot's
-/// generation lock or one of its VMs' directories or state files (in a bucket under
-/// `state/vms/`, whose name the mask leaves alone when it has no digit). Concurrent runs
-/// share the rest (the state sweep and loopback locks, the image cache, the setup store).
+/// generation lock, one of its VMs' directories or state files (in a bucket under
+/// `state/vms/`, whose name the mask leaves alone when it has no digit), or a VM's snapshot
+/// lock in its runtime directory (`vm/<16 hex digits>/snapshot.lock`). Concurrent runs share
+/// the rest (the state sweep and loopback locks, the image cache, the setup store).
 pub fn run_owned_lock(lock: &str) -> bool {
     lock.starts_with("snapshots/")
         || lock.starts_with("vm-disks/")
         || lock.starts_with("vm-#/")
+        || lock == "#/snapshot.lock"
         || (lock.starts_with("state/vms/") && lock.ends_with(".json.lock"))
 }
 

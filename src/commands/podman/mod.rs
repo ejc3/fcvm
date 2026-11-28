@@ -1043,7 +1043,7 @@ async fn settle_balloon_check(ctx: &mut VmContext) -> Result<()> {
         return Ok(());
     }
     let client = crate::firecracker::FirecrackerClient::new(ctx.data_dir.join("firecracker.sock"))?;
-    crate::commands::common::require_active_balloon(&client, &ctx.disk_path).await?;
+    crate::commands::common::require_active_balloon(&client, &ctx.data_dir).await?;
     ctx.balloon_check_due = false;
     info!("the guest brought up its balloon device with free page reporting");
     Ok(())
@@ -1995,14 +1995,7 @@ async fn prepare_vm_for_lifecycle(
     // The VM's directories outlive this process unless teardown removes them, so they are
     // recorded before anything creates them, and a SIGKILLed run leaves them to the next
     // launch to reclaim (crate::reclaim).
-    let reclaim_owner = crate::reclaim::Owner::begin(&vm_id)?;
-    let vm_dirs = paths::VmDirs::for_start(&vm_id)?;
-    reclaim_owner.record(crate::reclaim::Resource::RuntimeDir {
-        path: vm_dirs.runtime.clone(),
-    })?;
-    reclaim_owner.record(crate::reclaim::Resource::RuntimeDir {
-        path: vm_dirs.disk.clone(),
-    })?;
+    let (reclaim_owner, vm_dirs) = crate::reclaim::begin_vm(&vm_id)?;
 
     // Resolve the extra disks for the snapshot key ONCE: the key carries each read-only
     // --disk-dir's content hash, taken in place, so a cache hit copies nothing. A cold
@@ -3224,7 +3217,7 @@ pub async fn run_vm_loop(ctx: &mut VmContext, cancel: CancellationToken) -> Resu
             _ = watchdog.expired() => {
                 warn!(
                     deadline_s = GUEST_POWEROFF_DEADLINE.as_secs(),
-                    log = %ctx.disk_dir.join("firecracker.log").display(),
+                    log = %crate::firecracker::vmm_log_path(&ctx.data_dir, &ctx.disk_dir).display(),
                     "the guest did not power off after the container exited; killing the VMM and reporting the container's exit code"
                 );
                 watchdog
@@ -4998,23 +4991,19 @@ mod tests {
                 .unwrap_or_else(|| panic!("prepare_vm_for_lifecycle has no {needle:?}"))
         };
         let reclaimed = at("crate::reclaim::reclaim_abandoned_if_due().await");
-        let owned = at("crate::reclaim::Owner::begin(&vm_id)?");
-        let recorded = at("crate::reclaim::Resource::RuntimeDir {\n        path: vm_dirs.runtime");
-        let recorded_disk =
-            at("crate::reclaim::Resource::RuntimeDir {\n        path: vm_dirs.disk");
+        // begin_vm records both directories (`crate::reclaim::begin_vm`).
+        let recorded = at("crate::reclaim::begin_vm(&vm_id)?");
         let staged = at("DiskDirStaging::resolve(");
         let disk_created = at("paths::create_vm_disk_dir(&vm_id)");
         let created = at("paths::create_vm_runtime_dir(&vm_id)");
         assert!(
-            reclaimed < owned && owned < recorded && owned < recorded_disk,
-            "the launch must reclaim, then begin its owner, then record"
+            reclaimed < recorded,
+            "the launch must reclaim, then begin its owner and record"
         );
-        for record in [recorded, recorded_disk] {
-            assert!(
-                record < staged && record < disk_created && record < created,
-                "a VM directory is created before it is recorded"
-            );
-        }
+        assert!(
+            recorded < staged && recorded < disk_created && recorded < created,
+            "a VM directory is created before it is recorded"
+        );
         assert!(
             disk_created < staged,
             "the --disk-dir staging makes the VM's bucket itself, with this process's owner \
@@ -5031,17 +5020,10 @@ mod tests {
                 .unwrap_or_else(|| panic!("cmd_snapshot_run_inner has no {needle:?}"))
         };
         let reclaimed = at("crate::reclaim::reclaim_abandoned_if_due().await");
-        let owned = at("crate::reclaim::Owner::begin(&vm_id)?");
-        let recorded = at("crate::reclaim::Resource::RuntimeDir {\n        path: vm_dirs.runtime");
-        let recorded_disk =
-            at("crate::reclaim::Resource::RuntimeDir {\n        path: vm_dirs.disk");
+        let recorded = at("crate::reclaim::begin_vm(&vm_id)?");
         let created = at("paths::create_vm_runtime_dir(&vm_id)");
         assert!(
-            reclaimed < owned
-                && owned < recorded
-                && owned < recorded_disk
-                && recorded < created
-                && recorded_disk < created,
+            reclaimed < recorded && recorded < created,
             "a restore must reclaim, begin its owner and record its directories, in that \
              order, before creating them"
         );

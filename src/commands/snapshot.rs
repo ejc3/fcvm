@@ -1727,7 +1727,7 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
         // the VM lock first may have advanced snapshot_name while we acquired generation
         // locks. Neither stale observation is safe to use.
         let vm_lock = super::common::acquire_vm_snapshot_lock_for_create(
-            &vm_disk_path,
+            &vm_state.vm_runtime_dir(),
             &state_manager,
             &vm_state.vm_id,
             super::common::RESTORE_PUBLICATION_LIMIT,
@@ -3347,14 +3347,8 @@ async fn cmd_snapshot_run_inner(
     // clone leaves it to the next sweep to reclaim (crate::reclaim).
     crate::reclaim::reclaim_abandoned_if_due().await;
     let vm_id = generate_vm_id();
-    let reclaim_owner = crate::reclaim::Owner::begin(&vm_id)?;
-    let vm_dirs = paths::VmDirs::for_start(&vm_id)?;
-    reclaim_owner.record(crate::reclaim::Resource::RuntimeDir {
-        path: vm_dirs.runtime.clone(),
-    })?;
-    reclaim_owner.record(crate::reclaim::Resource::RuntimeDir {
-        path: vm_dirs.disk.clone(),
-    })?;
+    // Held to the end of the restore: its lock keeps a sweep off the clone's directories.
+    let (_reclaim_owner, vm_dirs) = crate::reclaim::begin_vm(&vm_id)?;
     // A GPU restore's hugepage prefill starts here, as soon as the restore's Firecracker is
     // known, beside the checks and the clone's setup (its state, volume servers and network);
     // the memory backend below waits for it. Only a direct Firecracker restore prefills. GPUs
@@ -4664,9 +4658,8 @@ async fn cmd_snapshot_run_inner(
     let mut publication_lock: Option<std::fs::File> = None;
     let restore_completion_result = match restore_completion_result {
         Ok(RestoreAck::Acked { guest_phases }) if args.prepare.is_none() => {
-            let vm_disk = disk_dir.join("disks/rootfs.raw");
             let locked = tokio::select! {
-                lock = super::common::acquire_vm_snapshot_lock(&vm_disk) => lock.map(Some),
+                lock = super::common::acquire_vm_snapshot_lock(&data_dir) => lock.map(Some),
                 _ = cancel.cancelled() => Ok(None),
             };
             match locked {
@@ -5252,7 +5245,7 @@ async fn cmd_snapshot_run_inner(
                 _ = watchdog.expired() => {
                     warn!(
                         deadline_s = super::podman::GUEST_POWEROFF_DEADLINE.as_secs(),
-                        log = %disk_dir.join("firecracker.log").display(),
+                        log = %crate::firecracker::vmm_log_path(&data_dir, &disk_dir).display(),
                         "the guest did not power off after the container exited; killing the VMM"
                     );
                     if let Err(error) = watchdog.fire(vm_manager.as_mut()) {
@@ -6390,14 +6383,7 @@ async fn cmd_snapshot_run_raw(
 
     crate::reclaim::reclaim_abandoned_if_due().await;
     let vm_id = generate_vm_id();
-    let reclaim_owner = crate::reclaim::Owner::begin(&vm_id)?;
-    let vm_dirs = paths::VmDirs::for_start(&vm_id)?;
-    reclaim_owner.record(crate::reclaim::Resource::RuntimeDir {
-        path: vm_dirs.runtime.clone(),
-    })?;
-    reclaim_owner.record(crate::reclaim::Resource::RuntimeDir {
-        path: vm_dirs.disk.clone(),
-    })?;
+    let (reclaim_owner, vm_dirs) = crate::reclaim::begin_vm(&vm_id)?;
     let vm_name = args
         .name
         .clone()
@@ -9006,7 +8992,7 @@ mod tests {
         // Taken before the acknowledgement is recorded, and held across the test hold, the
         // output handshake and the port check, to the publication.
         let steps = [
-            at("super::common::acquire_vm_snapshot_lock(&vm_disk)"),
+            at("super::common::acquire_vm_snapshot_lock(&data_dir)"),
             at("publish_restore_acknowledged(&state_manager,&mutvm_state)"),
             at("failpoint::hit_async(\"restore.acked_pre_verify\")"),
             at("wait_for_restored_output("),

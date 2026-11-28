@@ -582,14 +582,7 @@ async fn cmd_vm_run(mut args: VmRunArgs) -> Result<()> {
     // directories are recorded before anything creates them (crate::reclaim).
     crate::reclaim::reclaim_abandoned_if_due().await;
     let vm_id = generate_vm_id();
-    let reclaim_owner = crate::reclaim::Owner::begin(&vm_id)?;
-    let vm_dirs = paths::VmDirs::for_start(&vm_id)?;
-    reclaim_owner.record(crate::reclaim::Resource::RuntimeDir {
-        path: vm_dirs.runtime.clone(),
-    })?;
-    reclaim_owner.record(crate::reclaim::Resource::RuntimeDir {
-        path: vm_dirs.disk.clone(),
-    })?;
+    let (reclaim_owner, _) = crate::reclaim::begin_vm(&vm_id)?;
     paths::check_socket_path_budget(&vm_id)?;
     // Refused when the host requires confinement: this command does not confine.
     let decision = crate::confine::resolve(&crate::confine::Request {
@@ -786,7 +779,7 @@ async fn boot_raw_vm(
     let backend = vm_slot.insert(Box::new(CloudHypervisorBackend::new(
         vm_id.clone(),
         data_dir.join("firecracker.sock"),
-        Some(disk_dir.join("firecracker.log")),
+        Some(crate::firecracker::vmm_log_path(data_dir, disk_dir)),
         decision.clone(),
     )) as Box<dyn Hypervisor>);
     backend

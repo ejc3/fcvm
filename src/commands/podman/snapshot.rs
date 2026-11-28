@@ -296,7 +296,7 @@ pub async fn create_podman_snapshot(
         let vm_lock = crate::commands::common::unless_cancelled(
             cancel,
             "the per-VM snapshot lock",
-            crate::commands::common::acquire_vm_snapshot_lock(disk_path),
+            crate::commands::common::acquire_vm_snapshot_lock(&vm_state.vm_runtime_dir()),
         )
         .await?;
         let fresh_state = state_manager
@@ -656,7 +656,7 @@ mod tests {
             "create_podman_snapshot does not keep the per-VM snapshot lock past its retry loop",
         );
         let taken = body
-            .find("acquire_vm_snapshot_lock(disk_path)")
+            .find("acquire_vm_snapshot_lock(&vm_state.vm_runtime_dir())")
             .expect("create_podman_snapshot does not take the per-VM snapshot lock");
         let saved = body
             .find("create_snapshot_core(")
@@ -689,7 +689,7 @@ mod tests {
             .expect("no create_podman_snapshot");
         let body = &code[start..];
         let locked = body
-            .find("acquire_vm_snapshot_lock(disk_path)")
+            .find("acquire_vm_snapshot_lock(&vm_state.vm_runtime_dir())")
             .expect("create_podman_snapshot does not take the per-VM snapshot lock");
         let compared = body.find(".balloon_target_mib()").expect(
             "create_podman_snapshot does not read the VM's balloon target before a startup \
