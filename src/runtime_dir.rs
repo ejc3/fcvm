@@ -1469,7 +1469,14 @@ mod tests {
         bind(&fixture.data, &new, Access::Write, &host).unwrap();
         // What an earlier build recorded: the same binding, under the old place's name.
         let old_dir = fixture.data.join("runtime").join(host.boot_name());
+        // Made as that build made it, 0755 whatever this process's umask (a box's 002 left it
+        // group-writable, which the binding refuses).
         std::fs::create_dir_all(old_dir.parent().unwrap()).unwrap();
+        std::fs::set_permissions(
+            old_dir.parent().unwrap(),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
         std::fs::rename(&new.dir, &old_dir).unwrap();
         let mut binding = fixture.binding();
         binding.runtime_dir = old_dir.clone();
