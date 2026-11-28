@@ -106,6 +106,27 @@ const RETILE_LEAD_FRAMES = 15;
 const RECLAIM_KEPT_MS = 60_000;
 /** Races the scoreboard's medians are over. */
 const RACES_KEPT = 20;
+/** The keys each intent reads from its args: `Intent::arg_keys` in fleet/core/src/event.rs. */
+const INTENT_ARG_KEYS: Record<string, readonly string[]> = {
+  restart_now: [], wake: [], claim_gpu: [], potato_faster: [], potato_restart: [], renders_clear: [],
+  relaunch: ["tile"],
+  nudge: ["target"],
+  word: ["text", "text_style"],
+  light: ["pos", "color"],
+  resume_claim: ["token"],
+  release_gpu: ["claim"], release_phone: ["claim"], release_windows: ["claim"], release_minecraft: ["claim"],
+  claim_camera: ["drag"],
+  claim_autopilot: ["on"],
+  claim_phone: ["phone"],
+  renders_overlay: ["text"],
+  renders_transform: ["name"],
+  phones_zoom: ["out"],
+  phone_action: ["action", "claim", "x", "y"],
+  windows_reset: ["slot", "all"], minecraft_reset: ["slot", "all"],
+  claim_windows: ["slot"], claim_minecraft: ["slot"], minecraft_fork: ["slot"],
+  windows_action: ["action", "claim"],
+};
+
 /** Why a claim_gpu without the page's token is refused (src/fleet/coord/live.rs CLAIM_TOKEN_REFUSAL). */
 const CLAIM_TOKEN_REFUSAL = "claim_gpu needs args.token: 32 to 128 letters, digits, - or _, made by the page";
 /** Why a late viewer's claim_gpu, resume_claim or claim_phone is refused (src/fleet/coord/live.rs LATE_CLAIM). */
@@ -745,11 +766,26 @@ export class MockCoordinator {
   }
 
   private log(c: Act, summary: string, outcome: string): void {
-    // A refused word's text appears nowhere, not even in its arguments; a claim's and a
-    // resume's args are the claim's token, which only its viewer holds (fleet-core apply.rs).
-    const hidden = (c.name === "word" && outcome === "refused") || c.name === "claim_gpu" || c.name === "resume_claim";
-    const args = hidden ? {} : c.args;
-    this.actions = [...this.actions, { at: this.now(), viewer: c.viewer, id: c.id, name: c.name, args, summary, outcome }].slice(-50);
+    // An action shows what was parsed and committed (fleet-core apply.rs): a refused intent
+    // shows `{}`, a committed one only the keys its name reads, a claim's and a resume's
+    // args are the claim's token, which only its viewer holds, and a name that is not an
+    // intent shows as `unknown` with a fixed summary.
+    const keys = INTENT_ARG_KEYS[c.name];
+    const hidden = !keys || outcome !== "committed" || c.name === "claim_gpu" || c.name === "resume_claim";
+    const args: Record<string, unknown> = {};
+    if (!hidden) {
+      for (const k of keys) {
+        const v = c.args[k];
+        if (v === undefined) continue;
+        if (k === "drag" && typeof v === "object" && v !== null) {
+          const drag: Record<string, unknown> = {};
+          for (const n of ["yaw_deg", "pitch_deg", "dive"]) if (n in v) drag[n] = (v as Record<string, unknown>)[n];
+          args[k] = drag;
+        } else args[k] = v;
+      }
+    }
+    const name = keys ? c.name : "unknown";
+    this.actions = [...this.actions, { at: this.now(), viewer: c.viewer, id: c.id, name, args, summary: keys ? summary : "unknown intent", outcome }].slice(-50);
   }
 
   private refuse(c: Act, reason: string): Receipt {
