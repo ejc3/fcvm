@@ -549,6 +549,9 @@ pub struct ConsoleShared {
     pipe_wr: OwnedFd,
     /// Bytes the writer thread has taken out of the pipe (responsibility taken).
     enqueued: AtomicU64,
+    /// Held by the writer from its read of the pipe until the bytes it read are in
+    /// `enqueued`, so [`ConsoleShared::unsent`] never looks while bytes are in neither.
+    counting: Mutex<()>,
     /// Bytes written to the console, handed to the host as restore progress, or
     /// deliberately dropped.
     /// Invariant: `enqueued - disposed` is what the writer still holds: its pending
@@ -688,6 +691,7 @@ fn setup(console_fd: OwnedFd) -> nix::Result<Arc<ConsoleShared>> {
         pipe_rd,
         pipe_wr,
         enqueued: AtomicU64::new(0),
+        counting: Mutex::new(()),
         disposed: AtomicU64::new(0),
         dropped: AtomicU64::new(0),
         gate: AtomicUsize::new(0),
@@ -748,6 +752,7 @@ fn writer_loop(state: Arc<ConsoleShared>) {
         // 1) Drain the pipe (non-blocking) so producers can never wedge on it.
         fresh.clear();
         loop {
+            let counting = state.counting.lock().unwrap_or_else(|e| e.into_inner());
             match read(&state.pipe_rd, &mut buf) {
                 Ok(0) => break, // all write ends closed (cannot happen: we hold one)
                 Ok(n) => {
@@ -756,6 +761,7 @@ fn writer_loop(state: Arc<ConsoleShared>) {
                         state.stall_after_read_ms.load(Ordering::SeqCst),
                     ));
                     state.enqueued.fetch_add(n as u64, Ordering::SeqCst);
+                    drop(counting);
                     fresh.extend_from_slice(&buf[..n]);
                     // Route what was read before reading on, so a flood is bounded by
                     // the caps the routing applies and not held here.
@@ -934,6 +940,22 @@ impl ConsoleShared {
         }
     }
 
+    /// See [`unsent`]. A line counts from the moment its write to the pipe returns: it
+    /// is in the pipe, or the writer has it. The writer reads the pipe and counts what it
+    /// read under `counting`, which this takes, so no byte is between the two when the
+    /// sum is made. Without that a line the writer had read and not yet counted read as
+    /// sent, and `vitals::PileupOut` took a slow console's line to have cost nothing.
+    fn unsent(&self) -> Option<u64> {
+        let _counting = self.counting.lock().unwrap_or_else(|e| e.into_inner());
+        let piped = u64::try_from(self.pipe_backlog()).ok()?;
+        let held = self
+            .enqueued
+            .load(Ordering::SeqCst)
+            .saturating_sub(self.disposed.load(Ordering::SeqCst));
+        let queued = u64::try_from(self.uart_backlog()).ok()?;
+        Some(piped + held + queued)
+    }
+
     /// Everything logged before this call has been handed to the console (or
     /// dropped): the pipe is empty and the writer holds no pending bytes.
     fn flushed(&self) -> bool {
@@ -1074,17 +1096,11 @@ pub fn send_to_host(line: &str) -> bool {
             .is_ok()
 }
 
-/// Bytes of this guest's console output that have not left for the UART: what the writer
-/// thread still holds plus what the tty has queued. None when there is no console of this
-/// module's, or the tty will not say what it has queued.
+/// Bytes of this guest's console output that have not left for the UART: what is still in
+/// the pipe, what the writer thread holds, and what the tty has queued. None when there
+/// is no console of this module's, or the pipe or the tty will not say what it holds.
 pub fn unsent() -> Option<u64> {
-    let state = CONSOLE.get()?;
-    let held = state
-        .enqueued
-        .load(Ordering::SeqCst)
-        .saturating_sub(state.disposed.load(Ordering::SeqCst));
-    let queued = u64::try_from(state.uart_backlog()).ok()?;
-    Some(held + queued)
+    CONSOLE.get()?.unsent()
 }
 
 /// A snapshot boundary is behind this guest and a restore of it may be under way: from
@@ -2059,6 +2075,39 @@ mod tests {
         assert_eq!(
             settled_console(&state, &mut console_rd),
             "[fc-agent] read and not counted yet\n"
+        );
+    }
+
+    /// A line is unsent from the moment it is in the pipe. The writer reads the pipe and
+    /// counts what it read a moment later; a look in between saw the line in neither
+    /// place and called the console drained, so a pile-up line a slow console had not
+    /// begun to send was taken to have cost nothing.
+    ///
+    /// RED BEFORE `counting`: the first assertion read Some(0).
+    #[test]
+    fn a_line_the_writer_has_read_and_not_counted_is_unsent() {
+        let (console_wr, _console_rd) = fake_console();
+        let state = setup(console_wr).unwrap();
+        // The console is held, so the line stays with the writer once it is counted.
+        let _held = state
+            .quiesce()
+            .expect("quiesce on a pipe-backed console must report drained");
+        state.stall_after_read_ms.store(300, Ordering::SeqCst);
+        let line = b"[fcvm-vitals] pileup r=12 b=0\n";
+        write_pipe(&state, line);
+        assert_eq!(
+            state.unsent(),
+            Some(line.len() as u64),
+            "a line just written to the pipe read as sent"
+        );
+        assert!(
+            wait_until(|| state.pipe_backlog() == 0, Duration::from_secs(120)),
+            "the writer did not read the pipe"
+        );
+        assert_eq!(
+            state.unsent(),
+            Some(line.len() as u64),
+            "a line the writer had read read as sent"
         );
     }
 

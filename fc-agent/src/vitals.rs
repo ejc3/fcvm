@@ -591,24 +591,40 @@ fn unavailable_line(error: &str) -> String {
     bounded(format!("unavailable: {error}"), PILEUP_LIMIT)
 }
 
+/// A line of the pile-up check, and whether it is the first of its pile-up: the one a
+/// console gets whatever its pace (`PileupOut`).
+pub struct PileupLine {
+    pub first: bool,
+    pub text: String,
+}
+
 impl Pileup {
     /// The line to print this second, if any: which threads are runnable while
     /// many are, or, once, why that cannot be told.
-    pub fn tick(&mut self, now: u64) -> Option<String> {
-        match self.line(now) {
-            Ok(line) => line,
+    pub fn tick(&mut self, now: u64) -> Option<PileupLine> {
+        let line = self.line(now);
+        self.told(line)
+    }
+
+    /// What [`Self::tick`] returns for what [`Self::line`] found. The line that says a
+    /// pile-up cannot be told is said once and never again, so it is a first line
+    /// wherever it falls: as a later line of a pile-up a slow console held it back, and
+    /// nothing said it a second time.
+    fn told(&mut self, line: Result<Option<String>, String>) -> Option<PileupLine> {
+        match line {
+            Ok(text) => text.map(|text| PileupLine {
+                first: self.since == self.last,
+                text,
+            }),
             Err(_) if self.said_unavailable => None,
             Err(error) => {
                 self.said_unavailable = true;
-                Some(unavailable_line(&error))
+                Some(PileupLine {
+                    first: true,
+                    text: unavailable_line(&error),
+                })
             }
         }
-    }
-
-    /// Whether the line [`Self::tick`] just returned is the first of its
-    /// pile-up. The line that says a pile-up cannot be told counts as one.
-    pub fn at_its_first_line(&self) -> bool {
-        self.since.is_none() || self.since == self.last
     }
 
     /// Whether a line is due at second `now` of a pile-up, which this records.
@@ -1193,13 +1209,54 @@ mod tests {
     #[test]
     fn a_pileup_says_which_line_is_its_first() {
         let mut pileup = Pileup::default();
-        assert!(pileup.due(100) && pileup.at_its_first_line());
-        assert!(pileup.due(101) && !pileup.at_its_first_line());
-        let unavailable = Pileup {
-            said_unavailable: true,
-            ..Default::default()
+        let first_at = |pileup: &mut Pileup, second| {
+            assert!(pileup.due(second));
+            pileup
+                .told(Ok(Some(format!("line {second}"))))
+                .unwrap()
+                .first
         };
-        assert!(unavailable.at_its_first_line());
+        assert!(first_at(&mut pileup, 100));
+        assert!(!first_at(&mut pileup, 101));
+        // Not being able to tell, before any pile-up, is a first line too.
+        let line = Pileup::default().told(Err("no /proc".into())).unwrap();
+        assert!(line.first);
+    }
+
+    /// The report that a pile-up cannot be told is made once. When it came after a
+    /// pile-up had printed two lines it was routed as a later line: with no host
+    /// connection and a console still sending, it was held, and never said again.
+    ///
+    /// RED BEFORE `told` MARKED IT FIRST: the console got "line 100" alone.
+    #[test]
+    fn the_unavailable_report_in_the_middle_of_a_pileup_reaches_a_slow_console() {
+        let mut pileup = Pileup::default();
+        let mut out = PileupOut::default();
+        // No host connection, and a console that takes a second a line.
+        let mut sinks = FakeSinks::new(false, Duration::from_secs(1));
+        for second in [100, 101] {
+            sinks.now = Duration::from_secs(second);
+            out.settle(&mut sinks);
+            assert!(pileup.due(second));
+            let line = pileup.told(Ok(Some(format!("line {second}")))).unwrap();
+            out.route(line.first, &line.text, &mut sinks);
+        }
+        assert_eq!(sinks.console, ["line 100"], "the second line is held");
+
+        sinks.now = Duration::from_secs(102);
+        out.settle(&mut sinks);
+        let line = pileup
+            .told(Err("/proc/loadavg: gone".into()))
+            .expect("the report is made once");
+        out.route(line.first, &line.text, &mut sinks);
+        assert_eq!(sinks.console.len(), 2, "{:?}", sinks.console);
+        assert!(
+            sinks.console[1].starts_with("unavailable: /proc/loadavg: gone"),
+            "{:?}",
+            sinks.console
+        );
+        // And it is not made twice.
+        assert!(pileup.told(Err("/proc/loadavg: gone".into())).is_none());
     }
 
     #[test]

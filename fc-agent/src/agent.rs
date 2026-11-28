@@ -73,8 +73,8 @@ pub async fn run() -> Result<()> {
                 }
                 out.settle(&mut sinks);
                 if let Some(line) = pileup.tick(tick) {
-                    let line = format!("[fcvm-vitals] pileup {line}");
-                    out.route(pileup.at_its_first_line(), &line, &mut sinks);
+                    let text = format!("[fcvm-vitals] pileup {}", line.text);
+                    out.route(line.first, &text, &mut sinks);
                 }
                 // To the next deadline still ahead, so a slow scan neither
                 // stretches the cadence nor is followed by a burst of scans.
