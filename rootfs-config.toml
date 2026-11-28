@@ -718,7 +718,7 @@ guest_kvm = true
 kernel_version = "7.3.6"
 kernel_repo = "ejc3/fcvm"
 kernel_sha = "5ae34522f29a"
-kernel_artifact_sha256 = "91663ff28780213635e539f4dd92f3bfd50b7265fba4c060a291b2ad3b5a2c55"
+kernel_artifact_sha256 = "d2805a18305a513b1195a1c524e8ab820907cd55ea8d03be5f7fa5bf9cf7f9a6"
 
 # Build configuration - these files determine when kernel needs rebuilding
 build_inputs = [
