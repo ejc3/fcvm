@@ -1250,18 +1250,7 @@ pub(super) async fn run_vm_setup(
     Ok((vm_manager, holder_slot, reboot_spec, bootplan_handle_slot))
 }
 
-/// What a guest whose serial console is slow boots with: kernel messages below warnings
-/// and systemd's status lines stay off the console.
-///
-/// A console byte is an exit to the VMM. That costs 4 us in a guest of a bare-metal host
-/// and 34 us in a guest of that guest, and 2.2 ms one level further down (2048 bytes to
-/// `ttyS0`: 0.009 s, 0.070 s, 4.482 s on a c8gd.metal-24xl). A guest prints about 23 KB of
-/// kernel messages and 12 KB of systemd status while it boots, and in an L3 guest that
-/// was 117 s of a 325 s boot (#2250). `loglevel=5` keeps warnings and everything above
-/// them, so a panic, an Oops, a BUG, a WARN, a stall and an OOM kill still reach the
-/// console, and so does a unit systemd fails to start (it logs that to the kernel log at
-/// error level). fc-agent's lines are not affected.
-pub(crate) const SLOW_CONSOLE_BOOT_ARGS: &str = "loglevel=5 systemd.show_status=false";
+use crate::utils::SLOW_CONSOLE_BOOT_ARGS;
 
 /// The extra kernel boot args a launch will actually append.
 ///

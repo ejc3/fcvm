@@ -441,6 +441,23 @@ pub async fn graceful_kill_async(pid: u32, timeout_ms: u64) {
         .await;
 }
 
+/// What a guest whose serial console is slow boots with: kernel messages below warnings
+/// and systemd's status lines stay off the console.
+///
+/// A console byte is an exit to the VMM. That costs 4 us in a guest of a bare-metal host
+/// and 34 us in a guest of that guest, and 2.2 ms one level further down (2048 bytes to
+/// `ttyS0`: 0.009 s, 0.070 s, 4.482 s on a c8gd.metal-24xl). A guest prints about 23 KB of
+/// kernel messages and 12 KB of systemd status while it boots, and in an L3 guest that
+/// was 117 s of a 325 s boot (#2250). `loglevel=5` keeps warnings and everything above
+/// them, so a panic, an Oops, a BUG, a WARN, a stall and an OOM kill still reach the
+/// console, and so does a unit systemd fails to start (it logs that to the kernel log at
+/// error level). fc-agent's lines are not affected.
+///
+/// The level applies from the kernel's start until systemd-sysctl sets `kernel.printk`
+/// (4 in the guest image, with or without these arguments). After that a `WARNING: CPU:`
+/// record, which is level 4, stays off the console as it does in every guest.
+pub const SLOW_CONSOLE_BOOT_ARGS: &str = "loglevel=5 systemd.show_status=false";
+
 /// Whether `/proc/cpuinfo` is that of a virtual machine: x86 CPUs report it as the
 /// `hypervisor` flag (CPUID leaf 1, ECX bit 31), which a hypervisor sets for its guests.
 fn cpuinfo_is_a_virtual_machines(cpuinfo: &str) -> bool {
@@ -476,7 +493,7 @@ fn device_tree_is_a_virtual_machines(base: &Path) -> bool {
 
 /// Whether this fcvm runs in a virtual machine. Its guest's serial console is then slow:
 /// every byte is an exit to a VMM that is itself a guest's process (see
-/// `SLOW_CONSOLE_BOOT_ARGS` in commands/podman/vm_config.rs). Read once.
+/// [`SLOW_CONSOLE_BOOT_ARGS`]). Read once.
 pub fn runs_in_a_virtual_machine() -> bool {
     static IN_A_VM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *IN_A_VM.get_or_init(|| {
