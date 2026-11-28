@@ -1195,13 +1195,17 @@ def vm_state_path(state_dir: str, vm_id: str) -> str:
 
 
 def vm_disks_bucket(vm_id: str) -> str:
-    """The bucket of ``vm-disks`` holding a VM's runtime directory: the first byte of SHA-256
+    """The bucket of ``vm-disks`` holding a VM's disk directory: the first byte of SHA-256
     of the id as two hex digits (``fcvm::paths::vm_bucket``)."""
     return hashlib.sha256(vm_id.encode()).hexdigest()[:2]
 
 
 def vm_runtime_dir(data_root: str, vm_id: str) -> str:
-    """A VM's runtime directory, ``<data_root>/vm-disks/<bucket>/<vm_id>``."""
+    """A VM's disk directory on the store, ``<data_root>/vm-disks/<bucket>/<vm_id>``
+    (``fcvm::paths::vm_disk_dir``): its disks and, at Debug, its VMM log. Despite this
+    function's name it is not fcvm's runtime directory, which holds the VM's sockets,
+    pid files and markers on tmpfs and is read from the state's ``config.vm_runtime_dir``
+    (``clone_pasta_pid``)."""
     return os.path.join(data_root, "vm-disks", vm_disks_bucket(vm_id), vm_id)
 
 
