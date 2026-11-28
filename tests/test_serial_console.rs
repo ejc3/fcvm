@@ -363,12 +363,6 @@ async fn the_snapshot_boundary_holds_the_agent_console_until_the_resume() -> Res
     Ok(())
 }
 
-/// How long one wait on fcvm's log may take before the test says what it waited for. A
-/// guard against a hang, not a budget: the lines arrive within a second of their cause.
-/// Three of them fit under the runner's own limit for a test (120 s), so a wait that never
-/// ends fails on its assertion, not on the runner's kill.
-const CONSOLE_HANG_GUARD: Duration = Duration::from_secs(30);
-
 /// A guest booted with the slow-console arguments still reports its kernel's failures.
 ///
 /// An fcvm that runs in a virtual machine boots its guests with
@@ -395,8 +389,12 @@ const CONSOLE_HANG_GUARD: Duration = Duration::from_secs(30);
 /// the level is changed only after a later record has come out: records are printed in
 /// the order they were written, and one that is on the console proves every earlier one
 /// was decided at the level in force until then.
+///
+/// Every wait takes what is left of one hang guard (`common::hang_guard`), which is under
+/// the runner's own limit for a test: a wait that never ends fails on its assertion.
 #[tokio::test]
 async fn a_guest_with_the_slow_console_arguments_still_reports_kernel_failures() -> Result<()> {
+    let guard = common::hang_guard::HangGuard::start();
     let (vm_name, _, _, _) = common::unique_names("slow-console");
     let id = std::process::id();
     let dropped = format!("kmsg-dropped-{id}");
@@ -426,7 +424,7 @@ async fn a_guest_with_the_slow_console_arguments_still_reports_kernel_failures()
         move |line: &str| line.contains("WARN fcvm::guest: guest kernel:") && line.contains(&needle)
     };
     let outcome = async {
-        common::poll_health_by_pid(pid, 300).await?;
+        common::poll_health_by_pid(pid, guard.left().as_secs()).await?;
         let cmdline = common::exec_in_vm(pid, &["cat /proc/cmdline"]).await?;
         let level_after_boot = common::exec_in_vm(pid, &["cat /proc/sys/kernel/printk"]).await?;
         let controllers =
@@ -444,7 +442,7 @@ async fn a_guest_with_the_slow_console_arguments_still_reports_kernel_failures()
         )
         .await
         .context("writing the records at console level 4")?;
-        let passed_at_4 = wait_for_log_line(&log, CONSOLE_HANG_GUARD, {
+        let passed_at_4 = wait_for_log_line(&log, guard.left(), {
             let passed = passed.clone();
             move |line: &str| is_console_line(line) && line.contains(&passed)
         })
@@ -463,8 +461,7 @@ async fn a_guest_with_the_slow_console_arguments_still_reports_kernel_failures()
         )
         .await
         .context("writing the records at console level 5")?;
-        let warned =
-            wait_for_log_line(&log, CONSOLE_HANG_GUARD, guest_warning(shown.clone())).await;
+        let warned = wait_for_log_line(&log, guard.left(), guest_warning(shown.clone())).await;
         common::exec_in_vm(pid, &["echo 4 > /proc/sys/kernel/printk"])
             .await
             .context("putting the console level back")?;
@@ -481,7 +478,7 @@ async fn a_guest_with_the_slow_console_arguments_still_reports_kernel_failures()
         .context("running the memory hog")?;
         let killed = wait_for_log_line(
             &log,
-            CONSOLE_HANG_GUARD,
+            guard.left(),
             guest_warning("out of memory: Killed process".to_string()),
         )
         .await;
@@ -528,7 +525,7 @@ async fn a_guest_with_the_slow_console_arguments_still_reports_kernel_failures()
     assert!(
         passed_at_4,
         "a level 3 record written at console level 4 never reached the console within \
-         {CONSOLE_HANG_GUARD:?}, so nothing shows what the level 4 record before it met; \
+         the test's hang guard, so nothing shows what the level 4 record before it met; \
          log at {at}"
     );
     assert!(
@@ -538,7 +535,7 @@ async fn a_guest_with_the_slow_console_arguments_still_reports_kernel_failures()
     assert!(
         warned,
         "a level 4 `WARNING: CPU:` record written at console level 5 never came out at WARN \
-         under fcvm::guest within {CONSOLE_HANG_GUARD:?}; log at {at}"
+         under fcvm::guest within the test's hang guard; log at {at}"
     );
     assert!(
         !contents.contains(&notice),
@@ -551,7 +548,7 @@ async fn a_guest_with_the_slow_console_arguments_still_reports_kernel_failures()
     assert!(
         killed,
         "no `out of memory: Killed process` line came out at WARN under fcvm::guest within \
-         {CONSOLE_HANG_GUARD:?} (the hog ended with {hog:?}); log at {at}"
+         the test's hang guard (the hog ended with {hog:?}); log at {at}"
     );
     Ok(())
 }
