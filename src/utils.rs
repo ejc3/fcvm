@@ -451,12 +451,20 @@ fn cpuinfo_is_a_virtual_machines(cpuinfo: &str) -> bool {
         .any(|(_, flags)| flags.split_whitespace().any(|flag| flag == "hypervisor"))
 }
 
-/// Whether a device tree's `model` is that of a virtual machine. arm64 has no CPU flag
-/// for it; Firecracker, Cloud Hypervisor and QEMU's virt machine all boot their guests
-/// with this model, and a bare-metal arm64 server boots from ACPI with none.
-fn device_tree_model_is_a_virtual_machines(model: &[u8]) -> bool {
-    model.strip_suffix(b"\0").unwrap_or(model) == b"linux,dummy-virt"
+/// Whether a device tree root's `compatible` list is that of a virtual machine. arm64 has
+/// no CPU flag for it. Firecracker, Cloud Hypervisor and QEMU's virt machine all give
+/// their guests `linux,dummy-virt` there, and a bare-metal arm64 server boots from ACPI
+/// with no device tree. The list is NUL-separated. Firecracker's root node has no `model`
+/// property (read in an fcvm guest: `compatible` holds `linux,dummy-virt`, `model` does
+/// not exist), so the list is what is read.
+fn device_tree_compatible_is_a_virtual_machines(compatible: &[u8]) -> bool {
+    compatible
+        .split(|byte| *byte == 0)
+        .any(|entry| entry == b"linux,dummy-virt")
 }
+
+/// The device tree property [`runs_in_a_virtual_machine`] reads on arm64.
+const DEVICE_TREE_ROOT_COMPATIBLE: &str = "/sys/firmware/devicetree/base/compatible";
 
 /// Whether this fcvm runs in a virtual machine. Its guest's serial console is then slow:
 /// every byte is an exit to a VMM that is itself a guest's process (see
@@ -466,8 +474,8 @@ pub fn runs_in_a_virtual_machine() -> bool {
     *IN_A_VM.get_or_init(|| {
         std::fs::read_to_string("/proc/cpuinfo")
             .is_ok_and(|cpuinfo| cpuinfo_is_a_virtual_machines(&cpuinfo))
-            || std::fs::read("/sys/firmware/devicetree/base/model")
-                .is_ok_and(|model| device_tree_model_is_a_virtual_machines(&model))
+            || std::fs::read(DEVICE_TREE_ROOT_COMPATIBLE)
+                .is_ok_and(|compatible| device_tree_compatible_is_a_virtual_machines(&compatible))
     })
 }
 
@@ -1676,9 +1684,9 @@ mod tests {
     use super::*;
 
     /// A guest is told apart from a bare-metal host by the x86 `hypervisor` flag or by
-    /// the device tree model every VMM fcvm drives gives its arm64 guests.
+    /// the device tree `compatible` entry every VMM fcvm drives gives its arm64 guests.
     #[test]
-    fn a_virtual_machine_is_told_from_its_cpu_flags_or_its_device_tree_model() {
+    fn a_virtual_machine_is_told_from_its_cpu_flags_or_its_device_tree() {
         let guest = "processor\t: 0\nflags\t\t: fpu vme de hypervisor lahf_lm\nbogomips\t: 1\n";
         let metal = "processor\t: 0\nflags\t\t: fpu vme de lahf_lm\nbogomips\t: 1\n";
         assert!(cpuinfo_is_a_virtual_machines(guest));
@@ -1691,14 +1699,24 @@ mod tests {
         assert!(!cpuinfo_is_a_virtual_machines(
             "processor\t: 0\nFeatures\t: fp asimd evtstrm\n"
         ));
-        assert!(device_tree_model_is_a_virtual_machines(
+        // What an fcvm arm64 guest holds: one entry and its terminator.
+        assert!(device_tree_compatible_is_a_virtual_machines(
             b"linux,dummy-virt\0"
         ));
-        assert!(device_tree_model_is_a_virtual_machines(b"linux,dummy-virt"));
-        assert!(!device_tree_model_is_a_virtual_machines(
-            b"Raspberry Pi 5\0"
+        assert!(device_tree_compatible_is_a_virtual_machines(
+            b"vendor,board\0linux,dummy-virt\0"
         ));
-        assert!(!device_tree_model_is_a_virtual_machines(b""));
+        assert!(!device_tree_compatible_is_a_virtual_machines(
+            b"raspberrypi,5-model-b\0brcm,bcm2712\0"
+        ));
+        // An entry that only contains the name is another machine.
+        assert!(!device_tree_compatible_is_a_virtual_machines(
+            b"linux,dummy-virt-2\0"
+        ));
+        assert!(!device_tree_compatible_is_a_virtual_machines(b""));
+        // Firecracker's root node has `compatible` and no `model`: a read of `model`
+        // found nothing in any fcvm guest, and the arguments were never applied.
+        assert!(DEVICE_TREE_ROOT_COMPATIBLE.ends_with("/base/compatible"));
     }
 
     /// A helper spawned through `helper_command` is killed when the thread that spawned it
