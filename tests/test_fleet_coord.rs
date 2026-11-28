@@ -8411,6 +8411,9 @@ async fn the_aws_tile_driver_launches_waits_and_terminates() {
         let (region, p) = &calls[1];
         assert_eq!(region, "us-west-2");
         assert_eq!(p["LaunchTemplate.Version"], "$Default");
+        // The type the rate check passed is the type launched, not whatever the default
+        // version names by the time the launch is sent.
+        assert_eq!(p["InstanceType"], "g4dn.metal");
         assert_eq!(p["TagSpecification.1.Tag.1.Key"], "Purpose");
         assert_eq!(p["TagSpecification.1.Tag.1.Value"], "fcvm-fleet-tile");
         assert_eq!(p["TagSpecification.1.Tag.2.Value"], "ec2-1");
