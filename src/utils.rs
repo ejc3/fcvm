@@ -463,8 +463,16 @@ fn device_tree_compatible_is_a_virtual_machines(compatible: &[u8]) -> bool {
         .any(|entry| entry == b"linux,dummy-virt")
 }
 
-/// The device tree property [`runs_in_a_virtual_machine`] reads on arm64.
-const DEVICE_TREE_ROOT_COMPATIBLE: &str = "/sys/firmware/devicetree/base/compatible";
+/// Where Linux shows the device tree it booted from. A host that booted from ACPI has
+/// no such directory.
+const DEVICE_TREE_BASE: &str = "/sys/firmware/devicetree/base";
+
+/// Whether the device tree root under `base` is a virtual machine's: its `compatible`
+/// property, the only one read. Nothing there, or no `compatible`, is not one.
+fn device_tree_is_a_virtual_machines(base: &Path) -> bool {
+    std::fs::read(base.join("compatible"))
+        .is_ok_and(|compatible| device_tree_compatible_is_a_virtual_machines(&compatible))
+}
 
 /// Whether this fcvm runs in a virtual machine. Its guest's serial console is then slow:
 /// every byte is an exit to a VMM that is itself a guest's process (see
@@ -474,8 +482,7 @@ pub fn runs_in_a_virtual_machine() -> bool {
     *IN_A_VM.get_or_init(|| {
         std::fs::read_to_string("/proc/cpuinfo")
             .is_ok_and(|cpuinfo| cpuinfo_is_a_virtual_machines(&cpuinfo))
-            || std::fs::read(DEVICE_TREE_ROOT_COMPATIBLE)
-                .is_ok_and(|compatible| device_tree_compatible_is_a_virtual_machines(&compatible))
+            || device_tree_is_a_virtual_machines(Path::new(DEVICE_TREE_BASE))
     })
 }
 
@@ -1714,9 +1721,45 @@ mod tests {
             b"linux,dummy-virt-2\0"
         ));
         assert!(!device_tree_compatible_is_a_virtual_machines(b""));
-        // Firecracker's root node has `compatible` and no `model`: a read of `model`
-        // found nothing in any fcvm guest, and the arguments were never applied.
-        assert!(DEVICE_TREE_ROOT_COMPATIBLE.ends_with("/base/compatible"));
+    }
+
+    /// The root node of the device tree Firecracker gives an arm64 guest, as an fcvm
+    /// guest shows it under /sys/firmware/devicetree/base: `compatible` holds
+    /// `linux,dummy-virt` and there is no `model`. A read of `model` found nothing in any
+    /// fcvm guest, so the slow-console arguments were never applied. A host that booted
+    /// from ACPI has no device tree, and a board's tree names the board.
+    #[test]
+    fn a_firecracker_guests_device_tree_is_a_virtual_machines_and_a_hosts_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let guest = dir.path().join("guest");
+        std::fs::create_dir(&guest).unwrap();
+        for (property, value) in [
+            ("compatible", &b"linux,dummy-virt\0"[..]),
+            ("#address-cells", &[0, 0, 0, 2][..]),
+            ("#size-cells", &[0, 0, 0, 2][..]),
+            ("interrupt-parent", &[0, 0, 0, 1][..]),
+            ("name", &b"\0"[..]),
+        ] {
+            std::fs::write(guest.join(property), value).unwrap();
+        }
+        assert!(!guest.join("model").exists());
+        assert!(device_tree_is_a_virtual_machines(&guest));
+
+        // A bare-metal server that booted from ACPI: no device tree at all.
+        assert!(!device_tree_is_a_virtual_machines(
+            &dir.path().join("no-device-tree")
+        ));
+
+        // A board that booted from its own device tree.
+        let board = dir.path().join("board");
+        std::fs::create_dir(&board).unwrap();
+        std::fs::write(
+            board.join("compatible"),
+            b"raspberrypi,5-model-b\0brcm,bcm2712\0",
+        )
+        .unwrap();
+        std::fs::write(board.join("model"), b"Raspberry Pi 5 Model B Rev 1.0\0").unwrap();
+        assert!(!device_tree_is_a_virtual_machines(&board));
     }
 
     /// A helper spawned through `helper_command` is killed when the thread that spawned it
