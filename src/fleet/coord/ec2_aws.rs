@@ -888,13 +888,16 @@ impl AwsEc2 {
         self.terminate_all(region, &[inst]).await
     }
 
-    /// One RunInstances from `template`, in `subnet` when given. Naming a subnet means naming
-    /// the whole interface the template describes (its group, a public IPv4 and one IPv6
-    /// address), since a request's interface replaces the template's.
+    /// One RunInstances from `template`, in `subnet` when given, of instance type `ty`: the
+    /// type the rate check passed, so a default version that moves to another type after
+    /// the check launches nothing unpriced. Naming a subnet means naming the whole interface
+    /// the template describes (its group, a public IPv4 and one IPv6 address), since a
+    /// request's interface replaces the template's.
     async fn run(
         &self,
         region: &str,
         template: &str,
+        ty: &str,
         tile: &str,
         subnet: Option<(&str, &str)>,
     ) -> Result<String, CallError> {
@@ -902,6 +905,7 @@ impl AwsEc2 {
             ("Action", "RunInstances".into()),
             ("LaunchTemplate.LaunchTemplateName", template.into()),
             ("LaunchTemplate.Version", "$Default".into()),
+            ("InstanceType", ty.into()),
             ("MinCount", "1".into()),
             ("MaxCount", "1".into()),
             ("ClientToken", uuid::Uuid::new_v4().to_string()),
@@ -968,9 +972,11 @@ impl Ec2Driver for AwsEc2 {
                     .template_type(region, template)
                     .await
                     .map_err(LaunchError::Failed)?;
-                if let Some(why) =
-                    super::hosts::unpriced_launch(region, &[(template.clone(), ty)], &self.rates)
-                {
+                if let Some(why) = super::hosts::unpriced_launch(
+                    region,
+                    &[(template.clone(), ty.clone())],
+                    &self.rates,
+                ) {
                     return Err(LaunchError::Failed(anyhow::anyhow!(why)));
                 }
                 // The region's subnets, one AZ each, or the template's own.
@@ -1013,7 +1019,7 @@ impl Ec2Driver for AwsEc2 {
                         }
                     }
                     let sent = Instant::now();
-                    let tried = self.run(region, template, tile, net).await;
+                    let tried = self.run(region, template, &ty, tile, net).await;
                     match &tried {
                         Ok(_) => option.record(sent, None),
                         Err(CallError::Capacity(why)) => option.record(sent, Some(why.clone())),
