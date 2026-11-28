@@ -474,7 +474,7 @@ description = "Default fcvm guest kernel (x86_64)"
 kernel_version = "7.3.6"
 kernel_repo = "ejc3/fcvm"
 kernel_sha = "727964352f21"
-kernel_artifact_sha256 = "d3768ed71d18647617bfeec9bcb45b6f6c75835d51a22d3be41e0a23d5dc43df"
+kernel_artifact_sha256 = "2cb3d908d8cda91cff924eef255ad23bc6cb903d80c4fa43f83c63bdb974b677"
 build_inputs = [
     "kernel/default-amd64.build.toml",
     "kernel/default-x86.conf",
@@ -717,7 +717,7 @@ description = "Nested virtualization support for running VMs inside VMs (x86_64)
 guest_kvm = true
 kernel_version = "7.3.6"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "6ee396da48c5"
+kernel_sha = "5ae34522f29a"
 kernel_artifact_sha256 = "91663ff28780213635e539f4dd92f3bfd50b7265fba4c060a291b2ad3b5a2c55"
 
 # Build configuration - these files determine when kernel needs rebuilding
