@@ -363,6 +363,165 @@ async fn the_snapshot_boundary_holds_the_agent_console_until_the_resume() -> Res
     Ok(())
 }
 
+/// How long one wait on fcvm's log may take before the test says what it waited for. A
+/// guard against a hang, not a budget: the lines arrive within a second of their cause.
+const CONSOLE_HANG_GUARD: Duration = Duration::from_secs(120);
+
+/// A guest booted with the slow-console arguments still reports its kernel's failures.
+///
+/// An fcvm that runs in a virtual machine boots its guests with
+/// [`fcvm::utils::SLOW_CONSOLE_BOOT_ARGS`]. Here the same arguments come through
+/// `FCVM_BOOT_ARGS`, so the guest of a bare-metal host boots as a nested guest would. The
+/// boot is cold (`FCVM_NO_SNAPSHOT`), so this fcvm's log holds the whole of it.
+///
+/// What is shown:
+/// - the arguments were in effect: they are on the guest's command line, and the kernel's
+///   version banner, a level 5 record every boot prints first, is not on the console;
+/// - an OOM kill reaches the console and fcvm logs it at WARN under `fcvm::guest`: a
+///   process in a 32 MiB memory cgroup allocates until the kernel kills it;
+/// - a `WARNING: CPU:` record reaches the console while its level is the one the
+///   argument sets (5), and fcvm logs it at WARN under `fcvm::guest`. The guest kernel
+///   has no fault injection module, so the record is written through /dev/kmsg at
+///   level 4, the level a WARN prints its headline at: the console's level filter and
+///   fcvm's classifier see what they see for a WARN_ON. A level 5 record written just
+///   before it does not reach the console;
+/// - after boot the console level is 4, set by systemd-sysctl, with or without the
+///   arguments: a level 4 record written then is dropped, as it is in every guest.
+#[tokio::test]
+async fn a_guest_with_the_slow_console_arguments_still_reports_kernel_failures() -> Result<()> {
+    let (vm_name, _, _, _) = common::unique_names("slow-console");
+    let id = std::process::id();
+    let dropped = format!("slow-console-dropped-{id}");
+    let notice = format!("slow-console-notice-{id}");
+    let shown = format!("slow-console-shown-{id}");
+
+    let (mut child, pid, log) = common::spawn_fcvm_with_env_and_log_path(
+        &[
+            "podman",
+            "run",
+            "--name",
+            &vm_name,
+            "--network",
+            "rootless",
+            common::TEST_IMAGE,
+        ],
+        &[
+            ("FCVM_BOOT_ARGS", fcvm::utils::SLOW_CONSOLE_BOOT_ARGS),
+            ("FCVM_NO_SNAPSHOT", "1"),
+        ],
+    )
+    .await
+    .context("spawning the VM")?;
+
+    let guest_warning = |needle: String| {
+        move |line: &str| line.contains("WARN fcvm::guest: guest kernel:") && line.contains(&needle)
+    };
+    let outcome = async {
+        common::poll_health_by_pid(pid, 300).await?;
+        let cmdline = common::exec_in_vm(pid, &["cat /proc/cmdline"]).await?;
+        let level_after_boot = common::exec_in_vm(pid, &["cat /proc/sys/kernel/printk"]).await?;
+        let controllers =
+            common::exec_in_vm(pid, &["cat /sys/fs/cgroup/cgroup.controllers"]).await?;
+
+        // A level 4 record at the level every guest runs at after boot.
+        common::exec_in_vm(
+            pid,
+            &[&format!(
+                "echo '<4>WARNING: CPU: 0 PID: 1 at fcvm-test/{dropped}.c:1' > /dev/kmsg"
+            )],
+        )
+        .await
+        .context("writing the record that must be dropped")?;
+
+        // The level the argument gives the console until systemd-sysctl runs: a level 5
+        // record, then a level 4 one with a WARN's headline, in that order.
+        common::exec_in_vm(
+            pid,
+            &[&format!(
+                "echo 5 > /proc/sys/kernel/printk && \
+                 echo '<5>fcvm-test {notice}' > /dev/kmsg && \
+                 echo '<4>WARNING: CPU: 0 PID: 1 at fcvm-test/{shown}.c:1' > /dev/kmsg && \
+                 echo 4 > /proc/sys/kernel/printk"
+            )],
+        )
+        .await
+        .context("writing the warning record at console level 5")?;
+        let warned =
+            wait_for_log_line(&log, CONSOLE_HANG_GUARD, guest_warning(shown.clone())).await;
+
+        // A real OOM kill, kept to a cgroup of its own.
+        let hog = common::exec_in_vm(
+            pid,
+            &[
+                "systemd-run --scope --quiet -p MemoryMax=32M -p MemorySwapMax=0 \
+               tail /dev/zero; echo hog-exit=$?",
+            ],
+        )
+        .await
+        .context("running the memory hog")?;
+        let killed = wait_for_log_line(
+            &log,
+            CONSOLE_HANG_GUARD,
+            guest_warning("out of memory: Killed process".to_string()),
+        )
+        .await;
+        anyhow::Ok((cmdline, level_after_boot, controllers, warned, hog, killed))
+    }
+    .await;
+
+    common::kill_process(pid).await;
+    let _ = child.wait().await;
+    let (cmdline, level_after_boot, controllers, warned, hog, killed) = outcome?;
+    let contents =
+        std::fs::read_to_string(&log).with_context(|| format!("reading {}", log.display()))?;
+    let at = log.display();
+
+    for argument in fcvm::utils::SLOW_CONSOLE_BOOT_ARGS.split_whitespace() {
+        assert!(
+            cmdline.split_whitespace().any(|token| token == argument),
+            "the guest's command line has no `{argument}`: {cmdline}"
+        );
+    }
+    assert!(
+        contents.contains(AGENT_CONSOLE_LINE),
+        "no fc-agent line crossed the console, so the log does not hold the boot; log at {at}"
+    );
+    assert!(
+        !contents.contains("] Linux version "),
+        "the kernel's version banner, a level 5 record, is on the console of a guest booted \
+         with loglevel=5; log at {at}"
+    );
+    assert_eq!(
+        level_after_boot.split_whitespace().next(),
+        Some("4"),
+        "the guest's console level after boot is not the 4 systemd-sysctl sets: \
+         {level_after_boot}"
+    );
+    assert!(
+        warned,
+        "a level 4 `WARNING: CPU:` record written at console level 5 never came out at WARN \
+         under fcvm::guest within {CONSOLE_HANG_GUARD:?}; log at {at}"
+    );
+    assert!(
+        !contents.contains(&notice),
+        "a level 5 record reached the console at console level 5; log at {at}"
+    );
+    assert!(
+        !contents.contains(&dropped),
+        "a level 4 record reached the console at console level 4; log at {at}"
+    );
+    assert!(
+        controllers.split_whitespace().any(|c| c == "memory"),
+        "the guest has no memory cgroup controller, so the hog was not confined: {controllers}"
+    );
+    assert!(
+        killed,
+        "no `out of memory: Killed process` line came out at WARN under fcvm::guest within \
+         {CONSOLE_HANG_GUARD:?} (the hog ended with {hog:?}); log at {at}"
+    );
+    Ok(())
+}
+
 /// What fc-agent writes to the serial console when it queues a restore's progress lines on
 /// the output connection: `[fc-agent] restore: N progress lines queued for the host over vsock`.
 const RESTORE_HAND_OFF_LINE: &str = "progress lines queued for the host over vsock";
