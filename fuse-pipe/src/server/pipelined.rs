@@ -568,6 +568,42 @@ mod tests {
         assert_eq!(server.config.write_batch_size, 64);
     }
 
+    /// How long a test waits for a handler to end before it says so. A guard against a
+    /// hang, under the test runner's own limit; the handler ends as soon as it reads the
+    /// end of its stream.
+    const HANDLER_HANG_GUARD: Duration = Duration::from_secs(90);
+
+    /// A guest whose connect gave up answers the late response with a reset, and the VMM
+    /// closes the host side of that connection: the server has a client that connected
+    /// and never sent a request. Its handler ends, with both of its tasks, and that is not
+    /// an error, so nothing of the orphaned connection is left when the guest connects
+    /// again.
+    #[tokio::test]
+    async fn a_client_that_connected_and_went_away_ends_its_handler() {
+        let (server, client) = tokio::net::UnixStream::pair().unwrap();
+        let handler = tokio::spawn(handle_client_pipelined(
+            Arc::new(EchoHandler),
+            server,
+            ServerConfig::default(),
+            0,
+        ));
+        drop(client);
+
+        let ended = tokio::time::timeout(HANDLER_HANG_GUARD, handler)
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "the handler of a client that went away was still running after \
+                     {HANDLER_HANG_GUARD:?}"
+                )
+            })
+            .expect("the handler task");
+        assert!(
+            ended.is_ok(),
+            "a client that went away before any request is an error: {ended:?}"
+        );
+    }
+
     #[tokio::test]
     async fn test_request_reader_exits_on_oversized_frame() {
         let (server, mut client) = tokio::net::UnixStream::pair().unwrap();
