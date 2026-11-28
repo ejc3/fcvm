@@ -293,13 +293,15 @@ it says "a source, and its snapshot is over" by running `--resume-snapshot-netwo
 guest's part is that the request can always be served and that a served request either
 opens the gate or leaves the boundary owed.
 
-Two files under `/run/fcvm` say whose a closed gate is (`BoundaryMarks`,
-`fc-agent/src/snapshot_network.rs`); they are in guest memory, so in the image:
+Two files under `/run/fcvm` say whose a closed gate is, and a third which prepare may not
+close one (`BoundaryMarks`, `fc-agent/src/snapshot_network.rs`); they are in guest memory, so
+in the image:
 
 | mark | written | removed | while it is there |
 |---|---|---|---|
 | `snapshot-boundary-owed` | by the prepare, under the boundary lock, before the freeze and the gate | by the resume that opened the gate; by a restore when it is dispatched | a resume that fails leaves it, the manifest and the freeze; an fc-agent that starts and finds it opens exec at once, for the resume one-shot alone (`exec::serve_only_the_boundary_resume`) |
 | `restore-under-way` | when a restore's epoch is dispatched, before anything else of the restore | at publication, before the acknowledgement | both one-shots refuse with exit 3, before they wait for the boundary lock, and change nothing; the freeze watchdog does not count its looks |
+| `snapshot-boundary-cancelled` | under the boundary lock, by a resume with a token that finds no `owed` mark | never; the next such resume writes its own token over it | a prepare with that token refuses under the lock, before its mark and its freeze, and changes nothing (#1941) |
 
 - **The host asks until the gate is open** (`reopen_source_network`,
   `src/commands/common.rs`): for 150 s in all, 2 s between tries, every try cut off at
@@ -409,9 +411,30 @@ Two files under `/run/fcvm` say whose a closed gate is (`BoundaryMarks`,
   lands does not leave the switch on for the next snapshot to capture. The undo writes
   the recorded 0 even if someone set the switch to 1 on purpose meanwhile, and a guest
   whose host died keeps the 1 until its agent restarts or its next snapshot.
-- Not covered: the host's `snapshot create` dying as well (#1936, #1941), and a stray
-  one-shot on a clone before its restore is dispatched, which only the host can refuse
-  (#2138's host half).
+- **A `snapshot create` that dies is undone by its guard** (#1936,
+  `src/commands/snapshot_guard.rs`). A create whose source keeps running spawns
+  `fcvm snapshot source-guard` before its first change. The guard inherits its end of a
+  socket pair, a pidfd of the create, and the create's per-VM snapshot lock (the same open
+  file description, so the flock stays held from the create's death to the end of the
+  undo). The create tells it the prepare is next and the pause is next, and after its own
+  reopen tells it to stand down and waits for it to drop the lock. A guard that never said it
+  was ready fails the create, and a create that cannot tell it of the pause reopens the guest
+  and does not pause. When the create stops otherwise (SIGKILL included) the guard bumps the
+  vsock epoch and resumes the VMM if the pause was asked for, then runs the create's own
+  reopen (`reopen_source_network`, with the state's token and its 150 s bound), so a source
+  it cannot open is left running and recorded gated, as a live create leaves it.
+- **A resume can overtake its own create's prepare.** The guest serves each exec on a task of
+  its own, so the reopen after a prepare the host took for failed, or a guard's reopen, can
+  take the boundary lock while that create's prepare still waits for it. The resume finds no
+  `owed` mark and records its token in `snapshot-boundary-cancelled`; the prepare then finds
+  its token there and refuses. Without it the late prepare closed the gate after the
+  create's last reopen and nothing opened it again.
+  `a_prepare_its_creates_resume_overtook_changes_nothing` pins the guest's half;
+  `test_lifecycle_interleave_killed_snapshot_create_resumes_its_source` and its Cloud
+  Hypervisor twin SIGKILL a create held paused at `snapshot.post_save_pre_resume`.
+- Not covered: a stray one-shot on a clone before its restore is dispatched, which only the
+  host can refuse (#2138's host half), and `--disk-only` and `--gpu-warm` creates killed
+  in their own steps (#1939).
 
 `a_sources_gate_is_reopened_after_its_agent_dies_between_the_prepare_and_the_resume` and
 `a_restoring_clone_refuses_a_prepare_and_stays_frozen_past_the_watchdogs_deadline`
@@ -1765,9 +1788,37 @@ vDSO waits out that gap (a Python `time.sleep(0.5)` took the test's whole 1140 s
 tokio's timers fire at once or not for half an hour: "Firecracker socket not ready after 5
 seconds", and #2246's restore watcher retrying 520 times a second. It needs no counter
 offset from the VMM: a Firecracker that never calls KVM_ARM_SET_COUNTER_OFFSET shows the
-same gap. Which FEAT_NV2p1-conditional path in L1's KVM does it has not been traced
-(candidates in 7.3.3: `timer_set_traps` writing CNTKCTL_EL1 instead of CNTHCTL_EL2, the
-save of a guest hypervisor's CNTHCTL_EL2, the CPACR_EL1 trap).
+same gap. Which FEAT_NV2p1-conditional path in L1's KVM makes the two counters differ has
+not been traced (candidates in 7.3.3: `timer_set_traps` writing CNTKCTL_EL1 instead of
+CNTHCTL_EL2, the save of a guest hypervisor's CNTHCTL_EL2, the CPACR_EL1 trap).
+
+**Why the kernel and the vDSO read different counters at all: the device tree.** That
+gap needs two things, and the false FEAT_NV2p1 was the second. The first was in the
+device tree Firecracker gave a guest with EL2: its timer node listed four interrupts
+(PPIs 13, 14, 11, 10) and not the EL2 virtual timer's (PPI 12, INTID 28). A kernel at EL2
+with VHE then prints `arch_timer: [Firmware Bug]: VHE-capable CPU without EL2 virtual
+timer interrupt`, takes its tick from the EL2 physical timer (`cp15 timer running at ...
+(hyp-phys)`) and keeps time on the physical counter, while its vDSO reads the virtual
+one. nested.arm64's Firecracker lists PPI 12 for a guest started with `--enable-nv2`
+since 790258178c97; the kernel then runs on the EL2 virtual timer (`hyp-virt`) and reads
+the counter its vDSO reads. Measured on one boot of a c8gd.metal-24xl (host
+7.3.3-fcvm-57abeebe8d9c) with the nested kernel that still set NV_frac to 2, in L2:
+
+| nested Firecracker | mode | L2 kernel timer | CNTVCT_EL0 - `cycle_last` | vDSO - syscall |
+|---|---|---|---|---|
+| 8750b5219068, four interrupts | snapshot | hyp-phys | -71.389 s | +2127.630 s |
+| 8750b5219068 | `FCVM_NO_SNAPSHOT=1` | hyp-phys | -64.314 s | +2134.699 s |
+| 790258178c97, five | snapshot | hyp-virt | +0.009 s | +7 us |
+| 790258178c97 | `FCVM_NO_SNAPSHOT=1` | hyp-virt | +0.018 s | +6 us |
+
+Both fixes stay: a guest must not be told it has FEAT_NV2p1, and a guest with EL2 must be
+told its EL2 virtual timer's interrupt. The fifth interrupt also shortens nested boots:
+`test_nested_l3`, five runs each in rotated order on that boot with today's nested kernel
+(NV_frac 1), took 276.7 s from L2's marker to L3's on 8750b5219068 (261.3 to 297.0) and
+202.5 s on 790258178c97 (196.9 to 206.8); L1 to L2 77.3 s against 76.0 s.
+`test_a_guest_with_el2_gets_the_hypervisor_virtual_timer_interrupt` reads the timer node
+and the kernel's `arch_timer` interrupt in a guest of the nested profile. Only that
+profile starts Firecracker with `--enable-nv2`, so only its pin moved.
 
 An override may tell a guest about a feature the hypervisor below emulates, never about
 one it does not.
@@ -1869,15 +1920,23 @@ was not identified.
 The "nested tests are too slow/flaky" disables (Jan 2026) traced to TWO snapshot-lifecycle
 bugs, both fixed. Neither was an inherent NV2 limitation:
 
-**1. Timer-domain skew on restore (firecracker fork fix).** Restore replayed CNTVCT/CNTPCT
-(KVM adjusts per-timer offsets, which for HAS_EL2 guests live in CNTVOFF_EL2 storage), then
-replayed CNTVOFF_EL2 — clobbering the adjustment. The guest's monotonic clock jumped forward
-by the host time elapsed since the snapshot, every armed timer CVAL landed in the past, and
-KVM's emulated EL1 timers (NV2 traps these) re-fired in a storm (~14k kvm_timer_emulate/s
-measured) that starved the vCPUs 25-300x. Fix: firecracker owns the VM-wide counter offset
-via `KVM_ARM_SET_COUNTER_OFFSET` — set at boot (zero-based counters), set coherently before
-the register replay on restore, and advanced by the pause duration on resume so the guest
-clock FREEZES while a VM is paused (fcvm's pre-start snapshot pauses VMs for many seconds).
+**1. The guest's clock ran while it was paused (firecracker fork fix).** Nothing owned the
+VM's counter offset, so the guest's counter kept running while the vCPUs were out of
+`KVM_RUN`: a VM resumed in place after a snapshot had its clock ahead by the whole pause, and
+every timer that came due in that time fired at once. A restore's register replay does not
+move the clock forward: on a `CNTVCT`/`CNTPCT` write KVM stores `now - value` in the VM-wide
+physical offset and keeps nothing in `CNTVOFF_EL2` storage (read at v6.18.3 and v7.3.3;
+measured by `verify/probe` on v7.3.3 only), so the counters continue from the saved values,
+except that a saved `CNTVOFF_EL2` of X on the last vCPU replayed leaves the physical counter X
+behind. Why restore-hit boots measured slow before the fix and fast after is not explained by
+this and is open. `kvm_timer_emulate` at about 14k a second can be the exit rate of a guest
+hypervisor without FEAT_ECV (read: both EL1 timers are emulated again on every exit whether
+or not one fires), so that count alone does not show timers firing; the trace's `should_fire`
+field would. Fix: firecracker owns the VM-wide counter offset via `KVM_ARM_SET_COUNTER_OFFSET`.
+It is set at boot (zero-based counters), set before the register replay on restore, and
+advanced by the pause duration on resume, so the guest clock FREEZES while a VM is paused
+(fcvm's pre-start snapshot pauses VMs for many seconds). The reading and the measurement are
+in `verify/ResumeVerify/REPAIRS.md`, 7 (`make verify-counter-probe`).
 
 **2. Event-loop starvation after pause→save→resume (fcvm design fix).** Resuming the VM that
 just produced a snapshot intermittently left Firecracker's single device event-loop thread
@@ -3339,7 +3398,8 @@ fcvm runs two microVM backends behind a pluggable `Hypervisor` trait (`src/hyper
 - Base rootfs: `/mnt/fcvm-btrfs/rootfs/layer2-{sha}.raw` (~10GB raw disk with Ubuntu 24.04 + Podman)
 - VM disks: `/mnt/fcvm-btrfs/vm-disks/{bucket}/{vm_id}/disks/rootfs.raw` (sparse, expanded per `--rootfs-size`)
 - A snapshot keeps its disks (`disk.raw` and the extra disks) in `snapshots/{tag}/disk/`, a btrfs subvolume, and a
-  clone's `disks/` directory is one `btrfs subvolume snapshot` of it with the disk renamed to `rootfs.raw`. A reflink
+  clone's `disks/` directory is one subvolume snapshot of it with the disk renamed to `rootfs.raw`, made in fcvm's own
+  process with `BTRFS_IOC_SNAP_CREATE_V2` (`snapshot_subvolume`; a start forks and execs no `btrfs` tool). A reflink
   copy of the disk is O(extents): 9 to 11 s per clone on a 154 GB www root disk with 860,177 extents, 11 of a 25 s
   restore ACK (2026-10-15); the subvolume snapshot costs one transaction commit whatever the extent count: 20 to 60 ms
   on a quiet host, 0.2 to 1.0 s on a shared devserver at load 14 to 46. The disks sit in their own
@@ -3348,39 +3408,21 @@ fcvm runs two microVM backends behind a pluggable `Hypervisor` trait (`src/hyper
   extent (2.57 s for a 128 GiB memory image of 2,969,599 extents). Where the store cannot make a subvolume (not
   btrfs, or btrfs behind a FUSE map in a nested guest) `disk/` is an ordinary directory and the clone reflinks the
   disk as before, and so does an unprivileged clone of a snapshot another user made (a snapshot keeps every inode's
-  owner, so it would get a disk it cannot write or remove). A disk of at most 4096 extents (`REFLINK_MAX_EXTENTS`,
-  counted with FIEMAP) is reflinked while one of the snapshot's 8 reflink slots (`REFLINK_SLOTS`: `flock`ed
-  `reflink-slot-N.lock` files beside `disk/`, taken without waiting and freed by the kernel when the clone's process
-  exits) is free, and takes the subvolume snapshot when all 8 are held. Both costs are measured: the subvolume
-  snapshot's commit, and the parent directory lock it holds through the commit, took 193 ms p50 and 1.8 s p99 with
-  four restores and four snapshots at once on a fleet host, against 17 ms and 192 ms for a reflink of a 684-extent
-  disk; but every clone of a snapshot reflinks the same source file and btrfs holds that inode's lock for the whole
-  reflink, so reflinks of one snapshot run one at a time, 4.6 ms each for an 871-extent disk, about 240 per second
-  at any concurrency. With 8 queued the last waits about 8 x 4.6 = 37 ms, under the subvolume median, and the fleet
-  relaunches 8 tiles of one snapshot at once, which stay on reflinks; deeper queues take subvolume snapshots, which
-  share no lock. A slot that frees in the middle of a burst is not taken: a
-  clone that takes the subvolume snapshot holds a read lock (`F_OFD_SETLK`) on one byte, drawn at random among 64, of
-  `subvolume-snapshot.lock` beside the slots, for its snapshot and 100 ms after it (`SUBVOLUME_SNAPSHOT_LINGER`: the
-  snapshots that share a commit end together, and the clones that arrive next must still find the burst), and a clone
-  with a free slot takes the subvolume snapshot too while at least 4 of the 64 bytes are held (`SNAPSHOT_BURST`).
-  `subvolume_snapshot_burst` counts the held bytes with `F_OFD_GETLK`, which takes no lock. The kernel answers with
-  the first lock in the way in the order the locks were taken, not the lowest byte, so the count asks both sides of
-  every byte it finds. Clones that drew the same byte count as one: 4 clones hold 4 different bytes in 91 draws of
-  100, and 5 hold at least 4 in 99. A reflink joins a transaction for every
-  extent and waits out each commit that starts meanwhile, and the commits carry what the reflinks dirtied, so the two
-  paths running together slow each other. Fewer held bytes than 4 are a clone or two that found every slot held; the
-  clones after them reflink, as before the mark, which matters where a subvolume snapshot is the slower path (a host
-  writing snapshots at the same time). A burst lasts while about 4 clones arrive per snapshot duration plus 100 ms.
-  On the disk piece (bench/start-rate/pieces RESULTS.md, c8g.metal-48xl, stock kernel 7.0.0-1013-aws,
-  none held), clones per second at C=1, 8, 128 and 512 were 286, 237, 1263 to 1689 and 1641 to 1977 with the slots,
-  against 286, 236, 235 and 256 for reflinks only and 128 to 140, 561 to 640, 1287 to 1316 and 1779 to 1943 for
-  subvolume snapshots only. The C=8 reflink p50 there was 47 ms, not the 37 ms the arithmetic gives. `rm -rf` removes
+  owner, so it would get a disk it cannot write or remove). Every other clone takes the subvolume snapshot, a small
+  disk included, and falls back to a reflink only when the snapshot is refused. On fcvm's host kernel (7.3.3-fcvm, one local NVMe device, a standalone microbenchmark of 2000
+  operations, 2026-11-28) reflinks of an 871-extent file ran one after another at 230 to 250 per second at every
+  concurrency from 1 to 512, from one file, 16 reflinked copies or 16 byte copies alike: they serialize on the root of
+  the one subvolume tree the clones land in (`btrfs_lock_root_node < btrfs_insert_replace_extent < btrfs_clone`), and
+  unlinking reflinked files queues on the same tree (150 to 300 per second). Subvolume snapshots ran at 1,500 per
+  second alone (against 250 for reflinks), 7,000 at 16 at once and 13,800 at 128, because the snapshots that wait
+  together share one commit. Through fcvm at C=512 the 8 clones of 2000 that took a reflink slot, when there were slots, took 4.8 to
+  7.8 s each, the slowest 0.4% of the starts (p99 was 1.6 s). `rm -rf` removes
   subvolumes, so teardown is unchanged, but btrfs reclaims a removed subvolume's space on its cleaner thread after the rmdir returns, where an unlinked reflink
   freed its space at once; `df` right after many clone teardowns can read high for a while.
 - Each snapshot directory is a btrfs subvolume too, and a diff snapshot is staged as a subvolume snapshot of its
   parent's directory, keeping only the parent's `memory.bin`, which the diff is then written into
-  (`stage_from_parent_subvolume`). A memory file written by in-place diffs fragments: one written by eight of them
-  held 11,824,233 extents, a reflink of it took 133 s and removing that copy 52 s, while the subvolume snapshot and
+  (`stage_from_parent_subvolume`, by the same ioctl). A memory file written by in-place diffs fragments: one
+  written by eight of them held 11,824,233 extents, a reflink of it took 133 s and removing that copy 52 s, while the subvolume snapshot and
   its delete each finished within a second (2026-10-27). The parent's directory was synced when its own snapshot
   finished, so the flush a subvolume snapshot does first finds little. Snapshot directories are deleted with
   `btrfs subvolume delete` (`remove_snapshot_dir`), which detaches them at once, where `rm -rf` would drop the memory
@@ -3876,34 +3918,12 @@ separately.
   `filled_holes_mapped` counts the pages replay mapped at holes earlier clones filled.
 - **Replay trades memory for latency.** A replaying clone materialises the recorded set at
   restore instead of faulting it in as it runs. The set is a union over the recording
-  windows of a generation's first few clones (above). With three waves of 1000 rootless
-  nginx clones per snapshot at C=128, each held 330 s, past the 300 s window (256 MiB
-  guests; m8gd.metal-24xl, Ubuntu's 7.0.0-1018-aws, btrfs on NVMe RAID0; one snapshot per
-  arm, #2056), the set held 68 MiB with every clone's window unioned and 66 MiB with the
-  bound, and wave 3's private memory was 68.5 and 69.9 MiB per clone. With the guest's
-  120 s boot burst gone (#2052) these clones' windows record the same pages, so on this
-  workload the bound changes nothing; it bounds growth where windows differ. Where they
-  differ it holds the set. Seven clones in turn, one run per arm, each reading a different
-  128 MiB of an 896 MiB tmpfs file that the snapshot of a 2 GiB alpine guest holds, inside a
-  60 s window, the seventh repeating the first's 128 MiB (c8gd.metal-24xl, Ubuntu's
-  7.0.0-1018-aws, btrfs on NVMe RAID0; private memory is the clone's Firecracker
-  `Anonymous` after its read):
-
-  | clone | set after it, MiB (all windows / bound) | clone private memory, MiB (all windows / bound) |
-  |---|---|---|
-  | 1 | 316 / 321 | 182 / 174 |
-  | 2 | 455 / 456 | 393 / 381 |
-  | 3 | 586 / 587 | 530 / 512 |
-  | 4 | 721 / 718 | 662 / 643 |
-  | 5 | 851 / 718 | 792 / 774 |
-  | 6 | 982 / 718 | 923 / 776 |
-  | 7, as 1 | 982 / 718 | 923 / 645 |
-
-  The repeat clone was no slower with the bound (all windows first, then the bound): 877
-  and 1,216 demand faults, replay 59 and 43 ms, restore acknowledged in 52 and 44 ms. In copy
-  mode every replayed page is a private copy, so a clone also holds pages it would never have
-  touched, including a clone that is created and destroyed at once (#955, #956). Turn replay
-  off for workloads that spawn many clones which never run, or
+  windows of a generation's first few clones (above). With the guest's 120 s boot burst gone
+  (#2052), clones of one workload record the same pages, so there the bound changes nothing;
+  it bounds the set's growth where the clones' windows differ, and there it holds the set.
+  In copy mode every replayed page is a private copy, so a clone also holds pages it would
+  never have touched, including a clone that is created and destroyed at once (#955, #956).
+  Turn replay off for workloads that spawn many clones which never run, or
   bound what each clone replays with `--uffd-prefetch-max-mib` (`FCVM_UFFD_PREFETCH_MAX_MIB`
   for the implicit server): replay stops planning once it has passed that much of the set,
   and the rest faults on demand (#955). Unbounded by default.
