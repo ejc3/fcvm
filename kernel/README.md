@@ -33,12 +33,14 @@ options cannot safely create a restorable network snapshot.
 
 ## Patches
 
-The default profiles apply `kernel/patches-default`, which holds upstream fixes
-the pinned release lacks. Today that is Linux commit 0d0eff39ceb3, without which
-about one guest shutdown in 200 spins forever in `virtnet_poll_cleantx()`
-(#990). The nested and btrfs patch directories link the same files, so every
-shipped guest kernel carries them. Drop a patch once the pinned release contains
-it: the build then fails when the patch no longer applies.
+The default profiles apply `kernel/patches-default-7.3`, whose one patch is a
+link into `kernel/patches-default`. That directory is for upstream fixes the
+pinned release lacks and holds none today: the 6.18 guests carried Linux commit
+0d0eff39ceb3 from it, without which about one guest shutdown in 200 spins
+forever in `virtnet_poll_cleantx()` (#990), and 7.3 has that commit. The nested
+and btrfs patch directories link the shared files, so every shipped guest
+kernel carries them. Drop a patch once the pinned release contains it: the
+build then fails when the patch no longer applies.
 
 `kernel/patches-default` also holds one change Linux does not have:
 `0002-fuse-trust-server-attributes-without-writers.patch`. With the FUSE writeback
@@ -62,13 +64,12 @@ same random state. A renewal that fails or runs past 10 s leaves the clients on 
 identity; the restore's `guest_phases` then carry `"nfs_renew_failed":true` beside
 `nfs_renew_ms`, and the host logs a warning. Linux has no such interface.
 
-x86 patches live in `kernel/patches-default-x86`, which the x86 default profile
-applies in place of `kernel/patches-default` and which links the shared patches.
-`kernel/patches-btrfs-x86` and `kernel/patches-x86` link them for the btrfs and
-nested x86 kernels. The directory held an x86-only fix for an async page fault
-taken inside an NMI ("Host injected async #PF in interrupt disabled region")
-until upstream took it as 81d99abe2bd8, which 6.18.59 carries; it holds no
-x86-only patch today.
+The x86 default profile applies `kernel/patches-default-7.3`, the set the arm64
+default profile applies, and `kernel/patches-x86` links the shared patches for
+the nested x86 kernel. The x86 default set once held an x86-only fix for an
+async page fault taken inside an NMI ("Host injected async #PF in interrupt
+disabled region"), until upstream took it as 81d99abe2bd8, which 6.18.59 and
+every later release carry.
 
 The host kernels (`make install-host-kernel`) apply the `patches_dir` of their
 own `host_kernel` table, minus the `.vm.patch` files, both on 7.3.6:
@@ -173,10 +174,10 @@ page-ready wake-up that restoring `MSR_KVM_ASYNC_PF_EN` queued, through the same
 before the guest runs an instruction (#2132).
 
 The guest kernels that run KVM themselves carry the same change, for the VMs that run and
-are restored inside them: `kernel/patches-x86/0008-...` for `nested.amd64` (6.18.60),
-`kernel/patches-mountinfo/0004-...` for the `mountinfo` pair (6.16.1; the control's
-`kernel/patches-mountinfo-base` links to it), and for `phone.amd64` (7.3.6, the host's
-release) a link to the host's patch in `kernel/patches-phone-7.3`, beside links to the gpu
+are restored inside them: `kernel/patches-mountinfo/0004-...` for the `mountinfo` pair
+(6.16.1; the control's `kernel/patches-mountinfo-base` links to it), and for `nested.amd64`
+and `phone.amd64` (7.3.6, the host's release) a link to the host's patch, in
+`kernel/patches-x86` and in `kernel/patches-phone-7.3`, the latter beside links to the gpu
 profile's two patches. The function is the same in the three releases but for one
 `WRITE_ONCE`. `every_x86_kernel_that_builds_kvm_carries_the_pv_kick_patch` takes the kernels
 from rootfs-config.toml (every x86_64 host kernel, and every x86_64 guest kernel whose config

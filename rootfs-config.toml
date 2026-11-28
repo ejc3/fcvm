@@ -471,20 +471,19 @@ base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecra
 
 [kernel_profiles.default.amd64]
 description = "Default fcvm guest kernel (x86_64)"
-kernel_version = "6.18.60"
+kernel_version = "7.3.6"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "cb9d7ff723d3"
+kernel_sha = "727964352f21"
 kernel_artifact_sha256 = "d3768ed71d18647617bfeec9bcb45b6f6c75835d51a22d3be41e0a23d5dc43df"
 build_inputs = [
     "kernel/default-amd64.build.toml",
     "kernel/default-x86.conf",
-    "kernel/patches-default-x86/0001-virtio_ring-fix-infinite-loop-in-virtnet_poll_cleantx.patch",
-    "kernel/patches-default-x86/0003-fuse-trust-server-attributes-without-writers.patch",
+    "kernel/patches-default-7.3/0001-fuse-trust-server-attributes-without-writers.patch",
 ]
 kernel_config = "kernel/default-x86.conf"
-# Applies every patch in kernel/patches-default-x86 (today the same patch set as
-# arm64), and build_inputs above names each one. Keep this line: an omitted value applies kernel/patches.
-patches_dir = "kernel/patches-default-x86"
+# Applies every patch in kernel/patches-default-7.3, the patch set arm64 applies, and
+# build_inputs above names each one. Keep this line: an omitted value applies kernel/patches.
+patches_dir = "kernel/patches-default-7.3"
 base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecracker/03b096f3bde2c7f4a54bbdcc0ccdb9c6b2986781/resources/guest_configs/microvm-kernel-ci-x86_64-6.1.config"
 
 # GPU passthrough guest. The default kernel plus loadable modules,
@@ -716,9 +715,9 @@ build_inputs = [
 description = "Nested virtualization support for running VMs inside VMs (x86_64)"
 # The guest runs KVM itself: its snapshots restore only under the host kernel that took them.
 guest_kvm = true
-kernel_version = "6.18.60"
+kernel_version = "7.3.6"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "6544a8efc8d3"
+kernel_sha = "6ee396da48c5"
 kernel_artifact_sha256 = "91663ff28780213635e539f4dd92f3bfd50b7265fba4c060a291b2ad3b5a2c55"
 
 # Build configuration - these files determine when kernel needs rebuilding
@@ -730,7 +729,7 @@ build_inputs = [
 
 # Build paths (relative to repo root)
 kernel_config = "kernel/nested-x86.conf"
-# The FUSE and virtio patches, and patch 0008 for the KVM this guest runs: it keeps a pending
+# The FUSE and NFS patches, and patch 0003 for the KVM this guest runs: it keeps a pending
 # paravirtual kick across an async page-ready completion (kernel/README.md, #2132).
 patches_dir = "kernel/patches-x86"
 
@@ -811,8 +810,8 @@ build_inputs = [
 ]
 
 kernel_config = "kernel/btrfs-x86.conf"
-# kernel/patches (the FUSE patches and the virtio_ring fix), linked. Keep
-# this line: the build applies kernel/patches when it is omitted.
+# The FUSE patches, linked. Keep this line: the build applies kernel/patches
+# when it is omitted.
 patches_dir = "kernel/patches-7.3"
 
 base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecracker/7614ab4d258ad66eee72a34f2fbf3712c3664c65/resources/guest_configs/microvm-kernel-ci-x86_64-6.1.config"

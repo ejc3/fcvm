@@ -2530,8 +2530,8 @@ fn every_shipped_guest_kernel_applies_the_virtio_ring_shutdown_fix() {
 /// Before 6.18.59 a page fault nested in an NMI could take the reason flags of an async page fault
 /// that was delivered just before the NMI, and the guest then panicked with "Host injected async #PF in
 /// interrupt disabled region". perf sampling with user call chains triggers it in a restored guest,
-/// where reading memory the host has not yet paged in takes async page faults. fcvm carried a fix as
-/// kernel/patches-default-x86/0002-x86-kvm-leave-the-async-pf-reason-for-the-fault-it-belongs-to.patch
+/// where reading memory the host has not yet paged in takes async page faults. fcvm carried a fix,
+/// 0002-x86-kvm-leave-the-async-pf-reason-for-the-fault-it-belongs-to.patch in the x86 default set,
 /// until upstream took it as 81d99abe2bd8 ("x86/kvm: Don't consume async #PF flags on a kernel #PF in
 /// NMI context"), which 6.18.59 carries. So every x86_64 guest kernel has to pin 6.18.59 or later, and
 /// none may carry the old patch, which no longer applies. `test_async_pf_inside_nmi_does_not_panic_a_restored_guest`
