@@ -4937,6 +4937,54 @@ fn makefile_rules(makefile: &str) -> BTreeMap<String, (Vec<String>, Vec<String>)
     rules
 }
 
+/// `make test-agent-unit` runs fc-agent's unit tests, which read no fcvm config and start no
+/// VM. Its recipe went through scripts/with-test-config.sh, which refuses to run without
+/// `./target/release/fcvm` ("BLOCKED: ./target/release/fcvm is missing"), so in a tree where
+/// fcvm had not been built the lane needed a whole release build of fcvm to run tests that
+/// never read what the wrapper makes. The lane must reach neither the wrapper nor `build`.
+#[test]
+fn the_agent_unit_lane_needs_no_fcvm_binary() {
+    let makefile = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Makefile"))
+        .expect("read Makefile");
+    let rules = makefile_rules(&makefile);
+    let mut reached = BTreeSet::new();
+    let mut todo = vec!["test-agent-unit".to_string()];
+    while let Some(target) = todo.pop() {
+        let Some((prerequisites, _)) = rules.get(&target) else {
+            continue;
+        };
+        if reached.insert(target) {
+            todo.extend(prerequisites.iter().cloned());
+        }
+    }
+    assert!(
+        reached.contains("_test-agent-unit"),
+        "test-agent-unit no longer reaches _test-agent-unit: {reached:?}"
+    );
+    for built in ["build", "setup-fcvm", "_setup-fcvm"] {
+        assert!(
+            !reached.contains(built),
+            "test-agent-unit depends on `{built}`, which builds or needs the fcvm binary"
+        );
+    }
+    let recipe = rules["_test-agent-unit"].1.join("\n");
+    assert!(
+        recipe.contains("-p fc-agent"),
+        "_test-agent-unit does not run fc-agent's tests: {recipe}"
+    );
+    for needs_fcvm in [
+        "TEST_CONFIG_WRAPPER",
+        "with-test-config",
+        "target/release/fcvm",
+    ] {
+        assert!(
+            !recipe.contains(needs_fcvm),
+            "_test-agent-unit runs through `{needs_fcvm}`, which needs ./target/release/fcvm: \
+             {recipe}"
+        );
+    }
+}
+
 /// The run-only test targets (`_test-*`) that `target` reaches, through its prerequisites
 /// and the targets its recipe names, transitively.
 fn run_only_test_targets(
