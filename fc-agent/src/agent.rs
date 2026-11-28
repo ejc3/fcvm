@@ -2,7 +2,8 @@ use anyhow::{Context, Result};
 use tokio::time::{sleep, Duration};
 
 use crate::{
-    bootplan, container, exec, lock_test, mmds, mounts, network, output, proxy, system, thp,
+    bootplan, container, exec, lock_test, mmds, mounts, network, output, proxy, restore_nudge,
+    system, thp,
 };
 
 /// Deadline for a warm start's restore-readiness publication. Generous: the
@@ -53,20 +54,27 @@ pub async fn run() -> Result<()> {
     // what lets this run for every VM without flooding a runner.
     //
     // Every 10s the compact line. Every second, while the guest is piled up,
-    // the line that names the threads (`vitals::Pileup`). The thread has its
-    // own name so that it does not count itself as `fc-agent`.
+    // the line that names the threads (`vitals::Pileup`): the first of a
+    // pile-up on the console, the rest to the host on the output connection,
+    // or to the console at the pace the console carries them
+    // (`vitals::PileupOut`). The thread has its own name so that it does not
+    // count itself as `fc-agent`.
     let sampler = std::thread::Builder::new()
         .name("fcvm-vitals".to_string())
         .spawn(|| {
             let start = std::time::Instant::now();
             let mut pileup = crate::vitals::Pileup::default();
+            let mut out = crate::vitals::PileupOut::default();
+            let mut sinks = crate::vitals::AgentSinks { start };
             let (mut tick, mut previous) = (0u64, None);
             loop {
                 if crate::vitals::sample_due(previous, tick) {
                     eprintln!("[fcvm-vitals] {}", crate::vitals::sample_line());
                 }
+                out.settle(&mut sinks);
                 if let Some(line) = pileup.tick(tick) {
-                    eprintln!("[fcvm-vitals] pileup {line}");
+                    let text = format!("[fcvm-vitals] pileup {}", line.text);
+                    out.route(line.first, &text, &mut sinks);
                 }
                 // To the next deadline still ahead, so a slow scan neither
                 // stretches the cadence nor is followed by a burst of scans.
@@ -132,16 +140,24 @@ pub async fn run() -> Result<()> {
     // metadata service like Cloud Hypervisor) from the kernel command line.
     let transport = bootplan::detect_transport();
 
-    // Fetch the container plan with retry.
+    // Fetch the container plan with retry. A failure is printed in full once and then
+    // counted (`bootplan::RetryLog`): every byte of it is a console byte.
+    let fetch_started = std::time::Instant::now();
+    let mut retries = bootplan::RetryLog::default();
     let mut plan = loop {
-        match bootplan::fetch_plan(transport).await {
+        match bootplan::fetch_plan(transport, retries.verbose()).await {
             Ok(p) => {
                 eprintln!("[fc-agent] received container plan successfully");
                 break p;
             }
             Err(e) => {
-                eprintln!("[fc-agent] boot plan not ready: {:?}", e);
-                eprintln!("[fc-agent] retrying in 500ms...");
+                for line in retries.failed(
+                    &format!("{e:#}"),
+                    &format!("{e:?}"),
+                    fetch_started.elapsed(),
+                ) {
+                    eprintln!("{line}");
+                }
                 sleep(Duration::from_millis(500)).await;
             }
         }
@@ -243,6 +259,20 @@ pub async fn run() -> Result<()> {
     // The NFS shares the boot mounts, with their mount IDs, for the restore to remount.
     let nfs_mounts = mounts::NfsMountRecords::default();
 
+    // Cloud Hypervisor raises no vsock transport reset on restore, so the host connects to
+    // this port right after it resumes a clone (`restore_nudge`).
+    let restore_nudge = if transport == bootplan::Transport::Vsock {
+        match restore_nudge::spawn() {
+            Ok(rx) => Some(rx),
+            Err(e) => {
+                eprintln!("[fc-agent] WARNING: restore nudge listener not started: {e:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     // Start the restore-epoch watcher for the active transport: Firecracker polls MMDS,
     // Cloud Hypervisor polls the host's boot-plan vsock port (#632 P2). Both call
     // handle_clone_restore identically when a restore-epoch appears.
@@ -256,6 +286,7 @@ pub async fn run() -> Result<()> {
             exec_rebind_done_notify: exec_rebind_done_notify.clone(),
             egress_gen_rx: egress_gen_rx.clone(),
             vsock_reset,
+            restore_nudge,
             nfs_mounts: nfs_mounts.clone(),
         };
         tokio::spawn(async move {
@@ -1531,7 +1562,7 @@ mod tests {
         // An agent that starts in the middle of a snapshot boundary serves the host's
         // resume before anything that can wait behind the closed gate (the boot plan,
         // over MMDS), and starts no container until the boundary is over.
-        let plan = run.find("bootplan::fetch_plan(transport)").unwrap();
+        let plan = run.find("bootplan::fetch_plan(transport, ").unwrap();
         let hold = run
             .find("crate::snapshot_network::hold_the_container_start_through_a_boundary().await;")
             .expect("the container's start does not wait for a boundary");
