@@ -5,7 +5,7 @@
 // first change, and giving it back.
 
 import { expect, test, type Browser, type Page, type TestInfo } from "@playwright/test";
-import { COORD, admin, mockState } from "./helpers.ts";
+import { COORD, admin, mockState, expectLanding } from "./helpers.ts";
 
 const SLOTS = ["mc-1", "mc-2", "mc-3", "mc-4"];
 const SERVER = "Pumpkin 3ea7d281 (Java Edition 26.3)";
@@ -497,6 +497,141 @@ test("the page sends only the four intents and, on a view socket, its admission 
   }
   expect(onView.filter((m) => "admit" in m).length).toBeGreaterThanOrEqual(4);
   expect((await record()).intents.map((i) => [i.name, i.outcome])).toEqual([["claim_minecraft", "committed"], ["release_minecraft", "committed"]]);
+});
+
+test("minecraft: the line under the title and the What is this? control", async ({ page }) => {
+  await openMinecraft(page);
+  await expectLanding(page, { stage: "mc-stage", phone: false });
+  await page.setViewportSize({ width: 360, height: 800 });
+  await expectLanding(page, { stage: "mc-stage", phone: true });
+});
+
+test("minecraft: Escape closes the About panel and releases nothing under it", async ({ page }, info) => {
+  // On a phone the line and its control step aside while something is held (the held view takes the room), so there is no panel to close then.
+  test.skip(info.project.name === "phone", "the control is hidden while something is held on a phone");
+  const sent: string[] = [];
+  page.on("websocket", (ws) => ws.on("framesent", (e) => sent.push(String(e.payload))));
+  await openMinecraft(page);
+  await page.getByTestId("mc-take-mc-2").click();
+  await expect(page.getByTestId("mc-panel")).toBeVisible();
+  await page.getByTestId("landing-button").focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("landing-panel")).toBeVisible();
+  const before = sent.length;
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("landing-panel")).toHaveCount(0);
+  await expect(page.getByTestId("mc-panel"), "the layer under it stays").toBeVisible();
+  await page.waitForTimeout(500);
+  expect(sent.slice(before).filter((t) => /release_|"close"/.test(t)), "no release or close intent was sent").toEqual([]);
+});
+
+test("minecraft: Space on the About panel's Close button closes it and sends no drive input", async ({ page }, info) => {
+  test.skip(info.project.name === "phone", "the control is hidden while something is held on a phone");
+  const views: Record<string, unknown>[] = [];
+  page.on("websocket", (ws) =>
+    ws.on("framesent", (e) => {
+      if (!ws.url().endsWith("/view") || typeof e.payload !== "string") return;
+      views.push(JSON.parse(e.payload) as Record<string, unknown>);
+    }),
+  );
+  await openMinecraft(page);
+  await page.getByTestId("mc-take-mc-2").click();
+  await expect(page.getByTestId("mc-panel")).toBeVisible();
+  await expect.poll(async () => drivenBot(page, "mc:2")).not.toBeNull();
+  await page.getByTestId("landing-button").focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("landing-panel")).toBeVisible();
+  await page.getByTestId("landing-close").focus();
+  const before = views.length;
+  await page.keyboard.press("Space");
+  await expect(page.getByTestId("landing-panel")).toHaveCount(0);
+  // a movement key on the panel goes nowhere either
+  await page.getByTestId("landing-button").focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("landing-panel")).toBeVisible();
+  await page.keyboard.press("KeyW");
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("landing-panel")).toHaveCount(0);
+  await expect(page.getByTestId("mc-panel"), "the held server stays held").toBeVisible();
+  const driven = views.slice(before).filter((m) => Array.isArray(m["keys"]) && (m["keys"] as string[]).length > 0);
+  expect(driven, "no key reached the game").toEqual([]);
+});
+
+test("minecraft: a key held when the About panel opens is let go, and its keyup inside the panel is not needed", async ({ page }, info) => {
+  test.skip(info.project.name === "phone", "the control is hidden while something is held on a phone");
+  const views: Record<string, unknown>[] = [];
+  page.on("websocket", (ws) =>
+    ws.on("framesent", (e) => {
+      if (!ws.url().endsWith("/view") || typeof e.payload !== "string") return;
+      views.push(JSON.parse(e.payload) as Record<string, unknown>);
+    }),
+  );
+  const held = () => page.evaluate(() => window.__minecraft!.driver()?.keys ?? null);
+  await openMinecraft(page);
+  await page.getByTestId("mc-take-mc-2").click();
+  await expect(page.getByTestId("mc-panel")).toBeVisible();
+  await expect.poll(async () => drivenBot(page, "mc:2")).not.toBeNull();
+  await page.keyboard.down("KeyW");
+  await expect.poll(held).toContain("forward");
+  await page.getByTestId("landing-button").click();
+  await expect(page.getByTestId("landing-panel")).toBeVisible();
+  // the page lets go as the panel takes the focus: nothing waits for a keyup it will not get
+  await expect.poll(held, { message: "the held set after the panel opened" }).toEqual([]);
+  const opened = views.length;
+  await page.keyboard.up("KeyW");
+  await page.getByTestId("landing-close").click();
+  await expect(page.getByTestId("landing-panel")).toHaveCount(0);
+  // a later key frame is a definite point after the close: it carries nothing held (the focus returned to the
+  // control, which keeps its keys, so it is taken off first for the game to hear E)
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  await page.keyboard.press("KeyE");
+  await expect.poll(() => views.slice(opened).some((m) => Array.isArray(m["keys"]) && m["action"] === "place")).toBe(true);
+  expect(views.slice(opened).filter((m) => Array.isArray(m["keys"]) && (m["keys"] as string[]).includes("forward")), "no frame after the release carries the key").toEqual([]);
+  expect(await held()).toEqual([]);
+});
+
+test("minecraft: a key held when the focus moves to the About control is let go", async ({ page }, info) => {
+  test.skip(info.project.name === "phone", "the control is hidden while something is held on a phone");
+  const held = () => page.evaluate(() => window.__minecraft!.driver()?.keys ?? null);
+  await openMinecraft(page);
+  await page.getByTestId("mc-take-mc-2").click();
+  await expect(page.getByTestId("mc-panel")).toBeVisible();
+  await expect.poll(async () => drivenBot(page, "mc:2")).not.toBeNull();
+  await page.keyboard.down("KeyW");
+  await expect.poll(held).toContain("forward");
+  await page.getByTestId("landing-button").focus();
+  await expect.poll(held, { message: "the held set after the focus moved to the control" }).toEqual([]);
+  await page.keyboard.up("KeyW");
+  expect(await held()).toEqual([]);
+});
+
+test("minecraft: a tap on the held view with the About panel open only closes the panel", async ({ page }, info) => {
+  // On a phone the bottom sheet covers the held view and the pad; the Wall test covers the backdrop there.
+  test.skip(isPhone(info), "the sheet covers the held view on a phone");
+  await openMinecraft(page);
+  await page.getByTestId("mc-take-mc-2").click();
+  await expect(page.getByTestId("mc-panel")).toBeVisible();
+  const view = page.getByTestId("mc-canvas-mc-2");
+  await expect(view).toBeVisible();
+  // count the pointer sequence that reaches the held view
+  await view.evaluate((el) => {
+    const w = window as unknown as { __seen: string[] };
+    w.__seen = [];
+    for (const t of ["pointerdown", "pointerup", "click"]) el.addEventListener(t, () => w.__seen.push(t));
+  });
+  const seen = () => page.evaluate(() => (window as unknown as { __seen: string[] }).__seen.length);
+  const box = (await view.boundingBox())!;
+  const at = { x: box.x + box.width * 0.5, y: box.y + box.height * 0.5 };
+  await page.mouse.click(at.x, at.y);
+  expect(await seen(), "the control: a click reaches the held view").toBeGreaterThan(0);
+  const before = await seen();
+  await page.getByTestId("landing-button").focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("landing-panel")).toBeVisible();
+  await page.mouse.click(at.x, at.y);
+  await expect(page.getByTestId("landing-panel")).toHaveCount(0);
+  await page.waitForTimeout(300);
+  expect(await seen(), "none of the sequence reached the held view").toBe(before);
 });
 
 test("the worlds are drawn in 3D on one WebGL canvas, each tile from its own moving camera, with the bots named", async ({ page }) => {
