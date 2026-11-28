@@ -799,8 +799,7 @@ async fn the_public_listener_serves_frames_with_tls_and_no_control_routes() {
     let http = |pem: &str| {
         reqwest::Client::builder()
             .use_rustls_tls()
-            .tls_built_in_root_certs(false)
-            .add_root_certificate(reqwest::Certificate::from_pem(pem.as_bytes()).unwrap())
+            .tls_certs_only([reqwest::Certificate::from_pem(pem.as_bytes()).unwrap()])
             .resolve(NAME, addr)
             .no_proxy()
             .build()

@@ -2169,7 +2169,7 @@ mod tests {
     }
 
     fn random(len: usize) -> Vec<u8> {
-        use rand::RngCore;
+        use rand::Rng;
         let mut bytes = vec![0u8; len];
         rand::rng().fill_bytes(&mut bytes);
         bytes

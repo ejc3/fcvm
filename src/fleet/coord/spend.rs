@@ -565,7 +565,7 @@ fn drill_day(marker: Option<&[u8]>) -> Result<Option<u64>> {
     let date: jiff::civil::Date = text.parse().context("expected a UTC date or off")?;
     anyhow::ensure!(date.to_string() == text, "expected a UTC date or off");
     let seconds = date
-        .to_zoned(jiff::tz::TimeZone::UTC)?
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)?
         .timestamp()
         .as_second();
     Ok(u64::try_from(seconds).ok().map(|s| s / 86_400))

@@ -848,7 +848,7 @@ impl AwsEc2 {
 /// doubled each attempt, capped at [`THROTTLE_MAX_WAIT`], with the upper half jittered so
 /// the tiles throttled together do not all send again at once.
 pub fn throttle_wait(base: Duration, attempt: u32) -> Duration {
-    use rand::Rng;
+    use rand::RngExt;
     let full = base
         .saturating_mul(1 << attempt.saturating_sub(1).min(16))
         .min(THROTTLE_MAX_WAIT);
