@@ -2387,7 +2387,7 @@ fn test_bench_fast_teardown_leaks_nothing_clone() -> Result<()> {
                 if v.get("pid").and_then(|p| p.as_u64()) == Some(want_pid as u64) {
                     // NEVER default this. `vm_disk_dir("")` is a bucket of
                     // `<data_dir>/vm-disks` ITSELF, and this test later calls
-                    // `remove_dir_all` on that path — so a state file missing `vm_id`
+                    // `remove_dir_all` on that path, so a state file missing `vm_id`
                     // would delete every disk in that bucket on the machine, including those of tests running concurrently in CI. A
                     // missing id means the state file is not what we think it is; fail
                     // loudly instead of computing a path that is catastrophic when wrong.

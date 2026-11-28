@@ -4150,7 +4150,7 @@ async fn prepare_clone_substrate(
 ) -> Result<CloneSubstrate> {
     let vm_dir = disk_dir.join("disks");
     // Mount-namespace redirect: disks are under the source VM runtime dirs, but
-    // vsock may be under an arbitrary dedicated `--vsock-dir` — on the source
+    // vsock may be under an arbitrary dedicated `--vsock-dir`, on the source
     // side (the path embedded in vmstate) AND on the clone side (where this
     // clone's actual listener should live). Ordered (mountpoint, source) pairs
     // make the VMM open only clone-local disks while binding its socket in the

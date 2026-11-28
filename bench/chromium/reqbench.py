@@ -2758,7 +2758,7 @@ def reap_disk(
         safe = safe_vm_runtime_dir(state_path, os.path.basename(data_dir or ""), runtime_dir)
         if not safe:
             out.setdefault("disk_errors", []).append(
-                f"{runtime_dir}: refusing to remove — not the exact runtime directory "
+                f"{runtime_dir}: refusing to remove: not the exact runtime directory "
                 f"<runtime>/vm/<16 hex digits> of the clone whose state is {state_path}"
             )
             if state_lock is not None:
