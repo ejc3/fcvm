@@ -34,7 +34,7 @@ from reqbench import (  # noqa: E402
     StateWatch, children_of, clone_cdp_endpoint, fcvm_state_dir, find_state, pidfd_open,
     proc_comm,
     require_state_layout,
-    reap_disk, scan_state, vm_runtime_dir, wait_port,
+    clone_runtime_dir, reap_disk, scan_state, vm_disk_dir, wait_port,
 )
 
 libc = ctypes.CDLL("libc.so.6", use_errno=True)
@@ -63,7 +63,7 @@ def poll_gone(pid_fds, deadline):
     return out
 
 
-def reap_rep(row: dict, named: dict, sp, data_dir) -> bool:
+def reap_rep(row: dict, named: dict, sp, data_dir, runtime_dir) -> bool:
     """Reap this rep's on-disk state — but ONLY if every child is confirmed gone.
 
     Returns True if the rep LEAKED (a child outlived the kill), in which case
@@ -91,7 +91,7 @@ def reap_rep(row: dict, named: dict, sp, data_dir) -> bool:
         return True
     # data_dir is <data_root>/vm-disks/<bucket>/<vm_id>.
     data_root = os.path.dirname(os.path.dirname(os.path.dirname(data_dir))) if data_dir else ""
-    reaped = reap_disk(row, data_root, sp, data_dir)
+    reaped = reap_disk(row, data_root, sp, data_dir, runtime_dir=runtime_dir)
     if reaped:
         row["disk_reaped"] = reaped
     for err in row.get("disk_errors", []):
@@ -179,6 +179,7 @@ def main():
                                         env=dict(os.environ, RUST_LOG="fcvm=debug"))
             sp = None
             data_dir = None
+            runtime_dir = None
             named: dict = {}
             row = {"rep": i, "gone_ms": {}}
             # ONE reap path for every rep, including the failures. The `no state`
@@ -199,7 +200,8 @@ def main():
                     print(f"rep {i}: no state -> killing the clone and skipping",
                           file=sys.stderr)
                     continue
-                data_dir = vm_runtime_dir(a.data_root, state.get("vm_id", ""))
+                data_dir = vm_disk_dir(a.data_root, state.get("vm_id", ""))
+                runtime_dir = clone_runtime_dir(state)
                 wait_port(clone_cdp_endpoint(state, a.cdp_port), deadline)
                 time.sleep(0.3)  # settle: measure steady-state teardown, not mid-restore
 
@@ -222,8 +224,8 @@ def main():
             finally:
                 watch.close()
                 # SIGKILL cannot be caught, so `cleanup_vm` never runs: WE own the
-                # reap of BOTH artifacts. The state file alone is not enough —
-                # nothing in fcvm ever removes `vm-disks/<bucket>/<vm_id>`, which holds a
+                # reap of every artifact: the state file, the runtime directory (sockets
+                # and pid files) and `vm-disks/<bucket>/<vm_id>`, which holds a
                 # reflink of the golden rootfs and therefore pins the golden
                 # snapshot's extents on btrfs even after `snapshots delete`.
                 if proc.poll() is None:
@@ -256,8 +258,9 @@ def main():
                     # vm_id (and thus the data dir) on this path.
                     sp, state = scan_state(state_dir, proc.pid, name)
                     if state is not None:
-                        data_dir = vm_runtime_dir(a.data_root, state.get("vm_id", ""))
-                leaked |= reap_rep(row, named, sp, data_dir)
+                        data_dir = vm_disk_dir(a.data_root, state.get("vm_id", ""))
+                        runtime_dir = clone_runtime_dir(state)
+                leaked |= reap_rep(row, named, sp, data_dir, runtime_dir)
                 rows.append(row)
     finally:
         censored = summarize(rows)

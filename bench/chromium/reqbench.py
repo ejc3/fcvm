@@ -1200,12 +1200,11 @@ def vm_disks_bucket(vm_id: str) -> str:
     return hashlib.sha256(vm_id.encode()).hexdigest()[:2]
 
 
-def vm_runtime_dir(data_root: str, vm_id: str) -> str:
+def vm_disk_dir(data_root: str, vm_id: str) -> str:
     """A VM's disk directory on the store, ``<data_root>/vm-disks/<bucket>/<vm_id>``
-    (``fcvm::paths::vm_disk_dir``): its disks and, at Debug, its VMM log. Despite this
-    function's name it is not fcvm's runtime directory, which holds the VM's sockets,
-    pid files and markers on tmpfs and is read from the state's ``config.vm_runtime_dir``
-    (``clone_pasta_pid``)."""
+    (``fcvm::paths::vm_disk_dir``): its disks and, at Debug, its VMM log. Its runtime
+    directory, which holds the VM's sockets, pid files and markers on tmpfs, is read from
+    the state's ``config.vm_runtime_dir`` (``clone_runtime_dir``)."""
     return os.path.join(data_root, "vm-disks", vm_disks_bucket(vm_id), vm_id)
 
 
@@ -1717,7 +1716,20 @@ def clone_data_dir(data_root: str, state: dict) -> str:
     vm_id = state.get("vm_id")
     if not valid_vm_id(vm_id):
         raise RuntimeError(f"clone state has an invalid vm_id: {vm_id!r}")
-    return vm_runtime_dir(data_root, vm_id)
+    return vm_disk_dir(data_root, vm_id)
+
+
+def clone_runtime_dir(state: dict) -> str:
+    """The clone's runtime directory as its state records it (``config.vm_runtime_dir``):
+    its sockets, pid files and markers, on tmpfs, apart from its disk directory. "" when the
+    state records none, which no teardown accepts as verified."""
+    return ((state or {}).get("config") or {}).get("vm_runtime_dir") or ""
+
+
+def clone_dirs(data_root: str, state: dict) -> tuple[str, str]:
+    """Both of a clone's directories from a complete state record: its disk directory on
+    the store and its runtime directory. A teardown reaps and checks both."""
+    return clone_data_dir(data_root, state), clone_runtime_dir(state)
 
 
 def wait_port(
@@ -2409,7 +2421,7 @@ def valid_snapshot_name(name) -> bool:
 def safe_vm_data_dir(data_root: str, state_path: str, data_dir: str) -> str:
     """Return the exact ``vm-disks/<bucket>/<vm_id>`` directory of this run, else "".
 
-    Every call site computes `vm_runtime_dir(data_root, vm_id)` from a state
+    Every call site computes `vm_disk_dir(data_root, vm_id)` from a state
     file, and `state.get("vm_id", "")` is empty on a partially-written file.
     With an empty id the path is a whole bucket of `vm-disks`, `os.path.isdir`
     says True, and the rmtree below then deletes EVERY VM's disks in it — under sudo. Commit e1286e3f called
@@ -2457,6 +2469,31 @@ def safe_vm_data_dir(data_root: str, state_path: str, data_dir: str) -> str:
     ):
         return ""
     return real
+
+
+def safe_vm_runtime_dir(state_path: str, vm_id: str, runtime_dir: str) -> str:
+    """Return the exact runtime directory of ``vm_id`` when ``runtime_dir`` is it, else "".
+
+    fcvm makes it at ``<runtime>/vm/<16 hex digits of the id>`` (``paths::vm_runtime_dir``),
+    where ``<runtime>`` also holds the state directory the clone's state file is in
+    (``<runtime>/state/vms/<bucket>/<vm_id>.json``). A path that is not exactly that,
+    or is a symlink, is not removed: an empty id would name the whole ``vm`` directory."""
+    if not runtime_dir or not state_path or not valid_vm_id(vm_id):
+        return ""
+    runtime = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(state_path)))))
+    expected = os.path.join(os.path.realpath(runtime), "vm", vm_id[3:19])
+    raw = os.path.abspath(os.path.normpath(runtime_dir))
+    try:
+        mode = os.lstat(raw).st_mode
+    except FileNotFoundError:
+        mode = None
+    except OSError:
+        return ""
+    if (os.path.basename(state_path) != f"{vm_id}.json" or os.path.realpath(raw) != expected
+            or (mode is not None and not stat.S_ISDIR(mode))):
+        return ""
+    return expected
 
 
 # How long the reap waits for another fcvm's cleanup_stale_state to let go of a
@@ -2508,8 +2545,10 @@ def _read_state_nofollow(state_path: str):
             os.close(state_fd)
 
 
-def left_on_disk(state_path: str, data_dir: str) -> list:
-    """Which of a clone's state file, its lock and its runtime directory exist.
+def left_on_disk(state_path: str, data_dir: str, runtime_dir: str | None = None) -> list:
+    """Which of a clone's state file, its lock, its disk directory and its runtime
+    directory exist. A teardown passes both directories (``clone_dirs``); ``None`` is for
+    fixtures that make no runtime directory.
 
     Every fcvm launch runs cleanup_stale_state, which opens, creating if needed,
     the lock of each state file in a listing it took earlier, and removes the
@@ -2518,7 +2557,7 @@ def left_on_disk(state_path: str, data_dir: str) -> list:
     is waited for (STATE_LOCK_WAIT_S) and removed if it is still there with the
     state still absent, as that cleanup would."""
     lock = f"{state_path}.lock" if state_path else ""
-    paths = [p for p in (state_path, lock, data_dir) if p]
+    paths = [p for p in (state_path, lock, data_dir, runtime_dir) if p]
     left = [p for p in paths if os.path.lexists(p)]
     if lock and left == [lock]:
         _settle_orphan_lock(lock, state_path)
@@ -2621,8 +2660,11 @@ def reap_disk(
     state_path: str,
     data_dir: str,
     expected_owner: tuple[int, int] | None = None,
+    runtime_dir: str | None = None,
 ) -> list:
-    """Remove the clone's state file (+ its lock) and data dir. Errors are RECORDED.
+    """Remove the clone's state file (+ its lock), its disk directory and its runtime
+    directory. Errors are RECORDED. A teardown passes both directories (``clone_dirs``);
+    ``None`` is for fixtures that make no runtime directory.
 
     Never `ignore_errors=True`: a silently-failed rmtree reinstates the leak this
     function exists to prevent, and clone dirs can be root-owned when the bench
@@ -2711,6 +2753,28 @@ def reap_disk(
         finally:
             if dir_lock is not None:
                 os.close(dir_lock)
+    # The runtime directory next, before the state, which is its only pointer.
+    if runtime_dir:
+        safe = safe_vm_runtime_dir(state_path, os.path.basename(data_dir or ""), runtime_dir)
+        if not safe:
+            out.setdefault("disk_errors", []).append(
+                f"{runtime_dir}: refusing to remove — not the exact runtime directory "
+                f"<runtime>/vm/<16 hex digits> of the clone whose state is {state_path}"
+            )
+            if state_lock is not None:
+                fcntl.flock(state_lock, fcntl.LOCK_UN)
+                os.close(state_lock)
+            return reaped
+        try:
+            if os.path.isdir(safe):
+                shutil.rmtree(safe, onexc=_ignore_missing)
+                reaped.append(safe)
+        except OSError as e:
+            out.setdefault("disk_errors", []).append(f"{safe}: {e}")
+            if state_lock is not None:
+                fcntl.flock(state_lock, fcntl.LOCK_UN)
+                os.close(state_lock)
+            return reaped
     # A removal that finds the file already gone has nothing left to do: under
     # concurrent clones another fcvm's stale-state cleanup can delete this
     # clone's state or lock between the check and the remove.
@@ -2882,6 +2946,7 @@ def teardown_fast(
     timeout_s: float,
     verify_disk_cleanup: bool = False,
     expected_pid_start_time: int | None = None,
+    runtime_dir: str | None = None,
 ) -> dict:
     """Concurrent SIGKILL via the pdeathsig chain, then synchronous on-disk reap.
 
@@ -3118,12 +3183,13 @@ def teardown_fast(
     close_pidfds([parent_fd, *fds.values()])
 
     t_disk = time.monotonic()
-    if verify_disk_cleanup and (not state_path or not data_dir):
+    if verify_disk_cleanup and (not state_path or not data_dir or runtime_dir == ""):
         out["disk_cleanup_verified"] = False
         out["teardown_total_ms"] = (time.monotonic() - t_kill) * 1000
         raise SurvivedTeardown(
             f"fast teardown of fcvm {fcvm_pid} cannot verify on-disk cleanup "
-            f"without both exact paths: state={state_path!r} data={data_dir!r}",
+            f"without every exact path: state={state_path!r} data={data_dir!r} "
+            f"runtime={runtime_dir!r}",
             out,
         )
     expected_owner = (
@@ -3131,7 +3197,8 @@ def teardown_fast(
         if expected_pid_start_time is not None
         else None
     )
-    reaped = reap_disk(out, data_root, state_path, data_dir, expected_owner)
+    reaped = reap_disk(out, data_root, state_path, data_dir, expected_owner,
+                       runtime_dir=runtime_dir)
     out["disk_reap_ms"] = (time.monotonic() - t_disk) * 1000
     out["disk_reaped"] = reaped
     # VERIFY ABSENCE, then gate. `reap_disk` recorded EPERM in `out["disk_errors"]`
@@ -3143,7 +3210,7 @@ def teardown_fast(
     # leaves behind can never be swept (`cleanup_stale_state` bails on a null
     # pid). `disk_reap_ms` is also a published per-arm median, computed over
     # records that included failed reaps.
-    left = left_on_disk(state_path, data_dir)
+    left = left_on_disk(state_path, data_dir, runtime_dir)
     out["disk_cleanup_verified"] = not left and not out.get("disk_errors")
     out["teardown_total_ms"] = (time.monotonic() - t_kill) * 1000
     if left or out.get("disk_errors"):
@@ -3165,6 +3232,7 @@ def teardown_normal(
     data_dir: str = "",
     verify_disk_cleanup: bool = False,
     expected_pid_start_time: int | None = None,
+    runtime_dir: str | None = None,
 ) -> dict:
     """fcvm's own cleanup: SIGTERM, then await the full sequential unwind.
 
@@ -3291,16 +3359,17 @@ def teardown_normal(
     # first state save but before the post-resume PID save used to leave a
     # permanent null-PID state file and its reflinked disk while the record said
     # `ok: true`. fcvm has exited, so no later cleanup can still be in flight.
-    if verify_disk_cleanup and (not state_path or not data_dir):
+    if verify_disk_cleanup and (not state_path or not data_dir or runtime_dir == ""):
         out["disk_cleanup_verified"] = False
         out["teardown_total_ms"] = (time.monotonic() - t0) * 1000
         raise SurvivedTeardown(
             f"normal teardown of fcvm {fcvm_pid} cannot verify on-disk cleanup "
-            f"without both exact paths: state={state_path!r} data={data_dir!r}",
+            f"without every exact path: state={state_path!r} data={data_dir!r} "
+            f"runtime={runtime_dir!r}",
             out,
         )
 
-    left = left_on_disk(state_path, data_dir)
+    left = left_on_disk(state_path, data_dir, runtime_dir)
     out["disk_cleanup_verified"] = not left
     # The check can wait for another launch's lock (left_on_disk), so the
     # teardown ends after it.
@@ -3314,10 +3383,10 @@ def teardown_normal(
             else None
         )
         out["disk_reaped"] = reap_disk(
-            out, data_root, state_path, data_dir, expected_owner
+            out, data_root, state_path, data_dir, expected_owner, runtime_dir=runtime_dir
         )
         out["disk_reap_ms"] = (time.monotonic() - t_disk) * 1000
-        still_left = left_on_disk(state_path, data_dir)
+        still_left = left_on_disk(state_path, data_dir, runtime_dir)
         out["disk_reap_failed"] = still_left
         out["teardown_total_ms"] = (time.monotonic() - t0) * 1000
         raise SurvivedTeardown(
@@ -4422,7 +4491,7 @@ def run_cdp_request(args, rep: int, fast: bool, probe=None, op: str = "screensho
         proc = spawn_clone_process(cmd, log, env)
         fcvm_pid = proc.pid
 
-        state_path = data_dir = None
+        state_path = data_dir = runtime_dir = None
         try:
             fcvm_start_time = spawned_process_start_time(proc)
             deadline = t_spawn + args.timeout
@@ -4442,7 +4511,7 @@ def run_cdp_request(args, rep: int, fast: bool, probe=None, op: str = "screensho
                 raise TimeoutError("clone state file never appeared")
             rec["discover_ms"] = (time.monotonic() - t) * 1000
             vm_id = state.get("vm_id", "")
-            data_dir = clone_data_dir(args.data_root, state)
+            data_dir, runtime_dir = clone_dirs(args.data_root, state)
             rec["vm_id"] = vm_id
 
             state, endpoint = wait_clone_endpoint(
@@ -4527,7 +4596,7 @@ def run_cdp_request(args, rep: int, fast: bool, probe=None, op: str = "screensho
                 fcvm_start_time,
                 name,
             )
-            data_dir = clone_data_dir(args.data_root, state)
+            data_dir, runtime_dir = clone_dirs(args.data_root, state)
             rec["state_owner_wait_ms"] = (time.monotonic() - t_owned) * 1000
             rec["state_owner_pid"] = state.get("pid")
         except BaseException as e:
@@ -4555,7 +4624,7 @@ def run_cdp_request(args, rep: int, fast: bool, probe=None, op: str = "screensho
                     rec["recovered_state_by_name"] = True
                     rec["vm_id"] = state.get("vm_id", "")
                     try:
-                        data_dir = clone_data_dir(args.data_root, state)
+                        data_dir, runtime_dir = clone_dirs(args.data_root, state)
                     except RuntimeError as data_error:
                         rec["state_error"] = str(data_error)
     finally:
@@ -4587,6 +4656,7 @@ def run_cdp_request(args, rep: int, fast: bool, probe=None, op: str = "screensho
                 args.teardown_timeout,
                 verify_disk_cleanup=True,
                 expected_pid_start_time=fcvm_start_time,
+                runtime_dir=runtime_dir,
             )
         except SurvivedTeardown as e:
             # The rep still gets a record, with the survivor list in it.
@@ -4616,6 +4686,7 @@ def run_cdp_request(args, rep: int, fast: bool, probe=None, op: str = "screensho
                 data_dir,
                 verify_disk_cleanup=True,
                 expected_pid_start_time=fcvm_start_time,
+                runtime_dir=runtime_dir,
             )
         except SurvivedTeardown as e:
             rec["teardown"] = e.teardown
@@ -4710,7 +4781,7 @@ def run_noop_request(args, rep: int, fast: bool = False) -> dict:
     watch = StateWatch(args.state_dir)
     t_spawn = time.monotonic()
     t_spawn_wall = time.time()
-    state_path = data_dir = None
+    state_path = data_dir = runtime_dir = None
     interrupted = None
     fcvm_start_time = None
     try:
@@ -4737,7 +4808,7 @@ def run_noop_request(args, rep: int, fast: bool = False) -> dict:
                 raise TimeoutError("clone state file never appeared")
             rec["discover_ms"] = (time.monotonic() - t) * 1000
             rec["vm_id"] = state.get("vm_id", "")
-            data_dir = clone_data_dir(args.data_root, state)
+            data_dir, runtime_dir = clone_dirs(args.data_root, state)
             state, endpoint = wait_clone_endpoint(
                 state_path, state, args.cdp_port, deadline, watch, proc, log)
             rec["endpoint"] = endpoint
@@ -4756,7 +4827,7 @@ def run_noop_request(args, rep: int, fast: bool = False) -> dict:
                 fcvm_start_time,
                 name,
             )
-            data_dir = clone_data_dir(args.data_root, state)
+            data_dir, runtime_dir = clone_dirs(args.data_root, state)
             rec["state_owner_wait_ms"] = (time.monotonic() - t_owned) * 1000
             rec["state_owner_pid"] = state.get("pid")
             rec["ok"] = True
@@ -4778,7 +4849,7 @@ def run_noop_request(args, rep: int, fast: bool = False) -> dict:
                     rec["recovered_state_by_name"] = True
                     rec["vm_id"] = state.get("vm_id", "")
                     try:
-                        data_dir = clone_data_dir(args.data_root, state)
+                        data_dir, runtime_dir = clone_dirs(args.data_root, state)
                     except RuntimeError as data_error:
                         rec["state_error"] = str(data_error)
     finally:
@@ -4794,6 +4865,7 @@ def run_noop_request(args, rep: int, fast: bool = False) -> dict:
                 args.teardown_timeout,
                 verify_disk_cleanup=True,
                 expected_pid_start_time=fcvm_start_time,
+                runtime_dir=runtime_dir,
             )
             try:
                 proc.wait(timeout=5)
@@ -4809,6 +4881,7 @@ def run_noop_request(args, rep: int, fast: bool = False) -> dict:
                 data_dir,
                 verify_disk_cleanup=True,
                 expected_pid_start_time=fcvm_start_time,
+                runtime_dir=runtime_dir,
             )
     except SurvivedTeardown as e:
         rec["teardown"] = e.teardown
@@ -4847,7 +4920,7 @@ def run_exec_request(args, rep: int) -> dict:
     env = dict(os.environ, RUST_LOG=args.rust_log)
     rec: dict = {"arm": "exec", "rep": rep, "name": name, "timed_out": False}
     t0 = time.monotonic()
-    state_path = data_dir = None
+    state_path = data_dir = runtime_dir = None
     proc = None
     parent_fd = None
     kids: list[int] = []
@@ -4875,7 +4948,7 @@ def run_exec_request(args, rep: int) -> dict:
         if state is None:
             raise TimeoutError("exec clone state file never appeared")
         rec["vm_id"] = state.get("vm_id", "")
-        data_dir = clone_data_dir(args.data_root, state)
+        data_dir, runtime_dir = clone_dirs(args.data_root, state)
         state = wait_state_owned(
             state_path,
             proc.pid,
@@ -4885,7 +4958,7 @@ def run_exec_request(args, rep: int) -> dict:
             fcvm_start_time,
             name,
         )
-        data_dir = clone_data_dir(args.data_root, state)
+        data_dir, runtime_dir = clone_dirs(args.data_root, state)
         rec["state_owner_pid"] = state.get("pid")
         parent_fd = pidfd_open(proc.pid)
         if parent_fd is None:
@@ -4919,7 +4992,7 @@ def run_exec_request(args, rep: int) -> dict:
                 rec["recovered_state_by_name"] = True
                 rec["vm_id"] = state.get("vm_id", "")
                 try:
-                    data_dir = clone_data_dir(args.data_root, state)
+                    data_dir, runtime_dir = clone_dirs(args.data_root, state)
                 except RuntimeError as data_error:
                     rec["state_error"] = str(data_error)
         rec["ok"] = False
@@ -4959,6 +5032,7 @@ def run_exec_request(args, rep: int) -> dict:
                     data_dir or "",
                     verify_disk_cleanup=True,
                     expected_pid_start_time=fcvm_start_time,
+                    runtime_dir=runtime_dir,
                 )
             except SurvivedTeardown as teardown_error:
                 rec["teardown"] = teardown_error.teardown
@@ -5136,7 +5210,7 @@ def run_exec_request(args, rep: int) -> dict:
         raise error
     close_pidfds([parent_fd, *fds])
 
-    left = left_on_disk(state_path, data_dir)
+    left = left_on_disk(state_path, data_dir, runtime_dir)
     teardown["disk_cleanup_verified"] = not left
     if left:
         teardown["disk_cleanup_left"] = left
@@ -5146,8 +5220,9 @@ def run_exec_request(args, rep: int) -> dict:
             state_path,
             data_dir,
             (proc.pid, fcvm_start_time),
+            runtime_dir=runtime_dir,
         )
-        still_left = left_on_disk(state_path, data_dir)
+        still_left = left_on_disk(state_path, data_dir, runtime_dir)
         teardown["disk_reap_failed"] = still_left
         teardown["disk_cleanup_verified"] = not still_left and not rec.get("disk_errors")
         if (

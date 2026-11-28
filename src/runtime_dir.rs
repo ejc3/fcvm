@@ -1024,6 +1024,25 @@ fn bound(scan: &StoreScan, record: Option<&Record>, host: &Host) -> bool {
             })
 }
 
+/// The store's own place of this boot as an earlier build named it, when the store is bound
+/// to it and no VM whose state is there is running: the binding that [`bind`] retires.
+///
+/// The store's own place was `<data_dir>/runtime` until VM runtime directories (their
+/// sockets) moved into the runtime directory; it is `<data_dir>/run` ([`STORE_PLACE`]) since,
+/// which keeps four more bytes for the sockets. A binding an earlier build of this boot
+/// recorded still names the old place, and a start that followed it would put its sockets
+/// four bytes deeper than the budget allows for (`paths::check_socket_path_budget`). With
+/// none of its VMs running, nothing reads the old place, so a writer binds the store again
+/// in the new one. With one running the binding stands, as any binding of this boot does.
+fn retirable_old_store_place(data_dir: &Path, scan: &StoreScan, host: &Host) -> Option<PathBuf> {
+    let binding = scan.binding.as_ref()?;
+    let old = binding.place == Place::Store
+        && binding.boot_id == host.boot_id
+        && binding.runtime_dir.parent() != Some(data_dir.join(STORE_PLACE).as_path());
+    (old && running(bucketed_states(&binding.runtime_dir.join("state")).into_iter()).is_empty())
+        .then(|| binding.runtime_dir.clone())
+}
+
 /// Check, and for a writer make, the binding between `data_dir` and its runtime directory.
 ///
 /// `located` is what [`locate`] returned. `Ok(Some(dir))`: `dir` holds this store's states,
@@ -1078,7 +1097,16 @@ pub fn bind(
         check_runtime_dir(located, store_owner(data_dir)?.0, host)?;
         return Ok(Some(found(located.clone())));
     }
-    let scan = scan_store(&store)?;
+    // A binding to the store's old place with none of its VMs running is not followed: a
+    // reader sees no VMs, a writer binds again (`retirable_old_store_place`).
+    let forget_old_place = |mut scan: StoreScan| {
+        let old = retirable_old_store_place(data_dir, &scan, host);
+        if old.is_some() {
+            scan.binding = None;
+        }
+        (scan, old)
+    };
+    let (scan, _) = forget_old_place(scan_store(&store)?);
     let runtime = settle(&scan);
     let record = read_record(&runtime.dir)?;
     check(&scan, record.as_ref(), &runtime)?;
@@ -1116,7 +1144,7 @@ pub fn bind(
 
     // What another writer did while this one waited for the lock: it may have bound the
     // store, and to another place than this command located.
-    let scan = scan_store(&store)?;
+    let (scan, retired) = forget_old_place(scan_store(&store)?);
     let runtime = settle(&scan);
     let record = read_record(&runtime.dir)?;
     if bound(&scan, record.as_ref(), host) {
@@ -1180,6 +1208,19 @@ pub fn bind(
         id = %binding.id,
         "bound the data directory to its runtime directory"
     );
+    if let Some(old) = retired.filter(|old| *old != runtime.dir) {
+        // Nothing of it is running, and nothing follows it now: its states are of VMs that
+        // stopped, and its directory goes.
+        match std::fs::remove_dir_all(&old) {
+            Ok(()) => tracing::info!(
+                old = %old.display(),
+                "removed the store's old runtime directory, of no running VM"
+            ),
+            Err(error) => {
+                tracing::debug!(old = %old.display(), %error, "cannot remove the store's old runtime directory")
+            }
+        }
+    }
     if runtime.place == Place::Store {
         tracing::warn!("{}", store_fallback_warning(data_dir, owner.0));
     }
@@ -1411,6 +1452,49 @@ mod tests {
         let pid = child.id();
         child.wait().unwrap();
         pid
+    }
+
+    /// A binding an earlier build of this boot recorded to the store's old place
+    /// (`<data>/runtime/<boot>`) is retired when none of its VMs runs: the next writer binds
+    /// the store's place as this build names it (`<data>/run`), four bytes shorter, which a
+    /// start's sockets need. With one of its VMs running the binding is followed. RED BEFORE
+    /// THE FIX (PRRT_kwDOQSXJos69GTpG): the old binding was followed in either case, and
+    /// every start of the boot under a data directory 30 to 33 bytes long failed the socket
+    /// budget.
+    #[test]
+    fn a_binding_to_the_stores_old_place_moves_when_none_of_its_vms_runs() {
+        let fixture = Fixture::without_a_base();
+        let host = host("boot-1");
+        let new = fixture.on_store(&host);
+        bind(&fixture.data, &new, Access::Write, &host).unwrap();
+        // What an earlier build recorded: the same binding, under the old place's name.
+        let old_dir = fixture.data.join("runtime").join(host.boot_name());
+        std::fs::create_dir_all(old_dir.parent().unwrap()).unwrap();
+        std::fs::rename(&new.dir, &old_dir).unwrap();
+        let mut binding = fixture.binding();
+        binding.runtime_dir = old_dir.clone();
+        std::fs::write(
+            fixture.store().join(BINDING_FILE),
+            serde_json::to_vec_pretty(&binding).unwrap(),
+        )
+        .unwrap();
+
+        // A VM of the old place is running: it is followed.
+        let state = old_dir.join("state/vms/a/vm-live.json");
+        write_state(&state, "live", std::process::id());
+        let followed = bind(&fixture.data, &new, Access::Write, &host)
+            .unwrap()
+            .unwrap();
+        assert_eq!(followed.dir, old_dir);
+
+        // None is: the store is bound again in its new place and the old one goes.
+        write_state(&state, "gone", dead_pid());
+        let moved = bind(&fixture.data, &new, Access::Write, &host)
+            .unwrap()
+            .unwrap();
+        assert_eq!(moved.dir, new.dir);
+        assert_eq!(fixture.binding().runtime_dir, new.dir);
+        assert!(!old_dir.exists());
     }
 
     /// A directory root makes for its store's owner is never at its name before it is the

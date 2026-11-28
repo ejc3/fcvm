@@ -228,24 +228,37 @@ fn subordinate_range_granted_to_root(text: &str) -> bool {
 }
 
 /// What decides the id maps of a holder this process would start, as text: its own uid and
-/// gid, for a root run started with sudo the invoker's, and the subordinate id files, which
+/// gid, the user a root run maps beside itself (`namespace_invoker`: the sudo invoker, else
+/// the data directory's owner), and the subordinate id files, which
 /// decide between the extended and the single layout (`setup_namespace_mappings`: a root
 /// run reads them itself, any other run through newuidmap and newgidmap). Two processes
 /// with the same text start holders whose user namespaces map the same ids. The files are
 /// read at each call: a pool lives for days, and a clone that starts after an edit to
 /// either file would build a namespace the pool's are not.
 pub(crate) fn holder_id_inputs() -> String {
-    let invoker = crate::setup::sudo_invoker().map(|user| (user.uid.as_raw(), user.gid.as_raw()));
+    let uid = nix::unistd::getuid().as_raw();
     holder_id_inputs_of(
-        nix::unistd::getuid().as_raw(),
+        uid,
         nix::unistd::getgid().as_raw(),
-        invoker,
+        mapped_invoker(uid),
         std::fs::read("/etc/subuid").as_deref().ok(),
         std::fs::read("/etc/subgid").as_deref().ok(),
     )
 }
 
-/// [`holder_id_inputs`] of the ids and of the two files' contents (`None`: unreadable).
+/// The user a process of `uid` maps beside itself in a holder's namespace
+/// ([`namespace_invoker`] of this process's sudo invoker and its data directory's owner).
+/// The holder's namespace and the pool key that names it both read it here.
+fn mapped_invoker(uid: u32) -> Option<(u32, u32)> {
+    namespace_invoker(
+        uid,
+        crate::setup::sudo_invoker().map(|user| (user.uid.as_raw(), user.gid.as_raw())),
+        crate::runtime_dir::store_owner(&crate::paths::data_dir()).ok(),
+    )
+}
+
+/// [`holder_id_inputs`] of the ids, the user mapped beside them, and the two files'
+/// contents (`None`: unreadable).
 fn holder_id_inputs_of(
     uid: u32,
     gid: u32,
@@ -369,12 +382,9 @@ async fn setup_namespace_mappings(pid: u32) -> anyhow::Result<()> {
     let pid_s = pid.to_string();
 
     // Only a root run has a sudo invoker (`sudo_invoker` is None otherwise). Without one,
-    // root maps the data directory's owner in its place (`namespace_invoker`).
-    let invoker = namespace_invoker(
-        uid,
-        crate::setup::sudo_invoker().map(|user| (user.uid.as_raw(), user.gid.as_raw())),
-        crate::runtime_dir::store_owner(&crate::paths::data_dir()).ok(),
-    );
+    // root maps the data directory's owner in its place (`namespace_invoker`). The pool key
+    // reads the same choice (`holder_id_inputs`).
+    let invoker = mapped_invoker(uid);
     if let (0, Some((invoker_uid, invoker_gid))) = (uid, invoker) {
         let read = |path: &str| match std::fs::read_to_string(path) {
             Ok(text) => Some(text),
@@ -4139,6 +4149,23 @@ async fn prepare_clone_substrate(
     decision: &crate::confine::Decision,
 ) -> Result<CloneSubstrate> {
     let vm_dir = disk_dir.join("disks");
+    // Mount-namespace redirect: disks are under the source VM runtime dirs, but
+    // vsock may be under an arbitrary dedicated `--vsock-dir` — on the source
+    // side (the path embedded in vmstate) AND on the clone side (where this
+    // clone's actual listener should live). Ordered (mountpoint, source) pairs
+    // make the VMM open only clone-local disks while binding its socket in the
+    // clone's vsock target directory.
+    // A load that overrides every such path needs neither the namespace nor the lease.
+    // Worked out before any holder starts: a snapshot this restore cannot redirect is
+    // refused with nothing to clean up.
+    let (redirects, vsock_target_dir) = clone_redirect_pairs(
+        source_dirs,
+        &restore_config.source_vsock_socket_path,
+        restore_config.vsock_target_dir.as_deref(),
+        runtime_dir,
+        disk_dir,
+        overrides,
+    )?;
     let mut holder_child: Option<tokio::process::Child> = None;
     let mut holder_pid_for_post_start: Option<u32> = None;
     let mut namespace = crate::utils::NamespaceParams::new(vm_id, decision.clone());
@@ -4272,30 +4299,19 @@ async fn prepare_clone_substrate(
         anyhow::bail!("Unknown network type");
     }
 
-    // Mount-namespace redirect: disks are under the source VM runtime dirs, but
-    // vsock may be under an arbitrary dedicated `--vsock-dir` — on the source
-    // side (the path embedded in vmstate) AND on the clone side (where this
-    // clone's actual listener should live). Ordered (mountpoint, source) pairs
-    // make the VMM open only clone-local disks while binding its socket in the
-    // clone's vsock target directory.
-    // A load that overrides every such path needs neither the namespace nor the lease.
-    let (redirects, vsock_target_dir) = clone_redirect_pairs(
-        source_dirs,
-        &restore_config.source_vsock_socket_path,
-        restore_config.vsock_target_dir.as_deref(),
-        runtime_dir,
-        disk_dir,
-        overrides,
-    )?;
     // A split pair binds the clone's disks back INSIDE the vsock target mount,
     // so the nested mountpoint needs a backing directory there.
     if redirects
         .iter()
         .any(|(mountpoint, _)| mountpoint.file_name() == Some(std::ffi::OsStr::new("disks")))
     {
-        crate::paths::ensure_dir_async(vsock_target_dir.join("disks"))
+        if let Err(error) = crate::paths::ensure_dir_async(vsock_target_dir.join("disks"))
             .await
-            .context("creating disks backing dir inside the vsock target")?;
+            .context("creating disks backing dir inside the vsock target")
+        {
+            cleanup_failed_clone_holder(&mut holder_child, "creating the disks backing dir").await;
+            return Err(error);
+        }
     }
     let view = paths::data_dir().join("vm-disks");
     match clone_mount_redirects(overrides, &view, redirects, disk_dir, &vsock_target_dir) {
@@ -10991,6 +11007,62 @@ mod tests {
         ] {
             assert_ne!(base, changed);
         }
+    }
+
+    /// A root run without sudo maps the data directory's owner, so the pool key changes with
+    /// that owner: a pooled holder that maps an old owner must not serve a clone whose runtime
+    /// directory belongs to a new one (it binds with EACCES). RED BEFORE THE FIX
+    /// (PRRT_kwDOQSXJos69GTo4): the key held the sudo invoker only, and both owners matched.
+    #[test]
+    fn the_holders_id_inputs_follow_the_store_owner_a_root_run_maps() {
+        let grants = b"root:100000:65536\n";
+        let key = |owner| {
+            holder_id_inputs_of(
+                0,
+                0,
+                namespace_invoker(0, None, Some(owner)),
+                Some(grants),
+                Some(grants),
+            )
+        };
+        assert_ne!(key((1000, 1000)), key((1001, 1001)));
+        assert_eq!(key((1000, 1000)), key((1000, 1000)));
+        let source = include_str!("common.rs");
+        let body = &source[source
+            .find("pub(crate) fn holder_id_inputs() -> String {")
+            .unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(
+            body.contains("mapped_invoker(uid)"),
+            "the pool key must read the user the holder maps: {body}"
+        );
+    }
+
+    /// A restore works out its mount redirects before it starts a namespace holder, and a
+    /// failure after the holder starts kills it. RED BEFORE THE FIX
+    /// (PRRT_kwDOQSXJos69GTpD): an unpooled rootless restore whose snapshot it could not
+    /// redirect returned with `?` after spawning its holder, and the holder lived until fcvm
+    /// exited; the backing directory's creation had the same gap.
+    #[test]
+    fn a_restore_refuses_a_snapshot_it_cannot_redirect_before_it_starts_a_holder() {
+        let source = include_str!("common.rs");
+        let code = &source[..source.find(concat!("#[cfg", "(test)]\nmod tests")).unwrap()];
+        let body = &code[code.find("async fn prepare_clone_substrate(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let pairs = body.find("clone_redirect_pairs(").unwrap();
+        let holder = body.find("spawn_namespace_holder()").unwrap();
+        assert!(
+            pairs < holder,
+            "the redirect pairs are worked out after a holder starts"
+        );
+        let backing = &body[body
+            .find("creating disks backing dir inside the vsock target")
+            .unwrap()..];
+        assert!(
+            backing[..backing.find("return Err(").unwrap()]
+                .contains("cleanup_failed_clone_holder("),
+            "a failed backing directory returns without killing the holder"
+        );
     }
 
     /// Root maps the sudo invoker beside itself, else the data directory's owner when that is

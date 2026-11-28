@@ -2638,8 +2638,8 @@ async fn probe_guest_initiated_vsock(clone_pid: u32, listener_path: &Path) -> Re
 }
 
 /// A clone's VMM connects each guest-initiated vsock stream to `<uds>_<port>`, where
-/// `<uds>` is the path its vsock device holds: the source VM's
-/// `vm-disks/<source>/vsock.sock` unless the snapshot load overrode it (Firecracker
+/// `<uds>` is the path its vsock device holds: the source VM's `vsock.sock` as the snapshot
+/// recorded it (in its runtime directory) unless the snapshot load overrode it (Firecracker
 /// 1.16.0 and later). Cloud Hypervisor takes no override, so its clones resolve that
 /// path in their mount namespace for their whole life, and a running source VM's
 /// teardown removes the directory it names (issue 1187).
