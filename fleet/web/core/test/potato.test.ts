@@ -102,9 +102,9 @@ function potato(over: Partial<Potato> = {}): Potato {
     confined: null,
     next_round_at: null,
     ladder: [
-      { size: 2, record_hold_ms: 1458, record_at: T - 30_000, record_pace: null, record_pace_at: null, record_prev_pace: null, rounds: 3, broke: BROKE },
-      { size: 4, record_hold_ms: null, record_at: null, record_pace: null, record_pace_at: null, record_prev_pace: null, broke: null, rounds: 0 },
-      { size: 8, record_hold_ms: null, record_at: null, record_pace: null, record_pace_at: null, record_prev_pace: null, broke: null, rounds: 0 },
+      { size: 2, record_pace: null, record_pace_at: null, record_prev_pace: null, rounds: 3, broke: BROKE },
+      { size: 4, record_pace: null, record_pace_at: null, record_prev_pace: null, broke: null, rounds: 0 },
+      { size: 8, record_pace: null, record_pace_at: null, record_prev_pace: null, broke: null, rounds: 0 },
     ],
     round: round(),
     players: [
@@ -151,7 +151,8 @@ describe("potato in the snapshot", () => {
     expect(p.colours).toBe(12);
     expect(p.capacity).toBe(0);
     expect(p.round).toBeNull();
-    expect(p.ladder.map((r) => [r.size, r.record_hold_ms, r.record_pace, r.rounds])).toEqual([[2, null, 0.5, 1], [4, null, null, 1]]);
+    expect(p.ladder.map((r) => [r.size, r.record_pace, r.rounds])).toEqual([[2, 0.5, 1], [4, null, 1]])
+    expect(p.ladder.map((r) => [r.record_pace, r.record_pace_at, r.record_prev_pace])).toEqual([[0.5, 4101, null], [null, null, null]]);
     expect([p.cpus, p.confined]).toEqual([null, null]);
     expect(p.ladder[0]!.broke).toMatchObject({ reason: "proof", player: 1, stage: "proof", seq: 3 });
     expect(p.last_drop).toMatchObject({ reason: "not_listening", player: 1, thrower: 0, stage: "waking", stage_ms: 90, listening_after_ms: 84, sleep_stages: { save_ms: 61 }, wake_stages: {} });
@@ -383,8 +384,8 @@ function dense(over: Partial<Potato> = {}, rOver: Partial<PotatoRound> = {}): Po
     }),
     players: [mk(0, "asleep"), mk(1, "asleep"), mk(2, "awake"), mk(3, "awake"), mk(4, "asleep"), mk(5, "waking"), mk(6, "sleeping"), mk(7, "asleep")],
     ladder: [
-      { size: 8, record_hold_ms: null, record_at: null, record_pace: 5.3, record_pace_at: T - 1000, record_prev_pace: null, broke: null, rounds: 2 },
-      { size: 16, record_hold_ms: null, record_at: null, record_pace: null, record_pace_at: null, record_prev_pace: null, broke: null, rounds: 0 },
+      { size: 8, record_pace: 5.3, record_pace_at: T - 1000, record_prev_pace: null, broke: null, rounds: 2 },
+      { size: 16, record_pace: null, record_pace_at: null, record_prev_pace: null, broke: null, rounds: 0 },
     ],
     ...over,
   });
@@ -411,10 +412,10 @@ describe("the density figures", () => {
     ]);
     // the record's pill needs the record before it: none is sent, so none is drawn
     expect(d.record).toBeNull();
-    const rung = (prev: number | null) => dense({ ladder: [{ size: 8, record_hold_ms: null, record_at: null, record_pace: 5.3, record_pace_at: T - 1000, record_prev_pace: prev, broke: null, rounds: 2 }] });
+    const rung = (prev: number | null) => dense({ ladder: [{ size: 8, record_pace: 5.3, record_pace_at: T - 1000, record_prev_pace: prev, broke: null, rounds: 2 }] });
     expect(densityOf(rung(4.94), rung(4.94).round!).record).toEqual({ was: "4.9" });
     expect(densityOf(rung(null), rung(null).round!).record).toBeNull();
-    const earlier = dense({ ladder: [{ size: 8, record_hold_ms: null, record_at: null, record_pace: 5.3, record_pace_at: T - 90_000, record_prev_pace: 4.9, broke: null, rounds: 2 }] });
+    const earlier = dense({ ladder: [{ size: 8, record_pace: 5.3, record_pace_at: T - 90_000, record_prev_pace: 4.9, broke: null, rounds: 2 }] });
     expect(densityOf(earlier, earlier.round!).record).toBeNull();
   });
 
@@ -592,9 +593,9 @@ describe("the chart and the ladder's bars", () => {
 
   it("draws one bar per rung, long by the fastest pace held, with the current rung marked", () => {
     const l = ladderBarsOf(dense({ ladder: [
-      { size: 16, record_hold_ms: null, record_at: null, record_pace: 12.1, record_pace_at: T, record_prev_pace: null, broke: null, rounds: 1 },
-      { size: 32, record_hold_ms: null, record_at: null, record_pace: 6.05, record_pace_at: T, record_prev_pace: null, broke: null, rounds: 1 },
-      { size: 64, record_hold_ms: null, record_at: null, record_pace: null, record_pace_at: null, record_prev_pace: null, broke: null, rounds: 0 },
+      { size: 16, record_pace: 12.1, record_pace_at: T, record_prev_pace: null, broke: null, rounds: 1 },
+      { size: 32, record_pace: 6.05, record_pace_at: T, record_prev_pace: null, broke: null, rounds: 1 },
+      { size: 64, record_pace: null, record_pace_at: null, record_prev_pace: null, broke: null, rounds: 0 },
     ], size: 32, capacity: 96 }));
     expect(l.title).toBe("Fastest pace held on 4 CPUs");
     expect(l.rows.map((r) => [r.size, r.label, r.value, r.length === null ? null : Math.round(r.length * 100) / 100, r.current])).toEqual([
@@ -604,15 +605,15 @@ describe("the chart and the ladder's bars", () => {
     ]);
   });
 
-  it("falls back to the machine count and the old hold record when there is no allotment or no pace", () => {
+  it("falls back to the machine count when there is no allotment, and says none yet or skipped without a pace", () => {
     const l = ladderBarsOf(potato({ capacity: 4, ladder: [
-      { size: 2, record_hold_ms: 1458, record_at: T, record_pace: null, record_pace_at: null, record_prev_pace: null, broke: null, rounds: 3 },
-      { size: 4, record_hold_ms: null, record_at: null, record_pace: null, record_pace_at: null, record_prev_pace: null, broke: null, rounds: 0 },
-      { size: 8, record_hold_ms: null, record_at: null, record_pace: null, record_pace_at: null, record_prev_pace: null, broke: null, rounds: 0 },
+      { size: 2, record_pace: null, record_pace_at: null, record_prev_pace: null, broke: null, rounds: 3 },
+      { size: 4, record_pace: null, record_pace_at: null, record_prev_pace: null, broke: null, rounds: 0 },
+      { size: 8, record_pace: null, record_pace_at: null, record_prev_pace: null, broke: null, rounds: 0 },
     ] }));
     expect(l.title).toBe("Fastest pace held");
     expect(l.rows.map((r) => [r.label, r.value, r.length, r.skipped])).toEqual([
-      ["2 machines", "1.46 s hold", null, false],
+      ["2 machines", "none yet", null, false],
       ["4 machines", "none yet", null, false],
       ["8 machines", "skipped", null, true],
     ]);

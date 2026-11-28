@@ -632,11 +632,10 @@ export function ladderBarsOf(p: Potato): LadderBarsView {
     rows: p.ladder.map((g) => {
       const skipped = p.capacity > 0 && g.size > p.capacity;
       const pace = g.record_pace;
-      const hold = pace === null && g.record_hold_ms !== null ? g.record_hold_ms : null;
       return {
         size: g.size,
         label: k === null ? `${g.size} machines` : `${perCpu(g.size, k)} per CPU`,
-        value: pace !== null ? oneDecimal(pace) : hold !== null ? `${fmtMs(hold)} hold` : skipped ? "skipped" : "none yet",
+        value: pace !== null ? oneDecimal(pace) : skipped ? "skipped" : "none yet",
         length: pace !== null && top > 0 ? pace / top : null,
         current: g.size === p.size,
         skipped,

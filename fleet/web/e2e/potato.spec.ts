@@ -7,7 +7,7 @@ import { potatoColour } from "../core/potato.ts";
 import { admin, mockState, expectLanding } from "./helpers.ts";
 
 type MockRound = { id: number; size: number; started_at: number; hold_ms: number; pace_ms: number | null; holder: number | null };
-type MockPotato = { size: number; round: MockRound | null; next_round_at: number | null; ladder: { size: number; rounds: number; record_hold_ms: number | null }[] };
+type MockPotato = { size: number; round: MockRound | null; next_round_at: number | null; ladder: { size: number; rounds: number; record_pace: number | null }[] };
 const mockPotato = async () => ((await mockState()).state as unknown as { potato: MockPotato }).potato;
 
 const view = (page: Page) => page.evaluate(() => window.__potato!.view());
