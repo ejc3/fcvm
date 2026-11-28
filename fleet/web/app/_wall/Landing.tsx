@@ -17,6 +17,15 @@ const keepKeys = (e: ReactKeyboardEvent) => {
   if (e.key !== "Escape") e.stopPropagation();
 };
 
+/**
+ * What the panel takes from the page's key handlers it also owes back: a key held when focus
+ * moves here has its keyup swallowed above, so the page is told to let go of everything it holds
+ * (the same as the window losing focus) when focus enters the control or the panel, and when the
+ * panel opens. Minecraft's take-over listens; the other pages hold no keys.
+ */
+export const RELEASE_HELD_EVENT = "fleet:release-held";
+const releaseHeld = () => window.dispatchEvent(new Event(RELEASE_HELD_EVENT));
+
 /** A legend mark, drawn with the Potato tiles' own phase styles. */
 function Mark({ m, colour }: { m: LegendEntry["mark"]; colour: string }) {
   return (
@@ -92,11 +101,12 @@ export function Landing({ landing, colour, sheet = "bottom", children }: { landi
   const text = landingPanelText(landing);
   return (
     <div className="landing" data-testid="landing">
-      <p className="landing-line" data-testid="landing-line" onKeyDown={keepKeys} onKeyUp={keepKeys}>
+      <p className="landing-line" data-testid="landing-line" onKeyDown={keepKeys} onKeyUp={keepKeys} onFocus={releaseHeld}>
         <span data-testid="landing-text">{landing.line}</span>{" "}
         <button ref={btnRef} type="button" className="landing-btn" aria-expanded={open} aria-controls={open ? panelId : undefined} data-testid="landing-button" onClick={() => {
           const r = btnRef.current?.getBoundingClientRect();
           if (r) setAnchor({ x: r.left, y: r.bottom + 4 });
+          releaseHeld();
           setOpen((o) => !o);
         }}>
           {landing.button}
@@ -107,7 +117,7 @@ export function Landing({ landing, colour, sheet = "bottom", children }: { landi
         <>
         {/* A tap outside takes the whole pointer sequence (down, up, click) and only closes the panel: nothing under it sees it. */}
         <div className="landing-backdrop" data-testid="landing-backdrop" onPointerDown={(e) => e.stopPropagation()} onPointerUp={(e) => e.stopPropagation()} onClick={(e) => { e.stopPropagation(); setOpen(false); }} />
-        <div ref={panelRef} id={panelId} className="landing-panel" data-sheet={sheet} role="dialog" aria-label="What this page shows" tabIndex={-1} data-testid="landing-panel" onKeyDown={keepKeys} onKeyUp={keepKeys} style={{ ["--lx" as string]: `${Math.min(anchor?.x ?? 0, Math.max(0, window.innerWidth - 436))}px`, ["--ly" as string]: `${anchor?.y ?? 0}px` }}>
+        <div ref={panelRef} id={panelId} className="landing-panel" data-sheet={sheet} role="dialog" aria-label="What this page shows" tabIndex={-1} data-testid="landing-panel" onKeyDown={keepKeys} onKeyUp={keepKeys} onFocus={releaseHeld} style={{ ["--lx" as string]: `${Math.min(anchor?.x ?? 0, Math.max(0, window.innerWidth - 436))}px`, ["--ly" as string]: `${anchor?.y ?? 0}px` }}>
           <button type="button" className="landing-close" aria-label="Close" data-testid="landing-close" onClick={() => { setOpen(false); btnRef.current?.focus(); }}>
             Close
           </button>
