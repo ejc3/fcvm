@@ -770,7 +770,7 @@ export class MockCoordinator {
     // shows `{}`, a committed one only the keys its name reads, a claim's and a resume's
     // args are the claim's token, which only its viewer holds, and a name that is not an
     // intent shows as `unknown` with a fixed summary.
-    const keys = INTENT_ARG_KEYS[c.name];
+    const keys = Object.hasOwn(INTENT_ARG_KEYS, c.name) ? INTENT_ARG_KEYS[c.name] : undefined;
     const hidden = !keys || outcome !== "committed" || c.name === "claim_gpu" || c.name === "resume_claim";
     const args: Record<string, unknown> = {};
     if (!hidden) {
@@ -858,7 +858,8 @@ export class MockCoordinator {
         const rad = 0.25 + 0.12 * (k % 4);
         const pos = { x: (cam["x"] ?? 0) + Math.cos(ang) * rad * 1.6, y: (cam["y"] ?? 0) + Math.sin(ang) * rad - 0.1 };
         this.words = [...this.words, { text, t, pos, text_style: style }].slice(-16);
-        return this.committed(c, `word ${JSON.stringify(text)}`);
+        // The action shows the parsed text and style, as the coordinator's does.
+        return this.committed({ ...c, args: { text, text_style: style } }, `word ${JSON.stringify(text)}`);
       }
       case "light": {
         const pos = args["pos"];
