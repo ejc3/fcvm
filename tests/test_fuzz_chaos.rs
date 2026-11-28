@@ -899,11 +899,14 @@ enum Companion {
 
 impl Companion {
     /// The start of its `comm` under fcvm: pasta runs as `pasta-<sha>.bin`, and
-    /// the holder is `unshare ... -- sleep infinity`.
+    /// the holder is `fcvm __netns-agent`, which names itself
+    /// `fcvm::network::netns_agent::COMM`.
     fn comm(self) -> &'static str {
         match self {
             Companion::Pasta => "pasta",
-            Companion::NamespaceHolder => "sleep",
+            Companion::NamespaceHolder => fcvm::network::netns_agent::COMM
+                .to_str()
+                .expect("the holder's comm is UTF-8"),
         }
     }
 
@@ -1139,7 +1142,7 @@ async fn run_seed(seed: u64, total_ops: usize) -> Result<()> {
     let host_dir = scratch.join("host");
     std::fs::create_dir_all(&host_dir).context("creating scratch dir")?;
 
-    let host_port = common::find_available_high_port()?;
+    let (_host_port_held, host_port) = common::test_ports::reserved_port_number();
     let map_arg = format!("{}:/mnt/fuzz", host_dir.display());
     let publish_arg = format!("{}:80", host_port);
 

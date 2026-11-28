@@ -779,8 +779,11 @@ clean:
 _test-unit: cargo-target-link
 	$(TEST_CONFIG_WRAPPER) $(NEXTEST) --no-default-features $(FILTER)
 
+# fc-agent's unit tests read no fcvm config, so they run without the test config wrapper,
+# which needs ./target/release/fcvm to make one: the lane works in a tree where fcvm was
+# never built.
 _test-agent-unit: cargo-target-link
-	$(TEST_CONFIG_WRAPPER) $(NEXTEST) -p fc-agent $(FILTER)
+	$(NEXTEST) -p fc-agent $(FILTER)
 
 _test-fast: cargo-target-link
 	RUST_LOG="$(TEST_LOG)" \
