@@ -2909,10 +2909,12 @@ fn a_renderer_change_runs_the_fleet_renderer_job_and_not_the_matrix() {
         "a PR touching fleet/core and fleet/renderer must run the matrix and fleet-renderer: \
          {outputs:?}"
     );
+    // fleet-renderer's tests read fleet/core (the job's traced check found 85 of its
+    // files among their reads), so fleet/core alone runs the job too.
     let outputs = run_changes_step_with_files("pull_request", Some(&["fleet/core/Cargo.toml"]));
     assert!(
-        outputs.lines().any(|l| l == "fleet=false"),
-        "fleet/core alone does not touch the renderer: {outputs:?}"
+        outputs.lines().any(|l| l == "fleet=true"),
+        "a fleet/core change does not run fleet-renderer, whose tests read it: {outputs:?}"
     );
     // This file holds the job, so a change to it runs the job.
     let outputs = run_changes_step_with_files("pull_request", Some(&[".github/workflows/ci.yml"]));
