@@ -159,8 +159,13 @@ while IFS= read -r f; do
   # matcher — which is why this was easy to miss.
   case "$f" in
     scripts/claude-assistant/*|.github/workflows/claude*.yml|.claude/*) ;;
-    # Each path-gated job runs its steps through this tracer and ends with its check.
+    # Each path-gated job runs its steps through this tracer and ends with a check that asks
+    # this script, through test-ci-stack-scope.py's fake gh, whether each file its tests
+    # read runs it. A change to any of them, or to ci.yml, runs every path-gated job, so a
+    # route it drops is caught by the job it drops it from. Rust tests read this script, so
+    # it also runs the matrix.
     scripts/ci-trigger-paths.py) bench=true; fleet=true; web=true; echo "traces every path-gated job: $f" ;;
+    scripts/ci-pr-scope.sh|scripts/test-ci-stack-scope.py) code=true; bench=true; fleet=true; web=true; echo "decides which jobs run: $f" ;;
     # Docs that TESTS READ are code, whatever their extension.
     # tests/test_documented_make_targets.rs reads README.md and
     # PERFORMANCE.md and fails when they name make targets that do not
@@ -200,7 +205,7 @@ while IFS= read -r f; do
     fleet/PROTOCOL.md) web=true; fleet=true; echo "fleet web reads it: $f" ;;
     fleet/*|.github/workflows/fleet-coordinator-deploy.yml) fleet=true; echo "fleet path, no matrix: $f" ;;
     # This file holds the fleet-renderer and fleet-web jobs, so a change here runs them too.
-    .github/workflows/ci.yml) code=true; web=true; fleet=true; echo "ci workflow: $f" ;;
+    .github/workflows/ci.yml) code=true; bench=true; web=true; fleet=true; echo "ci workflow: $f" ;;
     docs/*|*.md) ;;
     *) code=true; echo "code path: $f" ;;
   esac

@@ -206,10 +206,20 @@ class PrScope(Harness):
     def test_a_scripts_only_pr_still_runs_ci(self):
         # The tree-wide guards sit in the actionlint job, which runs whenever `run` is true.
         fixture = {f'repos/{REPO}/pulls?state=open&base=feature-b&per_page=100': [],
-                   f'repos/{REPO}/pulls/12/files': files('scripts/ci-pr-scope.sh')}
+                   f'repos/{REPO}/pulls/12/files': files('scripts/ci-stray-vm-guard.sh')}
         outputs, _, _ = self.scope(fixture)
         self.assertEqual(outputs['run'], 'true')
         self.assertEqual(outputs['bench'], 'false')
+
+    def test_what_decides_or_checks_routing_runs_every_path_gated_job(self):
+        for changed in ('scripts/ci-pr-scope.sh', 'scripts/test-ci-stack-scope.py',
+                        'scripts/ci-trigger-paths.py', '.github/workflows/ci.yml'):
+            fixture = {f'repos/{REPO}/pulls?state=open&base=feature-b&per_page=100': [],
+                       f'repos/{REPO}/pulls/12/files': files(changed)}
+            outputs, _, _ = self.scope(fixture)
+            with self.subTest(changed=changed):
+                self.assertEqual({k: outputs[k] for k in ('bench', 'fleet', 'web')},
+                                 dict(bench='true', fleet='true', web='true'))
 
     def test_what_fleet_web_reads_outside_fleet_web_runs_fleet_web(self):
         # mock/test/potato.test.ts compares the mock with fleet/core/tests/vectors and fleet/PROTOCOL.md.
@@ -511,25 +521,56 @@ class TriggerPaths(unittest.TestCase):
             bodies[name] = text[start:end]
         return bodies
 
+    # Steps of a traced job that run with `shell: bash` and so are not traced: installing
+    # the tracer itself, the check, and the podman steps, which ptrace cannot follow.
+    UNTRACED = {'Install strace', 'Install ffmpeg, nginx and strace', 'Install strace and ffmpeg',
+                'Every file the tests read runs this job', 'Every file the tests read runs fleet-web',
+                'Load the phone app build image', 'Phone app scene tests (fleet/phone-app)',
+                'Export the phone app build image'}
+
+    def steps(self, body):
+        """Each step of a job body as (name, text), in order."""
+        chunks = re.split(r'^      - ', body.split('\n    steps:\n', 1)[1], flags=re.M)[1:]
+        return [((re.search(r'name: (.+)', c) or re.search(r'uses: (\S+)', c))[1].strip(), c) for c in chunks]
+
     def test_every_path_gated_job_checks_what_its_tests_read(self):
         jobs = self.jobs()
         gated = {name: m.group(1) for name, body in jobs.items()
-                 if (m := re.search(r"if: \$\{\{ needs\.changes\.outputs\.(bench|fleet|web) == 'true' \}\}", body))}
+                 if (m := re.search(r'^    if: .*needs\.changes\.outputs\.(bench|fleet|web)\b', body, re.M))}
         self.assertGreaterEqual(set(gated), {'bench-tests', 'fleet-web', 'fleet-minecraft', 'fleet-renderer'})
         for name, output in sorted(gated.items()):
             tracer = self.COVERED_BY.get(name, name)
             body = jobs[tracer]
             with self.subTest(job=name):
                 self.assertEqual(gated.get(tracer), output, f'{tracer} is not gated on {output}')
-                self.assertRegex(body, rf'shell: python3 (\.\./\.\./)?scripts/ci-trigger-paths\.py record --job {tracer} -- bash',
+                self.assertRegex(body, rf'\n    defaults:\n      run:\n(        .*\n)*        shell: python3 (\.\./\.\./)?scripts/ci-trigger-paths\.py record --job {tracer} -- bash',
                                  f'{tracer} does not run its steps through the tracer')
-                self.assertIn(f'scripts/ci-trigger-paths.py check --job {tracer} --output {output}', body,
-                              f'{tracer} does not check that what its tests read runs it')
-
+                steps = self.steps(body)
+                last_run = [s for s in steps if '\n        run:' in '\n' + s[1] or s[1].lstrip().startswith('run:')][-1]
+                self.assertIn(f'scripts/ci-trigger-paths.py check --job {tracer} --output {output}', last_run[1],
+                              f'the last run step of {tracer} is not its check')
+                for step, text in steps:
+                    if re.search(r'^        shell: ', text, re.M) and 'run:' in text:
+                        self.assertIn(step, self.UNTRACED, f'{tracer}: step {step!r} runs untraced')
 
 
 class TriggerPathsTrace(unittest.TestCase):
     """What ci-trigger-paths.py counts as read from an strace log."""
+
+    def tool(self):
+        spec = importlib.util.spec_from_file_location('ci_trigger_paths', ROOT / 'scripts/ci-trigger-paths.py')
+        tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tool)
+        return tool
+
+    def test_a_command_whose_status_is_unknown_never_exits_0(self):
+        exit_code = self.tool().exit_code
+        self.assertEqual(exit_code('7', 0), 7)
+        self.assertEqual(exit_code('0', 1), 0)
+        self.assertEqual(exit_code('', None), 1)
+        self.assertEqual(exit_code('', 0), 1)
+        self.assertEqual(exit_code('', 3), 3)
+        self.assertEqual(exit_code('', -9), 137)
 
     def test_an_open_of_cached_bytecode_is_a_read_of_its_source(self):
         spec = importlib.util.spec_from_file_location('ci_trigger_paths', ROOT / 'scripts/ci-trigger-paths.py')
