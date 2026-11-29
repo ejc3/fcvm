@@ -1813,6 +1813,9 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
             snapshot_config.clone(),
             &vm_disk_path,
             fc_agent_vsock(&vsock_socket_path)?,
+            &socket_path,
+            vm_state.config.hypervisor.into(),
+            &_vm_lock,
         )
         .await?;
         None

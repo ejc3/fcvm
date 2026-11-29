@@ -1,16 +1,19 @@
-//! The source guard of a memory snapshot create (#1936).
+//! The source guard of a snapshot create (#1936, #1939).
 //!
-//! A create changes its source VM: `--prepare-snapshot-network` closes the guest's gate,
-//! freezes the payload cgroup and holds the console, and then the VMM is paused. The create
-//! undoes both on its own return paths, which a process that is killed never reaches, and
-//! nothing else knows the source was paused: its own fcvm keeps reporting it healthy.
+//! A create changes its source VM. A memory snapshot's `--prepare-snapshot-network` closes
+//! the guest's gate, freezes the payload cgroup and holds the console, and then the VMM is
+//! paused. A disk-only snapshot freezes the guest's filesystems (`fsfreeze`) across the
+//! reflink. The create undoes these on its own return paths, which a process that is killed
+//! never reaches, and nothing else knows the source was paused or frozen: its own fcvm keeps
+//! reporting it healthy.
 //!
 //! So a create whose source must keep running spawns a guard process before its first
 //! change (`fcvm snapshot source-guard`, an exec of this binary). The guard inherits three
 //! descriptors:
 //!
 //! - its end of a socket pair, on which the create reports how far it got ([`PREPARE`],
-//!   [`PAUSE`]) and finally that it reopened the source itself ([`DONE`]);
+//!   [`PAUSE`], or for a disk-only create [`FREEZE`]) and finally that it reopened the
+//!   source itself ([`DONE`]);
 //! - a pidfd of the create process, which the kernel makes readable when that process is
 //!   gone, whoever still holds the other end of the socket pair (a child of the create in
 //!   the window between its fork and its exec);
@@ -24,7 +27,9 @@
 //! the resume one-shot with the token the VM's state holds for this create's boundary,
 //! asked until the gate opens or `SOURCE_REOPEN_BOUND` has passed, with the VM's state
 //! recording the gate closed until it opens. A source still gated then is left running
-//! and recorded, as a live create leaves it. The guard logs one line. A prepare of this
+//! and recorded, as a live create leaves it. A disk-only create that stops after [`FREEZE`]
+//! is undone by thawing the guest's filesystems (`thaw_guest_filesystems_command` in
+//! common.rs, over exec), and nothing else. The guard logs one line. A prepare of this
 //! create that reaches the guest after that reopen is refused there (fc-agent's
 //! `PrepareCancelled`), so a create killed after it sent the prepare leaves no gate behind
 //! the guard. The guard runs in its own session so a signal to the create's process group
@@ -49,6 +54,8 @@ const RELEASED: u8 = b'K';
 pub(crate) const PREPARE: u8 = b'P';
 /// Create to guard: the VMM pause is about to be asked for.
 pub(crate) const PAUSE: u8 = b'V';
+/// Create to guard: a disk-only create is about to freeze the guest's filesystems.
+pub(crate) const FREEZE: u8 = b'F';
 /// Create to guard: the create ran its own reopen of the source; stand down.
 const DONE: u8 = b'D';
 
@@ -69,6 +76,9 @@ const GUEST_REOPEN_TIMEOUT: Duration =
 pub(crate) enum Phase {
     /// Nothing changed yet.
     Untouched,
+    /// The guest's filesystems may be frozen (a disk-only create, which never prepares
+    /// or pauses).
+    Frozen,
     /// The guest's gate may be closed and its payload frozen.
     Prepared,
     /// The VMM may be paused as well.
@@ -105,7 +115,8 @@ impl Progress {
             DONE => self.done = true,
             PREPARE if !self.done => self.phase = self.phase.max(Phase::Prepared),
             PAUSE if !self.done => self.phase = self.phase.max(Phase::Paused),
-            PREPARE | PAUSE => {}
+            FREEZE if !self.done => self.phase = self.phase.max(Phase::Frozen),
+            PREPARE | PAUSE | FREEZE => {}
             other => warn!(
                 byte = other,
                 "source guard ignored an unknown byte from its create"
@@ -463,6 +474,15 @@ async fn undo(args: &SnapshotSourceGuardArgs, phase: Phase, guest_timeout: Durat
             "a snapshot create stopped before reopening its source, whose VMM is gone; nothing to undo");
         return;
     }
+    if phase == Phase::Frozen {
+        let guest = match &args.vsock_socket {
+            Some(vsock) => thaw_guest(vsock, vm_id, guest_timeout).await,
+            None => "no fc-agent".to_string(),
+        };
+        warn!(vm_id, snapshot, ?phase, guest_thaw = %guest,
+            "thawed the filesystems of a disk-only snapshot create's source; the create stopped before thawing them");
+        return;
+    }
     let vmm = if phase == Phase::Paused {
         super::common::record_vsock_reset_for_snapshot(vm_id, snapshot).await;
         let timeout = Duration::from_secs(args.resume_timeout_secs);
@@ -507,6 +527,23 @@ async fn undo(args: &SnapshotSourceGuardArgs, phase: Phase, guest_timeout: Durat
         "undid the changes of a snapshot create that stopped before reopening its source");
 }
 
+/// Thaw the guest's filesystems the way the create's own failure paths do, within
+/// `limit`: an exec whose command never finishes would otherwise hold the guard.
+async fn thaw_guest(vsock: &Path, vm_id: &str, limit: Duration) -> String {
+    let thaw = super::common::thaw_guest_filesystems_command();
+    match tokio::time::timeout(
+        limit,
+        super::exec::run_exec_in_vm_captured_within(vsock, &thaw, false, vm_id, Some(limit)),
+    )
+    .await
+    {
+        Ok(Ok(out)) if out.exit_code == 0 => "ok".to_string(),
+        Ok(Ok(out)) => format!("exit {}: {}", out.exit_code, out.stderr.trim()),
+        Ok(Err(error)) => format!("{error:#}"),
+        Err(_) => format!("no answer within {}s", limit.as_secs_f64()),
+    }
+}
+
 fn outcome(result: Result<()>) -> String {
     match result {
         Ok(()) => "ok".to_string(),
@@ -539,6 +576,10 @@ mod tests {
         assert_eq!(verdict(&[DONE]), Verdict::StandDown);
         // Nothing after DONE re-arms it.
         assert_eq!(verdict(&[PREPARE, DONE, PAUSE]), Verdict::StandDown);
+        // A disk-only create.
+        assert_eq!(verdict(&[FREEZE]), Verdict::Undo(Phase::Frozen));
+        assert_eq!(verdict(&[FREEZE, DONE]), Verdict::StandDown);
+        assert_eq!(verdict(&[DONE, FREEZE]), Verdict::StandDown);
     }
 
     /// The guard reads what the create sent before it acts on the create's death, so a
@@ -548,6 +589,7 @@ mod tests {
         for (sent, expected) in [
             (vec![PREPARE, PAUSE, DONE], Verdict::StandDown),
             (vec![PREPARE, PAUSE], Verdict::Undo(Phase::Paused)),
+            (vec![FREEZE], Verdict::Undo(Phase::Frozen)),
         ] {
             let (mut create, mut guard) = std::os::unix::net::UnixStream::pair().unwrap();
             std::io::Write::write_all(&mut create, &sent).unwrap();
@@ -623,6 +665,79 @@ mod tests {
         assert!(
             finished.is_ok(),
             "the guard waited 10 s on a guest reopen that never finishes"
+        );
+    }
+
+    /// A disk-only create that stopped after FREEZE is undone by thawing the guest's
+    /// filesystems over exec: the guard sends the create's thaw command to the guest, not
+    /// the container. The fake agent records the request and then says nothing, so this also
+    /// pins that an unanswered thaw does not hold the guard.
+    #[test]
+    fn a_stopped_disk_only_create_has_its_guest_thawed() {
+        use std::io::{BufRead, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let api = dir.path().join("api.sock");
+        let vsock = dir.path().join("vsock.sock");
+        // Listening, never accepting: the guard's check that the VMM is still there connects,
+        // and a resume asked of it would never be answered.
+        let _api = std::os::unix::net::UnixListener::bind(&api).unwrap();
+        let agent = std::os::unix::net::UnixListener::bind(&vsock).unwrap();
+        let (sent, requests) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let (stream, _) = agent.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = std::io::BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap(); // CONNECT <port>
+            writer.write_all(b"OK 1\n").unwrap();
+            line.clear();
+            reader.read_line(&mut line).unwrap(); // the request
+            sent.send(line.clone()).unwrap();
+            writeln!(writer, "{}", exec_proto::HANDSHAKE_ACK).unwrap();
+            line.clear();
+            reader.read_line(&mut line).unwrap(); // GO
+            loop {
+                std::thread::park();
+            }
+        });
+        let args = SnapshotSourceGuardArgs {
+            channel_fd: -1,
+            pidfd: -1,
+            lock_fd: -1,
+            vm_id: "vm-guard-test-no-state".to_string(),
+            snapshot: "guard-test".to_string(),
+            hypervisor: Hypervisor::Firecracker,
+            api_socket: api,
+            vsock_socket: Some(vsock),
+            resume_timeout_secs: 1,
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let finished = runtime.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                undo(&args, Phase::Frozen, Duration::from_millis(500)),
+            )
+            .await
+        });
+        runtime.shutdown_background();
+        assert!(
+            finished.is_ok(),
+            "the guard waited 10 s on a guest thaw that never finishes"
+        );
+        let request = requests
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the guard sent the guest no exec");
+        let request: exec_proto::ExecRequest = serde_json::from_str(request.trim()).unwrap();
+        assert_eq!(
+            request.command,
+            super::super::common::thaw_guest_filesystems_command()
+        );
+        assert!(
+            !request.in_container,
+            "the thaw runs in the guest, not the container"
         );
     }
 

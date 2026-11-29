@@ -446,9 +446,16 @@ in the image:
   `a_prepare_its_creates_resume_overtook_changes_nothing` pins the guest's half;
   `test_lifecycle_interleave_killed_snapshot_create_resumes_its_source` and its Cloud
   Hypervisor twin SIGKILL a create held paused at `snapshot.post_save_pre_resume`.
+- **A `--disk-only` create is guarded across its freeze.** It spawns the guard before
+  `fsfreeze --freeze` and tells it `FREEZE`; a create that stops before its own unfreeze
+  has the guest's filesystems thawed by the guard over exec
+  (`thaw_guest_filesystems_command`), and nothing else is undone: a disk-only create
+  pauses no VMM and closes no gate.
+  `test_lifecycle_interleave_killed_disk_only_create_thaws_its_source` SIGKILLs one held
+  frozen at `snapshot.disk_only.frozen`.
 - Not covered: a stray one-shot on a clone before its restore is dispatched, which only the
-  host can refuse (#2138's host half), and `--disk-only` and `--gpu-warm` creates killed
-  in their own steps (#1939).
+  host can refuse (#2138's host half), and a `--gpu-warm` create killed while its GPUs are
+  parked or detached (#1939).
 
 `a_sources_gate_is_reopened_after_its_agent_dies_between_the_prepare_and_the_resume` and
 `a_restoring_clone_refuses_a_prepare_and_stays_frozen_past_the_watchdogs_deadline`
