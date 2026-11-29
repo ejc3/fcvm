@@ -72,8 +72,10 @@ def record(job, command):
         # user and lets setuid programs work, so use that when sudo needs no password.
         if os.geteuid() != 0 and subprocess.run(['sudo', '-n', 'true'], capture_output=True).returncode == 0:
             user = pwd.getpwuid(os.geteuid()).pw_name
-            strace = ['sudo', '-n', '--preserve-env', 'env', f'PATH={os.environ.get("PATH", "")}',
-                      *strace, '-u', user]
+            # sudo may refuse to keep the environment (GitHub's runners do), so hand it over
+            # as env arguments.
+            environment = [f'{k}={v}' for k, v in os.environ.items() if '=' not in k]
+            strace = ['sudo', '-n', 'env', *environment, *strace, '-u', user]
         code = subprocess.run([*strace, '--', *command]).returncode
         if not trace.exists():
             sys.exit(f'record: strace wrote no trace for {command}')
