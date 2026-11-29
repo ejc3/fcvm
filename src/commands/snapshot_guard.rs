@@ -589,6 +589,7 @@ mod tests {
         for (sent, expected) in [
             (vec![PREPARE, PAUSE, DONE], Verdict::StandDown),
             (vec![PREPARE, PAUSE], Verdict::Undo(Phase::Paused)),
+            (vec![FREEZE], Verdict::Undo(Phase::Frozen)),
         ] {
             let (mut create, mut guard) = std::os::unix::net::UnixStream::pair().unwrap();
             std::io::Write::write_all(&mut create, &sent).unwrap();

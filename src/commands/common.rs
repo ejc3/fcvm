@@ -6596,7 +6596,7 @@ pub async fn create_disk_only_snapshot_core(
     // The source keeps running, so it gets a guard before the freeze: a process that thaws
     // the guest if this create stops before its own unfreeze, SIGKILL included (#1939,
     // `snapshot_guard`).
-    let mut source_guard = super::snapshot_guard::SourceGuard::spawn(
+    let spawned = super::snapshot_guard::SourceGuard::spawn(
         &super::snapshot_guard::GuardTarget {
             hypervisor,
             api_socket,
@@ -6606,7 +6606,14 @@ pub async fn create_disk_only_snapshot_core(
             resume_timeout: std::time::Duration::from_secs(30),
         },
         vm_lock,
-    )?;
+    );
+    let mut source_guard = match spawned {
+        Ok(guard) => guard,
+        Err(error) => {
+            let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+            return Err(error);
+        }
+    };
     if let Err(error) = source_guard.mark(super::snapshot_guard::FREEZE).await {
         let _ = source_guard.disarm().await;
         let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
