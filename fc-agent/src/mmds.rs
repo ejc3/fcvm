@@ -3,59 +3,116 @@ use tokio::time::{sleep, Duration};
 
 use crate::types::{LatestMetadata, Plan};
 
-/// Fetch the container plan from MMDS with retry.
-pub async fn fetch_plan() -> Result<Plan> {
+/// Where the MMDS answers.
+const MMDS: &str = "http://169.254.169.254";
+
+/// The lines one fetch attempt has to say. A verbose attempt says each as it happens. A
+/// quiet one holds them and says them only if the attempt succeeds: the caller's retry
+/// loop has printed this failure before and counts its repeats
+/// ([`crate::bootplan::RetryLog`]), and every line of a failed attempt is console bytes.
+struct AttemptLines<'a> {
+    verbose: bool,
+    held: Vec<String>,
+    say: &'a mut (dyn FnMut(&str) + Send),
+}
+
+impl AttemptLines<'_> {
+    fn say(&mut self, line: String) {
+        if self.verbose {
+            (self.say)(&line);
+        } else {
+            self.held.push(line);
+        }
+    }
+
+    fn release(&mut self) {
+        for line in self.held.drain(..) {
+            (self.say)(&line);
+        }
+    }
+}
+
+/// Fetch the container plan from MMDS, once. With `verbose` off a failed attempt prints
+/// nothing here: not its requests, not the answers it got, not the body it could not
+/// parse. A successful attempt prints all of its lines either way. The error returned
+/// still says which step failed.
+pub async fn fetch_plan(verbose: bool) -> Result<Plan> {
+    fetch_plan_from(MMDS, verbose, &mut |line| eprintln!("{line}")).await
+}
+
+async fn fetch_plan_from(
+    mmds: &str,
+    verbose: bool,
+    say: &mut (dyn FnMut(&str) + Send),
+) -> Result<Plan> {
+    let mut lines = AttemptLines {
+        verbose,
+        held: Vec::new(),
+        say,
+    };
+    let plan = fetch_plan_once(mmds, &mut lines).await;
+    if plan.is_ok() {
+        lines.release();
+    }
+    plan
+}
+
+async fn fetch_plan_once(mmds: &str, lines: &mut AttemptLines<'_>) -> Result<Plan> {
     let client = reqwest::Client::builder()
         .no_proxy()
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
-    eprintln!(
-        "[fc-agent] requesting MMDS V2 session token from http://169.254.169.254/latest/api/token"
-    );
+    lines.say(format!(
+        "[fc-agent] requesting MMDS V2 session token from {mmds}/latest/api/token"
+    ));
     let token_response = match client
-        .put("http://169.254.169.254/latest/api/token")
+        .put(format!("{mmds}/latest/api/token"))
         .header("X-metadata-token-ttl-seconds", "21600")
         .timeout(Duration::from_secs(5))
         .send()
         .await
     {
         Ok(resp) => {
-            eprintln!("[fc-agent] token request succeeded");
+            lines.say("[fc-agent] token request succeeded".to_string());
             resp
         }
         Err(e) => {
-            eprintln!("[fc-agent] token request FAILED - detailed error:");
-            eprintln!("[fc-agent]   error type: {:?}", e);
+            lines.say("[fc-agent] token request FAILED - detailed error:".to_string());
+            lines.say(format!("[fc-agent]   error type: {:?}", e));
             if e.is_timeout() {
-                eprintln!("[fc-agent]   TIMEOUT: MMDS not responding within 5 seconds");
+                lines.say("[fc-agent]   TIMEOUT: MMDS not responding within 5 seconds".to_string());
             } else if e.is_connect() {
-                eprintln!("[fc-agent]   CONNECTION ERROR: Cannot reach 169.254.169.254");
+                lines.say(format!(
+                    "[fc-agent]   CONNECTION ERROR: Cannot reach {mmds}"
+                ));
             }
             return Err(e).context("requesting MMDS session token");
         }
     };
 
     let token_status = token_response.status();
-    eprintln!(
+    lines.say(format!(
         "[fc-agent] token response status: {} {}",
         token_status.as_u16(),
         token_status.canonical_reason().unwrap_or("")
-    );
+    ));
 
     let token = token_response
         .text()
         .await
         .context("reading session token")?;
-    eprintln!(
+    lines.say(format!(
         "[fc-agent] got token: {} bytes ({})",
         token.len(),
         if token.is_empty() { "EMPTY!" } else { "ok" }
-    );
+    ));
 
-    eprintln!("[fc-agent] fetching plan from http://169.254.169.254/latest/container-plan");
+    lines.say(format!(
+        "[fc-agent] fetching plan from {mmds}/latest/container-plan"
+    ));
     let plan_response = match client
-        .get("http://169.254.169.254/latest/container-plan")
+        .get(format!("{mmds}/latest/container-plan"))
         .header("X-metadata-token", &token)
         .header("Accept", "application/json")
         .timeout(Duration::from_secs(5))
@@ -63,46 +120,47 @@ pub async fn fetch_plan() -> Result<Plan> {
         .await
     {
         Ok(resp) => {
-            eprintln!("[fc-agent] plan request succeeded");
+            lines.say("[fc-agent] plan request succeeded".to_string());
             resp
         }
         Err(e) => {
-            eprintln!("[fc-agent] plan request FAILED: {:?}", e);
+            lines.say(format!("[fc-agent] plan request FAILED: {:?}", e));
             return Err(e).context("fetching from MMDS");
         }
     };
 
     let plan_status = plan_response.status();
-    eprintln!(
+    lines.say(format!(
         "[fc-agent] plan response status: {} {}",
         plan_status.as_u16(),
         plan_status.canonical_reason().unwrap_or("")
-    );
+    ));
 
     if !plan_status.is_success() {
-        eprintln!(
+        lines.say(format!(
             "[fc-agent] ERROR: HTTP {} - this is NOT a 2xx success code",
             plan_status.as_u16()
-        );
+        ));
     }
 
     let body = plan_response.text().await.context("reading plan body")?;
-    eprintln!(
+    lines.say(format!(
         "[fc-agent] plan response body ({} bytes): {}",
         body.len(),
         body
-    );
+    ));
 
     let plan: Plan = match serde_json::from_str(&body) {
         Ok(p) => {
-            eprintln!("[fc-agent] successfully parsed JSON into Plan struct");
+            lines.say("[fc-agent] successfully parsed JSON into Plan struct".to_string());
             p
         }
         Err(e) => {
-            eprintln!("[fc-agent] JSON PARSING FAILED:");
-            eprintln!("[fc-agent]   parse error: {}", e);
-            eprintln!("[fc-agent]   body was: {}", body);
-            return Err(e.into());
+            lines.say("[fc-agent] JSON PARSING FAILED:".to_string());
+            lines.say(format!("[fc-agent]   parse error: {}", e));
+            lines.say(format!("[fc-agent]   body was: {}", body));
+            return Err(e)
+                .with_context(|| format!("parsing the plan (HTTP {})", plan_status.as_u16()));
         }
     };
 
@@ -969,6 +1027,121 @@ mod tests {
             RestoreMetadataDisposition::Dispatch
         );
         assert_eq!(control.awaiting_mmds_epoch.as_deref(), Some("epoch-c"));
+    }
+
+    /// An MMDS that issues a token and answers every plan request with `status` and
+    /// `body`. Returns its address as a base URL. Its listener lives on a thread for the
+    /// rest of the test process.
+    fn mmds_answering_the_plan_with(status: &'static str, body: &'static str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut request = Vec::new();
+                let mut byte = [0u8; 1];
+                while !request.ends_with(b"\r\n\r\n") {
+                    match stream.read(&mut byte) {
+                        Ok(1) => request.push(byte[0]),
+                        _ => break,
+                    }
+                }
+                let (status, body) = if request.starts_with(b"PUT /latest/api/token") {
+                    ("200 OK", "a-token")
+                } else {
+                    (status, body)
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        base
+    }
+
+    /// A plan endpoint that answers 503 with a body that is not JSON is retried every
+    /// 500 ms. The first attempt says everything it saw. Before the attempts after it were
+    /// quiet, each of them printed eleven lines, the body twice among them, and in a
+    /// nested guest every one of those bytes is 2 ms of CPU 0 (#2250).
+    ///
+    /// RED BEFORE EVERY LINE WENT THROUGH `AttemptLines`: five retries added 55 lines.
+    #[tokio::test]
+    async fn a_plan_endpoint_that_keeps_failing_is_printed_once() {
+        const BODY: &str = "the plan is not here yet, and this is not JSON";
+        let mmds = mmds_answering_the_plan_with("503 Service Unavailable", BODY);
+        let mut console: Vec<String> = Vec::new();
+        let mut retries = crate::bootplan::RetryLog::default();
+        let mut after_first = 0;
+        for attempt in 0..6u64 {
+            let verbose = retries.verbose();
+            let error = {
+                let mut say = |line: &str| console.push(line.to_string());
+                fetch_plan_from(&mmds, verbose, &mut say)
+                    .await
+                    .expect_err("a 503 that is not JSON is no plan")
+            };
+            assert!(
+                format!("{error:#}").contains("parsing the plan (HTTP 503)"),
+                "the error does not say which step failed: {error:#}"
+            );
+            console.extend(retries.failed(
+                &format!("{error:#}"),
+                &format!("{error:?}"),
+                Duration::from_millis(attempt * 500),
+            ));
+            if attempt == 0 {
+                after_first = console.len();
+            }
+        }
+        let first = &console[..after_first];
+        assert!(
+            first
+                .iter()
+                .any(|line| line.contains("plan response status: 503"))
+                && first.iter().any(|line| line.contains(BODY)),
+            "the first attempt did not say what the endpoint answered: {first:?}"
+        );
+        assert_eq!(
+            console[after_first..],
+            [] as [String; 0],
+            "five retries inside the retry log's ten seconds printed again"
+        );
+    }
+
+    /// A quiet attempt holds its lines and says them all when it succeeds: the plan's
+    /// body is printed once whichever attempt gets it.
+    #[test]
+    fn a_quiet_attempt_says_its_lines_only_if_it_succeeds() {
+        let mut said: Vec<String> = Vec::new();
+        {
+            let mut say = |line: &str| said.push(line.to_string());
+            let mut lines = AttemptLines {
+                verbose: false,
+                held: Vec::new(),
+                say: &mut say,
+            };
+            lines.say("requesting".to_string());
+            lines.say("the plan's body".to_string());
+            assert_eq!(lines.held.len(), 2);
+            lines.release();
+        }
+        assert_eq!(said, ["requesting", "the plan's body"]);
+
+        let mut said: Vec<String> = Vec::new();
+        {
+            let mut say = |line: &str| said.push(line.to_string());
+            let mut lines = AttemptLines {
+                verbose: true,
+                held: Vec::new(),
+                say: &mut say,
+            };
+            lines.say("at once".to_string());
+            assert!(lines.held.is_empty());
+        }
+        assert_eq!(said, ["at once"]);
     }
 
     #[test]

@@ -967,6 +967,8 @@ class Workflow(unittest.TestCase):
                    "rootfs-config.toml", "fleet/lambda/Makefile", "fleet/lambda/Containerfile",
                    "fleet/renderer/Makefile", "fleet/renderer/Containerfile"]
     BUILD_SCRIPTS = ["scripts/cargo-target-run.sh", "scripts/cargo-target-link.sh"]
+    # Trees outside the package and its path dependencies that their sources include files from.
+    INCLUDED_TREES = ["fc-agent/**", "tests/common/**"]
 
     @staticmethod
     def files(root):
@@ -1042,6 +1044,10 @@ class Workflow(unittest.TestCase):
             patterns = self.paths(event)
             missing = sorted(p for p in inputs if not any(fnmatch.fnmatchcase(p, g.replace("**", "*")) for g in patterns))
             self.assertEqual(missing, [], f"{event}: inputs of the lane image that start no build")
+            # The trees the sources include from by path are filtered as directories: a list of their
+            # files went stale with each new include (fc-agent/src/vsock.rs, tests/common/hang_guard.rs).
+            for tree in self.INCLUDED_TREES:
+                self.assertIn(tree, patterns, f"{event}: {tree} is filtered as a directory")
 
     def test_every_build_publishes_in_commit_order(self):
         publish = self.text.split("\n  publish:\n", 1)[1]

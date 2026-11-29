@@ -218,6 +218,23 @@ class PrScope(Harness):
             outputs, _, _ = self.scope(fixture)
             self.assertEqual(outputs['web'], 'true', changed)
 
+    def test_a_recorded_renders_campaign_runs_the_jobs_that_read_it(self):
+        # fleet/ami/test_pipeline.py (test_the_flavor_runs_the_recorded_campaigns_configuration) reads the
+        # campaign's summary and host records, in the fleet-renderer job, and fleet/web's reference file is
+        # generated from the summary. A PR that changes only those records must run both jobs.
+        for changed in ('bench/chromium/results/renders-20260102-summary.json',
+                        'bench/chromium/results/renders-20260102/held-a/host-record.txt'):
+            fixture = {f'repos/{REPO}/pulls?state=open&base=feature-b&per_page=100': [],
+                       f'repos/{REPO}/pulls/12/files': files(changed)}
+            outputs, _, _ = self.scope(fixture)
+            self.assertEqual(self.flags(outputs), dict(run='true', code='false', bench='true', fleet='true', web='true'),
+                             changed)
+        # Another bench record still runs the bench job alone.
+        fixture = {f'repos/{REPO}/pulls?state=open&base=feature-b&per_page=100': [],
+                   f'repos/{REPO}/pulls/12/files': files('bench/chromium/results/records-renders-20260102.json')}
+        outputs, _, _ = self.scope(fixture)
+        self.assertEqual(self.flags(outputs), dict(run='true', code='false', bench='true', fleet='false', web='false'))
+
     def test_the_top_of_a_stack_classifies_the_whole_stack(self):
         # The top PR changes only docs; the PR below it changed code. Classifying the
         # top's own files would skip the matrix for that code.
