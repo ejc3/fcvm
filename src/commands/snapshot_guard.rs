@@ -669,9 +669,8 @@ mod tests {
 
     /// A disk-only create that stopped after FREEZE is undone by thawing the guest's
     /// filesystems over exec: the guard sends the create's thaw command to the guest, not
-    /// the container. The fake VMM never accepts, so a resume asked of it would time the
-    /// test out. The fake agent records the request and then says nothing, so this also pins
-    /// that an unanswered thaw does not hold the guard.
+    /// the container. The fake agent records the request and then says nothing, so this also
+    /// pins that an unanswered thaw does not hold the guard.
     #[test]
     fn a_stopped_disk_only_create_has_its_guest_thawed() {
         use std::io::{BufRead, Write};
