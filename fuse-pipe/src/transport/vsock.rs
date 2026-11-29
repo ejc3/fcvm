@@ -41,6 +41,95 @@ mod linux {
         port: u32,
     }
 
+    /// How long a connect waits for the peer's answer.
+    ///
+    /// A vsock connect is a request the peer answers, and the answer is an interrupt the
+    /// guest has to take. Linux waits 2 s for it unless told otherwise, and the option that
+    /// tells it is AF_VSOCK's own: `SO_SNDTIMEO`, which this code set to 10 s before, is
+    /// not read by a vsock connect. In an L3 guest the answer took 61 ms to 3.7 s over 14
+    /// boots (1 of 14 over 2 s), and a connect that gives up at 2 s fails the volume's
+    /// mount (#2281).
+    pub const CONNECT_PATIENCE: Duration = Duration::from_secs(10);
+
+    /// `SO_VM_SOCKETS_CONNECT_TIMEOUT` (linux/vm_sockets.h): the connect timeout of an
+    /// AF_VSOCK socket, a `struct timeval` at level `AF_VSOCK`.
+    const SO_VM_SOCKETS_CONNECT_TIMEOUT: libc::c_int = 6;
+
+    /// Make connects on `fd`, an AF_VSOCK socket, wait `patience` for the peer's answer.
+    fn set_connect_timeout(fd: RawFd, patience: Duration) -> io::Result<()> {
+        let timeout = libc::timeval {
+            tv_sec: patience.as_secs() as _,
+            tv_usec: patience.subsec_micros() as _,
+        };
+        let ret = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::AF_VSOCK,
+                SO_VM_SOCKETS_CONNECT_TIMEOUT,
+                &timeout as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::timeval>() as u32,
+            )
+        };
+        if ret < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// How long connects on `fd`, an AF_VSOCK socket, wait for the peer's answer.
+    #[cfg(test)]
+    fn connect_timeout(fd: RawFd) -> io::Result<Duration> {
+        let mut timeout = libc::timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        };
+        let mut len = std::mem::size_of::<libc::timeval>() as libc::socklen_t;
+        let ret = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::AF_VSOCK,
+                SO_VM_SOCKETS_CONNECT_TIMEOUT,
+                &mut timeout as *mut _ as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        if ret < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Duration::new(
+            timeout.tv_sec as u64,
+            timeout.tv_usec as u32 * 1000,
+        ))
+    }
+
+    /// A new AF_VSOCK stream socket whose connects wait [`CONNECT_PATIENCE`].
+    fn connecting_socket() -> io::Result<RawFd> {
+        let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM, 0) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if let Err(err) = set_connect_timeout(fd, CONNECT_PATIENCE) {
+            unsafe { libc::close(fd) };
+            return Err(err);
+        }
+        Ok(fd)
+    }
+
+    /// The socket a connect is made on waits the stated patience, not Linux's 2 s. A
+    /// connect that timed out at 2 s in an L3 guest, while its answer was on the way,
+    /// ended the volume's mount thread (#2281).
+    #[cfg(test)]
+    #[test]
+    fn a_connect_waits_the_stated_patience_for_its_answer() {
+        let fd = connecting_socket().expect("an AF_VSOCK socket");
+        let waits = connect_timeout(fd);
+        unsafe { libc::close(fd) };
+        assert_eq!(
+            waits.expect("reading the connect timeout"),
+            CONNECT_PATIENCE
+        );
+    }
+
     impl VsockTransport {
         /// Connect to a vsock endpoint.
         ///
@@ -56,32 +145,7 @@ mod linux {
         /// let transport = VsockTransport::connect(HOST_CID, 5000)?;
         /// ```
         pub fn connect(cid: u32, port: u32) -> io::Result<Self> {
-            // Create vsock socket
-            let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM, 0) };
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-
-            // Set connect timeout to 10 seconds to prevent indefinite blocking
-            // when the host VolumeServer isn't ready after snapshot restore.
-            let timeout = libc::timeval {
-                tv_sec: 10,
-                tv_usec: 0,
-            };
-            let ret = unsafe {
-                libc::setsockopt(
-                    fd,
-                    libc::SOL_SOCKET,
-                    libc::SO_SNDTIMEO,
-                    &timeout as *const _ as *const libc::c_void,
-                    std::mem::size_of::<libc::timeval>() as u32,
-                )
-            };
-            if ret < 0 {
-                let err = io::Error::last_os_error();
-                unsafe { libc::close(fd) };
-                return Err(err);
-            }
+            let fd = connecting_socket()?;
 
             // Build sockaddr_vm structure
             let addr = libc::sockaddr_vm {
@@ -105,27 +169,6 @@ mod linux {
                 let err = io::Error::last_os_error();
                 unsafe { libc::close(fd) };
                 return Err(err);
-            }
-
-            // Clear send timeout now that connect succeeded — don't constrain normal sends.
-            let zero_timeout = libc::timeval {
-                tv_sec: 0,
-                tv_usec: 0,
-            };
-            let ret = unsafe {
-                libc::setsockopt(
-                    fd,
-                    libc::SOL_SOCKET,
-                    libc::SO_SNDTIMEO,
-                    &zero_timeout as *const _ as *const libc::c_void,
-                    std::mem::size_of::<libc::timeval>() as u32,
-                )
-            };
-            if ret < 0 {
-                tracing::warn!(
-                    "failed to clear SO_SNDTIMEO: {}",
-                    io::Error::last_os_error()
-                );
             }
 
             // Wrap fd in UnixStream for Read/Write impls
