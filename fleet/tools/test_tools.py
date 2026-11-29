@@ -677,6 +677,9 @@ class GpuboxWallReserve(unittest.TestCase):
         self.assertGreater(owner, 0, "run.sh does not give the session and the cleanup one pbox owner")
         self.assertLess(owner, session, "the owner is set after the session starts")
         self.assertNotIn("unset PBOX_OWNER", run[session:])
+        # The token names the night (the Pacific date directory) as well as the start time, which repeats nightly.
+        line = run[owner:run.index("\n", owner)]
+        self.assertIn('dirname "$out"', line, "the owner token is the same every night")
 
     def test_nightly_dogfood_session_waits_for_its_background_agents(self):
         # claude -p stops background agents 10 minutes after the last turn; the 2026-11-28 session ended its

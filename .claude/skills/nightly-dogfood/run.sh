@@ -51,7 +51,7 @@ export DOGFOOD_RUN_DIR=$out
 export GPUBOX_REGION=us-west-2
 # One pbox owner for the session and the cleanup below. pbox's default owner is the host plus the Claude session id,
 # and `pbox down` refuses a box another owner tagged, so the cleanup (outside the session) was refused on every box.
-export PBOX_OWNER="$(hostname)/dogfood-$(basename "$out")"
+export PBOX_OWNER="$(hostname)/dogfood-$(basename "$(dirname "$out")")-$(basename "$out")"
 # claude -p stops background agents 10 minutes after the session's last turn; the 6 h timeout bounds the wait instead.
 export CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0
 : >"$out/machines"
