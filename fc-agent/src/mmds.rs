@@ -1,78 +1,122 @@
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
+use http_body_util::{BodyExt, Empty};
+use hyper::body::Bytes;
+use hyper::{Method, Request, StatusCode};
+use hyper_util::rt::TokioIo;
 use tokio::time::{sleep, Duration};
 
 use crate::types::{LatestMetadata, Plan};
 
-/// Fetch the container plan from MMDS with retry.
-pub async fn fetch_plan() -> Result<Plan> {
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+/// Firecracker's MMDS, on the guest's link-local address.
+const MMDS_ADDR: &str = "169.254.169.254:80";
 
-    eprintln!(
-        "[fc-agent] requesting MMDS V2 session token from http://169.254.169.254/latest/api/token"
-    );
-    let token_response = match client
-        .put("http://169.254.169.254/latest/api/token")
-        .header("X-metadata-token-ttl-seconds", "21600")
-        .timeout(Duration::from_secs(5))
-        .send()
+/// One HTTP/1.1 exchange with MMDS at `addr`, on a connection of its own, bounded by
+/// `timeout`. MMDS is plain HTTP on a link-local address, so fc-agent needs no TLS and
+/// no proxy for it. It speaks hyper directly rather than through reqwest: in a cargo
+/// invocation that also builds fcvm, feature unification gives reqwest fcvm's
+/// `rustls-no-provider`, and reqwest then panics building any client in a process that
+/// installed no rustls provider, which fc-agent never does.
+async fn mmds_request(
+    addr: &str,
+    method: Method,
+    path: &str,
+    headers: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<(StatusCode, String)> {
+    let exchange = async {
+        let stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .with_context(|| format!("connecting to MMDS at {addr}"))?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .context("HTTP handshake with MMDS")?;
+        let driver = tokio::spawn(conn);
+        let result = async {
+            let host = addr.strip_suffix(":80").unwrap_or(addr);
+            let mut request = Request::builder()
+                .method(method.clone())
+                .uri(path)
+                .header(hyper::header::HOST, host);
+            for (name, value) in headers {
+                request = request.header(*name, *value);
+            }
+            let response = sender
+                .send_request(request.body(Empty::<Bytes>::new())?)
+                .await
+                .context("sending the request")?;
+            let status = response.status();
+            let body = response
+                .into_body()
+                .collect()
+                .await
+                .context("reading the response body")?
+                .to_bytes();
+            Ok((status, String::from_utf8_lossy(&body).into_owned()))
+        }
+        .await;
+        driver.abort();
+        result
+    };
+    tokio::time::timeout(timeout, exchange)
         .await
+        .map_err(|_| anyhow!("MMDS {method} {path}: no answer within {timeout:?}"))?
+}
+
+/// Fetch the container plan from MMDS.
+pub async fn fetch_plan() -> Result<Plan> {
+    fetch_plan_at(MMDS_ADDR).await
+}
+
+async fn fetch_plan_at(addr: &str) -> Result<Plan> {
+    eprintln!("[fc-agent] requesting MMDS V2 session token from http://{addr}/latest/api/token");
+    let (token_status, token) = match mmds_request(
+        addr,
+        Method::PUT,
+        "/latest/api/token",
+        &[("X-metadata-token-ttl-seconds", "21600")],
+        Duration::from_secs(5),
+    )
+    .await
     {
-        Ok(resp) => {
+        Ok(answer) => {
             eprintln!("[fc-agent] token request succeeded");
-            resp
+            answer
         }
         Err(e) => {
-            eprintln!("[fc-agent] token request FAILED - detailed error:");
-            eprintln!("[fc-agent]   error type: {:?}", e);
-            if e.is_timeout() {
-                eprintln!("[fc-agent]   TIMEOUT: MMDS not responding within 5 seconds");
-            } else if e.is_connect() {
-                eprintln!("[fc-agent]   CONNECTION ERROR: Cannot reach 169.254.169.254");
-            }
+            eprintln!("[fc-agent] token request FAILED: {e:#}");
             return Err(e).context("requesting MMDS session token");
         }
     };
-
-    let token_status = token_response.status();
     eprintln!(
         "[fc-agent] token response status: {} {}",
         token_status.as_u16(),
         token_status.canonical_reason().unwrap_or("")
     );
-
-    let token = token_response
-        .text()
-        .await
-        .context("reading session token")?;
     eprintln!(
         "[fc-agent] got token: {} bytes ({})",
         token.len(),
         if token.is_empty() { "EMPTY!" } else { "ok" }
     );
 
-    eprintln!("[fc-agent] fetching plan from http://169.254.169.254/latest/container-plan");
-    let plan_response = match client
-        .get("http://169.254.169.254/latest/container-plan")
-        .header("X-metadata-token", &token)
-        .header("Accept", "application/json")
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await
+    eprintln!("[fc-agent] fetching plan from http://{addr}/latest/container-plan");
+    let (plan_status, body) = match mmds_request(
+        addr,
+        Method::GET,
+        "/latest/container-plan",
+        &[("X-metadata-token", &token), ("Accept", "application/json")],
+        Duration::from_secs(5),
+    )
+    .await
     {
-        Ok(resp) => {
+        Ok(answer) => {
             eprintln!("[fc-agent] plan request succeeded");
-            resp
+            answer
         }
         Err(e) => {
-            eprintln!("[fc-agent] plan request FAILED: {:?}", e);
+            eprintln!("[fc-agent] plan request FAILED: {e:#}");
             return Err(e).context("fetching from MMDS");
         }
     };
-
-    let plan_status = plan_response.status();
     eprintln!(
         "[fc-agent] plan response status: {} {}",
         plan_status.as_u16(),
@@ -86,7 +130,6 @@ pub async fn fetch_plan() -> Result<Plan> {
         );
     }
 
-    let body = plan_response.text().await.context("reading plan body")?;
     eprintln!(
         "[fc-agent] plan response body ({} bytes): {}",
         body.len(),
@@ -109,34 +152,29 @@ pub async fn fetch_plan() -> Result<Plan> {
     Ok(plan)
 }
 
-/// Fetch `/latest` metadata with a default client (used by the boot-plan transport).
+/// Fetch `/latest` metadata from MMDS (used by the boot-plan transport).
 pub async fn fetch_latest_metadata_default() -> Result<LatestMetadata> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(500))
-        .no_proxy()
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-    fetch_latest_metadata(&client).await
+    fetch_latest_metadata_at(MMDS_ADDR).await
 }
 
-async fn fetch_latest_metadata(client: &reqwest::Client) -> Result<LatestMetadata> {
-    let token_response = client
-        .put("http://169.254.169.254/latest/api/token")
-        .header("X-metadata-token-ttl-seconds", "21600")
-        .timeout(Duration::from_millis(500))
-        .send()
-        .await?;
-    let token = token_response.text().await?;
-
-    let response = client
-        .get("http://169.254.169.254/latest")
-        .header("X-metadata-token", &token)
-        .header("Accept", "application/json")
-        .timeout(Duration::from_millis(500))
-        .send()
-        .await?;
-
-    let body = response.text().await?;
+async fn fetch_latest_metadata_at(addr: &str) -> Result<LatestMetadata> {
+    let timeout = Duration::from_millis(500);
+    let (_, token) = mmds_request(
+        addr,
+        Method::PUT,
+        "/latest/api/token",
+        &[("X-metadata-token-ttl-seconds", "21600")],
+        timeout,
+    )
+    .await?;
+    let (_, body) = mmds_request(
+        addr,
+        Method::GET,
+        "/latest",
+        &[("X-metadata-token", &token), ("Accept", "application/json")],
+        timeout,
+    )
+    .await?;
     let metadata: LatestMetadata = serde_json::from_str(&body)?;
     Ok(metadata)
 }
@@ -660,6 +698,70 @@ mod tests {
     use std::future::{poll_fn, Future};
     use std::pin::Pin;
     use std::task::Poll;
+
+    /// A stand-in for Firecracker's MMDS on loopback: answers the token PUT with `TOKEN`
+    /// and a GET carrying that token with `body`, one request per connection, and records
+    /// each request head it read.
+    async fn fake_mmds(
+        body: &'static str,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const TOKEN: &str = "test-token";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let heads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = heads.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut conn, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    if conn.read(&mut byte).await.unwrap() == 0 {
+                        break;
+                    }
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+                let answer = if head.starts_with("put /latest/api/token ") {
+                    TOKEN
+                } else if head.contains(&format!("x-metadata-token: {TOKEN}\r\n")) {
+                    body
+                } else {
+                    "no token"
+                };
+                seen.lock().unwrap().push(head);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{answer}",
+                    answer.len()
+                );
+                conn.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        (addr, heads)
+    }
+
+    /// fc-agent's MMDS reads complete in every build of it, including one cargo
+    /// invocation that also builds fcvm (`make test-unit`), where feature unification
+    /// gives reqwest `rustls-no-provider` and a reqwest client could not be built.
+    #[tokio::test]
+    async fn the_mmds_reads_complete_in_a_build_shared_with_fcvm() {
+        let (plan_addr, heads) = fake_mmds(r#"{"image":"docker.io/library/alpine:latest"}"#).await;
+        let plan = fetch_plan_at(&plan_addr).await.expect("the plan");
+        assert_eq!(plan.image, "docker.io/library/alpine:latest");
+
+        let (addr, _) = fake_mmds(r#"{"host-time-ns":"1","restore-epoch":"7"}"#).await;
+        let metadata = fetch_latest_metadata_at(&addr).await.expect("the metadata");
+        assert_eq!(metadata.host_time_ns, "1");
+        assert_eq!(metadata.restore_epoch.as_deref(), Some("7"));
+
+        let heads = heads.lock().unwrap();
+        assert_eq!(heads.len(), 2, "one token PUT and one plan GET: {heads:?}");
+        assert!(heads[0].contains("x-metadata-token-ttl-seconds: 21600\r\n"));
+        assert!(heads[1].starts_with("get /latest/container-plan "));
+        assert!(heads[1].contains("accept: application/json\r\n"));
+        assert!(heads[1].contains(&format!("host: {plan_addr}\r\n")));
+    }
 
     /// A reset watch whose writer is running but never connected. The armed sender is
     /// leaked so it stays open for the test: a closed one would wake the schedule.
