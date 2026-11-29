@@ -3,6 +3,7 @@
 import hashlib
 import concurrent.futures
 import contextlib
+import copy
 import importlib.util
 import io
 import json
@@ -627,6 +628,38 @@ class PipelineTests(unittest.TestCase):
                 self.assertIn(line, (root / path).read_text())
         self.assertIn("limits='MINECRAFT_JOIN_LIMITS=enforced\\n'", block)
         self.assertIn("printf \"$limits\" > /etc/fcvm-fleet/minecraft.env", build)
+
+    def test_minecraft_env_says_how_many_servers_the_agent_runs_behind_the_front(self):
+        # The host bootstrap (ejc3/aws modules/fcvm-fleet-region) gives an image --minecraft past 4
+        # only when minecraft.env says its agent runs that many: an agent from before #2119 had 4
+        # published Minecraft ports and refuses a fifth server, and the host's agent does not
+        # start. The build reads the count from the tree's own fleet/published-ports.json, and
+        # only from a Minecraft range that is not published (reached through the front on 443).
+        source = (HERE / "host/build.sh").read_text()
+        build = dict(re.findall(r"\n(\w+)\)\n(.*?)\n  ;;", source, re.S))["build"]
+        start = build.index("  servers=$(")
+        end = build.index("\n", build.index("MINECRAFT_SERVERS_MAX=", start))
+        self.assertLess(end, build.index("> /etc/fcvm-fleet/minecraft.env"))
+        snippet = build[start:end]
+        declared = json.loads((HERE.parents[1] / "fleet/published-ports.json").read_text())
+        published = copy.deepcopy(declared)
+        for r in published["gpu_host_ipv4"]["ranges"]:
+            if r["mode"] == "minecraft":
+                r.update(offset=12, count=4, published=True)
+        before = copy.deepcopy(published)
+        for r in before["gpu_host_ipv4"]["ranges"]:
+            r.pop("published")
+        want = {r["mode"]: r["count"] for r in declared["gpu_host_ipv4"]["ranges"]}["minecraft"]
+        for name, doc, line in (("this tree", declared, f"MINECRAFT_SERVERS_MAX={want}\\n"),
+                                ("a published range", published, ""),
+                                ("a tree from before published", before, "")):
+            with self.subTest(name), tempfile.TemporaryDirectory() as src:
+                (Path(src) / "fleet").mkdir()
+                (Path(src) / "fleet/published-ports.json").write_text(json.dumps(doc))
+                out = subprocess.run(["bash", "-euc", f'limits=\n{snippet}\nprintf %s "$limits"'],
+                                     env={"SRC": src, "PATH": os.environ["PATH"]},
+                                     capture_output=True, text=True, check=True).stdout
+                self.assertEqual(out, line)
 
     def test_the_bake_drops_build_only_state_from_the_root(self):
         # A host hydrates every root block it reads from the image's snapshot, and the image is
