@@ -102,7 +102,11 @@ class NoHostIdentifiersInTree(unittest.TestCase):
         root = os.path.dirname(os.path.dirname(HERE))
         with open(os.path.join(root, "bench/chromium/bench.sh")) as handle:
             source = handle.read()
-        body = source.split("write_hostinfo() {", 1)[1].split("\n}\n", 1)[0]
+        # The writer is a Python heredoc: read it to its terminator, not to the first
+        # closing brace, which ends the `info` dictionary and leaves out json.dump and
+        # anything written to the record after it.
+        body = source.split("write_hostinfo() {", 1)[1].split("\nEOF\n", 1)[0]
+        self.assertIn("json.dump", body, "the hostinfo writer was not found whole")
         for field in self.FIELDS:
             self.assertNotIn(f'"{field}"', body)
         self.assertNotIn("platform.uname()", body, "uname() carries the node name")

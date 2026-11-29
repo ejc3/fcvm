@@ -545,8 +545,11 @@ class TriggerPaths(unittest.TestCase):
 
     def test_every_path_gated_job_checks_what_its_tests_read(self):
         jobs = self.jobs()
-        gated = {name: m.group(1) for name, body in jobs.items()
-                 if (m := re.search(r'^    if: .*needs\.changes\.outputs\.(bench|fleet|web)\b', body, re.M))}
+        # A job's if: with any continuation lines (a folded or literal block is valid YAML).
+        conditions = {name: m.group(1) for name, body in jobs.items()
+                      if (m := re.search(r'^    if: (.*(?:\n      .*)*)', body, re.M))}
+        gated = {name: m.group(1) for name, condition in conditions.items()
+                 if (m := re.search(r'needs\.changes\.outputs\.(bench|fleet|web)\b', condition))}
         self.assertGreaterEqual(set(gated), {'bench-tests', 'fleet-web', 'fleet-minecraft', 'fleet-renderer'})
         for name, output in sorted(gated.items()):
             tracer = self.COVERED_BY.get(name, name)
