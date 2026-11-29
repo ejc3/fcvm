@@ -257,13 +257,17 @@ class StateFromFcvm(unittest.TestCase):
                 os.path.join(tmp, "fcvm"), store, data_root)
             state = state_fixture.write_vm_state(store, self.VM, {"vm_id": self.VM, "pid": 1})
             open(state + ".tmp", "w").close()
-            disk = reqbench.vm_runtime_dir(data_root, self.VM)
+            disk = reqbench.vm_disk_dir(data_root, self.VM)
             os.makedirs(disk)
+            runtime = state_fixture.vm_runtime_dir_of(state)
+            os.makedirs(runtime)
             self.assertEqual([str(p) for p in harness.state_files(self.VM)],
                              [state, state + ".lock", state + ".tmp"])
+            self.assertEqual([str(p) for p in harness.vm_dirs(self.VM)], [disk, runtime])
             harness.remove_residue(self.VM)
             self.assertEqual(state_fixture.leftover(store), [])
             self.assertFalse(os.path.exists(disk))
+            self.assertFalse(os.path.exists(runtime), "the killed clone's runtime directory stayed")
 
     def test_the_kill_cell_sweeps_its_victims_state_from_the_buckets(self):
         """The sweep at the end of the kill-mid-restore cell, driven through the cell
@@ -292,8 +296,9 @@ class StateFromFcvm(unittest.TestCase):
                 os.path.join(tmp, "fcvm"), store, data_root)
             state = state_fixture.write_vm_state(store, self.VM, {"vm_id": self.VM, "pid": 1})
             open(state + ".tmp", "w").close()
-            disk = reqbench.vm_runtime_dir(data_root, self.VM)
+            disk = reqbench.vm_disk_dir(data_root, self.VM)
             os.makedirs(disk)
+            os.makedirs(state_fixture.vm_runtime_dir_of(state))
 
             log = Path(tmp) / "victim.log"
             log.write_text("network namespace configured\n")

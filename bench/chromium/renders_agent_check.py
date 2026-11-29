@@ -377,6 +377,7 @@ def parse(argv=None):
     p.add_argument("--port", action="append", default=[], metavar="ADDR:PORT")
     p.add_argument("--state-dir", default="")
     p.add_argument("--vm-dir", default="")
+    p.add_argument("--runtime-vm-dir", default="", help="the runtime directory's vm/: each VM's runtime directory")
     p.add_argument("--data-dir", default="")
     p.add_argument("--snapshot-tag", default="")
     p.add_argument("--after-s", type=float, default=20.0, help="seconds of rendering before a kill at 'running'")

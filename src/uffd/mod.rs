@@ -15,7 +15,8 @@ pub use release::{mark_in_use, release_idle_snapshots, release_unless_in_use, Re
 pub(crate) use server::MAX_CLONES_ENV;
 pub use server::{
     preflight_clone_hugepages, record_window_from_env, FaultAround, Prefetch, ReplayLimit,
-    ReplayThreads, ServeShape, UffdBacking, UffdServer, DEFAULT_PREFETCH_RECORD_WINDOW,
+    ReplayThreads, ServeShape, SocketAt, UffdBacking, UffdServer, DEFAULT_PREFETCH_RECORD_WINDOW,
+    PRIVATE_SOCKET_NAME,
 };
 /// The page cache helpers of the warm-up's tests, for tests outside this module that drop a
 /// memory file from the page cache.

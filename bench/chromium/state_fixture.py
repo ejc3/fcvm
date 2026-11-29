@@ -52,6 +52,14 @@ SH_STATE_PATH = r'''fixture_state_path() {
 '''
 
 
+def vm_runtime_dir_of(state_path):
+    """The runtime directory fcvm makes for the VM whose state is ``state_path``
+    (``<runtime>/state/vms/<bucket>/<vm_id>.json``): ``<runtime>/vm/<16 hex digits of the id>``."""
+    vm_id = os.path.basename(state_path)[:-len(".json")]
+    runtime = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(state_path))))
+    return os.path.join(runtime, "vm", vm_id[3:19])
+
+
 def make_store(state_dir, layout=True):
     """Create the state directory, with the layout marker fcvm writes first."""
     os.makedirs(state_dir, exist_ok=True)

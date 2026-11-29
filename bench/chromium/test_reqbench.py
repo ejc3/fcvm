@@ -343,6 +343,10 @@ def write_graceful_clone_stub(path, state_path, data_dir, name, term_path):
     quoted_state = shlex.quote(state_path)
     quoted_data = shlex.quote(data_dir)
     quoted_term = shlex.quote(term_path)
+    vm_id = os.path.basename(state_path)[:-5]
+    # The runtime directory beside the state directory (<runtime>/state/vms/<b>/<id>.json).
+    runtime = state_fixture.vm_runtime_dir_of(state_path)
+    quoted_runtime = shlex.quote(runtime)
     script = f"""#!/bin/bash
 python3 -c 'import ctypes,signal,time; ctypes.CDLL("libc.so.6").prctl(1, signal.SIGKILL); time.sleep(300)' &
 child=$!
@@ -350,18 +354,18 @@ cleanup() {{
     kill -TERM "$child" 2>/dev/null
     wait "$child" 2>/dev/null
     rm -f {quoted_state} {quoted_state}.lock
-    rmdir {quoted_data}
+    rmdir {quoted_data} {quoted_runtime}
     printf 'SIGTERM\\n' > {quoted_term}
     exit 0
 }}
 trap cleanup TERM INT
-mkdir -p {quoted_data} "$(dirname {quoted_state})"
+mkdir -p {quoted_data} {quoted_runtime} "$(dirname {quoted_state})"
 read -r proc_stat < /proc/$$/stat
 proc_stat=${{proc_stat##*) }}
 read -ra proc_fields <<< "$proc_stat"
 start=${{proc_fields[19]}}
 cat > {quoted_state}.tmp <<EOF
-{{"vm_id":"{os.path.basename(state_path)[:-5]}","name":"{name}","pid":$$,"pid_start_time":$start,"lifecycle_ready":true,"config":{{"network":{{"loopback_ip":"127.0.0.1"}}}}}}
+{{"vm_id":"{vm_id}","name":"{name}","pid":$$,"pid_start_time":$start,"lifecycle_ready":true,"config":{{"vm_runtime_dir":"{runtime}","network":{{"loopback_ip":"127.0.0.1"}}}}}}
 EOF
 mv {quoted_state}.tmp {quoted_state}
 : > {quoted_state}.lock
@@ -441,7 +445,7 @@ class CloneSpawnSignalMask(unittest.TestCase):
             state_dir = state_fixture.make_store(os.path.join(d, "state"))
             vm_id = "vm-22222222222222222222222222222222"
             state_path = reqbench.vm_state_path(state_dir, vm_id)
-            data_dir = reqbench.vm_runtime_dir(d, vm_id)
+            data_dir = reqbench.vm_disk_dir(d, vm_id)
             term_path = os.path.join(d, "term-received")
             stub = os.path.join(d, "fcvm-stub")
             write_graceful_clone_stub(
@@ -501,7 +505,7 @@ class TeardownFastReapGuard(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             vm_id = "vm-11111111111111111111111111111111"
             state = os.path.join(d, f"{vm_id}.json")
-            data = reqbench.vm_runtime_dir(d, vm_id)
+            data = reqbench.vm_disk_dir(d, vm_id)
             with open(state, "w") as f:
                 json.dump({"vm_id": vm_id}, f)
             os.makedirs(data)
@@ -534,7 +538,7 @@ class TeardownFastReapGuard(unittest.TestCase):
             # Shaped exactly as production builds it — `<data_root>/vm-disks/<bucket>/<vm_id>`
             # — because `reap_disk` now refuses anything that is not strictly below
             # a `vm-disks` root (see ReapDiskPathGuard).
-            data = reqbench.vm_runtime_dir(d, "vm-11111111111111111111111111111111")
+            data = reqbench.vm_disk_dir(d, "vm-11111111111111111111111111111111")
             with open(state, "w") as f:
                 json.dump({"vm_id": "vm-11111111111111111111111111111111", "pid": 1}, f)
             os.makedirs(os.path.join(data, "disks"))
@@ -577,7 +581,7 @@ class TeardownFastReapGuard(unittest.TestCase):
         """The guard must not disarm the reap on the normal path."""
         with tempfile.TemporaryDirectory() as d:
             state = os.path.join(d, "vm-11111111111111111111111111111111.json")
-            data = reqbench.vm_runtime_dir(d, "vm-11111111111111111111111111111111")
+            data = reqbench.vm_disk_dir(d, "vm-11111111111111111111111111111111")
             with open(state, "w") as f:
                 json.dump({"vm_id": "vm-11111111111111111111111111111111"}, f)
             with open(state + ".lock", "w") as f:
@@ -606,7 +610,7 @@ class TeardownFastReapGuard(unittest.TestCase):
                 "while time.process_time() - t < 0.3: pass\n")
         with tempfile.TemporaryDirectory() as d:
             state = os.path.join(d, "vm-11111111111111111111111111111111.json")
-            data = reqbench.vm_runtime_dir(d, "vm-11111111111111111111111111111111")
+            data = reqbench.vm_disk_dir(d, "vm-11111111111111111111111111111111")
             with open(state, "w") as f:
                 json.dump({"vm_id": "vm-11111111111111111111111111111111"}, f)
             with open(state + ".lock", "w") as f:
@@ -643,7 +647,7 @@ class TeardownFastReapGuard(unittest.TestCase):
         """
         with tempfile.TemporaryDirectory() as d:
             state = os.path.join(d, "vm-11111111111111111111111111111111.json")
-            data = reqbench.vm_runtime_dir(d, "vm-11111111111111111111111111111111")
+            data = reqbench.vm_disk_dir(d, "vm-11111111111111111111111111111111")
             with open(state, "w") as f:
                 json.dump({"vm_id": "vm-11111111111111111111111111111111"}, f)
             with open(state + ".lock", "w") as f:
@@ -675,7 +679,7 @@ class ReapDiskPathGuard(unittest.TestCase):
     """`reap_disk` must refuse a data_dir that is not strictly below vm-disks.
 
     RED BEFORE THE FIX: every call site computes
-    `vm_runtime_dir(data_root, state.get("vm_id", ""))`, and an empty
+    `vm_disk_dir(data_root, state.get("vm_id", ""))`, and an empty
     vm_id makes that `<data_root>/vm-disks/<bucket>/` — a directory `os.path.isdir` accepts,
     which `shutil.rmtree` then empties. That is EVERY VM's disks on the box. Commit
     e1286e3f called this arithmetic catastrophic and guarded only the Rust fixture
@@ -689,18 +693,18 @@ class ReapDiskPathGuard(unittest.TestCase):
             disks = os.path.join(root, "vm-disks")
             vm_a = "vm-44444444444444444444444444444444"
             vm_b = "vm-55555555555555555555555555555555"
-            os.makedirs(reqbench.vm_runtime_dir(root, vm_a))
-            os.makedirs(reqbench.vm_runtime_dir(root, vm_b))
+            os.makedirs(reqbench.vm_disk_dir(root, vm_a))
+            os.makedirs(reqbench.vm_disk_dir(root, vm_b))
             # A VM that shares the empty id's bucket.
             bucket = os.path.join(disks, reqbench.vm_disks_bucket(""))
             sibling = os.path.join(bucket, "vm-77777777777777777777777777777777")
             os.makedirs(sibling)
-            for target in (reqbench.vm_runtime_dir(root, ""), os.path.join(disks, "")):
+            for target in (reqbench.vm_disk_dir(root, ""), os.path.join(disks, "")):
                 out: dict = {}
                 reaped = reqbench.reap_disk(out, root, "", target)
-                self.assertTrue(os.path.isdir(reqbench.vm_runtime_dir(root, vm_a)),
+                self.assertTrue(os.path.isdir(reqbench.vm_disk_dir(root, vm_a)),
                                 "another VM's disks were deleted")
-                self.assertTrue(os.path.isdir(reqbench.vm_runtime_dir(root, vm_b)),
+                self.assertTrue(os.path.isdir(reqbench.vm_disk_dir(root, vm_b)),
                                 "another VM's disks were deleted")
                 self.assertTrue(os.path.isdir(sibling), "a bucket was emptied")
                 self.assertEqual(reaped, [])
@@ -713,7 +717,7 @@ class ReapDiskPathGuard(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             vm_id = "vm-88888888888888888888888888888888"
             state = os.path.join(root, f"{vm_id}.json")
-            own = reqbench.vm_runtime_dir(root, vm_id)
+            own = reqbench.vm_disk_dir(root, vm_id)
             wrong = os.path.join(
                 root, "vm-disks",
                 "%02x" % ((int(reqbench.vm_disks_bucket(vm_id), 16) + 1) % 256), vm_id)
@@ -768,7 +772,7 @@ class ReapDiskPathGuard(unittest.TestCase):
                 json.dump({"vm_id": vm_id}, f)
             with open(f"{state}.lock", "w"):
                 pass
-            vm_dir = reqbench.vm_runtime_dir(root, vm_id)
+            vm_dir = reqbench.vm_disk_dir(root, vm_id)
             os.makedirs(os.path.join(vm_dir, "disks"))
             for name in ("disks/rootfs.raw", "container-ready", "vsock.sock"):
                 with open(os.path.join(vm_dir, name), "w"):
@@ -795,7 +799,7 @@ class ReapDiskPathGuard(unittest.TestCase):
             json.dump({"vm_id": vm_id, "pid": 4242, "pid_start_time": 99}, f)
         with open(f"{state}.lock", "w"):
             pass
-        vm_dir = reqbench.vm_runtime_dir(root, vm_id)
+        vm_dir = reqbench.vm_disk_dir(root, vm_id)
         os.makedirs(os.path.join(vm_dir, "disks"))
         return state, vm_dir
 
@@ -884,7 +888,7 @@ class ReapDiskPathGuard(unittest.TestCase):
             vm_id = "vm-dddddddddddddddddddddddddddddddd"
             state = os.path.join(root, f"{vm_id}.json")
             lock = f"{state}.lock"
-            vm_dir = reqbench.vm_runtime_dir(root, vm_id)
+            vm_dir = reqbench.vm_disk_dir(root, vm_id)
             # An fcvm stand-in whose one child dies with it (pdeathsig), so the
             # kill is complete and the reap runs.
             ready = os.path.join(root, "child-ready")
@@ -1049,7 +1053,7 @@ class ReapDiskPathGuard(unittest.TestCase):
             try:
                 with mock.patch.object(reqbench.fcntl, "flock", self._waiting_signal(waiting)):
                     out = reqbench.teardown_normal(
-                        p, p.pid, 5.0, d, state, reqbench.vm_runtime_dir(d, vm_id),
+                        p, p.pid, 5.0, d, state, reqbench.vm_disk_dir(d, vm_id),
                         verify_disk_cleanup=True)
             finally:
                 waiting.set()
@@ -1076,7 +1080,7 @@ class ReapDiskPathGuard(unittest.TestCase):
             state = os.path.join(root, f"{vm_id}.json")
             with open(state, "w") as f:
                 json.dump({"vm_id": vm_id}, f)
-            vm_dir = reqbench.vm_runtime_dir(root, vm_id)
+            vm_dir = reqbench.vm_disk_dir(root, vm_id)
             os.makedirs(vm_dir)
             with open(os.path.join(vm_dir, "f"), "w"):
                 pass
@@ -1098,17 +1102,17 @@ class ReapDiskPathGuard(unittest.TestCase):
             state = os.path.join(root, f"{vm_id}.json")
             with open(state, "w") as f:
                 json.dump({"vm_id": vm_id}, f)
-            dd = os.path.join(reqbench.vm_runtime_dir(root, vm_id), "disks")
+            dd = os.path.join(reqbench.vm_disk_dir(root, vm_id), "disks")
             os.makedirs(dd)
             out: dict = {}
             reaped = reqbench.reap_disk(
-                out, root, state, reqbench.vm_runtime_dir(root, vm_id)
+                out, root, state, reqbench.vm_disk_dir(root, vm_id)
             )
             self.assertEqual(
                 reaped,
-                [reqbench.vm_runtime_dir(root, vm_id), state],
+                [reqbench.vm_disk_dir(root, vm_id), state],
             )
-            self.assertFalse(os.path.isdir(reqbench.vm_runtime_dir(root, vm_id)))
+            self.assertFalse(os.path.isdir(reqbench.vm_disk_dir(root, vm_id)))
             self.assertNotIn("disk_errors", out)
 
 
@@ -1127,7 +1131,7 @@ class ReapExcludesReclaim(unittest.TestCase):
         os.makedirs(os.path.dirname(state))
         with open(state, "w") as f:
             json.dump({"vm_id": self.VM_ID}, f)
-        vm_dir = reqbench.vm_runtime_dir(root, self.VM_ID)
+        vm_dir = reqbench.vm_disk_dir(root, self.VM_ID)
         os.makedirs(os.path.join(vm_dir, "disks"))
         for name in ("disks/rootfs.raw", "firecracker.sock", "pasta.pid"):
             with open(os.path.join(vm_dir, name), "w") as f:
@@ -1333,7 +1337,7 @@ class TeardownNormalLeakVerdict(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             vm_id = "vm-11111111111111111111111111111111"
             state = os.path.join(d, "state", f"{vm_id}.json")
-            data = reqbench.vm_runtime_dir(d, vm_id)
+            data = reqbench.vm_disk_dir(d, vm_id)
             os.makedirs(os.path.dirname(state))
             os.makedirs(data)
             with open(state, "w") as f:
@@ -1371,11 +1375,77 @@ class TeardownNormalLeakVerdict(unittest.TestCase):
             self.assertFalse(os.path.exists(data))
 
 
+class TeardownReapsBothVmDirectories(unittest.TestCase):
+    """A VM has two directories: its disk directory on the store and its runtime directory
+    (sockets, pid files, markers), which its state records as config.vm_runtime_dir. RED
+    BEFORE THE FIX (#2258, PRRT_kwDOQSXJos69HShL): the teardowns reaped and checked only the
+    disk directory, so a SIGKILLed clone's runtime directory survived a request recorded
+    disk_cleanup_verified: true."""
+
+    VM = "vm-1111111111111111aaaaaaaaaaaaaaaa"
+
+    def layout(self, d):
+        runtime = os.path.join(d, "run", "boot-0123456789abcdef")
+        state = os.path.join(runtime, "state", "vms", "a", f"{self.VM}.json")
+        os.makedirs(os.path.dirname(state))
+        vm_runtime = os.path.join(runtime, "vm", self.VM[3:19])
+        os.makedirs(vm_runtime)
+        with open(os.path.join(vm_runtime, "pasta.pid"), "w") as f:
+            f.write("1\n")
+        data = reqbench.vm_disk_dir(d, self.VM)
+        os.makedirs(data)
+        record = {"vm_id": self.VM, "pid": None, "config": {"vm_runtime_dir": vm_runtime}}
+        with open(state, "w") as f:
+            json.dump(record, f)
+        return state, data, vm_runtime, record
+
+    def test_a_surviving_runtime_directory_is_left_on_disk(self):
+        with tempfile.TemporaryDirectory() as d:
+            state, data, vm_runtime, record = self.layout(d)
+            self.assertEqual(reqbench.clone_dirs(d, record), (data, vm_runtime))
+            os.remove(state)
+            os.rmdir(data)
+            self.assertEqual(reqbench.left_on_disk(state, data, vm_runtime), [vm_runtime])
+
+    def test_the_reap_removes_the_runtime_directory_with_the_disk_directory(self):
+        with tempfile.TemporaryDirectory() as d:
+            state, data, vm_runtime, _ = self.layout(d)
+            out: dict = {}
+            reqbench.reap_disk(out, d, state, data, runtime_dir=vm_runtime)
+            self.assertEqual(out.get("disk_errors"), None, out)
+            self.assertEqual(reqbench.left_on_disk(state, data, vm_runtime), [])
+
+    def test_a_runtime_directory_that_is_not_the_clones_own_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            state, data, vm_runtime, _ = self.layout(d)
+            for wrong in (os.path.dirname(vm_runtime), os.path.join(d, "elsewhere")):
+                with self.subTest(wrong=wrong):
+                    out: dict = {}
+                    reqbench.reap_disk(out, d, state, data, runtime_dir=wrong)
+                    self.assertTrue(out.get("disk_errors"), out)
+                    self.assertTrue(os.path.exists(state), "the state is the only pointer left")
+                    self.assertTrue(os.path.isdir(vm_runtime))
+                    os.makedirs(data, exist_ok=True)
+
+    def test_a_teardown_without_the_runtime_directory_cannot_verify(self):
+        p = spawn_pdeathsig_parent(["sleep", "300"])
+        try:
+            wait_for_child(p.pid)
+            with tempfile.TemporaryDirectory() as d:
+                state, data, _, _ = self.layout(d)
+                with self.assertRaises(reqbench.SurvivedTeardown) as cm:
+                    reqbench.teardown_normal(p, p.pid, 2.0, d, state, data,
+                                             verify_disk_cleanup=True, runtime_dir="")
+                self.assertIn("runtime=''", str(cm.exception))
+        finally:
+            kill_tree(p)
+
+
 class TeardownAttributionFailure(unittest.TestCase):
     def _artifacts(self, root):
         vm_id = "vm-11111111111111111111111111111111"
         state = os.path.join(root, f"{vm_id}.json")
-        data = reqbench.vm_runtime_dir(root, vm_id)
+        data = reqbench.vm_disk_dir(root, vm_id)
         with open(state, "w") as f:
             json.dump({"vm_id": vm_id}, f)
         os.makedirs(data)
@@ -1452,6 +1522,8 @@ class CdpFailureIsLabelledOnTheRecord(unittest.TestCase):
             state_dir = state_fixture.make_store(os.path.join(d, "state"))
             fast_state = reqbench.vm_state_path(state_dir, "vm-22222222222222222222222222222222")
             os.makedirs(os.path.dirname(fast_state))
+            fast_runtime = state_fixture.vm_runtime_dir_of(fast_state)
+            os.makedirs(fast_runtime)
             stub = os.path.join(d, "fcvm-stub")
             child_ready = os.path.join(d, "child-ready")
             with open(stub, "w") as f:
@@ -1463,7 +1535,8 @@ class CdpFailureIsLabelledOnTheRecord(unittest.TestCase):
                     "read -ra proc_fields <<< \"$proc_stat\"; start=${proc_fields[19]}\n"
                     f"cat > {fast_state} <<EOF\n"
                     '{"vm_id": "vm-22222222222222222222222222222222", "name": "rb-test-run-0-fast", "pid": $$, '
-                    '"pid_start_time": $start, "lifecycle_ready": true, "config": {"network": {"loopback_ip": "127.0.0.1"}}}\n'
+                    '"pid_start_time": $start, "lifecycle_ready": true, "config": {"vm_runtime_dir": "'
+                    + fast_runtime + '", "network": {"loopback_ip": "127.0.0.1"}}}\n'
                     "EOF\n"
                     f": > {fast_state}.lock\n"
                     "wait\n"
@@ -1510,10 +1583,12 @@ class CdpFailureIsLabelledOnTheRecord(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             state_dir = state_fixture.make_store(os.path.join(d, "state"))
             vm_id = "vm-22222222222222222222222222222222"
-            data_dir = reqbench.vm_runtime_dir(d, vm_id)
+            data_dir = reqbench.vm_disk_dir(d, vm_id)
             state_path = reqbench.vm_state_path(state_dir, vm_id)
             os.makedirs(os.path.dirname(state_path))
             os.makedirs(data_dir)
+            runtime_dir = state_fixture.vm_runtime_dir_of(state_path)
+            os.makedirs(runtime_dir)
             child_ready = os.path.join(d, "child-ready")
             owner_wait_entered = os.path.join(d, "owner-wait-entered")
             owner_wait_release = os.path.join(d, "owner-wait-release")
@@ -1530,7 +1605,7 @@ class CdpFailureIsLabelledOnTheRecord(unittest.TestCase):
                 "pid": "PID",
                 "pid_start_time": "START",
                 "lifecycle_ready": False,
-                "config": {"network": {"loopback_ip": "127.0.0.1"}},
+                "config": {"vm_runtime_dir": runtime_dir, "network": {"loopback_ip": "127.0.0.1"}},
             })
             ready = json.dumps({
                 "vm_id": vm_id,
@@ -1538,7 +1613,7 @@ class CdpFailureIsLabelledOnTheRecord(unittest.TestCase):
                 "pid": "PID",
                 "pid_start_time": "START",
                 "lifecycle_ready": True,
-                "config": {"network": {"loopback_ip": "127.0.0.1"}},
+                "config": {"vm_runtime_dir": runtime_dir, "network": {"loopback_ip": "127.0.0.1"}},
             })
             with open(stub, "w") as f:
                 f.write(
@@ -1639,7 +1714,9 @@ class CdpFailureIsLabelledOnTheRecord(unittest.TestCase):
             vm_id = "vm-33333333333333333333333333333333"
             state_path = reqbench.vm_state_path(state_dir, vm_id)
             os.makedirs(os.path.dirname(state_path))
-            os.makedirs(reqbench.vm_runtime_dir(d, vm_id))
+            os.makedirs(reqbench.vm_disk_dir(d, vm_id))
+            runtime_dir = state_fixture.vm_runtime_dir_of(state_path)
+            os.makedirs(runtime_dir)
             child_ready = os.path.join(d, "child-ready")
             guard_ran = os.path.join(d, "guard-ran")
             stub = os.path.join(d, "fcvm-stub")
@@ -1656,7 +1733,7 @@ class CdpFailureIsLabelledOnTheRecord(unittest.TestCase):
                 "pid": "PID",
                 "pid_start_time": "START",
                 "lifecycle_ready": True,
-                "config": {"network": {"loopback_ip": "127.0.0.1"}},
+                "config": {"vm_runtime_dir": runtime_dir, "network": {"loopback_ip": "127.0.0.1"}},
             })
             with open(guard, "w") as f:
                 f.write(f"#!/bin/bash\necho $$ > {guard_ran}\nexec \"$@\"\n")
@@ -1789,7 +1866,7 @@ class ExecArmTimeoutDoesNotReapALiveClone(unittest.TestCase):
             state_dir = state_fixture.make_store(os.path.join(d, "state"))
             exec_state = reqbench.vm_state_path(state_dir, "vm-22222222222222222222222222222222")
             os.makedirs(os.path.dirname(exec_state))
-            disks = reqbench.vm_runtime_dir(d, "vm-22222222222222222222222222222222")
+            disks = reqbench.vm_disk_dir(d, "vm-22222222222222222222222222222222")
             os.makedirs(disks)
             marker = os.path.join(disks, "rootfs.raw")
             with open(marker, "w") as f:
@@ -2510,7 +2587,7 @@ class FindStateIsEventDriven(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             d = state_fixture.make_store(os.path.join(tmp, "state"))
             vm_id = "vm-66666666666666666666666666666666"
-            data_dir = reqbench.vm_runtime_dir(tmp, vm_id)
+            data_dir = reqbench.vm_disk_dir(tmp, vm_id)
             name = "rb-reused-run-0-noop"
             os.makedirs(data_dir)
             state_path = state_fixture.write_vm_state(
@@ -2561,7 +2638,7 @@ class FindStateIsEventDriven(unittest.TestCase):
             vm_id = "vm-99999999999999999999999999999999"
             name = "rb-reused-run-0-noop"
             state_path = reqbench.vm_state_path(state_dir, vm_id)
-            data_dir = reqbench.vm_runtime_dir(d, vm_id)
+            data_dir = reqbench.vm_disk_dir(d, vm_id)
             os.makedirs(os.path.dirname(state_path))
             os.makedirs(data_dir)
             with open(state_path, "w") as f:
@@ -2606,7 +2683,7 @@ class FindStateIsEventDriven(unittest.TestCase):
                 start_time = reqbench.proc_stat_fields(p.pid)[3]
                 vm_id = "vm-88888888888888888888888888888888"
                 name = "rb-reused-pid-0-fast"
-                data_dir = reqbench.vm_runtime_dir(tmp, vm_id)
+                data_dir = reqbench.vm_disk_dir(tmp, vm_id)
                 os.makedirs(data_dir)
                 state_path = state_fixture.write_vm_state(d, vm_id, {
                     "vm_id": vm_id,
@@ -2810,7 +2887,7 @@ class ExecArmTimeout(unittest.TestCase):
             child_ready = os.path.join(d, "exec-child-ready")
             state = reqbench.vm_state_path(sd, "vm-33333333333333333333333333333333")
             os.makedirs(os.path.dirname(state))
-            data = reqbench.vm_runtime_dir(d, "vm-33333333333333333333333333333333")
+            data = reqbench.vm_disk_dir(d, "vm-33333333333333333333333333333333")
             os.makedirs(data)
             with open(stub, "w") as f:
                 f.write(
@@ -2856,7 +2933,7 @@ class ExecArmTimeout(unittest.TestCase):
         sd = state_fixture.make_store(os.path.join(d, "state"))
         state = reqbench.vm_state_path(sd, "vm-44444444444444444444444444444444")
         os.makedirs(os.path.dirname(state))
-        os.makedirs(reqbench.vm_runtime_dir(d, "vm-44444444444444444444444444444444"))
+        os.makedirs(reqbench.vm_disk_dir(d, "vm-44444444444444444444444444444444"))
         fifo = os.path.join(d, "release")
         os.mkfifo(fifo)
         with open(stub, "w") as f:
@@ -5758,7 +5835,7 @@ class TeardownProbeGuards(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as d:
             state = os.path.join(d, "vm-11111111111111111111111111111111.json")
-            data = reqbench.vm_runtime_dir(d, "vm-11111111111111111111111111111111")
+            data = reqbench.vm_disk_dir(d, "vm-11111111111111111111111111111111")
             with open(state, "w") as f:
                 json.dump({"vm_id": "vm-11111111111111111111111111111111"}, f)
             os.makedirs(data)
@@ -5767,7 +5844,7 @@ class TeardownProbeGuards(unittest.TestCase):
             try:
                 named = {f"{reqbench.proc_comm(k)}:{k}": k for k in kids}
                 row = {"rep": 0, "gone_ms": {n: None for n in named}}
-                leaked = teardown_probe.reap_rep(row, named, state, data)
+                leaked = teardown_probe.reap_rep(row, named, state, data, None)
                 self.assertTrue(leaked)
                 self.assertTrue(os.path.exists(state),
                                 "the state file is the only record this VM is ours")
@@ -5789,12 +5866,12 @@ class TeardownProbeGuards(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as d:
             state = os.path.join(d, "vm-11111111111111111111111111111111.json")
-            data = reqbench.vm_runtime_dir(d, "vm-11111111111111111111111111111111")
+            data = reqbench.vm_disk_dir(d, "vm-11111111111111111111111111111111")
             with open(state, "w") as f:
                 json.dump({"vm_id": "vm-11111111111111111111111111111111"}, f)
             os.makedirs(data)
             row = {"rep": 0, "gone_ms": {"firecracker:1": 12.0}}
-            leaked = teardown_probe.reap_rep(row, {"firecracker:1": 1}, state, data)
+            leaked = teardown_probe.reap_rep(row, {"firecracker:1": 1}, state, data, None)
             self.assertFalse(leaked)
             self.assertFalse(os.path.exists(state))
             self.assertFalse(os.path.isdir(data))
@@ -5833,7 +5910,7 @@ class TeardownProbeGuards(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as d:
             state_dir = state_fixture.make_store(os.path.join(d, "state"))
-            os.makedirs(reqbench.vm_runtime_dir(d, "vm-22222222222222222222222222222222"))
+            os.makedirs(reqbench.vm_disk_dir(d, "vm-22222222222222222222222222222222"))
             stub = os.path.join(d, "fcvm-stub")
             with open(stub, "w") as f:
                 f.write(
@@ -10856,9 +10933,31 @@ class AssertVmArtifactsAbsent(unittest.TestCase):
                     self.assertEqual(result.returncode, 1, result.stderr)
                     self.assertIn(path + suffix, result.stderr)
                     os.remove(path + suffix)
-            os.makedirs(reqbench.vm_runtime_dir(d, self.VM))
+            os.makedirs(reqbench.vm_disk_dir(d, self.VM))
             self.assertEqual(self.run_check(state_dir, d).returncode, 1)
 
+
+
+class ClonePastaPidLookup(unittest.TestCase):
+    """The forensic dump names a clone's own pasta by the pid file in the runtime
+    directory its state records, the file ``src/network/pasta.rs`` writes."""
+
+    def test_the_lookup_finds_the_pid_file_the_clone_s_state_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = os.path.join(tmp, "vm", "0123456789abcdef")
+            os.makedirs(runtime)
+            with open(os.path.join(runtime, "pasta.pid"), "w") as handle:
+                handle.write("4242\n")
+            state = {"vm_id": "vm-" + "0123456789abcdef" * 2,
+                     "config": {"vm_runtime_dir": runtime}}
+            pasta = reqbench.clone_pasta_pid(state)
+            self.assertEqual(pasta.get("pid"), 4242, pasta)
+            self.assertEqual(pasta["pid_file"], os.path.join(runtime, "pasta.pid"))
+
+    def test_a_state_without_the_record_says_so(self):
+        pasta = reqbench.clone_pasta_pid({"vm_id": "vm-" + "0" * 32, "config": {}})
+        self.assertNotIn("pid", pasta)
+        self.assertIn("vm_runtime_dir", pasta["error"])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

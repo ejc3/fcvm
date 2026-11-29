@@ -132,13 +132,21 @@ class Harness:
         state = Path(reqbench.vm_state_path(str(self.state_dir), vm_id))
         return [state, Path(f"{state}.lock"), Path(f"{state}.tmp")]
 
+    def vm_dirs(self, vm_id):
+        """This VM's two directories: its disk directory on the store and its runtime
+        directory (sockets, pid files), beside fcvm's state directory."""
+        return [
+            Path(reqbench.vm_disk_dir(str(self.data_root), vm_id)),
+            Path(reqbench.vm_runtime_dir_under_state_dir(str(self.state_dir), vm_id)),
+        ]
+
     def remove_residue(self, vm_id):
-        """What a SIGKILLed clone left: its state files and its runtime directory."""
+        """What a SIGKILLed clone left: its state files and both of its directories."""
         for path in self.state_files(vm_id):
             path.unlink(missing_ok=True)
-        disk = Path(reqbench.vm_runtime_dir(str(self.data_root), vm_id))
-        if disk.exists():
-            subprocess.run(["rm", "-rf", str(disk)], timeout=60, check=False)
+        for directory in self.vm_dirs(vm_id):
+            if directory.exists():
+                subprocess.run(["rm", "-rf", str(directory)], timeout=60, check=False)
 
     # ---- infrastructure -------------------------------------------------
 
@@ -293,10 +301,7 @@ class Harness:
         while time.monotonic() < deadline:
             leftovers = [
                 str(p)
-                for p in (
-                    *self.state_files(vm_id),
-                    Path(reqbench.vm_runtime_dir(str(self.data_root), vm_id)),
-                )
+                for p in (*self.state_files(vm_id), *self.vm_dirs(vm_id))
                 if p.exists()
             ]
             if not leftovers:
