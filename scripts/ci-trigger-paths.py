@@ -133,7 +133,8 @@ def record(job, command):
             done.set()
 
         done = threading.Event()
-        threading.Thread(target=listen, daemon=True).start()
+        listener = threading.Thread(target=listen, daemon=True)
+        listener.start()
         threading.Thread(target=reap, daemon=True).start()
         done.wait()
         if tracer.poll() is None and status.get('rc', '').isdigit():
@@ -141,6 +142,10 @@ def record(job, command):
             kill = ['kill', '-TERM', pid]
             subprocess.run(['sudo', '-n', *kill] if as_root else kill, capture_output=True)
         tracer.wait()
+        # strace can exit before the listener has stored a status the wrapper wrote. Two
+        # empty lines after whatever is in the pipe let the listener finish in every case.
+        os.write(reader.fileno(), b'\n\n')
+        listener.join()
         code = exit_code(status.get('rc', ''), tracer.returncode)
         if not trace.exists():
             sys.exit(f'record: strace wrote no trace for {command}')

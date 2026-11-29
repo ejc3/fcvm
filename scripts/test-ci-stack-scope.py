@@ -521,17 +521,27 @@ class TriggerPaths(unittest.TestCase):
             bodies[name] = text[start:end]
         return bodies
 
-    # Steps of a traced job that run with `shell: bash` and so are not traced: installing
-    # the tracer itself, the check, and the podman steps, which ptrace cannot follow.
-    UNTRACED = {'Install strace', 'Install ffmpeg, nginx and strace', 'Install strace and ffmpeg',
-                'Every file the tests read runs this job', 'Every file the tests read runs fleet-web',
-                'Load the phone app build image', 'Phone app scene tests (fleet/phone-app)',
-                'Export the phone app build image'}
+    # Steps of a traced job that run with their own shell and so are not traced: installing
+    # the tracer, the check, and fleet-renderer's podman steps, which ptrace cannot follow.
+    UNTRACED = {
+        'bench-tests': {'Install strace', 'Every file the tests read runs this job'},
+        'fleet-minecraft': {'Install strace', 'Every file the tests read runs this job'},
+        'fleet-renderer': {'Install ffmpeg, nginx and strace', 'Every file the tests read runs this job',
+                           'Load the phone app build image', 'Phone app scene tests (fleet/phone-app)',
+                           'Export the phone app build image'},
+        'fleet-web-reads': {'Install strace and ffmpeg', 'Every file the tests read runs fleet-web'},
+    }
 
     def steps(self, body):
-        """Each step of a job body as (name, text), in order."""
+        """Each step of a job body as (name, text), in order. The text is indented as in
+        the file, so a step's own keys sit at eight spaces."""
         chunks = re.split(r'^      - ', body.split('\n    steps:\n', 1)[1], flags=re.M)[1:]
-        return [((re.search(r'name: (.+)', c) or re.search(r'uses: (\S+)', c))[1].strip(), c) for c in chunks]
+        out = []
+        for chunk in chunks:
+            text = '        ' + chunk
+            name = re.search(r'^        name: (.+)$', text, re.M) or re.search(r'^        uses: (\S+)', text, re.M)
+            out.append((name[1].strip() if name else '', text))
+        return out
 
     def test_every_path_gated_job_checks_what_its_tests_read(self):
         jobs = self.jobs()
@@ -546,12 +556,12 @@ class TriggerPaths(unittest.TestCase):
                 self.assertRegex(body, rf'\n    defaults:\n      run:\n(        .*\n)*        shell: python3 (\.\./\.\./)?scripts/ci-trigger-paths\.py record --job {tracer} -- bash',
                                  f'{tracer} does not run its steps through the tracer')
                 steps = self.steps(body)
-                last_run = [s for s in steps if '\n        run:' in '\n' + s[1] or s[1].lstrip().startswith('run:')][-1]
+                last_run = [s for s in steps if re.search(r'^        run:', s[1], re.M)][-1]
                 self.assertIn(f'scripts/ci-trigger-paths.py check --job {tracer} --output {output}', last_run[1],
                               f'the last run step of {tracer} is not its check')
                 for step, text in steps:
-                    if re.search(r'^        shell: ', text, re.M) and 'run:' in text:
-                        self.assertIn(step, self.UNTRACED, f'{tracer}: step {step!r} runs untraced')
+                    if re.search(r'^        shell: ', text, re.M) and re.search(r'^        run:', text, re.M):
+                        self.assertIn(step, self.UNTRACED.get(tracer, set()), f'{tracer}: step {step!r} runs untraced')
 
 
 class TriggerPathsTrace(unittest.TestCase):
