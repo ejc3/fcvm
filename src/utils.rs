@@ -441,6 +441,68 @@ pub async fn graceful_kill_async(pid: u32, timeout_ms: u64) {
         .await;
 }
 
+/// What a guest whose serial console is slow boots with: kernel messages below warnings
+/// and systemd's status lines stay off the console.
+///
+/// A console byte is an exit to the VMM. That costs 4 us in a guest of a bare-metal host
+/// and 34 us in a guest of that guest, and 2.2 ms one level further down (2048 bytes to
+/// `ttyS0`: 0.009 s, 0.070 s, 4.482 s on a c8gd.metal-24xl). A guest prints about 23 KB of
+/// kernel messages and 12 KB of systemd status while it boots, and in an L3 guest that
+/// was 117 s of a 325 s boot (#2250). `loglevel=5` keeps warnings and everything above
+/// them, so a panic, an Oops, a BUG, a WARN, a stall and an OOM kill still reach the
+/// console, and so does a unit systemd fails to start (it logs that to the kernel log at
+/// error level). fc-agent's lines are not affected.
+///
+/// The level applies from the kernel's start until systemd-sysctl sets `kernel.printk`
+/// (4 in the guest image, with or without these arguments). After that a `WARNING: CPU:`
+/// record, which is level 4, stays off the console as it does in every guest.
+pub const SLOW_CONSOLE_BOOT_ARGS: &str = "loglevel=5 systemd.show_status=false";
+
+/// Whether `/proc/cpuinfo` is that of a virtual machine: x86 CPUs report it as the
+/// `hypervisor` flag (CPUID leaf 1, ECX bit 31), which a hypervisor sets for its guests.
+fn cpuinfo_is_a_virtual_machines(cpuinfo: &str) -> bool {
+    cpuinfo
+        .lines()
+        .filter(|line| line.starts_with("flags"))
+        .filter_map(|line| line.split_once(':'))
+        .any(|(_, flags)| flags.split_whitespace().any(|flag| flag == "hypervisor"))
+}
+
+/// Whether a device tree root's `compatible` list is that of a virtual machine. arm64 has
+/// no CPU flag for it. Firecracker, Cloud Hypervisor and QEMU's virt machine all give
+/// their guests `linux,dummy-virt` there, and a bare-metal arm64 server boots from ACPI
+/// with no device tree. The list is NUL-separated. Firecracker's root node has no `model`
+/// property (read in an fcvm guest: `compatible` holds `linux,dummy-virt`, `model` does
+/// not exist), so the list is what is read.
+fn device_tree_compatible_is_a_virtual_machines(compatible: &[u8]) -> bool {
+    compatible
+        .split(|byte| *byte == 0)
+        .any(|entry| entry == b"linux,dummy-virt")
+}
+
+/// Where Linux shows the device tree it booted from. A host that booted from ACPI has
+/// no such directory.
+const DEVICE_TREE_BASE: &str = "/sys/firmware/devicetree/base";
+
+/// Whether the device tree root under `base` is a virtual machine's: its `compatible`
+/// property, the only one read. Nothing there, or no `compatible`, is not one.
+fn device_tree_is_a_virtual_machines(base: &Path) -> bool {
+    std::fs::read(base.join("compatible"))
+        .is_ok_and(|compatible| device_tree_compatible_is_a_virtual_machines(&compatible))
+}
+
+/// Whether this fcvm runs in a virtual machine. Its guest's serial console is then slow:
+/// every byte is an exit to a VMM that is itself a guest's process (see
+/// [`SLOW_CONSOLE_BOOT_ARGS`]). Read once.
+pub fn runs_in_a_virtual_machine() -> bool {
+    static IN_A_VM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IN_A_VM.get_or_init(|| {
+        std::fs::read_to_string("/proc/cpuinfo")
+            .is_ok_and(|cpuinfo| cpuinfo_is_a_virtual_machines(&cpuinfo))
+            || device_tree_is_a_virtual_machines(Path::new(DEVICE_TREE_BASE))
+    })
+}
+
 /// Whether a guest console line is logged at INFO (fc-agent's own lines and
 /// container output) or at DEBUG (everything else). A guest kernel crash
 /// headline is logged apart from both, by [`log_kernel_crash_headline`].
@@ -607,6 +669,10 @@ pub fn log_console_line_under_fcvm(clean: &str) -> bool {
 /// line under that target is still proof that the guest's serial console works.
 pub const AGENT_TARGET: &str = "fcvm::agent";
 
+/// The target of the guest sampler's lines that reached fcvm on the output connection
+/// (`vitals::PileupOut` in fc-agent). Outside `fcvm`, like the console's own targets.
+pub const VITALS_TARGET: &str = "guest-vitals";
+
 /// One `agent` line of the output connection, `<when> <line>`: when the guest logged the
 /// line, by its own clock in microseconds since the Unix epoch, and fc-agent's line. The
 /// time is returned in the form of fcvm's log timestamps (UTC, microseconds). None when
@@ -627,7 +693,12 @@ pub fn log_agent_line(content: &str) {
         tracing::info!(target: "fcvm::agent", "{}", content);
         return;
     };
-    if console_line_is_an_agent_error(line) {
+    if line.starts_with("[fcvm-vitals]") {
+        // A sampler line the guest sent here instead of over its console: DEBUG under a
+        // target outside `fcvm`, as its console form is, so it lands in the per-VM file
+        // and RUST_LOG=fcvm=debug does not pull it into a job log (#1104).
+        tracing::debug!(target: VITALS_TARGET, %logged, "{}", line);
+    } else if console_line_is_an_agent_error(line) {
         tracing::warn!(target: "fcvm::agent", %logged, "{}", line);
     } else {
         tracing::info!(target: "fcvm::agent", %logged, "{}", line);
@@ -1645,6 +1716,78 @@ mod tests {
 
     use super::*;
 
+    /// A guest is told apart from a bare-metal host by the x86 `hypervisor` flag or by
+    /// the device tree `compatible` entry every VMM fcvm drives gives its arm64 guests.
+    #[test]
+    fn a_virtual_machine_is_told_from_its_cpu_flags_or_its_device_tree() {
+        let guest = "processor\t: 0\nflags\t\t: fpu vme de hypervisor lahf_lm\nbogomips\t: 1\n";
+        let metal = "processor\t: 0\nflags\t\t: fpu vme de lahf_lm\nbogomips\t: 1\n";
+        assert!(cpuinfo_is_a_virtual_machines(guest));
+        assert!(!cpuinfo_is_a_virtual_machines(metal));
+        // A flag that only contains the word, and the word outside the flags line.
+        assert!(!cpuinfo_is_a_virtual_machines(
+            "flags\t\t: fpu nohypervisor\nmodel name\t: hypervisor\n"
+        ));
+        // arm64's cpuinfo has a Features line and no such flag.
+        assert!(!cpuinfo_is_a_virtual_machines(
+            "processor\t: 0\nFeatures\t: fp asimd evtstrm\n"
+        ));
+        // What an fcvm arm64 guest holds: one entry and its terminator.
+        assert!(device_tree_compatible_is_a_virtual_machines(
+            b"linux,dummy-virt\0"
+        ));
+        assert!(device_tree_compatible_is_a_virtual_machines(
+            b"vendor,board\0linux,dummy-virt\0"
+        ));
+        assert!(!device_tree_compatible_is_a_virtual_machines(
+            b"raspberrypi,5-model-b\0brcm,bcm2712\0"
+        ));
+        // An entry that only contains the name is another machine.
+        assert!(!device_tree_compatible_is_a_virtual_machines(
+            b"linux,dummy-virt-2\0"
+        ));
+        assert!(!device_tree_compatible_is_a_virtual_machines(b""));
+    }
+
+    /// The root node of the device tree Firecracker gives an arm64 guest, as an fcvm
+    /// guest shows it under /sys/firmware/devicetree/base: `compatible` holds
+    /// `linux,dummy-virt` and there is no `model`. A read of `model` found nothing in any
+    /// fcvm guest, so the slow-console arguments were never applied. A host that booted
+    /// from ACPI has no device tree, and a board's tree names the board.
+    #[test]
+    fn a_firecracker_guests_device_tree_is_a_virtual_machines_and_a_hosts_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let guest = dir.path().join("guest");
+        std::fs::create_dir(&guest).unwrap();
+        for (property, value) in [
+            ("compatible", &b"linux,dummy-virt\0"[..]),
+            ("#address-cells", &[0, 0, 0, 2][..]),
+            ("#size-cells", &[0, 0, 0, 2][..]),
+            ("interrupt-parent", &[0, 0, 0, 1][..]),
+            ("name", &b"\0"[..]),
+        ] {
+            std::fs::write(guest.join(property), value).unwrap();
+        }
+        assert!(!guest.join("model").exists());
+        assert!(device_tree_is_a_virtual_machines(&guest));
+
+        // A bare-metal server that booted from ACPI: no device tree at all.
+        assert!(!device_tree_is_a_virtual_machines(
+            &dir.path().join("no-device-tree")
+        ));
+
+        // A board that booted from its own device tree.
+        let board = dir.path().join("board");
+        std::fs::create_dir(&board).unwrap();
+        std::fs::write(
+            board.join("compatible"),
+            b"raspberrypi,5-model-b\0brcm,bcm2712\0",
+        )
+        .unwrap();
+        std::fs::write(board.join("model"), b"Raspberry Pi 5 Model B Rev 1.0\0").unwrap();
+        assert!(!device_tree_is_a_virtual_machines(&board));
+    }
+
     /// A helper spawned through `helper_command` is killed when the thread that spawned it
     /// exits, as fcvm's threads do when fcvm is killed (#1316). A plain command's child lives on.
     ///
@@ -2376,6 +2519,28 @@ mod tests {
     /// log at INFO with its text unchanged, under a target of its own (a line under the
     /// console's target has crossed the serial console, which tests rely on), and with
     /// the time the guest logged it, in the form of the log's own timestamps.
+    /// A sampler line that came over the output connection is DEBUG outside `fcvm`, as on
+    /// the console: a pile-up prints one a second, and neither RUST_LOG=fcvm=info nor
+    /// fcvm=debug may pull them into a job log (#1104).
+    #[test]
+    fn a_vitals_line_from_the_output_connection_stays_out_of_fcvms_targets() {
+        let send = || {
+            log_agent_line("1795332623625264 [fcvm-vitals] pileup up=41.75 runnable=9");
+            log_agent_line("1795332623625264 [fc-agent] handling restore (epoch=e)");
+        };
+        let all = log_capture::logged("debug", send);
+        assert!(
+            all.contains("DEBUG guest-vitals: [fcvm-vitals] pileup up=41.75 runnable=9"),
+            "{all:?}"
+        );
+        let fcvm_debug = log_capture::logged("fcvm=debug", send);
+        assert!(
+            !fcvm_debug.contains("fcvm-vitals")
+                && fcvm_debug.contains("[fc-agent] handling restore"),
+            "{fcvm_debug:?}"
+        );
+    }
+
     #[test]
     fn an_agent_line_from_the_output_connection_is_logged_under_its_own_target() {
         let log = log_capture::logged("fcvm=info", || {

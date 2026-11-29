@@ -14,6 +14,11 @@
 //! base *was* main. "No failing checks" and "the checks ran" are different
 //! claims, and a base-branch filter is what pries them apart.
 
+/// The shared hang guard, for its budget (`the_hang_guard_budget_is_under_the_runners_kill`).
+#[allow(dead_code)]
+#[path = "common/hang_guard.rs"]
+mod hang_guard;
+
 use serde_norway::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt;
@@ -1231,6 +1236,7 @@ const ACTIONS_THAT_UPLOAD_NOTHING: &[&str] = &[
     "actions/cache",
     "actions/cache/restore",
     "actions/cache/save",
+    "actions/setup-node",
     "Swatinem/rust-cache",
     "./fcvm/.github/actions/checkout-deps",
 ];
@@ -4389,9 +4395,10 @@ fn host_jobs_install_from_cached_apt_archives_and_save_on_a_miss() {
 /// - `continue-on-error`, an `if:` or an `|| true` on the build step turns a broken proof
 ///   into a pass;
 /// - a build step without `./check-imports.sh` before the build, or without
-///   `./check-sweep.sh`, the two gate tests and the search comparison after it, still builds
-///   every proof and no longer checks what those check: the axiom sweep is not elaborated
-///   again on a restored build directory, and nothing else runs the search or the harness.
+///   `./check-sweep.sh`, the two gate tests, the search comparison, the boundary model's drift
+///   check naming a rule book and its search comparison after it, still builds every proof and
+///   no longer checks what those check: the axiom sweep is not elaborated again on a restored
+///   build directory, and nothing else runs the searches, the harness or the drift check.
 #[test]
 fn the_lean_workflow_checks_verify_on_stacked_pull_requests_and_on_main() {
     let wf = parse_workflow("verify.yml");
@@ -4415,7 +4422,13 @@ fn the_lean_workflow_checks_verify_on_stacked_pull_requests_and_on_main() {
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    for needed in ["verify/**", ".github/workflows/verify.yml"] {
+    // fc-agent/src/snapshot_network.rs is the source the boundary model's order is compared
+    // with: a change to it has to start the job that makes the comparison.
+    for needed in [
+        "verify/**",
+        ".github/workflows/verify.yml",
+        "fc-agent/src/snapshot_network.rs",
+    ] {
         assert!(
             paths.contains(&needed),
             "verify.yml `pull_request.paths` is {paths:?}; without `{needed}` a change there \
@@ -4511,7 +4524,12 @@ fn the_lean_workflow_checks_verify_on_stacked_pull_requests_and_on_main() {
     //   when a file nothing imports is added, so the axiom sweep inside it does not see one;
     // - after the build, the sweep elaborated again whatever the build directory holds, the
     //   tests of the search's and the harness's own gates, and the small searches compared
-    //   with the result the documents quote.
+    //   with the result the documents quote;
+    // - after the build, the boundary model's drift check, naming the rule book of this tree
+    //   (without a name it passes on any order the model knows, an earlier one included), and
+    //   the boundary model's search, compared with the result its documents quote;
+    // - after the build, the resume model's search likewise, its mutants (each of which must
+    //   have a break), and its recorded runs, which must be what its generator makes today.
     let lines: Vec<&str> = script.lines().map(str::trim).collect();
     let line_of = |what: &str, wanted: &dyn Fn(&str) -> bool| -> usize {
         lines
@@ -4539,6 +4557,60 @@ fn the_lean_workflow_checks_verify_on_stacked_pull_requests_and_on_main() {
             "`{after}` runs what `lake build` makes, so it must come after it: {script:?}"
         );
     }
+    let drift = line_of(
+        "`lake exe gate-seq check ../fc-agent/src/snapshot_network.rs <rule book>`",
+        &|l| {
+            let words: Vec<&str> = l.split_whitespace().collect();
+            words.len() == 6
+                && words[..5]
+                    == [
+                        "lake",
+                        "exe",
+                        "gate-seq",
+                        "check",
+                        "../fc-agent/src/snapshot_network.rs",
+                    ]
+        },
+    );
+    let search = line_of(
+        "`LEAN_ABORT_ON_PANIC=1 lake exe gate-breaks summary | diff GateVerify/search.expected -`",
+        &|l| {
+            l == "LEAN_ABORT_ON_PANIC=1 lake exe gate-breaks summary | diff GateVerify/search.expected -"
+        },
+    );
+    let resume_search = line_of(
+        "`LEAN_ABORT_ON_PANIC=1 lake exe resume-breaks | diff ResumeVerify/search.expected -`",
+        &|l| {
+            l == "LEAN_ABORT_ON_PANIC=1 lake exe resume-breaks | diff ResumeVerify/search.expected -"
+        },
+    );
+    let resume_mutants = line_of(
+        "`LEAN_ABORT_ON_PANIC=1 lake exe resume-breaks mutants | diff ResumeVerify/mutants.expected -`",
+        &|l| {
+            l == "LEAN_ABORT_ON_PANIC=1 lake exe resume-breaks mutants | diff ResumeVerify/mutants.expected -"
+        },
+    );
+    let resume_runs = line_of(
+        "`LEAN_ABORT_ON_PANIC=1 lake exe resume-breaks traces | ./gen-resume-breaks.py | diff ResumeVerify/Breaks.lean -`",
+        &|l| {
+            l == "LEAN_ABORT_ON_PANIC=1 lake exe resume-breaks traces | ./gen-resume-breaks.py | diff ResumeVerify/Breaks.lean -"
+        },
+    );
+    let resume_mutant_runs = line_of(
+        "`LEAN_ABORT_ON_PANIC=1 lake exe resume-breaks mutants traces | ./gen-resume-breaks.py mutants | diff ResumeVerify/MutantBreaks.lean -`",
+        &|l| {
+            l == "LEAN_ABORT_ON_PANIC=1 lake exe resume-breaks mutants traces | ./gen-resume-breaks.py mutants | diff ResumeVerify/MutantBreaks.lean -"
+        },
+    );
+    assert!(
+        built < drift
+            && built < search
+            && built < resume_search
+            && built < resume_mutants
+            && built < resume_runs
+            && built < resume_mutant_runs,
+        "the drift check and the searches run the executables `lake build` makes: {script:?}"
+    );
 
     // The toolchain is the one verify/lean-toolchain pins, read from the file, and its cache
     // is keyed on that file: a toolchain bump cannot be served the old compiler.
@@ -4868,6 +4940,109 @@ fn makefile_rules(makefile: &str) -> BTreeMap<String, (Vec<String>, Vec<String>)
         current = Some(head.to_string());
     }
     rules
+}
+
+/// `make test-agent-unit` runs fc-agent's unit tests, which read no fcvm config and start no
+/// VM. Its recipe went through scripts/with-test-config.sh, which refuses to run without
+/// `./target/release/fcvm` ("BLOCKED: ./target/release/fcvm is missing"), so in a tree where
+/// fcvm had not been built the lane needed a whole release build of fcvm to run tests that
+/// never read what the wrapper makes. The lane must reach neither the wrapper nor `build`.
+#[test]
+fn the_agent_unit_lane_needs_no_fcvm_binary() {
+    let makefile = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Makefile"))
+        .expect("read Makefile");
+    let rules = makefile_rules(&makefile);
+    let mut reached = BTreeSet::new();
+    let mut todo = vec!["test-agent-unit".to_string()];
+    while let Some(target) = todo.pop() {
+        let Some((prerequisites, _)) = rules.get(&target) else {
+            continue;
+        };
+        if reached.insert(target) {
+            todo.extend(prerequisites.iter().cloned());
+        }
+    }
+    assert!(
+        reached.contains("_test-agent-unit"),
+        "test-agent-unit no longer reaches _test-agent-unit: {reached:?}"
+    );
+    for built in ["build", "setup-fcvm", "_setup-fcvm"] {
+        assert!(
+            !reached.contains(built),
+            "test-agent-unit depends on `{built}`, which builds or needs the fcvm binary"
+        );
+    }
+    let recipe = rules["_test-agent-unit"].1.join("\n");
+    assert!(
+        recipe.contains("-p fc-agent"),
+        "_test-agent-unit does not run fc-agent's tests: {recipe}"
+    );
+    for needs_fcvm in [
+        "TEST_CONFIG_WRAPPER",
+        "with-test-config",
+        "target/release/fcvm",
+    ] {
+        assert!(
+            !recipe.contains(needs_fcvm),
+            "_test-agent-unit runs through `{needs_fcvm}`, which needs ./target/release/fcvm: \
+             {recipe}"
+        );
+    }
+}
+
+/// A test's hang guard has to fire before the runner kills the test, or a wait that never
+/// ends is reported as a timeout that names nothing. The shared guard's budget
+/// (tests/common/hang_guard.rs), plus its margin for what a test does outside its waits,
+/// fits under the kill time of every slow-timeout the default and ci profiles set, their
+/// overrides included: the period times `terminate-after`. The quick profile is a
+/// developer's own choice and is not a lane.
+#[test]
+fn the_hang_guard_budget_is_under_the_runners_kill() {
+    let text =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/.config/nextest.toml"))
+            .expect("read .config/nextest.toml");
+    let config: toml::Table = text.parse().expect("parse .config/nextest.toml");
+    let kill = |at: &str, slow: &toml::Value| -> std::time::Duration {
+        let period = slow["period"]
+            .as_str()
+            .and_then(|period| period.strip_suffix('s'))
+            .and_then(|seconds| seconds.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("{at}: slow-timeout period is not whole seconds: {slow:?}"));
+        let terminate_after = slow["terminate-after"]
+            .as_integer()
+            .unwrap_or_else(|| panic!("{at}: slow-timeout has no terminate-after: {slow:?}"));
+        std::time::Duration::from_secs(period * terminate_after as u64)
+    };
+    let needed = hang_guard::BUDGET + hang_guard::MARGIN;
+    let mut checked = 0;
+    for profile in ["default", "ci"] {
+        let table = &config["profile"][profile];
+        let base = table
+            .get("slow-timeout")
+            .unwrap_or_else(|| panic!("profile.{profile} sets no slow-timeout"));
+        let mut limits = vec![(format!("profile.{profile}"), kill(profile, base))];
+        for (index, entry) in table
+            .get("overrides")
+            .and_then(|overrides| overrides.as_array())
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            if let Some(slow) = entry.get("slow-timeout") {
+                let at = format!("profile.{profile}.overrides[{index}]");
+                limits.push((at.clone(), kill(&at, slow)));
+            }
+        }
+        for (at, limit) in limits {
+            checked += 1;
+            assert!(
+                needed <= limit,
+                "{at} kills a test after {limit:?}, and the hang guard's budget and margin \
+                 need {needed:?}: a guarded wait that hangs there ends as the runner's timeout"
+            );
+        }
+    }
+    assert!(checked >= 2, "no slow-timeout was checked");
 }
 
 /// The run-only test targets (`_test-*`) that `target` reaches, through its prerequisites

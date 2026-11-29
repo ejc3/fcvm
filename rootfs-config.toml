@@ -56,11 +56,11 @@ allow_seccomp_log = false
 # scripts/publish-passt-archive.sh when the pin moves.
 [pasta]
 repo = "https://passt.top/passt"
-commit = "4e8aa70379a35ec9deb11d76513e7f6c4123b667"
-archive_sha256 = "ef88ad2c6137b52286e6fcd10311d61f2ab329e5558abe097170e9e5851da8b9"
+commit = "15980a90f9a60e6ae9a3865bb85d20a3d8379deb"
+archive_sha256 = "8a25c40ecfe7bdace74e3c4966c88846b693dce34f6bf8f09e2b607c25b20d42"
 archives = [
-    "https://github.com/ejc3/fcvm/releases/download/passt-4e8aa70379a3/passt-4e8aa70379a35ec9deb11d76513e7f6c4123b667.tar.xz",
-    "https://passt.top/passt/snapshot/passt-4e8aa70379a35ec9deb11d76513e7f6c4123b667.tar.xz",
+    "https://github.com/ejc3/fcvm/releases/download/passt-15980a90f9a6/passt-15980a90f9a60e6ae9a3865bb85d20a3d8379deb.tar.xz",
+    "https://passt.top/passt/snapshot/passt-15980a90f9a60e6ae9a3865bb85d20a3d8379deb.tar.xz",
 ]
 
 # Pinned libseccomp, linked into every Firecracker that `fcvm setup` builds.
@@ -200,7 +200,7 @@ commit = "33869d7ae194af219948aaedfe914b914ee97f38"
 
 # Cloud Hypervisor backend (#632), optional VMM selected via --hypervisor cloud-hypervisor.
 # Built on demand with `fcvm setup --cloud-hypervisor`. This is upstream's main branch at
-# `commit` (v55.0 plus 117 commits), with no patch of fcvm's own: the restore options fcvm
+# `commit` (v55.0 plus 189 commits), with no patch of fcvm's own: the restore options fcvm
 # passes are upstream's (memory_restore_mode=copyonwrite since v54.0, and
 # clock_restore_mode=preserve, which is on main and in no release yet).
 # `commit` is required. The binary's name is a hash of the repo, the commit, the
@@ -209,7 +209,7 @@ commit = "33869d7ae194af219948aaedfe914b914ee97f38"
 # it, so moving this pin means every Cloud Hypervisor snapshot is created again.
 [cloud_hypervisor]
 repo = "cloud-hypervisor/cloud-hypervisor"
-commit = "4969a51a3d3fcb08685a022cc3efa205b7a44ed7"
+commit = "65e8301c5c79577b5de49cac640194e954e718ff"
 
 # Published builds of the pinned VMMs above (src/setup/vmm_artifacts.rs). vmm.yml builds each
 # Firecracker pin of a published kernel profile and the Cloud Hypervisor pin from source, per
@@ -483,10 +483,10 @@ remove_dirs = [
 # deployable-profile rule above.
 [kernel_profiles.default.arm64]
 description = "Default fcvm guest kernel"
-kernel_version = "7.3.3"
+kernel_version = "7.3.6"
 kernel_repo = "ejc3/fcvm"
 kernel_sha = "ca1837829fd0"
-kernel_artifact_sha256 = "28115c483723c3f8a7e3cc86958084cfd121223f6ea7beb09716154d868b8aab"
+kernel_artifact_sha256 = "7c9717869a6cfef65d7af4f3bcff2e6dd31bc74118d2f96d604776331e165dd8"
 build_inputs = [
     "kernel/default-arm64.build.toml",
     "kernel/default.conf",
@@ -531,7 +531,7 @@ base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecra
 # profile yet, so setup builds the kernel locally (--build-kernels).
 [kernel_profiles.gpu.arm64]
 description = "GPU passthrough guest kernel (PCI, MSI-X, NVIDIA proprietary kernel modules)"
-kernel_version = "7.3.3"
+kernel_version = "7.3.6"
 kernel_repo = "ejc3/fcvm"
 # No release is published; `fcvm setup --build-kernels` builds it.
 published = false
@@ -585,7 +585,7 @@ cuda_checkpoint_sha256 = "4636b2615135b87e5ff524d2e80ecc0d4a4e599f1e61fab0737474
 
 [kernel_profiles.gpu.amd64]
 description = "GPU passthrough guest kernel (PCI, MSI-X, NVIDIA proprietary kernel modules) (x86_64)"
-kernel_version = "7.3.3"
+kernel_version = "7.3.6"
 kernel_repo = "ejc3/fcvm"
 # No release is published; `fcvm setup --build-kernels` builds it.
 published = false
@@ -633,7 +633,7 @@ cuda_checkpoint_sha256 = "707fa7f54136824d6c1d6dd724b9b1717610f831033c00d06da474
 description = "GPU passthrough guest kernel with KVM for an Android Emulator (x86_64)"
 # The guest runs KVM itself: its snapshots restore only under the host kernel that took them.
 guest_kvm = true
-kernel_version = "7.3.3"
+kernel_version = "7.3.6"
 kernel_repo = "ejc3/fcvm"
 # No release is published; `fcvm setup --build-kernels` builds it.
 published = false
@@ -672,10 +672,10 @@ cuda_checkpoint_sha256 = "707fa7f54136824d6c1d6dd724b9b1717610f831033c00d06da474
 description = "Nested virtualization support for running VMs inside VMs"
 # The guest runs KVM itself: its snapshots restore only under the host kernel that took them.
 guest_kvm = true
-kernel_version = "7.3.3"
+kernel_version = "7.3.6"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "bb3a9cf0f7cc"
-kernel_artifact_sha256 = "6a0a3e0cbe7623593fbc62c3c51ba82ab72761c91a873b180a86652627201a1f"
+kernel_sha = "e0fef7e83c89"
+kernel_artifact_sha256 = "14dffc178d047d5e183963e0838756e92652c781a6af624c2db19335407e0a6c"
 
 # Build configuration - these files determine when kernel needs rebuilding
 # SHA is computed from contents of all files matching these patterns
@@ -696,6 +696,10 @@ base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecra
 # The [firecracker] build with --enable-nv2: the guest gets a virtual EL2
 # (KVM_ARM_VCPU_HAS_EL2, VHE), boots at EL2h with PSCI over SMC, and the vsock
 # handlers execute DSB SY before they read a queue.
+# The build also lists the EL2 virtual timer's interrupt (PPI 12) in the device tree of a
+# guest started with --enable-nv2. Without it a guest kernel at EL2 keeps time on the EL2
+# physical timer and the physical counter while its vDSO reads the virtual counter (#2246,
+# .claude/CLAUDE.md "The value is 1, and 2 is a different feature").
 firecracker_args = "--enable-nv2"
 
 # Boot args for nested KVM
@@ -711,7 +715,7 @@ fuse_readers = 64
 # The host must not be older than the L1 guest kernel: an L1 newer than its L0
 # wedges L2 (#659). kernel/patches-arm64-host links the patches it shares with the
 # nested guest from kernel/patches-arm64 and holds the host-only KVM patches.
-kernel_version = "7.3.3"
+kernel_version = "7.3.6"
 patches_dir = "kernel/patches-arm64-host"
 # Kconfig lines set on top of the running kernel's config and checked after olddefconfig:
 # no wireless extensions (#2034).
@@ -760,7 +764,7 @@ base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecra
 # Uses the running kernel's config (/boot/config-$(uname -r)) as base,
 # then applies FUSE remap_file_range patch for reflink support in nested VMs
 [kernel_profiles.nested.amd64.host_kernel]
-kernel_version = "7.3.3"
+kernel_version = "7.3.6"
 patches_dir = "kernel/patches-x86-host"
 # Kconfig lines set on top of the running kernel's config and checked after olddefconfig:
 # ENA built in, so cloud-init finds the NIC at boot (ejc3/aws#823).
@@ -779,10 +783,10 @@ build_inputs = [
 [kernel_profiles.btrfs.arm64]
 rootfs_type = "btrfs"
 description = "Kernel with FUSE and btrfs support for efficient container storage"
-kernel_version = "7.3.3"
+kernel_version = "7.3.6"
 kernel_repo = "ejc3/fcvm"
 kernel_sha = "b1dd099392e5"
-kernel_artifact_sha256 = "464accf3e4d36668921442202fbd58f474349ff9df083aba90a2933966a86385"
+kernel_artifact_sha256 = "8cf69028f37a76a7a88e938467b63b3eed8ea92fd8358b5c4369aa5fdc46659e"
 
 # The patches are build inputs: the build applies them, so the tag has to
 # change when one of them does.
@@ -805,10 +809,10 @@ base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecra
 [kernel_profiles.btrfs.amd64]
 rootfs_type = "btrfs"
 description = "Kernel with FUSE and btrfs support for efficient container storage (x86_64)"
-kernel_version = "7.3.3"
+kernel_version = "7.3.6"
 kernel_repo = "ejc3/fcvm"
 kernel_sha = "e710148cf2c4"
-kernel_artifact_sha256 = "6ead06a21e9329bed557b15fb4d234ba48bee8f66083c891b59f114be0f04d5c"
+kernel_artifact_sha256 = "e9eca8e442ea2f8ef1ebdc34d0e76f8565306140b805c65408cd0c9b63233a96"
 
 # The patches are build inputs: the build applies them, so the tag has to
 # change when one of them does.

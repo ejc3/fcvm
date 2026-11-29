@@ -97,6 +97,35 @@ pub const VSOCK_BOOTPLAN_PORT: u32 = 4995;
 /// Must match `fc-agent::vsock::RESTORE_COMPLETE_PORT`.
 pub const VSOCK_RESTORE_COMPLETE_PORT: u32 = 4994;
 
+/// Vsock port the guest agent listens on for the host's nudge after a Cloud Hypervisor
+/// restore. Its vsock device raises no transport reset, so a connection to this port is
+/// the event that tells the agent to read its restore document (#2191). Must match
+/// `fc-agent::vsock::RESTORE_NUDGE_PORT`.
+pub const VSOCK_RESTORE_NUDGE_PORT: u32 = 4993;
+
+/// Connect to the restored guest's nudge port through the VMM's vsock socket and close
+/// again. The guest listener is a kernel socket that the snapshot carries, so the connect
+/// is answered as soon as the guest runs. An error is not fatal: the agent polls as a
+/// backstop, and a restore the nudge did not reach is acknowledged late, not wrongly.
+pub(crate) fn nudge_restored_guest(vsock_socket: &Path) -> Result<()> {
+    use std::io::{Read, Write};
+    let mut stream = std::os::unix::net::UnixStream::connect(vsock_socket)
+        .with_context(|| format!("connecting to {}", vsock_socket.display()))?;
+    let timeout = Some(std::time::Duration::from_secs(1));
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)?;
+    stream.write_all(format!("CONNECT {VSOCK_RESTORE_NUDGE_PORT}\n").as_bytes())?;
+    let mut answer = [0u8; 32];
+    let n = stream.read(&mut answer)?;
+    let answer = String::from_utf8_lossy(&answer[..n]);
+    anyhow::ensure!(
+        answer.starts_with("OK "),
+        "the guest refused the restore nudge: {}",
+        answer.trim()
+    );
+    Ok(())
+}
+
 /// Minimum required Firecracker version. 1.14.0 is the first whose balloon has
 /// free page reporting: its `PUT /balloon` takes the switch, and its
 /// `GET /vm/config` reply says whether a device has it, which every snapshot and
@@ -1733,7 +1762,7 @@ pub(crate) fn find_firecracker_with_version(
     Ok((firecracker_bin, version))
 }
 
-/// What `<cloud-hypervisor> --version` prints, trimmed (`cloud-hypervisor v55.0-117-g4969a51a3d3f`).
+/// What `<cloud-hypervisor> --version` prints, trimmed (`cloud-hypervisor v55.0-189-g65e8301c5c79`).
 /// Cached per binary identity, and only when the probe succeeds, so a binary that cannot
 /// run here keeps failing.
 pub(crate) fn cloud_hypervisor_version(bin: &std::path::Path) -> Option<String> {
@@ -5259,6 +5288,25 @@ pub async fn restore_from_snapshot_ch(
             .resume()
             .await
             .context("resuming Cloud Hypervisor after restore")?;
+        // Cloud Hypervisor raises no vsock transport reset on a restore, so the agent
+        // learns of it from this connection instead of its poll (#2191). The restore
+        // document is already on the host's boot-plan listener.
+        match vm_state.config.vsock_socket_path.clone() {
+            Some(vsock_socket) => {
+                let nudged =
+                    tokio::task::spawn_blocking(move || nudge_restored_guest(&vsock_socket)).await;
+                match nudged {
+                    Ok(Ok(())) => debug!(vm_id = %vm_id, "nudged the restored guest"),
+                    Ok(Err(error)) => warn!(
+                        vm_id = %vm_id,
+                        error = %format!("{error:#}"),
+                        "the restore nudge failed; the agent's backstop poll finds the restore"
+                    ),
+                    Err(error) => warn!(vm_id = %vm_id, %error, "the restore nudge task failed"),
+                }
+            }
+            None => warn!(vm_id = %vm_id, "no vsock socket recorded; the restore is not nudged"),
+        }
         // The resume is answered once the restore has finished, so the mapping is there now
         // if it ever will be.
         ensure_ch_mapped_the_memory_file(vm_pid, memory_ino, &clone_ch_dir.join(CH_MEMORY_FILE))?;
@@ -5379,8 +5427,8 @@ async fn reflink_disks_to_snapshot(
     let disk_dir = crate::storage::snapshot::snapshot_disk_dir(temp_snapshot_dir);
     let runtime_disks = runtime_disks_of(disk_path, &snapshot_config.vm_id);
     // `commit_free` (--memory-dir): disks with few extents are reflinked into an ordinary
-    // directory, which commits no transaction, and a clone of the snapshot reflinks them
-    // again (REFLINK_MAX_EXTENTS) rather than snapshotting a subvolume.
+    // directory, which commits no transaction (REFLINK_MAX_EXTENTS), and a clone of the
+    // snapshot reflinks them again, since an ordinary directory cannot be snapshotted.
     let reflink_into_dir = commit_free && {
         let mut files = vec![disk_path.to_path_buf()];
         files.extend(
@@ -6679,7 +6727,7 @@ pub async fn create_disk_only_snapshot_core(
 /// (VM mid-teardown) is expected, and a failed bump must not fail the
 /// snapshot — it only degrades orphan detection for currently-blocked execs
 /// back to the pre-epoch behavior.
-async fn record_vsock_reset_for_snapshot(vm_id: &str, snapshot_name: &str) {
+pub(crate) async fn record_vsock_reset_for_snapshot(vm_id: &str, snapshot_name: &str) {
     let state_manager = crate::state::StateManager::new(paths::state_dir());
     match state_manager.bump_vsock_epoch(vm_id).await {
         Ok(Some(epoch)) => {
@@ -7020,7 +7068,7 @@ fn reopen_try_of(vm_id: &str, output: crate::commands::exec::ExecOutput) -> Reop
 /// the VM test the new agent was up about a second after the kill and the first ask
 /// landed. The bound also covers a stop that waits systemd's 90 s stop timeout for a
 /// frozen container that ignores SIGTERM, which was read from systemd and not observed.
-const SOURCE_REOPEN_BOUND: std::time::Duration = std::time::Duration::from_secs(150);
+pub(crate) const SOURCE_REOPEN_BOUND: std::time::Duration = std::time::Duration::from_secs(150);
 /// The wait between two tries, and the least a try is worth starting for.
 const SOURCE_REOPEN_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
 const SOURCE_REOPEN_LEAST_TRY: std::time::Duration = std::time::Duration::from_secs(5);
@@ -7086,7 +7134,7 @@ enum ReopenTry {
 /// second try writes the record and clears it, and leaves the state as it found it.
 ///
 /// `Ok(true)`: open, and the agent that served the prepare died before the resume.
-async fn reopen_source_network(
+pub(crate) async fn reopen_source_network(
     vsock_socket: &Path,
     vm_id: &str,
     pause_preceded: bool,
@@ -7667,6 +7715,7 @@ pub async fn create_snapshot_core(
     extra_files: SnapshotExtraFiles<'_>,
     source_disposition: SnapshotSourceDisposition,
     memory_dir: Option<&Path>,
+    vm_lock: &std::fs::File,
 ) -> Result<PublishedMemoryFile> {
     use crate::firecracker::api::{SnapshotCreate, VmState as ApiVmState};
 
@@ -7680,6 +7729,32 @@ pub async fn create_snapshot_core(
         .acquire()
         .await
         .map_err(|e| anyhow::anyhow!("snapshot semaphore closed: {}", e))?;
+
+    // Pause timeout: should be fast (just pauses vCPU threads). 30s is generous.
+    // Snapshot timeout: scales with memory size for large VMs.
+    // 64GB at ~500MB/s ≈ 128s for full, but with dirty page tracking overhead can be 2-3x.
+    // Formula: max(300, mem_gib * 10) seconds: 300s minimum, 64GB=640s, 128GB=1280s.
+    let mem_gib = snapshot_config.metadata.memory_mib / 1024;
+    let snapshot_timeout_secs = std::cmp::max(300, (mem_gib as u64) * 10);
+
+    // A source that keeps running gets a guard before anything changes it: a process that
+    // undoes the prepare and the pause if this create stops without reopening the source,
+    // SIGKILL included (#1936, `snapshot_guard`). It holds what it needs from the fork, so
+    // nothing waits for it to start; the stand-down after the reopen checks that it did.
+    let mut source_guard = match source_disposition {
+        SnapshotSourceDisposition::Resume => Some(super::snapshot_guard::SourceGuard::spawn(
+            &super::snapshot_guard::GuardTarget {
+                hypervisor: crate::cli::Hypervisor::Firecracker,
+                api_socket: client.socket_path(),
+                vsock_socket: Some(vsock_socket_path),
+                vm_id: &snapshot_config.vm_id,
+                snapshot: &snapshot_config.name,
+                resume_timeout: std::time::Duration::from_secs(snapshot_timeout_secs),
+            },
+            vm_lock,
+        )?),
+        SnapshotSourceDisposition::LeavePaused => None,
+    };
 
     // Derive directories from snapshot config (memory_path's parent is the snapshot dir)
     let snapshot_dir = snapshot_config
@@ -7891,12 +7966,6 @@ pub async fn create_snapshot_core(
         }
     }
 
-    // Pause timeout: should be fast (just pauses vCPU threads). 30s is generous.
-    // Snapshot timeout: scales with memory size for large VMs.
-    // 64GB at ~500MB/s ≈ 128s for full, but with dirty page tracking overhead can be 2-3x.
-    // Formula: max(300, mem_gib * 10) seconds — 300s minimum, 64GB=640s, 128GB=1280s.
-    let mem_gib = snapshot_config.metadata.memory_mib / 1024;
-    let snapshot_timeout_secs = std::cmp::max(300, (mem_gib as u64) * 10);
     let pause_client = client.with_timeout(std::time::Duration::from_secs(30));
     let snapshot_client =
         client.with_timeout(std::time::Duration::from_secs(snapshot_timeout_secs));
@@ -7919,6 +7988,12 @@ pub async fn create_snapshot_core(
     // failpoint: widen the window before preparation — never sleep after the
     // gate closes and before the pause.
     failpoint::hit_async("snapshot.pre_pause").await;
+    if let Some(guard) = source_guard.as_mut() {
+        if let Err(error) = guard.arm().await {
+            let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+            return Err(error);
+        }
+    }
     info!(snapshot = %snapshot_config.name, "preparing guest network and pausing VM for snapshot");
     let boundary_started = std::time::Instant::now();
     let mut boundary = SnapshotBoundaryTimes::default();
@@ -7930,11 +8005,11 @@ pub async fn create_snapshot_core(
     .await
     {
         // The exec transport can lose the reply after fc-agent has already
-        // closed the gate and brought eth0 down.  Recovery is safe to issue
-        // after every invoked prepare: the guest serializes both commands on
-        // one flock, so this blocks behind an in-flight prepare and then
-        // reopens the exact transaction it completed.  No hypervisor pause was
-        // invoked yet.
+        // closed the gate. Recovery is safe to issue after every invoked
+        // prepare: the guest runs both commands under one flock with this
+        // create's token, so this reopen either follows the prepare or makes a
+        // prepare that has not taken the lock yet refuse. No hypervisor pause
+        // was invoked yet.
         let operation_error =
             error.context("preparing guest network boundary for Firecracker snapshot");
         let guest_network_resume_result = reopen_source_after_failed_prepare(
@@ -7944,6 +8019,9 @@ pub async fn create_snapshot_core(
         )
         .await
         .context("reopening guest network after Firecracker preparation failure");
+        if let Some(guard) = source_guard.take() {
+            let _ = guard.disarm().await;
+        }
         let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
         return combine_snapshot_boundary_results(
             Err(operation_error),
@@ -7952,6 +8030,24 @@ pub async fn create_snapshot_core(
         );
     }
     boundary.prepare_ms = boundary.lap(boundary_started);
+    // A guard that cannot be told about the pause cannot undo it: fail closed, before the
+    // pause, reopening the guest as after a failed prepare.
+    if let Some(guard) = source_guard.as_mut() {
+        if let Err(error) = guard.mark(super::snapshot_guard::PAUSE).await {
+            drop(source_guard.take());
+            let guest_network_resume_result =
+                reopen_source_network(vsock_socket_path, &snapshot_config.vm_id, false)
+                    .await
+                    .map(|_agent_restarted| ())
+                    .context("reopening guest network after the snapshot source guard was lost");
+            let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+            return combine_snapshot_boundary_results(
+                Err(error.context("the snapshot source guard is gone; not pausing the VM")),
+                Ok(()),
+                guest_network_resume_result,
+            );
+        }
+    }
     let pause_result = pause_client
         .patch_vm_state(ApiVmState {
             state: "Paused".to_string(),
@@ -7979,6 +8075,9 @@ pub async fn create_snapshot_core(
             resume_paused_source(vsock_socket_path, &snapshot_config.vm_id)
                 .await
                 .context("reopening guest network after Firecracker pause failure");
+        if let Some(guard) = source_guard.take() {
+            let _ = guard.disarm().await;
+        }
         let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
         return combine_snapshot_boundary_results(
             Err(pause_error),
@@ -8187,11 +8286,17 @@ pub async fn create_snapshot_core(
         error!(snapshot = %snapshot_config.name, error = %e,
             "CRITICAL: failed to reopen guest network after snapshot!");
     }
+    // A create whose guard never started was not guarded, and fails.
+    let guard_result = match source_guard.take() {
+        Some(guard) => guard.disarm().await,
+        None => Ok(()),
+    };
 
     let (operation_result, extra_files_reader) = match extra_files_result {
         Ok(reader) => (snapshot_result.and(disk_copy_result), reader),
         Err(error) => (snapshot_result.and(disk_copy_result).and(Err(error)), None),
     };
+    let operation_result = operation_result.and(guard_result);
     if let Err(error) = combine_snapshot_boundary_results(
         operation_result,
         hypervisor_resume_result,
@@ -8500,6 +8605,27 @@ impl<'a> ChSnapshotGuest<'a> {
         }
     }
 
+    /// Reopen the boundary after a prepare that succeeded and a guard that was lost before
+    /// the pause: no pause preceded it, so the guest's clock is left alone.
+    async fn reopen_after_lost_guard(&self, vm_id: &str) -> Result<()> {
+        match self {
+            ChSnapshotGuest::FcAgent { vsock_socket_path } => {
+                reopen_source_network(vsock_socket_path, vm_id, false)
+                    .await
+                    .map(|_agent_restarted| ())
+            }
+            ChSnapshotGuest::Raw => Ok(()),
+        }
+    }
+
+    /// The exec vsock socket of a guest that runs fc-agent.
+    fn vsock_socket(&self) -> Option<&'a Path> {
+        match self {
+            ChSnapshotGuest::FcAgent { vsock_socket_path } => Some(vsock_socket_path),
+            ChSnapshotGuest::Raw => None,
+        }
+    }
+
     /// Record the vsock reset the pause caused, before the VM resumes.
     async fn record_pause(&self, vm_id: &str, snapshot_name: &str) {
         match self {
@@ -8536,6 +8662,7 @@ pub async fn create_snapshot_ch(
     guest: ChSnapshotGuest<'_>,
     extra_files: SnapshotExtraFiles<'_>,
     source_disposition: SnapshotSourceDisposition,
+    vm_lock: &std::fs::File,
 ) -> Result<()> {
     // First, as in `create_snapshot_core`: a source an earlier create left gated.
     guest.refuse_if_left_gated(&snapshot_config.vm_id).await?;
@@ -8549,6 +8676,29 @@ pub async fn create_snapshot_ch(
         .acquire()
         .await
         .map_err(|e| anyhow::anyhow!("snapshot semaphore closed: {}", e))?;
+
+    // Dumping all of guest RAM can take well over the default 30s API timeout for large
+    // `--mem` VMs or slow disks, so scale it like the Firecracker path: max(300s, mem_gib*10).
+    let mem_gib = snapshot_config.metadata.memory_mib / 1024;
+    let snapshot_timeout =
+        std::time::Duration::from_secs(std::cmp::max(300, (mem_gib as u64) * 10));
+
+    // As on Firecracker: a source that keeps running is guarded before anything changes it
+    // (#1936, `snapshot_guard`).
+    let mut source_guard = match source_disposition {
+        SnapshotSourceDisposition::Resume => Some(super::snapshot_guard::SourceGuard::spawn(
+            &super::snapshot_guard::GuardTarget {
+                hypervisor: crate::cli::Hypervisor::CloudHypervisor,
+                api_socket: client.socket_path(),
+                vsock_socket: guest.vsock_socket(),
+                vm_id: &snapshot_config.vm_id,
+                snapshot: &snapshot_config.name,
+                resume_timeout: snapshot_timeout,
+            },
+            vm_lock,
+        )?),
+        SnapshotSourceDisposition::LeavePaused => None,
+    };
 
     // Owned so no borrow of `snapshot_config` is held across the later config write.
     let snapshot_dir = snapshot_config
@@ -8600,24 +8750,49 @@ pub async fn create_snapshot_ch(
 
     // As on Firecracker, no fallible or blocking work may separate successful
     // guest preparation from the pause that captures its manifest.
+    if let Some(guard) = source_guard.as_mut() {
+        if let Err(error) = guard.arm().await {
+            let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+            return Err(error);
+        }
+    }
     info!(snapshot = %snapshot_config.name, "preparing guest network and pausing Cloud Hypervisor VM for snapshot");
     if let Err(error) = guest.prepare(&snapshot_config.vm_id).await {
         // A failed exec response does not prove that preparation did not run.
-        // Guest-side flock serialization makes an unconditional resume the
-        // exact recovery operation even if the prepare command is still
-        // finishing when this second exec arrives.
+        // The guest's flock and this create's token make an unconditional
+        // resume the exact recovery operation: it waits for a prepare that
+        // holds the lock, and a prepare that comes after it refuses.
         let operation_error =
             error.context("preparing guest network boundary for Cloud Hypervisor snapshot");
         let guest_network_resume_result = guest
             .reopen_after_failed_prepare(&snapshot_config.vm_id, &operation_error)
             .await
             .context("reopening guest network after Cloud Hypervisor preparation failure");
+        if let Some(guard) = source_guard.take() {
+            let _ = guard.disarm().await;
+        }
         let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
         return combine_snapshot_boundary_results(
             Err(operation_error),
             Ok(()),
             guest_network_resume_result,
         );
+    }
+    // As on Firecracker: a guard that cannot be told about the pause fails the create first.
+    if let Some(guard) = source_guard.as_mut() {
+        if let Err(error) = guard.mark(super::snapshot_guard::PAUSE).await {
+            drop(source_guard.take());
+            let guest_network_resume_result = guest
+                .reopen_after_lost_guard(&snapshot_config.vm_id)
+                .await
+                .context("reopening guest network after the snapshot source guard was lost");
+            let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+            return combine_snapshot_boundary_results(
+                Err(error.context("the snapshot source guard is gone; not pausing the VM")),
+                Ok(()),
+                guest_network_resume_result,
+            );
+        }
     }
     let pause_result = client
         .pause_vm()
@@ -8642,6 +8817,9 @@ pub async fn create_snapshot_ch(
             .resume(&snapshot_config.vm_id)
             .await
             .context("reopening guest network after Cloud Hypervisor pause failure");
+        if let Some(guard) = source_guard.take() {
+            let _ = guard.disarm().await;
+        }
         let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
         return combine_snapshot_boundary_results(
             Err(pause_error),
@@ -8651,12 +8829,7 @@ pub async fn create_snapshot_ch(
     }
 
     // VM is paused — we MUST resume it before returning, regardless of outcome.
-    // Dumping all of guest RAM can take well over the default 30s API timeout for large
-    // `--mem` VMs or slow disks, so scale it like the Firecracker path: max(300s, mem_gib*10).
     let dest_url = format!("file://{}", ch_dir.display());
-    let mem_gib = snapshot_config.metadata.memory_mib / 1024;
-    let snapshot_timeout =
-        std::time::Duration::from_secs(std::cmp::max(300, (mem_gib as u64) * 10));
     let snapshot_result = client
         .with_timeout(snapshot_timeout)
         .snapshot_vm(&dest_url)
@@ -8685,6 +8858,8 @@ pub async fn create_snapshot_ch(
         .record_pause(&snapshot_config.vm_id, &snapshot_config.name)
         .await;
 
+    // failpoint: hold after the save (VM still paused) and before the resume, as on Firecracker.
+    failpoint::hit_async("snapshot.post_save_pre_resume").await;
     // Resume a normal source even if the snapshot or disk copy failed. A `--stop` source
     // never runs again: its fcvm is stopped next, so it stays paused and its guest gate shut.
     let hypervisor_resume_result = match source_disposition {
@@ -8710,11 +8885,17 @@ pub async fn create_snapshot_ch(
         error!(snapshot = %snapshot_config.name, error = %e,
             "CRITICAL: failed to reopen guest network after Cloud Hypervisor snapshot!");
     }
+    // A create whose guard never started was not guarded, and fails.
+    let guard_result = match source_guard.take() {
+        Some(guard) => guard.disarm().await,
+        None => Ok(()),
+    };
 
     let (operation_result, extra_files_reader) = match extra_files_result {
         Ok(reader) => (snapshot_result.and(disk_copy_result), reader),
         Err(error) => (snapshot_result.and(disk_copy_result).and(Err(error)), None),
     };
+    let operation_result = operation_result.and(guard_result);
     if let Err(error) = combine_snapshot_boundary_results(
         operation_result,
         hypervisor_resume_result,
@@ -11739,10 +11920,56 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             body,
             &[
                 ".resume()",
+                "nudge_restored_guest(&vsock_socket)",
                 "ensure_ch_mapped_the_memory_file(",
                 "save_vm_state_with_network(",
             ],
         );
+    }
+
+    /// The nudge is a vsock CONNECT to the guest's nudge port through the VMM's socket, and a
+    /// refusal is an error the restore logs and survives.
+    #[test]
+    fn the_restore_nudge_connects_to_the_guests_nudge_port() {
+        use std::io::{Read, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("vsock.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            for answer in [&b"OK 1073741824\n"[..], &b"NO\n"[..]] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 64];
+                let n = stream.read(&mut buf).unwrap();
+                asked.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                stream.write_all(answer).unwrap();
+            }
+            asked
+        });
+        nudge_restored_guest(&socket).unwrap();
+        assert!(nudge_restored_guest(&socket).is_err());
+        assert_eq!(
+            server.join().unwrap(),
+            vec![format!("CONNECT {VSOCK_RESTORE_NUDGE_PORT}\n"); 2]
+        );
+    }
+
+    /// The two ends of the nudge name one port, and it is none of the others.
+    #[test]
+    fn the_restore_nudge_port_matches_the_guest_agents() {
+        let agent = include_str!("../../fc-agent/src/vsock.rs");
+        assert!(agent.contains(&format!(
+            "pub const RESTORE_NUDGE_PORT: u32 = {VSOCK_RESTORE_NUDGE_PORT};"
+        )));
+        for other in [
+            VSOCK_STATUS_PORT,
+            VSOCK_OUTPUT_PORT,
+            VSOCK_TTY_PORT,
+            VSOCK_BOOTPLAN_PORT,
+            VSOCK_RESTORE_COMPLETE_PORT,
+        ] {
+            assert_ne!(other, VSOCK_RESTORE_NUDGE_PORT);
+        }
     }
 
     /// `snapshot create --memory-dir`, in create_snapshot_core's order: the directory is made
@@ -12545,6 +12772,112 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         // runs `resume_args` both ways.
         let args = body_of(source, "async fn resume_args(");
         assert!(args.contains("if pause_preceded {\n        let host_time = crate::utils::host_clock_now().as_nanos().to_string();"));
+    }
+
+    /// A create whose source keeps running holds a source guard from before its first
+    /// change until after its own reopen, on both backends, and hands the guard the per-VM
+    /// snapshot lock (#1936, `snapshot_guard`). The guard is armed before the prepare, told
+    /// before the pause, and stood down only after the reopen on each of the three paths
+    /// that reopen (failed prepare, failed pause, after the save), so a create killed
+    /// anywhere between the first and the last is undone by the guard. A guard that cannot
+    /// be told of the pause reopens the guest and returns before the pause. No fake VMM can
+    /// drive these functions; `test_lifecycle_interleave_killed_snapshot_create_resumes_its_source`
+    /// kills one.
+    #[test]
+    fn a_source_that_keeps_running_is_guarded_from_its_prepare_to_its_reopen() {
+        let source = include_str!("common.rs");
+        for (name, prepare, pause, lost_guard_reopen, reopens) in [
+            (
+                "create_snapshot_core",
+                "\"--prepare-snapshot-network\"",
+                "state: \"Paused\".to_string()",
+                "reopen_source_network(vsock_socket_path, &snapshot_config.vm_id, false)",
+                [
+                    "reopen_source_after_failed_prepare(",
+                    "resume_paused_source(",
+                    "resume_paused_source(",
+                ],
+            ),
+            (
+                "create_snapshot_ch",
+                "guest.prepare(",
+                ".pause_vm()",
+                ".reopen_after_lost_guard(",
+                [
+                    ".reopen_after_failed_prepare(",
+                    ".resume(&snapshot_config.vm_id)",
+                    ".resume(&snapshot_config.vm_id)",
+                ],
+            ),
+        ] {
+            let body = body_of(source, &format!("pub async fn {name}("));
+            assert_in_order(
+                name,
+                body,
+                &[
+                    "SnapshotSourceDisposition::Resume => Some(super::snapshot_guard::SourceGuard::spawn(",
+                    "SnapshotSourceDisposition::LeavePaused => None,",
+                    "guard.arm().await",
+                    prepare,
+                    "guard.mark(super::snapshot_guard::PAUSE)",
+                    pause,
+                ],
+            );
+            let spawn = &body[body.find("SourceGuard::spawn(").unwrap()..];
+            let spawn = &spawn[..spawn.find("LeavePaused => None").unwrap()];
+            assert!(
+                spawn.contains("vm_lock,"),
+                "{name} hands the guard its lock"
+            );
+            assert_eq!(body.matches("guard.disarm().await").count(), 3, "{name}");
+            // A failed PAUSE mark reopens the guest and returns before the pause.
+            let marked = body
+                .find("guard.mark(super::snapshot_guard::PAUSE)")
+                .unwrap();
+            let between = &body[marked..body.find(pause).unwrap()];
+            assert!(
+                between.contains(lost_guard_reopen)
+                    && between.contains("return combine_snapshot_boundary_results("),
+                "{name} pauses the VM after its guard could not be told about the pause"
+            );
+            let mut from = 0;
+            for reopen in reopens {
+                let at = from
+                    + body[from..]
+                        .find(reopen)
+                        .unwrap_or_else(|| panic!("{name}: no {reopen} after offset {from}"));
+                let disarm = at + body[at..].find("guard.disarm().await").unwrap();
+                let result = at
+                    + body[at..]
+                        .find("combine_snapshot_boundary_results(")
+                        .unwrap();
+                assert!(
+                    disarm < result,
+                    "{name}: the guard stands down after {reopen} only once the path has returned"
+                );
+                from = disarm;
+            }
+        }
+        // The guard's undo is the create's own reopen, the one that records the gate on the
+        // VM's state and reads the boundary's token from it.
+        let guard = include_str!("snapshot_guard.rs");
+        assert!(guard.contains(
+            "super::common::reopen_source_network(vsock, vm_id, phase == Phase::Paused)"
+        ));
+        for (file, caller) in [
+            (include_str!("snapshot.rs"), "async fn cmd_snapshot_create("),
+            (
+                include_str!("podman/snapshot.rs"),
+                "async fn create_podman_snapshot(",
+            ),
+        ] {
+            let body = body_of(file, caller);
+            assert_eq!(
+                body.matches("&_vm_lock,").count(),
+                2,
+                "{caller} hands both creators the per-VM snapshot lock it holds"
+            );
+        }
     }
 
     /// A memory snapshot's balloon record is read from the VMM inside
