@@ -10,16 +10,16 @@
 //!
 //! What a start costs is a lookup: [`ensure`] looks the bucket up and does nothing else when
 //! it exists, and [`open`] opens it `O_PATH`, which does not call the filesystem's open
-//! (opening a directory on btrfs takes its inode lock). The first start of a store that finds
-//! its bucket missing takes an exclusive flock on the parent, looks again, and makes every
-//! missing bucket: each under a name of its own, given the parent's owner and permission
-//! bits, then renamed into place without replacing one another process made first
+//! (opening a directory on btrfs takes its inode lock). A start that finds its bucket missing
+//! makes that bucket and no other: under a name of its own, given the parent's owner and
+//! permission bits, then renamed into place without replacing one another process made first
 //! (RENAME_NOREPLACE). So no start finds a bucket it cannot use (root and a user share a data
-//! directory), and correctness does not rest on the flock, which does not cross a FUSE map in
-//! a nested guest: there it costs duplicate work, never a wrong bucket.
+//! directory), and nothing rests on a lock, which does not cross a FUSE map in a nested
+//! guest. A launch never pays for buckets it does not use: on a data directory of its own
+//! over FUSE (each nested guest has one) making all 256 took 0.3 s at one layer and 2.9 s at
+//! two, and a store holds at most 256 buckets over its life whatever it is asked for.
 //!
-//! The flock and every other call that needs an open file are on a descriptor opened for
-//! reading, never on an `O_PATH` one (flock and fsync fail on those with EBADF).
+//! The readers of a bucket family ([`names`], [`open`]) skip a bucket that is not there.
 //!
 //! Callers: the VMs' runtime directories (`vm-disks/<b>/<vm_id>`, `crate::paths`) and the
 //! owner records of host resources and their locks (`reclaim/<euid>/<b>/<id>.*`,
@@ -29,7 +29,6 @@ use anyhow::{Context, Result};
 use nix::fcntl::{AtFlags, OFlag};
 use nix::sys::stat::Mode;
 use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 /// How many buckets a store directory is split into.
@@ -65,42 +64,22 @@ fn exists(parent: &impl AsFd, name: &str) -> nix::Result<bool> {
 }
 
 /// Make sure the directory `parent` (open, `O_PATH` or not, at `parent_path`) holds the
-/// bucket `bucket`. Returns how many buckets this call made: 0 when it exists, which costs
-/// one lookup, and all the missing ones otherwise ([`self`]).
+/// bucket `bucket`, and no other. Returns how many buckets this call made: 0 when it exists,
+/// which costs one lookup, and 1 when this call put it there.
+///
+/// No lock is taken: the bucket is made under a name of its own and renamed into place with
+/// RENAME_NOREPLACE, so of any number of starts that find it missing one rename wins and the
+/// others find it there (EEXIST) and remove their staged directory. That holds through a FUSE
+/// map in a nested guest, where a flock would be granted locally and exclude nothing.
 pub fn ensure_at(parent: &impl AsFd, parent_path: &Path, bucket: &str) -> Result<usize> {
     if exists(parent, bucket).with_context(|| at(parent_path, bucket))? {
         return Ok(0);
     }
-    // A descriptor that can be locked: the one given may be O_PATH.
-    let lockable: OwnedFd = nix::fcntl::openat(
-        parent,
-        ".",
-        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
-        Mode::empty(),
-    )
-    .with_context(|| format!("opening {}", parent_path.display()))?;
-    let lockable = nix::fcntl::Flock::lock(
-        std::fs::File::from(lockable),
-        nix::fcntl::FlockArg::LockExclusive,
-    )
-    .map_err(|(_, errno)| errno)
-    .with_context(|| format!("locking {}", parent_path.display()))?;
-    if exists(&*lockable, bucket).with_context(|| at(parent_path, bucket))? {
-        return Ok(0);
-    }
-    let owner = lockable
-        .metadata()
+    let owner = nix::sys::stat::fstat(parent)
         .with_context(|| format!("reading {}", parent_path.display()))?;
-    let mut made = 0;
-    for name in names() {
-        if exists(&*lockable, &name).with_context(|| at(parent_path, &name))? {
-            continue;
-        }
-        make(&lockable, &name, &owner)
-            .with_context(|| format!("making the bucket {}", parent_path.join(&name).display()))?;
-        made += 1;
-    }
-    Ok(made)
+    let made = make(parent, bucket, &owner)
+        .with_context(|| format!("making the bucket {}", parent_path.join(bucket).display()))?;
+    Ok(usize::from(made))
 }
 
 /// [`ensure_at`] by path. `parent` is made only when it is missing: a mkdir of a directory
@@ -143,18 +122,18 @@ pub fn open(parent: &impl AsFd, bucket: &str) -> nix::Result<Option<OwnedFd>> {
 
 /// One bucket made under a name of its own, given the parent's owner and mode, then renamed
 /// into place unless another process put one there first.
-fn make(parent: &std::fs::File, name: &str, owner: &std::fs::Metadata) -> Result<()> {
+fn make(parent: &impl AsFd, name: &str, owner: &nix::sys::stat::FileStat) -> Result<bool> {
     let staged = format!(".{name}.{}", uuid::Uuid::new_v4().simple());
     nix::sys::stat::mkdirat(parent, staged.as_str(), Mode::from_bits_truncate(0o700))
         .with_context(|| format!("creating {staged}"))?;
-    let made = (|| -> Result<()> {
+    let made = (|| -> Result<bool> {
         // SAFETY: geteuid has no preconditions.
         if unsafe { libc::geteuid() } == 0 {
             nix::unistd::fchownat(
                 parent,
                 staged.as_str(),
-                Some(nix::unistd::Uid::from_raw(owner.uid())),
-                Some(nix::unistd::Gid::from_raw(owner.gid())),
+                Some(nix::unistd::Uid::from_raw(owner.st_uid)),
+                Some(nix::unistd::Gid::from_raw(owner.st_gid)),
                 AtFlags::AT_SYMLINK_NOFOLLOW,
             )
             .context("giving the bucket to its parent's owner")?;
@@ -162,7 +141,7 @@ fn make(parent: &std::fs::File, name: &str, owner: &std::fs::Metadata) -> Result
         nix::sys::stat::fchmodat(
             parent,
             staged.as_str(),
-            Mode::from_bits_truncate(owner.mode() & 0o7777),
+            Mode::from_bits_truncate(owner.st_mode & 0o7777),
             nix::sys::stat::FchmodatFlags::FollowSymlink,
         )
         .context("giving the bucket its parent's permission bits")?;
@@ -173,9 +152,9 @@ fn make(parent: &std::fs::File, name: &str, owner: &std::fs::Metadata) -> Result
             name,
             nix::fcntl::RenameFlags::RENAME_NOREPLACE,
         ) {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(true),
             // Another process put the bucket there first.
-            Err(nix::errno::Errno::EEXIST) => Ok(()),
+            Err(nix::errno::Errno::EEXIST) => Ok(false),
             Err(errno) => Err(errno).context("renaming the bucket into place"),
         }
     })();
@@ -217,19 +196,29 @@ mod tests {
         (buckets, other)
     }
 
-    /// The first start of a store makes all 256 buckets, and the starts beside it make none:
-    /// a new store's first wave does not make its buckets one start at a time under the
-    /// parent's inode lock. Through the missing-bucket path, so the flock is taken on a
-    /// descriptor that can be locked although the parent is given `O_PATH`.
+    /// A start makes the bucket it needs and no other: a fresh store holds one bucket after
+    /// the first start, however many buckets there could be, and a wave of starts makes each
+    /// distinct bucket once, through the missing-bucket path with the parent given `O_PATH`.
     #[test]
-    fn the_first_start_of_a_store_makes_every_bucket_and_the_others_none() {
+    fn a_start_makes_only_its_own_bucket() {
         let (_root, parent) = store();
+        assert_eq!(ensure(&parent, "7f").unwrap(), 1);
+        let (buckets, other) = buckets_in(&parent);
+        assert_eq!(buckets, 1, "one bucket after the first start");
+        assert!(other.is_empty(), "staging directories left: {other:?}");
+        assert_eq!(
+            ensure(&parent, "7f").unwrap(),
+            0,
+            "a made bucket costs a lookup"
+        );
+
         let made: Vec<usize> = std::thread::scope(|scope| {
             let starts: Vec<_> = (0..32u8)
                 .map(|start| {
                     let parent = &parent;
+                    // Four starts per bucket over 8 buckets (70 to 77), none made yet.
                     scope.spawn(move || {
-                        ensure(parent, &format!("{:02x}", start.wrapping_mul(8))).unwrap()
+                        ensure(parent, &format!("{:02x}", 0x70 + start % 8)).unwrap()
                     })
                 })
                 .collect();
@@ -239,22 +228,12 @@ mod tests {
                 .collect()
         });
         let (buckets, other) = buckets_in(&parent);
-        assert_eq!(buckets, COUNT, "every bucket exists after the first wave");
+        assert_eq!(buckets, 9, "7f and the eight the wave needed, no others");
         assert!(other.is_empty(), "staging directories left: {other:?}");
         assert_eq!(
             made.iter().sum::<usize>(),
-            COUNT,
-            "each bucket was made once: {made:?}"
-        );
-        assert_eq!(
-            made.iter().filter(|&&n| n > 0).count(),
-            1,
-            "one start made the buckets and the others none: {made:?}"
-        );
-        assert_eq!(
-            ensure(&parent, "7f").unwrap(),
-            0,
-            "a made store makes nothing"
+            8,
+            "each missing bucket was made once: {made:?}"
         );
     }
 

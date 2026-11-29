@@ -8,7 +8,7 @@
 //!
 //! An owner record makes each of them reclaimable. Its files live in
 //! `<data_dir>/reclaim/<euid>/<b>/`, where `<b>` is the bucket of the owner's id
-//! (`crate::store_buckets`, 256 buckets made once per owner directory), so that owners
+//! (`crate::store_buckets`, 256 buckets, each made by the first launch that needs it), so that owners
 //! beginning and completing together share each directory's lock with one start in 256:
 //!
 //! | step | what the owner does |
@@ -413,7 +413,7 @@ impl OwnerDir {
     }
 
     /// The bucket directory that holds the files of the owner `id`. A launch looks it up;
-    /// the first launch of an owner directory that finds it missing makes all of them.
+    /// the first launch of an owner directory that finds it missing makes that one.
     fn bucket_of(&self, id: &str) -> Result<Self> {
         let name = crate::store_buckets::name(id);
         crate::store_buckets::ensure_at(&self.fd, &self.path, &name)?;
