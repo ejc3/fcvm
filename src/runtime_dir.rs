@@ -1478,9 +1478,57 @@ mod tests {
     fn a_binding_to_the_stores_old_place_moves_when_none_of_its_vms_runs() {
         let fixture = Fixture::without_a_base();
         let host = host("boot-1");
-        let new = fixture.on_store(&host);
-        bind(&fixture.data, &new, Access::Write, &host).unwrap();
-        // What an earlier build recorded: the same binding, under the old place's name.
+        // Where a start of this process locates with nothing bound: the tmpfs place for root,
+        // the store's place for a user with no base. The move goes there, whichever it is.
+        let fresh = fixture.locate(&host);
+        let old_dir = bind_to_the_old_place(&fixture, &host);
+
+        // What a start does: locate, then bind what it located.
+        let start = || {
+            let located = fixture.locate(&host);
+            bind(&fixture.data, &located, Access::Write, &host)
+                .unwrap()
+                .unwrap()
+        };
+
+        // A VM of the old place is running: it is followed.
+        let state = old_dir.join("state/vms/a/vm-live.json");
+        write_state(&state, "live", std::process::id());
+        assert_eq!(start().dir, old_dir);
+
+        // None is: the store is bound again where a start locates and the old place goes.
+        write_state(&state, "gone", dead_pid());
+        let moved = start();
+        assert_ne!(moved.dir, old_dir);
+        assert_eq!(moved.dir, fresh.dir);
+        assert_eq!(fixture.binding().runtime_dir, fresh.dir);
+        assert!(!old_dir.exists());
+    }
+
+    /// The same move when the destination is the store's own place (a user with no tmpfs
+    /// base), handed to `bind` as such a start locates it, for every runner: as root a start
+    /// locates the tmpfs place instead.
+    #[test]
+    fn a_binding_to_the_stores_old_place_moves_to_the_stores_new_place() {
+        let fixture = Fixture::without_a_base();
+        let host = host("boot-1");
+        let old_dir = bind_to_the_old_place(&fixture, &host);
+        let state = old_dir.join("state/vms/a/vm-gone.json");
+        write_state(&state, "gone", dead_pid());
+        let store = fixture.on_store(&host);
+        let moved = bind(&fixture.data, &store, Access::Write, &host)
+            .unwrap()
+            .unwrap();
+        assert_eq!(moved.dir, store.dir);
+        assert_eq!(fixture.binding().runtime_dir, store.dir);
+        assert!(!old_dir.exists());
+    }
+
+    /// Bind `fixture`'s store as an earlier build recorded it: in the store's old place,
+    /// `<data>/runtime/<boot>`. Returns that directory.
+    fn bind_to_the_old_place(fixture: &Fixture, host: &Host) -> PathBuf {
+        let new = fixture.on_store(host);
+        bind(&fixture.data, &new, Access::Write, host).unwrap();
         let old_dir = fixture.data.join("runtime").join(host.boot_name());
         // Made as that build made it, 0755 whatever this process's umask (a box's 002 left it
         // group-writable, which the binding refuses).
@@ -1498,26 +1546,7 @@ mod tests {
             serde_json::to_vec_pretty(&binding).unwrap(),
         )
         .unwrap();
-
-        // What a start does: locate, then bind what it located.
-        let start = || {
-            let located = fixture.locate(&host);
-            bind(&fixture.data, &located, Access::Write, &host)
-                .unwrap()
-                .unwrap()
-        };
-
-        // A VM of the old place is running: it is followed.
-        let state = old_dir.join("state/vms/a/vm-live.json");
-        write_state(&state, "live", std::process::id());
-        assert_eq!(start().dir, old_dir);
-
-        // None is: the store is bound again in its new place and the old one goes.
-        write_state(&state, "gone", dead_pid());
-        let moved = start();
-        assert_eq!(moved.dir, new.dir);
-        assert_eq!(fixture.binding().runtime_dir, new.dir);
-        assert!(!old_dir.exists());
+        old_dir
     }
 
     /// A directory root makes for its store's owner is never at its name before it is the
