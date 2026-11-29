@@ -203,6 +203,22 @@ mod tests {
             .all(Option::is_none));
     }
 
+    /// A host runs as many Minecraft servers as its memory and CPUs hold (512 held 20 TPS on
+    /// one host, docs/fleet/minecraft.md), each with its own view socket listener behind the
+    /// front, not four.
+    #[test]
+    fn a_host_runs_hundreds_of_minecraft_servers_behind_the_front() {
+        let base = declared().gpu_host_ipv4.base;
+        let got = allocate(Some(base), 8, 4, 512).expect("512 servers on one host");
+        let mc: Vec<u16> = got.minecraft.iter().map(|p| p.unwrap()).collect();
+        let mut distinct = mc.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), 512, "each server has a listener of its own");
+        let others: Vec<u16> = got.slots.iter().chain(&got.windows).map(|p| p.unwrap()).collect();
+        assert!(mc.iter().all(|p| !others.contains(p)));
+    }
+
     #[test]
     fn the_aggregator_port_must_be_the_declared_one() {
         let base = declared().gpu_host_ipv4.base;
