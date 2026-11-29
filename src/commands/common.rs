@@ -6618,6 +6618,8 @@ pub async fn create_disk_only_snapshot_core(
         );
     }
     info!(snapshot = %snapshot_config.name, "guest frozen; reflinking disk");
+    // failpoint: the guest's filesystems are frozen and nothing has thawed them yet.
+    failpoint::hit_async("snapshot.disk_only.frozen").await;
 
     // Reflink the disk (+ any disk-dir images) while frozen.
     let copy_result: Result<()> = async {

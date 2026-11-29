@@ -3620,6 +3620,176 @@ async fn killed_snapshot_create_resumes_its_source(prefix: &str, hypervisor: &st
     result
 }
 
+// ---------------------------------------------------------------------------
+// CASE: killed_disk_only_create_thaws_its_source
+// ---------------------------------------------------------------------------
+
+/// Pins #1939's disk-only half: a `snapshot create --disk-only` killed while its source's
+/// filesystems are frozen leaves nothing frozen.
+///
+/// Interleaving: the create is held at `snapshot.disk_only.frozen`, after `fsfreeze --freeze`
+/// of the guest's container storage and root filesystem and before the reflink, and is
+/// SIGKILLed there. A SIGKILL runs none of the create's own unfreeze paths. Oracle: within
+/// 15 s a file can be created on the guest's root filesystem, and a following disk-only
+/// create of the same VM succeeds.
+///
+/// RED BEFORE THE FIX: nothing thawed the guest; every write to its root filesystem blocked
+/// past the deadline.
+async fn killed_disk_only_create_thaws_its_source(prefix: &str) -> Result<()> {
+    let (vm_name, _, snapshot, second_snapshot) = common::unique_names(prefix);
+    let (mut vm, vm_pid) = common::spawn_fcvm(&[
+        "podman",
+        "run",
+        "--name",
+        &vm_name,
+        "--network",
+        "rootless",
+        "--no-snapshot",
+        common::TEST_IMAGE,
+    ])
+    .await?;
+    // Outside the case, so every way out of it kills and reaps the create: one left held at
+    // its failpoint keeps the snapshot's generation lock, which the cleanup's delete waits on.
+    let mut held_create: Option<tokio::process::Child> = None;
+    // A file the guest creates on its root filesystem: blocks while that filesystem is
+    // frozen. The 5 s cap on each try is this test's, so a blocked try is abandoned.
+    let write_probe = |name: &str| {
+        let cmd = format!("echo thawed > /root/{name} && cat /root/{name}");
+        async move {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                common::exec_in_vm(vm_pid, &[&cmd]),
+            )
+            .await
+        }
+    };
+
+    let result = async {
+        common::poll_health_by_pid(vm_pid, 300).await?;
+        // The probe works on the healthy source before anything is frozen.
+        let before = write_probe("fcvm-thaw-probe-before")
+            .await
+            .context("the write probe did not answer on the healthy source")??;
+        anyhow::ensure!(
+            before.contains("thawed"),
+            "the write probe printed {before:?} on the healthy source"
+        );
+
+        let scratch = tempfile::tempdir().context("creating the hold directory")?;
+        let hold = format!(
+            "snapshot.disk_only.frozen:block_until_file:{}",
+            scratch.path().join("never").display()
+        );
+        let (create, create_pid, create_log) = common::spawn_fcvm_with_env_and_log_path(
+            &[
+                "snapshot",
+                "create",
+                "--pid",
+                &vm_pid.to_string(),
+                "--tag",
+                &snapshot,
+                "--disk-only",
+            ],
+            &[("FCVM_FAILPOINT", &hold)],
+        )
+        .await?;
+        let create = held_create.insert(create);
+        wait_for_marker(
+            &create_log,
+            "FAILPOINT snapshot.disk_only.frozen reached",
+            0,
+            Duration::from_secs(180),
+        )
+        .await?;
+
+        // Non-vacuity: the source's root filesystem is frozen while the create is held.
+        anyhow::ensure!(
+            write_probe("fcvm-thaw-probe-held").await.is_err(),
+            "a file was created on the guest's root filesystem while the create held it frozen"
+        );
+
+        let deadline = Duration::from_secs(15);
+        let killed_at = Instant::now();
+        // SAFETY: kill(2) on the create's pid, which this test spawned and has not reaped.
+        anyhow::ensure!(
+            unsafe { libc::kill(create_pid as libc::pid_t, libc::SIGKILL) } == 0,
+            "SIGKILL of the create: {}",
+            std::io::Error::last_os_error()
+        );
+        let status = wait_exit(create, Duration::from_secs(10)).await?;
+        anyhow::ensure!(
+            !status.success(),
+            "the held create exited on its own: {status}"
+        );
+
+        let give_up = killed_at + deadline;
+        let thawed = loop {
+            match write_probe("fcvm-thaw-probe-after").await {
+                Ok(Ok(out)) if out.contains("thawed") => {
+                    let at = killed_at.elapsed();
+                    break if at <= deadline {
+                        Ok(at)
+                    } else {
+                        Err(format!("the write answered {at:?} after the SIGKILL, past {deadline:?}"))
+                    };
+                }
+                outcome if Instant::now() >= give_up => {
+                    break Err(format!("{:?}", outcome.map(|r| r.map_err(|e| format!("{e:#}")))))
+                }
+                _ => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        };
+        println!("after the SIGKILL: guest root filesystem write {thawed:?}");
+        anyhow::ensure!(
+            thawed.is_ok(),
+            "the source's root filesystem was not writable within 15 s of the create's SIGKILL: \
+             {thawed:?}; create log tail:\n{}",
+            log_tail(&create_log, 40)
+        );
+
+        let fcvm_path = common::find_fcvm_binary()?;
+        let second = tokio::time::timeout(
+            Duration::from_secs(300),
+            tokio::process::Command::new(&fcvm_path)
+                .args([
+                    "snapshot",
+                    "create",
+                    "--pid",
+                    &vm_pid.to_string(),
+                    "--tag",
+                    &second_snapshot,
+                    "--disk-only",
+                ])
+                .output(),
+        )
+        .await
+        .context("the following disk-only create did not finish within 300 s")?
+        .context("running the following disk-only create")?;
+        anyhow::ensure!(
+            second.status.success(),
+            "the following disk-only create of the same VM failed: {}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+        Ok(())
+    }
+    .await;
+
+    if let Some(mut create) = held_create.take() {
+        let _ = create.start_kill();
+        let _ = wait_exit(&mut create, Duration::from_secs(10)).await;
+    }
+    sigterm(vm_pid).await;
+    let _ = wait_exit(&mut vm, Duration::from_secs(60)).await;
+    common::delete_snapshot(&snapshot).await.ok();
+    common::delete_snapshot(&second_snapshot).await.ok();
+    result
+}
+
+#[tokio::test]
+async fn test_lifecycle_interleave_killed_disk_only_create_thaws_its_source() -> Result<()> {
+    killed_disk_only_create_thaws_its_source("ilv-killed-disk-only").await
+}
+
 #[tokio::test]
 async fn test_lifecycle_interleave_killed_snapshot_create_resumes_its_source() -> Result<()> {
     killed_snapshot_create_resumes_its_source("ilv-killed-create", "firecracker").await
