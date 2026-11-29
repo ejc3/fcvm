@@ -493,5 +493,38 @@ class Workflow(unittest.TestCase):
             self.assertFalse(self.status_gate(event_name=event), event)
 
 
+
+class TriggerPaths(unittest.TestCase):
+    """Every job gated on the bench, fleet or web output runs its steps through
+    scripts/ci-trigger-paths.py and ends by checking that a change to each file they read
+    runs it. Fleet Web runs in the Playwright image, which has no strace, so the
+    fleet-web-reads job traces its tests in its place."""
+    COVERED_BY = {'fleet-web': 'fleet-web-reads'}
+
+    def jobs(self):
+        text = CI.read_text()
+        starts = [(m.start(), m.group(1)) for m in re.finditer(r'^  ([a-z][a-z0-9-]*):\n', text, re.M)]
+        bodies = {}
+        for i, (start, name) in enumerate(starts):
+            end = starts[i + 1][0] if i + 1 < len(starts) else len(text)
+            bodies[name] = text[start:end]
+        return bodies
+
+    def test_every_path_gated_job_checks_what_its_tests_read(self):
+        jobs = self.jobs()
+        gated = {name: m.group(1) for name, body in jobs.items()
+                 if (m := re.search(r"if: \$\{\{ needs\.changes\.outputs\.(bench|fleet|web) == 'true' \}\}", body))}
+        self.assertGreaterEqual(set(gated), {'bench-tests', 'fleet-web', 'fleet-minecraft', 'fleet-renderer'})
+        for name, output in sorted(gated.items()):
+            tracer = self.COVERED_BY.get(name, name)
+            body = jobs[tracer]
+            with self.subTest(job=name):
+                self.assertEqual(gated.get(tracer), output, f'{tracer} is not gated on {output}')
+                self.assertRegex(body, rf'shell: python3 (\.\./\.\./)?scripts/ci-trigger-paths\.py record --job {tracer} -- bash',
+                                 f'{tracer} does not run its steps through the tracer')
+                self.assertIn(f'scripts/ci-trigger-paths.py check --job {tracer} --output {output}', body,
+                              f'{tracer} does not check that what its tests read runs it')
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=1)

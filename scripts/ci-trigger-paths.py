@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""A path-gated CI job runs for a change to any file its tests read.
+
+The `changes` job (scripts/ci-pr-scope.sh) decides from a pull request's changed files
+which of the jobs gated on its `bench`, `fleet` and `web` outputs run. A test that reads a
+file the script does not route to its job passes on every pull request that does run the
+job, and a pull request changing only that file merges with the job skipped and leaves the
+default branch failing in it: a pull request that moved the host kernel in rootfs-config.toml
+ran without fleet-renderer and left the default branch failing there.
+
+Each of those jobs runs its test commands through `record`, which runs the command under
+strace and keeps every tracked file the command or any program it starts opened. Its last
+step is `check`, which asks scripts/ci-pr-scope.sh, through the fake `gh` of
+scripts/test-ci-stack-scope.py, whether a pull request that changed only that file sets the
+job's output, and fails naming each file that does not. A push runs every job, so a new read
+is caught on the pull request that adds it, or on the next push to the default branch.
+
+What it covers: files opened (open, openat, openat2) by the traced commands and their
+children. A test that only stats a path or lists a directory is not seen. Steps that are
+actions (`uses:`) are not traced.
+
+    ci-trigger-paths.py record --job JOB -- COMMAND...
+    ci-trigger-paths.py check --job JOB --output bench|fleet|web
+"""
+import argparse
+import importlib.util
+import os
+import pwd
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parent.parent
+OPENED = re.compile(r'= \d+<(/[^>]*)>')
+
+
+def reads_file(job):
+    base = os.environ.get('CI_TRIGGER_READS') or os.environ.get('RUNNER_TEMP') or tempfile.gettempdir()
+    return Path(base) / f'ci-trigger-reads-{job}.txt'
+
+
+def tracked():
+    out = subprocess.run(['git', '-C', str(ROOT), 'ls-files', '-z'], check=True, capture_output=True).stdout
+    return {p.decode() for p in out.split(b'\0') if p}
+
+
+def opened(trace, files):
+    """The tracked repository paths that the strace log `trace` shows opened."""
+    root = str(ROOT.resolve()) + os.sep
+    found = set()
+    for line in trace.read_text(errors='replace').splitlines():
+        for path in OPENED.findall(line):
+            if path.startswith(root) and path[len(root):] in files:
+                found.add(path[len(root):])
+    return found
+
+
+def record(job, command):
+    if not command:
+        sys.exit('record: no command given')
+    if shutil.which('strace') is None:
+        sys.exit('record: strace is not installed, so this job cannot show what its tests read')
+    with tempfile.TemporaryDirectory(prefix='ci-trigger-') as tmp:
+        trace = Path(tmp) / 'trace'
+        strace = ['strace', '-f', '-qq', '-y', '-e', 'trace=open,openat,openat2', '-e', 'status=successful',
+                  '-o', str(trace)]
+        # A traced setuid program (sudo, which several of these tests run) does not gain
+        # its privileges under ptrace. strace run as root with -u runs the command as this
+        # user and lets setuid programs work, so use that when sudo needs no password.
+        if os.geteuid() != 0 and subprocess.run(['sudo', '-n', 'true'], capture_output=True).returncode == 0:
+            user = pwd.getpwuid(os.geteuid()).pw_name
+            strace = ['sudo', '-n', '--preserve-env', 'env', f'PATH={os.environ.get("PATH", "")}',
+                      *strace, '-u', user]
+        code = subprocess.run([*strace, '--', *command]).returncode
+        if not trace.exists():
+            sys.exit(f'record: strace wrote no trace for {command}')
+        found = opened(trace, tracked())
+    out = reads_file(job)
+    previous = set(out.read_text().split('\n')) - {''} if out.exists() else set()
+    out.write_text('\n'.join(sorted(previous | found)) + '\n')
+    print(f'ci-trigger-paths: {len(found)} tracked files read by {" ".join(command)}', file=sys.stderr)
+    return code
+
+
+def scope_of(paths, output):
+    """For each path, the `output` flag of a pull request that changed only that path."""
+    spec = importlib.util.spec_from_file_location('ci_stack_scope', ROOT / 'scripts/test-ci-stack-scope.py')
+    harness = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(harness)
+    scope = harness.PrScope('flags')
+    result = {}
+    for path in paths:
+        outputs, _, _ = scope.scope({f'repos/{harness.REPO}/pulls/12/files': harness.files(path)})
+        result[path] = outputs.get(output)
+    return result
+
+
+def check(job, output):
+    path = reads_file(job)
+    if not path.exists():
+        sys.exit(f'check: {path} does not exist: no step of {job} ran its tests through `record`')
+    reads = set(path.read_text().split('\n')) - {''}
+    if not reads:
+        sys.exit(f'check: {path} lists no tracked file: the traced steps read nothing from the repository')
+    flags = scope_of(sorted(reads), output)
+    missed = sorted(p for p, flag in flags.items() if flag != 'true')
+    for p in missed:
+        print(f'not routed: a pull request changing only {p} gets {output}={flags[p]}, '
+              f'so {job} would not run for it', file=sys.stderr)
+    if missed:
+        print(f'{len(missed)} of {len(reads)} files {job} read do not run it when they change. '
+              f'Route them in scripts/ci-pr-scope.sh.', file=sys.stderr)
+        return 1
+    print(f'ci-trigger-paths: all {len(reads)} tracked files {job} read run it when they change')
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
+    sub = parser.add_subparsers(dest='cmd', required=True)
+    r = sub.add_parser('record')
+    r.add_argument('--job', required=True)
+    r.add_argument('command', nargs=argparse.REMAINDER)
+    c = sub.add_parser('check')
+    c.add_argument('--job', required=True)
+    c.add_argument('--output', required=True, choices=('bench', 'fleet', 'web'))
+    args = parser.parse_args()
+    if args.cmd == 'record':
+        command = args.command[1:] if args.command[:1] == ['--'] else args.command
+        return record(args.job, command)
+    return check(args.job, args.output)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

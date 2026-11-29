@@ -159,6 +159,8 @@ while IFS= read -r f; do
   # matcher — which is why this was easy to miss.
   case "$f" in
     scripts/claude-assistant/*|.github/workflows/claude*.yml|.claude/*) ;;
+    # Each path-gated job runs its steps through this tracer and ends with its check.
+    scripts/ci-trigger-paths.py) bench=true; fleet=true; web=true; echo "traces every path-gated job: $f" ;;
     # Docs that TESTS READ are code, whatever their extension.
     # tests/test_documented_make_targets.rs reads README.md and
     # PERFORMANCE.md and fails when they name make targets that do not
@@ -219,14 +221,21 @@ while IFS= read -r f; do
   # They hash the sources the images are built from (the workspace's crates, Cargo.toml,
   # .cargo, the Makefile and the cargo-target scripts), read the kernel tables in
   # rootfs-config.toml, the recorded renders campaign and the scripts that ran it, and
-  # every workflow. A change to one of these can fail them, so it runs the job. This file
-  # and its tests are here because they decide whether the job runs. A pull request that
-  # moved the host kernel in rootfs-config.toml ran without the job and left the default
-  # branch failing in it. fleet/test_trigger_paths.py, a step of that job, traces what
-  # the tests open and fails when a tracked file among them is not sent here.
+  # every workflow, and fleet/core and fleet/potato, which the arms above send elsewhere. A
+  # change to one of these can fail them, so it runs the job. A pull request that moved the
+  # host kernel in rootfs-config.toml ran without the job and left the default branch
+  # failing in it. The job's last step (scripts/ci-trigger-paths.py check) fails when a
+  # tracked file its tests opened is not sent here.
   case "$f" in
-    src/*|fuse-pipe/*|failpoint/*|exec-proto/*|Cargo.toml|.cargo/*|Makefile|rootfs-config.toml|.github/workflows/*|scripts/cargo-target-*.sh|scripts/ci-pr-scope.sh|scripts/test-ci-stack-scope.py|bench/chromium/results/renders-*|bench/chromium/renders_*|bench/chromium/kitesurf_*|bench/chromium/corpus_campaign.sh)
+    src/*|fuse-pipe/*|failpoint/*|exec-proto/*|Cargo.toml|.cargo/*|Makefile|rootfs-config.toml|.github/workflows/*|scripts/cargo-target-*.sh|scripts/ci-pr-scope.sh|scripts/test-ci-stack-scope.py|fleet/core/*|fleet/potato/*|bench/chromium/results/renders-*|bench/chromium/renders_*|bench/chromium/kitesurf_*|bench/chromium/corpus_campaign.sh)
       fleet=true; echo "the fleet renderer's tests read it: $f" ;;
+  esac
+  # A fourth: whether the bench harness's tests read it. They pin constants, texts and
+  # build inputs in these files. The bench job's last step (scripts/ci-trigger-paths.py
+  # check) fails when a tracked file its tests opened is not sent to it.
+  case "$f" in
+    src/uffd/*|src/commands/common.rs|src/commands/snapshot.rs|src/setup/kernel.rs|src/setup/libseccomp.rs|rootfs-config.toml|Containerfile.chromium-bench|Containerfile.webkit-bench|.github/workflows/pages.yml|docs/index.html|.gitignore|fleet/web/core/renders-reference.gen.ts|scripts/check-host-kernel-build.sh|scripts/test-packaging.sh)
+      bench=true; echo "the bench harness's tests read it: $f" ;;
   esac
 done <<< "$files"
 emit true "$scope" "$code" "$bench" "$fleet" "$web" "$confine"
