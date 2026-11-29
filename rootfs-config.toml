@@ -106,7 +106,18 @@ archives = [
 #   set before the guest runs;
 # - host_dev_fd: a net device takes a TAP queue the process inherited, which is
 #   how a clone in a pooled namespace gets its TAP;
-# - drive backing files opened with POSIX_FADV_RANDOM;
+# - drive backing files opened with POSIX_FADV_RANDOM, except a file on FUSE or
+#   NFS, which keeps the host's readahead: there every read asks a server, and
+#   a nested guest's drive is such a file (a three-level launch took 193.1 s
+#   with the advice on such files and 183.8 s without it);
+# - `block-queues` in --version: the build takes a drive's queue count
+#   (upstream's `num_queues`), and fcvm asks for one queue on a worker thread
+#   of its own for every drive. Without it a drive's queue is served by the VMM
+#   thread, which also serves vsock and the network, and a guest's write-out
+#   holds both up: volume operations of up to 2.1 s (5.2 s under a 700 MiB
+#   write and fsync) against 0.15 s with the worker. The shipped seccomp
+#   filter's blk_worker category has the two calls the backing file's open
+#   makes;
 # - a Diff snapshot of a VM that maps its memory file privately without dirty
 #   tracking (a File or UFFD minor restore) takes the pages the guest wrote from
 #   /proc/self/pagemap, where upstream takes every page of the file that is in
@@ -155,12 +166,13 @@ archives = [
 # - on arm64 --enable-nv2 gives the guest a virtual EL2 (the nested profile
 #   passes it), and a snapshot holds a guest hypervisor's ICH_*_EL2 registers,
 #   without which a snapshot taken while an inner VM runs restores that VM with
-#   its interrupts masked (#2179). Upstream documents nested virtualization as
-#   unsupported.
+#   its interrupts masked (#2179). A guest with EL2 gets the hypervisor
+#   virtual timer's interrupt in its device tree. Upstream documents nested
+#   virtualization as unsupported.
 # A snapshot load's drive_overrides is upstream's own on this base
 # (firecracker#6402); a clone opens its own disks through it.
 # `--version` names what fcvm reads before it uses a field or flag:
-# +fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.
+# +fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.block-queues.
 # Snapshots: upstream's format is 13.0.0, and the chain ends every state file
 # with a mark of its own layout (4 at this commit), checked before anything is
 # decoded. A file
@@ -183,8 +195,8 @@ archives = [
 # Kernel profiles can override with their own firecracker_repo/branch/commit.
 [firecracker]
 repo = "ejc3/firecracker"
-branch = "wip/fcvm-base-2a8d0138-nv2-r2"
-commit = "96d35ac08e49bdb3b88d26109e054fa314f5804d"
+branch = "wip/fcvm-base-2a8d0138-nv2-hvtimer-readahead-queues"
+commit = "33869d7ae194af219948aaedfe914b914ee97f38"
 
 # Cloud Hypervisor backend (#632), optional VMM selected via --hypervisor cloud-hypervisor.
 # Built on demand with `fcvm setup --cloud-hypervisor`. This is upstream's main branch at

@@ -269,6 +269,10 @@
                 ]
             },
             {
+                "syscall": "fstatfs",
+                "comment": "The type of a drive's backing file's filesystem when it is opened: a file on FUSE or NFS keeps the host's readahead"
+            },
+            {
                 "syscall": "fadvise64",
                 "comment": "POSIX_FADV_RANDOM on a drive's backing file when it is opened, so the host reads only what the guest asked for",
                 "args": [
@@ -2107,6 +2111,23 @@
                         "op": "eq",
                         "val": 4727,
                         "comment": "BLKDISCARD"
+                    }
+                ]
+            },
+            {
+                "syscall": "fstatfs",
+                "comment": "The type of a drive's backing file's filesystem when it is opened: a file on FUSE or NFS keeps the host's readahead"
+            },
+            {
+                "syscall": "fadvise64",
+                "comment": "POSIX_FADV_RANDOM on a drive's backing file when it is opened, so the host reads only what the guest asked for",
+                "args": [
+                    {
+                        "index": 3,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1,
+                        "comment": "advice, the fourth argument of fadvise64(fd, offset, len, advice) on aarch64: POSIX_FADV_RANDOM"
                     }
                 ]
             },

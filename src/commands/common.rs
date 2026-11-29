@@ -1875,6 +1875,7 @@ pub(crate) fn parse_firecracker_version(output: &str) -> Result<FirecrackerVersi
         numa_window: build.first() == Some(&"fcvm") && build.contains(&"numa-window"),
         write_set: build.first() == Some(&"fcvm") && build.contains(&"write-set"),
         tap_fd: build.first() == Some(&"fcvm") && build.contains(&"tap-fd"),
+        block_queues: build.first() == Some(&"fcvm") && build.contains(&"block-queues"),
     })
 }
 
@@ -1896,6 +1897,9 @@ pub(crate) struct FirecrackerVersion {
     /// Whether the build metadata says a net device takes `host_dev_fd`, a TAP queue the
     /// VMM inherited (`tap-fd` after `+fcvm.`, ejc3/firecracker).
     pub tap_fd: bool,
+    /// Whether a drive takes a queue count (`block-queues` after `+fcvm.`), which puts the
+    /// drive's queue on a worker thread of its own. A build without it refuses the field.
+    pub block_queues: bool,
 }
 
 /// The context of a snapshot load that failed. A restore that died under its memory server
@@ -1910,6 +1914,21 @@ pub(crate) fn firecracker_takes_numa_window(bin: &Path) -> bool {
         .ok()
         .and_then(|out| parse_firecracker_version(&out).ok())
         .is_some_and(|version| version.numa_window)
+}
+
+/// Where the Firecracker at `bin` serves a drive's queue: on a worker thread of the drive's
+/// own when its version says it takes a queue count, and on the VMM thread when it does not
+/// or its version cannot be read.
+pub(crate) fn firecracker_drive_queue(bin: &Path) -> crate::firecracker::api::DriveQueue {
+    let takes = crate::version_cache::version_output(bin)
+        .ok()
+        .and_then(|out| parse_firecracker_version(&out).ok())
+        .is_some_and(|version| version.block_queues);
+    if takes {
+        crate::firecracker::api::DriveQueue::Worker
+    } else {
+        crate::firecracker::api::DriveQueue::VmmThread
+    }
 }
 
 impl FirecrackerVersion {
@@ -13598,6 +13617,29 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         }
     }
 
+    #[test]
+    fn the_version_says_whether_a_drive_takes_a_queue_count() {
+        for takes in [
+            "Firecracker v1.17.0+fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.block-queues\n",
+            "Firecracker v1.17.0+fcvm.block-queues.fuzzing",
+        ] {
+            assert!(
+                parse_firecracker_version(takes).unwrap().block_queues,
+                "{takes}"
+            );
+        }
+        for other in [
+            "Firecracker v1.17.0",
+            "Firecracker v1.17.0+fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty",
+            "Firecracker v1.17.0+other.block-queues",
+        ] {
+            assert!(
+                !parse_firecracker_version(other).unwrap().block_queues,
+                "{other}"
+            );
+        }
+    }
+
     /// Only an ejc3/firecracker build that says so in its build metadata takes drive
     /// overrides; upstream 1.17.0 rejects the field.
     #[test]
@@ -13778,6 +13820,7 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             numa_window: false,
             write_set: false,
             tap_fd: false,
+            block_queues: false,
         };
         let source = PathBuf::from("/data/vm-disks/vm-source");
         let sources = vec![source.clone()];

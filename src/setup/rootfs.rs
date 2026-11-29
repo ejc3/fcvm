@@ -3102,14 +3102,13 @@ async fn boot_vm_for_setup(
     client
         .add_drive(
             "rootfs",
-            crate::firecracker::api::Drive {
-                drive_id: "rootfs".to_string(),
-                path_on_host: disk_path.display().to_string(),
-                is_root_device: true,
-                is_read_only: false,
-                partuuid: None,
-                rate_limiter: None,
-            },
+            crate::firecracker::api::Drive::new(
+                "rootfs".to_string(),
+                disk_path.display().to_string(),
+                true,
+                false,
+                crate::commands::common::firecracker_drive_queue(&firecracker_bin),
+            ),
         )
         .await?;
 
@@ -4032,7 +4031,7 @@ branch = "agent/nv2"
     /// without the kick can halt a vCPU with interrupts off for good (#2131).
     const RESTORE_KICK_COMMITS: [&str; 2] = [
         // [firecracker]: the default, btrfs, mountinfo and nested profiles.
-        "96d35ac08e49bdb3b88d26109e054fa314f5804d",
+        "33869d7ae194af219948aaedfe914b914ee97f38",
         // gpu.amd64 and phone.amd64.
         "6ab54b9fe17f81cbfe6e127807c37870313ee3a5",
     ];
@@ -4046,7 +4045,7 @@ branch = "agent/nv2"
         // [firecracker]: the default, btrfs and nested profiles. The chain on upstream main
         // carries the fix as its own commit (9e4961dad, firecracker#6486), not as a descendant
         // of the v1.17.0-based branches' commit.
-        "96d35ac08e49bdb3b88d26109e054fa314f5804d",
+        "33869d7ae194af219948aaedfe914b914ee97f38",
         // gpu.arm64.
         "51247b891bceddcdd06169f61d5a64b33f5e0ba5",
     ];
