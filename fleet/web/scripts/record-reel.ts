@@ -14,9 +14,9 @@
 // records the canvas for DURATION_S. The recording before the overlays went is cut off.
 
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { chromium } from "@playwright/test";
 import { HIDE_CSS } from "./reel-overlays.ts";
 
@@ -37,6 +37,13 @@ await ctx.route(`${origin}/**`, async (route) => {
   await route.fulfill({ response: r });
 });
 const t0 = Date.now(); // Playwright starts the video inside newPage
+/** A refusal: close the browser (it would keep the process alive), remove the work files, exit 1. */
+async function die(message: string): Promise<never> {
+  await browser.close().catch(() => undefined);
+  rmSync(work, { recursive: true, force: true });
+  console.error(`record-reel: ${message}`);
+  process.exit(1);
+}
 const page = await ctx.newPage();
 await page.goto(`${origin}/`);
 
@@ -52,30 +59,37 @@ await page.waitForFunction(
   { timeout: 15 * 60_000 },
 );
 // In broadcast mode the scene is a video, not the canvas: not what this records.
-if ((await page.locator('[data-testid="broadcast-latency"]').count()) > 0) throw new Error("the wall is in broadcast mode; the reel is the canvas");
+if ((await page.locator('[data-testid="broadcast-latency"]').count()) > 0) await die("the wall is in broadcast mode; the reel is the canvas");
 const gpus = Number(/(\d+) × Tesla/.exec((await page.locator('[data-testid="spec"]').textContent()) ?? "")?.[1]);
 await page.addStyleTag({ content: HIDE_CSS });
-// Nothing but the scene is under any point of the image: what is there is the canvas or the page's
-// own empty containers (also catches an overlay that is not in the list).
+// Nothing but the scene is drawn: no element other than the canvas (and containers with nothing in them)
+// is displayed with text, an image, a video, an svg or a control and a box on screen. A walk over the DOM
+// by computed style, not a hit test, so an overlay with pointer-events none (most of the page's) is seen
+// too, and so is one that is not in the list.
 const stray = await page.evaluate(() => {
   const found = new Set<string>();
-  for (let y = 10; y < 720; y += 40) {
-    for (let x = 10; x < 1280; x += 40) {
-      for (const e of document.elementsFromPoint(x, y)) {
-        const bare = ["HTML", "BODY", "CANVAS"].includes(e.tagName);
-        const container = (e.tagName === "MAIN" || e.className === "stage") && (e as HTMLElement).innerText.trim() === "";
-        if (!bare && !container) found.add(`${e.tagName}.${e.className}`);
-      }
-    }
+  const drawn = ["IMG", "VIDEO", "SVG", "BUTTON", "INPUT", "A"];
+  for (const e of document.body.querySelectorAll("*")) {
+    if (["CANVAS", "SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE"].includes(e.tagName.toUpperCase())) continue;
+    const own = [...e.childNodes].some((n) => n.nodeType === 3 && (n.textContent ?? "").trim() !== "");
+    if (!own && !drawn.includes(e.tagName.toUpperCase())) continue;
+    const cs = getComputedStyle(e);
+    const r = e.getBoundingClientRect();
+    if (cs.display === "none" || cs.visibility !== "visible" || Number(cs.opacity) === 0) continue;
+    if (e.getClientRects().length === 0 || r.width < 2 || r.height < 2) continue;
+    if (r.right <= 0 || r.bottom <= 0 || r.left >= 1280 || r.top >= 720) continue;
+    found.add(`${e.tagName}.${typeof e.className === "string" ? e.className : ""}`);
   }
   return [...found].slice(0, 10);
 });
-if (stray.length > 0) throw new Error(`something other than the scene is over the image: ${stray.join(", ")}`);
+if (stray.length > 0) await die(`something other than the scene is drawn: ${stray.join(", ")}`);
 // Tiles still fading in, or drawn dimmed while their frames catch up, are not in the DOM: hold, then cut.
 await page.waitForTimeout(SETTLE_S * 1000);
 const startS = (Date.now() - t0) / 1000;
 const recordedAt = Date.now();
 await page.waitForTimeout(DURATION_S * 1000 + PAD_S * 1000);
+// The wall can be switched to broadcast for every viewer meanwhile: that is not the canvas.
+if ((await page.locator('[data-testid="broadcast-latency"]').count()) > 0) await die("the wall went to broadcast mode while recording");
 await ctx.close();
 const raw = await page.video()!.path();
 await browser.close();
@@ -84,11 +98,19 @@ function ffmpeg(args: string[]): void {
   const r = spawnSync("ffmpeg", ["-y", "-loglevel", "error", "-ss", String(startS), "-i", raw, "-t", String(DURATION_S), "-an", "-vf", "scale=1280:720,fps=30", ...args], { stdio: "inherit" });
   if (r.status !== 0) throw new Error("ffmpeg failed");
 }
-const mp4 = `${outDir}wall-reel.mp4`;
-const webm = `${outDir}wall-reel.webm`;
+const mp4 = join(work, "wall-reel.mp4");
+const webm = join(work, "wall-reel.webm");
 const KBPS = process.env.REEL_KBPS ?? "560";
 ffmpeg(["-c:v", "libx264", "-preset", "slow", "-profile:v", "high", "-pix_fmt", "yuv420p", "-b:v", `${KBPS}k`, "-maxrate", `${Number(KBPS) * 2}k`, "-bufsize", `${Number(KBPS) * 4}k`, "-movflags", "+faststart", mp4]);
 ffmpeg(["-c:v", "libvpx-vp9", "-b:v", `${KBPS}k`, "-crf", "34", "-row-mt", "1", "-pix_fmt", "yuv420p", webm]);
+// Checked before anything in public/media is touched.
+for (const f of [mp4, webm]) {
+  const r = spawnSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", f]);
+  if (r.status !== 0) throw new Error("ffprobe failed");
+  const d = Number(r.stdout.toString());
+  if (Math.abs(d - DURATION_S) > 0.2) throw new Error(`${f} is ${d} s, want ${DURATION_S}`);
+}
+for (const f of [mp4, webm]) copyFileSync(f, join(outDir, basename(f)));
 writeFileSync(`${outDir}wall-reel.json`, JSON.stringify({ recorded_at: recordedAt, duration_s: DURATION_S, measured: null }) + "\n");
 const mmss = `00:${String(DURATION_S).padStart(2, "0")}.000`;
 writeFileSync(
@@ -96,9 +118,5 @@ writeFileSync(
   `WEBVTT\n\n00:00.000 --> ${mmss}\nThe live wall: ${gpus} Tesla T4 GPUs path-tracing the same scene, fcvm restored from a snapshot on the left, EC2 launched from an AMI on the right.\n`,
 );
 rmSync(work, { recursive: true, force: true });
-for (const f of [mp4, webm]) {
-  const d = Number(spawnSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", f]).stdout.toString());
-  if (Math.abs(d - DURATION_S) > 0.2) throw new Error(`${f} is ${d} s, want ${DURATION_S}`);
-}
-for (const f of [mp4, webm]) console.log(f, statSync(f).size, "bytes");
+for (const f of [mp4, webm]) console.log(join(outDir, basename(f)), statSync(join(outDir, basename(f))).size, "bytes");
 console.log(readFileSync(`${outDir}wall-reel.json`, "utf8").trim());
