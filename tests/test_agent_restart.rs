@@ -127,10 +127,9 @@ async fn kill_and_require_take_over(vm: u32, log: &std::path::Path, nth: usize) 
         nat_after == nat_before,
         "the restart changed the guest's nat rules:\nbefore:\n{nat_before}\nafter:\n{nat_after}"
     );
-    let page = common::exec_in_container(vm, &["wget -q -O - http://127.0.0.1:80/"])
+    common::wait_for_nginx(vm, Duration::from_secs(60))
         .await
-        .context("fetching nginx's page after the restart")?;
-    anyhow::ensure!(page.contains("nginx"), "nginx answered:\n{page}");
+        .context("nginx does not answer after the restart")?;
     common::poll_health_by_pid(vm, 60)
         .await
         .context("the VM is not healthy after its agent was restarted")
@@ -180,10 +179,9 @@ async fn a_killed_agent_leaves_the_vm_and_its_container_running() -> Result<()> 
             format!("{refused:?}").contains(REASON) || logged.contains(REASON),
             "the snapshot failed for another reason than the take-over: {refused:?}"
         );
-        let page = common::exec_in_container(vm, &["wget -q -O - http://127.0.0.1:80/"])
+        common::wait_for_nginx(vm, Duration::from_secs(60))
             .await
-            .context("fetching nginx's page after the refused snapshot")?;
-        anyhow::ensure!(page.contains("nginx"), "nginx answered:\n{page}");
+            .context("nginx does not answer after the refused snapshot")?;
 
         // What the container writes now reaches the host through the new agent.
         // The shell computes the marker, so the command's own text does not hold it.
