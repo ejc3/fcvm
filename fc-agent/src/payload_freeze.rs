@@ -68,8 +68,8 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// Where podman, started by fc-agent's service, puts the container's cgroup.
-const PAYLOAD_PARENT: &str = "/sys/fs/cgroup/system.slice/fc-agent.service";
+/// Where podman, started by fc-agent in that cgroup, puts the container's cgroup.
+const PAYLOAD_PARENT: &str = crate::container::CONTAINER_CGROUP;
 const PAYLOAD_PREFIX: &str = "libpod-payload-";
 
 /// The record of a freeze: its id and the cgroups it froze.

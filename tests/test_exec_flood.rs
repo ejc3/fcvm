@@ -4,7 +4,7 @@
 //! does under podman. If that command writes without pause (`yes`), conmon
 //! drains and discards its output, and the two wake each other tens of
 //! thousands of times a second. The command runs in the container's cgroup,
-//! conmon in `fc-agent.service` above it, so every sleep and wake changes the
+//! conmon in `fc-agent.service/container` above it, so every sleep and wake changes the
 //! load of a group runqueue and the kernel reweights the group entities above
 //! it, up to the root.
 //!
