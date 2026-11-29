@@ -184,10 +184,17 @@ mod tests {
             assert!(!a.is_empty(), "retired {m:?} declares no port");
             for r in &ranges {
                 let b = span(r);
-                assert!(a.end <= b.start || b.end <= a.start, "retired {m:?} overlaps {:?}", r.mode);
+                assert!(
+                    a.end <= b.start || b.end <= a.start,
+                    "retired {m:?} overlaps {:?}",
+                    r.mode
+                );
             }
             for (n, b) in retired[i + 1..].iter() {
-                assert!(a.end <= b.start || b.end <= a.start, "retired {m:?} overlaps {n:?}");
+                assert!(
+                    a.end <= b.start || b.end <= a.start,
+                    "retired {m:?} overlaps {n:?}"
+                );
             }
         }
         // ejc3/aws admits one span, from the first published or retired port to the last. It
@@ -266,7 +273,12 @@ mod tests {
         distinct.sort_unstable();
         distinct.dedup();
         assert_eq!(distinct.len(), 512, "each server has a listener of its own");
-        let others: Vec<u16> = got.slots.iter().chain(&got.windows).map(|p| p.unwrap()).collect();
+        let others: Vec<u16> = got
+            .slots
+            .iter()
+            .chain(&got.windows)
+            .map(|p| p.unwrap())
+            .collect();
         assert!(mc.iter().all(|p| !others.contains(p)));
     }
 
