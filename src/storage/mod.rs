@@ -1,3 +1,4 @@
+pub mod cleaner;
 pub mod compact;
 pub mod creates_in_flight;
 pub mod disk;
