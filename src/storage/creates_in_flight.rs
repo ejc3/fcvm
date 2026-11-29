@@ -187,9 +187,19 @@ mod tests {
         let child = Reap(pid);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         while !a_create_is_in_flight(dir.path()) {
-            let mut status = 0;
+            let status = "exited";
             // SAFETY: `pid` is this test's child; WNOHANG does not wait.
-            let gone = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } == pid;
+            // WNOWAIT leaves an exited child a zombie, so `Reap` never signals a freed pid.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            let gone = rc == 0 && unsafe { info.si_pid() } == pid;
             assert!(!gone, "the child could not take the mark (status {status})");
             assert!(
                 std::time::Instant::now() < deadline,
