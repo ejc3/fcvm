@@ -99,22 +99,36 @@ async fn wait_for_new_agent(vm: u32, killed: &str) -> Result<()> {
     }
 }
 
-/// Wait for `fcvm-container` to be running, and return its process. Fails when the VM
-/// exits, or after 60 s.
+/// A guest command that prints the container's process as `<pid> <start time>` (field 22 of
+/// its `/proc/<pid>/stat`), and fails when podman reports it not running or the process is
+/// gone: podman's state can say running for a process conmon never saw die.
+fn container_identity_command() -> String {
+    guest(
+        "set -e; s=$(podman inspect --format '{{.State.Running}} {{.State.Pid}}' \
+         fcvm-container); [ \"${s%% *}\" = true ]; p=${s#* }; \
+         t=$(awk '{print $22}' /proc/$p/stat); echo \"$p $t\"",
+    )
+}
+
+/// The container's process as [`container_identity_command`] prints it.
+async fn container_identity(vm: u32) -> Result<String> {
+    let identity = common::exec_in_vm(vm, &[&container_identity_command()])
+        .await
+        .context("reading the container's process")?;
+    Ok(identity.trim().to_string())
+}
+
+/// Wait until the container's process can be read again after the agent was killed, and
+/// return it. Fails when the VM exits, or after 60 s.
 async fn wait_for_running_container(vm: u32) -> Result<String> {
-    let inspect =
-        guest("podman inspect --format '{{.State.Running}} {{.State.Pid}}' fcvm-container");
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         anyhow::ensure!(
             std::path::Path::new(&format!("/proc/{vm}")).exists(),
             "the VM exited after its agent was killed"
         );
-        let last = match common::exec_in_vm(vm, &[&inspect]).await {
-            Ok(out) => match out.trim().split_once(' ') {
-                Some(("true", pid)) => return Ok(pid.to_string()),
-                _ => out.trim().to_string(),
-            },
+        let last = match container_identity(vm).await {
+            Ok(identity) => return Ok(identity),
             Err(error) => format!("{error:#}"),
         };
         anyhow::ensure!(
@@ -129,14 +143,7 @@ async fn wait_for_running_container(vm: u32) -> Result<String> {
 /// the `nth` time in this VM: a new agent, the same container process, nginx answering and
 /// the VM healthy.
 async fn kill_and_require_take_over(vm: u32, log: &std::path::Path, nth: usize) -> Result<()> {
-    let container = common::exec_in_vm(
-        vm,
-        &[&guest(
-            "podman inspect --format '{{.State.Pid}}' fcvm-container",
-        )],
-    )
-    .await
-    .context("reading the container's process")?;
+    let container = container_identity(vm).await?;
     let nat_rules = guest("iptables -w -t nat -S OUTPUT; ip6tables -w -t nat -S OUTPUT");
     let nat_rules = [nat_rules.as_str()];
     let nat = || common::exec_in_vm(vm, &nat_rules);
@@ -147,10 +154,9 @@ async fn kill_and_require_take_over(vm: u32, log: &std::path::Path, nth: usize) 
     // Once the container runs again, it is the process that ran before the agent died.
     let after = wait_for_running_container(vm).await?;
     anyhow::ensure!(
-        after == container.trim(),
-        "the container's process was {} before the agent died and is {after} after: it was \
-         not kept",
-        container.trim(),
+        after == container,
+        "the container's process (pid, start time) was {container} before the agent died and \
+         is {after} after: it was not kept"
     );
     wait_for_vm_log(log, vm, TAKE_OVER, nth)
         .await
@@ -169,7 +175,15 @@ async fn kill_and_require_take_over(vm: u32, log: &std::path::Path, nth: usize) 
         .context("nginx does not answer after the restart")?;
     common::poll_health_by_pid(vm, 60)
         .await
-        .context("the VM is not healthy after its agent was restarted")
+        .context("the VM is not healthy after its agent was restarted")?;
+    // And still the same process once the take-over has settled.
+    let settled = container_identity(vm).await?;
+    anyhow::ensure!(
+        settled == container,
+        "the container's process (pid, start time) was {container} before the agent died and \
+         is {settled} once the new agent settled: it was not kept"
+    );
+    Ok(())
 }
 
 /// A booted VM whose agent is SIGKILLed keeps its container, whose output reaches the host
