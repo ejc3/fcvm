@@ -1025,11 +1025,34 @@ impl StateManager {
         }
         let mut running = Vec::new();
         for path in &scan.old_states {
-            let Some(state) = std::fs::read(path)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            else {
-                continue;
+            // A state whose liveness cannot be established is not skipped: a running
+            // older VM's state is whole, so a file that cannot be read or parsed is
+            // either a leftover of a host crash (written before this boot) or a state
+            // this build must not convert over.
+            let bytes = match std::fs::read(path) {
+                Ok(bytes) => bytes,
+                // Removed between the scan and this read: its VM has finished.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "reading {}, a state of an older fcvm: whether its VM is running \
+                             is not known, so this store is not converted",
+                            path.display()
+                        )
+                    })
+                }
+            };
+            let state = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                Ok(state) => state,
+                Err(_) if written_before_this_boot(path) => continue,
+                Err(error) => bail!(
+                    "{}, a state of an older fcvm, does not parse ({error}), so whether its \
+                     VM is running is not known and this store is not converted. When no \
+                     fcvm VM is running on this store, remove that file and run this command \
+                     again",
+                    path.display()
+                ),
             };
             let pid = state
                 .get("pid")
@@ -3950,6 +3973,57 @@ mod tests {
             std::fs::read_to_string(dir.path().join(LAYOUT_FILE)).unwrap(),
             format!("{LAYOUT}\n")
         );
+    }
+
+    /// A layout 1 state this build cannot read or parse is not a VM known to be gone: the
+    /// store is refused and left as it was. One a host crash cut short (written before
+    /// this boot) belongs to no running VM and is converted over as before.
+    #[tokio::test]
+    async fn an_older_state_whose_liveness_is_unknown_refuses_the_store() {
+        for unreadable in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("vm-old.json");
+            if unreadable {
+                // A directory where the state file should be: reading it fails.
+                std::fs::create_dir(&path).unwrap();
+            } else {
+                std::fs::write(&path, "{\"pid\": 12").unwrap();
+            }
+            let before = top_level(dir.path());
+            let manager = StateManager::new(dir.path().to_path_buf());
+            for refusal in [
+                format!("{:#}", manager.list_vms().await.unwrap_err()),
+                format!(
+                    "{:#}",
+                    StateManager::new(dir.path().to_path_buf())
+                        .claim_name(&mut named_state("vm-new", "new"))
+                        .await
+                        .unwrap_err()
+                ),
+            ] {
+                assert!(
+                    refusal.contains("vm-old.json") && refusal.contains("not known"),
+                    "{refusal}"
+                );
+            }
+            assert_eq!(top_level(dir.path()), before, "a refused store was changed");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vm-cut.json");
+        std::fs::write(&path, "{\"pid\": 12").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))
+            .unwrap();
+        let manager = StateManager::new(dir.path().to_path_buf());
+        manager
+            .claim_name(&mut named_state("vm-new", "new"))
+            .await
+            .unwrap();
+        assert!(!path.exists(), "a state from before this boot was kept");
     }
 
     /// The names in `dir`, sorted.
