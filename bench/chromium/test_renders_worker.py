@@ -29,12 +29,18 @@ STAND_IN_REQBENCH = textwrap.dedent('''
         return "/stand-in/state"
     class Interrupted(BaseException):
         pass
+    class SurvivedTeardown(RuntimeError):
+        pass
     def run_cdp_request(args, rep, fast):
         calls.append((args.url, rep, fast, args.viewport, args.spawn_prefix[-2]))
         if "explode" in args.url:
             raise RuntimeError("no clone")
         if "interrupt" in args.url:
             raise KeyboardInterrupt()
+        if "survive" in args.url:
+            error = SurvivedTeardown("firecracker outlived the kill")
+            error.record = {"teardown": {"survivors": ["firecracker"]}}
+            raise error
         rec = {"ok": "fail" not in args.url, "blocking_ms": 12.5, "log": None,
                "render": {"image_sha256": "abc", "image_bytes": 7, "viewport": args.viewport,
                           "width": 1280, "height": 720}}
@@ -146,6 +152,23 @@ class WorkerProtocol(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertEqual([row.get("seq") for row in lines[1:]], [1])
         self.assertEqual(lines[1]["ok"], False)
+
+    def test_a_clone_that_survives_teardown_ends_the_worker_and_is_reported(self):
+        status, lines = self.fcvm([
+            {"seq": 1, "page": 0, "url": "https://survive.test/", "level": 4},
+            {"seq": 2, "page": 1, "url": "https://a.test/", "level": 4},
+        ])
+        self.assertEqual(status, 1)
+        rows = [row for row in lines if row.get("seq")]
+        # no second job is taken, and the module is told why the worker ended
+        self.assertEqual([row["seq"] for row in rows], [1])
+        self.assertEqual((rows[0]["ok"], rows[0]["survived"]), (False, True))
+        self.assertIn("firecracker outlived the kill", rows[0]["error"])
+
+    def test_a_clean_row_does_not_report_a_survivor(self):
+        _status, lines = self.fcvm([{"seq": 1, "page": 0, "url": "https://a.test/", "level": 4}])
+        self.assertEqual([row["survived"] for row in lines if row.get("seq") and "ok" in row
+                          and "answered" not in row], [False])
 
     def test_a_kitesurf_job_is_one_row_against_the_engine_it_names(self):
         status, lines = run(["--side", "kitesurf", "--index", "0", "--bench", self.dir.name,

@@ -585,7 +585,22 @@ struct Job {
     level: u32,
     /// Whether the wall was told its answer (an fcvm worker says so before its teardown).
     answered: bool,
+    /// When the wall was told (ms), which is what the job's record is stamped with.
+    answered_at: Option<u64>,
     inject: Option<String>,
+}
+
+impl Job {
+    /// The record's time: the answer's, or `now` for a job that was never answered.
+    fn recorded_at(&self, now: u64) -> u64 {
+        self.answered_at.unwrap_or(now)
+    }
+}
+
+/// Why a worker's row says a clone outlived its teardown, if it does.
+fn survivor_of(row: &Value) -> Option<String> {
+    (row["survived"] == json!(true))
+        .then(|| row["error"].as_str().unwrap_or("unknown").to_string())
 }
 
 struct Worker {
@@ -742,6 +757,9 @@ struct Module {
     inject_files: Vec<PathBuf>,
     /// Where each report written to `report.json` also goes (the agent's connection).
     reports: Option<mpsc::UnboundedSender<RendersReport>>,
+    /// Set when a worker reported a clone that outlived its teardown: no render starts
+    /// after it, and the run ends and fails once its records are written.
+    survivor: Option<String>,
 }
 
 impl Module {
@@ -815,6 +833,9 @@ impl Module {
 
     /// Start renders on `side` until it has its level in flight or no worker can take one.
     async fn dispatch(&mut self, side: usize) {
+        if self.survivor.is_some() {
+            return;
+        }
         while self.sides[side].in_flight < self.sides[side].level {
             if self.sides[side]
                 .wait_until
@@ -836,6 +857,7 @@ impl Module {
                 page,
                 level: s.level,
                 answered: false,
+                answered_at: None,
                 inject,
             };
             let mut line = json!({
@@ -871,6 +893,8 @@ impl Module {
             return;
         };
         job.answered = true;
+        let at = now_ms();
+        job.answered_at = Some(at);
         s.in_flight = s.in_flight.saturating_sub(1);
         if ok {
             s.failed_in_a_row = 0;
@@ -883,7 +907,7 @@ impl Module {
         self.wall.render(&Completed {
             side,
             page: job.page,
-            at: now_ms(),
+            at,
             ms,
             level: job.level,
             error: (!ok).then(|| error.unwrap_or_else(|| "failed".to_string())),
@@ -893,7 +917,7 @@ impl Module {
     fn record(&mut self, side: usize, job: &Job, row: &Value) {
         let line = json!({
             "side": SIDES[side], "seq": job.seq, "page": self.pages[job.page].id,
-            "level": job.level, "at": now_ms(), "ok": row["ok"], "ms": row["ms"],
+            "level": job.level, "at": job.recorded_at(now_ms()), "ok": row["ok"], "ms": row["ms"],
             "cpu_ms": row["cpu_ms"], "sha256": row["sha256"], "bytes": row["bytes"],
             "stage": row["stage"], "error": row["error"], "inject_sha256": job.inject,
             "detail": row["detail"],
@@ -913,6 +937,10 @@ impl Module {
             if self.sides[side].workers[index].job.as_ref().map(|j| j.seq) != seq {
                 tracing::warn!(target: "renders", side = SIDES[side], index, "a row for no job: {line}");
                 return;
+            }
+            if let Some(error) = survivor_of(&row) {
+                tracing::error!(target: "renders", side = SIDES[side], index, "a clone survived teardown: {error}");
+                self.survivor.get_or_insert(error);
             }
             let ok = row["ok"] == json!(true);
             if side == KITE && row["answered"] != json!(true) {
@@ -1678,7 +1706,12 @@ async fn run(
                 }
             }
             event = rx.recv() => match event {
-                Some(event) => module.handle(event).await,
+                Some(event) => {
+                    module.handle(event).await;
+                    if module.survivor.is_some() {
+                        break "a clone that survived teardown";
+                    }
+                }
                 None => break "no worker left",
             },
             _ = every.tick() => {
@@ -1712,6 +1745,9 @@ async fn run(
     module.samples.flush();
     module.write_report("report.json");
     module.write_report("summary.json");
+    if let Some(error) = &module.survivor {
+        bail!("a clone survived teardown ({error}); the run is ended and its measurements after it are not valid");
+    }
     Ok(())
 }
 
@@ -2169,6 +2205,7 @@ async fn start(
         served: Served::default(),
         inject_files,
         reports,
+        survivor: None,
     };
     Ok(Started {
         module,
@@ -2610,6 +2647,56 @@ mod tests {
             let report = wall.report(3_000, None, None);
             assert_eq!(report.sides["fcvm"].search.in_flight, 0);
         }
+    }
+
+    /// A render's record carries the time its answer was given, not the time the worker's
+    /// final row arrived after teardown (renders_analyze.py selects scored renders by it).
+    #[test]
+    fn a_record_is_stamped_with_the_answer_time_not_the_teardown_time() {
+        let source = include_str!("mod.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap()];
+        let record = &source[source.find("    fn record(&mut self").unwrap()..];
+        let record = &record[..record.find("\n    }\n").unwrap()];
+        assert!(record.contains("job.recorded_at(now_ms())"), "{record}");
+        assert!(!record.contains("\"at\": now_ms()"), "{record}");
+        let answer = &source[source.find("    fn answer(&mut self").unwrap()..];
+        let answer = &answer[..answer.find("\n    }\n").unwrap()];
+        assert!(answer.contains("job.answered_at = Some(at)"), "{answer}");
+        let mut job = Job {
+            seq: 1,
+            page: 0,
+            level: 1,
+            answered: false,
+            answered_at: None,
+            inject: None,
+        };
+        assert_eq!(job.recorded_at(99), 99, "a job never answered is stamped when recorded");
+        job.answered_at = Some(5);
+        assert_eq!(job.recorded_at(99), 5);
+    }
+
+    /// A clone that survived teardown ends the run: the module stops and reaps it, rather
+    /// than respawning the worker and measuring on beside a clone still in the cgroup.
+    #[test]
+    fn a_survivor_of_teardown_stops_the_module() {
+        assert_eq!(
+            survivor_of(&json!({"ok": false, "survived": true, "error": "RuntimeError: x"})),
+            Some("RuntimeError: x".to_string())
+        );
+        assert_eq!(survivor_of(&json!({"ok": false, "survived": true})), Some("unknown".to_string()));
+        assert_eq!(survivor_of(&json!({"ok": false, "survived": false})), None);
+        assert_eq!(survivor_of(&json!({"ok": true})), None);
+        let source = include_str!("mod.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap()];
+        let dispatch = &source[source.find("    async fn dispatch(&mut self").unwrap()..];
+        let dispatch = &dispatch[..dispatch.find("\n    }\n").unwrap()];
+        assert!(dispatch.contains("self.survivor.is_some()"), "no job after a survivor");
+        let run = &source[source.find("async fn run(").unwrap()..];
+        let loop_end = run.find("module.starting.shutdown().await;").unwrap();
+        assert!(run[..loop_end].contains("module.survivor.is_some()"), "the loop ends on it");
+        let flushed = run.find("module.write_report(\"summary.json\");").unwrap();
+        let failed = run.find("a clone survived teardown").expect("the run fails");
+        assert!(flushed < failed, "records and the report are written before the run fails");
     }
 
     /// A start is ended by an order to stop or by the end of the agent's connection, and by
