@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { COMPONENTS, HIDDEN_SELECTORS, HIDE_CSS } from "../../scripts/reel-overlays.ts";
 
@@ -7,7 +7,7 @@ const read = (f: string) => readFileSync(new URL(f, WALL_DIR), "utf8");
 
 /** The `./X.tsx` components the wall page imports. */
 function wallComponents(): string[] {
-  return [...read("Wall.tsx").matchAll(/^import .* from "\.\/([A-Za-z]+\.tsx)";$/gm)].map((m) => m[1]!).sort();
+  return [...read("Wall.tsx").matchAll(/from "\.\/([A-Za-z]+\.tsx)"/g)].map((m) => m[1]!).sort();
 }
 
 describe("the reel recorder hides every overlay the wall draws", () => {
@@ -25,11 +25,23 @@ describe("the reel recorder hides every overlay the wall draws", () => {
     }
   });
 
-  it("every hidden selector is a class the page still draws, so a rename cannot leave the list stale", () => {
-    const source = readdirSync(WALL_DIR).filter((f) => f.endsWith(".tsx")).map(read).join("\n");
+  it("every hidden selector is a class a rendered component still sets, so a rename cannot leave the list stale", () => {
+    const source = ["Wall.tsx", ...Object.keys(COMPONENTS)].map(read).join("\n");
     for (const s of HIDDEN_SELECTORS) {
       expect(s, s).toMatch(/^\.[a-z-]+$/);
-      expect(source, s).toMatch(new RegExp(`(className="|className=\\{\`|\\s)${s.slice(1)}[ "\`$]`));
+      const c = s.slice(1);
+      expect(source, s).toMatch(new RegExp(`className=(?:"|\\{\`)(?:[a-z-]+ )*${c}[ "\`$]`));
+    }
+  });
+
+  it("every element Wall's fragment returns over the canvas is the canvas, the wall, a classified component or a hidden class", () => {
+    const wall = read("Wall.tsx");
+    const body = wall.slice(wall.indexOf("  return (\n    <>\n      <canvas"));
+    const top = [...body.matchAll(/^ {6,8}(?:\{[^\n]*?)?<([A-Za-z]+)(?: className=(?:"([^"]+)"|\{`([a-z-]+)))?/gm)].map((m) => ({ tag: m[1]!, cls: m[2] ?? m[3] }));
+    expect(top.length).toBeGreaterThan(9);
+    for (const t of top) {
+      const ok = t.tag === "canvas" || t.cls === "wall" || `${t.tag}.tsx` in COMPONENTS || (t.cls !== undefined && HIDDEN_SELECTORS.includes(`.${t.cls.split(" ")[0]}`));
+      expect(ok, `${t.tag} ${t.cls ?? ""}`).toBe(true);
     }
   });
 

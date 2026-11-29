@@ -24,11 +24,13 @@ export const HIDDEN_SELECTORS: readonly string[] = [
   ".refusal",
   ".reel", // the recording this one replaces, while the fleet still sleeps
   ".sr-only",
+  ".broadcast-note",
+  ".broadcast-dim",
 ];
 
 /** The wall's components and what each is to the reel: `scene` stays, `overlay` is covered by `hides`. */
 export const COMPONENTS: Readonly<Record<string, { role: "scene" | "overlay"; hides: readonly string[] }>> = {
-  "Broadcast.tsx": { role: "scene", hides: [] },
+  "Broadcast.tsx": { role: "overlay", hides: [".broadcast-note", ".broadcast-dim"] }, // the recorder refuses a wall in broadcast mode
   "Landing.tsx": { role: "overlay", hides: [".hud-top"] },
   "ModeSwitch.tsx": { role: "overlay", hides: [".hud-top"] },
   "FocusPanel.tsx": { role: "overlay", hides: [".zoom"] },

@@ -18,9 +18,11 @@ import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "@playwright/test";
-import { HIDE_CSS, HIDDEN_SELECTORS } from "./reel-overlays.ts";
+import { HIDE_CSS } from "./reel-overlays.ts";
 
 const DURATION_S = 26;
+const SETTLE_S = 5; // after the overlays are hidden, before the clip starts
+const PAD_S = 2; // recorded after the clip ends
 const origin = (process.argv[2] ?? "https://stage.fcvm.dev").replace(/\/$/, "");
 const outDir = new URL("../public/media/", import.meta.url).pathname;
 const id = process.env.CF_ACCESS_CLIENT_ID;
@@ -34,8 +36,8 @@ await ctx.route(`${origin}/**`, async (route) => {
   const r = await route.fetch({ headers: { ...route.request().headers(), ...access }, maxRedirects: 0 });
   await route.fulfill({ response: r });
 });
+const t0 = Date.now(); // Playwright starts the video inside newPage
 const page = await ctx.newPage();
-const t0 = Date.now();
 await page.goto(`${origin}/`);
 
 // Awake with every tile live: the recording over the canvas has gone, the canvas is painted, no dark tile is left.
@@ -49,17 +51,31 @@ await page.waitForFunction(
   undefined,
   { timeout: 15 * 60_000 },
 );
+// In broadcast mode the scene is a video, not the canvas: not what this records.
+if ((await page.locator('[data-testid="broadcast-latency"]').count()) > 0) throw new Error("the wall is in broadcast mode; the reel is the canvas");
 const gpus = Number(/(\d+) × Tesla/.exec((await page.locator('[data-testid="spec"]').textContent()) ?? "")?.[1]);
 await page.addStyleTag({ content: HIDE_CSS });
-// Nothing the page draws is left in view: every hidden selector matches nothing visible.
-const visible = await page.evaluate(
-  (sel) => sel.filter((s) => [...document.querySelectorAll(s)].some((e) => getComputedStyle(e).display !== "none")),
-  [...HIDDEN_SELECTORS],
-);
-if (visible.length > 0) throw new Error(`still visible after hiding: ${visible.join(", ")}`);
-const startS = (Date.now() - t0) / 1000 + 0.5;
+// Nothing but the scene is under any point of the image: what is there is the canvas or the page's
+// own empty containers (also catches an overlay that is not in the list).
+const stray = await page.evaluate(() => {
+  const found = new Set<string>();
+  for (let y = 10; y < 720; y += 40) {
+    for (let x = 10; x < 1280; x += 40) {
+      for (const e of document.elementsFromPoint(x, y)) {
+        const bare = ["HTML", "BODY", "CANVAS"].includes(e.tagName);
+        const container = (e.tagName === "MAIN" || e.className === "stage") && (e as HTMLElement).innerText.trim() === "";
+        if (!bare && !container) found.add(`${e.tagName}.${e.className}`);
+      }
+    }
+  }
+  return [...found].slice(0, 10);
+});
+if (stray.length > 0) throw new Error(`something other than the scene is over the image: ${stray.join(", ")}`);
+// Tiles still fading in, or drawn dimmed while their frames catch up, are not in the DOM: hold, then cut.
+await page.waitForTimeout(SETTLE_S * 1000);
+const startS = (Date.now() - t0) / 1000;
 const recordedAt = Date.now();
-await page.waitForTimeout(DURATION_S * 1000 + 1000);
+await page.waitForTimeout(DURATION_S * 1000 + PAD_S * 1000);
 await ctx.close();
 const raw = await page.video()!.path();
 await browser.close();
@@ -80,5 +96,9 @@ writeFileSync(
   `WEBVTT\n\n00:00.000 --> ${mmss}\nThe live wall: ${gpus} Tesla T4 GPUs path-tracing the same scene, fcvm restored from a snapshot on the left, EC2 launched from an AMI on the right.\n`,
 );
 rmSync(work, { recursive: true, force: true });
+for (const f of [mp4, webm]) {
+  const d = Number(spawnSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", f]).stdout.toString());
+  if (Math.abs(d - DURATION_S) > 0.2) throw new Error(`${f} is ${d} s, want ${DURATION_S}`);
+}
 for (const f of [mp4, webm]) console.log(f, statSync(f).size, "bytes");
 console.log(readFileSync(`${outDir}wall-reel.json`, "utf8").trim());
