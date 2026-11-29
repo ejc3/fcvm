@@ -325,8 +325,8 @@ in the image:
   ask usually lands; the bound also covers systemd's 90 s stop timeout. A guest that
   refuses with exit 3 is not asked again.
 - **A source still gated then is left running and reported failed.** The host does not
-  end it: the connections it has go on working behind the gate. (A source whose agent
-  died is another matter today: see #2158 below.) The create fails with
+  end it: the connections it has go on working behind the gate, and a source whose agent
+  died is kept the same way (#2158, below). The create fails with
   `source VM <id> is LEFT WITH ITS NETWORK GATE CLOSED`. The VM's state records
   `network_gate_closed` before the first ask, so a create interrupted while it asks, in
   its first try as in any later one, leaves the record, and the try that opens the gate
@@ -340,21 +340,38 @@ in the image:
   does not hold: it can outlive its gate. On Cloud Hypervisor the plan comes over vsock,
   outside the gate, and the restarted agent used to go on to its container start while
   the prepare believed the guest frozen.
-- **The agent's death still ends the VM** (#2158). systemd kills the container with the
-  agent, the next agent's `podman start` of it fails with 125, and the VM powers off
-  about a second after its boot plan arrives, with or without a snapshot in sight. On
-  Cloud Hypervisor the plan comes at once, so the same happens when the hold on the
-  container's start ends. For a death in the middle of a boundary this section buys a
-  gate that is reopened and no source left running behind a closed gate. It does not
-  keep the source; #2158 is to change that.
+- **An agent that dies is restarted and takes its container over** (#2158). The unit has
+  `KillMode=process`, so the agent's death ends the agent alone: the container, its conmon
+  and podman's client run on, and so do the agent's one-shots and chronyd. The agent runs in
+  the unit's `agent/` cgroup (`DelegateSubgroup=agent`) and starts podman in `container/`
+  beside it (`container::CONTAINER_CGROUP`, where the freeze looks): podman with
+  `--cgroups=split` moves every process of the cgroup it starts in under `runtime/` and
+  enables controllers there, and systemd cannot start a process in such a cgroup
+  (219/CGROUP). Once podman reports the container running, the agent writes
+  `/run/fcvm/container-launch.json` (`container::LaunchRecord`: the plan, what the boot
+  mounted, how the container was launched). An agent that finds it takes the container over
+  (`agent::take_over`) and repeats nothing of the boot: no boot plan (a restored clone is
+  served none), no resolvers or IPv6 address from the boot command line (a restored
+  clone's are its restore's, #2139), no mounts, no start. It starts again what was the dead
+  agent's own: exec, the output connection, the egress proxy and the localhost forwarders.
+  It attaches to the container's output with `podman attach` and takes the exit code from
+  `podman wait`; what the container wrote while no agent was attached is lost
+  (`--log-driver=none`). One that starts in a boundary serves the resume alone until the
+  boundary is over, as the hold below holds a booting agent's start. Such an agent did not
+  run the boot, so it lacks what the boot left in the agent's memory for a restore (the
+  boot's THP mode, the host identity address, the gate template): it writes
+  `/run/fcvm/agent-took-over` before exec opens, a snapshot's prepare refuses that guest
+  before it changes anything, and the agent runs no restore watcher. A container whose
+  FUSE volumes or TTY were the dead agent's is not taken over and the VM powers off, as it
+  does for an agent that died inside a clone's restore (the restore cannot be taken up
+  again) and for a death before the record is written: the next agent repeats the boot and
+  its start fails.
 - **A create whose source's agent died in the boundary fails and discards its image.**
   The agent that starts with the boundary owed writes that into the `owed` mark
   (`note_the_agent_restarted_in_a_boundary`), the resume reports it on its stderr, and
   the host fails the create on the report once the gate is open
   (`resume_paused_source`). An agent that died between the prepare's reply and the pause
-  is in the image, dead or starting, with the container systemd killed; on Firecracker a
-  clone of that image would wait for a boot plan behind its closed gate until the host
-  ended it, and the image can be a cached startup snapshot. The host cannot tell that
+  is in the image, dead or starting, and the image can be a cached startup snapshot. The host cannot tell that
   death from one after the pause, so both fail.
 - **The hold gives up after 300 looks, one a second, that find the gate closed and
   nobody at work on the boundary, and the agent then goes on to its container start
@@ -409,7 +426,7 @@ in the image:
   either fails. The restarted agent's note is a read and a write of the mark, so it takes
   the boundary lock (`note_agent_restart_under_the_lock`) and looks at the mark again
   under it; with the default kill mode no one-shot of the dead agent is alive to hold
-  that lock, and with `KillMode=process` (#2158) one can be, for which the note waits up
+  that lock, and with the unit's `KillMode=process` (#2158) one can be, for which the note waits up
   to ten seconds. A resume that opens the gate
   and cannot remove the manifest or the mark after three tries exits 4, which the host
   reads as an open gate (`reopen_try_of`), and still does what follows an open gate (the

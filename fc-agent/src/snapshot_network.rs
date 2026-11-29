@@ -830,6 +830,11 @@ fn end_restore_boundary_in(marks: &BoundaryMarks) -> Result<()> {
         .context("removing the restore-under-way mark at publication")
 }
 
+/// Whether a restore's epoch was dispatched in this guest and has not published.
+pub fn restore_is_under_way() -> bool {
+    BoundaryMarks::system().restore_under_way()
+}
+
 /// Whether a prepare closed this guest's gate and no resume has opened it (and no restore
 /// has taken the boundary over).
 pub fn source_boundary_is_owed() -> bool {
