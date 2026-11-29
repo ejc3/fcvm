@@ -1,7 +1,7 @@
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Deserialize)]
 pub struct Plan {
     pub image: String,
     #[serde(default)]
@@ -96,12 +96,12 @@ pub struct Plan {
 }
 
 /// The block device holding the NVIDIA driver image.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct GpuDriver {
     pub device: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct VolumeMount {
     pub guest_path: String,
     pub vsock_port: u32,
@@ -109,7 +109,7 @@ pub struct VolumeMount {
     pub read_only: bool,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct ExtraDiskMount {
     pub device: String,
     pub mount_path: String,
@@ -118,13 +118,13 @@ pub struct ExtraDiskMount {
 }
 
 /// A read-only virtio-pmem device (`/dev/pmemN`) holding an ext4 image.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct PmemMount {
     pub device: String,
     pub mount_path: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct NfsMount {
     pub host_ip: String,
     pub host_path: String,
