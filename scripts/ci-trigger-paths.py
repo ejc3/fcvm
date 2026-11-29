@@ -32,6 +32,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 
 ROOT = Path(__file__).resolve().parent.parent
 OPENED = re.compile(r'= \d+<(/[^>]*)>')
@@ -81,18 +82,51 @@ def record(job, command):
         # every call, which took fleet-minecraft's release build past its 30-minute limit
         # (3.6 minutes untraced) and the bench suite past an hour (9.7 minutes). One bench
         # module: 16.1 s untraced, 22.7 s plain, 18.0 s with the filter, the same files read.
-        strace = ['strace', '-f', '--seccomp-bpf', '-qq', '-y', '-e', 'trace=open,openat,openat2',
+        # -I1: with -o FILE and a command strace blocks SIGTERM, which is how it is stopped.
+        strace = ['strace', '-f', '--seccomp-bpf', '-I1', '-qq', '-y', '-e', 'trace=open,openat,openat2',
                   '-e', 'status=successful', '-o', str(trace)]
         # A traced setuid program (sudo, which several of these tests run) does not gain
         # its privileges under ptrace. strace run as root with -u runs the command as this
         # user and lets setuid programs work, so use that when sudo needs no password.
-        if os.geteuid() != 0 and subprocess.run(['sudo', '-n', 'true'], capture_output=True).returncode == 0:
+        as_root = os.geteuid() != 0 and subprocess.run(['sudo', '-n', 'true'], capture_output=True).returncode == 0
+        if as_root:
             user = pwd.getpwuid(os.geteuid()).pw_name
             # sudo may refuse to keep the environment (GitHub's runners do), so hand it over
             # as env arguments.
             environment = [f'{k}={v}' for k, v in os.environ.items() if '=' not in k]
             strace = ['sudo', '-n', 'env', *environment, *strace, '-u', user]
-        code = subprocess.run([*strace, '--', *command]).returncode
+        # strace -f returns when the last traced process exits, and a test can leave one
+        # running: rootless podman's pause process (catatonit) kept fleet-minecraft's step
+        # waiting until the job's timeout after every test had passed. The command runs
+        # under a wrapper that writes strace's pid and then the command's exit status to a
+        # FIFO; on the status, strace is stopped, which detaches from what is left running.
+        fifo = Path(tmp) / 'status'
+        os.mkfifo(fifo)
+        wrapper = ['sh', '-c', 'echo "$PPID" > "$0"; "$@"; rc=$?; echo "$rc" > "$0"; exit "$rc"', str(fifo)]
+        tracer = subprocess.Popen([*strace, '--', *wrapper, *command])
+        status = {}
+
+        def listen():
+            with open(fifo) as f:
+                status['strace'] = f.readline().strip()
+            with open(fifo) as f:
+                status['rc'] = f.readline().strip()
+            done.set()
+
+        def reap():
+            tracer.wait()
+            done.set()
+
+        done = threading.Event()
+        threading.Thread(target=listen, daemon=True).start()
+        threading.Thread(target=reap, daemon=True).start()
+        done.wait()
+        if tracer.poll() is None and status.get('rc', '') != '':
+            pid = status.get('strace', '')
+            kill = ['kill', '-TERM', pid]
+            subprocess.run(['sudo', '-n', *kill] if as_root else kill, capture_output=True)
+            tracer.wait()
+        code = int(status['rc']) if status.get('rc', '').isdigit() else tracer.returncode
         if not trace.exists():
             sys.exit(f'record: strace wrote no trace for {command}')
         found = opened(trace, tracked())
