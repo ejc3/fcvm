@@ -227,7 +227,7 @@ while IFS= read -r f; do
   # failing in it. The job's last step (scripts/ci-trigger-paths.py check) fails when a
   # tracked file its tests opened is not sent here.
   case "$f" in
-    src/*|fuse-pipe/*|failpoint/*|exec-proto/*|Cargo.toml|.cargo/*|Makefile|rootfs-config.toml|.github/workflows/*|scripts/cargo-target-*.sh|scripts/ci-pr-scope.sh|scripts/test-ci-stack-scope.py|scripts/cached-download.sh|scripts/phone/*|fleet/core/*|fleet/potato/*|fleet/web/core/layout.ts|fleet/web/scripts/*|.claude/skills/nightly-dogfood/*|bench/chromium/results/renders-*|bench/chromium/renders_*|bench/chromium/kitesurf_*|bench/chromium/corpus_campaign.sh)
+    src/*|fuse-pipe/*|failpoint/*|exec-proto/*|Cargo.toml|.cargo/*|Makefile|rootfs-config.toml|.github/workflows/*|scripts/cargo-target-*.sh|scripts/ci-pr-scope.sh|scripts/test-ci-stack-scope.py|scripts/cached-download.sh|scripts/phone/*|scripts/podman-build-proxy-args.sh|docs/fleet/minecraft.md|fleet/core/*|fleet/potato/*|fleet/web/core/layout.ts|fleet/web/scripts/*|.claude/skills/nightly-dogfood/*|bench/chromium/results/renders-*|bench/chromium/renders_*|bench/chromium/kitesurf_*|bench/chromium/corpus_campaign.sh)
       fleet=true; echo "the fleet renderer's tests read it: $f" ;;
   esac
   # A fourth: whether the bench harness's tests read it. They pin constants, texts and
