@@ -77,6 +77,54 @@ async fn wait_for_vm_log(log: &std::path::Path, vm: u32, marker: &str, times: us
     }
 }
 
+/// Wait for systemd's next fc-agent: a main PID other than `killed`, answering exec. Fails
+/// when the VM exits, or after 60 s.
+async fn wait_for_new_agent(vm: u32, killed: &str) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        anyhow::ensure!(
+            std::path::Path::new(&format!("/proc/{vm}")).exists(),
+            "the VM exited after its agent was killed"
+        );
+        let last = match agent_pid(vm).await {
+            Ok(pid) if pid != killed && pid != "0" && !pid.is_empty() => return Ok(()),
+            Ok(pid) => format!("main PID {pid}"),
+            Err(error) => format!("{error:#}"),
+        };
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "no new fc-agent answered within 60 s of the kill of {killed}; last: {last}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Wait for `fcvm-container` to be running, and return its process. Fails when the VM
+/// exits, or after 60 s.
+async fn wait_for_running_container(vm: u32) -> Result<String> {
+    let inspect =
+        guest("podman inspect --format '{{.State.Running}} {{.State.Pid}}' fcvm-container");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        anyhow::ensure!(
+            std::path::Path::new(&format!("/proc/{vm}")).exists(),
+            "the VM exited after its agent was killed"
+        );
+        let last = match common::exec_in_vm(vm, &[&inspect]).await {
+            Ok(out) => match out.trim().split_once(' ') {
+                Some(("true", pid)) => return Ok(pid.to_string()),
+                _ => out.trim().to_string(),
+            },
+            Err(error) => format!("{error:#}"),
+        };
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "the container is not running 60 s after its agent was killed; last: {last}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 /// Kill the agent of a running VM and require the next one to take the container over, for
 /// the `nth` time in this VM: a new agent, the same container process, nginx answering and
 /// the VM healthy.
@@ -95,29 +143,18 @@ async fn kill_and_require_take_over(vm: u32, log: &std::path::Path, nth: usize) 
     let nat_before = nat().await.context("reading the guest's nat rules")?;
     let killed = agent_pid(vm).await?;
     kill_agent(vm).await?;
+    wait_for_new_agent(vm, &killed).await?;
+    // Once the container runs again, it is the process that ran before the agent died.
+    let after = wait_for_running_container(vm).await?;
+    anyhow::ensure!(
+        after == container.trim(),
+        "the container's process was {} before the agent died and is {after} after: it was \
+         not kept",
+        container.trim(),
+    );
     wait_for_vm_log(log, vm, TAKE_OVER, nth)
         .await
         .context("no agent took the container over after the agent was killed")?;
-    let restarted = agent_pid(vm).await?;
-    anyhow::ensure!(
-        restarted != killed,
-        "fc-agent is still PID {killed} after it was killed"
-    );
-    let after = common::exec_in_vm(
-        vm,
-        &[&guest(
-            "podman inspect --format '{{.State.Pid}}' fcvm-container",
-        )],
-    )
-    .await
-    .context("reading the container's process after the restart")?;
-    anyhow::ensure!(
-        after.trim() == container.trim(),
-        "the container's process was {} before the agent died and is {} after: it was not \
-         kept",
-        container.trim(),
-        after.trim()
-    );
     // The rules the boot added are still in the kernel, and the new agent adds none again
     // (the egress proxy's redirect).
     let nat_after = nat()

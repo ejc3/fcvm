@@ -1687,6 +1687,23 @@ mod tests {
             assert!(!take_over.contains(step), "the take-over calls {step}");
         }
         assert!(take_over.contains("container::take_over(&record, &output)"));
+        // What is not taken over is refused before the guest is marked and exec opens: a
+        // TTY and FUSE volumes were the dead agent's, and so was a restore under way.
+        let marked = take_over.find("container::mark_taken_over(").unwrap();
+        for refusal in [
+            "!plan.tty,",
+            "plan.volumes.is_empty(),",
+            "!crate::snapshot_network::restore_is_under_way(),",
+        ] {
+            let at = take_over
+                .find(refusal)
+                .unwrap_or_else(|| panic!("the take-over no longer refuses {refusal}"));
+            assert!(
+                at < marked,
+                "{refusal} is checked after the guest is marked"
+            );
+            assert!(take_over[..at].trim_end().ends_with("anyhow::ensure!("));
+        }
     }
 
     /// The NVIDIA driver loads at boot, once its image is mounted and before the
