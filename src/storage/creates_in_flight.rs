@@ -6,9 +6,16 @@
 //! else writing, that is cheaper than a reflink of the disk (#2252). A snapshot create
 //! dirties a great deal (its staging subvolume snapshot, the memory diff written into a file
 //! that shares its parent's extents, the deletion of the generation it replaces), so a clone
-//! that starts while one runs waits out the create's commits: in `potatobench burst`, K wakes
-//! beside K sleeps, the clone's disk step took 33 to 40 ms at the median and 75 to 86 ms at
-//! p90, against 12 and 16 ms for a reflink of the same disk (#2301).
+//! that starts while one runs waits out the create's commits. In `potatobench burst` at 8
+//! wakes beside 8 sleeps (7.3.6-fcvm, local NVMe) the median disk step was about the same
+//! either way (17 to 21 ms as a snapshot, 19 as a reflink), its p90 55 to 62 ms against 28 to
+//! 30, single disk steps took up to 900 ms, and wakes took p50 140 to 152 ms, p90 233 ms
+//! against 124 to 125 ms and 163 ms (#2301). On the stock 7.0 kernel with the store on a
+//! loop device the median moved too (33 to 40 ms against 12).
+//!
+//! The mark is per directory of snapshots, so per data directory: a create in another data
+//! directory on the same filesystem (root's beside a user's) commits on the same filesystem
+//! and is not seen.
 //!
 //! Every snapshot create holds a read lock (an open file description lock, which the kernel
 //! drops when the process dies) on the first byte of one file in the directory that holds the
@@ -52,7 +59,7 @@ fn ofd_lock(
 }
 
 /// The mark file, made readable and writable by every user when this call makes it, as the
-/// store's other lock files are: root's creates and a user's clones share a store.
+/// store's other lock files are: root and a user can share a data directory.
 fn open_mark(snapshots_dir: &Path, create: bool) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let path = mark_path(snapshots_dir);
@@ -158,12 +165,26 @@ mod tests {
         if pid == 0 {
             unsafe {
                 let fd = libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CREAT, 0o666);
-                libc::fcntl(fd, libc::F_OFD_SETLK, &mut lock as *mut libc::flock);
+                if fd < 0 || libc::fcntl(fd, libc::F_OFD_SETLK, &mut lock as *mut libc::flock) != 0
+                {
+                    libc::_exit(1);
+                }
                 loop {
                     libc::pause();
                 }
             }
         }
+        // Killed and reaped on every way out of the test, a failed assertion included.
+        struct Reap(libc::pid_t);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::kill(self.0, libc::SIGKILL);
+                    libc::waitpid(self.0, std::ptr::null_mut(), 0);
+                }
+            }
+        }
+        let child = Reap(pid);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         while !a_create_is_in_flight(dir.path()) {
             assert!(
@@ -172,10 +193,7 @@ mod tests {
             );
             std::thread::yield_now();
         }
-        unsafe {
-            libc::kill(pid, libc::SIGKILL);
-            libc::waitpid(pid, std::ptr::null_mut(), 0);
-        }
+        drop(child);
         assert!(!a_create_is_in_flight(dir.path()));
     }
 
@@ -194,6 +212,26 @@ mod tests {
         assert!(!a_create_is_in_flight(dir.path()));
         held.pop();
         assert!(take_reflink_slot(dir.path()).is_some());
+    }
+
+    /// Every snapshot create marks itself in flight before it stages anything: the
+    /// Firecracker create, the Cloud Hypervisor create and the disk-only create.
+    #[test]
+    fn every_snapshot_create_marks_itself_in_flight() {
+        let common = include_str!("../commands/common.rs");
+        for create in [
+            "pub async fn create_snapshot_core(",
+            "pub async fn create_snapshot_ch(",
+            "async fn create_disk_only_snapshot_core(",
+        ] {
+            let body = &common[common.find(create).unwrap_or_else(|| panic!("no {create}"))..];
+            let body = &body[..body.find("\n}\n").unwrap()];
+            let marked = body
+                .find("let _create_in_flight = mark_create_in_flight(")
+                .unwrap_or_else(|| panic!("{create} does not mark itself in flight"));
+            let staged = body.find("clear_staging(").expect("the create stages");
+            assert!(marked < staged, "{create} marks itself after it stages");
+        }
     }
 
     /// The mark file's name is never a snapshot's or a snapshot sibling's.

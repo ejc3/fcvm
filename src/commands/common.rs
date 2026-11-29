@@ -5506,6 +5506,8 @@ fn mark_create_in_flight(
     snapshot_dir: &Path,
 ) -> Option<crate::storage::creates_in_flight::CreateInFlight> {
     let snapshots_dir = snapshot_dir.parent()?;
+    // The first create of a store makes the directory that holds the snapshots.
+    let _ = std::fs::create_dir_all(snapshots_dir);
     crate::storage::creates_in_flight::mark_create_in_flight(snapshots_dir)
         .map_err(|error| {
             debug!(dir = %snapshots_dir.display(), %error, "could not mark the snapshot create in flight")
@@ -6536,6 +6538,7 @@ pub async fn create_disk_only_snapshot_core(
         .ok_or_else(|| anyhow::anyhow!("invalid memory_path in snapshot config"))?
         .to_path_buf();
     let temp_snapshot_dir = snapshot_sibling(&snapshot_dir, "creating");
+    let _create_in_flight = mark_create_in_flight(&snapshot_dir);
 
     let _staging = record_snapshot_staging(&snapshot_dir)?;
     crate::storage::disk::clear_staging(&temp_snapshot_dir).await?;
