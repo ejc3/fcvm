@@ -246,6 +246,43 @@ class Summary(unittest.TestCase):
         self.assertEqual([r["window"]["last_s"] for r in doc["regimes"]], [0.0, 5.0])
         self.assertEqual(doc["regimes"][0]["window"]["skip_s"], 2.0)
 
+    def test_the_summary_is_never_a_part_of_a_document_to_a_reader(self):
+        write_run(self.root, "a")
+        out = os.path.join(self.root, "summary.json")
+        with open(out, "w") as handle:
+            handle.write("old\n")
+        seen = []
+        real_replace = os.replace
+
+        def replace(source, target):
+            # at the rename the published file still holds the old document, and the
+            # new one is whole under another name
+            with open(out) as published, open(source) as staged:
+                seen.append((published.read(), json.loads(staged.read())["campaign"], source, target))
+            real_replace(source, target)
+
+        args = [self.root, "--name", "c", "--regime", "one=a,skip=2", "--out", out]
+        with mock.patch.object(os, "replace", replace):
+            self.assertEqual(renders_campaign.main(args), 0)
+        self.assertEqual(len(seen), 1, "the summary was not renamed into place")
+        old, name, source, target = seen[0]
+        self.assertEqual((old, name, target), ("old\n", "c", out))
+        self.assertNotEqual(source, out)
+        self.assertEqual(json.load(open(out))["campaign"], "c")
+        self.assertEqual(sorted(os.listdir(self.root)).count("summary.json"), 1)
+        self.assertEqual([n for n in os.listdir(self.root) if n.endswith(".tmp")], [])
+
+    def test_a_summary_that_cannot_be_renamed_leaves_the_old_one_and_no_temporary(self):
+        write_run(self.root, "a")
+        out = os.path.join(self.root, "summary.json")
+        with open(out, "w") as handle:
+            handle.write("old\n")
+        with mock.patch.object(os, "replace", side_effect=OSError("no")):
+            with self.assertRaises(OSError):
+                renders_campaign.main([self.root, "--name", "c", "--regime", "one=a,skip=2", "--out", out])
+        self.assertEqual(open(out).read(), "old\n")
+        self.assertEqual([n for n in os.listdir(self.root) if n.endswith(".tmp")], [])
+
     def test_a_regime_argument_is_label_run_and_a_window(self):
         self.assertEqual(renders_campaign.parse_regime("held=c-held-a,skip=60"), ("held", "c-held-a", 60.0, 0.0))
         self.assertEqual(renders_campaign.parse_regime("s=run,last=300"), ("s", "run", 30.0, 300.0))

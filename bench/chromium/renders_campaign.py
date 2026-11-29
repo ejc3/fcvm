@@ -29,6 +29,7 @@ import json
 import os
 import re
 import sys
+import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import campaign_summary  # noqa: E402
@@ -249,8 +250,19 @@ def main(argv=None):
             return 2
         text = json.dumps(summary, indent=1, sort_keys=True) + "\n"
         if opts.out:
-            with open(opts.out, "w") as handle:
-                handle.write(text)
+            # A reader of the published file sees the old document or this one, never a
+            # part of it: write beside it under a name of our own, then rename over it.
+            temporary = f"{opts.out}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+            try:
+                with open(temporary, "w") as handle:
+                    handle.write(text)
+                os.replace(temporary, opts.out)
+            except BaseException:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+                raise
         else:
             sys.stdout.write(text)
     return 0
