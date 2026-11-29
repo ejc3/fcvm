@@ -599,8 +599,7 @@ impl Job {
 
 /// Why a worker's row says a clone outlived its teardown, if it does.
 fn survivor_of(row: &Value) -> Option<String> {
-    (row["survived"] == json!(true))
-        .then(|| row["error"].as_str().unwrap_or("unknown").to_string())
+    (row["survived"] == json!(true)).then(|| row["error"].as_str().unwrap_or("unknown").to_string())
 }
 
 struct Worker {
@@ -2670,7 +2669,11 @@ mod tests {
             answered_at: None,
             inject: None,
         };
-        assert_eq!(job.recorded_at(99), 99, "a job never answered is stamped when recorded");
+        assert_eq!(
+            job.recorded_at(99),
+            99,
+            "a job never answered is stamped when recorded"
+        );
         job.answered_at = Some(5);
         assert_eq!(job.recorded_at(99), 5);
     }
@@ -2683,20 +2686,34 @@ mod tests {
             survivor_of(&json!({"ok": false, "survived": true, "error": "RuntimeError: x"})),
             Some("RuntimeError: x".to_string())
         );
-        assert_eq!(survivor_of(&json!({"ok": false, "survived": true})), Some("unknown".to_string()));
+        assert_eq!(
+            survivor_of(&json!({"ok": false, "survived": true})),
+            Some("unknown".to_string())
+        );
         assert_eq!(survivor_of(&json!({"ok": false, "survived": false})), None);
         assert_eq!(survivor_of(&json!({"ok": true})), None);
         let source = include_str!("mod.rs");
         let source = &source[..source.find("#[cfg(test)]").unwrap()];
         let dispatch = &source[source.find("    async fn dispatch(&mut self").unwrap()..];
         let dispatch = &dispatch[..dispatch.find("\n    }\n").unwrap()];
-        assert!(dispatch.contains("self.survivor.is_some()"), "no job after a survivor");
+        assert!(
+            dispatch.contains("self.survivor.is_some()"),
+            "no job after a survivor"
+        );
         let run = &source[source.find("async fn run(").unwrap()..];
         let loop_end = run.find("module.starting.shutdown().await;").unwrap();
-        assert!(run[..loop_end].contains("module.survivor.is_some()"), "the loop ends on it");
+        assert!(
+            run[..loop_end].contains("module.survivor.is_some()"),
+            "the loop ends on it"
+        );
         let flushed = run.find("module.write_report(\"summary.json\");").unwrap();
-        let failed = run.find("a clone survived teardown").expect("the run fails");
-        assert!(flushed < failed, "records and the report are written before the run fails");
+        let failed = run
+            .find("a clone survived teardown")
+            .expect("the run fails");
+        assert!(
+            flushed < failed,
+            "records and the report are written before the run fails"
+        );
     }
 
     /// A start is ended by an order to stop or by the end of the agent's connection, and by
