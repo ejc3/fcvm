@@ -1455,9 +1455,15 @@ mod tests {
         volumes(&[guest_path]).remove(0)
     }
 
-    /// A wait that neither returns nor gives up within this is a hang of the function
-    /// under test, not a slow machine: the patiences the tests pass are far shorter.
-    const WAIT_HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(120);
+    /// The workspace's shared hang guard for a test's waits, kept under the test runner's
+    /// own kill (tests/common/hang_guard.rs, included by source).
+    #[allow(dead_code)]
+    mod hang_guard {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../tests/common/hang_guard.rs"
+        ));
+    }
 
     /// `wait_for_fuse_mount` on a thread of its own, and how often it looked at the mount.
     fn wait_within_the_hang_guard(
@@ -1468,15 +1474,14 @@ mod tests {
         let looks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = looks.clone();
         let (done_tx, done) = std::sync::mpsc::channel();
+        let guard = hang_guard::HangGuard::start();
         std::thread::spawn(move || {
             let result = wait_for_fuse_mount(&volume_at("/mnt/volume"), &ended, patience, || {
                 counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == usable_at_look
             });
             let _ = done_tx.send(result);
         });
-        let result = done
-            .recv_timeout(WAIT_HANG_GUARD)
-            .expect("wait_for_fuse_mount neither returned nor gave up within the hang guard");
+        let result = guard.recv(&done, "wait_for_fuse_mount to return or give up");
         (result, looks.load(std::sync::atomic::Ordering::SeqCst))
     }
 
