@@ -12906,18 +12906,24 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         assert!(guard.contains(
             "super::common::reopen_source_network(vsock, vm_id, phase == Phase::Paused)"
         ));
-        for (file, caller) in [
-            (include_str!("snapshot.rs"), "async fn cmd_snapshot_create("),
+        // `cmd_snapshot_create` also hands it to the disk-only creator, whose guard holds it.
+        for (file, caller, creators) in [
+            (
+                include_str!("snapshot.rs"),
+                "async fn cmd_snapshot_create(",
+                3,
+            ),
             (
                 include_str!("podman/snapshot.rs"),
                 "async fn create_podman_snapshot(",
+                2,
             ),
         ] {
             let body = body_of(file, caller);
             assert_eq!(
                 body.matches("&_vm_lock,").count(),
-                2,
-                "{caller} hands both creators the per-VM snapshot lock it holds"
+                creators,
+                "{caller} hands every creator the per-VM snapshot lock it holds"
             );
         }
     }
