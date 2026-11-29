@@ -265,12 +265,17 @@ def declared_ports(mode, family, half="fcvm"):
     host = ports["gpu_host_ipv4"]
     # The front's port, routed by server name, and while hosts on images from before the front
     # remain (fleet/PROTOCOL.md, "The IPv4 front"), the place's own port when its mode's range
-    # is published. A range that is not published (Minecraft's) is the front's backends only.
+    # is published, or in a retired range of its mode (an agent from before the range moved).
+    # A range that is not published (Minecraft's) is the front's backends only.
+    def span(x):
+        first = host["base"] + x["offset"]
+        return set(range(first, first + x["count"]))
     r = {x["mode"]: x for x in host["ranges"]}[RANGE_OF[mode]]
-    if not r["published"]:
-        return {host["sni_port"]}
-    first = host["base"] + r["offset"]
-    return {host["sni_port"]} | set(range(first, first + r["count"]))
+    ports = {host["sni_port"]} | (span(r) if r["published"] else set())
+    for x in host["retired"]:
+        if x["mode"] == RANGE_OF[mode]:
+            ports |= span(x)
+    return ports
 
 
 def checked(url, path, ports):

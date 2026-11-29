@@ -28,6 +28,16 @@ pub struct HostIpv4 {
     /// The production `--tls-publish-base`. Offsets are relative to the base the agent is given.
     pub base: u16,
     pub ranges: Vec<Range>,
+    /// Ports an agent from before a mode's range moved still listens on. ejc3/aws keeps
+    /// admitting them while a host can boot such an image; no agent allocates them.
+    pub retired: Vec<Retired>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Retired {
+    pub mode: Mode,
+    pub offset: u16,
+    pub count: u16,
 }
 
 #[derive(Debug, Deserialize)]
@@ -163,11 +173,33 @@ mod tests {
         for m in [Mode::Slot, Mode::Windows, Mode::Minecraft, Mode::Aggregate] {
             assert_eq!(ranges.iter().filter(|r| r.mode == m).count(), 1, "{m:?}");
         }
-        // ejc3/aws admits one span, from the first published port to the last. It starts at the
-        // base, and no host-local port is inside it.
+        // A retired range is no range's, and no other retired range's.
+        let retired: Vec<_> = d
+            .gpu_host_ipv4
+            .retired
+            .iter()
+            .map(|r| (r.mode, r.offset as u32..r.offset as u32 + r.count as u32))
+            .collect();
+        for (i, (m, a)) in retired.iter().enumerate() {
+            assert!(!a.is_empty(), "retired {m:?} declares no port");
+            for r in &ranges {
+                let b = span(r);
+                assert!(a.end <= b.start || b.end <= a.start, "retired {m:?} overlaps {:?}", r.mode);
+            }
+            for (n, b) in retired[i + 1..].iter() {
+                assert!(a.end <= b.start || b.end <= a.start, "retired {m:?} overlaps {n:?}");
+            }
+        }
+        // ejc3/aws admits one span, from the first published or retired port to the last. It
+        // starts at the base, and no host-local port is inside it.
         let published: Vec<_> = ranges.iter().filter(|r| r.published).collect();
         assert_eq!(published.first().map(|r| r.offset), Some(0));
-        let admitted = published.iter().map(|r| span(r).end).max().unwrap();
+        let admitted = published
+            .iter()
+            .map(|r| span(r).end)
+            .chain(retired.iter().map(|(_, a)| a.end))
+            .max()
+            .unwrap();
         for r in ranges.iter().filter(|r| !r.published) {
             assert!(
                 r.offset as u32 >= admitted,

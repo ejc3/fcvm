@@ -2347,11 +2347,14 @@ fleet's one group, shared with the EC2 tiles). A published range can leave the s
 group once no host runs an older image: then no published name carries a port other than 443
 (check the coordinator's state for a `frame_url_v4` with a port), and the places' ports are
 only the front's backends. The viewer-path smoke accepts both 443 and a place's own port in a
-published range until then, and only 443 for a range that is not published. Minecraft's range
-left the published ones first (#2119). An agent built before that listens for Minecraft's
-view sockets at offsets 12 to 15 and runs at most 4 servers; those offsets stay inside the
-span the security group admits and are not reused. One built after it runs up to 1024, whose
-listeners only the front reaches. The host
+published range or a retired one of its mode until then, and only 443 otherwise. Minecraft's
+range left the published ones first (#2119). An agent built before that listens for
+Minecraft's view sockets at offsets 12 to 15 and runs at most 4 servers; those offsets are
+`gpu_host_ipv4.retired`, which the security group keeps admitting while a host can boot such
+an image and no agent allocates. One built after it runs up to 1024, whose listeners only the
+front reaches, and its image says so (`MINECRAFT_SERVERS_MAX` in
+`/etc/fcvm-fleet/minecraft.env`, `fleet/ami/host/build.sh`): the host bootstrap gives
+`--minecraft` past 4 only to such an image. The host
 AMI's unit (`fcvm-fleet-agent.service`, `ExecStart=/usr/local/bin/fcvm fleet agent
 $FLEET_AGENT_ARGS`) takes, in `/etc/fcvm-fleet/agent.env`:
 

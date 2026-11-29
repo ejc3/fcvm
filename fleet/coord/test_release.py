@@ -765,7 +765,8 @@ class ViewerPathTests(unittest.TestCase):
 
     def test_a_port_outside_the_declaration_fails_before_any_connection(self):
         with patch.object(smoke, "Socket", side_effect=AssertionError("connected")):
-            for mode, port in (("windows", 20205), ("wall", 20208), ("minecraft", 20216), ("phones", 20300)):
+            for mode, port in (("windows", 20205), ("wall", 20208), ("minecraft", 20216), ("phones", 20300),
+                               ("windows", 20212), ("wall", 20215)):
                 with self.subTest(mode=mode, port=port):
                     tile = {"id": "x:1", "slot": "x-1", "phase": "running",
                             "frame_url_v4": f"wss://x-1-abcdefgh-v4.tiles.fcvm.dev:{port}" + ("/view" if mode == "minecraft" else "/frames")}
@@ -785,8 +786,8 @@ class ViewerPathTests(unittest.TestCase):
         self.assertEqual(smoke.declared_ports("wall", "v4", "ec2"), {443})
         self.assertEqual(smoke.declared_ports("minecraft", "v6"), {443})
         # A Minecraft server's IPv4 listener is local to its host (#2119): viewers reach it on
-        # the front only.
-        self.assertEqual(smoke.declared_ports("minecraft", "v4"), {443})
+        # the front, and on the ports an agent from before the move listens on (retired).
+        self.assertEqual(smoke.declared_ports("minecraft", "v4"), {443} | set(range(base + 12, base + 16)))
 
     def test_a_minecraft_url_on_a_listener_port_fails_before_any_connection(self):
         ports = json.loads((HERE.parent / "published-ports.json").read_text())
@@ -794,9 +795,8 @@ class ViewerPathTests(unittest.TestCase):
         mc = {r["mode"]: r for r in host["ranges"]}["minecraft"]
         local = host["base"] + mc["offset"]
         with patch.object(smoke, "Socket", side_effect=AssertionError("connected")):
-            # The ports Minecraft's view sockets had while they were published, and the first
-            # and the last of its host-local range.
-            for port in (20212, 20215, local, local + mc["count"] - 1):
+            # The first and the last of Minecraft's host-local range, and the aggregator's port.
+            for port in (local, local + mc["count"] - 1, 20216):
                 with self.subTest(port=port):
                     tile = {"id": "mc:1", "slot": "mc-1", "phase": "running",
                             "frame_url_v4": f"wss://mc-1-abcdefgh-v4.tiles.fcvm.dev:{port}/view"}
