@@ -784,6 +784,24 @@ class ViewerPathTests(unittest.TestCase):
         self.assertEqual(smoke.declared_ports("phones", "v4"), smoke.declared_ports("wall", "v4"))
         self.assertEqual(smoke.declared_ports("wall", "v4", "ec2"), {443})
         self.assertEqual(smoke.declared_ports("minecraft", "v6"), {443})
+        # A Minecraft server's IPv4 listener is local to its host (#2119): viewers reach it on
+        # the front only.
+        self.assertEqual(smoke.declared_ports("minecraft", "v4"), {443})
+
+    def test_a_minecraft_url_on_a_listener_port_fails_before_any_connection(self):
+        ports = json.loads((HERE.parent / "published-ports.json").read_text())
+        host = ports["gpu_host_ipv4"]
+        mc = {r["mode"]: r for r in host["ranges"]}["minecraft"]
+        local = host["base"] + mc["offset"]
+        with patch.object(smoke, "Socket", side_effect=AssertionError("connected")):
+            # The ports Minecraft's view sockets had while they were published, and the first
+            # and the last of its host-local range.
+            for port in (20212, 20215, local, local + mc["count"] - 1):
+                with self.subTest(port=port):
+                    tile = {"id": "mc:1", "slot": "mc-1", "phase": "running",
+                            "frame_url_v4": f"wss://mc-1-abcdefgh-v4.tiles.fcvm.dev:{port}/view"}
+                    p = smoke.probe_tile("minecraft", "fcvm", tile, "v4", None, "v-1", [])
+                    self.assertEqual((p.ok, p.error[1]), (False, "a port outside fleet/published-ports.json for its mode and family"))
 
     def test_a_socket_whose_tls_handshake_never_answers_fails(self):
         # Windows over IPv6: the TCP connection opened and the TLS handshake never answered.

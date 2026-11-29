@@ -1,15 +1,15 @@
 {
-  "about": "Every port a viewer's browser connects to, by address family and mode. The only declaration: the host agent allocates from it (src/fleet/agent/ports.rs), the viewer-path smoke checks each published URL against it (fleet/coord/stage-smoke.py), and ejc3/aws derives the GPU hosts' security group from it. A GPU host publishes every place on its one public IPv4 address at gpu_host_ipv4.sni_port, routed by TLS server name (src/fleet/agent/sni.rs) to the place's own listener at gpu_host_ipv4.base (the agent's --tls-publish-base) plus the place's offset in its mode's range plus its index there. Those per-place ports were published to viewers before sni_port and stay open to them until every host runs an image with the front (fleet/PROTOCOL.md, \"The IPv4 front\").",
+  "about": "Every port a viewer's browser connects to, by address family and mode, and the host-local ports behind them. The only declaration: the host agent allocates from it (src/fleet/agent/ports.rs), the viewer-path smoke checks each published URL against it (fleet/coord/stage-smoke.py), and ejc3/aws derives the GPU hosts' security group from its published ranges. A GPU host publishes every place on its one public IPv4 address at gpu_host_ipv4.sni_port, routed by TLS server name (src/fleet/agent/sni.rs) to the place's own listener at gpu_host_ipv4.base (the agent's --tls-publish-base) plus the place's offset in its mode's range plus its index there. A range with published true is also admitted by the security group, for hosts on images from before the front (fleet/PROTOCOL.md, \"The IPv4 front\"); a range with published false is reached only through the front, so its count is how many places of the mode one host can run, not a security group rule. Every local range sits after every published one. Offsets 12 to 15 held the Minecraft view sockets while they were published, and stay unused so that no published port moves.",
   "ipv6_port": 443,
   "ec2_tile_ipv4_port": 443,
   "gpu_host_ipv4": {
     "sni_port": 443,
     "base": 20200,
     "ranges": [
-      {"mode": "slot", "offset": 0, "count": 8, "what": "a GPU slot: a wall renderer or a phone, by its GPU's index in the host's inventory"},
-      {"mode": "windows", "offset": 8, "count": 4, "what": "a Windows sandbox's bridge, by the sandbox's index on its host"},
-      {"mode": "minecraft", "offset": 12, "count": 4, "what": "a Minecraft server's view socket, by the server's index on its host"},
-      {"mode": "aggregate", "offset": 16, "count": 1, "what": "the host's aggregator (--aggregate-tls-port)"}
+      {"mode": "slot", "offset": 0, "count": 8, "published": true, "what": "a GPU slot: a wall renderer or a phone, by its GPU's index in the host's inventory"},
+      {"mode": "windows", "offset": 8, "count": 4, "published": true, "what": "a Windows sandbox's bridge, by the sandbox's index on its host"},
+      {"mode": "aggregate", "offset": 16, "count": 1, "published": true, "what": "the host's aggregator (--aggregate-tls-port)"},
+      {"mode": "minecraft", "offset": 1000, "count": 1024, "published": false, "what": "a Minecraft server's view socket, by the server's index on its host; over IPv4 through the front only, over IPv6 on the server's own address"}
     ]
   }
 }

@@ -2,8 +2,10 @@
 //! IPv4 address per host, a port per place, and the front on `sni_port` (443) that routes every
 //! place's launch name to its port (`sni.rs`). `fleet/published-ports.json` declares them once,
 //! by mode; the agent allocates only from it, the viewer-path smoke checks every published URL
-//! against it, and ejc3/aws derives the security group from it. A port outside the declaration
-//! would be one the security group drops, so the agent refuses to start instead.
+//! against it, and ejc3/aws derives the security group from its published ranges. A range that
+//! is not published (Minecraft's) is reached only through the front, so its count bounds how
+//! many places of the mode a host runs, not a security group rule. The agent refuses to start
+//! with more places of a mode than its range holds.
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -33,6 +35,9 @@ pub struct Range {
     pub mode: Mode,
     pub offset: u16,
     pub count: u16,
+    /// Whether the security group admits the range's ports from viewers (for hosts on images
+    /// from before the front). A range that is not published is the front's backends only.
+    pub published: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -68,8 +73,7 @@ pub fn port(base: u16, mode: Mode, index: usize) -> Result<u16> {
     let r = declared().range(mode);
     if index >= r.count as usize {
         bail!(
-            "fleet/published-ports.json gives {:?} {} published ports; place {index} has none \
-             (a port outside the declaration is one the security group drops)",
+            "fleet/published-ports.json gives {:?} {} ports on a host; place {index} has none",
             mode,
             r.count
         );
@@ -137,7 +141,7 @@ mod tests {
     }
 
     #[test]
-    fn the_declaration_parses_and_its_ranges_tile_one_span() {
+    fn the_declaration_parses_and_its_ranges_do_not_overlap() {
         let d = declared();
         assert_eq!(d.ipv6_port, 443);
         // Every IPv4 path of a GPU host is on 443, as an EC2 tile's is: a viewer whose network
@@ -152,24 +156,39 @@ mod tests {
         ranges.sort_by_key(|r| r.offset);
         let mut next = 0u32;
         for r in &ranges {
-            assert_eq!(
-                r.offset as u32, next,
-                "{:?} leaves a gap or overlaps",
-                r.mode
-            );
+            assert!(r.offset as u32 >= next, "{:?} overlaps", r.mode);
             assert!(r.count > 0, "{:?} declares no port", r.mode);
-            next += r.count as u32;
+            next = span(r).end;
         }
-        assert!(d.gpu_host_ipv4.base as u32 + next <= u16::MAX as u32 + 1);
         for m in [Mode::Slot, Mode::Windows, Mode::Minecraft, Mode::Aggregate] {
             assert_eq!(ranges.iter().filter(|r| r.mode == m).count(), 1, "{m:?}");
         }
+        // ejc3/aws admits one span, from the first published port to the last. It starts at the
+        // base, and no host-local port is inside it.
+        let published: Vec<_> = ranges.iter().filter(|r| r.published).collect();
+        assert_eq!(published.first().map(|r| r.offset), Some(0));
+        let admitted = published.iter().map(|r| span(r).end).max().unwrap();
+        for r in ranges.iter().filter(|r| !r.published) {
+            assert!(
+                r.offset as u32 >= admitted,
+                "{:?} is local but inside the span the security group admits",
+                r.mode
+            );
+        }
+        // IPv4 viewers reach a Minecraft server through the front only (#2119).
+        assert!(!d.range(Mode::Minecraft).published);
+        for m in [Mode::Slot, Mode::Windows, Mode::Aggregate] {
+            assert!(d.range(m).published, "{m:?}");
+        }
+        // Every listener is below the kernel's default ephemeral ports (32768), so an outgoing
+        // connection never holds a port a place is about to listen on.
+        assert!(d.gpu_host_ipv4.base as u32 + next <= 32768);
     }
 
     /// Every place a host can run gets a port inside its own mode's declared range, whatever
     /// else the host runs: a host with fewer GPUs does not move its sandboxes into the slots'
-    /// range, and one place more than the declaration allows is refused, not published on a
-    /// port the security group drops.
+    /// range, and one place more than the declaration allows is refused, not given a port
+    /// outside its range.
     #[test]
     fn every_mode_allocates_inside_its_declared_range() {
         let d = declared();
