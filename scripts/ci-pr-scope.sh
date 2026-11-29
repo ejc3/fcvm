@@ -175,6 +175,9 @@ while IFS= read -r f; do
     Makefile) code=true; bench=true; echo "makefile: $f" ;;
     # bench/start-rate/pieces is a workspace member: lint builds and formats it.
     bench/start-rate/pieces/*) code=true; bench=true; echo "code path (workspace member): $f" ;;
+    # The recorded renders campaign: fleet/ami/test_pipeline.py (test_the_flavor_runs_the_recorded_campaigns_configuration,
+    # in fleet-renderer) reads its summary and host records, and fleet/web's reference file is generated from the summary.
+    bench/chromium/results/renders-*) bench=true; fleet=true; web=true; echo "recorded renders campaign: $f" ;;
     bench/*) bench=true; echo "bench path: $f" ;;
     # fleet/core is a workspace member that fcvm builds, so it is code.
     # The rest of fleet/ (renderer, media, shots, tools, PROTOCOL.md)
