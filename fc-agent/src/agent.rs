@@ -1669,7 +1669,7 @@ mod tests {
         let take = squeezed
             .find("ifletSome(record)=launched{returntake_over(")
             .unwrap();
-        assert!(take < squeezed.find("bootplan::fetch_plan(transport)").unwrap());
+        assert!(take < squeezed.find("bootplan::fetch_plan(transport,").unwrap());
         let take_over = &body[body.find("async fn take_over(").unwrap()..];
         let take_over = &take_over[..take_over.find("\n}\n").unwrap()];
         for step in [
