@@ -5507,7 +5507,7 @@ fn mark_create_in_flight(
 ) -> Option<crate::storage::creates_in_flight::CreateInFlight> {
     let snapshots_dir = snapshot_dir.parent()?;
     // The first create of a store makes the directory that holds the snapshots.
-    let _ = std::fs::create_dir_all(snapshots_dir);
+    let _ = crate::paths::ensure_dir(snapshots_dir);
     crate::storage::creates_in_flight::mark_create_in_flight(snapshots_dir)
         .map_err(|error| {
             debug!(dir = %snapshots_dir.display(), %error, "could not mark the snapshot create in flight")

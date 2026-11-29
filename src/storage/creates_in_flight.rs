@@ -187,6 +187,10 @@ mod tests {
         let child = Reap(pid);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         while !a_create_is_in_flight(dir.path()) {
+            let mut status = 0;
+            // SAFETY: `pid` is this test's child; WNOHANG does not wait.
+            let gone = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } == pid;
+            assert!(!gone, "the child could not take the mark (status {status})");
             assert!(
                 std::time::Instant::now() < deadline,
                 "the child never marked a create"
@@ -229,8 +233,21 @@ mod tests {
             let marked = body
                 .find("let _create_in_flight = mark_create_in_flight(")
                 .unwrap_or_else(|| panic!("{create} does not mark itself in flight"));
-            let staged = body.find("clear_staging(").expect("the create stages");
-            assert!(marked < staged, "{create} marks itself after it stages");
+            // The first step that dirties the store: a stale directory's removal, the
+            // staging record or the staging directory's clearing.
+            let first = [
+                "remove_snapshot_dir(",
+                "record_snapshot_staging(",
+                "clear_staging(",
+            ]
+            .iter()
+            .filter_map(|step| body.find(step))
+            .min()
+            .expect("the create stages");
+            assert!(
+                marked < first,
+                "{create} marks itself after it touches the store"
+            );
         }
     }
 
