@@ -1,0 +1,4 @@
+b1: idle 99.99% of 96 CPUs over the 60 s ending 2026-11-29T01:53:05Z; load average 0.28 3.26 12.55; fcvm or firecracker processes 0; free 2 MiB pages 34000
+a1: idle 100.00% of 96 CPUs over the 60 s ending 2026-11-29T02:00:13Z; load average 33.69 57.61 38.39; fcvm or firecracker processes 0; free 2 MiB pages 34000
+a2: idle 99.99% of 96 CPUs over the 60 s ending 2026-11-29T02:07:21Z; load average 37.22 72.43 55.14; fcvm or firecracker processes 0; free 2 MiB pages 34000
+b2: idle 99.99% of 96 CPUs over the 60 s ending 2026-11-29T02:14:29Z; load average 33.85 74.37 65.54; fcvm or firecracker processes 0; free 2 MiB pages 34000

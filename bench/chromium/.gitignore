@@ -104,3 +104,5 @@ results/corpusextra-*/corpus-dns.log
 !results/renders-*/teardown-check.json
 !results/renders-*/transforms.json
 !results/renders-*/kitesurf-bundles.txt
+# The host's idle share over the minute before each regime of the campaign.
+!results/renders-*/quiet-before.txt
