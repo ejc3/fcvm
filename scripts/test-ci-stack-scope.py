@@ -7,6 +7,7 @@ Runs scripts/ci-pr-scope.sh against a fake `gh` that answers from a fixture and 
 make test-ci-scope.
 """
 import ast
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -524,6 +525,28 @@ class TriggerPaths(unittest.TestCase):
                                  f'{tracer} does not run its steps through the tracer')
                 self.assertIn(f'scripts/ci-trigger-paths.py check --job {tracer} --output {output}', body,
                               f'{tracer} does not check that what its tests read runs it')
+
+
+
+class TriggerPathsTrace(unittest.TestCase):
+    """What ci-trigger-paths.py counts as read from an strace log."""
+
+    def test_an_open_of_cached_bytecode_is_a_read_of_its_source(self):
+        spec = importlib.util.spec_from_file_location('ci_trigger_paths', ROOT / 'scripts/ci-trigger-paths.py')
+        tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tool)
+        root = str(ROOT.resolve())
+        log = '\n'.join([
+            f'1 openat(AT_FDCWD, "x", O_RDONLY) = 3<{root}/bench/chromium/__pycache__/renders_host_record.cpython-312.pyc>',
+            f'1 openat(AT_FDCWD, "y", O_RDONLY) = 4<{root}/Makefile>',
+            f'1 openat(AT_FDCWD, "z", O_RDONLY) = 5<{root}/untracked/__pycache__/gone.cpython-312.pyc>',
+            '1 openat(AT_FDCWD, "w", O_RDONLY) = 6</usr/lib/python3.12/os.py>',
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / 'trace'
+            trace.write_text(log + '\n')
+            found = tool.opened(trace, {'bench/chromium/renders_host_record.py', 'Makefile'})
+        self.assertEqual(found, {'bench/chromium/renders_host_record.py', 'Makefile'})
 
 
 if __name__ == '__main__':

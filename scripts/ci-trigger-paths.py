@@ -47,14 +47,26 @@ def tracked():
     return {p.decode() for p in out.split(b'\0') if p}
 
 
+PYC = re.compile(r'^(?P<dir>(?:.*/)?)__pycache__/(?P<name>[^/.]+)\.[^/]+\.pyc$')
+
+
 def opened(trace, files):
-    """The tracked repository paths that the strace log `trace` shows opened."""
+    """The tracked repository paths that the strace log `trace` shows opened.
+
+    Python imports a module from its cached bytecode when one is current, so an open of
+    `d/__pycache__/m.cpython-312.pyc` is a read of `d/m.py`."""
     root = str(ROOT.resolve()) + os.sep
     found = set()
     for line in trace.read_text(errors='replace').splitlines():
         for path in OPENED.findall(line):
-            if path.startswith(root) and path[len(root):] in files:
-                found.add(path[len(root):])
+            if not path.startswith(root):
+                continue
+            rel = path[len(root):]
+            cached = PYC.match(rel)
+            if cached:
+                rel = f"{cached['dir']}{cached['name']}.py"
+            if rel in files:
+                found.add(rel)
     return found
 
 
