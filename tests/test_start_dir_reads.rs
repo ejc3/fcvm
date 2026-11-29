@@ -2123,6 +2123,9 @@ mod directory_consumers {
 
     /// The findings of one file's `text` (its code only, for a source file of fcvm).
     fn findings(path: &str, text: &str) -> Vec<String> {
+        if bench_test(path) {
+            return Vec::new();
+        }
         let lines: Vec<&str> = text.lines().collect();
         let mut found = Vec::new();
         let window = |at: usize, markers: &[&str]| {
@@ -2220,20 +2223,17 @@ mod directory_consumers {
         })
     }
 
-    /// The files read: fcvm's sources (their code, above the test module), its tests, the
-    /// benches' scripts and harnesses (not their tests) and the scripts.
+    /// The files read: fcvm's sources (their code, above the test module), its tests, and
+    /// every script and harness under bench/ and scripts/, bench tests included: the
+    /// directory rules leave the bench tests out (their fixtures make stale layouts on
+    /// purpose), the reqbench name rule reads them too. A recorded run's copies of the
+    /// harness (results, report evidence) and captured pages are not code.
     fn consumers(root: &Path) -> Vec<(String, String)> {
         let mut files = Vec::new();
-        let mut stack: Vec<PathBuf> = [
-            "src",
-            "tests",
-            "bench/chromium",
-            "bench/start-rate",
-            "scripts",
-        ]
-        .iter()
-        .map(|dir| root.join(dir))
-        .collect();
+        let mut stack: Vec<PathBuf> = ["src", "tests", "bench", "scripts"]
+            .iter()
+            .map(|dir| root.join(dir))
+            .collect();
         while let Some(dir) = stack.pop() {
             for entry in std::fs::read_dir(&dir).unwrap() {
                 let path = entry.unwrap().path();
@@ -2243,9 +2243,19 @@ mod directory_consumers {
                     .to_string_lossy()
                     .into_owned();
                 if path.is_dir() {
-                    let skipped = ["target", "corpus", "results", "traces", "report"]
-                        .iter()
-                        .any(|name| path.file_name().is_some_and(|f| f == *name));
+                    let skipped = [
+                        "target",
+                        "corpus",
+                        "corpus-live",
+                        "results",
+                        "traces",
+                        "report",
+                        "evidence",
+                        "node_modules",
+                        "__pycache__",
+                    ]
+                    .iter()
+                    .any(|name| path.file_name().is_some_and(|f| f == *name));
                     if !skipped {
                         stack.push(path);
                     }
@@ -2253,8 +2263,7 @@ mod directory_consumers {
                 }
                 let name = path.file_name().unwrap().to_string_lossy().into_owned();
                 let script = [".rs", ".py", ".sh"].iter().any(|ext| name.ends_with(ext));
-                let bench_test = relative.starts_with("bench/") && name.starts_with("test_");
-                if !script || bench_test || relative == "tests/test_start_dir_reads.rs" {
+                if !script || relative == "tests/test_start_dir_reads.rs" {
                     continue;
                 }
                 let Ok(text) = std::fs::read_to_string(&path) else {
@@ -2272,6 +2281,95 @@ mod directory_consumers {
             }
         }
         files
+    }
+
+    /// Whether `path` is a bench test, which the directory rules leave out.
+    fn bench_test(path: &str) -> bool {
+        path.starts_with("bench/")
+            && Path::new(path)
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("test_"))
+    }
+
+    /// The names bench/chromium/reqbench.py defines at its top level: its functions, classes,
+    /// assignments and imports.
+    fn reqbench_names(reqbench: &str) -> std::collections::BTreeSet<String> {
+        let word = regex::Regex::new(r"[A-Za-z_]\w*").unwrap();
+        let comment = regex::Regex::new(r"#[^\n]*").unwrap();
+        let top = regex::Regex::new(
+            r"(?m)^(?:(?:async\s+)?def\s+(\w+)|class\s+(\w+)|(\w+)\s*(?::[^=\n]*)?=|import\s+(\w+)(?:\s+as\s+(\w+))?)",
+        )
+        .unwrap();
+        let mut names = std::collections::BTreeSet::new();
+        for caps in top.captures_iter(reqbench) {
+            names.extend(
+                (1..=5)
+                    .filter_map(|at| caps.get(at))
+                    .map(|m| m.as_str().to_string()),
+            );
+        }
+        let from = regex::Regex::new(r"(?m)^from\s+\S+\s+import\s+(\([^)]*\)|[^\n]*)").unwrap();
+        for caps in from.captures_iter(reqbench) {
+            let body = comment.replace_all(&caps[1], "");
+            names.extend(word.find_iter(&body).map(|m| m.as_str().to_string()));
+        }
+        names
+    }
+
+    /// The reqbench names a bench file uses that reqbench.py does not define: a caller left
+    /// behind by a rename (restore-matrix.py's `reqbench.vm_runtime_dir`,
+    /// PRRT_kwDOQSXJos69IL8q).
+    fn undefined_reqbench_names(
+        path: &str,
+        text: &str,
+        defined: &std::collections::BTreeSet<String>,
+    ) -> Vec<String> {
+        // Not Python, or a test that writes and imports a stand-in reqbench of its own.
+        if !path.ends_with(".py") || path == "bench/chromium/test_renders_worker.py" {
+            return Vec::new();
+        }
+        let files = ["py", "sh", "jsonl", "json", "log", "txt"];
+        let attribute = regex::Regex::new(r"(?:^|[^/\w-])reqbench\.([A-Za-z_]\w*)").unwrap();
+        let from =
+            regex::Regex::new(r"(?m)^\s*from\s+reqbench\s+import\s+(\([^)]*\)|[^\n]*)").unwrap();
+        let word = regex::Regex::new(r"[A-Za-z_]\w*").unwrap();
+        let comment = regex::Regex::new(r"#[^\n]*").unwrap();
+        let mut used: Vec<String> = attribute
+            .captures_iter(text)
+            .map(|caps| caps[1].to_string())
+            .filter(|name| !files.contains(&name.as_str()))
+            .collect();
+        for caps in from.captures_iter(text) {
+            let body = comment.replace_all(&caps[1], "");
+            used.extend(
+                word.find_iter(&body)
+                    .map(|m| m.as_str().to_string())
+                    .filter(|name| name != "as"),
+            );
+        }
+        used.sort();
+        used.dedup();
+        used.into_iter()
+            .filter(|name| !defined.contains(name))
+            .map(|name| format!("{path}: uses reqbench.{name}, which reqbench.py does not define"))
+            .collect()
+    }
+
+    /// A call of a reqbench function the harness no longer has is found; one it has is not.
+    #[test]
+    fn a_reqbench_name_the_harness_does_not_define_is_found() {
+        let defined = reqbench_names(
+            "import os\ndef vm_disk_dir(data_root, vm_id):\n    pass\nSTATE_LOCK_WAIT_S = 5.0\n\
+             from x import (\n    a,  # why\n    b,\n)\n",
+        );
+        let old = "        disk = Path(reqbench.vm_runtime_dir(str(self.data_root), vm_id))";
+        assert_eq!(
+            undefined_reqbench_names("bench/restore-matrix.py", old, &defined).len(),
+            1
+        );
+        let fine = "x = reqbench.vm_disk_dir(r, v); reqbench.os.kill; reqbench.STATE_LOCK_WAIT_S\n\
+                    from reqbench import (a, b)  # reqbench.py";
+        assert!(undefined_reqbench_names("bench/restore-matrix.py", fine, &defined).is_empty());
     }
 
     /// Each shape is found in the line of the consumer it came from, and not in its fix.
@@ -2315,9 +2413,17 @@ mod directory_consumers {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let files = consumers(root);
         assert!(files.len() > 300, "read only {} files", files.len());
+        let defined = reqbench_names(
+            &std::fs::read_to_string(root.join("bench/chromium/reqbench.py")).unwrap(),
+        );
+        assert!(defined.len() > 100, "read {} reqbench names", defined.len());
         let found: Vec<String> = files
             .iter()
-            .flat_map(|(path, text)| findings(path, text))
+            .flat_map(|(path, text)| {
+                let mut found = findings(path, text);
+                found.extend(undefined_reqbench_names(path, text, &defined));
+                found
+            })
             .collect();
         assert!(found.is_empty(), "{}", found.join("\n"));
         for (file, _, _) in ALLOWED {

@@ -1719,6 +1719,14 @@ def clone_data_dir(data_root: str, state: dict) -> str:
     return vm_disk_dir(data_root, vm_id)
 
 
+def vm_runtime_dir_under_state_dir(state_dir: str, vm_id: str) -> str:
+    """VM ``vm_id``'s runtime directory, from fcvm's state directory (``fcvm paths --json``):
+    both are in fcvm's runtime directory, ``<runtime>/state`` and ``<runtime>/vm/<16 hex
+    digits of the id>`` (``paths::state_dir``, ``paths::vm_runtime_dir``). For a check after
+    the VM's state is gone, which cannot read ``config.vm_runtime_dir``."""
+    return os.path.join(os.path.dirname(os.path.abspath(state_dir)), "vm", vm_id[3:19])
+
+
 def clone_runtime_dir(state: dict) -> str:
     """The clone's runtime directory as its state records it (``config.vm_runtime_dir``):
     its sockets, pid files and markers, on tmpfs, apart from its disk directory. "" when the
