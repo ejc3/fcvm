@@ -667,6 +667,27 @@ class GpuboxWallReserve(unittest.TestCase):
         self.assertLess(pin, run.index('-p "/nightly-dogfood"'), "the pin comes after the session starts")
         self.assertIn('bash fleet/tools/gpubox.sh down "$a" ${b:+"$b"}', run)
 
+    def test_nightly_dogfood_downs_pboxes_under_the_owner_the_session_tagged_them_with(self):
+        # pbox tags a box with the host plus the Claude session id unless PBOX_OWNER is set, and refuses
+        # `down` from any other owner. run.sh's cleanup runs outside the session, so without one owner for
+        # both it was refused on every box the session left (2026-11-28: slots 3 and 4).
+        run = open(os.path.join(HERE, "..", "..", ".claude", "skills", "nightly-dogfood", "run.sh")).read()
+        session = run.index('-p "/nightly-dogfood"')
+        owner = run.find("export PBOX_OWNER=")
+        self.assertGreater(owner, 0, "run.sh does not give the session and the cleanup one pbox owner")
+        self.assertLess(owner, session, "the owner is set after the session starts")
+        self.assertNotIn("unset PBOX_OWNER", run[session:])
+
+    def test_nightly_dogfood_session_waits_for_its_background_agents(self):
+        # claude -p stops background agents 10 minutes after the last turn; the 2026-11-28 session ended its
+        # turn with five agents running and they were stopped with their work uncommitted. The 6 h timeout
+        # still bounds the session.
+        run = open(os.path.join(HERE, "..", "..", ".claude", "skills", "nightly-dogfood", "run.sh")).read()
+        wait = run.find("export CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0")
+        self.assertGreater(wait, 0, "run.sh lets claude -p stop the session's background agents")
+        self.assertLess(wait, run.index('-p "/nightly-dogfood"'))
+        self.assertIn("timeout -k 5m 6h", run)
+
     def test_ami_launchers_in_us_west_2_never_consult_the_staging_reserve(self):
         # The image factory's and the boot measurements' G instances run in us-west-2 by default.
         for cmd, word in ((["bash", os.path.join(HERE, "..", "ami", "build-ami.sh"), "launch", "host"], "build"),
