@@ -7,6 +7,7 @@ Runs scripts/ci-pr-scope.sh against a fake `gh` that answers from a fixture and 
 make test-ci-scope.
 """
 import ast
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -205,10 +206,20 @@ class PrScope(Harness):
     def test_a_scripts_only_pr_still_runs_ci(self):
         # The tree-wide guards sit in the actionlint job, which runs whenever `run` is true.
         fixture = {f'repos/{REPO}/pulls?state=open&base=feature-b&per_page=100': [],
-                   f'repos/{REPO}/pulls/12/files': files('scripts/ci-pr-scope.sh')}
+                   f'repos/{REPO}/pulls/12/files': files('scripts/ci-stray-vm-guard.sh')}
         outputs, _, _ = self.scope(fixture)
         self.assertEqual(outputs['run'], 'true')
         self.assertEqual(outputs['bench'], 'false')
+
+    def test_what_decides_or_checks_routing_runs_every_path_gated_job(self):
+        for changed in ('scripts/ci-pr-scope.sh', 'scripts/test-ci-stack-scope.py',
+                        'scripts/ci-trigger-paths.py', '.github/workflows/ci.yml'):
+            fixture = {f'repos/{REPO}/pulls?state=open&base=feature-b&per_page=100': [],
+                       f'repos/{REPO}/pulls/12/files': files(changed)}
+            outputs, _, _ = self.scope(fixture)
+            with self.subTest(changed=changed):
+                self.assertEqual({k: outputs[k] for k in ('bench', 'fleet', 'web')},
+                                 dict(bench='true', fleet='true', web='true'))
 
     def test_what_fleet_web_reads_outside_fleet_web_runs_fleet_web(self):
         # mock/test/potato.test.ts compares the mock with fleet/core/tests/vectors and fleet/PROTOCOL.md.
@@ -491,6 +502,105 @@ class Workflow(unittest.TestCase):
         self.assertFalse(self.status_gate(event={'action': 'closed'}))
         for event in ('push', 'workflow_dispatch', 'workflow_run', 'pull_request_target'):
             self.assertFalse(self.status_gate(event_name=event), event)
+
+
+
+class TriggerPaths(unittest.TestCase):
+    """Every job gated on the bench, fleet or web output runs its steps through
+    scripts/ci-trigger-paths.py and ends by checking that a change to each file they read
+    runs it. Fleet Web runs in the Playwright image, which has no strace, so the
+    fleet-web-reads job traces its tests in its place."""
+    COVERED_BY = {'fleet-web': 'fleet-web-reads'}
+
+    def jobs(self):
+        text = CI.read_text()
+        starts = [(m.start(), m.group(1)) for m in re.finditer(r'^  ([a-z][a-z0-9-]*):\n', text, re.M)]
+        bodies = {}
+        for i, (start, name) in enumerate(starts):
+            end = starts[i + 1][0] if i + 1 < len(starts) else len(text)
+            bodies[name] = text[start:end]
+        return bodies
+
+    # Steps of a traced job that run with their own shell and so are not traced: installing
+    # the tracer, the check, and fleet-renderer's podman steps, which ptrace cannot follow.
+    UNTRACED = {
+        'bench-tests': {'Install strace', 'Every file the tests read runs this job'},
+        'fleet-minecraft': {'Install strace', 'Every file the tests read runs this job'},
+        'fleet-renderer': {'Install ffmpeg, nginx and strace', 'Every file the tests read runs this job',
+                           'Load the phone app build image', 'Phone app scene tests (fleet/phone-app)',
+                           'Export the phone app build image'},
+        'fleet-web-reads': {'Install strace and ffmpeg', 'Every file the tests read runs fleet-web'},
+    }
+
+    def steps(self, body):
+        """Each step of a job body as (name, text), in order. The text is indented as in
+        the file, so a step's own keys sit at eight spaces."""
+        chunks = re.split(r'^      - ', body.split('\n    steps:\n', 1)[1], flags=re.M)[1:]
+        out = []
+        for chunk in chunks:
+            text = '        ' + chunk
+            name = re.search(r'^        name: (.+)$', text, re.M) or re.search(r'^        uses: (\S+)', text, re.M)
+            out.append((name[1].strip() if name else '', text))
+        return out
+
+    def test_every_path_gated_job_checks_what_its_tests_read(self):
+        jobs = self.jobs()
+        # A job's if: with any continuation lines (a folded or literal block is valid YAML).
+        conditions = {name: m.group(1) for name, body in jobs.items()
+                      if (m := re.search(r'^    if: (.*(?:\n      .*)*)', body, re.M))}
+        gated = {name: m.group(1) for name, condition in conditions.items()
+                 if (m := re.search(r'needs\.changes\.outputs\.(bench|fleet|web)\b', condition))}
+        self.assertGreaterEqual(set(gated), {'bench-tests', 'fleet-web', 'fleet-minecraft', 'fleet-renderer'})
+        for name, output in sorted(gated.items()):
+            tracer = self.COVERED_BY.get(name, name)
+            body = jobs[tracer]
+            with self.subTest(job=name):
+                self.assertEqual(gated.get(tracer), output, f'{tracer} is not gated on {output}')
+                self.assertRegex(body, rf'\n    defaults:\n      run:\n(        .*\n)*        shell: python3 (\.\./\.\./)?scripts/ci-trigger-paths\.py record --job {tracer} -- bash',
+                                 f'{tracer} does not run its steps through the tracer')
+                steps = self.steps(body)
+                last_run = [s for s in steps if re.search(r'^        run:', s[1], re.M)][-1]
+                self.assertIn(f'scripts/ci-trigger-paths.py check --job {tracer} --output {output}', last_run[1],
+                              f'the last run step of {tracer} is not its check')
+                for step, text in steps:
+                    if re.search(r'^        shell: ', text, re.M) and re.search(r'^        run:', text, re.M):
+                        self.assertIn(step, self.UNTRACED.get(tracer, set()), f'{tracer}: step {step!r} runs untraced')
+
+
+class TriggerPathsTrace(unittest.TestCase):
+    """What ci-trigger-paths.py counts as read from an strace log."""
+
+    def tool(self):
+        spec = importlib.util.spec_from_file_location('ci_trigger_paths', ROOT / 'scripts/ci-trigger-paths.py')
+        tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tool)
+        return tool
+
+    def test_a_command_whose_status_is_unknown_never_exits_0(self):
+        exit_code = self.tool().exit_code
+        self.assertEqual(exit_code('7', 0), 7)
+        self.assertEqual(exit_code('0', 1), 0)
+        self.assertEqual(exit_code('', None), 1)
+        self.assertEqual(exit_code('', 0), 1)
+        self.assertEqual(exit_code('', 3), 3)
+        self.assertEqual(exit_code('', -9), 137)
+
+    def test_an_open_of_cached_bytecode_is_a_read_of_its_source(self):
+        spec = importlib.util.spec_from_file_location('ci_trigger_paths', ROOT / 'scripts/ci-trigger-paths.py')
+        tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tool)
+        root = str(ROOT.resolve())
+        log = '\n'.join([
+            f'1 openat(AT_FDCWD, "x", O_RDONLY) = 3<{root}/bench/chromium/__pycache__/renders_host_record.cpython-312.pyc>',
+            f'1 openat(AT_FDCWD, "y", O_RDONLY) = 4<{root}/Makefile>',
+            f'1 openat(AT_FDCWD, "z", O_RDONLY) = 5<{root}/untracked/__pycache__/gone.cpython-312.pyc>',
+            '1 openat(AT_FDCWD, "w", O_RDONLY) = 6</usr/lib/python3.12/os.py>',
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / 'trace'
+            trace.write_text(log + '\n')
+            found = tool.opened(trace, {'bench/chromium/renders_host_record.py', 'Makefile'})
+        self.assertEqual(found, {'bench/chromium/renders_host_record.py', 'Makefile'})
 
 
 if __name__ == '__main__':

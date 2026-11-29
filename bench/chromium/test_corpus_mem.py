@@ -7067,11 +7067,14 @@ os.fsync = _fsync
         child = subprocess.Popen([sys.executable, "-c", "import time;"
                                   " time.sleep(120)"])
         try:
-            for signum, expected in ((None, "S"), (signal.SIGSTOP, "T")):
+            # A stopped child reads "T", or "t" (tracing stop) when the suite runs
+            # under a tracer, as CI's bench job does (scripts/ci-trigger-paths.py).
+            for signum, states in ((None, ("S",)), (signal.SIGSTOP, ("T", "t"))):
+                expected = states[0]
                 if signum is not None:
                     os.kill(child.pid, signum)
                 deadline = time.monotonic() + 5
-                while proc_state(child.pid) != expected:
+                while proc_state(child.pid) not in states:
                     if time.monotonic() >= deadline:
                         self.fail(f"child never reached state {expected}")
                     time.sleep(0.01)

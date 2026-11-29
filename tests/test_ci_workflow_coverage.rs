@@ -394,7 +394,9 @@ fn fleet_web_changes_run_the_fleet_web_job() {
     );
     // A change to ci.yml can break the fleet-web job itself, so it runs it.
     assert!(
-        text.contains(".github/workflows/ci.yml) code=true; web=true"),
+        text.lines()
+            .find(|l| l.trim_start().starts_with(".github/workflows/ci.yml)"))
+            .is_some_and(|l| l.contains("web=true")),
         "a ci.yml-only change does not run `fleet-web`, so a broken fleet-web job merges green"
     );
     // Every fail-open branch opens the web gate too: each `emit true` that is not
@@ -2736,7 +2738,8 @@ fn path_classification_holds_on_both_sides_of_the_bench_arm() {
         ("scripts/claude-assistant/index.ts", false, false),
         ("src/main.rs", true, false),
         ("scripts/scan-test-log.sh", true, false),
-        (".github/workflows/ci.yml", true, false),
+        // ci.yml holds bench-tests and its traced check, so it runs the bench job too.
+        (".github/workflows/ci.yml", true, true),
         // fcvm builds fleet/core; the rest of fleet/ is outside the matrix.
         ("fleet/core/src/protocol.rs", true, false),
         ("fleet/core/Cargo.toml", true, false),
@@ -2909,10 +2912,12 @@ fn a_renderer_change_runs_the_fleet_renderer_job_and_not_the_matrix() {
         "a PR touching fleet/core and fleet/renderer must run the matrix and fleet-renderer: \
          {outputs:?}"
     );
+    // fleet-renderer's tests read fleet/core (the job's traced check found 85 of its
+    // files among their reads), so fleet/core alone runs the job too.
     let outputs = run_changes_step_with_files("pull_request", Some(&["fleet/core/Cargo.toml"]));
     assert!(
-        outputs.lines().any(|l| l == "fleet=false"),
-        "fleet/core alone does not touch the renderer: {outputs:?}"
+        outputs.lines().any(|l| l == "fleet=true"),
+        "a fleet/core change does not run fleet-renderer, whose tests read it: {outputs:?}"
     );
     // This file holds the job, so a change to it runs the job.
     let outputs = run_changes_step_with_files("pull_request", Some(&[".github/workflows/ci.yml"]));
