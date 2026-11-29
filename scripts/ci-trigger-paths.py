@@ -65,8 +65,12 @@ def record(job, command):
         sys.exit('record: strace is not installed, so this job cannot show what its tests read')
     with tempfile.TemporaryDirectory(prefix='ci-trigger-') as tmp:
         trace = Path(tmp) / 'trace'
-        strace = ['strace', '-f', '-qq', '-y', '-e', 'trace=open,openat,openat2', '-e', 'status=successful',
-                  '-o', str(trace)]
+        # --seccomp-bpf stops the tracee only on the traced calls. Plain ptrace stops it on
+        # every call, which took fleet-minecraft's release build past its 30-minute limit
+        # (3.6 minutes untraced) and the bench suite past an hour (9.7 minutes). One bench
+        # module: 16.1 s untraced, 22.7 s plain, 18.0 s with the filter, the same files read.
+        strace = ['strace', '-f', '--seccomp-bpf', '-qq', '-y', '-e', 'trace=open,openat,openat2',
+                  '-e', 'status=successful', '-o', str(trace)]
         # A traced setuid program (sudo, which several of these tests run) does not gain
         # its privileges under ptrace. strace run as root with -u runs the command as this
         # user and lets setuid programs work, so use that when sudo needs no password.

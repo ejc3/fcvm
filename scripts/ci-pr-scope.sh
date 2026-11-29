@@ -227,7 +227,7 @@ while IFS= read -r f; do
   # failing in it. The job's last step (scripts/ci-trigger-paths.py check) fails when a
   # tracked file its tests opened is not sent here.
   case "$f" in
-    src/*|fuse-pipe/*|failpoint/*|exec-proto/*|Cargo.toml|.cargo/*|Makefile|rootfs-config.toml|.github/workflows/*|scripts/cargo-target-*.sh|scripts/ci-pr-scope.sh|scripts/test-ci-stack-scope.py|fleet/core/*|fleet/potato/*|bench/chromium/results/renders-*|bench/chromium/renders_*|bench/chromium/kitesurf_*|bench/chromium/corpus_campaign.sh)
+    src/*|fuse-pipe/*|failpoint/*|exec-proto/*|Cargo.toml|.cargo/*|Makefile|rootfs-config.toml|.github/workflows/*|scripts/cargo-target-*.sh|scripts/ci-pr-scope.sh|scripts/test-ci-stack-scope.py|scripts/cached-download.sh|scripts/phone/*|fleet/core/*|fleet/potato/*|fleet/web/core/layout.ts|fleet/web/scripts/*|.claude/skills/nightly-dogfood/*|bench/chromium/results/renders-*|bench/chromium/renders_*|bench/chromium/kitesurf_*|bench/chromium/corpus_campaign.sh)
       fleet=true; echo "the fleet renderer's tests read it: $f" ;;
   esac
   # A fourth: whether the bench harness's tests read it. They pin constants, texts and
@@ -236,6 +236,12 @@ while IFS= read -r f; do
   case "$f" in
     src/uffd/*|src/commands/common.rs|src/commands/snapshot.rs|src/setup/kernel.rs|src/setup/libseccomp.rs|rootfs-config.toml|Containerfile.chromium-bench|Containerfile.webkit-bench|.github/workflows/pages.yml|docs/index.html|.gitignore|fleet/web/core/renders-reference.gen.ts|scripts/check-host-kernel-build.sh|scripts/test-packaging.sh)
       bench=true; echo "the bench harness's tests read it: $f" ;;
+  esac
+  # A fifth: whether fleet web's tests read it outside the paths the arms above send to it.
+  # The fleet-web-reads job's last step fails when a tracked file they opened is not sent here.
+  case "$f" in
+    .gitignore|fleet/minecraft/src/*|src/fleet/coord/*)
+      web=true; echo "the fleet web tests read it: $f" ;;
   esac
 done <<< "$files"
 emit true "$scope" "$code" "$bench" "$fleet" "$web" "$confine"
