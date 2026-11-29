@@ -2170,10 +2170,15 @@ pub fn create_vm_user(
     }
 
     // The user's rootless podman (cgroupfs) makes the container's cgroups under the one it
-    // starts in, CONTAINER_CGROUP (`start_in_cgroup`), and the user's exec sessions start in
-    // the agent's own. Both are the user's.
-    let mut delegated = vec![CONTAINER_CGROUP.to_string()];
+    // starts in, CONTAINER_CGROUP (`start_in_cgroup`), and an exec session, started in the
+    // agent's own cgroup, is moved into the container's by the user's crun: that move needs
+    // the cgroups' common ancestor, the unit's cgroup, to be the user's too. So the unit's
+    // whole cgroup is the user's, as it was when podman ran in it.
     let _ = std::fs::create_dir_all(CONTAINER_CGROUP);
+    let unit_cgroup = std::path::Path::new(CONTAINER_CGROUP)
+        .parent()
+        .map(|unit| unit.display().to_string());
+    let mut delegated: Vec<String> = unit_cgroup.into_iter().collect();
     if let Ok(cgroup_path) = std::fs::read_to_string("/proc/self/cgroup") {
         if let Some(path) = cgroup_path.trim().strip_prefix("0::") {
             delegated.push(format!("/sys/fs/cgroup{}", path));
