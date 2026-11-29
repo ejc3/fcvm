@@ -511,6 +511,7 @@ const NFTA_META_DREG: u16 = 1;
 const NFTA_META_KEY: u16 = 2;
 const NFT_META_L4PROTO: u32 = 16;
 const NFT_META_IIFNAME: u32 = 6;
+const NFT_META_OIFNAME: u32 = 7;
 const NFTA_CMP_SREG: u16 = 1;
 const NFTA_CMP_OP: u16 = 2;
 const NFTA_CMP_DATA: u16 = 3;
@@ -549,6 +550,11 @@ const NFT_REG32_05: u32 = 13;
 /// goes with the table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UdpGateRule {
+    /// Output: a packet that leaves on `lo` continues and takes no place in the
+    /// set. The input hook passes `lo` without asking the set, and a guest busy
+    /// with local UDP would otherwise fill its places and leave no room for a
+    /// real peer.
+    SkipLoopbackInterface,
     /// Output: add `(destination address, destination port, source port)` of
     /// each UDP datagram to the set, and refresh the entry if it is there.
     Record,
@@ -564,7 +570,8 @@ pub(crate) enum UdpGateRule {
     DropUdp,
 }
 
-pub(crate) const UDP_GATE_OUTPUT: [UdpGateRule; 1] = [UdpGateRule::Record];
+pub(crate) const UDP_GATE_OUTPUT: [UdpGateRule; 2] =
+    [UdpGateRule::SkipLoopbackInterface, UdpGateRule::Record];
 pub(crate) const UDP_GATE_INPUT: [UdpGateRule; 4] = [
     UdpGateRule::PassLoopbackInterface,
     UdpGateRule::PassLoopbackSource,
@@ -711,8 +718,13 @@ pub(crate) fn udp_rule_expressions(family: Family, rule: UdpGateRule) -> Vec<u8>
                 append_u32(data, NFTA_DYNSET_SREG_KEY, NFT_REG_1);
             });
         }
-        UdpGateRule::PassLoopbackInterface => {
-            meta_load(&mut list, NFT_META_IIFNAME, NFT_REG_1);
+        UdpGateRule::SkipLoopbackInterface | UdpGateRule::PassLoopbackInterface => {
+            let key = if rule == UdpGateRule::SkipLoopbackInterface {
+                NFT_META_OIFNAME
+            } else {
+                NFT_META_IIFNAME
+            };
+            meta_load(&mut list, key, NFT_REG_1);
             let mut name = [0u8; 16];
             name[..2].copy_from_slice(b"lo");
             compare_equal(&mut list, NFT_REG_1, &name);

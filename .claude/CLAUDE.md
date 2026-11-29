@@ -177,9 +177,10 @@ tcp-reset` in both chains and both families (`TCP_NEW_FLOW_REJECT`).
    table of its own (`fcvm_snapshot_udp`, both families, `crate::nftables`
    `UDP_GATE_*`), added over nfnetlink on the restore side only and deleted with
    the ingress half. A rule on the output hook adds `(peer address, peer port,
-   local port)` of each datagram the guest sends to a set (120 s, 8192 entries),
-   and the input hook drops a UDP datagram whose peer is not in it. Replies
-   pass, and loopback passes. The rule it replaced,
+   local port)` of each datagram the guest sends, other than on `lo`, to a set
+   (120 s, 8192 entries), and the input hook drops a UDP datagram whose peer is
+   not in it. Replies pass, and loopback passes. Any send admits its peer, a
+   restored server's own send to a client it had before the snapshot included. The rule it replaced,
    `-m conntrack --ctdir ORIGINAL`, attached the tracker for the whole restore
    and left entries. The doc of `IptablesGate::install_udp_gate` says what the
    gate promises and what it does not: a reply to a datagram the guest sent

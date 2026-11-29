@@ -2100,8 +2100,9 @@ impl<R: CommandRunner, N: NetfilterOpener> IptablesGate<R, N> {
     /// UDP has no packet that begins a flow, so the TCP rule's way
     /// (`TCP_NEW_FLOW_REJECT`, read off the packet) is not open to it, and the
     /// gate keeps its own record in place of connection tracking: a rule on the
-    /// output hook adds the peer of each datagram the guest sends to a set, and
-    /// the input hook drops a datagram from a peer that is not in it. The set holds
+    /// output hook adds the peer of each datagram the guest sends to a set (but not
+    /// of one that leaves on `lo`), and the input hook drops a datagram from a peer
+    /// that is not in it. The set holds
     /// `(peer address, peer port, local port)` for 120 s after the guest's last
     /// datagram to the peer, counted in guest run time, and at most 8192 peers.
     /// Nothing in the gate attaches connection tracking to the guest, so a restore
@@ -2110,7 +2111,7 @@ impl<R: CommandRunner, N: NetfilterOpener> IptablesGate<R, N> {
     /// What this does and does not promise:
     ///
     /// - Dropped until publication: a datagram from a peer the guest has not sent
-    ///   to since the restore began, from a different port of that peer, or to a
+    ///   to since the gate was installed, from a different port of that peer, or to a
     ///   different local port than the guest sent from. A fragment after the first
     ///   of an IPv6 datagram passes, since it holds no ports and IPv6 reassembles after
     ///   this hook when nothing else in the guest does it earlier; the datagram it
@@ -2120,7 +2121,13 @@ impl<R: CommandRunner, N: NetfilterOpener> IptablesGate<R, N> {
     ///   exchanged traffic before the snapshot is no more admitted than a new one.
     /// - Passed: a datagram from the address and port the guest sent to, to the
     ///   port it sent from, within the set's timeout. That is what a reply is, and
-    ///   the gate cannot tell a late reply from a peer speaking again. Replies to
+    ///   the gate cannot tell a late reply from a peer speaking again. Any process
+    ///   of the guest sending admits its peer, a restored server that sends on its
+    ///   own to a client it had before the snapshot included: from then on that
+    ///   client's datagrams to the server's port pass before publication. (The
+    ///   conntrack rule did the same in a guest that tracked nothing before the
+    ///   snapshot; in one that did, the client stayed the flow's origin and was
+    ///   refused.) Replies to
     ///   the guest's own outbound UDP pass, and OUTPUT gates no UDP but NTP
     ///   (`gate_chain_rules`), so DNS works throughout. Datagrams on `lo` or from a
     ///   loopback address pass.
@@ -5982,7 +5989,7 @@ mod tests {
                     family.name()
                 );
                 let rules = |chain: &str| table.rules.iter().filter(|(c, _)| c == chain).count();
-                assert_eq!((rules("out"), rules("in")), (1, 4), "{}", family.name());
+                assert_eq!((rules("out"), rules("in")), (2, 4), "{}", family.name());
                 // The iptables gate is as it was: no UDP rule joins it.
                 assert_eq!(
                     chain_bodies(&k, family, GATE_INPUT_CHAIN).len(),
@@ -6317,6 +6324,8 @@ mod tests {
             fn sends(&mut self, sent: Datagram) {
                 for rule in UDP_GATE_OUTPUT {
                     match rule {
+                        UdpGateRule::SkipLoopbackInterface if sent.on_lo => return,
+                        UdpGateRule::SkipLoopbackInterface => {}
                         UdpGateRule::Record if sent.udp => {
                             self.peers
                                 .insert((sent.peer, sent.peer_port, sent.local_port));
@@ -6348,12 +6357,28 @@ mod tests {
                         | UdpGateRule::PassLoopbackSource
                         | UdpGateRule::PassKnownPeer
                         | UdpGateRule::DropUdp => {}
-                        UdpGateRule::Record => panic!("Record is not an input rule"),
+                        UdpGateRule::Record | UdpGateRule::SkipLoopbackInterface => {
+                            panic!("{rule:?} is not an input rule")
+                        }
                     }
                 }
                 true
             }
         }
+
+        // A datagram the guest sends on `lo` takes no place in the set: the input
+        // chain passes `lo` without asking it, and a guest busy with local UDP would
+        // otherwise fill the 8192 places and leave a real peer's reply no room.
+        let mut local = Guest::default();
+        local.sends(Datagram {
+            on_lo: true,
+            ..datagram
+        });
+        assert!(
+            local.peers.is_empty(),
+            "a datagram on lo took a place in the set: {:?}",
+            local.peers
+        );
 
         let mut guest = Guest::default();
         assert!(!guest.receives(datagram), "a datagram from outside");
@@ -6452,7 +6477,11 @@ mod tests {
             names(UdpGateRule::DropUdp),
             expected(&["meta", "cmp", "payload", "immediate"])
         );
-        assert_eq!(UDP_GATE_OUTPUT.len() + UDP_GATE_INPUT.len(), 5);
+        assert_eq!(
+            names(UdpGateRule::SkipLoopbackInterface),
+            expected(&["meta", "cmp", "immediate"])
+        );
+        assert_eq!(UDP_GATE_OUTPUT.len() + UDP_GATE_INPUT.len(), 6);
     }
 
     /// Runner that answers `-S` with a canned dump and records every call.

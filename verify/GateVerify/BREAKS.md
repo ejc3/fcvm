@@ -538,7 +538,7 @@ The clone's UDP rule is `-m conntrack --ctdir ORIGINAL -j REJECT`, in from the r
 second step (third, with cookies) until publication. That is the model's rule and fc-agent's
 until #2112; fc-agent now keeps its own set of peers in an nf_tables table
 (`UDP_GATE_INPUT`, fc-agent/src/nftables.rs). It passes a reply to a datagram the guest sent
-since the restore began and inherits no entry from before the snapshot, so `replyDatagram`
+since the gate was installed and inherits no entry from before the snapshot, so `replyDatagram`
 below does not describe it. The runs below have not been redone against it.
 
 - **What a stale entry opens** (`replyDatagram`, run `udp`, 15 steps, every rule book and the
