@@ -1222,6 +1222,12 @@ mod tests {
             [
                 "std::fs::create_dir_all(mount_path).context(\"creating image store mount point\")?;",
                 "std::fs::create_dir_all(IMAGE_STORE_RAW_PATH)",
+                // Not mount points (#2158): the container's cgroup on cgroupfs, made before
+                // podman starts (`start_in_cgroup`), and /run/fcvm for the launch record and
+                // the take-over mark, whose failures do not fail the boot.
+                "std::fs::create_dir_all(cgroup)?;",
+                "std::fs::create_dir_all(dir).with_context(|| format!(\"creating {dir:?}\"))?;",
+                "std::fs::create_dir_all(dir).with_context(|| format!(\"creating {dir:?}\"))?;",
             ],
             "fc-agent/src/container.rs creates another directory whose failure fails the boot. \
              If it does so after the volumes are mounted, add it to guest_mount_points"

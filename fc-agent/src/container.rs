@@ -2169,14 +2169,21 @@ pub fn create_vm_user(
         let _ = std::fs::write(path, "+cpu +memory +pids");
     }
 
+    // The user's rootless podman (cgroupfs) makes the container's cgroups under the one it
+    // starts in, CONTAINER_CGROUP (`start_in_cgroup`), and the user's exec sessions start in
+    // the agent's own. Both are the user's.
+    let mut delegated = vec![CONTAINER_CGROUP.to_string()];
+    let _ = std::fs::create_dir_all(CONTAINER_CGROUP);
     if let Ok(cgroup_path) = std::fs::read_to_string("/proc/self/cgroup") {
         if let Some(path) = cgroup_path.trim().strip_prefix("0::") {
-            let full_path = format!("/sys/fs/cgroup{}", path);
-            let _ = std::process::Command::new("chown")
-                .args(["-R", &format!("{}:{}", uid, gid), &full_path])
-                .output();
-            eprintln!("[fc-agent] delegated cgroup {} to user {}", full_path, uid);
+            delegated.push(format!("/sys/fs/cgroup{}", path));
         }
+    }
+    for full_path in delegated {
+        let _ = std::process::Command::new("chown")
+            .args(["-R", &format!("{}:{}", uid, gid), &full_path])
+            .output();
+        eprintln!("[fc-agent] delegated cgroup {} to user {}", full_path, uid);
     }
 
     // Set up user-level btrfs storage if root btrfs is available
