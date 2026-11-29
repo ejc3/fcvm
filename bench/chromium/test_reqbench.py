@@ -3061,6 +3061,35 @@ class CdpDriveHostHeader(unittest.TestCase):
                 reqbench.run_cdp_request(args, 0, fast=True)
             self.assertFalse(os.path.exists(started), "a clone was started")
 
+    def test_a_viewport_with_the_webkit_engine_is_refused_before_a_clone_is_started(self):
+        """wddrive sets no viewport, so a size asked of it is an error, not a dropped one."""
+        import reqbench
+
+        with tempfile.TemporaryDirectory() as d:
+            started = os.path.join(d, "started")
+            stub = os.path.join(d, "fcvm")
+            with open(stub, "w") as f:
+                f.write(f"#!/bin/sh\n: > {started}\nsleep 30\n")
+            os.chmod(stub, 0o755)
+            args = argparse.Namespace(
+                fcvm=stub, out_dir=d, url="http://x/", format="png", quality=80,
+                snapshot_tag="", serve_pid=1, rust_log="off", timeout=2.0,
+                teardown_timeout=2.0, cdp_port=1, state_dir=d, data_root=d, ws_url="",
+                run_id="webkit-viewport", viewport="1280x720", engine="webkit",
+            )
+            with self.assertRaisesRegex(ValueError, "webkit"):
+                reqbench.run_cdp_request(args, 0, fast=True)
+            self.assertFalse(os.path.exists(started), "a clone was started")
+
+    def test_a_falsy_viewport_that_is_not_a_string_means_none(self):
+        import cdpdrive
+
+        for value in (None, "", 0, False):
+            self.assertIsNone(cdpdrive.parse_viewport(value), repr(value))
+        for value in (1, True, 0.5, [], ("1", "2")):
+            with self.assertRaises(ValueError, msg=repr(value)):
+                cdpdrive.parse_viewport(value)
+
     def test_a_clones_driver_gets_the_callers_viewport_and_none_by_default(self):
         """reqbench's arms set no viewport, so their wire sequence is unchanged;
         a caller that sets one (two engines compared at one size) has it reach
@@ -12004,6 +12033,37 @@ class HtmlArmAndPrewire(unittest.TestCase):
                 "html renders no screenshot; a summary here means the arm was "
                 "pooled with the wrong stage list",
             )
+
+    def test_a_viewport_stage_is_printed_and_published_when_records_carry_it(self):
+        """--viewport puts viewport_ms into render.stages (and so into total_ms); the
+        stage list printed and written to analysis.json must name it."""
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "r.jsonl")
+            dst = os.path.join(d, "r.json")
+            self._dataset_with_html_arm(src)
+            rows = self._rows(src)
+            for row in rows:
+                render = row.get("render")
+                if isinstance(render, dict) and isinstance(render.get("stages"), dict):
+                    render["stages"]["viewport_ms"] = 3.5
+            self._write(src, rows)
+            buf = io.StringIO()
+            with (
+                mock.patch.object(
+                    reqanalyze, "median_ci", AnalyzerAvailability._fast_median_ci
+                ),
+                mock.patch.object(
+                    reqanalyze, "hodges_lehmann_shift", AnalyzerAvailability._fast_shift,
+                ),
+                redirect_stdout(buf),
+            ):
+                reqanalyze.main_with(["--json-out", dst, src, "--no-gate"])
+            with open(dst) as f:
+                out = json.load(f)
+            self.assertIn("viewport_ms", out["arms"]["html"])
+            self.assertIn("viewport_ms", buf.getvalue())
 
     def test_html_arm_dataset_validates_cleanly(self):
         with tempfile.TemporaryDirectory() as d:
