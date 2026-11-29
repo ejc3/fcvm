@@ -354,6 +354,10 @@ jobs:
           python3 -B fleet/ami/test_pipeline.py
           python3 -B fleet/ami/test_request.py
           python3 -B fleet/ami/test_release_gate.py
+      # A file these tests read from outside fleet/ has to run this job when it changes
+      # (scripts/ci-pr-scope.sh). The test traces what they open and asks the scope script.
+      - name: Every file the tests read runs this job
+        run: python3 -B fleet/test_trigger_paths.py
       - name: Operator script tests (fleet/tools)
         run: make -C fleet/tools test
       - name: Windows image build tests (fleet/windows)

@@ -215,5 +215,18 @@ while IFS= read -r f; do
     resources/seccomp/*|src/confine.rs|src/firecracker/vm.rs|src/hypervisor/firecracker.rs|src/utils.rs|src/commands/common.rs|src/commands/snapshot.rs|src/commands/podman/mod.rs|src/setup/kernel.rs|src/setup/rootfs.rs|rootfs-config.toml|scripts/confine-*|tests/test_confine*.rs|tests/common/mod.rs|Makefile)
       confine=true; echo "confinement path: $f" ;;
   esac
+  # A third question about the same path: whether the fleet-renderer job's tests read it.
+  # They hash the sources the images are built from (the workspace's crates, Cargo.toml,
+  # .cargo, the Makefile and the cargo-target scripts), read the kernel tables in
+  # rootfs-config.toml, the recorded renders campaign and the scripts that ran it, and
+  # every workflow. A change to one of these can fail them, so it runs the job. This file
+  # and its tests are here because they decide whether the job runs. A pull request that
+  # moved the host kernel in rootfs-config.toml ran without the job and left the default
+  # branch failing in it. fleet/test_trigger_paths.py, a step of that job, traces what
+  # the tests open and fails when a tracked file among them is not sent here.
+  case "$f" in
+    src/*|fuse-pipe/*|failpoint/*|exec-proto/*|Cargo.toml|.cargo/*|Makefile|rootfs-config.toml|.github/workflows/*|scripts/cargo-target-*.sh|scripts/ci-pr-scope.sh|scripts/test-ci-stack-scope.py|bench/chromium/results/renders-*|bench/chromium/renders_*|bench/chromium/kitesurf_*|bench/chromium/corpus_campaign.sh)
+      fleet=true; echo "the fleet renderer's tests read it: $f" ;;
+  esac
 done <<< "$files"
 emit true "$scope" "$code" "$bench" "$fleet" "$web" "$confine"
