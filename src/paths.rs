@@ -351,7 +351,7 @@ pub fn vm_runtime_dir_under(data_dir: &std::path::Path, vm_id: &str) -> PathBuf 
 }
 
 /// Make VM `vm_id`'s runtime directory in its bucket of `vm-disks` ([`crate::store_buckets`]:
-/// the first start of a store makes all the buckets, with `vm-disks`' owner and permission
+/// a start makes its own bucket if it is missing, with `vm-disks`' owner and permission
 /// bits, so root's and a user's VMs share them when they share a data directory).
 pub async fn create_vm_runtime_dir(vm_id: &str) -> anyhow::Result<PathBuf> {
     use anyhow::Context;
