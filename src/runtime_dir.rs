@@ -237,13 +237,18 @@ pub fn locate(
             followed: false,
         };
     }
+    // A binding of this boot is followed, unless it is one to the store's old place with
+    // none of its VMs running (`old_store_place_to_retire`): then the start locates afresh,
+    // and `bind` binds the store where it located.
     if let Some(binding) = read_binding(data_dir).filter(|binding| binding.boot_id == host.boot_id)
     {
-        return RuntimeDir {
-            dir: binding.runtime_dir,
-            place: binding.place,
-            followed: true,
-        };
+        if !old_store_place_to_retire(data_dir, &binding, host) {
+            return RuntimeDir {
+                dir: binding.runtime_dir,
+                place: binding.place,
+                followed: true,
+            };
+        }
     }
     let on_store = RuntimeDir {
         dir: data_dir.join(STORE_PLACE).join(&boot),
@@ -1036,11 +1041,17 @@ fn bound(scan: &StoreScan, record: Option<&Record>, host: &Host) -> bool {
 /// in the new one. With one running the binding stands, as any binding of this boot does.
 fn retirable_old_store_place(data_dir: &Path, scan: &StoreScan, host: &Host) -> Option<PathBuf> {
     let binding = scan.binding.as_ref()?;
-    let old = binding.place == Place::Store
+    old_store_place_to_retire(data_dir, binding, host).then(|| binding.runtime_dir.clone())
+}
+
+/// Whether `binding` is one of this boot to the store's old place with none of its VMs
+/// running. [`locate`] does not follow such a binding, so a start locates the place this build
+/// names, and [`bind`] does not keep it, so that start binds there.
+fn old_store_place_to_retire(data_dir: &Path, binding: &Binding, host: &Host) -> bool {
+    binding.place == Place::Store
         && binding.boot_id == host.boot_id
-        && binding.runtime_dir.parent() != Some(data_dir.join(STORE_PLACE).as_path());
-    (old && running(bucketed_states(&binding.runtime_dir.join("state")).into_iter()).is_empty())
-        .then(|| binding.runtime_dir.clone())
+        && binding.runtime_dir.parent() != Some(data_dir.join(STORE_PLACE).as_path())
+        && running(bucketed_states(&binding.runtime_dir.join("state")).into_iter()).is_empty()
 }
 
 /// Check, and for a writer make, the binding between `data_dir` and its runtime directory.
@@ -1460,7 +1471,9 @@ mod tests {
     /// start's sockets need. With one of its VMs running the binding is followed. RED BEFORE
     /// THE FIX (PRRT_kwDOQSXJos69GTpG): the old binding was followed in either case, and
     /// every start of the boot under a data directory 30 to 33 bytes long failed the socket
-    /// budget.
+    /// budget. A start locates (`locate`, which reads the binding) and then binds what it
+    /// located, and the test drives that sequence: handed the new place directly, the old
+    /// test passed while a real start followed the binding (PRRT_kwDOQSXJos69Jgw-).
     #[test]
     fn a_binding_to_the_stores_old_place_moves_when_none_of_its_vms_runs() {
         let fixture = Fixture::without_a_base();
@@ -1486,19 +1499,22 @@ mod tests {
         )
         .unwrap();
 
+        // What a start does: locate, then bind what it located.
+        let start = || {
+            let located = fixture.locate(&host);
+            bind(&fixture.data, &located, Access::Write, &host)
+                .unwrap()
+                .unwrap()
+        };
+
         // A VM of the old place is running: it is followed.
         let state = old_dir.join("state/vms/a/vm-live.json");
         write_state(&state, "live", std::process::id());
-        let followed = bind(&fixture.data, &new, Access::Write, &host)
-            .unwrap()
-            .unwrap();
-        assert_eq!(followed.dir, old_dir);
+        assert_eq!(start().dir, old_dir);
 
         // None is: the store is bound again in its new place and the old one goes.
         write_state(&state, "gone", dead_pid());
-        let moved = bind(&fixture.data, &new, Access::Write, &host)
-            .unwrap()
-            .unwrap();
+        let moved = start();
         assert_eq!(moved.dir, new.dir);
         assert_eq!(fixture.binding().runtime_dir, new.dir);
         assert!(!old_dir.exists());
