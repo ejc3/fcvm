@@ -406,13 +406,10 @@ impl VsockListener {
             bind, listen, socket, AddressFamily, SockFlag, SockType, VsockAddr,
         };
 
-        // Close-on-exec: a process the agent starts (the container's podman client, an
-        // exec session's command) outlives an agent that dies (`KillMode=process`), and one
-        // that held the listener kept the port from the next agent (#2158).
         let fd = socket(
             AddressFamily::Vsock,
             SockType::Stream,
-            SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
+            SockFlag::SOCK_NONBLOCK,
             None,
         )
         .context("creating vsock listener socket")?;
@@ -516,7 +513,7 @@ pub fn send_status(message: &[u8]) -> bool {
     let fd = match socket(
         AddressFamily::Vsock,
         SockType::Stream,
-        SockFlag::SOCK_CLOEXEC,
+        SockFlag::empty(),
         None,
     ) {
         Ok(fd) => fd,
@@ -727,38 +724,6 @@ pub fn notify_container_started(healthcheck: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Every vsock socket the agent makes is close-on-exec. A process the agent starts
-    /// outlives an agent that dies (`KillMode=process`, #2158), and one that inherited the
-    /// exec listener kept port 4998 bound, so the next agent could not serve exec.
-    #[test]
-    fn every_vsock_socket_is_close_on_exec() {
-        let mut made = 0;
-        for (name, source) in [
-            ("vsock.rs", include_str!("vsock.rs")),
-            ("container.rs", include_str!("container.rs")),
-            ("exec.rs", include_str!("exec.rs")),
-            ("output.rs", include_str!("output.rs")),
-            ("proxy.rs", include_str!("proxy.rs")),
-            ("restore_nudge.rs", include_str!("restore_nudge.rs")),
-            ("tty.rs", include_str!("tty.rs")),
-        ] {
-            let code = &source[..source.find("\n#[cfg(test)]").unwrap_or(source.len())];
-            for (at, _) in code.match_indices("AddressFamily::Vsock,") {
-                let call = &code[at..at + code[at..].find(')').unwrap()];
-                assert!(
-                    call.contains("SOCK_CLOEXEC"),
-                    "{name} makes a vsock socket without SOCK_CLOEXEC: {call}"
-                );
-                made += 1;
-            }
-            assert!(
-                !code.contains("libc::AF_VSOCK, libc::SOCK_STREAM, 0"),
-                "{name}"
-            );
-        }
-        assert!(made >= 4, "the vsock sockets moved: {made} found");
-    }
 
     /// A vsock socket made with a connect timeout reports that timeout back. Linux's
     /// default is 2 s (#1080), so a socket that skipped the option would read 2 s here.

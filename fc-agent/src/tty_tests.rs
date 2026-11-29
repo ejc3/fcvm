@@ -24,7 +24,6 @@ fn spec(argv: &[&str], tty: bool, interactive: bool) -> SessionSpec {
         user: None,
         detach: false,
         kill_on_disconnect: true,
-        cgroup: None,
     }
 }
 

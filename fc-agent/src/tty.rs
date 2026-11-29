@@ -74,9 +74,6 @@ pub struct SessionSpec {
     /// a snapshot resets vsock and drops that connection, and the container
     /// it carries must not be disturbed by a snapshot.
     pub kill_on_disconnect: bool,
-    /// The cgroup the command starts in (`container::start_in_cgroup`); None for the
-    /// agent's own.
-    pub cgroup: Option<&'static str>,
 }
 
 /// Connect to the host's TTY listener and run `command` on that connection.
@@ -87,7 +84,6 @@ pub async fn run_with_pty(
     env: Vec<(String, String)>,
     tty: bool,
     interactive: bool,
-    cgroup: Option<&'static str>,
 ) -> i32 {
     if command.is_empty() {
         eprintln!("[fc-agent] tty: empty command");
@@ -113,7 +109,6 @@ pub async fn run_with_pty(
         user: None,
         detach: false,
         kill_on_disconnect: false,
-        cgroup,
     };
     run_session(conn, spec).await
 }
@@ -595,9 +590,6 @@ fn run_as(cmd: &mut tokio::process::Command, identity: Option<Identity>) {
 
 fn spawn(spec: &SessionSpec) -> std::io::Result<Spawned> {
     let (mut cmd, identity) = base_command(spec)?;
-    if let Some(cgroup) = spec.cgroup {
-        crate::container::start_in_cgroup(&mut cmd, cgroup)?;
-    }
 
     if spec.tty {
         let (master, slave) = open_pty()?;
