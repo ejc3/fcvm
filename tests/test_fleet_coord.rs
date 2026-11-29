@@ -2488,7 +2488,9 @@ async fn the_poster_is_the_whole_image_at_a_hold() {
         .unwrap();
     agent.report("slot-1", "running", 1);
 
-    let http = reqwest::Client::new();
+    let http = fcvm::tls_provider::client_builder()
+        .build()
+        .expect("http client");
     let r = http.get(format!("{base}/poster.jpg")).send().await.unwrap();
     assert_eq!(r.status(), 404, "no poster before the first hold converged");
     assert_eq!(r.headers()["cache-control"], "no-store");
@@ -4189,7 +4191,9 @@ async fn a_quarantined_gpu_returns_only_by_the_operator() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(snap(&handle)["counters"]["restores"], 1);
-    let r = reqwest::Client::new()
+    let r = fcvm::tls_provider::client_builder()
+        .build()
+        .expect("http client")
         .post(format!("{admin_url}/quarantine/release"))
         .json(&json!({"host": "gpu-a", "sbdf": "0000:01:00.0"}))
         .send()
@@ -10253,7 +10257,7 @@ async fn the_coordinator_reports_the_commit_it_was_built_from() {
             .url
             .replace("ws://", "http://")
             .replace("/live", "/version");
-        let r = reqwest::get(&url).await.unwrap();
+        let r = fcvm::tls_provider::get(&url).await.unwrap();
         assert_eq!(r.status(), 200);
         let body: Value = r.json().await.unwrap();
         assert_eq!(body, json!({"commit": commit}));

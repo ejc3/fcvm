@@ -691,7 +691,7 @@ where
             }
         })
     });
-    let http = reqwest::Client::builder()
+    let http = crate::tls_provider::client_builder()
         .no_proxy()
         .build()
         .context("building the HTTP client")?;

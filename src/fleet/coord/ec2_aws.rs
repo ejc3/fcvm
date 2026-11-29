@@ -338,7 +338,7 @@ impl AwsEc2 {
     fn renderer_at(&self, tile: &str, ip: &str, path: &str) -> Result<(reqwest::Client, String)> {
         let addr: std::net::IpAddr = ip.parse().context("the tile's address")?;
         let name = format!("{tile}.{}", self.zone);
-        let client = reqwest::Client::builder()
+        let client = crate::tls_provider::client_builder()
             .resolve(&name, std::net::SocketAddr::new(addr, self.health_port))
             .timeout(Duration::from_secs(5))
             .build()?;
@@ -403,7 +403,7 @@ impl AwsEc2 {
             networks: BTreeMap::new(),
             scene_token: Default::default(),
             chain: CredentialChain::new()?,
-            http: reqwest::Client::builder()
+            http: crate::tls_provider::client_builder()
                 .timeout(Duration::from_secs(20))
                 .build()?,
         })

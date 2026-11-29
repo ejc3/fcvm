@@ -384,7 +384,7 @@ async fn init(args: &FleetLambdaTileArgs) -> Result<Tile> {
     tracing::info!(slot = %id.slot, generation = id.generation, env = %id.env, "the Lambda tile started its renderer and its tunnel");
     Ok(Tile {
         id,
-        http: reqwest::Client::builder()
+        http: crate::tls_provider::client_builder()
             .timeout(Duration::from_secs(5))
             .build()?,
         health_url: format!("http://127.0.0.1:{}/health", args.http_port),
@@ -404,7 +404,7 @@ impl Runtime {
         Ok(Runtime {
             base: format!("http://{api}/2018-06-01/runtime"),
             // `next` blocks until an invocation arrives: no timeout on it.
-            http: reqwest::Client::builder().build()?,
+            http: crate::tls_provider::client_builder().build()?,
         })
     }
 

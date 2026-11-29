@@ -206,7 +206,7 @@ impl Cloudflare {
             zone,
             zone_id,
             base: base.trim_end_matches('/').into(),
-            http: reqwest::Client::builder()
+            http: crate::tls_provider::client_builder()
                 .timeout(Duration::from_secs(20))
                 .build()?,
         })

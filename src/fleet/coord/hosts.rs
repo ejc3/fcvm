@@ -1159,7 +1159,7 @@ impl AwsHosts {
             unanswered: Mutex::new(HashMap::new()),
             subnet_zones: Mutex::new(HashMap::new()),
             chain: CredentialChain::new()?,
-            http: reqwest::Client::builder()
+            http: crate::tls_provider::client_builder()
                 .timeout(Duration::from_secs(20))
                 .build()?,
         })

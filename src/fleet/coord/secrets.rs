@@ -25,7 +25,7 @@ impl Secrets {
     pub fn with_endpoint(region: &str, base: &str) -> Result<Self> {
         Ok(Secrets {
             chain: CredentialChain::new()?,
-            http: reqwest::Client::builder()
+            http: crate::tls_provider::client_builder()
                 .timeout(Duration::from_secs(15))
                 .build()?,
             region: region.into(),

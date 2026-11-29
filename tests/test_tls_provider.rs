@@ -1,9 +1,9 @@
-//! The TLS clients the fleet agent and coordinator use must dial without installing a
-//! process-wide rustls CryptoProvider. tokio-tungstenite and reqwest both build their
-//! `ClientConfig` from the providers compiled into the binary, and `ClientConfig::builder()`
-//! panics when more than one (ring and aws-lc-rs) is compiled in. These tests drive the same
-//! entry points as `src/fleet/agent/dial.rs` (`client_async_tls`) and the reqwest clients
-//! against a local TLS server with a test certificate.
+//! Ring is the only rustls CryptoProvider compiled into fcvm. tokio-tungstenite's
+//! `ClientConfig::builder()` picks it without a process default (and panics when ring and
+//! aws-lc-rs are both compiled in); reqwest, built with `rustls-no-provider`, needs ring
+//! installed first, which `fcvm::tls_provider::client_builder` does. These tests drive the
+//! same entry points as `src/fleet/agent/dial.rs` (`client_async_tls`) and the reqwest
+//! clients against a local TLS server with a test certificate.
 
 use std::sync::Arc;
 
@@ -63,6 +63,10 @@ async fn tls_server(serve_http: bool) -> TestServer {
 /// be refused for the certificate, not panic while building the client config.
 #[tokio::test]
 async fn the_agents_wss_dial_builds_its_tls_config_without_a_default_provider() {
+    assert!(
+        rustls::crypto::CryptoProvider::get_default().is_none(),
+        "this test needs a process with no default provider (nextest runs one per test)"
+    );
     let server = tls_server(false).await;
     let tcp = tokio::net::TcpStream::connect(("127.0.0.1", server.port))
         .await
@@ -81,11 +85,12 @@ async fn the_agents_wss_dial_builds_its_tls_config_without_a_default_provider() 
     );
 }
 
-/// A reqwest client that trusts the test certificate completes a real https exchange.
+/// A reqwest client from `client_builder` that trusts the test certificate completes a
+/// real https exchange.
 #[tokio::test]
 async fn a_reqwest_client_completes_an_https_exchange_with_the_compiled_in_provider() {
     let server = tls_server(true).await;
-    let client = reqwest::Client::builder()
+    let client = fcvm::tls_provider::client_builder()
         .tls_certs_only([reqwest::Certificate::from_der(server.cert.as_ref()).unwrap()])
         .resolve("localhost", ([127, 0, 0, 1], server.port).into())
         .build()

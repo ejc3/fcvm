@@ -624,7 +624,7 @@ impl AwsMeter {
             fleet,
             endpoints: BTreeMap::new(),
             chain: CredentialChain::new()?,
-            http: reqwest::Client::builder()
+            http: crate::tls_provider::client_builder()
                 .timeout(Duration::from_secs(20))
                 .build()?,
         })

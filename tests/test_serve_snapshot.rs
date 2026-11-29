@@ -185,7 +185,9 @@ async fn wait_gone(procs: &[Proc], timeout: Duration) -> Vec<Proc> {
 #[tokio::test(flavor = "multi_thread")]
 async fn serve_restores_sandboxes_from_the_snapshot_cache() -> Result<()> {
     let (mut serve, base) = start_serve(&[], true).await?;
-    let client = reqwest::Client::new();
+    let client = fcvm::tls_provider::client_builder()
+        .build()
+        .expect("http client");
 
     let first = create(&client, &base).await?;
     destroy(&client, &base, &first).await?;
@@ -236,7 +238,9 @@ async fn serve_restores_sandboxes_from_the_snapshot_cache() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn serve_no_snapshot_boots_sandboxes_cold() -> Result<()> {
     let (mut serve, base) = start_serve(&["--no-snapshot"], true).await?;
-    let client = reqwest::Client::new();
+    let client = fcvm::tls_provider::client_builder()
+        .build()
+        .expect("http client");
 
     let id = create(&client, &base).await?;
     let state = state_of(&id).await?;
@@ -260,7 +264,9 @@ async fn serve_no_snapshot_boots_sandboxes_cold() -> Result<()> {
 async fn sigkill_of_serve_ends_its_sandboxes() -> Result<()> {
     let (mut serve, base) = start_serve(&[], false).await?;
     let serve_pid = serve.id().context("serve pid")?;
-    let client = reqwest::Client::new();
+    let client = fcvm::tls_provider::client_builder()
+        .build()
+        .expect("http client");
 
     create(&client, &base).await?;
     let pending = {

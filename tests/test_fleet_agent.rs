@@ -1154,7 +1154,7 @@ async fn the_agent_runs_and_feeds_its_aggregator() {
         }
     }
     // Browsers: TLS on the IPv4 port, the stream and the health check only.
-    let https = reqwest::Client::builder()
+    let https = fcvm::tls_provider::client_builder()
         .use_rustls_tls()
         .tls_certs_only([reqwest::Certificate::from_pem(ck.cert.pem().as_bytes()).unwrap()])
         .resolve(
@@ -1179,7 +1179,7 @@ async fn the_agent_runs_and_feeds_its_aggregator() {
     let layout_url = format!("http://{publish_ip}:{port}/layout");
     let deadline = Instant::now() + Duration::from_secs(10);
     let layout = loop {
-        let l: serde_json::Value = reqwest::get(&layout_url)
+        let l: serde_json::Value = fcvm::tls_provider::get(&layout_url)
             .await
             .unwrap()
             .json()
@@ -1233,7 +1233,7 @@ async fn the_agent_runs_and_feeds_its_aggregator() {
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let l: serde_json::Value = reqwest::get(&layout_url)
+        let l: serde_json::Value = fcvm::tls_provider::get(&layout_url)
             .await
             .unwrap()
             .json()
@@ -1256,7 +1256,7 @@ async fn the_agent_runs_and_feeds_its_aggregator() {
         .unwrap()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while reqwest::get(&layout_url).await.is_ok() {
+    while fcvm::tls_provider::get(&layout_url).await.is_ok() {
         assert!(
             Instant::now() < deadline,
             "the aggregator outlived its agent"
