@@ -3656,11 +3656,7 @@ async fn killed_disk_only_create_thaws_its_source(prefix: &str) -> Result<()> {
     let write_probe = |name: &str| {
         let cmd = format!("echo thawed > /root/{name} && cat /root/{name}");
         async move {
-            tokio::time::timeout(
-                Duration::from_secs(5),
-                common::exec_in_vm(vm_pid, &[&cmd]),
-            )
-            .await
+            tokio::time::timeout(Duration::from_secs(5), common::exec_in_vm(vm_pid, &[&cmd])).await
         }
     };
 
@@ -3730,11 +3726,16 @@ async fn killed_disk_only_create_thaws_its_source(prefix: &str) -> Result<()> {
                     break if at <= deadline {
                         Ok(at)
                     } else {
-                        Err(format!("the write answered {at:?} after the SIGKILL, past {deadline:?}"))
+                        Err(format!(
+                            "the write answered {at:?} after the SIGKILL, past {deadline:?}"
+                        ))
                     };
                 }
                 outcome if Instant::now() >= give_up => {
-                    break Err(format!("{:?}", outcome.map(|r| r.map_err(|e| format!("{e:#}")))))
+                    break Err(format!(
+                        "{:?}",
+                        outcome.map(|r| r.map_err(|e| format!("{e:#}")))
+                    ))
                 }
                 _ => tokio::time::sleep(Duration::from_millis(100)).await,
             }

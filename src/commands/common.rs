@@ -6495,6 +6495,26 @@ pub enum SnapshotSourceDisposition {
     LeavePaused,
 }
 
+/// The guest's podman container store: its own filesystem (a btrfs loopback backed by a
+/// file on the rootfs), frozen before the rootfs by a disk-only create.
+const GUEST_STORAGE_MOUNT: &str = "/var/lib/containers/storage";
+
+/// A best-effort thaw of every filesystem a disk-only create freezes, in the order that
+/// lets the storage mount's loop device write again (the rootfs first). A filesystem that
+/// is not frozen is not an error. Run over exec by the create when its freeze or unfreeze
+/// failed, and by its source guard when the create stopped while frozen (#1939).
+pub(crate) fn thaw_guest_filesystems_command() -> Vec<String> {
+    vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        format!(
+            "fsfreeze --unfreeze / 2>/dev/null; \
+             fsfreeze --unfreeze {m} 2>/dev/null; true",
+            m = GUEST_STORAGE_MOUNT
+        ),
+    ]
+}
+
 /// Disk-only capture: quiesce the guest, reflink only the disk (no memory dump,
 /// no vCPU pause — `fsfreeze` provides consistency), unfreeze, and finalize a
 /// `DiskOnly` snapshot. Clones cold-boot from this disk. See
@@ -6502,14 +6522,19 @@ pub enum SnapshotSourceDisposition {
 ///
 /// `snapshot_config.kind` must already be `DiskOnly`. `vsock_socket` is the VM's exact
 /// recorded exec vsock (including a custom `--vsock-dir`), used to run the quiesce
-/// commands in the guest.
+/// commands in the guest. `api_socket` and `hypervisor` are the source's VMM, which the
+/// source guard checks is still there before it thaws the guest.
 ///
 /// # Locking
-/// Caller holds the per-snapshot-dir + per-VM locks (same as `create_snapshot_core`).
+/// Caller holds the per-snapshot-dir + per-VM locks (same as `create_snapshot_core`), and
+/// passes the per-VM lock as `vm_lock` for the source guard to hold.
 pub async fn create_disk_only_snapshot_core(
     snapshot_config: crate::storage::snapshot::SnapshotConfig,
     disk_path: &Path,
     vsock_socket: &Path,
+    api_socket: &Path,
+    hypervisor: crate::cli::Hypervisor,
+    vm_lock: &std::fs::File,
 ) -> Result<()> {
     use crate::commands::exec::run_exec_in_vm_captured;
 
@@ -6568,108 +6593,135 @@ pub async fn create_disk_only_snapshot_core(
         );
     }
 
-    const STORAGE_MOUNT: &str = "/var/lib/containers/storage";
-    let freeze_script = format!(
-        "if findmnt -n {m} >/dev/null 2>&1; then fsfreeze --freeze {m} || exit 1; fi; \
-         fsfreeze --freeze /",
-        m = STORAGE_MOUNT
-    );
-    let freeze_cmd = vec!["sh".to_string(), "-c".to_string(), freeze_script];
-    // An exec-level error (vsock reset after the request was written) can leave the
-    // guest frozen with no response — always attempt a best-effort thaw of BOTH
-    // mounts before bailing, never leave the source wedged.
-    let freeze_out =
-        match run_exec_in_vm_captured(vsock_socket, &freeze_cmd, false, &snapshot_config.vm_id)
-            .await
-        {
-            Ok(out) => out,
-            Err(e) => {
-                let thaw = vec![
-                    "sh".to_string(),
-                    "-c".to_string(),
-                    format!(
-                        "fsfreeze --unfreeze / 2>/dev/null; \
-                     fsfreeze --unfreeze {m} 2>/dev/null; true",
-                        m = STORAGE_MOUNT
-                    ),
-                ];
-                let _ = run_exec_in_vm_captured(vsock_socket, &thaw, false, &snapshot_config.vm_id)
-                    .await;
-                let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
-                return Err(e).context("freezing guest filesystems");
-            }
-        };
-    if freeze_out.exit_code != 0 {
-        // Best-effort thaw in case the storage mount froze but the rootfs didn't.
-        let thaw = vec![
-            "sh".to_string(),
-            "-c".to_string(),
-            format!(
-                "fsfreeze --unfreeze {m} 2>/dev/null; true",
-                m = STORAGE_MOUNT
-            ),
-        ];
-        let _ = run_exec_in_vm_captured(vsock_socket, &thaw, false, &snapshot_config.vm_id).await;
+    // The source keeps running, so it gets a guard before the freeze: a process that thaws
+    // the guest if this create stops before its own unfreeze, SIGKILL included (#1939,
+    // `snapshot_guard`).
+    let mut source_guard = super::snapshot_guard::SourceGuard::spawn(
+        &super::snapshot_guard::GuardTarget {
+            hypervisor,
+            api_socket,
+            vsock_socket: Some(vsock_socket),
+            vm_id: &snapshot_config.vm_id,
+            snapshot: &snapshot_config.name,
+            resume_timeout: std::time::Duration::from_secs(30),
+        },
+        vm_lock,
+    )?;
+    if let Err(error) = source_guard.mark(super::snapshot_guard::FREEZE).await {
+        let _ = source_guard.disarm().await;
         let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
-        anyhow::bail!(
-            "fsfreeze failed (exit {}): {}",
-            freeze_out.exit_code,
-            freeze_out.stderr
-        );
+        return Err(error).context("telling the snapshot source guard the freeze is next");
     }
-    info!(snapshot = %snapshot_config.name, "guest frozen; reflinking disk");
-    // failpoint: the guest's filesystems are frozen and nothing has thawed them yet.
-    failpoint::hit_async("snapshot.disk_only.frozen").await;
+    let captured: Result<()> = async {
+        const STORAGE_MOUNT: &str = GUEST_STORAGE_MOUNT;
+        let freeze_script = format!(
+            "if findmnt -n {m} >/dev/null 2>&1; then fsfreeze --freeze {m} || exit 1; fi; \
+         fsfreeze --freeze /",
+            m = STORAGE_MOUNT
+        );
+        let freeze_cmd = vec!["sh".to_string(), "-c".to_string(), freeze_script];
+        // An exec-level error (vsock reset after the request was written) can leave the
+        // guest frozen with no response — always attempt a best-effort thaw of BOTH
+        // mounts before bailing, never leave the source wedged.
+        let freeze_out =
+            match run_exec_in_vm_captured(vsock_socket, &freeze_cmd, false, &snapshot_config.vm_id)
+                .await
+            {
+                Ok(out) => out,
+                Err(e) => {
+                    let thaw = thaw_guest_filesystems_command();
+                    let _ =
+                        run_exec_in_vm_captured(vsock_socket, &thaw, false, &snapshot_config.vm_id)
+                            .await;
+                    let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+                    return Err(e).context("freezing guest filesystems");
+                }
+            };
+        if freeze_out.exit_code != 0 {
+            // Best-effort thaw in case the storage mount froze but the rootfs didn't.
+            let thaw = vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                format!(
+                    "fsfreeze --unfreeze {m} 2>/dev/null; true",
+                    m = STORAGE_MOUNT
+                ),
+            ];
+            let _ =
+                run_exec_in_vm_captured(vsock_socket, &thaw, false, &snapshot_config.vm_id).await;
+            let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+            anyhow::bail!(
+                "fsfreeze failed (exit {}): {}",
+                freeze_out.exit_code,
+                freeze_out.stderr
+            );
+        }
+        info!(snapshot = %snapshot_config.name, "guest frozen; reflinking disk");
+        // failpoint: the guest's filesystems are frozen and nothing has thawed them yet.
+        failpoint::hit_async("snapshot.disk_only.frozen").await;
 
-    // Reflink the disk (+ any disk-dir images) while frozen.
-    let copy_result: Result<()> = async {
-        let disk_dir = crate::storage::snapshot::snapshot_disk_dir(&temp_snapshot_dir);
-        crate::storage::disk::create_dir_or_subvolume(&disk_dir)
-            .await
-            .context("creating the snapshot's disk directory")?;
-        let temp_disk = disk_dir.join("disk.raw");
-        reflink_copy(disk_path, &temp_disk).await?;
-        for extra in &snapshot_config.metadata.extra_disks {
-            let source = runtime_disks_of(disk_path, &snapshot_config.vm_id).join(&extra.filename);
-            let dest = disk_dir.join(&extra.filename);
-            reflink_copy(&source, &dest).await?;
+        // Reflink the disk (+ any disk-dir images) while frozen.
+        let copy_result: Result<()> = async {
+            let disk_dir = crate::storage::snapshot::snapshot_disk_dir(&temp_snapshot_dir);
+            crate::storage::disk::create_dir_or_subvolume(&disk_dir)
+                .await
+                .context("creating the snapshot's disk directory")?;
+            let temp_disk = disk_dir.join("disk.raw");
+            reflink_copy(disk_path, &temp_disk).await?;
+            for extra in &snapshot_config.metadata.extra_disks {
+                let source =
+                    runtime_disks_of(disk_path, &snapshot_config.vm_id).join(&extra.filename);
+                let dest = disk_dir.join(&extra.filename);
+                reflink_copy(&source, &dest).await?;
+            }
+            Ok(())
+        }
+        .await;
+
+        // Unfreeze ALWAYS, in reverse order (rootfs first so the loop device can write
+        // again, then the storage mount). A failed unfreeze wedges the source VM — that
+        // is a hard error even when the reflink succeeded, so the caller knows.
+        let unfreeze_script = format!(
+            "fsfreeze --unfreeze /; rc=$?; \
+         if findmnt -n {m} >/dev/null 2>&1; then fsfreeze --unfreeze {m} || rc=1; fi; \
+         exit $rc",
+            m = STORAGE_MOUNT
+        );
+        let unfreeze_cmd = vec!["sh".to_string(), "-c".to_string(), unfreeze_script];
+        let unfreeze_result =
+            run_exec_in_vm_captured(vsock_socket, &unfreeze_cmd, false, &snapshot_config.vm_id)
+                .await;
+
+        if let Err(e) = copy_result {
+            let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+            return Err(e).context("reflinking disk for disk-only snapshot");
+        }
+
+        match unfreeze_result {
+            Ok(o) if o.exit_code == 0 => info!(snapshot = %snapshot_config.name, "guest unfrozen"),
+            Ok(o) => {
+                let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+                anyhow::bail!(
+                    "fsfreeze --unfreeze failed (exit {}): {} — source VM may be wedged",
+                    o.exit_code,
+                    o.stderr
+                );
+            }
+            Err(e) => {
+                let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+                return Err(e).context("unfreezing guest — source VM may be wedged");
+            }
         }
         Ok(())
     }
     .await;
-
-    // Unfreeze ALWAYS, in reverse order (rootfs first so the loop device can write
-    // again, then the storage mount). A failed unfreeze wedges the source VM — that
-    // is a hard error even when the reflink succeeded, so the caller knows.
-    let unfreeze_script = format!(
-        "fsfreeze --unfreeze /; rc=$?; \
-         if findmnt -n {m} >/dev/null 2>&1; then fsfreeze --unfreeze {m} || rc=1; fi; \
-         exit $rc",
-        m = STORAGE_MOUNT
-    );
-    let unfreeze_cmd = vec!["sh".to_string(), "-c".to_string(), unfreeze_script];
-    let unfreeze_result =
-        run_exec_in_vm_captured(vsock_socket, &unfreeze_cmd, false, &snapshot_config.vm_id).await;
-
-    if let Err(e) = copy_result {
+    // The create ran its own unfreeze (whatever its result): the guard stands down. A guard
+    // that never reported ready did not guard the freeze, and the create fails.
+    let disarmed = source_guard.disarm().await;
+    captured?;
+    if let Err(error) = disarmed {
         let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
-        return Err(e).context("reflinking disk for disk-only snapshot");
-    }
-
-    match unfreeze_result {
-        Ok(o) if o.exit_code == 0 => info!(snapshot = %snapshot_config.name, "guest unfrozen"),
-        Ok(o) => {
-            let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
-            anyhow::bail!(
-                "fsfreeze --unfreeze failed (exit {}): {} — source VM may be wedged",
-                o.exit_code,
-                o.stderr
-            );
-        }
-        Err(e) => {
-            let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
-            return Err(e).context("unfreezing guest — source VM may be wedged");
-        }
+        return Err(error);
     }
 
     // Write config.json (kind = DiskOnly; no memory.bin / vmstate.bin).
@@ -13087,6 +13139,34 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             4,
             "a function other than record_snapshot_staging_in and the three creators names a \
              snapshot's staging directory: record it there and list it here"
+        );
+    }
+
+    /// A disk-only create arms its source guard before the freeze and stands it down only
+    /// after its own unfreeze, so a create killed anywhere in between has its guest thawed
+    /// by the guard (#1939). `killed_disk_only_create_thaws_its_source`
+    /// (tests/test_lifecycle_interleave.rs) kills a real one at the failpoint named here.
+    #[test]
+    fn a_disk_only_create_is_guarded_from_its_freeze_to_its_unfreeze() {
+        let source = include_str!("common.rs");
+        let body = body_of(source, "pub async fn create_disk_only_snapshot_core(");
+        assert_in_order(
+            "create_disk_only_snapshot_core",
+            body,
+            &[
+                "SourceGuard::spawn(",
+                "source_guard.mark(super::snapshot_guard::FREEZE)",
+                "let freeze_out =",
+                "failpoint::hit_async(\"snapshot.disk_only.frozen\")",
+                "let unfreeze_result =",
+                "let disarmed = source_guard.disarm().await;",
+                "captured?;",
+            ],
+        );
+        assert_eq!(
+            body.matches("source_guard.disarm().await").count(),
+            2,
+            "a way out of the freeze window that does not stand the guard down"
         );
     }
 
