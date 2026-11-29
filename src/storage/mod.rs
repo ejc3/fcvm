@@ -1,4 +1,5 @@
 pub mod compact;
+pub mod creates_in_flight;
 pub mod disk;
 pub mod disk_dir;
 pub mod extents;

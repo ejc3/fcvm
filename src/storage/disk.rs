@@ -53,8 +53,8 @@ pub fn can_own_subvolume_snapshot_of(base_dir: &Path) -> bool {
 /// subvolume and commit a transaction; a clone of such a snapshot reflinks them again, since
 /// an ordinary directory cannot be snapshotted. A reflink costs one extent reference per
 /// extent, about 12 to 25 us each (a 860,177-extent disk took 9 to 11 s), so at this limit it
-/// stays near 100 ms. A clone of a snapshot whose disks are a subvolume never reflinks them
-/// ([`DiskManager::create_cow_disk`]).
+/// stays near 100 ms. A clone of a snapshot whose disks are a subvolume reflinks disks within
+/// this limit only while a snapshot create runs on the store ([`DiskManager::create_cow_disk`]).
 pub const REFLINK_MAX_EXTENTS: u64 = 4096;
 
 /// `FCVM_REFLINK_MAX_EXTENTS` replaces [`REFLINK_MAX_EXTENTS`] when it holds a number. `0`
@@ -214,6 +214,30 @@ pub fn reflink_file(src: &Path, dst: &Path) -> std::io::Result<()> {
         return Err(error);
     }
     Ok(())
+}
+
+/// A reflink slot for a clone of the snapshot disk subvolume `base_dir`, taken when a
+/// snapshot create runs on the store and the subvolume's disks have at most
+/// [`REFLINK_MAX_EXTENTS`] extents in all; None otherwise, and the clone takes the subvolume
+/// snapshot. Counts the extents only when a create runs.
+fn reflink_slot_while_a_create_runs(
+    base_dir: &Path,
+) -> Option<crate::storage::creates_in_flight::ReflinkSlot> {
+    use crate::storage::creates_in_flight::{a_create_is_in_flight, take_reflink_slot};
+    let snapshots_dir = base_dir.parent()?.parent()?;
+    if !a_create_is_in_flight(snapshots_dir) {
+        return None;
+    }
+    let files: Vec<PathBuf> = std::fs::read_dir(base_dir)
+        .ok()?
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .map(|entry| entry.path())
+        .collect();
+    if !files_are_cheaper_to_reflink(&files) {
+        return None;
+    }
+    take_reflink_slot(snapshots_dir)
 }
 
 /// The extent limit in force, from the value of [`REFLINK_MAX_EXTENTS_ENV`] if any.
@@ -716,15 +740,31 @@ impl DiskManager {
         // snapshot's disks and nothing else) is cloned with one subvolume
         // snapshot of that directory, which becomes this VM's disk directory with
         // the base disk renamed to the rootfs name (the extra disks it carried are
-        // already in place). A reflink is never the faster way on btrfs: reflinks
-        // serialize on the root of the one subvolume tree the clones land in (230
-        // to 250 per second at any concurrency for an 871-extent disk), while
-        // subvolume snapshots batch into shared commits (13,900 per second at 512
-        // at once). A refused snapshot falls back to a reflink.
+        // already in place). With nothing else writing, a reflink is never the
+        // faster way on btrfs: reflinks serialize on the root of the one subvolume
+        // tree the clones land in (230 to 250 per second at any concurrency for an
+        // 871-extent disk), while subvolume snapshots batch into shared commits
+        // (13,900 per second at 512 at once). A refused snapshot falls back to a
+        // reflink.
+        //
+        // The exception is a snapshot create running on the store: the snapshot's
+        // commit then waits out what the create has dirtied, and a reflink of a
+        // small disk is faster (`creates_in_flight`, #2301). Such a clone reflinks
+        // while it holds one of the store's reflink slots.
         let base_dir = self
             .base_rootfs
             .parent()
             .filter(|d| is_snapshot_disk_subvolume(d));
+        let reflink_slot = match base_dir {
+            Some(dir) => {
+                let dir = dir.to_path_buf();
+                tokio::task::spawn_blocking(move || reflink_slot_while_a_create_runs(&dir))
+                    .await
+                    .context("reflink decision task panicked")?
+            }
+            None => None,
+        };
+        let base_dir = base_dir.filter(|_| reflink_slot.is_none());
         if let Some(base_dir) = base_dir {
             let started = std::time::Instant::now();
             let snapshotted = self.snapshot_base_subvolume(base_dir, &disk_path).await;
@@ -805,9 +845,11 @@ impl DiskManager {
             info!(
                 disk = %disk_path.display(),
                 duration_ms = started.elapsed().as_millis() as u64,
+                while_a_create_runs = reflink_slot.is_some(),
                 "reflink copy done"
             );
         }
+        drop(reflink_slot);
 
         Ok(disk_path)
     }
@@ -1472,11 +1514,12 @@ mod snapshot_dir_tests {
 
     /// The extent limit: a counted set of files of at most REFLINK_MAX_EXTENTS extents is
     /// cheaper to reflink, a larger one or one that could not be counted is not, and the
-    /// environment replaces the limit with a number. A clone's disk does not ask: every
-    /// clone of a snapshot disk subvolume takes the subvolume snapshot, with no reflink
-    /// slot, no burst mark and no extent count on the way.
+    /// environment replaces the limit with a number. A clone's disk asks only while a
+    /// snapshot create runs (`reflink_slot_while_a_create_runs`); otherwise every clone of
+    /// a snapshot disk subvolume takes the subvolume snapshot, with no burst mark and no
+    /// extent count on the way.
     #[test]
-    fn the_extent_limit_and_a_clone_that_never_asks_it() {
+    fn the_extent_limit_and_a_clone_that_asks_it_only_while_a_create_runs() {
         let limit = REFLINK_MAX_EXTENTS;
         assert!(reflink_is_cheaper(Some(0), limit));
         assert!(reflink_is_cheaper(Some(684), limit));
@@ -1500,19 +1543,33 @@ mod snapshot_dir_tests {
                 && create.contains("self.snapshot_base_subvolume(base_dir, &disk_path).await"),
             "create_cow_disk takes the subvolume snapshot for every base in a snapshot disk subvolume"
         );
+        assert!(
+            create.contains("reflink_slot_while_a_create_runs(&dir)")
+                && create.contains("let base_dir = base_dir.filter(|_| reflink_slot.is_none());"),
+            "create_cow_disk reflinks only with a slot taken while a create runs"
+        );
         for gone in [
             "reflink_is_cheaper",
             "reflink_max_extents",
             "extents",
-            "slot",
             "mark",
             "burst",
         ] {
             assert!(
                 !create.contains(gone),
-                "create_cow_disk decides by {gone}; every clone of a snapshot disk subvolume takes the subvolume snapshot"
+                "create_cow_disk decides by {gone}; it asks reflink_slot_while_a_create_runs alone"
             );
         }
+        let ask = &source[source.find("fn reflink_slot_while_a_create_runs(").unwrap()..];
+        let ask = &ask[..ask.find("\n}\n").unwrap()];
+        let in_flight = ask
+            .find("if !a_create_is_in_flight(snapshots_dir)")
+            .unwrap();
+        let counted = ask.find("files_are_cheaper_to_reflink(&files)").unwrap();
+        assert!(
+            in_flight < counted,
+            "the extents are counted only when a create runs"
+        );
     }
 
     /// A leftover staging directory that cannot be removed fails the create: a subvolume
@@ -1951,6 +2008,48 @@ mod snapshot_dir_tests {
         assert_eq!(names_in(&vm_dir), ["disk-dir-0.raw", "rootfs.raw"]);
         assert!(std::fs::read(&made).unwrap() == std::fs::read(&base).unwrap());
         disk.cleanup().await.unwrap();
+        remove_snapshot_dir(&base_dir).await.unwrap();
+    }
+
+    /// While a snapshot create runs on the store, a clone of a small disk is reflinked into
+    /// a plain directory, since the subvolume snapshot's commit would wait out the create's
+    /// (#2301), and with every reflink slot held it takes the subvolume snapshot.
+    #[tokio::test]
+    async fn a_clone_reflinks_a_small_disk_while_a_snapshot_create_runs() {
+        use crate::storage::creates_in_flight::{
+            mark_create_in_flight, take_reflink_slot, REFLINK_SLOTS,
+        };
+        let root = btrfs_tempdir();
+        let base_dir = root.path().join("snap").join("disk");
+        subvolume(&base_dir).await;
+        let base = base_dir.join("disk.raw");
+        file_of_extents(&base, 8);
+        std::fs::write(base_dir.join("disk-dir-0.raw"), [0x6b; 4096]).unwrap();
+        let create = mark_create_in_flight(root.path()).unwrap();
+
+        let vm_dir = root.path().join("vm").join("disks");
+        let disk = DiskManager::new("vm-test".to_string(), base.clone(), vm_dir.clone());
+        let made = disk.create_cow_disk().await.unwrap();
+        assert!(
+            !is_btrfs_subvolume(&vm_dir),
+            "a clone took the subvolume snapshot while a create ran"
+        );
+        // the reflink makes the root disk; the extra disks are the restore's to copy
+        assert_eq!(names_in(&vm_dir), ["rootfs.raw"]);
+        assert!(std::fs::read(&made).unwrap() == std::fs::read(&base).unwrap());
+        disk.cleanup().await.unwrap();
+
+        let held: Vec<_> = (0..REFLINK_SLOTS)
+            .map(|_| take_reflink_slot(root.path()).expect("a free slot"))
+            .collect();
+        let disk = DiskManager::new("vm-test".to_string(), base.clone(), vm_dir.clone());
+        disk.create_cow_disk().await.unwrap();
+        assert!(
+            is_btrfs_subvolume(&vm_dir),
+            "a clone reflinked with every reflink slot held"
+        );
+        disk.cleanup().await.unwrap();
+        drop((held, create));
         remove_snapshot_dir(&base_dir).await.unwrap();
     }
 

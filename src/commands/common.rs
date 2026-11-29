@@ -5497,6 +5497,22 @@ async fn replace_dir(temp_dir: &Path, final_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Mark a snapshot create running in the directory that holds `snapshot_dir`, for as long
+/// as the returned value lives: a clone that starts meanwhile reflinks a small disk rather
+/// than take a subvolume snapshot whose commit waits out this create's (#2301,
+/// `storage::creates_in_flight`). A mark that cannot be made only costs those clones the
+/// wait, so it is logged and the create goes on.
+fn mark_create_in_flight(
+    snapshot_dir: &Path,
+) -> Option<crate::storage::creates_in_flight::CreateInFlight> {
+    let snapshots_dir = snapshot_dir.parent()?;
+    crate::storage::creates_in_flight::mark_create_in_flight(snapshots_dir)
+        .map_err(|error| {
+            debug!(dir = %snapshots_dir.display(), %error, "could not mark the snapshot create in flight")
+        })
+        .ok()
+}
+
 /// Limit concurrent snapshot creation to prevent dirty_ratio writeback throttling.
 ///
 /// Each full snapshot writes the VM's memory to page cache, up to its configured size (default
@@ -7743,6 +7759,7 @@ pub async fn create_snapshot_core(
         .parent()
         .ok_or_else(|| anyhow::anyhow!("invalid memory_path in snapshot config"))?;
     let temp_snapshot_dir = snapshot_sibling(snapshot_dir, "creating");
+    let _create_in_flight = mark_create_in_flight(snapshot_dir);
     // --memory-dir is made ready (created, and checked private and outside the snapshots)
     // before anything else, so the free-space check below reads its filesystem.
     let memory_dir = match memory_dir {
@@ -8689,6 +8706,7 @@ pub async fn create_snapshot_ch(
         .to_path_buf();
     let snapshot_dir = snapshot_dir.as_path();
     let temp_snapshot_dir = snapshot_sibling(snapshot_dir, "creating");
+    let _create_in_flight = mark_create_in_flight(snapshot_dir);
 
     // Clean up a stale (incomplete) snapshot dir — one with no config.json.
     if snapshot_dir.exists() && !snapshot_dir.join("config.json").exists() {
