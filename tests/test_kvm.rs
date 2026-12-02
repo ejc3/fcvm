@@ -60,21 +60,6 @@ impl ImageCacheMount {
     }
 }
 
-/// Resolve the same active fcvm config directory used by the test wrapper.
-/// L1 runs its nested fcvm process as root, so callers mount this directory at
-/// `/root/.config/fcvm` instead of letting L2 reopen a shared host config.
-fn active_fcvm_config_dir() -> std::path::PathBuf {
-    if let Some(config_dir) = std::env::var_os("FCVM_CONFIG_DIR") {
-        std::path::PathBuf::from(config_dir).join("fcvm")
-    } else if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME") {
-        std::path::PathBuf::from(config_home).join("fcvm")
-    } else if let Some(home) = std::env::var_os("HOME") {
-        std::path::PathBuf::from(home).join(".config/fcvm")
-    } else {
-        std::path::PathBuf::from("/tmp/fcvm-config")
-    }
-}
-
 #[tokio::test]
 async fn test_kvm_available_in_vm() -> Result<()> {
     println!("\nNested KVM test");
@@ -479,7 +464,7 @@ async fn test_nested_run_fcvm_inside_vm() -> Result<()> {
 
     let fcvm_volume = format!("{}:/opt/fcvm", fcvm_dir.display());
     // Mount the active isolated config so inner fcvm uses this exact worktree.
-    let config_dir = active_fcvm_config_dir();
+    let config_dir = common::active_fcvm_config_dir();
     let config_mount = format!("{}:/root/.config/fcvm:ro", config_dir.display());
     // Use nginx so health check works (bridged networking does HTTP health check to port 80)
     // Note: firecracker is in /mnt/fcvm-btrfs/bin which is mounted via the btrfs mount
@@ -859,7 +844,7 @@ async fn run_nested_chain(total_levels: usize) -> Result<()> {
     let fcvm_path = common::find_fcvm_binary()?;
 
     // Mount the active isolated config into the first nested level.
-    let config_dir = active_fcvm_config_dir();
+    let config_dir = common::active_fcvm_config_dir();
     let config_mount = format!("{}:/root/.config/fcvm:ro", config_dir.display());
 
     // Track PIDs for cleanup
