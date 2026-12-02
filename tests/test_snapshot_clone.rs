@@ -8746,29 +8746,41 @@ async fn a_cache_hit_without_a_hook_runs_none() -> anyhow::Result<()> {
 }
 
 /// A snapshot keeps its disks in a `disk/` directory that is a btrfs subvolume, and a
-/// clone gets them as one subvolume snapshot of it, whatever their extent count (a test
-/// VM's small disk included): the clone's disk directory is itself a subvolume holding
-/// the disk under the rootfs name and the snapshot's extra disks, and nothing else. A
-/// reflink of the disk costs one extent reference per extent (9 to 11 s on a 154 GB disk
-/// with 860,177 extents), and reflinks of a small disk run one after another (230 to 250
-/// per second at any concurrency), while subvolume snapshots batch into shared commits.
+/// clone gets them as one subvolume snapshot of it: the clone's disk directory is a
+/// snapshot of the snapshot's (its parent UUID is that directory's UUID) holding the disk
+/// under the rootfs name and the snapshot's extra disks, and nothing else. A reflink of the
+/// disk costs one extent reference per extent (9 to 11 s on a 154 GB disk with 860,177
+/// extents), and reflinks of a small disk run one after another (230 to 250 per second at
+/// any concurrency), while subvolume snapshots batch into shared commits.
+///
+/// A clone reflinks a small disk instead while a snapshot create runs on the store
+/// (`a_clone_reflinks_a_small_disk_while_a_snapshot_create_runs` in src/storage/disk.rs),
+/// into a subvolume created empty, which is inode 256 as well. In a parallel run another
+/// test's create can be running at any moment, so this test holds a create's mark across
+/// the clone, which makes that window open on every run, and runs the clone with an extent
+/// limit of 0 (`FCVM_REFLINK_MAX_EXTENTS`), which no disk is under.
 ///
 /// RED BEFORE THE FIX: the snapshot held its disk beside the memory image in an
 /// ordinary directory (inode not 256) and the clone's disk directory held a reflink.
 #[tokio::test]
 #[cfg_attr(not(feature = "privileged-tests"), ignore)]
 async fn clone_disks_are_subvolume_snapshots_of_the_snapshot_directory() -> anyhow::Result<()> {
-    let (snapshot_ino, extra_disk_names, disks_ino, entries, served) =
-        clone_disks_case("subvol").await?;
+    let case = clone_disks_case("subvol").await?;
     assert_eq!(
-        snapshot_ino, 256,
-        "the snapshot's disk directory is not a btrfs subvolume (inode {snapshot_ino})"
+        case.snapshot_ino, 256,
+        "the snapshot's disk directory is not a btrfs subvolume (inode {})",
+        case.snapshot_ino
     );
     assert_eq!(
-        disks_ino, 256,
-        "the clone's disk directory is not a subvolume snapshot (inode {disks_ino})"
+        case.disks_ino, 256,
+        "the clone's disk directory is not a subvolume (inode {})",
+        case.disks_ino
     );
-    clone_disks_hold_the_snapshots_disks(entries, extra_disk_names, &served);
+    assert_eq!(
+        case.disks.parent_uuid, case.snapshot.uuid,
+        "the clone's disk directory is not a subvolume snapshot of the snapshot's: the disk was reflinked"
+    );
+    clone_disks_hold_the_snapshots_disks(case.entries, case.extra_disk_names, &case.served);
     Ok(())
 }
 
@@ -8788,12 +8800,24 @@ fn clone_disks_hold_the_snapshots_disks(entries: Vec<String>, extra: Vec<String>
     );
 }
 
-/// A VM with one extra disk, its snapshot, and a clone of it: the inode of the snapshot's
-/// disk directory, the snapshot's extra disk names, the inode of the clone's disk
-/// directory and what it holds, and what the clone read from the extra disk.
-async fn clone_disks_case(
-    prefix: &str,
-) -> anyhow::Result<(u64, Vec<String>, u64, Vec<String>, String)> {
+/// What [`clone_disks_case`] observed.
+struct CloneDisksCase {
+    /// the inode and subvolume identity of the snapshot's disk directory
+    snapshot_ino: u64,
+    snapshot: fcvm::storage::disk::SubvolumeIds,
+    /// the snapshot's extra disk names
+    extra_disk_names: Vec<String>,
+    /// the inode, subvolume identity and entries of the clone's disk directory
+    disks_ino: u64,
+    disks: fcvm::storage::disk::SubvolumeIds,
+    entries: Vec<String>,
+    /// what the clone read from the extra disk
+    served: String,
+}
+
+/// A VM with one extra disk, its snapshot, and a clone of it made while a snapshot create's
+/// mark is held on the store.
+async fn clone_disks_case(prefix: &str) -> anyhow::Result<CloneDisksCase> {
     use std::os::unix::fs::MetadataExt;
 
     let (vm_name, clone_name, snap_tag, _) = common::unique_names(prefix);
@@ -8828,6 +8852,7 @@ async fn clone_disks_case(
             &fcvm::paths::snapshot_dir().join(&snap_tag),
         );
         let snapshot_ino = std::fs::metadata(&snapshot_disk_dir)?.ino();
+        let snapshot_ids = fcvm::storage::disk::subvolume_ids(&snapshot_disk_dir)?;
         let snapshot = fcvm::storage::SnapshotManager::new(fcvm::paths::snapshot_dir())
             .load_snapshot(&snap_tag)
             .await?;
@@ -8842,10 +8867,14 @@ async fn clone_disks_case(
             "the snapshot records {extra_disk_names:?} extra disks, wanted one"
         );
         let (mut serve, serve_pid) = common::start_memory_server(&snap_tag).await?;
+        let _create =
+            fcvm::storage::creates_in_flight::mark_create_in_flight(&fcvm::paths::snapshot_dir())?;
         let clone = async {
             common::poll_serve_ready(&snap_tag, serve_pid, 60).await?;
             let serve_pid_text = serve_pid.to_string();
-            let (mut clone, clone_pid) = common::spawn_fcvm_with_logs(
+            // With an extent limit of 0 no disk is cheaper to reflink, so the clone takes the
+            // subvolume snapshot whether or not a create runs.
+            let (mut clone, clone_pid) = common::spawn_fcvm_with_env(
                 &[
                     "snapshot",
                     "run",
@@ -8854,7 +8883,7 @@ async fn clone_disks_case(
                     "--name",
                     &clone_name,
                 ],
-                &clone_name,
+                &[(fcvm::storage::disk::REFLINK_MAX_EXTENTS_ENV, "0")],
             )
             .await?;
             let result = async {
@@ -8863,6 +8892,7 @@ async fn clone_disks_case(
                 let clone_state = states.load_state_by_pid(clone_pid).await?;
                 let disks = fcvm::paths::vm_runtime_dir(&clone_state.vm_id).join("disks");
                 let disks_ino = std::fs::metadata(&disks)?.ino();
+                let disks_ids = fcvm::storage::disk::subvolume_ids(&disks)?;
                 let mut entries: Vec<String> = std::fs::read_dir(&disks)?
                     .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
                     .collect::<Result<_, _>>()?;
@@ -8870,7 +8900,7 @@ async fn clone_disks_case(
                 // The clone still serves from those disks.
                 let served =
                     common::exec_in_container(clone_pid, &["cat", "/data/test.txt"]).await?;
-                anyhow::Ok((disks_ino, entries, served))
+                anyhow::Ok((disks_ino, disks_ids, entries, served))
             }
             .await;
             common::kill_process(clone_pid).await;
@@ -8880,7 +8910,7 @@ async fn clone_disks_case(
         .await;
         common::kill_process(serve_pid).await;
         let _ = serve.wait().await;
-        anyhow::Ok((snapshot_ino, extra_disk_names, clone?))
+        anyhow::Ok((snapshot_ino, snapshot_ids, extra_disk_names, clone?))
     }
     .await;
 
@@ -8889,8 +8919,16 @@ async fn clone_disks_case(
     let _ = common::delete_snapshot(&snap_tag).await;
     tokio::fs::remove_dir_all(&extra_dir).await.ok();
 
-    let (snapshot_ino, extra_disk_names, (disks_ino, entries, served)) = outcome?;
-    Ok((snapshot_ino, extra_disk_names, disks_ino, entries, served))
+    let (snapshot_ino, snapshot, extra_disk_names, (disks_ino, disks, entries, served)) = outcome?;
+    Ok(CloneDisksCase {
+        snapshot_ino,
+        snapshot,
+        extra_disk_names,
+        disks_ino,
+        disks,
+        entries,
+        served,
+    })
 }
 
 /// Wait, up to two minutes, until the log at `path` contains `marker`.
