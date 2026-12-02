@@ -291,3 +291,30 @@ fn every_setup_step_reads_this_checkouts_config() {
         shared.join("\n")
     );
 }
+
+/// `make build` does not write the user-wide config (#2288): that file is shared by every
+/// checkout, so a build in one rewrote the kernel tables another checkout's hand-run
+/// `fcvm` read. The build writes the config beside its own binary instead.
+#[test]
+fn make_build_writes_the_config_beside_its_binary_not_the_user_wide_one() {
+    let makefile = makefile().replace("\\\n", " ");
+    let start = makefile
+        .find("\nbuild: private SHELL")
+        .expect("the build target");
+    let recipe = &makefile[start..];
+    let recipe = &recipe[..recipe.find("\n\n").unwrap()];
+    let generate: Vec<&str> = recipe
+        .lines()
+        .filter(|line| line.contains("--generate-config"))
+        .collect();
+    assert_eq!(
+        generate.len(),
+        1,
+        "the build recipe generates one config: {recipe}"
+    );
+    assert!(
+        generate[0].contains("--build-config"),
+        "make build writes the shared user-wide config: {}",
+        generate[0]
+    );
+}

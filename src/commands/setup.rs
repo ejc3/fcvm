@@ -18,7 +18,7 @@ pub async fn cmd_setup(args: SetupArgs) -> Result<()> {
 
     // Handle --generate-config: write default config and exit
     if args.generate_config {
-        let config_path = generate_config(args.force)?;
+        let config_path = generate_config(args.force, args.build_config)?;
         println!("Generated config at: {}", config_path.display());
         println!("\nCustomize the config file, then run:");
         println!("  sudo fcvm setup");

@@ -942,9 +942,14 @@ fn fcvm_config_dir_from(
 /// sets: `make build` regenerates the config, and a build must never turn a host's required
 /// confinement off. A config that does not parse is refused rather than overwritten, since
 /// whether it requires confinement cannot be told.
+#[cfg(test)]
 fn config_keeping_confinement(existing: Option<&str>) -> Result<String> {
-    const OFF: &str = "[confine]\nmode = \"off\"\n";
-    let required = match existing {
+    config_with_confinement(confine_required(existing)?)
+}
+
+/// Whether `existing` (None: no file) sets `[confine] mode = "required"`.
+fn confine_required(existing: Option<&str>) -> Result<bool> {
+    Ok(match existing {
         None => false,
         Some(text) => {
             let value: toml::Value = toml::from_str(text).context(
@@ -984,7 +989,12 @@ fn config_keeping_confinement(existing: Option<&str>) -> Result<String> {
                 }
             }
         }
-    };
+    })
+}
+
+/// The embedded config with `[confine] mode` set to required or off.
+fn config_with_confinement(required: bool) -> Result<String> {
+    const OFF: &str = "[confine]\nmode = \"off\"\n";
     anyhow::ensure!(
         EMBEDDED_CONFIG.matches(OFF).count() == 1,
         "the embedded config has no single [confine] mode = \"off\" to set"
@@ -996,11 +1006,30 @@ fn config_keeping_confinement(existing: Option<&str>) -> Result<String> {
     })
 }
 
-pub fn generate_config(force: bool) -> Result<PathBuf> {
-    let config_dir = fcvm_config_dir()?;
-    let config_dir = config_dir.as_path();
-    let config_path = config_dir.join(CONFIG_FILE);
+/// The config `make build` writes for the binary at `exe`, in a directory beside it: each
+/// checkout's build then reads its own config, where the user-wide file holds the tables of
+/// whichever checkout wrote it last (#2288).
+pub fn build_config_path_beside(exe: &Path) -> Option<PathBuf> {
+    Some(exe.parent()?.join("build-config").join(CONFIG_FILE))
+}
 
+pub fn generate_config(force: bool, build_local: bool) -> Result<PathBuf> {
+    let user_path = fcvm_config_dir()?.join(CONFIG_FILE);
+    if build_local {
+        let exe = std::env::current_exe().context("finding this binary")?;
+        let path = build_config_path_beside(&exe).context("this binary has no directory")?;
+        // A build must never turn a host's required confinement off, and the binary now
+        // reads this file instead of the user-wide one.
+        write_config(&path, Some(&user_path), force)
+    } else {
+        write_config(&user_path, None, force)
+    }
+}
+
+/// Write the embedded config to `config_path`, keeping a `[confine] mode = "required"` that
+/// `config_path` already holds or that `also_keep_from` (the user-wide file, when writing a
+/// build's own) holds.
+fn write_config(config_path: &Path, also_keep_from: Option<&Path>, force: bool) -> Result<PathBuf> {
     if config_path.exists() && !force {
         bail!(
             "Config file already exists at {}\n\n\
@@ -1009,35 +1038,44 @@ pub fn generate_config(force: bool) -> Result<PathBuf> {
         );
     }
 
-    let existing = match std::fs::read_to_string(&config_path) {
-        Ok(text) => Some(text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => {
-            return Err(e).with_context(|| format!("reading {}", config_path.display()));
-        }
+    let read = |path: &Path| match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     };
-    let contents = config_keeping_confinement(existing.as_deref())
+    let existing = read(config_path)?;
+    let mut required = confine_required(existing.as_deref())
         .with_context(|| format!("regenerating {}", config_path.display()))?;
+    if let Some(other) = also_keep_from {
+        let text = read(other)?;
+        required |= confine_required(text.as_deref())
+            .with_context(|| format!("reading {}", other.display()))?;
+    }
+    let contents = config_with_confinement(required)?;
+    let config_dir = config_path
+        .parent()
+        .context("the config path has no directory")?;
     std::fs::create_dir_all(config_dir)
         .with_context(|| format!("creating config directory: {}", config_dir.display()))?;
-    std::fs::write(&config_path, contents)
+    std::fs::write(config_path, contents)
         .with_context(|| format!("writing config file: {}", config_path.display()))?;
 
     info!("Generated config at {}", config_path.display());
-    Ok(config_path)
+    Ok(config_path.to_path_buf())
 }
 
 /// Find the config file using the lookup chain.
 ///
 /// Lookup order:
 /// 1. Explicit path (--config flag)
-/// 2. SUDO_USER's config (when running with sudo, use invoking user's config)
-/// 3. XDG user config (~/.config/fcvm/rootfs-config.toml)
-/// 4. System config (/etc/fcvm/rootfs-config.toml)
-/// 5. Next to binary (development)
-///    5b. Current working directory (for test runners like nextest)
-///    5c. CARGO_MANIFEST_DIR (debug builds only)
-/// 6. ERROR (no embedded fallback)
+/// 2. The config `make build` wrote beside this binary (not when `FCVM_CONFIG_DIR` is set)
+/// 3. SUDO_USER's config (when running with sudo, use invoking user's config)
+/// 4. XDG user config (~/.config/fcvm/rootfs-config.toml)
+/// 5. System config (/etc/fcvm/rootfs-config.toml)
+/// 6. Next to binary (development)
+///    6b. Current working directory (for test runners like nextest)
+///    6c. CARGO_MANIFEST_DIR (debug builds only)
+/// 7. ERROR (no embedded fallback)
 pub fn find_config_file(explicit_path: Option<&str>) -> Result<PathBuf> {
     find_config_file_with(explicit_path, std::env::var_os("FCVM_CONFIG_DIR"))
 }
@@ -1047,6 +1085,19 @@ pub fn find_config_file(explicit_path: Option<&str>) -> Result<PathBuf> {
 fn find_config_file_with(
     explicit_path: Option<&str>,
     config_dir_override: Option<std::ffi::OsString>,
+) -> Result<PathBuf> {
+    find_config_file_for(
+        explicit_path,
+        config_dir_override,
+        std::env::current_exe().ok(),
+    )
+}
+
+/// The chain for the binary at `exe`.
+fn find_config_file_for(
+    explicit_path: Option<&str>,
+    config_dir_override: Option<std::ffi::OsString>,
+    exe: Option<PathBuf>,
 ) -> Result<PathBuf> {
     // 1. Explicit --config
     if let Some(path) = explicit_path {
@@ -1082,6 +1133,17 @@ fn find_config_file_with(
         // Not generated yet: continue past SUDO_USER (ambient, would be the
         // wrong file by definition when an override is set) to the shared
         // system/development fallbacks below.
+    }
+
+    // 2b. The config `make build` wrote beside this binary. It is this checkout's own,
+    // where the user-wide file is whichever checkout wrote it last (#2288), so it outranks
+    // the user and SUDO_USER configs. Skipped when an override is set, as they are.
+    if config_dir_override.is_none() {
+        if let Some(p) = exe.as_deref().and_then(build_config_path_beside) {
+            if p.exists() {
+                return Ok(p);
+            }
+        }
     }
 
     // 3. SUDO_USER's config (when running with sudo). Skipped entirely when an
@@ -4372,6 +4434,69 @@ firecracker_commit = "27305f49ab3a5d862dc56b5108713b6536d2baa7"
             other => panic!("unknown child case '{other}'"),
         }
         println!("child arm ran: {case}");
+    }
+
+    /// A binary reads the config `make build` wrote beside it before the user-wide file,
+    /// which holds whichever checkout wrote it last (#2288); a config-dir override still
+    /// outranks it, and a binary with none beside it falls through as before.
+    #[test]
+    fn a_binary_reads_the_config_built_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("release").join("fcvm");
+        let beside = build_config_path_beside(&exe).unwrap();
+        std::fs::create_dir_all(beside.parent().unwrap()).unwrap();
+        std::fs::write(&beside, "").unwrap();
+        assert_eq!(
+            find_config_file_for(None, None, Some(exe.clone())).unwrap(),
+            beside
+        );
+        let elsewhere = tempfile::tempdir().unwrap();
+        let other = elsewhere.path().join("fcvm");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join(CONFIG_FILE), "").unwrap();
+        assert_eq!(
+            find_config_file_for(None, Some(elsewhere.path().into()), Some(exe.clone())).unwrap(),
+            other.join(CONFIG_FILE),
+            "FCVM_CONFIG_DIR outranks the config beside the binary"
+        );
+        let found = find_config_file_for(None, None, Some(dir.path().join("x").join("fcvm")));
+        assert!(
+            found.as_ref().map_or(true, |path| path != &beside),
+            "a binary elsewhere read this one's config"
+        );
+    }
+
+    /// A build's own config is the embedded one, keeps a required confinement from either
+    /// the build's previous file or the user-wide one, and never writes the user-wide file.
+    #[test]
+    fn the_build_config_keeps_required_confinement_and_leaves_the_user_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (built, user) = (
+            dir.path().join("build/rootfs-config.toml"),
+            dir.path().join("user.toml"),
+        );
+        write_config(&built, Some(&user), true).unwrap();
+        assert_eq!(std::fs::read_to_string(&built).unwrap(), EMBEDDED_CONFIG);
+        assert!(!user.exists(), "the user-wide file was written");
+        let required = EMBEDDED_CONFIG.replace(
+            "[confine]\nmode = \"off\"\n",
+            "[confine]\nmode = \"required\"\n",
+        );
+        std::fs::write(&user, &required).unwrap();
+        write_config(&built, Some(&user), true).unwrap();
+        assert_eq!(std::fs::read_to_string(&built).unwrap(), required);
+        assert_eq!(std::fs::read_to_string(&user).unwrap(), required);
+        std::fs::remove_file(&user).unwrap();
+        write_config(&built, Some(&user), true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&built).unwrap(),
+            required,
+            "the build's own required confinement was turned off"
+        );
+        assert!(
+            write_config(&built, Some(&user), false).is_err(),
+            "no --force"
+        );
     }
 
     /// A --config path that does not exist must fail, not quietly fall back to
