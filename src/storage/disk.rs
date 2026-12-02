@@ -182,6 +182,65 @@ pub fn snapshot_subvolume_blocking(src: &Path, dest: &Path) -> std::io::Result<(
     Ok(())
 }
 
+/// `_IOR(kind, nr, size)` in the generic encoding: as [`ioc_write`], with direction 2 (read).
+const fn ioc_read(kind: u8, nr: u8, size: usize) -> libc::c_ulong {
+    const IOC_READ: libc::c_ulong = 2;
+    (IOC_READ << 30)
+        | ((size as libc::c_ulong) << 16)
+        | ((kind as libc::c_ulong) << 8)
+        | nr as libc::c_ulong
+}
+
+/// The size of `struct btrfs_ioctl_get_subvol_info_args` from linux/btrfs.h, and the offsets
+/// of its `uuid` and `parent_uuid` fields: an 8-byte tree id, the 256-byte name, four
+/// `__u64`s, then the 16-byte UUIDs (296 and 312), three more of them, four `__u64`
+/// transaction ids, four 16-byte timespecs and eight reserved `__u64`s, 504 in all.
+const SUBVOL_INFO_SIZE: usize = 504;
+const SUBVOL_INFO_UUID: usize = 296;
+const SUBVOL_INFO_PARENT_UUID: usize = 312;
+
+/// `BTRFS_IOC_GET_SUBVOL_INFO`: `_IOR(BTRFS_IOCTL_MAGIC, 60, struct btrfs_ioctl_get_subvol_info_args)`.
+const BTRFS_IOC_GET_SUBVOL_INFO: libc::c_ulong = ioc_read(BTRFS_IOCTL_MAGIC, 60, SUBVOL_INFO_SIZE);
+
+/// The identity btrfs records for a subvolume: its own UUID, and the UUID of the subvolume
+/// it was snapshotted from, all zero for one that was created empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubvolumeIds {
+    pub uuid: [u8; 16],
+    pub parent_uuid: [u8; 16],
+}
+
+/// The [`SubvolumeIds`] of the subvolume that holds `dir`, from one
+/// `BTRFS_IOC_GET_SUBVOL_INFO`, which any user who can open `dir` may call. It tells a
+/// subvolume snapshot of another subvolume (its `parent_uuid` is that one's `uuid`) from a
+/// subvolume created empty, which an inode number cannot: both are 256. On a directory that
+/// is not itself a subvolume it describes the subvolume around it.
+pub fn subvolume_ids(dir: &Path) -> std::io::Result<SubvolumeIds> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(dir)?;
+    // u64s, for the struct's 8-byte alignment
+    let mut args = [0u64; SUBVOL_INFO_SIZE / 8];
+    let request: *mut [u64; SUBVOL_INFO_SIZE / 8] = &mut args;
+    // SAFETY: the descriptor is open for the duration of the call, and `args` is a writable,
+    // 8-byte aligned buffer of the struct's size.
+    let rc = unsafe { libc::ioctl(dir.as_raw_fd(), BTRFS_IOC_GET_SUBVOL_INFO as _, request) };
+    // The kernel can return 1 here (a path search that ended past the last item) after
+    // filling the struct; only a negative return is a failure.
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let bytes: Vec<u8> = args.iter().flat_map(|word| word.to_ne_bytes()).collect();
+    let uuid_at = |offset: usize| -> [u8; 16] { bytes[offset..offset + 16].try_into().unwrap() };
+    Ok(SubvolumeIds {
+        uuid: uuid_at(SUBVOL_INFO_UUID),
+        parent_uuid: uuid_at(SUBVOL_INFO_PARENT_UUID),
+    })
+}
+
 /// `BTRFS_IOC_SUBVOL_CREATE_V2`: `_IOW(BTRFS_IOCTL_MAGIC, 24, struct btrfs_ioctl_vol_args_v2)`.
 const BTRFS_IOC_SUBVOL_CREATE_V2: libc::c_ulong = ioc_write(
     BTRFS_IOCTL_MAGIC,
@@ -1964,6 +2023,35 @@ mod snapshot_dir_tests {
         );
     }
 
+    /// `subvolume_ids` names a snapshot's source and gives a subvolume created empty no
+    /// parent, and its request is the kernel's `BTRFS_IOC_GET_SUBVOL_INFO` (0x81f8943c, printed
+    /// from linux/btrfs.h).
+    #[tokio::test]
+    async fn subvolume_ids_tell_a_snapshot_from_a_subvolume_created_empty() {
+        assert_eq!(BTRFS_IOC_GET_SUBVOL_INFO, 0x81f8_943c);
+        let root = btrfs_tempdir();
+        let source = root.path().join("source");
+        subvolume(&source).await;
+        let copy = root.path().join("copy");
+        snapshot_subvolume(&source, &copy).await.unwrap();
+        let (source_ids, copy_ids) = (
+            subvolume_ids(&source).unwrap(),
+            subvolume_ids(&copy).unwrap(),
+        );
+        assert_eq!(
+            source_ids.parent_uuid, [0; 16],
+            "an empty subvolume has a parent"
+        );
+        assert_ne!(source_ids.uuid, [0; 16]);
+        assert_eq!(
+            copy_ids.parent_uuid, source_ids.uuid,
+            "a snapshot does not name its source"
+        );
+        assert_ne!(copy_ids.uuid, source_ids.uuid);
+        remove_snapshot_dir(&copy).await.unwrap();
+        remove_snapshot_dir(&source).await.unwrap();
+    }
+
     /// A temporary directory on tmpfs, where no btrfs ioctl is answered.
     fn tmpfs_tempdir() -> tempfile::TempDir {
         tempfile::tempdir_in("/dev/shm").expect("temp dir on /dev/shm")
@@ -2066,9 +2154,16 @@ mod snapshot_dir_tests {
         let disk = DiskManager::new("vm-test".to_string(), base.clone(), vm_dir.clone());
         let made = disk.create_cow_disk().await.unwrap();
         assert_eq!(made, vm_dir.join("rootfs.raw"));
+        // The reflink lands in a subvolume created empty (#2311), not in a snapshot of the
+        // snapshot's disk directory. Both are inode 256, so the parent UUID tells them apart.
         assert!(
-            !is_btrfs_subvolume(&vm_dir),
-            "the clone's disk directory is a subvolume although its snapshot was refused"
+            is_btrfs_subvolume(&vm_dir),
+            "the reflinked clone's disk directory is not a subvolume"
+        );
+        assert_eq!(
+            subvolume_ids(&vm_dir).unwrap().parent_uuid,
+            [0; 16],
+            "the clone's disk directory is a snapshot although its snapshot was refused"
         );
         assert!(std::fs::read(&made).unwrap() == std::fs::read(&base).unwrap());
         disk.cleanup().await.unwrap();
