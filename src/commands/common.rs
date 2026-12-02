@@ -6542,16 +6542,60 @@ const GUEST_STORAGE_MOUNT: &str = "/var/lib/containers/storage";
 /// lets the storage mount's loop device write again (the rootfs first). A filesystem that
 /// is not frozen is not an error. Run over exec by the create when its freeze or unfreeze
 /// failed, and by its source guard when the create stopped while frozen (#1939).
-pub(crate) fn thaw_guest_filesystems_command() -> Vec<String> {
+///
+/// With a `token` (one per disk-only create), the thaw first writes that create's cancel
+/// mark, so a freeze exec still running in the guest unfreezes for itself when it lands
+/// (see [`freeze_guest_filesystems_command`]).
+pub(crate) fn thaw_guest_filesystems_command(token: Option<&str>) -> Vec<String> {
+    thaw_guest_filesystems_command_in(GUEST_FREEZE_MARK_DIR, token)
+}
+
+/// Where the guest keeps a disk-only create's cancel mark: tmpfs, so writing it needs
+/// nothing from the filesystems the create freezes.
+const GUEST_FREEZE_MARK_DIR: &str = "/run/fcvm";
+
+fn thaw_guest_filesystems_command_in(mark_dir: &str, token: Option<&str>) -> Vec<String> {
+    let mark = match token {
+        Some(token) => format!(": > '{mark_dir}/freeze-cancel.{token}'; "),
+        None => String::new(),
+    };
     vec![
         "sh".to_string(),
         "-c".to_string(),
         format!(
-            "fsfreeze --unfreeze / 2>/dev/null; \
+            "{mark}fsfreeze --unfreeze / 2>/dev/null; \
              fsfreeze --unfreeze {m} 2>/dev/null; true",
             m = GUEST_STORAGE_MOUNT
         ),
     ]
+}
+
+/// The disk-only create's freeze, storage mount first and then the rootfs, ordered against
+/// [`thaw_guest_filesystems_command`] of the same `token` without a lock.
+///
+/// The create's guard can thaw while this exec is still running in the guest, because
+/// fc-agent kills the exec only once it sees the connection close. The thaw writes the
+/// token's cancel mark before it unfreezes. This script looks for the mark before it
+/// freezes anything and again after its last freeze, and unfreezes itself if it is there:
+/// a second look that finds no mark means the mark is written after the last freeze, so the
+/// thaw that follows it finds everything frozen.
+pub(crate) fn freeze_guest_filesystems_command(token: &str) -> Vec<String> {
+    freeze_guest_filesystems_command_in(GUEST_FREEZE_MARK_DIR, token)
+}
+
+fn freeze_guest_filesystems_command_in(mark_dir: &str, token: &str) -> Vec<String> {
+    let script = format!(
+        "M='{dir}/freeze-cancel.{token}'; \
+         find '{dir}' -maxdepth 1 -name 'freeze-cancel.*' -mmin +60 -delete 2>/dev/null; \
+         if [ -e \"$M\" ]; then exit 0; fi; \
+         if findmnt -n {m} >/dev/null 2>&1; then fsfreeze --freeze {m} || exit 1; fi; \
+         fsfreeze --freeze / || exit 1; \
+         if [ -e \"$M\" ]; then fsfreeze --unfreeze / 2>/dev/null; \
+         fsfreeze --unfreeze {m} 2>/dev/null; fi; exit 0",
+        dir = mark_dir,
+        m = GUEST_STORAGE_MOUNT,
+    );
+    vec!["sh".to_string(), "-c".to_string(), script]
 }
 
 /// Disk-only capture: quiesce the guest, reflink only the disk (no memory dump,
@@ -6576,6 +6620,9 @@ pub async fn create_disk_only_snapshot_core(
     vm_lock: &std::fs::File,
 ) -> Result<()> {
     use crate::commands::exec::run_exec_in_vm_captured;
+
+    // One token per create: its freeze and the thaw of its guard order themselves by it.
+    let freeze_token = uuid::Uuid::new_v4().simple().to_string();
 
     // memory_path's parent is the snapshot dir (the disk sits one level down, in `disk/`).
     let snapshot_dir = snapshot_config
@@ -6644,6 +6691,7 @@ pub async fn create_disk_only_snapshot_core(
             vm_id: &snapshot_config.vm_id,
             snapshot: &snapshot_config.name,
             resume_timeout: std::time::Duration::from_secs(30),
+            freeze_token: Some(&freeze_token),
         },
         vm_lock,
     );
@@ -6661,12 +6709,7 @@ pub async fn create_disk_only_snapshot_core(
     }
     let captured: Result<()> = async {
         const STORAGE_MOUNT: &str = GUEST_STORAGE_MOUNT;
-        let freeze_script = format!(
-            "if findmnt -n {m} >/dev/null 2>&1; then fsfreeze --freeze {m} || exit 1; fi; \
-         fsfreeze --freeze /",
-            m = STORAGE_MOUNT
-        );
-        let freeze_cmd = vec!["sh".to_string(), "-c".to_string(), freeze_script];
+        let freeze_cmd = freeze_guest_filesystems_command(&freeze_token);
         // An exec-level error (vsock reset after the request was written) can leave the
         // guest frozen with no response — always attempt a best-effort thaw of BOTH
         // mounts before bailing, never leave the source wedged.
@@ -6676,7 +6719,7 @@ pub async fn create_disk_only_snapshot_core(
             {
                 Ok(out) => out,
                 Err(e) => {
-                    let thaw = thaw_guest_filesystems_command();
+                    let thaw = thaw_guest_filesystems_command(Some(&freeze_token));
                     let _ =
                         run_exec_in_vm_captured(vsock_socket, &thaw, false, &snapshot_config.vm_id)
                             .await;
@@ -7841,6 +7884,7 @@ pub async fn create_snapshot_core(
                     vm_id: &snapshot_config.vm_id,
                     snapshot: &snapshot_config.name,
                     resume_timeout: std::time::Duration::from_secs(snapshot_timeout_secs),
+                    freeze_token: None,
                 },
                 vm_lock,
             )?,
@@ -8787,6 +8831,7 @@ pub async fn create_snapshot_ch(
                 vm_id: &snapshot_config.vm_id,
                 snapshot: &snapshot_config.name,
                 resume_timeout: snapshot_timeout,
+                freeze_token: None,
             },
             vm_lock,
         )?),

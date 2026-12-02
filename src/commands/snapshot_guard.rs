@@ -193,6 +193,8 @@ pub(crate) struct GuardTarget<'a> {
     pub vm_id: &'a str,
     pub snapshot: &'a str,
     pub resume_timeout: Duration,
+    /// A disk-only create's token: its guard's thaw writes the cancel mark it names.
+    pub freeze_token: Option<&'a str>,
 }
 
 /// The create's handle on its guard. Dropping it without [`SourceGuard::disarm`] closes
@@ -239,6 +241,9 @@ impl SourceGuard {
             .arg(target.resume_timeout.as_secs().max(1).to_string());
         if let Some(vsock) = target.vsock_socket {
             command.arg("--vsock-socket").arg(vsock);
+        }
+        if let Some(token) = target.freeze_token {
+            command.arg("--freeze-token").arg(token);
         }
         command
             // The create's failpoints are the create's: a hold armed for it must not hold
@@ -667,7 +672,9 @@ async fn undo(
     }
     if phase == Phase::Frozen {
         let guest = match &args.vsock_socket {
-            Some(vsock) => thaw_guest(vsock, vm_id, guest_timeout).await,
+            Some(vsock) => {
+                thaw_guest(vsock, vm_id, args.freeze_token.as_deref(), guest_timeout).await
+            }
             None => "no fc-agent".to_string(),
         };
         warn!(vm_id, snapshot, ?phase, guest_thaw = %guest,
@@ -728,8 +735,8 @@ async fn run_undo<S: UndoSteps>(
 
 /// Thaw the guest's filesystems the way the create's own failure paths do, within
 /// `limit`: an exec whose command never finishes would otherwise hold the guard.
-async fn thaw_guest(vsock: &Path, vm_id: &str, limit: Duration) -> String {
-    let thaw = super::common::thaw_guest_filesystems_command();
+async fn thaw_guest(vsock: &Path, vm_id: &str, token: Option<&str>, limit: Duration) -> String {
+    let thaw = super::common::thaw_guest_filesystems_command(token);
     match tokio::time::timeout(
         limit,
         super::exec::run_exec_in_vm_captured_within(vsock, &thaw, false, vm_id, Some(limit)),
@@ -865,6 +872,7 @@ mod tests {
             api_socket: api,
             vsock_socket: Some(vsock),
             resume_timeout_secs: 1,
+            freeze_token: Some("tok".to_string()),
         };
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -932,6 +940,7 @@ mod tests {
             api_socket: api,
             vsock_socket: Some(vsock),
             resume_timeout_secs: 1,
+            freeze_token: Some("tok".to_string()),
         };
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -960,7 +969,7 @@ mod tests {
         let request: exec_proto::ExecRequest = serde_json::from_str(request.trim()).unwrap();
         assert_eq!(
             request.command,
-            super::super::common::thaw_guest_filesystems_command()
+            super::super::common::thaw_guest_filesystems_command(Some("tok"))
         );
         assert!(
             !request.in_container,
@@ -1014,6 +1023,7 @@ mod tests {
             api_socket: api,
             vsock_socket: None,
             resume_timeout_secs: 1,
+            freeze_token: Some("tok".to_string()),
         };
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()

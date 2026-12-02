@@ -1904,6 +1904,7 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                                         snapshot_config.metadata.memory_mib,
                                     ),
                                 ),
+                                freeze_token: None,
                             },
                             &_vm_lock,
                         )?)
