@@ -351,6 +351,11 @@ async fn user_snapshot_from_clone_uses_parent(prefix: &str) -> Result<()> {
 
     // Step 3: Clone from snapshot
     println!("\nStep 3: Creating clone from snapshot...");
+    // A snapshot create is in flight on the store while the clone starts (another test's, in
+    // CI; held here so that every run takes that path): the clone reflinks its disk, and its
+    // disk directory must still be a subvolume, so the second snapshot takes it whole (#2311).
+    let create_in_flight = fcvm::storage::creates_in_flight::mark_create_in_flight(&snapshot_dir())
+        .context("marking a snapshot create in flight")?;
     let (_clone_child, clone_pid) = common::spawn_fcvm_with_logs(
         &[
             "snapshot",
@@ -367,6 +372,7 @@ async fn user_snapshot_from_clone_uses_parent(prefix: &str) -> Result<()> {
 
     println!("  Waiting for clone to become healthy...");
     common::poll_health_by_pid(clone_pid, 120).await?;
+    drop(create_in_flight);
     let clone_state = fcvm::state::StateManager::new(fcvm::paths::state_dir())
         .load_state_by_pid(clone_pid)
         .await
