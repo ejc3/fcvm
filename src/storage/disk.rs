@@ -239,7 +239,8 @@ pub fn create_subvolume_blocking(path: &Path) -> std::io::Result<()> {
 /// this process, so that a later `snapshot create` of the clone takes its disks as one
 /// subvolume snapshot (`snapshot_disk_subvolume`) where a reflink of the root disk with the VM
 /// paused costs one reference per extent. A store that cannot make one (not btrfs, or btrfs
-/// behind a FUSE map) gets a plain directory.
+/// behind a FUSE map) gets a plain directory. On a kernel before 6.9 the create ends in a
+/// transaction commit, which the reflink path exists to avoid; fcvm's pinned kernels do not.
 async fn create_reflink_target_dir(dir: &Path) -> Result<()> {
     if let Some(parent) = dir.parent() {
         crate::paths::ensure_dir_async(parent)
@@ -2144,6 +2145,8 @@ mod snapshot_dir_tests {
             is_btrfs_subvolume(&vm_dir),
             "a clone reflinked with every reflink slot held"
         );
+        // a subvolume snapshot would carry the extra disk too: only a reflink leaves the root disk alone
+        assert_eq!(names_in(&vm_dir), ["rootfs.raw"]);
         disk.cleanup().await.unwrap();
         drop((held, create));
         remove_snapshot_dir(&base_dir).await.unwrap();
