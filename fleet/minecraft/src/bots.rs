@@ -14,7 +14,7 @@ use azalea::prelude::*;
 use azalea::protocol::packets::game::ClientboundGamePacket;
 use azalea::swarm::prelude::*;
 use azalea::{BlockPos, WalkDirection};
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;

@@ -7,12 +7,12 @@
     "check": "tsc --noEmit --skipLibCheck"
   },
   "dependencies": {
-    "@anthropic-ai/claude-agent-sdk": "^0.1.76",
-    "tsx": "^4.19.0"
+    "@anthropic-ai/claude-agent-sdk": "^0.3.332",
+    "tsx": "^4.23.15"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
     "typescript": "7.1.0-beta"
   },
-  "packageManager": "pnpm@12.15.0"
+  "packageManager": "pnpm@12.23.0"
 }

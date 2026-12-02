@@ -17,17 +17,17 @@ publish = false
 # added there; once upstream fixes both, move back to azalea-rs/azalea.
 azalea = { git = "https://github.com/ejc3/azalea", rev = "afbc06d7b026ad5964b56aae82d57df162967473", default-features = false, features = ["packet-event"] }
 anyhow = "1"
-parking_lot = "0.12"
+parking_lot = "0.13"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 axum = { version = "0.8", features = ["ws"] }
-base64 = "0.22"
-getrandom = "0.3"
+base64 = "0.23"
+getrandom = "0.4"
 hex = "0.4"
 hyper = "1"
 hyper-util = { version = "0.1", features = ["server-auto", "tokio", "service"] }
-rand = "0.9"
+rand = "0.10"
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
@@ -39,8 +39,8 @@ futures = "0.3"
 clap = { version = "4", features = ["derive", "env"] }
 
 [dev-dependencies]
-toml = "0.9"
-tokio-tungstenite = "0.28"
+toml = "1"
+tokio-tungstenite = "0.30"
 
 [profile.release]
 opt-level = 3
