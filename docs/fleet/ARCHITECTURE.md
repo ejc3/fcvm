@@ -2411,7 +2411,8 @@ engines on workerd, each side on its own equal set of pinned CPUs. The protocol,
 coordinator's state and the `/live` view are in `fleet/PROTOCOL.md`, "Pages mode". The
 coordinator launches and terminates the host as a host group of its own ("Hosts and
 capacity" above) and names its frame socket `renders-<host>-<token>` in its subzone, from
-the addresses the host's hello gives. This section is the host's half. The fleet agent runs the
+the addresses the host's hello gives, while the host's reports do not say the socket is not
+serving (`serving: false`; the names go then, and come back under a new label). This section is the host's half. The fleet agent runs the
 module with `--renders` (below), and `fcvm fleet renders-bench` (`make fleet-renders-bench`)
 runs the same module without a coordinator or viewers, through the same function
 (`renders::session`), so the benchmark's reference figures and the live wall's come from one

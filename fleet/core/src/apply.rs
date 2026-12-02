@@ -363,7 +363,8 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
                 return None;
             }
             let f = &mut state.fleet;
-            // Pages mode's host's frame socket, for the addresses its hello gave.
+            // Pages mode's host's frame socket, for the addresses its hello gave, while it
+            // serves: names minted before the host said it stopped are not published.
             if let Some(h) = f
                 .renders
                 .hosts
@@ -371,11 +372,13 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
                 .find(|(name, _)| crate::state::renders_id(name).as_deref() == Some(slot.as_str()))
                 .map(|(_, h)| h)
             {
-                if names.names(
-                    h.hello.ipv6.as_deref(),
-                    h.hello.ipv4.as_deref(),
-                    h.hello.v4_port,
-                ) {
+                if h.serving()
+                    && names.names(
+                        h.hello.ipv6.as_deref(),
+                        h.hello.ipv4.as_deref(),
+                        h.hello.v4_port,
+                    )
+                {
                     h.published = Some(names.clone());
                 }
                 return None;
