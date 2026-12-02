@@ -96,10 +96,20 @@ pub const HELPER_COMM: &std::ffi::CStr = c"fcvm-btrfs-kick";
 /// helper: its own executable is not fcvm.
 static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Let [`drop_deleted_subvolumes`] start its helper from this process's executable. Called
-/// by the fcvm binary's `main`.
+/// Let [`drop_deleted_subvolumes`] start its helper from this process's executable, unless
+/// `FCVM_CGROUP_PARENT=none` ([`helper_allowed`]). Called by the fcvm binary's `main`.
 pub fn enable() {
-    ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+    if helper_allowed(std::env::var(crate::cgroup::PARENT_ENV).ok().as_deref()) {
+        ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Whether this process may start the helper, given `FCVM_CGROUP_PARENT`. Not with `none`:
+/// a harness placed fcvm in a cgroup it removes once fcvm has exited, and the helper,
+/// which outlives its caller by up to one commit interval and has no VM scope's origin to
+/// move to, would keep that cgroup populated and its `rmdir` failing with EBUSY.
+fn helper_allowed(placement: Option<&str>) -> bool {
+    placement != Some("none")
 }
 
 /// Wake the btrfs cleaner of the filesystem holding `path` when deleted subvolumes wait for
@@ -177,6 +187,7 @@ fn take_in_flight(path: &Path) -> Option<std::os::fd::OwnedFd> {
         .create(true)
         .truncate(false)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
     {
         Ok(file) => file,
@@ -186,6 +197,21 @@ fn take_in_flight(path: &Path) -> Option<std::os::fd::OwnedFd> {
             return None;
         }
     };
+    // A FIFO or device planted at the path, or a second link to a file of someone else's,
+    // is not this lock: root would hand that file to the store's owner below.
+    match file.metadata() {
+        Ok(meta) if meta.file_type().is_file() && meta.nlink() == 1 => {}
+        Ok(meta) => {
+            tracing::debug!(path = %path.display(), links = meta.nlink(),
+                "the btrfs commit request's lock is not a file of one link; not asking");
+            return None;
+        }
+        Err(e) => {
+            tracing::debug!(path = %path.display(), error = %e,
+                "cannot read the btrfs commit request's lock; not asking");
+            return None;
+        }
+    }
     if nix::unistd::geteuid().is_root() {
         if let Some(owner) = path.parent().and_then(|dir| std::fs::metadata(dir).ok()) {
             if owner.uid() != 0 {
@@ -285,7 +311,23 @@ fn spawn_helper(
             Ok(())
         });
     }
-    let mut child = match command.spawn() {
+    // The reaper first: a helper started with no thread to wait for it would stay a zombie
+    // for this process's life. Dropping `hand_over` unsent ends the thread.
+    let (hand_over, take) = std::sync::mpsc::sync_channel::<std::process::Child>(1);
+    if let Err(e) = std::thread::Builder::new()
+        .name("fcvm-kick-reap".into())
+        .spawn(move || {
+            if let Ok(mut child) = take.recv() {
+                let _ = child.wait();
+            }
+        })
+    {
+        tracing::debug!(error = %e,
+            "cannot start the thread that would reap the btrfs commit request's helper; \
+             not asking");
+        return None;
+    }
+    let child = match command.spawn() {
         Ok(child) => child,
         Err(e) => {
             tracing::debug!(dir = %dir.display(), error = %e,
@@ -295,14 +337,10 @@ fn spawn_helper(
     };
     drop(lock);
     let pid = child.id();
-    if let Err(e) = std::thread::Builder::new()
-        .name("fcvm-kick-reap".into())
-        .spawn(move || {
-            let _ = child.wait();
-        })
-    {
-        tracing::debug!(pid, error = %e,
-            "cannot start the thread that reaps the btrfs commit request's helper");
+    // The thread holds the receiver until it has a child, so the send cannot fail; if it
+    // did, the child is waited for here rather than left a zombie.
+    if let Err(std::sync::mpsc::SendError(mut child)) = hand_over.send(child) {
+        let _ = child.wait();
     }
     Some(pid)
 }
@@ -447,6 +485,53 @@ mod tests {
         assert!(helper.contains("BTRFS_IOC_START_SYNC as"), "{helper}");
         let code = &source[..source.find("#[cfg(test)]").unwrap()];
         assert_eq!(code.matches("BTRFS_IOC_START_SYNC as").count(), 1);
+    }
+
+    #[test]
+    fn no_helper_where_the_caller_places_fcvm_in_its_own_cgroup() {
+        // FCVM_CGROUP_PARENT=none: a harness put fcvm in a cgroup it removes once fcvm has
+        // exited, and a helper left there waiting for a commit makes that rmdir fail.
+        assert!(
+            !helper_allowed(Some("none")),
+            "the helper is started where the caller manages fcvm's cgroup"
+        );
+        assert!(helper_allowed(None));
+        assert!(helper_allowed(Some("fcvm.slice")));
+    }
+
+    #[test]
+    fn the_reaper_is_started_before_the_helper() {
+        // A reaper thread that cannot be started after the helper was would drop its Child
+        // unwaited, leaving a zombie for the caller's life.
+        let source = include_str!("cleaner.rs");
+        let spawn = body(source, "fn spawn_helper(");
+        let reaper = spawn.find("fcvm-kick-reap").expect("no reaper thread");
+        let helper = spawn.find("command.spawn()").expect("no helper spawn");
+        assert!(
+            reaper < helper,
+            "spawn_helper starts the helper before its reaper thread"
+        );
+    }
+
+    #[test]
+    fn a_symlinked_lock_is_refused() {
+        // Root hands a lock it made to the store's owner; through a symlink the owner
+        // planted, that would be the ownership of any file root can open.
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, b"").unwrap();
+        let link = dir.path().join("btrfs-kick-link.lock");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(
+            take_in_flight(&link).is_none(),
+            "the lock was taken through a symlink"
+        );
+        let hard = dir.path().join("btrfs-kick-hard.lock");
+        std::fs::hard_link(&target, &hard).unwrap();
+        assert!(
+            take_in_flight(&hard).is_none(),
+            "the lock was taken on a file with another link"
+        );
     }
 
     /// While another process holds the in-flight lock a caller asks nothing, and once it is

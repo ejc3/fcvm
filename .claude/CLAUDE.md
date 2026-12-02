@@ -3496,8 +3496,10 @@ fcvm runs two microVM backends behind a pluggable `Hypervisor` trait (`src/hyper
   scope's `rmdir` does not meet it), keeps none of the caller's descriptors but the lock, and is reaped by a thread
   of the caller. At most one is in flight per filesystem and data directory: it holds an exclusive `flock` on
   `<data_dir>/btrfs-kick-<filesystem uuid>.lock` (0600; the uuid from `BTRFS_IOC_FS_INFO`, which every subvolume
-  shares), and a caller that finds it held asks nothing. Only the fcvm binary starts it (`cleaner::enable`), not a
-  library caller. It holds two descriptors on the store until it exits, so an `umount` of the store within one
+  shares; a symlink, a non-file or a file of two links at that path is refused, since root hands the file to the
+  store's owner), and a caller that finds it held asks nothing. Only the fcvm binary starts it (`cleaner::enable`),
+  not a library caller, and not with `FCVM_CGROUP_PARENT=none`: a harness that placed fcvm removes its cgroup once
+  fcvm exits, and the helper would still be in it. It holds two descriptors on the store until it exits, so an `umount` of the store within one
   commit interval of a deletion can fail with EBUSY. The stray-VM checks (`scripts/lib/vm-evidence.sh`,
   `bench/chromium/corpus_mem.py`) leave it out. Made in the deleting process (#2277), teardowns waited 30.0 s in
   `btrfs_commit_transaction_async < btrfs_ioctl_start_sync`, and a bulk `snapshots prune --all` of 447 snapshots ran
