@@ -1858,6 +1858,12 @@ mod snapshot_dir_tests {
             nix::sys::statfs::BTRFS_SUPER_MAGIC,
             "/mnt/fcvm-btrfs is not btrfs here, so this test would not cover a subvolume"
         );
+        // The create mark and the reflink slots are per filesystem, which every test here
+        // shares: each test process (nextest runs one per test) keeps its own.
+        std::env::set_var(
+            crate::storage::creates_in_flight::MARK_DIR_ENV,
+            dir.path().join("+marks"),
+        );
         dir
     }
 

@@ -4244,6 +4244,10 @@ async fn prepare_clone_substrate(
                 .parent()
                 .context("the snapshot's source disk has no parent directory")?;
             let mut copied = 0usize;
+            // A reflink of an extra disk has no cheaper way to be made, so it waits for one
+            // of the store's reflink slots, taken once for all the disks, as the root
+            // disk's reflink takes one (`create_cow_disk`).
+            let mut reflink_slot = None;
             for extra_disk in &restore_config.extra_disks {
                 let source = snap_disk_dir.join(&extra_disk.filename);
                 let dest = vm_dir.join(&extra_disk.filename);
@@ -4251,6 +4255,16 @@ async fn prepare_clone_substrate(
                     format!("checking the clone's extra disk {}", extra_disk.filename)
                 })? {
                     continue;
+                }
+                if reflink_slot.is_none() {
+                    if let Some(snapshots_dir) = snap_disk_dir.parent().and_then(Path::parent) {
+                        let snapshots_dir = snapshots_dir.to_path_buf();
+                        reflink_slot = tokio::task::spawn_blocking(move || {
+                            crate::storage::creates_in_flight::wait_reflink_slot(&snapshots_dir)
+                        })
+                        .await
+                        .context("reflink slot task panicked")?;
+                    }
                 }
                 reflink_copy(&source, &dest)
                     .await
@@ -10071,6 +10085,25 @@ mod tests {
                 "prepare_clone_substrate calls {listing} itself"
             );
         }
+    }
+
+    /// The extra disks a clone reflinks into its disk directory are made while holding one of
+    /// the store's reflink slots, as the root disk's reflink is (#2311).
+    #[test]
+    fn a_clones_extra_disk_reflinks_hold_a_reflink_slot() {
+        let source = include_str!("common.rs");
+        let prepare = &source[source.find("async fn prepare_clone_substrate(").unwrap()..];
+        let prepare = &prepare[..prepare.find("\n}\n").unwrap()];
+        let slot = prepare
+            .find("creates_in_flight::wait_reflink_slot(")
+            .expect("prepare_clone_substrate waits for a reflink slot");
+        let reflink = prepare
+            .find("reflink_copy(&source, &dest)")
+            .expect("prepare_clone_substrate reflinks the extra disks");
+        assert!(
+            slot < reflink,
+            "the slot is taken after the first extra disk's reflink starts"
+        );
     }
 
     /// With buckets in the view: a bucket that holds a redirect's mountpoint or the clone's own
