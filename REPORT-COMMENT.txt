@@ -1,0 +1,47 @@
+## The boot-race campaign, rerun with a real Lambda cold start (replaces the earlier report)
+
+The earlier campaign (`boot-race-20261114`) is withdrawn: 29 of its 30 "cold" Lambda samples were runtime restarts. This campaign replaces it on both pages.
+
+One campaign, `boot-race-20261114d`: 30 rounds of 8 lanes, 17:50 to 18:34 UTC on 2026-11-14, on the dedicated Ohio benchmark worker (c8gd.metal-24xl, spot), driver at `f9809c02`. 234 of 240 samples answered and passed their identity checks.
+
+Pages:
+- https://ejc3.github.io/fcvm/boot-race.html (every sample);
+- https://stage.fcvm.dev/boot-race (the site's recorded-results page, behind Access).
+
+Records: ejc3/fcvm-bench-records at `e7af8c2`, listed by `bench/boot-race/results/records-boot-race-20261114d.json`.
+
+Each time runs from the call that asks for compute until a GET from the campaign host has read the workload's complete answer.
+
+| lane | median | p95 | p99 (slowest) | range | n |
+|---|---:|---:|---:|---:|---:|
+| Lambda, warm | 45.9 ms | 52.1 ms | 56.6 ms | 36.2 ms to 56.6 ms | 30 |
+| fcvm restore, UFFD | 68.0 ms | 73.0 ms | 136 ms | 63.0 ms to 136 ms | 30 |
+| fcvm restore, memory file | 79.7 ms | 108 ms | 154 ms | 73.9 ms to 154 ms | 30 |
+| Lambda, cold start | 165 ms | 198 ms | 277 ms | 144 ms to 277 ms | 30 |
+| ECS on EC2, warm host | 1.26 s | 2.27 s | 2.57 s | 543 ms to 2.57 s | 30 |
+| EC2 hibernate resume | 5.94 s | 9.73 s | 14.4 s | 5.72 s to 14.4 s | 24 (6 failed) |
+| EC2 start of a stopped instance | 7.35 s | 7.54 s | 7.57 s | 7.18 s to 7.57 s | 30 |
+| EC2 launch from an AMI | 8.20 s | 13.13 s | 16.93 s | 7.66 s to 16.93 s | 30 |
+
+**Lambda, cold start.** Before each sample, the driver uploaded new code (the workload plus a random generation file), outside the timed interval. That retires the function's execution environments.
+- All 30 samples answered from a new runtime process, and every REPORT line carries an Init Duration (9.13 to 15.35 ms, median 11.66 ms).
+- 29 of the 30 answered on a kernel boot id not seen before in the lane.
+- The driver refuses a cold sample without an Init Duration (#1904, #1907).
+
+**EC2 hibernate resume: 6 failed attempts.** All 6 are `StartInstances` calls that AWS refused with `InsufficientInstanceCapacity`, at 18:12, 18:12, 18:13, 18:14, 18:16 and 18:17 UTC. The lane's median and percentiles come from the 24 resumes that ran.
+- Every one of those 24 answered from the process that was running before the instance hibernated.
+- The EC2 start lane, the same type in the same zone, had no refusals.
+
+**Not run: ECS on Fargate.** ejc3/aws keeps the lane off (`boot_race_fargate_enabled = false`).
+
+Configuration, from the campaign's `setup.json`. The fcvm VM line and the IAM-auth wording are fixed text in `race.py setup`; the rest was read from the worker and AWS:
+- **fcvm:** 1 vCPU, 2048 MiB VM, rootless, one snapshot.
+- **EC2 lanes and the ECS container instance:** c8g.medium.
+- **ECS task:** 1 vCPU, 1536 MiB, host network, image cached.
+- **Lambda:** provided.al2023 on arm64 with 2048 MB, through IAM-authorized function URLs; the Lambda times include the TLS handshake.
+- **Worker load:** the 1-minute load average was 0.00 to 0.15 when each lane attempt began.
+
+From the operator log, not in the sealed records:
+- A first attempt at this rerun, on `1aa4e767`, was stopped in round 1: the driver role may update the functions' code but not their configuration, so #1907 moved the environment change to a code upload.
+- Each attempt was cleaned up, `leftovers` passed before and after this campaign, and the worker is down.
+- This campaign cost about $1.20 on the worker (about 1.6 hours of spot at about $0.75 an hour) and under $1 on the AWS lanes.

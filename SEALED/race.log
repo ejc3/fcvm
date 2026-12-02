@@ -1,0 +1,480 @@
+17:50:26.821 round 0 lane fcvm-file
+17:50:27.025   fcvm-file: 153.5 ms
+17:50:27.025 round 0 lane fcvm-uffd
+17:50:27.212   fcvm-uffd: 136.3 ms
+17:50:27.212 round 0 lane ec2-launch
+17:50:44.478   ec2-launch: 16929.1 ms
+17:50:44.478 round 0 lane ec2-start
+17:50:53.724   ec2-start: 7492.4 ms
+17:50:53.724 round 0 lane ec2-hibernate
+17:51:34.215   ec2-hibernate: 9733.9 ms
+17:51:34.215 round 0 lane ecs-ec2
+17:52:08.775   ecs-ec2: 1703.7 ms
+17:52:08.775 round 0 lane lambda-cold
+17:52:12.750   lambda-cold: 162.0 ms
+17:52:12.750 round 0 lane lambda-warm
+17:52:12.797   lambda-warm: 46.0 ms
+17:52:12.811 round 1 lane fcvm-uffd
+17:52:12.931   fcvm-uffd: 70.0 ms
+17:52:12.931 round 1 lane ec2-launch
+17:52:26.430   ec2-launch: 13127.0 ms
+17:52:26.430 round 1 lane ec2-start
+17:52:35.390   ec2-start: 7373.7 ms
+17:52:35.390 round 1 lane ec2-hibernate
+17:53:11.896   ec2-hibernate: 5768.3 ms
+17:53:11.896 round 1 lane ecs-ec2
+17:53:45.930   ecs-ec2: 1205.6 ms
+17:53:45.930 round 1 lane lambda-cold
+17:53:49.916   lambda-cold: 168.0 ms
+17:53:49.916 round 1 lane lambda-warm
+17:53:49.967   lambda-warm: 50.1 ms
+17:53:49.967 round 1 lane fcvm-file
+17:53:50.094   fcvm-file: 76.8 ms
+17:53:50.109 round 2 lane ec2-launch
+17:54:02.474   ec2-launch: 12015.9 ms
+17:54:02.474 round 2 lane ec2-start
+17:54:11.460   ec2-start: 7264.2 ms
+17:54:11.460 round 2 lane ec2-hibernate
+17:54:48.110   ec2-hibernate: 5969.4 ms
+17:54:48.110 round 2 lane ecs-ec2
+17:55:21.816   ecs-ec2: 868.4 ms
+17:55:21.816 round 2 lane lambda-cold
+17:55:25.750   lambda-cold: 161.3 ms
+17:55:25.750 round 2 lane lambda-warm
+17:55:25.807   lambda-warm: 56.6 ms
+17:55:25.807 round 2 lane fcvm-file
+17:55:25.931   fcvm-file: 73.9 ms
+17:55:25.931 round 2 lane fcvm-uffd
+17:55:26.051   fcvm-uffd: 68.9 ms
+17:55:26.065 round 3 lane ec2-start
+17:55:35.291   ec2-start: 7537.0 ms
+17:55:35.291 round 3 lane ec2-hibernate
+17:56:12.003   ec2-hibernate: 5942.7 ms
+17:56:12.003 round 3 lane ecs-ec2
+17:56:46.178   ecs-ec2: 1296.2 ms
+17:56:46.179 round 3 lane lambda-cold
+17:56:50.264   lambda-cold: 158.2 ms
+17:56:50.264 round 3 lane lambda-warm
+17:56:50.309   lambda-warm: 44.1 ms
+17:56:50.309 round 3 lane fcvm-file
+17:56:50.436   fcvm-file: 76.9 ms
+17:56:50.436 round 3 lane fcvm-uffd
+17:56:50.555   fcvm-uffd: 68.0 ms
+17:56:50.555 round 3 lane ec2-launch
+17:56:59.934   ec2-launch: 9017.6 ms
+17:56:59.949 round 4 lane ec2-hibernate
+17:57:36.678   ec2-hibernate: 5948.0 ms
+17:57:36.678 round 4 lane ecs-ec2
+17:58:10.830   ecs-ec2: 1281.8 ms
+17:58:10.830 round 4 lane lambda-cold
+17:58:14.772   lambda-cold: 155.2 ms
+17:58:14.772 round 4 lane lambda-warm
+17:58:14.813   lambda-warm: 40.6 ms
+17:58:14.813 round 4 lane fcvm-file
+17:58:14.973   fcvm-file: 108.5 ms
+17:58:14.973 round 4 lane fcvm-uffd
+17:58:15.086   fcvm-uffd: 63.1 ms
+17:58:15.086 round 4 lane ec2-launch
+17:58:24.089   ec2-launch: 8663.8 ms
+17:58:24.089 round 4 lane ec2-start
+17:58:32.959   ec2-start: 7195.6 ms
+17:58:32.973 round 5 lane ecs-ec2
+17:59:07.286   ecs-ec2: 1522.8 ms
+17:59:07.286 round 5 lane lambda-cold
+17:59:11.380   lambda-cold: 149.1 ms
+17:59:11.380 round 5 lane lambda-warm
+17:59:11.426   lambda-warm: 44.7 ms
+17:59:11.426 round 5 lane fcvm-file
+17:59:11.561   fcvm-file: 84.9 ms
+17:59:11.561 round 5 lane fcvm-uffd
+17:59:11.684   fcvm-uffd: 72.6 ms
+17:59:11.685 round 5 lane ec2-launch
+17:59:20.598   ec2-launch: 8577.8 ms
+17:59:20.598 round 5 lane ec2-start
+17:59:29.534   ec2-start: 7240.2 ms
+17:59:29.534 round 5 lane ec2-hibernate
+18:00:06.083   ec2-hibernate: 5854.8 ms
+18:00:06.096 round 6 lane lambda-cold
+18:00:10.251   lambda-cold: 169.0 ms
+18:00:10.251 round 6 lane lambda-warm
+18:00:10.301   lambda-warm: 49.4 ms
+18:00:10.301 round 6 lane fcvm-file
+18:00:10.430   fcvm-file: 78.1 ms
+18:00:10.430 round 6 lane fcvm-uffd
+18:00:10.549   fcvm-uffd: 67.9 ms
+18:00:10.549 round 6 lane ec2-launch
+18:00:19.541   ec2-launch: 8573.0 ms
+18:00:19.541 round 6 lane ec2-start
+18:00:28.441   ec2-start: 7201.0 ms
+18:00:28.441 round 6 lane ec2-hibernate
+18:01:05.153   ec2-hibernate: 6011.1 ms
+18:01:05.153 round 6 lane ecs-ec2
+18:01:38.963   ecs-ec2: 948.5 ms
+18:01:38.976 round 7 lane lambda-warm
+18:01:39.027   lambda-warm: 50.0 ms
+18:01:39.027 round 7 lane fcvm-file
+18:01:39.158   fcvm-file: 80.7 ms
+18:01:39.158 round 7 lane fcvm-uffd
+18:01:39.272   fcvm-uffd: 63.4 ms
+18:01:39.272 round 7 lane ec2-launch
+18:01:47.920   ec2-launch: 8250.3 ms
+18:01:47.920 round 7 lane ec2-start
+18:01:56.771   ec2-start: 7178.0 ms
+18:01:56.771 round 7 lane ec2-hibernate
+18:02:33.381   ec2-hibernate: 5874.7 ms
+18:02:33.381 round 7 lane ecs-ec2
+18:03:07.485   ecs-ec2: 1293.9 ms
+18:03:07.485 round 7 lane lambda-cold
+18:03:11.486   lambda-cold: 181.5 ms
+18:03:11.500 round 8 lane fcvm-file
+18:03:11.632   fcvm-file: 81.4 ms
+18:03:11.632 round 8 lane fcvm-uffd
+18:03:11.745   fcvm-uffd: 63.0 ms
+18:03:11.745 round 8 lane ec2-launch
+18:03:20.781   ec2-launch: 8572.0 ms
+18:03:20.781 round 8 lane ec2-start
+18:03:29.654   ec2-start: 7226.6 ms
+18:03:29.654 round 8 lane ec2-hibernate
+18:04:06.295   ec2-hibernate: 5945.5 ms
+18:04:06.295 round 8 lane ecs-ec2
+18:04:39.804   ecs-ec2: 642.7 ms
+18:04:39.804 round 8 lane lambda-cold
+18:04:43.873   lambda-cold: 166.2 ms
+18:04:43.873 round 8 lane lambda-warm
+18:04:43.926   lambda-warm: 52.1 ms
+18:04:43.940 round 9 lane fcvm-uffd
+18:04:44.054   fcvm-uffd: 63.9 ms
+18:04:44.054 round 9 lane ec2-launch
+18:04:53.985   ec2-launch: 9576.2 ms
+18:04:53.985 round 9 lane ec2-start
+18:05:03.167   ec2-start: 7488.4 ms
+18:05:03.167 round 9 lane ec2-hibernate
+18:05:48.211   ec2-hibernate: 14390.0 ms
+18:05:48.211 round 9 lane ecs-ec2
+18:06:23.604   ecs-ec2: 2565.4 ms
+18:06:23.604 round 9 lane lambda-cold
+18:06:27.594   lambda-cold: 170.8 ms
+18:06:27.594 round 9 lane lambda-warm
+18:06:27.641   lambda-warm: 45.9 ms
+18:06:27.641 round 9 lane fcvm-file
+18:06:27.769   fcvm-file: 77.9 ms
+18:06:27.784 round 10 lane ec2-launch
+18:06:36.541   ec2-launch: 8348.2 ms
+18:06:36.541 round 10 lane ec2-start
+18:06:45.487   ec2-start: 7304.4 ms
+18:06:45.488 round 10 lane ec2-hibernate
+18:07:25.458   ec2-hibernate: 9190.0 ms
+18:07:25.458 round 10 lane ecs-ec2
+18:07:59.275   ecs-ec2: 946.6 ms
+18:07:59.275 round 10 lane lambda-cold
+18:08:03.289   lambda-cold: 187.7 ms
+18:08:03.289 round 10 lane lambda-warm
+18:08:03.327   lambda-warm: 37.6 ms
+18:08:03.327 round 10 lane fcvm-file
+18:08:03.458   fcvm-file: 80.3 ms
+18:08:03.458 round 10 lane fcvm-uffd
+18:08:03.579   fcvm-uffd: 70.4 ms
+18:08:03.594 round 11 lane ec2-start
+18:08:12.673   ec2-start: 7368.1 ms
+18:08:12.673 round 11 lane ec2-hibernate
+18:08:49.413   ec2-hibernate: 5903.4 ms
+18:08:49.413 round 11 lane ecs-ec2
+18:09:23.330   ecs-ec2: 1023.8 ms
+18:09:23.330 round 11 lane lambda-cold
+18:09:27.315   lambda-cold: 157.7 ms
+18:09:27.315 round 11 lane lambda-warm
+18:09:27.359   lambda-warm: 43.8 ms
+18:09:27.359 round 11 lane fcvm-file
+18:09:27.487   fcvm-file: 77.1 ms
+18:09:27.487 round 11 lane fcvm-uffd
+18:09:27.610   fcvm-uffd: 72.4 ms
+18:09:27.610 round 11 lane ec2-launch
+18:09:36.239   ec2-launch: 8145.7 ms
+18:09:36.253 round 12 lane ec2-hibernate
+18:10:12.730   ec2-hibernate: 5718.6 ms
+18:10:12.730 round 12 lane ecs-ec2
+18:10:46.412   ecs-ec2: 841.6 ms
+18:10:46.412 round 12 lane lambda-cold
+18:10:50.406   lambda-cold: 176.3 ms
+18:10:50.406 round 12 lane lambda-warm
+18:10:50.453   lambda-warm: 46.6 ms
+18:10:50.453 round 12 lane fcvm-file
+18:10:50.584   fcvm-file: 81.0 ms
+18:10:50.584 round 12 lane fcvm-uffd
+18:10:50.700   fcvm-uffd: 65.3 ms
+18:10:50.700 round 12 lane ec2-launch
+18:10:59.408   ec2-launch: 8341.7 ms
+18:10:59.408 round 12 lane ec2-start
+18:11:08.454   ec2-start: 7375.8 ms
+18:11:08.469 round 13 lane ecs-ec2
+18:11:42.370   ecs-ec2: 1115.6 ms
+18:11:42.370 round 13 lane lambda-cold
+18:11:46.455   lambda-cold: 173.6 ms
+18:11:46.455 round 13 lane lambda-warm
+18:11:46.493   lambda-warm: 37.5 ms
+18:11:46.493 round 13 lane fcvm-file
+18:11:46.621   fcvm-file: 78.0 ms
+18:11:46.621 round 13 lane fcvm-uffd
+18:11:46.743   fcvm-uffd: 70.7 ms
+18:11:46.743 round 13 lane ec2-launch
+18:11:55.018   ec2-launch: 7914.3 ms
+18:11:55.018 round 13 lane ec2-start
+18:12:04.236   ec2-start: 7442.9 ms
+18:12:04.236 round 13 lane ec2-hibernate
+18:12:13.561   ec2-hibernate: FAILED ClientError: An error occurred (InsufficientInstanceCapacity) when calling the StartInstances operation (reached max retries: 4): Insufficient capacity.
+18:12:13.575 round 14 lane lambda-cold
+18:12:17.558   lambda-cold: 153.8 ms
+18:12:17.558 round 14 lane lambda-warm
+18:12:17.607   lambda-warm: 47.6 ms
+18:12:17.607 round 14 lane fcvm-file
+18:12:17.734   fcvm-file: 76.6 ms
+18:12:17.734 round 14 lane fcvm-uffd
+18:12:17.852   fcvm-uffd: 67.3 ms
+18:12:17.852 round 14 lane ec2-launch
+18:12:27.596   ec2-launch: 9423.5 ms
+18:12:27.596 round 14 lane ec2-start
+18:12:36.710   ec2-start: 7245.6 ms
+18:12:36.710 round 14 lane ec2-hibernate
+18:12:51.457   ec2-hibernate: FAILED ClientError: An error occurred (InsufficientInstanceCapacity) when calling the StartInstances operation (reached max retries: 4): Insufficient capacity.
+18:12:51.457 round 14 lane ecs-ec2
+18:13:25.717   ecs-ec2: 1450.1 ms
+18:13:25.731 round 15 lane lambda-warm
+18:13:25.781   lambda-warm: 49.6 ms
+18:13:25.781 round 15 lane fcvm-file
+18:13:25.910   fcvm-file: 78.7 ms
+18:13:25.910 round 15 lane fcvm-uffd
+18:13:26.026   fcvm-uffd: 65.5 ms
+18:13:26.027 round 15 lane ec2-launch
+18:13:34.200   ec2-launch: 7831.9 ms
+18:13:34.201 round 15 lane ec2-start
+18:13:43.470   ec2-start: 7568.0 ms
+18:13:43.470 round 15 lane ec2-hibernate
+18:13:56.428   ec2-hibernate: FAILED ClientError: An error occurred (InsufficientInstanceCapacity) when calling the StartInstances operation (reached max retries: 4): Insufficient capacity.
+18:13:56.428 round 15 lane ecs-ec2
+18:14:31.533   ecs-ec2: 2231.3 ms
+18:14:31.533 round 15 lane lambda-cold
+18:14:35.497   lambda-cold: 157.4 ms
+18:14:35.512 round 16 lane fcvm-file
+18:14:35.644   fcvm-file: 81.8 ms
+18:14:35.644 round 16 lane fcvm-uffd
+18:14:35.763   fcvm-uffd: 67.9 ms
+18:14:35.763 round 16 lane ec2-launch
+18:14:43.778   ec2-launch: 7673.7 ms
+18:14:43.778 round 16 lane ec2-start
+18:14:52.732   ec2-start: 7255.3 ms
+18:14:52.732 round 16 lane ec2-hibernate
+18:15:03.345   ec2-hibernate: FAILED ClientError: An error occurred (InsufficientInstanceCapacity) when calling the StartInstances operation (reached max retries: 4): Insufficient capacity.
+18:15:03.345 round 16 lane ecs-ec2
+18:15:37.467   ecs-ec2: 1234.3 ms
+18:15:37.467 round 16 lane lambda-cold
+18:15:42.334   lambda-cold: 168.1 ms
+18:15:42.334 round 16 lane lambda-warm
+18:15:42.380   lambda-warm: 45.9 ms
+18:15:42.394 round 17 lane fcvm-uffd
+18:15:42.514   fcvm-uffd: 69.6 ms
+18:15:42.514 round 17 lane ec2-launch
+18:15:51.272   ec2-launch: 8382.9 ms
+18:15:51.272 round 17 lane ec2-start
+18:16:00.280   ec2-start: 7344.7 ms
+18:16:00.280 round 17 lane ec2-hibernate
+18:16:05.706   ec2-hibernate: FAILED ClientError: An error occurred (InsufficientInstanceCapacity) when calling the StartInstances operation (reached max retries: 4): Insufficient capacity.
+18:16:05.706 round 17 lane ecs-ec2
+18:16:40.805   ecs-ec2: 2266.7 ms
+18:16:40.805 round 17 lane lambda-cold
+18:16:44.880   lambda-cold: 163.9 ms
+18:16:44.880 round 17 lane lambda-warm
+18:16:44.924   lambda-warm: 44.2 ms
+18:16:44.924 round 17 lane fcvm-file
+18:16:45.053   fcvm-file: 78.3 ms
+18:16:45.069 round 18 lane ec2-launch
+18:16:54.851   ec2-launch: 9455.0 ms
+18:16:54.851 round 18 lane ec2-start
+18:17:04.067   ec2-start: 7542.2 ms
+18:17:04.067 round 18 lane ec2-hibernate
+18:17:12.988   ec2-hibernate: FAILED ClientError: An error occurred (InsufficientInstanceCapacity) when calling the StartInstances operation (reached max retries: 4): Insufficient capacity.
+18:17:12.988 round 18 lane ecs-ec2
+18:17:45.384   ecs-ec2: 636.0 ms
+18:17:45.384 round 18 lane lambda-cold
+18:17:49.562   lambda-cold: 169.7 ms
+18:17:49.562 round 18 lane lambda-warm
+18:17:49.609   lambda-warm: 46.3 ms
+18:17:49.609 round 18 lane fcvm-file
+18:17:49.745   fcvm-file: 85.4 ms
+18:17:49.745 round 18 lane fcvm-uffd
+18:17:49.865   fcvm-uffd: 69.1 ms
+18:17:49.880 round 19 lane ec2-start
+18:17:59.081   ec2-start: 7337.7 ms
+18:17:59.081 round 19 lane ec2-hibernate
+18:18:35.772   ec2-hibernate: 5893.1 ms
+18:18:35.772 round 19 lane ecs-ec2
+18:19:08.653   ecs-ec2: 1053.9 ms
+18:19:08.653 round 19 lane lambda-cold
+18:19:12.643   lambda-cold: 157.3 ms
+18:19:12.643 round 19 lane lambda-warm
+18:19:12.686   lambda-warm: 42.9 ms
+18:19:12.686 round 19 lane fcvm-file
+18:19:12.816   fcvm-file: 79.6 ms
+18:19:12.816 round 19 lane fcvm-uffd
+18:19:12.935   fcvm-uffd: 68.0 ms
+18:19:12.935 round 19 lane ec2-launch
+18:19:21.263   ec2-launch: 7997.1 ms
+18:19:21.277 round 20 lane ec2-hibernate
+18:19:58.011   ec2-hibernate: 5860.3 ms
+18:19:58.011 round 20 lane ecs-ec2
+18:20:31.672   ecs-ec2: 1806.0 ms
+18:20:31.672 round 20 lane lambda-cold
+18:20:35.670   lambda-cold: 198.3 ms
+18:20:35.670 round 20 lane lambda-warm
+18:20:35.721   lambda-warm: 49.9 ms
+18:20:35.721 round 20 lane fcvm-file
+18:20:35.854   fcvm-file: 83.1 ms
+18:20:35.855 round 20 lane fcvm-uffd
+18:20:35.969   fcvm-uffd: 63.7 ms
+18:20:35.969 round 20 lane ec2-launch
+18:20:44.372   ec2-launch: 8052.7 ms
+18:20:44.372 round 20 lane ec2-start
+18:20:53.339   ec2-start: 7271.8 ms
+18:20:53.352 round 21 lane ecs-ec2
+18:21:26.953   ecs-ec2: 1803.4 ms
+18:21:26.953 round 21 lane lambda-cold
+18:21:30.967   lambda-cold: 160.1 ms
+18:21:30.967 round 21 lane lambda-warm
+18:21:31.003   lambda-warm: 36.2 ms
+18:21:31.003 round 21 lane fcvm-file
+18:21:31.133   fcvm-file: 78.9 ms
+18:21:31.133 round 21 lane fcvm-uffd
+18:21:31.255   fcvm-uffd: 71.8 ms
+18:21:31.255 round 21 lane ec2-launch
+18:21:39.560   ec2-launch: 7941.1 ms
+18:21:39.560 round 21 lane ec2-start
+18:21:48.536   ec2-start: 7323.5 ms
+18:21:48.536 round 21 lane ec2-hibernate
+18:22:25.282   ec2-hibernate: 5986.0 ms
+18:22:25.296 round 22 lane lambda-cold
+18:22:29.413   lambda-cold: 188.5 ms
+18:22:29.413 round 22 lane lambda-warm
+18:22:29.458   lambda-warm: 44.4 ms
+18:22:29.458 round 22 lane fcvm-file
+18:22:29.590   fcvm-file: 80.8 ms
+18:22:29.590 round 22 lane fcvm-uffd
+18:22:29.714   fcvm-uffd: 73.0 ms
+18:22:29.714 round 22 lane ec2-launch
+18:22:38.022   ec2-launch: 7912.7 ms
+18:22:38.022 round 22 lane ec2-start
+18:22:47.043   ec2-start: 7365.0 ms
+18:22:47.043 round 22 lane ec2-hibernate
+18:23:23.800   ec2-hibernate: 5864.7 ms
+18:23:23.800 round 22 lane ecs-ec2
+18:23:56.298   ecs-ec2: 638.2 ms
+18:23:56.312 round 23 lane lambda-warm
+18:23:56.361   lambda-warm: 48.0 ms
+18:23:56.361 round 23 lane fcvm-file
+18:23:56.491   fcvm-file: 79.4 ms
+18:23:56.491 round 23 lane fcvm-uffd
+18:23:56.605   fcvm-uffd: 63.5 ms
+18:23:56.605 round 23 lane ec2-launch
+18:24:04.665   ec2-launch: 7703.8 ms
+18:24:04.665 round 23 lane ec2-start
+18:24:13.574   ec2-start: 7234.9 ms
+18:24:13.574 round 23 lane ec2-hibernate
+18:24:50.528   ec2-hibernate: 6293.5 ms
+18:24:50.528 round 23 lane ecs-ec2
+18:25:23.042   ecs-ec2: 656.7 ms
+18:25:23.042 round 23 lane lambda-cold
+18:25:27.032   lambda-cold: 160.4 ms
+18:25:27.045 round 24 lane fcvm-file
+18:25:27.176   fcvm-file: 79.7 ms
+18:25:27.176 round 24 lane fcvm-uffd
+18:25:27.297   fcvm-uffd: 70.8 ms
+18:25:27.297 round 24 lane ec2-launch
+18:25:35.700   ec2-launch: 7988.7 ms
+18:25:35.700 round 24 lane ec2-start
+18:25:44.732   ec2-start: 7345.4 ms
+18:25:44.732 round 24 lane ec2-hibernate
+18:26:21.337   ec2-hibernate: 5853.0 ms
+18:26:21.337 round 24 lane ecs-ec2
+18:26:54.867   ecs-ec2: 1733.5 ms
+18:26:54.867 round 24 lane lambda-cold
+18:26:58.896   lambda-cold: 144.5 ms
+18:26:58.896 round 24 lane lambda-warm
+18:26:58.941   lambda-warm: 45.1 ms
+18:26:58.955 round 25 lane fcvm-uffd
+18:26:59.070   fcvm-uffd: 64.5 ms
+18:26:59.070 round 25 lane ec2-launch
+18:27:07.286   ec2-launch: 7863.1 ms
+18:27:07.286 round 25 lane ec2-start
+18:27:16.371   ec2-start: 7448.6 ms
+18:27:16.371 round 25 lane ec2-hibernate
+18:27:53.282   ec2-hibernate: 6109.2 ms
+18:27:53.283 round 25 lane ecs-ec2
+18:28:26.627   ecs-ec2: 1558.6 ms
+18:28:26.627 round 25 lane lambda-cold
+18:28:30.779   lambda-cold: 277.2 ms
+18:28:30.779 round 25 lane lambda-warm
+18:28:30.826   lambda-warm: 47.2 ms
+18:28:30.826 round 25 lane fcvm-file
+18:28:30.952   fcvm-file: 75.4 ms
+18:28:30.967 round 26 lane ec2-launch
+18:28:39.152   ec2-launch: 7824.5 ms
+18:28:39.152 round 26 lane ec2-start
+18:28:48.225   ec2-start: 7407.7 ms
+18:28:48.225 round 26 lane ec2-hibernate
+18:29:24.833   ec2-hibernate: 5890.1 ms
+18:29:24.834 round 26 lane ecs-ec2
+18:29:57.986   ecs-ec2: 1348.1 ms
+18:29:57.986 round 26 lane lambda-cold
+18:30:01.959   lambda-cold: 154.0 ms
+18:30:01.959 round 26 lane lambda-warm
+18:30:02.002   lambda-warm: 43.0 ms
+18:30:02.002 round 26 lane fcvm-file
+18:30:02.133   fcvm-file: 80.4 ms
+18:30:02.134 round 26 lane fcvm-uffd
+18:30:02.250   fcvm-uffd: 66.3 ms
+18:30:02.265 round 27 lane ec2-start
+18:30:11.278   ec2-start: 7315.7 ms
+18:30:11.278 round 27 lane ec2-hibernate
+18:30:47.829   ec2-hibernate: 5795.9 ms
+18:30:47.829 round 27 lane ecs-ec2
+18:31:21.431   ecs-ec2: 1729.6 ms
+18:31:21.431 round 27 lane lambda-cold
+18:31:25.461   lambda-cold: 181.5 ms
+18:31:25.461 round 27 lane lambda-warm
+18:31:25.505   lambda-warm: 43.6 ms
+18:31:25.505 round 27 lane fcvm-file
+18:31:25.632   fcvm-file: 76.6 ms
+18:31:25.632 round 27 lane fcvm-uffd
+18:31:25.751   fcvm-uffd: 68.7 ms
+18:31:25.751 round 27 lane ec2-launch
+18:31:33.769   ec2-launch: 7661.3 ms
+18:31:33.783 round 28 lane ec2-hibernate
+18:32:10.512   ec2-hibernate: 5952.2 ms
+18:32:10.512 round 28 lane ecs-ec2
+18:32:42.854   ecs-ec2: 542.6 ms
+18:32:42.854 round 28 lane lambda-cold
+18:32:46.926   lambda-cold: 146.4 ms
+18:32:46.926 round 28 lane lambda-warm
+18:32:46.966   lambda-warm: 39.4 ms
+18:32:46.966 round 28 lane fcvm-file
+18:32:47.096   fcvm-file: 80.1 ms
+18:32:47.096 round 28 lane fcvm-uffd
+18:32:47.212   fcvm-uffd: 65.2 ms
+18:32:47.212 round 28 lane ec2-launch
+18:32:55.256   ec2-launch: 7677.7 ms
+18:32:55.256 round 28 lane ec2-start
+18:33:04.451   ec2-start: 7506.8 ms
+18:33:04.464 round 29 lane ecs-ec2
+18:33:37.328   ecs-ec2: 1029.9 ms
+18:33:37.328 round 29 lane lambda-cold
+18:33:41.310   lambda-cold: 181.7 ms
+18:33:41.310 round 29 lane lambda-warm
+18:33:41.359   lambda-warm: 47.6 ms
+18:33:41.359 round 29 lane fcvm-file
+18:33:41.491   fcvm-file: 82.1 ms
+18:33:41.491 round 29 lane fcvm-uffd
+18:33:41.607   fcvm-uffd: 65.7 ms
+18:33:41.607 round 29 lane ec2-launch
+18:33:49.813   ec2-launch: 7824.5 ms
+18:33:49.813 round 29 lane ec2-start
+18:33:58.840   ec2-start: 7355.5 ms
+18:33:58.840 round 29 lane ec2-hibernate
+18:34:35.689   ec2-hibernate: 5977.9 ms
