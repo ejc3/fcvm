@@ -3524,6 +3524,13 @@ class StrayPreflight(unittest.TestCase):
         self.patch(lambda *_a, **_k: Completed(0, "4242 firecracker --api-sock x\n", ""))
         self.assertIn("firecracker", corpus_mem.stray_vmm_processes())
 
+    def test_the_btrfs_commit_helper_is_not_a_stray(self):
+        """`fcvm __btrfs-kick` (src/storage/cleaner.rs) waits for one btrfs commit after
+        a deletion and exits; its name matches the pattern, and it is not a VMM."""
+        self.patch(lambda *_a, **_k: Completed(
+            0, "4243 /usr/local/bin/fcvm __btrfs-kick 7 /mnt/fcvm-btrfs/snapshots\n", ""))
+        self.assertEqual(corpus_mem.stray_vmm_processes(), "")
+
     def assert_blocks(self):
         """SystemExit with a NON-ZERO code. `sys.exit(0)` is also a SystemExit,
         and a preflight that exits clean is the fail-open this refuses."""
