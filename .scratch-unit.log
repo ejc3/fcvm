@@ -1,0 +1,934 @@
+━━━ fcvm ━━━  FILTER=-E 'binary(test_ci_workflow_coverage)' STREAM=  Assets=SHA-cached  (see .claude/CLAUDE.md)
+Disk check passed: /mnt/fcvm-btrfs has 5079GB free
+fuse-backend-rs: git+https://github.com/ejc3/fuse-backend-rs.git?branch=master#60364425ae45ac64e26d784c99ebf850544530b1
+fuser: git+https://github.com/ejc3/fuser.git?branch=read-buf-noreserve#711525f9a85c10088e6594e0589f61607550afa2
+==> Building...
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.22
+   Compiling quote v1.0.47
+   Compiling libc v0.2.191
+   Compiling cfg-if v1.0.4
+   Compiling itoa v1.0.17
+   Compiling typenum v1.19.0
+   Compiling once_cell v1.21.3
+   Compiling bytes v1.11.1
+   Compiling shlex v1.3.0
+   Compiling pin-project-lite v0.2.16
+   Compiling find-msvc-tools v0.1.6
+   Compiling autocfg v1.5.0
+   Compiling memchr v2.7.6
+   Compiling serde_core v1.0.229
+   Compiling log v0.4.29
+   Compiling smallvec v1.15.1
+   Compiling futures-core v0.3.34
+   Compiling zeroize v1.8.2
+   Compiling stable_deref_trait v1.2.1
+   Compiling futures-sink v0.3.34
+   Compiling serde v1.0.229
+   Compiling untrusted v0.9.0
+   Compiling slab v0.4.11
+   Compiling bitflags v2.13.2
+   Compiling httparse v1.10.1
+   Compiling zmij v1.0.7
+   Compiling thiserror v2.0.17
+   Compiling percent-encoding v2.3.2
+   Compiling version_check v0.9.5
+   Compiling futures-task v0.3.34
+   Compiling serde_json v1.0.154
+   Compiling tower-service v0.3.3
+   Compiling rustls v0.23.46
+   Compiling zerocopy v0.8.31
+   Compiling equivalent v1.0.2
+   Compiling subtle v2.6.1
+   Compiling time-core v0.1.8
+   Compiling powerfmt v0.2.0
+   Compiling glob v0.3.4
+   Compiling hashbrown v0.16.1
+   Compiling num-conv v0.2.0
+   Compiling try-lock v0.2.5
+   Compiling minimal-lexical v0.2.1
+   Compiling fnv v1.0.7
+   Compiling getrandom v0.3.4
+   Compiling litemap v0.8.1
+   Compiling atomic-waker v1.1.2
+   Compiling base64 v0.23.1
+   Compiling writeable v0.6.2
+   Compiling regex-syntax v0.8.11
+   Compiling winnow v0.7.14
+   Compiling icu_properties_data v2.1.2
+   Compiling rustversion v1.0.22
+   Compiling lazy_static v1.5.0
+   Compiling httpdate v1.0.3
+   Compiling icu_normalizer_data v2.1.1
+   Compiling bindgen v0.69.5
+   Compiling toml_datetime v0.7.5+spec-1.1.0
+   Compiling either v1.15.0
+   Compiling thiserror v1.0.69
+   Compiling tower-layer v0.3.3
+   Compiling data-encoding v2.10.0
+   Compiling ipnet v2.11.0
+   Compiling parking_lot_core v0.9.12
+   Compiling option-ext v0.2.0
+   Compiling cfg_aliases v0.2.1
+   Compiling openssl-probe v0.2.1
+   Compiling oid-registry v0.8.1
+   Compiling scopeguard v1.2.0
+   Compiling rustix v1.1.6
+   Compiling lazycell v1.3.0
+   Compiling rustc-hash v1.1.0
+   Compiling utf8parse v0.2.2
+   Compiling const-oid v0.10.2
+   Compiling anstyle v1.0.14
+   Compiling linux-raw-sys v0.12.1
+   Compiling is_terminal_polyfill v1.70.2
+   Compiling colorchoice v1.0.4
+   Compiling ref-cast v1.0.25
+   Compiling crossbeam-utils v0.8.21
+   Compiling pkg-config v0.3.32
+   Compiling getrandom v0.4.3
+   Compiling bitflags v1.3.2
+   Compiling cc v1.2.51
+   Compiling tracing-core v0.1.36
+   Compiling rustls-pki-types v1.13.2
+   Compiling futures-util v0.3.34
+   Compiling time-macros v0.2.27
+   Compiling deranged v0.5.6
+   Compiling want v0.3.2
+   Compiling futures-channel v0.3.34
+   Compiling libloading v0.8.9
+   Compiling sync_wrapper v1.0.2
+   Compiling form_urlencoded v1.2.3
+   Compiling anstyle-query v1.1.5
+   Compiling nibble_vec v0.1.0
+   Compiling ryu v1.0.22
+   Compiling clap_lex v1.1.0
+   Compiling fuse-backend-rs v0.13.1 (https://github.com/ejc3/fuse-backend-rs.git?branch=master#60364425)
+   Compiling strsim v0.11.1
+   Compiling endian-type v0.1.2
+   Compiling base64 v0.22.1
+   Compiling utf8_iter v1.0.4
+   Compiling anyhow v1.0.104
+   Compiling heck v0.5.0
+   Compiling thread_local v1.1.9
+   Compiling sharded-slab v0.1.7
+   Compiling iri-string v0.7.10
+   Compiling mime v0.3.17
+   Compiling hex v0.4.3
+   Compiling hashbrown v0.14.5
+   Compiling nu-ansi-term v0.50.3
+   Compiling num-traits v0.2.19
+   Compiling generic-array v0.14.7
+   Compiling clang-sys v1.8.1
+   Compiling memoffset v0.6.5
+   Compiling itertools v0.10.5
+   Compiling memoffset v0.9.1
+   Compiling anstyle-parse v1.0.0
+   Compiling lock_api v0.4.14
+   Compiling nix v0.30.1
+   Compiling matchit v0.8.4
+   Compiling jiff-core v0.1.8
+   Compiling fastrand v2.3.0
+   Compiling shell-words v1.1.1
+   Compiling nom v7.1.3
+   Compiling aho-corasick v1.1.4
+   Compiling radix_trie v0.2.1
+   Compiling pem v4.0.0
+   Compiling http v1.4.0
+   Compiling indexmap v2.12.1
+   Compiling anstream v1.0.0
+   Compiling webpki-roots v1.0.10
+   Compiling rustls-native-certs v0.8.5
+   Compiling tracing-log v0.2.0
+   Compiling fuser v0.16.0 (https://github.com/ejc3/fuser.git?branch=read-buf-noreserve#711525f9)
+   Compiling webpki-roots v0.26.11
+   Compiling clap_builder v4.6.7
+   Compiling arc-swap v1.8.0
+   Compiling crossbeam-channel v0.5.17
+   Compiling syn v2.0.112
+   Compiling syn v3.0.5
+   Compiling hybrid-array v0.4.10
+   Compiling regex-automata v0.4.18
+   Compiling ring v0.17.14
+   Compiling num-integer v0.1.47
+   Compiling time v0.3.47
+   Compiling http-body v1.0.1
+   Compiling tower-http v0.7.1
+   Compiling cpufeatures v0.3.1
+   Compiling http-body-util v0.1.5
+   Compiling num-bigint v0.4.8
+   Compiling toml_parser v1.0.6+spec-1.1.0
+   Compiling crypto-common v0.2.2
+   Compiling block-buffer v0.12.1
+   Compiling block-buffer v0.10.4
+   Compiling crypto-common v0.1.7
+   Compiling digest v0.10.7
+   Compiling cexpr v0.6.0
+   Compiling errno v0.3.14
+   Compiling mio v1.2.4
+   Compiling socket2 v0.6.5
+   Compiling getrandom v0.2.16
+   Compiling cpufeatures v0.2.17
+   Compiling page_size v0.6.0
+   Compiling nix v0.24.3
+   Compiling caps v0.5.6
+   Compiling mio v0.8.11
+   Compiling dirs-sys v0.5.0
+   Compiling vmm-sys-util v0.15.0
+   Compiling filetime v0.2.27
+   Compiling dirs-sys v0.4.1
+   Compiling nix v0.27.1
+   Compiling which v8.0.6
+   Compiling fs2 v0.4.3
+   Compiling memmap2 v0.9.12
+   Compiling sha1 v0.10.6
+   Compiling signal-hook-registry v1.4.8
+   Compiling toml_edit v0.23.10+spec-1.0.0
+   Compiling rand_core v0.9.3
+   Compiling dirs v6.0.0
+   Compiling directories v5.0.1
+   Compiling parking_lot v0.12.5
+   Compiling dashmap v5.5.3
+   Compiling shellexpand v3.1.2
+   Compiling rusticata-macros v4.1.0
+   Compiling xattr v1.6.1
+   Compiling tempfile v3.27.0
+   Compiling digest v0.11.3
+   Compiling sha2 v0.11.1
+   Compiling tar v0.4.46
+   Compiling proc-macro-crate v3.4.0
+   Compiling regex v1.13.1
+   Compiling serde_spanned v1.1.1
+   Compiling serde_path_to_error v0.1.20
+   Compiling uuid v1.29.0
+   Compiling jiff v0.2.46
+   Compiling toml v0.9.11+spec-1.1.0
+   Compiling yasna v0.6.0
+   Compiling fcvm v0.1.0 (/home/ubuntu/src/fcvm-basemain)
+   Compiling tokio-macros v2.7.2
+   Compiling serde_derive v1.0.229
+   Compiling async-trait v0.1.92
+   Compiling clap_derive v4.6.7
+   Compiling tokio v1.54.1
+   Compiling synstructure v0.13.2
+   Compiling displaydoc v0.2.5
+   Compiling zerofrom-derive v0.1.6
+   Compiling tracing-attributes v0.1.31
+   Compiling yoke-derive v0.8.1
+   Compiling zerovec-derive v0.11.2
+   Compiling thiserror-impl v2.0.17
+   Compiling zerocopy-derive v0.8.31
+   Compiling asn1-rs-impl v0.2.0
+   Compiling asn1-rs-derive v0.6.0
+   Compiling thiserror-impl v1.0.69
+   Compiling num_enum_derive v0.7.5
+   Compiling ref-cast-impl v1.0.25
+   Compiling clap v4.6.7
+   Compiling clap_complete v4.6.11
+   Compiling matchers v0.2.0
+   Compiling zerofrom v0.1.6
+   Compiling num_enum v0.7.5
+   Compiling yoke v0.8.1
+   Compiling tracing v0.1.44
+   Compiling vm-memory v0.14.1
+   Compiling asn1-rs v0.7.2
+   Compiling zerovec v0.11.5
+   Compiling zerotrie v0.2.3
+   Compiling axum-core v0.5.6
+   Compiling tinystr v0.8.2
+   Compiling potential_utf v0.1.4
+   Compiling icu_collections v2.1.1
+   Compiling icu_locale_core v2.1.1
+   Compiling serde_urlencoded v0.7.1
+   Compiling tracing-serde v0.2.0
+   Compiling fleet-potato v0.1.0 (/home/ubuntu/src/fcvm-basemain/fleet/potato)
+   Compiling bincode v1.3.3
+   Compiling tracing-subscriber v0.3.23
+   Compiling fleet-core v0.1.0 (/home/ubuntu/src/fcvm-basemain/fleet/core)
+   Compiling der-parser v10.0.0
+   Compiling icu_provider v2.1.1
+   Compiling icu_normalizer v2.1.1
+   Compiling icu_properties v2.1.2
+   Compiling ppv-lite86 v0.2.21
+   Compiling rand_chacha v0.9.0
+   Compiling rand v0.9.4
+   Compiling userfaultfd-sys v0.6.0
+   Compiling idna_adapter v1.2.1
+   Compiling idna v1.1.0
+   Compiling url v2.5.9
+   Compiling rustls-webpki v0.103.16
+   Compiling x509-parser v0.18.1
+   Compiling tokio-util v0.7.20
+   Compiling tower v0.5.2
+   Compiling exec-proto v0.1.0 (/home/ubuntu/src/fcvm-basemain/exec-proto)
+   Compiling failpoint v0.1.0 (/home/ubuntu/src/fcvm-basemain/failpoint)
+   Compiling userfaultfd v0.9.0
+   Compiling tower-http v0.6.8
+   Compiling h2 v0.4.20
+   Compiling fuse-pipe v0.1.0 (/home/ubuntu/src/fcvm-basemain/fuse-pipe)
+   Compiling rcgen v0.14.10
+   Compiling tokio-rustls v0.26.6
+   Compiling rustls-platform-verifier v0.6.2
+   Compiling tungstenite v0.29.0
+   Compiling hyper v1.12.0
+   Compiling tokio-tungstenite v0.29.0
+   Compiling hyper-util v0.1.21
+   Compiling hyper-rustls v0.27.7
+   Compiling hyperlocal v0.9.1
+   Compiling axum v0.8.9
+   Compiling reqwest v0.12.28
+   Compiling instant-acme v0.8.5
+    Finished `release` profile [optimized] target(s) in 5m 36s
+   Compiling smallvec v1.15.1
+   Compiling pin-project-lite v0.2.16
+   Compiling stable_deref_trait v1.2.1
+   Compiling itoa v1.0.17
+   Compiling cfg-if v1.0.4
+   Compiling bytes v1.11.1
+   Compiling once_cell v1.21.3
+   Compiling futures-core v0.3.34
+   Compiling serde_core v1.0.229
+   Compiling writeable v0.6.2
+   Compiling log v0.4.29
+   Compiling litemap v0.8.1
+   Compiling crossbeam-utils v0.8.21
+   Compiling scopeguard v1.2.0
+   Compiling percent-encoding v2.3.2
+   Compiling bitflags v2.13.2
+   Compiling lazy_static v1.5.0
+   Compiling futures-task v0.3.34
+   Compiling serde_json v1.0.154
+   Compiling memchr v2.7.6
+   Compiling regex-syntax v0.8.11
+   Compiling slab v0.4.11
+   Compiling zerocopy v0.8.31
+   Compiling tower-service v0.3.3
+   Compiling bitflags v1.3.2
+   Compiling try-lock v0.2.5
+   Compiling utf8_iter v1.0.4
+   Compiling powerfmt v0.2.0
+   Compiling nu-ansi-term v0.50.3
+   Compiling tower-layer v0.3.3
+   Compiling endian-type v0.1.2
+   Compiling atomic-waker v1.1.2
+   Compiling hashbrown v0.14.5
+   Compiling iri-string v0.7.10
+   Compiling time-core v0.1.8
+   Compiling ryu v1.0.22
+   Compiling num-conv v0.2.0
+   Compiling ipnet v2.11.0
+   Compiling base64 v0.23.1
+   Compiling base64 v0.22.1
+   Compiling symlink v0.1.0
+   Compiling libc v0.2.191
+   Compiling parking_lot_core v0.9.12
+   Compiling serde v1.0.229
+   Compiling icu_normalizer_data v2.1.1
+   Compiling icu_properties_data v2.1.2
+   Compiling lock_api v0.4.14
+   Compiling zmij v1.0.7
+   Compiling httparse v1.10.1
+   Compiling thiserror v1.0.69
+   Compiling nix v0.30.1
+   Compiling ref-cast v1.0.25
+   Compiling thread_local v1.1.9
+   Compiling sharded-slab v0.1.7
+   Compiling fuse-backend-rs v0.13.1 (https://github.com/ejc3/fuse-backend-rs.git?branch=master#60364425)
+   Compiling anyhow v1.0.104
+   Compiling thiserror v2.0.17
+   Compiling memoffset v0.9.1
+   Compiling memoffset v0.6.5
+   Compiling sync_wrapper v1.0.2
+   Compiling want v0.3.2
+   Compiling futures-channel v0.3.34
+   Compiling fuser v0.16.0 (https://github.com/ejc3/fuser.git?branch=read-buf-noreserve#711525f9)
+   Compiling form_urlencoded v1.2.3
+   Compiling arc-swap v1.8.0
+   Compiling displaydoc v0.2.5
+   Compiling tracing-core v0.1.36
+   Compiling futures-util v0.3.34
+   Compiling nibble_vec v0.1.0
+   Compiling num_enum v0.7.5
+   Compiling deranged v0.5.6
+   Compiling zerofrom v0.1.6
+   Compiling radix_trie v0.2.1
+   Compiling yoke v0.8.1
+   Compiling zerovec v0.11.5
+   Compiling tracing v0.1.44
+   Compiling tracing-log v0.2.0
+   Compiling http v1.4.0
+   Compiling crossbeam-channel v0.5.17
+   Compiling zerotrie v0.2.3
+   Compiling tinystr v0.8.2
+   Compiling potential_utf v0.1.4
+   Compiling icu_collections v2.1.1
+   Compiling icu_locale_core v2.1.1
+   Compiling time v0.3.47
+   Compiling regex-automata v0.4.18
+   Compiling http-body v1.0.1
+   Compiling http-body-util v0.1.5
+   Compiling errno v0.3.14
+   Compiling mio v1.2.4
+   Compiling socket2 v0.6.5
+   Compiling caps v0.5.6
+   Compiling nix v0.24.3
+   Compiling vmm-sys-util v0.15.0
+   Compiling mio v0.8.11
+   Compiling vm-memory v0.14.1
+   Compiling page_size v0.6.0
+   Compiling fs2 v0.4.3
+   Compiling signal-hook-registry v1.4.8
+   Compiling parking_lot v0.12.5
+   Compiling dashmap v5.5.3
+   Compiling dashmap v6.1.0
+   Compiling tokio v1.54.1
+   Compiling icu_provider v2.1.1
+   Compiling icu_normalizer v2.1.1
+   Compiling icu_properties v2.1.2
+   Compiling serde_urlencoded v0.7.1
+   Compiling bincode v1.3.3
+   Compiling idna_adapter v1.2.1
+   Compiling idna v1.1.0
+   Compiling url v2.5.9
+   Compiling matchers v0.2.0
+   Compiling tracing-subscriber v0.3.23
+   Compiling tracing-appender v0.2.5
+   Compiling tower v0.5.2
+   Compiling hyper v1.12.0
+   Compiling exec-proto v0.1.0 (/home/ubuntu/src/fcvm-basemain/exec-proto)
+   Compiling fuse-pipe v0.1.0 (/home/ubuntu/src/fcvm-basemain/fuse-pipe)
+   Compiling failpoint v0.1.0 (/home/ubuntu/src/fcvm-basemain/failpoint)
+   Compiling tower-http v0.6.8
+   Compiling hyper-util v0.1.21
+   Compiling reqwest v0.12.28
+   Compiling fc-agent v0.1.0 (/home/ubuntu/src/fcvm-basemain/fc-agent)
+    Finished `release` profile [optimized] target(s) in 52.81s
+Generated config at: /home/ubuntu/.config/fcvm/rootfs-config.toml
+
+Customize the config file, then run:
+  sudo fcvm setup
+./scripts/with-test-config.sh "/home/ubuntu/src/fcvm-basemain/scripts/cargo-target-run.sh" cargo  nextest run  --release --no-default-features -E 'binary(test_ci_workflow_coverage)'
+   Compiling serde v1.0.229
+   Compiling hashbrown v0.14.5
+   Compiling crossbeam-epoch v0.9.20
+   Compiling rayon-core v1.13.0
+   Compiling either v1.15.0
+   Compiling ciborium-io v0.2.2
+   Compiling plotters-backend v0.3.7
+   Compiling cast v0.3.0
+   Compiling same-file v1.0.6
+   Compiling oorandom v11.1.5
+   Compiling anes v0.1.6
+   Compiling crossbeam-utils v0.8.21
+   Compiling unsafe-libyaml-norway v0.2.15
+   Compiling symlink v0.1.0
+   Compiling is-terminal v0.4.17
+   Compiling tokio v1.54.1
+   Compiling half v2.7.1
+   Compiling walkdir v2.5.0
+   Compiling fcvm v0.1.0 (/home/ubuntu/src/fcvm-basemain)
+   Compiling itertools v0.10.5
+   Compiling plotters-svg v0.3.7
+   Compiling plotters v0.3.7
+   Compiling ciborium-ll v0.2.2
+   Compiling crossbeam-channel v0.5.17
+   Compiling dashmap v5.5.3
+   Compiling dashmap v6.1.0
+   Compiling crossbeam-deque v0.8.6
+   Compiling tracing-serde v0.2.0
+   Compiling fleet-potato v0.1.0 (/home/ubuntu/src/fcvm-basemain/fleet/potato)
+   Compiling bincode v1.3.3
+   Compiling ciborium v0.2.2
+   Compiling tinytemplate v1.2.1
+   Compiling serde_urlencoded v0.7.1
+   Compiling serde_norway v0.9.42
+   Compiling tracing-subscriber v0.3.23
+   Compiling fleet-core v0.1.0 (/home/ubuntu/src/fcvm-basemain/fleet/core)
+   Compiling rayon v1.11.0
+   Compiling criterion-plot v0.5.0
+   Compiling tracing-appender v0.2.5
+   Compiling criterion v0.5.1
+   Compiling fuse-pipe v0.1.0 (/home/ubuntu/src/fcvm-basemain/fuse-pipe)
+   Compiling tokio-util v0.7.20
+   Compiling tokio-rustls v0.26.6
+   Compiling tower v0.5.2
+   Compiling failpoint v0.1.0 (/home/ubuntu/src/fcvm-basemain/failpoint)
+   Compiling exec-proto v0.1.0 (/home/ubuntu/src/fcvm-basemain/exec-proto)
+   Compiling tokio-tungstenite v0.29.0
+   Compiling tower-http v0.6.8
+   Compiling h2 v0.4.20
+   Compiling hyper v1.12.0
+   Compiling hyper-util v0.1.21
+   Compiling hyper-rustls v0.27.7
+   Compiling axum v0.8.9
+   Compiling hyperlocal v0.9.1
+   Compiling reqwest v0.12.28
+   Compiling instant-acme v0.8.5
+   Compiling fc-mock v0.1.0 (/home/ubuntu/src/fcvm-basemain/fc-mock)
+   Compiling fc-agent v0.1.0 (/home/ubuntu/src/fcvm-basemain/fc-agent)
+   Compiling start-pieces v0.1.0 (/home/ubuntu/src/fcvm-basemain/bench/start-rate/pieces)
+    Finished `release` profile [optimized] target(s) in 7m 44s
+────────────
+ Nextest run ID b9fad64c-c859-4517-9ac2-5dc542b9cfa8 with nextest profile: default
+    Starting 51 tests across 1 binary (148 binaries skipped)
+        PASS [   0.005s] ( 1/51) fcvm::test_ci_workflow_coverage cleaning_test_data_keeps_the_test_logs
+  stdout ───
+
+    running 1 test
+    test cleaning_test_data_keeps_the_test_logs ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.00s
+
+
+        PASS [   0.005s] ( 2/51) fcvm::test_ci_workflow_coverage advisories_are_checked_on_a_schedule
+  stdout ───
+
+    running 1 test
+    test advisories_are_checked_on_a_schedule ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.00s
+
+
+        PASS [   0.006s] ( 3/51) fcvm::test_ci_workflow_coverage claude_infrastructure_retry_is_trusted_bounded_and_gates_ci_fix
+  stdout ───
+
+    running 1 test
+    test claude_infrastructure_retry_is_trusted_bounded_and_gates_ci_fix ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.00s
+
+
+        PASS [   0.006s] ( 4/51) fcvm::test_ci_workflow_coverage daily_benchmarks_require_results_from_the_container_target_mount
+  stdout ───
+
+    running 1 test
+    test daily_benchmarks_require_results_from_the_container_target_mount ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.00s
+
+
+        PASS [   0.006s] ( 5/51) fcvm::test_ci_workflow_coverage tree_wide_guards_run_on_every_pull_request
+  stdout ───
+
+    running 1 test
+    test tree_wide_guards_run_on_every_pull_request ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.00s
+
+
+        PASS [   0.007s] ( 6/51) fcvm::test_ci_workflow_coverage ci_runs_on_pull_requests_regardless_of_base_branch
+  stdout ───
+
+    running 1 test
+    test ci_runs_on_pull_requests_regardless_of_base_branch ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.00s
+
+
+        PASS [   0.007s] ( 7/51) fcvm::test_ci_workflow_coverage self_hosted_setup_steps_clear_the_default_podman_store
+  stdout ───
+
+    running 1 test
+    test self_hosted_setup_steps_clear_the_default_podman_store ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.00s
+
+
+        PASS [   0.007s] ( 8/51) fcvm::test_ci_workflow_coverage workflow_changes_get_a_relevant_gated_check
+  stdout ───
+
+    running 1 test
+    test workflow_changes_get_a_relevant_gated_check ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.00s
+
+
+        PASS [   0.008s] ( 9/51) fcvm::test_ci_workflow_coverage host_jobs_install_from_cached_apt_archives_and_save_on_a_miss
+  stdout ───
+
+    running 1 test
+    test host_jobs_install_from_cached_apt_archives_and_save_on_a_miss ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.00s
+
+
+        PASS [   0.008s] (10/51) fcvm::test_ci_workflow_coverage skipping_drafts_requires_ready_for_review
+  stdout ───
+
+    running 1 test
+    test skipping_drafts_requires_ready_for_review ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.00s
+
+
+        PASS [   0.008s] (11/51) fcvm::test_ci_workflow_coverage every_self_hosted_ci_job_asks_for_an_on_demand_host_on_a_rerun
+  stdout ───
+
+    running 1 test
+    test every_self_hosted_ci_job_asks_for_an_on_demand_host_on_a_rerun ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.00s
+
+
+        PASS [   0.008s] (12/51) fcvm::test_ci_workflow_coverage ci_runs_infrastructure_classifier_fixtures_on_ubuntu
+  stdout ───
+
+    running 1 test
+    test ci_runs_infrastructure_classifier_fixtures_on_ubuntu ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.00s
+
+
+        PASS [   0.008s] (13/51) fcvm::test_ci_workflow_coverage kernel_workflows_set_up_btrfs_with_the_make_target
+  stdout ───
+
+    running 1 test
+    test kernel_workflows_set_up_btrfs_with_the_make_target ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.00s
+
+
+        PASS [   0.008s] (14/51) fcvm::test_ci_workflow_coverage fleet_web_runs_when_what_it_reads_changes
+  stdout ───
+
+    running 1 test
+    test fleet_web_runs_when_what_it_reads_changes ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.00s
+
+
+        PASS [   0.008s] (15/51) fcvm::test_ci_workflow_coverage gh_existence_probes_do_not_discard_their_error
+  stdout ───
+
+    running 1 test
+    test gh_existence_probes_do_not_discard_their_error ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.00s
+
+
+        PASS [   0.009s] (16/51) fcvm::test_ci_workflow_coverage a_path_excluded_from_the_matrix_still_gets_a_check
+  stdout ───
+
+    running 1 test
+    test a_path_excluded_from_the_matrix_still_gets_a_check ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.00s
+
+
+        PASS [   0.009s] (17/51) fcvm::test_ci_workflow_coverage the_built_worker_must_serve_the_page_in_ci_and_before_each_deploy
+  stdout ───
+
+    running 1 test
+    test the_built_worker_must_serve_the_page_in_ci_and_before_each_deploy ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.00s
+
+
+        PASS [   0.009s] (18/51) fcvm::test_ci_workflow_coverage summary_artifact_steps_are_gated_on_the_changes_job
+  stdout ───
+
+    running 1 test
+    test summary_artifact_steps_are_gated_on_the_changes_job ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.00s
+
+
+        PASS [   0.009s] (19/51) fcvm::test_ci_workflow_coverage fleet_web_uploads_the_playwright_traces_of_a_failed_run
+  stdout ───
+
+    running 1 test
+    test fleet_web_uploads_the_playwright_traces_of_a_failed_run ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.00s
+
+
+        PASS [   0.009s] (20/51) fcvm::test_ci_workflow_coverage renames_are_classified_by_their_source_path_too
+  stdout ───
+
+    running 1 test
+    test renames_are_classified_by_their_source_path_too ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.00s
+
+
+        PASS [   0.009s] (21/51) fcvm::test_ci_workflow_coverage marking_a_draft_ready_starts_ci
+  stdout ───
+
+    running 1 test
+    test marking_a_draft_ready_starts_ci ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.00s
+
+
+        PASS [   0.009s] (22/51) fcvm::test_ci_workflow_coverage gating_jobs_live_in_the_pull_request_workflow
+  stdout ───
+
+    running 1 test
+    test gating_jobs_live_in_the_pull_request_workflow ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.00s
+
+
+        PASS [   0.009s] (23/51) fcvm::test_ci_workflow_coverage summary_fails_when_a_gating_job_fails
+  stdout ───
+
+    running 1 test
+    test summary_fails_when_a_gating_job_fails ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.00s
+
+
+        PASS [   0.009s] (24/51) fcvm::test_ci_workflow_coverage host_jobs_upload_the_vmm_logs_teardown_keeps
+  stdout ───
+
+    running 1 test
+    test host_jobs_upload_the_vmm_logs_teardown_keeps ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.00s
+
+
+        PASS [   0.009s] (25/51) fcvm::test_ci_workflow_coverage runner_loss_diagnosis_can_actually_run
+  stdout ───
+
+    running 1 test
+    test runner_loss_diagnosis_can_actually_run ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.00s
+
+
+        PASS [   0.009s] (26/51) fcvm::test_ci_workflow_coverage main_runs_are_not_cancelled_by_the_next_merge
+  stdout ───
+
+    running 1 test
+    test main_runs_are_not_cancelled_by_the_next_merge ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.00s
+
+
+        PASS [   0.009s] (27/51) fcvm::test_ci_workflow_coverage host_root_reads_the_root_container_store_before_the_suite
+  stdout ───
+
+    running 1 test
+    test host_root_reads_the_root_container_store_before_the_suite ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.00s
+
+
+        PASS [   0.010s] (28/51) fcvm::test_ci_workflow_coverage hygiene_script_refuses_a_home_that_is_not_the_users
+  stdout ───
+
+    running 1 test
+    test hygiene_script_refuses_a_home_that_is_not_the_users ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.01s
+
+
+        PASS [   0.010s] (29/51) fcvm::test_ci_workflow_coverage fleet_web_changes_run_the_fleet_web_job
+  stdout ───
+
+    running 1 test
+    test fleet_web_changes_run_the_fleet_web_job ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.00s
+
+
+        PASS [   0.010s] (30/51) fcvm::test_ci_workflow_coverage expensive_jobs_are_gated_on_the_changes_job
+  stdout ───
+
+    running 1 test
+    test expensive_jobs_are_gated_on_the_changes_job ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.00s
+
+
+        PASS [   0.011s] (31/51) fcvm::test_ci_workflow_coverage the_changes_job_emits_every_output_the_matrix_gates_on
+  stdout ───
+
+    running 1 test
+    test the_changes_job_emits_every_output_the_matrix_gates_on ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.00s
+
+
+        PASS [   0.011s] (32/51) fcvm::test_ci_workflow_coverage self_hosted_jobs_take_their_matrix_from_the_plan
+  stdout ───
+
+    running 1 test
+    test self_hosted_jobs_take_their_matrix_from_the_plan ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.00s
+
+
+        PASS [   0.011s] (33/51) fcvm::test_ci_workflow_coverage every_pull_request_produces_exactly_one_summary
+  stdout ───
+
+    running 1 test
+    test every_pull_request_produces_exactly_one_summary ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.01s
+
+
+        PASS [   0.012s] (34/51) fcvm::test_ci_workflow_coverage a_pull_request_runs_every_arm64_job_and_one_x64_job
+  stdout ───
+
+    running 1 test
+    test a_pull_request_runs_every_arm64_job_and_one_x64_job ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.01s
+
+
+        PASS [   0.013s] (35/51) fcvm::test_ci_workflow_coverage a_minecraft_change_runs_the_fleet_minecraft_job
+  stdout ───
+
+    running 1 test
+    test a_minecraft_change_runs_the_fleet_minecraft_job ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.01s
+
+
+        PASS [   0.012s] (36/51) fcvm::test_ci_workflow_coverage self_hosted_apt_calls_wait_for_apt_locks
+  stdout ───
+
+    running 1 test
+    test self_hosted_apt_calls_wait_for_apt_locks ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.01s
+
+
+        PASS [   0.013s] (37/51) fcvm::test_ci_workflow_coverage workflow_downloads_fail_on_http_errors
+  stdout ───
+
+    running 1 test
+    test workflow_downloads_fail_on_http_errors ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.01s
+
+
+        PASS [   0.014s] (38/51) fcvm::test_ci_workflow_coverage self_hosted_checkouts_repair_workspace_ownership_first
+  stdout ───
+
+    running 1 test
+    test self_hosted_checkouts_repair_workspace_ownership_first ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.01s
+
+
+        PASS [   0.015s] (39/51) fcvm::test_ci_workflow_coverage a_bench_markdown_change_routes_to_the_bench_tests
+  stdout ───
+
+    running 1 test
+    test a_bench_markdown_change_routes_to_the_bench_tests ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.01s
+
+
+        PASS [   0.015s] (40/51) fcvm::test_ci_workflow_coverage hygiene_script_heals_state_db_and_preserves_layers
+  stdout ───
+
+    running 1 test
+    test hygiene_script_heals_state_db_and_preserves_layers ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.01s
+
+
+        PASS [   0.022s] (41/51) fcvm::test_ci_workflow_coverage the_staging_access_check_passes_access_and_an_unresolved_host_and_fails_anything_else
+  stdout ───
+
+    running 1 test
+    test the_staging_access_check_passes_access_and_an_unresolved_host_and_fails_anything_else ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.02s
+
+
+        PASS [   0.027s] (42/51) fcvm::test_ci_workflow_coverage main_ignores_a_pull_request_run_that_tested_nothing
+  stdout ───
+
+    running 1 test
+    test main_ignores_a_pull_request_run_that_tested_nothing ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.02s
+
+
+        PASS [   0.027s] (43/51) fcvm::test_ci_workflow_coverage a_fail_open_opens_the_bench_gate_too
+  stdout ───
+
+    running 1 test
+    test a_fail_open_opens_the_bench_gate_too ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.02s
+
+
+        PASS [   0.031s] (44/51) fcvm::test_ci_workflow_coverage main_runs_the_x64_jobs_its_pull_request_left_out
+  stdout ───
+
+    running 1 test
+    test main_runs_the_x64_jobs_its_pull_request_left_out ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.03s
+
+
+        PASS [   0.036s] (45/51) fcvm::test_ci_workflow_coverage runs_without_a_passing_pull_request_tree_get_the_full_matrix
+  stdout ───
+
+    running 1 test
+    test runs_without_a_passing_pull_request_tree_get_the_full_matrix ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.03s
+
+
+        PASS [   0.038s] (46/51) fcvm::test_ci_workflow_coverage main_skips_the_matrix_when_its_pull_request_needed_nothing_more
+  stdout ───
+
+    running 1 test
+    test main_skips_the_matrix_when_its_pull_request_needed_nothing_more ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.03s
+
+
+        PASS [   0.041s] (47/51) fcvm::test_ci_workflow_coverage store_warm_up_wait_reports_how_the_reader_ended
+  stdout ───
+
+    running 1 test
+    test store_warm_up_wait_reports_how_the_reader_ended ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.03s
+
+
+        PASS [   0.043s] (48/51) fcvm::test_ci_workflow_coverage a_renderer_change_runs_the_fleet_renderer_job_and_not_the_matrix
+  stdout ───
+
+    running 1 test
+    test a_renderer_change_runs_the_fleet_renderer_job_and_not_the_matrix ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.04s
+
+
+        PASS [   0.063s] (49/51) fcvm::test_ci_workflow_coverage path_classification_holds_on_both_sides_of_the_bench_arm
+  stdout ───
+
+    running 1 test
+    test path_classification_holds_on_both_sides_of_the_bench_arm ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.06s
+
+
+        PASS [   2.053s] (50/51) fcvm::test_ci_workflow_coverage ci_apt_get_retries_a_held_lock_and_nothing_else
+  stdout ───
+
+    running 1 test
+    test ci_apt_get_retries_a_held_lock_and_nothing_else ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 2.05s
+
+
+        PASS [   4.961s] (51/51) fcvm::test_ci_workflow_coverage disk_io_record_is_this_jobs_and_complete
+  stdout ───
+
+    running 1 test
+    test disk_io_record_is_this_jobs_and_complete ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 4.96s
+
+
+────────────
+     Summary [   4.962s] 51 tests run: 51 passed, 0 skipped
+EXIT 0
