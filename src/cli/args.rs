@@ -1312,7 +1312,10 @@ pub struct SetupArgs {
     /// Firecracker with its confinement filters, the fc-agent initrd) and write them, with
     /// this fcvm, its fc-agent, the config and a MANIFEST of SHA-256 sums, to this directory
     /// as a self-contained bundle for an image that runs VMs without running setup, then
-    /// exit. No rootfs is made. runner-bundle.yml publishes what this writes.
+    /// exit. No rootfs is made. The config is copied as it was read, so a consumer points its
+    /// assets_dir at DIR/assets; pasta's and Firecracker's names carry the build's libc tag,
+    /// which MANIFEST records and the consumer's libc must match. runner-bundle.yml publishes
+    /// what this writes.
     #[arg(long, value_name = "DIR", conflicts_with = "vmm_artifacts")]
     pub runner_bundle: Option<String>,
 

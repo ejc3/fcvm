@@ -318,7 +318,7 @@ CONTAINER_RUN := $(CONTAINER_RUN_BASE) --ulimit nproc=65536:65536 --pids-limit=6
 	_test-unit _test-agent-unit _test-fast _test-all _test-root _setup-fcvm _bench \
 	container-build container-test container-test-unit container-test-fast container-test-all container-test-fc-mock \
 	container-setup-fcvm container-shell container-clean container-bench \
-	cargo-target-link build-host-tools setup-btrfs setup-default release-default-kernel setup-fcvm setup-gpu setup-phone phone-emulator phone-system-image phone-test phone-app-test gpu-residue-test gpu-routed-test setup-cloud-hypervisor setup-passt setup-pjdfstest setup-hugepages bench bench-vm bench-hugepages bench-hugepages-test \
+	cargo-target-link build-host-tools setup-btrfs setup-default release-default-kernel setup-fcvm setup-gpu runner-bundle setup-phone phone-emulator phone-system-image phone-test phone-app-test gpu-residue-test gpu-routed-test setup-cloud-hypervisor setup-passt setup-pjdfstest setup-hugepages bench bench-vm bench-hugepages bench-hugepages-test \
 	bench-container-import bench-sni-front bench-computesdk bench-gpu-restore test-gpu-restore test-computesdk bench-chromium analyze-chromium-request analyze-chromium-campaign bench-clone-latency test-chromium-request \
 	bench-start-rate-prep bench-start-rate-run bench-start-rate-churn bench-start-rate-teardown test-start-rate \
 	bench-start-pieces-build bench-start-pieces test-start-pieces \
@@ -370,6 +370,7 @@ help:
 	@echo "  setup-btrfs        Create btrfs loopback at /mnt/fcvm-btrfs"
 	@echo "  setup-fcvm         Download kernel and create rootfs"
 	@echo "  setup-gpu          Build the gpu profile kernel and NVIDIA driver image"
+	@echo "  runner-bundle      fcvm, fc-agent and the default profile's runtime assets in RUNNER_BUNDLE_DIR"
 	@echo "  setup-phone        Build the phone profile (gpu + KVM) kernel, Firecracker and driver image"
 	@echo "  phone-emulator     Build the Android Emulator from source for the phone (about 25 min once)"
 	@echo "  phone-system-image Build the phone's Android system image and tools from AOSP source (x86_64 host)"
@@ -1110,6 +1111,16 @@ setup-fcvm: setup-default
 	./target/release/fcvm setup --kernel-profile nested --build-kernels --config "$(CURDIR)/rootfs-config.toml"
 	@echo "==> Running fcvm setup --kernel-profile btrfs..."
 	./target/release/fcvm setup --kernel-profile btrfs --build-kernels --config "$(CURDIR)/rootfs-config.toml"
+
+# The bundle runner-bundle.yml publishes (scripts/runner-bundle.sh): fcvm, fc-agent, the config
+# and the default profile's kernel, pasta, Firecracker and fc-agent initrd, with a MANIFEST, in
+# RUNNER_BUNDLE_DIR, which must be absent or empty. No rootfs and no btrfs: the store is wherever
+# RUNNER_BUNDLE_CONFIG's assets_dir points.
+RUNNER_BUNDLE_CONFIG ?= $(CURDIR)/rootfs-config.toml
+runner-bundle: private SHELL := $(TARGET_LEASE_SHELL)
+runner-bundle: build
+	@test -n "$(RUNNER_BUNDLE_DIR)" || { echo "runner-bundle needs RUNNER_BUNDLE_DIR" >&2; exit 2; }
+	./target/release/fcvm setup --runner-bundle "$(RUNNER_BUNDLE_DIR)" --config "$(RUNNER_BUNDLE_CONFIG)"
 
 # GPU passthrough guest: the gpu profile's kernel, its Firecracker build, and
 # the NVIDIA driver image built against that kernel (src/setup/nvidia.rs). Not

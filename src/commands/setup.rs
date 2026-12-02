@@ -401,10 +401,8 @@ async fn write_runner_bundle(
     crate::setup::ensure_libseccomp(config.libseccomp.as_ref())
         .await
         .context("setting up libseccomp")?;
-    if config.firecracker.is_some() {
-        let profile = get_kernel_profile("default")?
-            .ok_or_else(|| anyhow::anyhow!("default kernel profile not found in config"))?;
-        if let Some(path) = crate::setup::ensure_profile_firecracker(&profile, "default")
+    if let Some(profile) = bundled_firecracker_profile(config) {
+        if let Some(path) = crate::setup::ensure_profile_firecracker(profile, "default")
             .await
             .context("setting up default firecracker")?
         {
@@ -432,12 +430,27 @@ async fn write_runner_bundle(
     Ok(())
 }
 
-/// Copy `assets` (files under `assets_dir`) to `out/assets/` at the same relative paths, with
-/// each one's siblings named `<file>.<suffix>` (Firecracker's confinement filters) except the
-/// store's `.lock` files, and
-/// `extras` to `out/<name>`, then write `out/MANIFEST`: `fcvm <version>` and one
-/// `<sha256>  ./<path>` line per file, sorted by path. `out` must be absent or empty, so a
-/// bundle never mixes two builds. Returns the number of files copied.
+/// The default profile, when it builds a Firecracker the bundle must carry: its repo may come
+/// from the global `[firecracker]` section (copied into the profile at load) or from the profile
+/// itself, so the profile decides, not the global section.
+fn bundled_firecracker_profile(
+    config: &crate::setup::rootfs::Plan,
+) -> Option<&crate::setup::rootfs::KernelProfile> {
+    config
+        .kernel_profiles
+        .get("default")
+        .and_then(|by_arch| by_arch.get(crate::setup::rootfs::config_arch()))
+        .filter(|_| config.firecracker.is_some())
+}
+
+/// Copy `assets` (files under `assets_dir`) to `assets/` at the same relative paths, with each
+/// one's siblings named `<file>.<suffix>` (Firecracker's confinement filters) except the store's
+/// `.lock` files, and `extras` to `<name>`, then write `MANIFEST`: `fcvm <version>`,
+/// `libc <tag>` (the libc tag pasta's and Firecracker's names carry, which a consumer's libc must
+/// match for fcvm to resolve them) and one `<sha256>  ./<path>` line per file, sorted by path.
+/// Everything is written into a private directory beside `out`, which is then renamed to `out`.
+/// The rename fails when `out` is not empty, so two runs never mix files in one bundle and a
+/// failed run leaves nothing at `out`. Returns the number of files copied.
 fn stage_runner_bundle(
     assets_dir: &std::path::Path,
     assets: &[std::path::PathBuf],
@@ -453,6 +466,7 @@ fn stage_runner_bundle(
     {
         anyhow::bail!("{} is not empty", out.display());
     }
+    let root = out.to_path_buf();
     let mut copied: Vec<PathBuf> = Vec::new();
     let mut copy = |from: &Path, rel: PathBuf| -> Result<()> {
         let to = out.join(&rel);
@@ -495,13 +509,17 @@ fn stage_runner_bundle(
         copy(from, PathBuf::from(name))?;
     }
     copied.sort();
-    let mut manifest = format!("fcvm {}\n", env!("CARGO_PKG_VERSION"));
+    let mut manifest = format!(
+        "fcvm {}\nlibc {}\n",
+        env!("CARGO_PKG_VERSION"),
+        crate::setup::kernel::libc_version_tag()
+    );
     for rel in &copied {
-        let sha = crate::commands::snapshot_export::sha256_hex(&out.join(rel))?;
+        let sha = crate::commands::snapshot_export::sha256_hex(&root.join(rel))?;
         manifest.push_str(&format!("{sha}  ./{}\n", rel.display()));
     }
-    std::fs::write(out.join("MANIFEST"), manifest)
-        .with_context(|| format!("writing {}", out.join("MANIFEST").display()))?;
+    std::fs::write(root.join("MANIFEST"), manifest)
+        .with_context(|| format!("writing {}", root.join("MANIFEST").display()))?;
     Ok(copied.len())
 }
 
@@ -567,7 +585,11 @@ mod runner_bundle_tests {
         let lines: Vec<&str> = manifest.lines().collect();
         assert_eq!(lines[0], format!("fcvm {}", env!("CARGO_PKG_VERSION")));
         assert_eq!(
-            &lines[1..],
+            lines[1],
+            format!("libc {}", crate::setup::kernel::libc_version_tag())
+        );
+        assert_eq!(
+            &lines[2..],
             &[
                 format!(
                     "{}  ./assets/firecracker/firecracker-default-abc.bin",
@@ -599,8 +621,81 @@ mod runner_bundle_tests {
         let full = tmp.path().join("full");
         fs::create_dir_all(&full).unwrap();
         fs::write(full.join("left-over"), b"").unwrap();
-        let err = stage_runner_bundle(&store, &[], &[], &full).unwrap_err();
+        let exe = tmp.path().join("fcvm-bin");
+        fs::write(&exe, b"fcvm").unwrap();
+        let err = stage_runner_bundle(&store, &[], &[("fcvm", exe.as_path())], &full).unwrap_err();
         assert!(format!("{err:#}").contains("is not empty"), "{err:#}");
+        // The bundle that lost the claim leaves `full` as it was and no staging directory.
+        let names: Vec<String> = fs::read_dir(&full)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, ["left-over"]);
+        let staged: Vec<String> = fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.starts_with(".runner-bundle-"))
+            .collect();
+        assert!(staged.is_empty(), "staging left behind: {staged:?}");
+    }
+
+    #[test]
+    fn an_empty_output_directory_takes_the_bundle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        fs::create_dir_all(&store).unwrap();
+        let exe = tmp.path().join("fcvm-bin");
+        fs::write(&exe, b"fcvm").unwrap();
+        let out = tmp.path().join("out");
+        fs::create_dir_all(&out).unwrap();
+        assert_eq!(
+            stage_runner_bundle(&store, &[], &[("fcvm", exe.as_path())], &out).unwrap(),
+            1
+        );
+        assert_eq!(fs::read(out.join("fcvm")).unwrap(), b"fcvm");
+    }
+
+    fn set_default_firecracker_repo(plan: &mut crate::setup::rootfs::Plan, repo: Option<&str>) {
+        plan.kernel_profiles
+            .get_mut("default")
+            .and_then(|by_arch| by_arch.get_mut(crate::setup::rootfs::config_arch()))
+            .expect("the default profile for this architecture")
+            .firecracker_repo = repo.map(str::to_string);
+    }
+
+    #[test]
+    fn a_firecracker_set_only_on_the_default_profile_is_bundled() {
+        let mut plan: crate::setup::rootfs::Plan =
+            toml::from_str(include_str!("../../rootfs-config.toml")).unwrap();
+        plan.firecracker = None;
+        set_default_firecracker_repo(&mut plan, None);
+        assert!(super::bundled_firecracker_profile(&plan).is_none());
+        set_default_firecracker_repo(&mut plan, Some("https://github.com/example/firecracker"));
+        assert!(super::bundled_firecracker_profile(&plan).is_some());
+    }
+
+    #[test]
+    fn the_bundle_is_claimed_by_one_rename_of_a_private_staging_directory() {
+        // Two runs into one directory must not interleave their files. A check that the
+        // directory is empty followed by copies into it cannot hold that: both runs pass the
+        // check. Each run stages privately and claims the directory with one rename.
+        let source = include_str!("setup.rs");
+        let start = source
+            .find("\nfn stage_runner_bundle(")
+            .expect("stage_runner_bundle");
+        let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
+        assert!(
+            body.contains(".tempdir_in(&parent)"),
+            "no private staging directory"
+        );
+        assert!(
+            body.contains("std::fs::rename(&root, out)"),
+            "no claim by rename"
+        );
+        assert!(
+            !body.contains("out.join(&rel)"),
+            "files are copied into out directly"
+        );
     }
 }
 
