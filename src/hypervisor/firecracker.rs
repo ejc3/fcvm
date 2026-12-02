@@ -29,6 +29,8 @@ pub struct FirecrackerBackend {
     vsock_path: Option<PathBuf>,
     /// Firecracker was spawned with its PCI transport on (`--enable-pci`).
     pci_transport: bool,
+    /// Where the spawned binary serves a drive's queue, read from its version at spawn.
+    drive_queue: api::DriveQueue,
 }
 
 impl FirecrackerBackend {
@@ -43,6 +45,7 @@ impl FirecrackerBackend {
             vm: VmManager::new(vm_id, socket_path, log_path, decision),
             vsock_path: None,
             pci_transport: false,
+            drive_queue: api::DriveQueue::VmmThread,
         }
     }
 
@@ -54,6 +57,7 @@ impl FirecrackerBackend {
             vm,
             vsock_path: None,
             pci_transport: false,
+            drive_queue: api::DriveQueue::VmmThread,
         }
     }
 
@@ -111,6 +115,7 @@ impl Hypervisor for FirecrackerBackend {
             self.vm.set_tap_owner(spec.tap_owner.clone());
         }
         self.pci_transport = crate::gpu::pci_transport_enabled(spec.extra_args.as_deref());
+        self.drive_queue = crate::commands::common::firecracker_drive_queue(&spec.binary);
         self.vm
             .start(&spec.binary, None, spec.extra_args.as_deref())
             .await
@@ -152,7 +157,13 @@ impl Hypervisor for FirecrackerBackend {
     ) -> Result<()> {
         let client = self.vm.client()?;
         config
-            .apply(client, runtime_boot_args, track_dirty, self.pci_transport)
+            .apply(
+                client,
+                runtime_boot_args,
+                track_dirty,
+                self.pci_transport,
+                self.drive_queue,
+            )
             .await
     }
 
@@ -161,14 +172,13 @@ impl Hypervisor for FirecrackerBackend {
             .client()?
             .add_drive(
                 &drive.drive_id,
-                api::Drive {
-                    drive_id: drive.drive_id.clone(),
-                    path_on_host: drive.path_on_host.display().to_string(),
-                    is_root_device: drive.is_root_device,
-                    is_read_only: drive.is_read_only,
-                    partuuid: None,
-                    rate_limiter: None,
-                },
+                api::Drive::new(
+                    drive.drive_id.clone(),
+                    drive.path_on_host.display().to_string(),
+                    drive.is_root_device,
+                    drive.is_read_only,
+                    self.drive_queue,
+                ),
             )
             .await
     }

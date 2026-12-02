@@ -200,7 +200,7 @@ const SECCOMP_POLICY: &str = include_str!("../resources/seccomp/firecracker-conf
 /// from (resources/seccomp/confined-changes.json); `[firecracker] commit` in
 /// rootfs-config.toml must be this commit. A VMM built from another commit is not confined:
 /// its syscalls were never checked against the policy.
-pub const CONFINED_FIRECRACKER_COMMIT: &str = "df341d66cfef596c957d4ebd0865d6f39b787784";
+pub const CONFINED_FIRECRACKER_COMMIT: &str = "33869d7ae194af219948aaedfe914b914ee97f38";
 
 /// The environment a confined VMM starts with, on top of fcvm's own.
 ///
@@ -1518,12 +1518,13 @@ mod tests {
 
     /// The thread categories the confined policy was audited for: the ones the pinned
     /// Firecracker installs a filter for, each on the threads of that kind. `blk_worker` is
-    /// listed without an audit, because no VM fcvm starts has such a thread: Firecracker runs
-    /// a drive on worker threads only when the drive sets a queue count
-    /// (`no_drive_asks_for_worker_threads`), and the policy takes from the VMM thread what it
-    /// would need to start one for a drive attached later (confined-changes.json,
-    /// `every_drive_is_attached_before_the_guest_boots`). A drive that asks for worker
-    /// threads needs the audit first.
+    /// the category of a drive's worker thread, which every drive of a VM on a build that
+    /// says `block-queues` has (`every_drive_config_comes_from_the_one_constructor`). A
+    /// confined VM writes out and flushes through that thread under the policy in
+    /// `test_confine_a_drive_writes_on_its_worker_thread` (tests/test_confine.rs). The
+    /// policy takes from the VMM thread what it would need to start a worker for a drive
+    /// attached later (confined-changes.json,
+    /// `every_drive_is_attached_before_the_guest_boots`).
     const AUDITED_THREAD_CLASSES: [&str; 4] = ["api", "blk_worker", "vcpu", "vmm"];
 
     /// The thread categories of a filter file, sorted.
@@ -1533,15 +1534,20 @@ mod tests {
         classes
     }
 
-    /// No drive fcvm configures sets a queue count (the field this test looks for, spelled so
-    /// that its own text does not hold it). Firecracker runs a drive that sets one on
-    /// worker threads (its `blk_worker` category) and every other drive on the VMM thread, so
-    /// no VM of fcvm's has a thread of that category, and the confined policy for it has
-    /// never run. A drive that starts to ask for worker threads fails here first.
+    /// Every drive config comes from `api::Drive::new`, which takes the queue's place from
+    /// the binary the drive is attached to: a build whose version says `block-queues` is sent
+    /// a queue count of one, so its drive is served by a worker thread (Firecracker's
+    /// `blk_worker` category), and any other build is sent none. A config built elsewhere
+    /// could leave the count out, and its drive would be served by the VMM thread, where a
+    /// guest's write-out holds up vsock and the network; a count set elsewhere could reach a
+    /// build that refuses the field. Either fails here: the two fields every such config
+    /// names (spelled so this test's own text holds neither) are named in the file that
+    /// holds the constructor and in no other.
     #[test]
-    fn no_drive_asks_for_worker_threads() {
-        let field = concat!("num", "_queues");
+    fn every_drive_config_comes_from_the_one_constructor() {
+        let fields = [concat!("num", "_queues"), concat!("part", "uuid")];
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let home = src.join("firecracker/api.rs");
         let mut read = 0;
         let mut stack = vec![src];
         while let Some(dir) = stack.pop() {
@@ -1552,12 +1558,15 @@ mod tests {
                 } else if path.extension().is_some_and(|ext| ext == "rs") {
                     read += 1;
                     let text = std::fs::read_to_string(&path).unwrap();
-                    assert!(
-                        !text.contains(field),
-                        "{} names {field}: a drive with it runs on Firecracker worker threads, \
-                         whose seccomp category the confined policy was never audited for",
-                        path.display()
-                    );
+                    for field in fields {
+                        assert_eq!(
+                            text.contains(field),
+                            path == home,
+                            "{} and {field}: a drive config is built in firecracker/api.rs \
+                             and nowhere else",
+                            path.display()
+                        );
+                    }
                 }
             }
         }
@@ -1927,10 +1936,12 @@ mod tests {
             ("vcpu", "KVM_GET_XSAVE2"),
             ("vcpu", "KVM_GET_MSRS"),
             ("vcpu", "KVM_GET_CPUID2"),
+            ("vcpu", "KVM_GET_NESTED_STATE"),
         ];
         const AARCH64_ONLY_IOCTLS: &[(&str, &str)] = &[
             ("vmm", "KVM_SET_DEVICE_ATTR"),
             ("vmm", "KVM_GET_DEVICE_ATTR"),
+            ("vmm", "KVM_ARM_SET_COUNTER_OFFSET"),
             ("vcpu", "KVM_GET_ONE_REG"),
             ("vcpu", "KVM_GET_REG_LIST"),
         ];

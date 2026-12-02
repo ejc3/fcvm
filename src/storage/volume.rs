@@ -31,15 +31,18 @@ impl VolumeMount {
     }
 
     /// Convert to Firecracker drive configuration
-    pub fn to_drive_config(&self, drive_id: String) -> crate::firecracker::api::Drive {
-        crate::firecracker::api::Drive {
-            drive_id: drive_id.clone(),
-            path_on_host: self.host_path.display().to_string(),
-            is_root_device: false,
-            is_read_only: self.read_only,
-            partuuid: None,
-            rate_limiter: None,
-        }
+    pub fn to_drive_config(
+        &self,
+        drive_id: String,
+        queue: crate::firecracker::api::DriveQueue,
+    ) -> crate::firecracker::api::Drive {
+        crate::firecracker::api::Drive::new(
+            drive_id,
+            self.host_path.display().to_string(),
+            false,
+            self.read_only,
+            queue,
+        )
     }
 }
 

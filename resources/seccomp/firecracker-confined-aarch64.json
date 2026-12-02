@@ -491,6 +491,23 @@
                 "syscall": "ioctl"
             },
             {
+                "comment": "The type of a drive's backing file's filesystem when it is opened: a file on FUSE or NFS keeps the host's readahead",
+                "syscall": "fstatfs"
+            },
+            {
+                "args": [
+                    {
+                        "comment": "advice, the fourth argument of fadvise64(fd, offset, len, advice) on aarch64: POSIX_FADV_RANDOM",
+                        "index": 3,
+                        "op": "eq",
+                        "type": "dword",
+                        "val": 1
+                    }
+                ],
+                "comment": "POSIX_FADV_RANDOM on a drive's backing file when it is opened, so the host reads only what the guest asked for",
+                "syscall": "fadvise64"
+            },
+            {
                 "comment": "Used to open the replacement backing file during drive patch and rescan",
                 "syscall": "openat"
             },
@@ -1182,6 +1199,10 @@
                 "syscall": "mbind"
             },
             {
+                "comment": "The type of a drive's backing file's filesystem when it is opened: a file on FUSE or NFS keeps the host's readahead",
+                "syscall": "fstatfs"
+            },
+            {
                 "args": [
                     {
                         "comment": "advice, the fourth argument of fadvise64(fd, offset, len, advice) on aarch64: POSIX_FADV_RANDOM",
@@ -1228,6 +1249,19 @@
                 ],
                 "comment": "Used by discard_range for the VirtIO balloon and memory (virtio-mem) devices",
                 "syscall": "mmap"
+            },
+            {
+                "args": [
+                    {
+                        "comment": "KVM_ARM_SET_COUNTER_OFFSET",
+                        "index": 1,
+                        "op": "eq",
+                        "type": "dword",
+                        "val": 1074835125
+                    }
+                ],
+                "comment": "KVM_ARM_SET_COUNTER_OFFSET, used to keep the guest counter coherent across pause/resume",
+                "syscall": "ioctl"
             },
             {
                 "args": [

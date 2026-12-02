@@ -3102,14 +3102,13 @@ async fn boot_vm_for_setup(
     client
         .add_drive(
             "rootfs",
-            crate::firecracker::api::Drive {
-                drive_id: "rootfs".to_string(),
-                path_on_host: disk_path.display().to_string(),
-                is_root_device: true,
-                is_read_only: false,
-                partuuid: None,
-                rate_limiter: None,
-            },
+            crate::firecracker::api::Drive::new(
+                "rootfs".to_string(),
+                disk_path.display().to_string(),
+                true,
+                false,
+                crate::commands::common::firecracker_drive_queue(&firecracker_bin),
+            ),
         )
         .await?;
 
@@ -4030,13 +4029,11 @@ branch = "agent/nv2"
     /// x86_64 profile builds. KVM holds a spinlock kick that is pending for a runnable vCPU
     /// in a flag no ioctl reads, so a snapshot does not hold it, and a clone restored
     /// without the kick can halt a vCPU with interrupts off for good (#2131).
-    const RESTORE_KICK_COMMITS: [&str; 3] = [
-        // [firecracker]: the default, btrfs and mountinfo profiles.
-        "df341d66cfef596c957d4ebd0865d6f39b787784",
+    const RESTORE_KICK_COMMITS: [&str; 2] = [
+        // [firecracker]: the default, btrfs, mountinfo and nested profiles.
+        "33869d7ae194af219948aaedfe914b914ee97f38",
         // gpu.amd64 and phone.amd64.
         "6ab54b9fe17f81cbfe6e127807c37870313ee3a5",
-        // nested.amd64.
-        "af888e7aec38fe4727fd75878aaed017a3113028",
     ];
 
     /// The fork commits whose arm64 snapshot load writes the complement of the saved bits to
@@ -4044,15 +4041,13 @@ branch = "agent/nv2"
     /// for each branch an arm64 profile builds. A load that writes the saved bits themselves
     /// leaves every interrupt enabled that the new VM starts with and the guest had
     /// disabled: all sixteen SGIs of each vCPU (#2172).
-    const RESTORE_CLEARS_GIC_STATE_COMMITS: [&str; 3] = [
-        // [firecracker]: the default and btrfs profiles. The chain on upstream main carries the
-        // fix as its own commit (9e4961dad, firecracker#6486), not as a descendant of the
-        // v1.17.0-based branches' commit.
-        "df341d66cfef596c957d4ebd0865d6f39b787784",
+    const RESTORE_CLEARS_GIC_STATE_COMMITS: [&str; 2] = [
+        // [firecracker]: the default, btrfs and nested profiles. The chain on upstream main
+        // carries the fix as its own commit (9e4961dad, firecracker#6486), not as a descendant
+        // of the v1.17.0-based branches' commit.
+        "33869d7ae194af219948aaedfe914b914ee97f38",
         // gpu.arm64.
         "51247b891bceddcdd06169f61d5a64b33f5e0ba5",
-        // nested.arm64: one commit on 8750b5219068, which carries the fix.
-        "790258178c9702f3eb7efe876f683a5f236103a1",
     ];
 
     /// A pin that moves to a commit without that fix brings #2172 back, and only a test that

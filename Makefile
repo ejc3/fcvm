@@ -832,7 +832,7 @@ test-all: show-notes check-disk setup-fcvm _test-all
 CONFINE_TEST_FILTER ?= -E 'test(/^test_confine_/) | test(=the_compiled_filter_traps_a_syscall_the_policy_does_not_list) | test(=firecracker::vm::tests::a_trapped_syscall_stops_the_vmm_and_is_reported) | test(=test_sanity_rootless) | test(=test_large_boot_plan_rootless) | test(=test_first_firecracker_log_line_from_the_api_thread_rootless) | test(=test_exec_rootless) | (test(/^test_pmem_/) & !test(/sudo/)) | test(/^test_fuse_snapshot_matrix_/) | test(/snapshot_clone/) | test(=test_clone_while_baseline_running_rootless)'
 # How many tests that filter matches. A filter that matches fewer fails the gate; raise it
 # with the filter.
-CONFINE_TEST_MIN ?= 37
+CONFINE_TEST_MIN ?= 38
 # The tests in the filter that start no VMM through the test helpers: one loads the compiled
 # filter in a child process, one runs a Firecracker that serves no guest, and one starts a
 # VMM that fcvm has to kill.

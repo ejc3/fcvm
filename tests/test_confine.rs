@@ -171,6 +171,158 @@ async fn test_confine_rootless_vm() -> Result<()> {
     result
 }
 
+/// The bytes each thread of `pid` has written (`wchar` of its `io`), by thread id, with the
+/// thread's name.
+fn thread_write_chars(pid: u32) -> Result<Vec<(u32, String, u64)>> {
+    let mut threads = Vec::new();
+    for task in std::fs::read_dir(format!("/proc/{pid}/task"))? {
+        let task = task?.path();
+        let tid: u32 = task
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.parse().ok())
+            .with_context(|| format!("a task of {pid} without a thread id: {task:?}"))?;
+        let name = std::fs::read_to_string(task.join("comm"))?
+            .trim_end()
+            .to_string();
+        let io = std::fs::read_to_string(task.join("io")).with_context(|| {
+            format!("reading the io counters of thread {tid} ({name}) of {pid}")
+        })?;
+        let wchar = io
+            .lines()
+            .find_map(|line| line.strip_prefix("wchar:"))
+            .and_then(|value| value.trim().parse().ok())
+            .with_context(|| format!("no wchar in the io counters of thread {tid} of {pid}"))?;
+        threads.push((tid, name, wchar));
+    }
+    Ok(threads)
+}
+
+/// A VM's root drive is served by a worker thread of its own, not by Firecracker's VMM
+/// thread, which also serves vsock and the network: the guest writes 256 MiB to its disk and
+/// flushes it, and the bytes are written by the thread `fc_q0_rootfs` while the VMM thread
+/// writes next to nothing. With the queue on the VMM thread, that thread is the one in
+/// `write` for the whole write-out, and nothing else of the VM is served meanwhile.
+///
+/// `confine` runs the same under the confined policy, whose `blk_worker` category is the
+/// worker's filter: the write-out and the flush go through it, every thread stays under a
+/// filter, and the VM answers afterwards.
+async fn a_drive_writes_on_its_worker_thread(confine: bool) -> Result<()> {
+    if confine {
+        if let Some(refusal) = host_refusal() {
+            // `test_confine_rootless_vm` asserts the refusal itself.
+            println!("this host cannot confine ({refusal}): nothing to run here");
+            return Ok(());
+        }
+    }
+    // The pinned Firecracker says it takes a queue count: without that, fcvm asks for no
+    // worker and this test would have nothing to look at.
+    let firecracker = default_firecracker().await?;
+    let version = std::process::Command::new(&firecracker)
+        .arg("--version")
+        .output()
+        .with_context(|| format!("running {} --version", firecracker.display()))?;
+    let version = String::from_utf8_lossy(&version.stdout).into_owned();
+    anyhow::ensure!(
+        version.contains("block-queues"),
+        "the default profile's Firecracker does not say block-queues in its version, so its \
+         drives stay on the VMM thread: {version}"
+    );
+
+    let (vm_name, _, _, _) = common::unique_names(if confine { "confine-queue" } else { "queue" });
+    let mut args = vec!["podman", "run", "--name", &vm_name, "--network", "rootless"];
+    if confine {
+        args.push("--confine");
+    }
+    args.push(common::TEST_IMAGE);
+    let (mut child, fcvm_pid) = common::spawn_fcvm(&args)
+        .await
+        .context("spawning fcvm podman run")?;
+    let result = async {
+        common::poll_health_by_pid(fcvm_pid, 300).await?;
+        let firecrackers = common::firecracker_children(fcvm_pid);
+        anyhow::ensure!(
+            firecrackers.len() == 1,
+            "firecracker children of {fcvm_pid}: {firecrackers:?}"
+        );
+        let vmm = firecrackers[0];
+        let before = thread_write_chars(vmm)?;
+        let out = common::exec_in_vm(
+            fcvm_pid,
+            &[
+                "/bin/sh",
+                "-c",
+                "/usr/bin/dd if=/dev/zero of=/var/tmp/fcvm-write-out bs=1M count=256 conv=fsync \
+                 2>&1 && /bin/rm /var/tmp/fcvm-write-out && echo write-out-done",
+            ],
+        )
+        .await?;
+        anyhow::ensure!(out.contains("write-out-done"), "the write-out: {out}");
+        let after = thread_write_chars(vmm)?;
+        println!("firecracker threads' written bytes before: {before:?}, after: {after:?}");
+        let written = |tid: u32| -> Result<u64> {
+            let was = before
+                .iter()
+                .find(|(t, _, _)| *t == tid)
+                .map(|(_, _, wchar)| *wchar)
+                .with_context(|| format!("thread {tid} appeared after the VM was healthy"))?;
+            let is = after
+                .iter()
+                .find(|(t, _, _)| *t == tid)
+                .map(|(_, _, wchar)| *wchar)
+                .with_context(|| format!("thread {tid} is gone"))?;
+            Ok(is - was)
+        };
+        let worker = after
+            .iter()
+            .find(|(_, name, _)| name == "fc_q0_rootfs")
+            .map(|(tid, _, _)| *tid)
+            .with_context(|| format!("no worker thread fc_q0_rootfs: {after:?}"))?;
+        const MIB: u64 = 1 << 20;
+        let (by_worker, by_vmm) = (written(worker)?, written(vmm)?);
+        anyhow::ensure!(
+            by_worker >= 256 * MIB,
+            "the guest wrote 256 MiB to its disk and the worker thread wrote {by_worker} bytes"
+        );
+        anyhow::ensure!(
+            by_vmm < 16 * MIB,
+            "the VMM thread wrote {by_vmm} bytes during the guest's write-out"
+        );
+        if confine {
+            let failures = common::vmm_confinement_failures(vmm);
+            anyhow::ensure!(failures.is_empty(), "not confined: {failures:?}");
+            for (name, values) in thread_credentials(vmm)? {
+                anyhow::ensure!(
+                    values.last().map(String::as_str) == Some("2"),
+                    "thread {name} runs under no filter: {values:?}"
+                );
+            }
+        }
+        // The VMM is the one the VM started with, and it still answers.
+        anyhow::ensure!(
+            common::firecracker_children(fcvm_pid) == vec![vmm],
+            "the VMM changed during the write-out"
+        );
+        let out = common::exec_in_container(fcvm_pid, &["echo", "still-ok"]).await?;
+        anyhow::ensure!(out.contains("still-ok"), "exec after the write-out: {out}");
+        Ok(())
+    }
+    .await;
+    common::kill_process(fcvm_pid).await;
+    let _ = child.wait().await;
+    result
+}
+
+#[tokio::test]
+async fn test_a_drive_writes_on_its_worker_thread() -> Result<()> {
+    a_drive_writes_on_its_worker_thread(false).await
+}
+
+#[tokio::test]
+async fn test_confine_a_drive_writes_on_its_worker_thread() -> Result<()> {
+    a_drive_writes_on_its_worker_thread(true).await
+}
+
 /// On a host that cannot confine, a start that must be confined fails closed, before
 /// anything is created, naming what is missing.
 async fn assert_a_confined_start_is_refused(vm_name: &str, expected: &str) -> Result<()> {
