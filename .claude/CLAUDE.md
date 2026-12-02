@@ -453,6 +453,12 @@ in the image:
   pauses no VMM and closes no gate.
   `test_lifecycle_interleave_killed_disk_only_create_thaws_its_source` SIGKILLs one held
   frozen at `snapshot.disk_only.frozen`.
+  The freeze exec can still be running in the guest when the guard's thaw lands, which
+  would leave the guest frozen: both scripts share a per-create cancel mark in guest tmpfs
+  (`/run/fcvm/freeze-cancel.<token>`, passed as `--freeze-token`). The thaw writes the mark
+  first, then unfreezes; the freeze script checks it before freezing and after its last
+  freeze, and unfreezes itself if it is there
+  (`a_thaw_that_runs_during_the_freeze_leaves_the_guest_thawed`, #2323).
 - **A `--gpu-warm` create is guarded across its park, detach and attach.** One guard is
   spawned before `fc-agent --gpu-park` and lent to `create_snapshot_core`, which reports its
   own reopen as `REOPENED` and leaves the stand-down (`DONE`) to the warm path, after its
@@ -463,9 +469,14 @@ in the image:
   A create that stops without `DONE` has the guard resume and reopen as above, then attach
   each device still marked detached (indexes into the VM state's `gpus`,
   `DevicePassthrough::for_gpus`) and unpark only if every attach succeeded
-  (`gpu::recover_gpus`, which `warm_gpu_snapshot` runs too). A create killed during the
-  park exec itself is not covered (nothing was reported yet), nor one killed with `--stop`,
-  which gets no guard because its source stays paused. The guard's order is tested over a
+  (`gpu::recover_gpus`, which `warm_gpu_snapshot` runs too). The create sends `GPU_PARKING`
+  before the park exec. The exec's process group is SIGKILLed with the create
+  (`kill_on_disconnect`), so the park runs no undo of its own and has written no record
+  (`Parked` is written last); it therefore journals each step it is about to take to
+  `/run/fcvm-gpu/parking.json` and holds `/run/fcvm-gpu/park.lock`. `--gpu-unpark` waits for
+  that lock, then unparks from the record if there is one, else undoes the journal, else
+  refuses as before. A create killed with `--stop` is not guarded, by design: its source
+  stays paused. The guard's order is tested over a
   fake VMM and guest (`a_killed_warm_create_has_its_gpus_attached_and_unparked_after_the_resume`);
   a SIGKILL of a real warm create needs a GPU host and has not been run.
 - Not covered: a stray one-shot on a clone before its restore is dispatched, which only the

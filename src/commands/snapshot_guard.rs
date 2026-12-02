@@ -72,6 +72,11 @@ const DONE: u8 = b'D';
 /// Create to guard: the create's own reopen of the guest and VMM has run (a lent guard's
 /// core sends this instead of [`DONE`], because the GPUs are still out).
 const REOPENED: u8 = b'O';
+/// Create to guard: `fc-agent --gpu-park` is about to run in the guest. Sent before the
+/// exec, because a create killed while it runs leaves a guest that may be half parked or
+/// parked, and the guest's `--gpu-unpark` undoes either (it waits for the dying park, then
+/// undoes the park's journal or its record).
+pub(crate) const GPU_PARKING: u8 = b'g';
 /// Create to guard: `fc-agent --gpu-park` has succeeded in the guest.
 pub(crate) const GPU_PARKED: u8 = b'G';
 /// Create to guard: `fc-agent --gpu-unpark` has succeeded in the guest.
@@ -156,7 +161,7 @@ impl Progress {
             PAUSE if !self.done => self.phase = self.phase.max(Phase::Paused),
             FREEZE if !self.done => self.phase = self.phase.max(Phase::Frozen),
             REOPENED if !self.done => self.phase = self.phase.max(Phase::Reopened),
-            GPU_PARKED if !self.done => self.gpu.parked = true,
+            GPU_PARKING | GPU_PARKED if !self.done => self.gpu.parked = true,
             GPU_UNPARKED if !self.done => self.gpu.parked = false,
             b if b & 0xC0 == GPU_DETACHING && !self.done => {
                 self.gpu.detached |= 1 << (b & 0x3F);
@@ -164,7 +169,7 @@ impl Progress {
             b if b & 0xC0 == GPU_ATTACHED && !self.done => {
                 self.gpu.detached &= !(1 << (b & 0x3F));
             }
-            PREPARE | PAUSE | FREEZE | REOPENED | GPU_PARKED | GPU_UNPARKED => {}
+            PREPARE | PAUSE | FREEZE | REOPENED | GPU_PARKING | GPU_PARKED | GPU_UNPARKED => {}
             b if b & 0x80 != 0 => {}
             other => warn!(
                 byte = other,
@@ -1125,6 +1130,15 @@ mod tests {
         source.log
     }
 
+    /// RED WITHOUT GPU_PARKING: a create killed while `--gpu-park` runs in the guest has told
+    /// the guard nothing else, and the guest may be parked or half parked, so the guard
+    /// unparks it (the guest's unpark undoes whichever it finds).
+    #[test]
+    fn a_warm_create_killed_during_the_park_exec_unparks_the_guest() {
+        assert_eq!(undo_of(&[GPU_PARKING], vec![]), ["unpark"]);
+        assert_eq!(undo_of(&[GPU_PARKING, DONE], vec![]), ["stood down"]);
+    }
+
     /// RED WITH THE GUARD UNDOING NOTHING OF THE GPU STEPS: a create killed while the VMM is
     /// paused with both GPUs detached has them attached again after the VMM resume and the
     /// guest reopen, and the guest unparked after the last attach.
@@ -1241,6 +1255,21 @@ mod tests {
             Some(Err(anyhow::anyhow!("no state"))),
         ));
         assert!(source.log.is_empty(), "{:?}", source.log);
+    }
+
+    /// The park tells the guard "parking" before the exec that parks, and does not start the
+    /// exec when the guard cannot be told.
+    #[test]
+    fn the_park_tells_the_guard_before_the_exec_that_parks() {
+        let source = include_str!("snapshot.rs");
+        let body = &source[source.find("async fn park(&mut self)").unwrap()..];
+        let tell = body.find("snapshot_guard::GPU_PARKING").unwrap();
+        let exec = body.find("\"--gpu-park\"").unwrap();
+        assert!(tell < exec);
+        assert!(
+            body[tell..exec].contains("?;"),
+            "a failed tell must end the park"
+        );
     }
 
     /// The warm path arms the guard before it parks the GPUs, lends that guard to the

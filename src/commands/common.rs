@@ -12254,6 +12254,151 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         }
     }
 
+    /// Runs the freeze and thaw scripts of one disk-only create against a fake `fsfreeze`
+    /// that blocks the rootfs freeze until released, so each ordering is driven by events
+    /// and not by timing. The fake records a filesystem as frozen from its freeze until an
+    /// unfreeze finds it frozen.
+    struct FakeFreezeGuest {
+        dir: tempfile::TempDir,
+    }
+
+    impl FakeFreezeGuest {
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            std::fs::create_dir(dir.path().join("run")).unwrap();
+            let fsfreeze = bin.join("fsfreeze");
+            std::fs::write(
+                &fsfreeze,
+                "#!/bin/sh\n\
+                 f=\"$FAKE/frozen.$(echo \"$2\" | tr / _)\"\n\
+                 case \"$1\" in\n\
+                 --freeze) if [ \"$2\" = / ]; then echo in > \"$FAKE/entered\"; read go < \"$FAKE/go\"; fi; : > \"$f\";;\n\
+                 --unfreeze) [ -e \"$f\" ] || exit 1; rm \"$f\";;\n\
+                 esac\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&fsfreeze, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let findmnt = bin.join("findmnt");
+            std::fs::write(&findmnt, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&findmnt, std::fs::Permissions::from_mode(0o755)).unwrap();
+            for fifo in ["entered", "go"] {
+                let status = std::process::Command::new("mkfifo")
+                    .arg(dir.path().join(fifo))
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+            Self { dir }
+        }
+
+        fn mark_dir(&self) -> String {
+            self.dir.path().join("run").to_str().unwrap().to_string()
+        }
+
+        fn run(&self, command: &[String]) -> std::process::Child {
+            let path = format!(
+                "{}:{}",
+                self.dir.path().join("bin").display(),
+                std::env::var("PATH").unwrap()
+            );
+            std::process::Command::new(&command[0])
+                .args(&command[1..])
+                .env("PATH", path)
+                .env("FAKE", self.dir.path())
+                .spawn()
+                .unwrap()
+        }
+
+        fn frozen(&self) -> Vec<String> {
+            let mut frozen: Vec<String> = std::fs::read_dir(self.dir.path())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|name| name.starts_with("frozen."))
+                .collect();
+            frozen.sort();
+            frozen
+        }
+
+        /// Blocks until the freeze script is inside its rootfs freeze.
+        fn wait_until_freezing(&self) {
+            std::fs::read_to_string(self.dir.path().join("entered")).unwrap();
+        }
+
+        /// Lets the rootfs freeze in the fake return.
+        fn release_freeze(&self) {
+            std::fs::write(self.dir.path().join("go"), "go\n").unwrap();
+        }
+    }
+
+    /// A thaw that runs while the freeze exec is still inside its last freeze (the guard
+    /// thaws before fc-agent has seen the hangup and killed the exec) leaves the guest
+    /// unfrozen: the freeze notices the thaw's mark after its last freeze and undoes it.
+    /// RED WITHOUT THE MARK: the freeze lands after the thaw and `frozen._` stays.
+    #[test]
+    fn a_thaw_that_runs_during_the_freeze_leaves_the_guest_thawed() {
+        let guest = FakeFreezeGuest::new();
+        let dir = guest.mark_dir();
+        let mut freeze = guest.run(&freeze_guest_filesystems_command_in(&dir, "tok"));
+        guest.wait_until_freezing();
+        let thaw = guest
+            .run(&thaw_guest_filesystems_command_in(&dir, Some("tok")))
+            .wait()
+            .unwrap();
+        assert!(thaw.success());
+        assert!(guest.frozen().is_empty(), "nothing is frozen yet");
+        guest.release_freeze();
+        assert!(freeze.wait().unwrap().success());
+        assert_eq!(guest.frozen(), Vec::<String>::new());
+    }
+
+    /// A thaw that runs before the freeze exec has started at all cancels it: nothing is
+    /// ever frozen. A thaw that runs after a completed freeze unfreezes it. A thaw of
+    /// another create's token does not cancel this create's freeze.
+    #[test]
+    fn the_freeze_and_thaw_of_one_create_order_every_way_and_only_for_that_create() {
+        let guest = FakeFreezeGuest::new();
+        let dir = guest.mark_dir();
+        // Thaw first.
+        assert!(guest
+            .run(&thaw_guest_filesystems_command_in(&dir, Some("a")))
+            .wait()
+            .unwrap()
+            .success());
+        assert!(guest
+            .run(&freeze_guest_filesystems_command_in(&dir, "a"))
+            .wait()
+            .unwrap()
+            .success());
+        assert_eq!(guest.frozen(), Vec::<String>::new());
+        // Freeze completes, then thaw.
+        let mut freeze = guest.run(&freeze_guest_filesystems_command_in(&dir, "b"));
+        guest.wait_until_freezing();
+        guest.release_freeze();
+        assert!(freeze.wait().unwrap().success());
+        assert_eq!(guest.frozen(), ["frozen._"]);
+        assert!(guest
+            .run(&thaw_guest_filesystems_command_in(&dir, Some("b")))
+            .wait()
+            .unwrap()
+            .success());
+        assert_eq!(guest.frozen(), Vec::<String>::new());
+        // Another create's mark cancels nothing here.
+        assert!(guest
+            .run(&thaw_guest_filesystems_command_in(&dir, Some("other")))
+            .wait()
+            .unwrap()
+            .success());
+        let mut freeze = guest.run(&freeze_guest_filesystems_command_in(&dir, "c"));
+        guest.wait_until_freezing();
+        guest.release_freeze();
+        assert!(freeze.wait().unwrap().success());
+        assert_eq!(guest.frozen(), ["frozen._"]);
+    }
+
     /// Fail unless each of `steps` appears in `body`, in that order.
     fn assert_in_order(name: &str, body: &str, steps: &[&str]) {
         let offsets: Vec<usize> = steps

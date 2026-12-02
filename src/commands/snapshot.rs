@@ -2424,6 +2424,11 @@ where
 
     async fn park(&mut self) -> Result<()> {
         let started = std::time::Instant::now();
+        // Before the exec, so a create killed while it runs has its guest unparked. A guard
+        // that cannot be told is gone: nothing would undo a park, so none is started.
+        self.tell_guard(super::snapshot_guard::GPU_PARKING)
+            .await
+            .context("the snapshot source guard is gone; the GPUs were not parked")?;
         let mut result =
             super::common::run_fc_agent_one_shot(self.vsock_socket, self.vm_id, "--gpu-park").await;
         if result.is_ok() {
