@@ -2520,13 +2520,8 @@ async fn cleanup_vm_inner(
     failpoint::hit_async("teardown.pre_kill").await;
     let kill_start = std::time::Instant::now();
     failures.record("signalling VM process", vm_manager.start_kill());
-    if let Some(ref mut holder) = holder_child {
-        failures.record(
-            "signalling namespace holder process",
-            // `record` names the action, so no duplicate `.context` here.
-            holder.start_kill().map_err(anyhow::Error::from),
-        );
-    }
+    // The holder is not signalled here: its bridge is deleted first, and that waits for the
+    // VMM to be gone (phase 2).
     network.start_kill_processes();
 
     // In-process tasks: cancel/abort is synchronous, the join happens in phase 2.
@@ -2547,13 +2542,14 @@ async fn cleanup_vm_inner(
     // --- Phase 2: join every wait at once. ---------------------------------------------
     let vmm_reaped = vm_manager.reap();
     let holder_reaped = async {
+        // The VMM is gone, then the bridge, then the holder (`crate::network::retire`): the
+        // bridge carries the guest's traffic until nothing of the guest is left to use it.
+        vmm_reaped.await;
         if let Some(ref mut holder) = holder_child {
             let pid = holder.id();
-            // Reap the zombie left by the SIGKILL above.
-            holder
-                .wait()
+            crate::network::retire::kill_holder(holder)
                 .await
-                .context("waiting for namespace holder process")?;
+                .context("killing the namespace holder process")?;
             if let Some(pid) = pid {
                 crate::companion::forget(pid);
                 crate::network::netns_agent::forget(pid);
@@ -2600,9 +2596,9 @@ async fn cleanup_vm_inner(
             bail!(errors.join("; "))
         }
     };
-    let ((), holder_reaped, health_stopped, listeners_stopped) =
-        tokio::join!(vmm_reaped, holder_reaped, health_stopped, listeners_stopped);
-    failures.record("reaping namespace holder process", holder_reaped);
+    let (holder_reaped, health_stopped, listeners_stopped) =
+        tokio::join!(holder_reaped, health_stopped, listeners_stopped);
+    failures.record("ending namespace holder process", holder_reaped);
     failures.record("stopping health monitor", health_stopped);
     failures.record("stopping VM listeners", listeners_stopped);
     failures.record(
@@ -3739,11 +3735,8 @@ async fn cleanup_failed_clone_holder(holder: &mut Option<tokio::process::Child>,
     let Some(mut child) = holder.take() else {
         return;
     };
-    if let Err(error) = child.start_kill() {
-        warn!(error = %error, stage, "failed to signal clone namespace holder");
-    }
-    if let Err(error) = child.wait().await {
-        warn!(error = %error, stage, "failed to reap clone namespace holder");
+    if let Err(error) = crate::network::retire::kill_holder(&mut child).await {
+        warn!(error = %error, stage, "failed to kill clone namespace holder");
     }
 }
 
@@ -7397,6 +7390,21 @@ mod tests {
             std::io::Error::last_os_error()
         );
         cookie
+    }
+
+    /// A start that fails after its holder built the namespace kills the holder with no
+    /// bridge left in it (`crate::network::retire`): a burst of failed starts must not
+    /// hand the kernel a batch of bridges to destroy under one `rtnl_mutex` hold.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_start_kills_its_holder_with_no_bridge_left() {
+        let (holder, holder_pid, pinned) =
+            crate::network::retire::testing::built_holder("ret-fail").await;
+        let mut slot = Some(holder);
+        super::cleanup_failed_clone_holder(&mut slot, "a test").await;
+        assert!(slot.is_none());
+        assert_eq!(pinned.bridges(), Vec::<String>::new());
+        crate::companion::forget(holder_pid);
+        crate::network::netns_agent::forget(holder_pid);
     }
 
     /// Kill and reap a holder a test started.

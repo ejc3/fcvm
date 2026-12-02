@@ -8,6 +8,7 @@ pub mod pasta;
 pub mod pesto;
 pub mod portmap;
 pub mod relay_socket;
+pub mod retire;
 pub mod routed;
 pub mod rtnl;
 pub mod sock_destroy;

@@ -1226,10 +1226,9 @@ pub(super) async fn run_vm_setup(
             }
         }
         if let Some(ref mut holder) = holder_slot {
-            if let Err(kill_err) = holder.kill().await {
+            if let Err(kill_err) = crate::network::retire::kill_holder(holder).await {
                 warn!("failed to kill holder process: {}", kill_err);
             }
-            let _ = holder.wait().await; // Clean up zombie
         }
         // Abort the boot-plan listener task if it was started.
         if let Some(handle) = bootplan_handle_slot.take() {

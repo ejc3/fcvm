@@ -573,7 +573,7 @@ async fn teardown(held: &mut Held) -> Result<Stages> {
     }
     if let Some((mut child, _)) = held.holder.take() {
         let t = Instant::now();
-        let _ = child.kill().await;
+        let _ = fcvm::network::retire::kill_holder(&mut child).await;
         stages.push(("holder", ms(t)));
     }
     if let Some(disk) = held.disk.take() {

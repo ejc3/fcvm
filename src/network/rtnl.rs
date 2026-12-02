@@ -21,6 +21,7 @@ const NLM_F_EXCL: u16 = 0x200;
 const NLM_F_CREATE: u16 = 0x400;
 
 pub const RTM_NEWLINK: u16 = 16;
+pub const RTM_DELLINK: u16 = 17;
 pub const RTM_GETLINK: u16 = 18;
 pub const RTM_NEWADDR: u16 = 20;
 pub const RTM_DELADDR: u16 = 21;
@@ -382,6 +383,17 @@ impl Rtnl {
         self.change(RTM_DELNEIGH, 0, &payload)
     }
 
+    /// The index of every bridge in this namespace.
+    pub fn bridges(&mut self) -> io::Result<Vec<u32>> {
+        let links = self.dump(RTM_GETLINK, &ifinfomsg(0, 0, 0))?;
+        Ok(links.iter().filter_map(bridge_index).collect())
+    }
+
+    /// `ip link del dev INDEX`: one request, so one `rtnl_mutex` hold.
+    pub fn del_link(&mut self, index: u32) -> io::Result<()> {
+        self.change(RTM_DELLINK, 0, &ifinfomsg(index, 0, 0))
+    }
+
     /// Have the bridge `index` forget every address it learned:
     /// `ip link set dev BRIDGE type bridge fdb_flush`. The kernel removes the entries that
     /// are not static, on every port; a port's own address and an entry added to stay are
@@ -444,6 +456,54 @@ impl Rtnl {
         }
         Ok(renewed)
     }
+}
+
+/// The link's index, when a dumped link is a bridge.
+fn bridge_index(link: &Message) -> Option<u32> {
+    let (_, info) = link
+        .attrs(16)
+        .into_iter()
+        .find(|(kind, _)| *kind == IFLA_LINKINFO)?;
+    let info = Message {
+        kind: 0,
+        payload: info.to_vec(),
+    };
+    let is_bridge = info.attrs(0).into_iter().any(|(kind, value)| {
+        kind == IFLA_INFO_KIND && value.split(|byte| *byte == 0).next() == Some(&b"bridge"[..])
+    });
+    let index = link.payload.get(4..8)?.try_into().ok()?;
+    is_bridge.then(|| u32::from_ne_bytes(index))
+}
+
+/// Delete every bridge of this namespace, one at a time across the host's fcvm processes
+/// that share `lock`, and return how many there were. Every teardown of a namespace calls
+/// this before the namespace's last process dies ([`super::retire`]).
+///
+/// The kernel destroys the namespaces that died since its cleanup worker last ran as one
+/// batch under one `rtnl_mutex` hold, and before Linux 25ae123db10b (6.18.60, 7.2) every
+/// bridge in the batch costs an `rcu_barrier()` inside that hold. Sixty-four namespaces
+/// killed together on 7.0.0-1013-aws were one hold of 413 ms, 404 ms of it in 64 barriers,
+/// and a namespace creation waited 415 ms behind it; on a loaded x86_64 CI runner
+/// (6.14.0-1018-aws) about twenty were a hold of 6.6 s, longer than a namespace holder's
+/// start may take. A bridge deleted here costs the same barrier, but in a hold of its own:
+/// the same 64 with their bridges deleted first were holds of 61 ms at most. The lock
+/// keeps the deletions from queueing on the mutex together, where a namespace creation
+/// would wait behind all of them as it did behind the batch: with it, at most one of this
+/// data directory's deletions is ever ahead of one.
+///
+/// The lock is held for the deletions alone: one hold of `rtnl_mutex` per bridge, which is
+/// about a millisecond on a kernel without the barrier and one barrier on one with it.
+/// Nothing on a VM's start takes it.
+pub fn retire_bridges(lock: &std::path::Path) -> io::Result<usize> {
+    let lock = std::fs::File::open(lock)?;
+    let _turn = nix::fcntl::Flock::lock(lock, nix::fcntl::FlockArg::LockExclusive)
+        .map_err(|(_, errno)| io::Error::from_raw_os_error(errno as i32))?;
+    let mut rtnl = Rtnl::open()?;
+    let bridges = rtnl.bridges()?;
+    for bridge in &bridges {
+        rtnl.del_link(*bridge)?;
+    }
+    Ok(bridges.len())
 }
 
 /// The index of the link `name` in this namespace.
@@ -714,6 +774,29 @@ mod tests {
     }
 
     /// Every socket has strict checking on, or is not handed out.
+    /// Only a link whose kind is `bridge` is one [`Rtnl::bridges`] lists, by its index.
+    #[test]
+    fn a_dumped_link_is_a_bridge_by_its_kind() {
+        let link = |index: u32, kind: Option<&[u8]>| {
+            let mut payload = ifinfomsg(index, 0, 0);
+            attr(&mut payload, IFLA_IFNAME, b"some0\0");
+            if let Some(kind) = kind {
+                let mut info = Vec::new();
+                attr(&mut info, IFLA_INFO_KIND, kind);
+                attr(&mut payload, IFLA_LINKINFO, &info);
+            }
+            Message {
+                kind: RTM_NEWLINK,
+                payload,
+            }
+        };
+        assert_eq!(bridge_index(&link(7, Some(b"bridge"))), Some(7));
+        assert_eq!(bridge_index(&link(8, Some(b"bridge\0"))), Some(8));
+        assert_eq!(bridge_index(&link(9, Some(b"tun"))), None);
+        assert_eq!(bridge_index(&link(10, Some(b"bridge_slave"))), None);
+        assert_eq!(bridge_index(&link(1, None)), None);
+    }
+
     #[test]
     fn a_socket_has_strict_checking_on() {
         let rtnl = Rtnl::open().unwrap();

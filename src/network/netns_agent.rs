@@ -64,6 +64,7 @@ const BUILD: &[u8] = b"build ";
 const ADOPT: &[u8] = b"adopt";
 const QUEUE: &[u8] = b"queue";
 const RESET: &[u8] = b"reset";
+const RETIRE: &[u8] = b"retire ";
 const FINGERPRINT: &[u8] = b"fingerprint ";
 
 /// The longest message either side sends. Every message is one `sendmsg` of fewer bytes
@@ -584,6 +585,15 @@ pub fn serve(owner: &UnixStream) -> Result<()> {
                 answer(owner, reset(&mut lessees).map(|()| Vec::new()))
                     .context("answering a reset")?;
             }
+            request if request.starts_with(RETIRE) => {
+                use std::os::unix::ffi::OsStrExt;
+                let lock = std::path::Path::new(std::ffi::OsStr::from_bytes(
+                    &request[RETIRE.len()..],
+                ));
+                let retired = super::rtnl::retire_bridges(lock)
+                    .with_context(|| format!("deleting the bridges under {}", lock.display()));
+                answer(owner, retired.map(|_| Vec::new())).context("answering a retire")?;
+            }
             request if request.starts_with(FINGERPRINT) => {
                 let tap = String::from_utf8_lossy(&request[FINGERPRINT.len()..]).into_owned();
                 let text = super::fingerprint::fingerprint(&tap).map(|text| {
@@ -906,6 +916,15 @@ impl Client {
     /// Have the agent remove what a VM's use left in the namespace ([`reset`]).
     pub async fn reset(&self) -> Result<()> {
         self.request(RESET, None, "a reset").await.map(drop)
+    }
+
+    /// Have the agent delete its namespace's bridges under the lock file `lock`
+    /// ([`super::rtnl::retire_bridges`]). The holder is killed after this, never before.
+    pub async fn retire(&self, lock: &std::path::Path) -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let mut request = RETIRE.to_vec();
+        request.extend_from_slice(lock.as_os_str().as_bytes());
+        self.request(&request, None, "a retire").await.map(drop)
     }
 
     /// The namespace's fingerprint ([`super::fingerprint`]); `tap` is the VMM's TAP.

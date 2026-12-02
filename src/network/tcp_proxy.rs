@@ -27,7 +27,7 @@ pub const HTTPS_PROXY_RELAY_PORT: u16 = 41481;
 ///
 /// Handles the setns enter/restore boilerplate: saves current namespace,
 /// enters the target, runs the operation, then always restores.
-fn run_in_namespace<T>(ns_path: &str, f: impl FnOnce() -> std::io::Result<T>) -> Result<T> {
+pub(super) fn run_in_namespace<T>(ns_path: &str, f: impl FnOnce() -> std::io::Result<T>) -> Result<T> {
     let old_ns =
         std::fs::File::open("/proc/self/ns/net").context("opening current network namespace")?;
     let new_ns =

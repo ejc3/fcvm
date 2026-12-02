@@ -62,6 +62,8 @@ pub async fn create_namespace(ns_name: &str) -> Result<NamespaceCreation> {
 /// are still running in the namespace.
 pub async fn delete_namespace(ns_name: &str) -> Result<()> {
     debug!(namespace = %ns_name, "deleting network namespace");
+    // Its bridge first, in a hold of `rtnl_mutex` of its own (`super::retire`).
+    super::retire::named_namespace(ns_name).await;
 
     let output = crate::utils::helper_command("ip")
         .args(["netns", "del", ns_name])
@@ -213,6 +215,28 @@ pub async fn list_namespaces() -> Result<Vec<String>> {
 #[cfg(all(test, feature = "privileged-tests"))]
 mod tests {
     use super::*;
+
+    /// A named namespace (bridged and routed VMs, and the reclaim of one a dead fcvm
+    /// left) is deleted with no bridge left in it (`super::retire`).
+    #[tokio::test]
+    async fn a_deleted_namespace_has_no_bridge_left_for_the_kernel() {
+        let ns_name = "fcvm-test-ns-bridge";
+        let _ = delete_namespace(ns_name).await;
+        assert_eq!(
+            create_namespace(ns_name).await.unwrap(),
+            NamespaceCreation::Created
+        );
+        let added = std::process::Command::new("ip")
+            .args(["-n", ns_name, "link", "add", "br0", "type", "bridge"])
+            .status()
+            .unwrap();
+        assert!(added.success());
+        let pinned = crate::network::retire::testing::Pinned::named(ns_name);
+        assert_eq!(pinned.bridges(), ["br0"]);
+        delete_namespace(ns_name).await.unwrap();
+        assert!(!namespace_exists(ns_name).await);
+        assert_eq!(pinned.bridges(), Vec::<String>::new());
+    }
 
     #[tokio::test]
     async fn test_namespace_lifecycle() {

@@ -666,7 +666,7 @@ async fn cmd_vm_run(mut args: VmRunArgs) -> Result<()> {
             }
         }
         if let Some(holder) = holder_slot.as_mut() {
-            let _ = holder.kill().await;
+            let _ = crate::network::retire::kill_holder(holder).await;
         }
         stop_ns_helper(&mut helper_slot).await;
         if let Err(error) = network.cleanup().await {

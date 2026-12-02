@@ -185,9 +185,9 @@ impl Namespace {
             }),
             Err(error) => {
                 let _ = network.cleanup().await;
+                let _ = crate::network::retire::kill_holder(&mut holder).await;
                 netns_agent::forget(holder_pid);
                 crate::companion::forget(holder_pid);
-                let _ = holder.kill().await;
                 Err(error)
             }
         }
@@ -286,10 +286,10 @@ impl Namespace {
         if let Err(error) = self.network.cleanup().await {
             warn!(holder_pid = self.holder_pid, error = %format!("{error:#}"), "stopping a pooled pasta");
         }
+        drop(self.agent);
+        let _ = crate::network::retire::kill_holder(&mut self.holder).await;
         netns_agent::forget(self.holder_pid);
         crate::companion::forget(self.holder_pid);
-        drop(self.agent);
-        let _ = self.holder.kill().await;
         let _ = tokio::fs::remove_dir_all(&self.pid_dir).await;
     }
 }
@@ -902,10 +902,26 @@ mod tests {
         );
 
         let _ = own.cleanup().await;
-        let _ = holder.kill().await;
+        let _ = crate::network::retire::kill_holder(&mut holder).await;
         netns_agent::forget(holder_pid);
         crate::companion::forget(holder_pid);
         pooled.destroy().await;
+    }
+
+    /// A namespace the pool destroys has no bridge left when its holder is killed
+    /// (`crate::network::retire`), so the kernel's cleanup worker never finds a pooled
+    /// namespace's bridge in its batch, whatever else died with it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_destroyed_namespace_has_no_bridge_left_for_the_kernel() {
+        let scratch = tempfile::tempdir().unwrap();
+        let pooled =
+            Namespace::build_with(scratch.path().join("pooled"), "pooled-gone".into(), false)
+                .await
+                .expect("building a namespace as the pool does");
+        let pinned = crate::network::retire::testing::Pinned::holder(pooled.holder_pid);
+        assert_eq!(pinned.bridges(), ["br0"]);
+        pooled.destroy().await;
+        assert_eq!(pinned.bridges(), Vec::<String>::new());
     }
 
     /// IFF_LOWER_UP: the flag of a link with a carrier that a fingerprint keeps.
