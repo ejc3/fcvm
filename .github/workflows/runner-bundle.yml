@@ -11,6 +11,12 @@ name: Runner bundle
 # A release that exists is never replaced: a rerun on the same commit stops at publishing.
 on:
   workflow_dispatch:
+  # A change to what makes the bundle builds it, so a pull request shows the build works.
+  pull_request:
+    paths:
+      - .github/workflows/runner-bundle.yml
+      - scripts/runner-bundle.sh
+      - src/commands/setup.rs
 
 permissions: {}
 
@@ -44,8 +50,9 @@ jobs:
   publish:
     name: Publish
     needs: [build]
-    # Only main is published: a dispatch on another branch builds and stops here.
-    if: github.ref == 'refs/heads/main'
+    # Only a dispatch on main publishes: a pull request or a dispatch on another branch builds
+    # and stops here.
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
