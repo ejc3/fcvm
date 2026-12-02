@@ -440,7 +440,7 @@ fn bundled_firecracker_profile(
         .kernel_profiles
         .get("default")
         .and_then(|by_arch| by_arch.get(crate::setup::rootfs::config_arch()))
-        .filter(|_| config.firecracker.is_some())
+        .filter(|profile| profile.firecracker_repo.is_some())
 }
 
 /// Copy `assets` (files under `assets_dir`) to `assets/` at the same relative paths, with each
@@ -458,18 +458,19 @@ fn stage_runner_bundle(
     out: &std::path::Path,
 ) -> Result<usize> {
     use std::path::{Path, PathBuf};
-    if out.exists()
-        && std::fs::read_dir(out)
-            .with_context(|| format!("reading {}", out.display()))?
-            .next()
-            .is_some()
-    {
-        anyhow::bail!("{} is not empty", out.display());
-    }
-    let root = out.to_path_buf();
+    let parent = match out.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    std::fs::create_dir_all(&parent).with_context(|| format!("creating {}", parent.display()))?;
+    let staging = tempfile::Builder::new()
+        .prefix(".runner-bundle-")
+        .tempdir_in(&parent)
+        .with_context(|| format!("making a staging directory in {}", parent.display()))?;
+    let root = staging.path().to_path_buf();
     let mut copied: Vec<PathBuf> = Vec::new();
     let mut copy = |from: &Path, rel: PathBuf| -> Result<()> {
-        let to = out.join(&rel);
+        let to = root.join(&rel);
         if let Some(parent) = to.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
@@ -520,6 +521,16 @@ fn stage_runner_bundle(
     }
     std::fs::write(root.join("MANIFEST"), manifest)
         .with_context(|| format!("writing {}", root.join("MANIFEST").display()))?;
+    // rename(2) replaces an empty directory and refuses one with entries (ENOTEMPTY or
+    // EEXIST), so `out` is claimed in one step. On failure `staging` is removed when dropped.
+    std::fs::rename(&root, out).map_err(|e| {
+        anyhow::anyhow!(
+            "{} is not empty, or cannot take the bundle staged at {}: {e}",
+            out.display(),
+            root.display()
+        )
+    })?;
+    staging.keep();
     Ok(copied.len())
 }
 

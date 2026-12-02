@@ -1,6 +1,6 @@
 #!/bin/bash
-# runner-bundle.yml's build step: inside rust:1-bookworm, run `make runner-bundle` and pack the
-# result as a reproducible tarball (sorted names, mtime 0, owner 0) at
+# runner-bundle.yml's build step: inside rust:1-bookworm, build fcvm, run
+# `fcvm setup --runner-bundle`, and pack the result as a reproducible tarball (sorted names, mtime 0, owner 0) at
 # /out/fcvm-runner-bundle-<arch>.tar.gz with its .sha256 beside it.
 # usage: runner-bundle.sh <arch>
 set -euo pipefail
@@ -17,7 +17,10 @@ docker run --rm -v "$PWD:/workspace/fcvm" -v /out:/out -w /workspace/fcvm \
     apt-get install -y -q build-essential clang libclang-dev pkg-config libssl-dev libfuse3-dev \
       musl-tools gperf busybox-static cpio xz-utils git curl
     rustup target add "$(uname -m)-unknown-linux-musl"
-    make runner-bundle RUNNER_BUNDLE_DIR=/out/bundle RUNNER_BUNDLE_CONFIG=/out/bundle-config.toml
+    # setup runs directly, as in vmm-build.sh: the Makefile setup targets mount the btrfs store
+    # and read this checkout's config, and this runner has no btrfs and uses the /out store.
+    make build
+    ./target/release/fcvm setup --runner-bundle /out/bundle --config /out/bundle-config.toml
     # Every binary in the bundle runs on this glibc. fcvm names the pasta and Firecracker it
     # resolves after the runtime libc (`ldd --version`), so the bundle serves an image whose
     # libc tag is the one MANIFEST records, Debian 12 (glibc 2.36) here.
