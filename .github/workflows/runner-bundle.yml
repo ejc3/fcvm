@@ -86,7 +86,7 @@ jobs:
             echo "fcvm-runner-bundle-x86_64.tar.gz sha256: $sha"
             echo
             echo '```'
-            cat bundle/MANIFEST
+            cat MANIFEST
             echo '```'
           } > notes.md
           gh release create "$tag" -R "$REPO" --target "$SHA" --title "$tag" --notes-file notes.md --latest=false \
