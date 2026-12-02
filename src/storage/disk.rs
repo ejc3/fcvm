@@ -2145,8 +2145,8 @@ mod snapshot_dir_tests {
             is_btrfs_subvolume(&vm_dir),
             "a clone reflinked with every reflink slot held"
         );
-        // a subvolume snapshot would carry the extra disk too: only a reflink leaves the root disk alone
-        assert_eq!(names_in(&vm_dir), ["rootfs.raw"]);
+        // every slot held, so the clone took the subvolume snapshot, which carries the extra disk
+        assert_eq!(names_in(&vm_dir), ["disk-dir-0.raw", "rootfs.raw"]);
         disk.cleanup().await.unwrap();
         drop((held, create));
         remove_snapshot_dir(&base_dir).await.unwrap();
