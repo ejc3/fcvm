@@ -453,9 +453,23 @@ in the image:
   pauses no VMM and closes no gate.
   `test_lifecycle_interleave_killed_disk_only_create_thaws_its_source` SIGKILLs one held
   frozen at `snapshot.disk_only.frozen`.
+- **A `--gpu-warm` create is guarded across its park, detach and attach.** One guard is
+  spawned before `fc-agent --gpu-park` and lent to `create_snapshot_core`, which reports its
+  own reopen as `REOPENED` and leaves the stand-down (`DONE`) to the warm path, after its
+  recovery; two guards on the one per-VM lock would have nothing to order them. The create
+  tells the guard the park (`GPU_PARKED`), each detach before the call
+  (`GPU_DETACHING | i`, sent first because the VMM carries a request out whether or not its
+  client is alive; a detach that fails is reported attached), each attach and the unpark.
+  A create that stops without `DONE` has the guard resume and reopen as above, then attach
+  each device still marked detached (indexes into the VM state's `gpus`,
+  `DevicePassthrough::for_gpus`) and unpark only if every attach succeeded
+  (`gpu::recover_gpus`, which `warm_gpu_snapshot` runs too). A create killed during the
+  park exec itself is not covered (nothing was reported yet), nor one killed with `--stop`,
+  which gets no guard because its source stays paused. The guard's order is tested over a
+  fake VMM and guest (`a_killed_warm_create_has_its_gpus_attached_and_unparked_after_the_resume`);
+  a SIGKILL of a real warm create needs a GPU host and has not been run.
 - Not covered: a stray one-shot on a clone before its restore is dispatched, which only the
-  host can refuse (#2138's host half), and a `--gpu-warm` create killed while its GPUs are
-  parked or detached (#1939).
+  host can refuse (#2138's host half).
 
 `a_sources_gate_is_reopened_after_its_agent_dies_between_the_prepare_and_the_resume` and
 `a_restoring_clone_refuses_a_prepare_and_stays_frozen_past_the_watchdogs_deadline`
