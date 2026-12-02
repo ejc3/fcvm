@@ -1699,7 +1699,7 @@ host to the page on the host's frame socket; the coordinator carries the summary
 | `build` | what runs, by name, for the `Setup` lists (absent when empty) |
 | `report`, `report_at` | the host's last report as it sent it (below), and when the coordinator received it; absent before the first |
 | `draining` | true once the host reported a spot interruption notice; absent otherwise |
-| `frame_url`, `frame_url_v4` | the host's frame socket and its IPv4-only name: with the coordinator's subzone, the names it published for the addresses the hello gave (`renders-<host>-<token>`, below; absent until published), otherwise the report's |
+| `frame_url`, `frame_url_v4` | the host's frame socket and its IPv4-only name: with the coordinator's subzone, the names it published for the addresses the hello gave (`renders-<host>-<token>`, below; absent until published), otherwise the report's; absent while the last report says `serving: false` |
 | `overlay` | `{"text"?, "transform"?, "chromium_only", "until", "seq"}`: what viewers put on every page; absent with none |
 | `transforms` | `{"both": [...], "chromium_only": [...]}`: the names a viewer may pick from |
 | `max_overlay_chars`, `change_interval_s` | the text's limit, and the least seconds between two changes from one viewer |
@@ -1851,7 +1851,7 @@ A `/health` reply carrying `error` (the renderer failed) fails the relaunch at o
 
 ```json
 {"type": "renders", "at": 1795560000000, "frame_url": "wss://renders-h1-4f2a.tiles.example/frames",
- "frame_url_v4": "wss://renders-h1-4f2a-v4.tiles.example/frames",
+ "frame_url_v4": "wss://renders-h1-4f2a-v4.tiles.example/frames", "serving": true,
  "sides": {"fcvm": {"search": {"in_flight": 16, "phase": "holding", "limit": 16,
      "backed_off": {"from": 18, "cause": "render_time", "ratio": 1.3, "at": 1795559990000},
      "curve": [{"in_flight": 1, "renders_per_s": 1.9, "render_ms": 300.0}]},
@@ -1890,6 +1890,18 @@ subzone the coordinator names them as it names a host's aggregator: `renders-<ho
 AAAA the IPv6 address and `renders-<host>-<token>-v4` A the IPv4 address, a label minted once
 for those addresses and never answered before it is minted; `state.renders.frame_url` and
 `frame_url_v4` are then those names.
+
+`serving` says whether the host's frame socket is serving. The agent sets it once it runs a
+frame server; an agent without one sends none, and sends no `ipv6` or `ipv4` in its hello
+either, so nothing is named for it. While a report says `false` (the frame process exited, or
+cannot bind) the coordinator publishes none of the host's frame
+names: they leave `state.renders.frame_url`, `frame_url_v4` and the subzone, as a host's that
+leaves do, and the coordinator mints none. The first report after that without `false` names
+the socket again under a new label. A new hello does not: it says nothing of the socket and
+can come from the same agent dialing again, so a `false` stands until a report says
+otherwise. A report without the field (an agent built before it)
+counts as serving, so a rolling deploy in either order keeps a serving host's names; a
+coordinator built before the field ignores it.
 
 - `sides`, by `fcvm` and `kitesurf`. `search` is the side's search for its limit: `in_flight`
   now; `phase` `starting` (no baseline at one in flight yet), `adding` or `holding`;
