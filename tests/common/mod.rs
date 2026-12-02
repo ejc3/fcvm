@@ -231,6 +231,7 @@ impl Clone for TestLogger {
 
 /// Polling interval for status checks (100ms)
 pub const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
 /// Resolve the same active fcvm config directory used by the test wrapper.
 /// L1 runs its nested fcvm process as root, so callers mount this directory at
 /// `/root/.config/fcvm` instead of letting L2 reopen a shared host config.

@@ -11,6 +11,19 @@ fn nested_test_source() -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
 }
 
+/// The body of `active_fcvm_config_dir` in the shared test helpers.
+fn active_config_dir_helper() -> String {
+    let source = shared_test_helpers_source();
+    let start = source
+        .find("pub fn active_fcvm_config_dir()")
+        .expect("the shared active_fcvm_config_dir helper is missing");
+    let end = source[start..]
+        .find("\n}\n")
+        .map(|offset| start + offset)
+        .expect("active_fcvm_config_dir has no closing brace");
+    source[start..end].to_string()
+}
+
 fn nested_smoke_test_source() -> String {
     let source = nested_test_source();
     let start = source
@@ -197,7 +210,7 @@ fn isolated_config_wraps_the_fc_mock_recipe() {
 
 #[test]
 fn isolated_config_mounts_the_active_xdg_config_into_nested_guests() {
-    let source = shared_test_helpers_source();
+    let source = active_config_dir_helper();
 
     assert!(
         source.contains("var_os(\"FCVM_CONFIG_DIR\")"),
@@ -214,6 +227,14 @@ fn isolated_config_mounts_the_active_xdg_config_into_nested_guests() {
         2,
         "both nested launch paths must share the active config resolver"
     );
+    let vsock = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/test_vsock_integrity.rs"),
+    )
+    .unwrap();
+    assert!(
+        vsock.contains("common::active_fcvm_config_dir()"),
+        "test_vsock_integrity must mount the active config directory too"
+    );
     assert!(
         nested_test_source().contains("config_dir.display()"),
         "the resolved XDG fcvm directory must feed the /root/.config/fcvm mount"
@@ -222,7 +243,7 @@ fn isolated_config_mounts_the_active_xdg_config_into_nested_guests() {
 
 #[test]
 fn nested_config_fallback_matches_config_generation_path() {
-    let source = shared_test_helpers_source();
+    let source = active_config_dir_helper();
 
     assert!(
         source.contains("/tmp/fcvm-config"),
