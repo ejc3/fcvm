@@ -67,7 +67,23 @@ fn mark_path_in(snapshots_dir: &Path, mark_dir: &Path, fsid: Option<[u8; 16]>) -
     }
 }
 
+/// The mark directory this test process uses instead of the environment variable, which a
+/// test must not set (`test_env`).
+#[cfg(test)]
+static TEST_MARK_DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+
+/// Give this test process its own mark directory: `tempfile::tempdir()` is on the btrfs
+/// store on some hosts, where every directory would share the filesystem's one mark.
+#[cfg(test)]
+pub(crate) fn use_private_marks() {
+    TEST_MARK_DIR.get_or_init(|| tempfile::tempdir().unwrap());
+}
+
 fn mark_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = TEST_MARK_DIR.get() {
+        return dir.path().to_path_buf();
+    }
     std::env::var_os(MARK_DIR_ENV)
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(MARK_DIR))
@@ -253,12 +269,8 @@ pub fn wait_reflink_slot(snapshots_dir: &Path) -> Option<ReflinkSlot> {
 mod tests {
     use super::*;
 
-    /// Give this test process its own mark directory: `tempfile::tempdir()` is on the btrfs
-    /// store on some hosts, where every directory would share the filesystem's one mark.
-    /// Nextest runs one test per process, so the variable reaches no other test.
     fn private_marks() {
-        let marks = Box::leak(Box::new(tempfile::tempdir().unwrap()));
-        std::env::set_var(MARK_DIR_ENV, marks.path());
+        use_private_marks();
     }
 
     /// A create's mark is seen by a clone while the create holds it, and not after; the
@@ -431,8 +443,7 @@ mod tests {
         let Ok(root) = tempfile::tempdir_in("/mnt/fcvm-btrfs") else {
             panic!("no temp dir on the btrfs store, which every host that runs these tests has");
         };
-        let marks = tempfile::tempdir().unwrap();
-        std::env::set_var(MARK_DIR_ENV, marks.path());
+        private_marks();
         let (one, two) = (root.path().join("one"), root.path().join("two"));
         std::fs::create_dir_all(&one).unwrap();
         std::fs::create_dir_all(&two).unwrap();
