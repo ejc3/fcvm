@@ -5635,11 +5635,7 @@ fn runner_bundle_publish_reads_the_paths_the_artifact_keeps() {
         .collect();
     let first: Vec<&str> = paths[0].split('/').collect();
     let common = (0..first.len())
-        .take_while(|&i| {
-            paths
-                .iter()
-                .all(|p| p.split('/').nth(i) == Some(first[i]))
-        })
+        .take_while(|&i| paths.iter().all(|p| p.split('/').nth(i) == Some(first[i])))
         .count()
         .min(first.len() - 1);
     let prefix = first[..common].join("/") + "/";
@@ -5665,5 +5661,8 @@ fn runner_bundle_publish_reads_the_paths_the_artifact_keeps() {
             );
         }
     }
-    assert!(named >= 3, "found only {named} artifact files named in the publish step");
+    assert!(
+        named >= 3,
+        "found only {named} artifact files named in the publish step"
+    );
 }

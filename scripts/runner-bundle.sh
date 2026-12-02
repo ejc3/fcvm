@@ -18,7 +18,7 @@ docker run --rm -v "$PWD:/workspace/fcvm" -v /out:/out -w /workspace/fcvm \
       musl-tools gperf busybox-static cpio xz-utils git curl
     rustup target add "$(uname -m)-unknown-linux-musl"
     # setup runs directly, as in vmm-build.sh: the Makefile setup targets mount the btrfs store
-    # and read this checkout's config, and this runner has no btrfs and uses the /out store.
+    # and read the config of this checkout; this runner has no btrfs and uses the /out store.
     make build
     ./target/release/fcvm setup --runner-bundle /out/bundle --config /out/bundle-config.toml
     # Every binary in the bundle runs on this glibc. fcvm names the pasta and Firecracker it

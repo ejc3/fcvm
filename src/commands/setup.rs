@@ -530,7 +530,7 @@ fn stage_runner_bundle(
             root.display()
         )
     })?;
-    staging.keep();
+    let _kept = staging.keep();
     Ok(copied.len())
 }
 
