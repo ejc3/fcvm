@@ -63,11 +63,51 @@ fn queued(dir: &std::fs::File) -> Option<u32> {
     (rc == 0).then_some(args.count)
 }
 
+/// `BTRFS_IOC_FS_INFO`: `_IOR(0x94, 31, struct btrfs_ioctl_fs_info_args)`.
+const BTRFS_IOC_FS_INFO: libc::c_ulong = 0x8400_941f;
+
+/// `struct btrfs_ioctl_fs_info_args` (include/uapi/linux/btrfs.h), 1024 bytes.
+#[repr(C)]
+struct FsInfo {
+    max_id: u64,
+    num_devices: u64,
+    fsid: [u8; 16],
+    nodesize: u32,
+    sectorsize: u32,
+    clone_alignment: u32,
+    csum_type: u16,
+    csum_size: u16,
+    flags: u64,
+    generation: u64,
+    metadata_uuid: [u8; 16],
+    reserved: [u8; 944],
+}
+
+/// The argument that makes the fcvm binary the commit request's helper, `fcvm __btrfs-kick
+/// <lock fd> <dir>` ([`main_if_helper`]). Not a subcommand: the helper parses nothing else.
+pub const HELPER_ARG: &str = "__btrfs-kick";
+
+/// The helper's command name (`/proc/<pid>/comm`, 15 bytes at most). The stray-process
+/// checks (`scripts/lib/vm-evidence.sh`, `bench/chromium/corpus_mem.py`) leave it out: it is
+/// not a VM and exits within one commit interval.
+pub const HELPER_COMM: &std::ffi::CStr = c"fcvm-btrfs-kick";
+
+/// Set by the fcvm binary ([`enable`]). A library caller (a test binary) never starts a
+/// helper: its own executable is not fcvm.
+static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Let [`drop_deleted_subvolumes`] start its helper from this process's executable. Called
+/// by the fcvm binary's `main`.
+pub fn enable() {
+    ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Wake the btrfs cleaner of the filesystem holding `path` when deleted subvolumes wait for
 /// it, so it drops them now rather than at the transaction kthread's next tick. Returns how
 /// many were waiting when it asked; None when none were, a request is already in flight, or
-/// it could not ask (not btrfs, an older kernel, a path that cannot be opened). Never fails
-/// and never waits: a subvolume it cannot hurry is still dropped at the next tick.
+/// it could not ask (not btrfs, an older kernel, a path that cannot be opened, a process
+/// other than the fcvm binary). Never fails and never waits for the request: a subvolume it
+/// cannot hurry is still dropped at the next tick.
 ///
 /// The request (`BTRFS_IOC_START_SYNC`) blocks its caller until the transaction it names
 /// begins to commit, and that can be the kthread's next tick, 30 s later: a request made
@@ -75,90 +115,243 @@ fn queued(dir: &std::fs::File) -> Option<u32> {
 /// then sleeps its whole interval (observed: teardowns held 30.0 s in
 /// `btrfs_commit_transaction_async < btrfs_ioctl_start_sync`). With the request in the
 /// deleting process, a bulk `fcvm snapshots prune --all` of 447 snapshots took over 86
-/// minutes on CI against 7 s without it (#2307). So the request is made by a grandchild
-/// that nothing waits for ([`request_commit_detached`]), and at most one is in flight per
-/// filesystem: the grandchild holds an abstract socket named by the filesystem's id until it
-/// exits, and a caller that finds the name taken asks nothing.
+/// minutes on CI against 7 s without it (#2307). So the request is made by a helper process
+/// nothing waits for ([`spawn_helper`]), and at most one is in flight per filesystem and data
+/// directory: the helper holds an exclusive `flock` on `<data_dir>/btrfs-kick-<fs uuid>.lock`
+/// until it exits, and a caller that finds the lock held asks nothing.
 pub fn drop_deleted_subvolumes(path: &Path) -> Option<u32> {
-    let dir = std::fs::File::open(path).ok()?;
-    let waiting = queued(&dir).filter(|&count| count > 0)?;
-    let in_flight = kick_in_flight_socket(&dir)?;
-    request_commit_detached(&dir, &in_flight).then_some(waiting)
-}
-
-/// The abstract socket that marks a commit request in flight on the filesystem of `dir`,
-/// bound by this call; None when another process holds it or it cannot be made. Abstract
-/// names need no file and the kernel frees one when its last holder exits.
-fn kick_in_flight_socket(dir: &std::fs::File) -> Option<std::os::fd::OwnedFd> {
-    use std::os::fd::FromRawFd;
-    let fsid = nix::sys::statfs::fstatfs(dir).ok()?.filesystem_id();
-    // SAFETY: `fsid_t` is two plain integers.
-    let id: [u32; 2] = unsafe { std::mem::transmute(fsid) };
-    let name = format!("fcvm-btrfs-cleaner-kick-{:08x}{:08x}", id[0], id[1]);
-    // SAFETY: plain socket creation; the descriptor is owned below.
-    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
-    if fd < 0 {
+    if !ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
-    // SAFETY: `fd` is a new descriptor this function owns.
-    let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
-    // SAFETY: a zeroed sockaddr_un is valid.
-    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    addr.sun_family = libc::AF_UNIX as _;
-    // sun_path[0] stays 0: an abstract name.
-    for (slot, byte) in addr.sun_path[1..].iter_mut().zip(name.bytes()) {
-        *slot = byte as _;
-    }
-    let len = std::mem::size_of::<libc::sa_family_t>() + 1 + name.len();
-    // SAFETY: `addr` is a live sockaddr_un and `len` covers the family and the name.
-    let rc = unsafe {
-        libc::bind(
-            std::os::fd::AsRawFd::as_raw_fd(&fd),
-            &addr as *const libc::sockaddr_un as *const libc::sockaddr,
-            len as libc::socklen_t,
-        )
-    };
-    (rc == 0).then_some(fd)
+    ask(path, &crate::paths::data_dir(), || {
+        std::process::Command::new("/proc/self/exe")
+    })
 }
 
-/// Ask for a commit of the running transaction of the filesystem holding `dir` from a
-/// grandchild of this process, which holds `in_flight` (and nothing else this process has
-/// open) until the request returns, and return without waiting for it. The child exits at
-/// once and is reaped here; the grandchild is reparented and reaped by its new parent.
-/// Between the forks only async-signal-safe calls are made: this process can have other
-/// threads. False when a fork fails.
-fn request_commit_detached(dir: &std::fs::File, in_flight: &std::os::fd::OwnedFd) -> bool {
-    use std::os::fd::AsRawFd;
-    let (dir_fd, sock_fd) = (dir.as_raw_fd(), in_flight.as_raw_fd());
-    let (low, high) = (dir_fd.min(sock_fd), dir_fd.max(sock_fd));
-    // SAFETY: the child and the grandchild call only fork, setsid, close_range, ioctl and
-    // _exit, all async-signal-safe, and touch no memory another thread could hold locked.
-    let child = unsafe { libc::fork() };
-    if child < 0 {
-        return false;
-    }
-    if child == 0 {
-        unsafe {
-            if libc::fork() == 0 {
-                libc::setsid();
-                // Keep only the two descriptors the request needs: an inherited lock or
-                // pipe end must not outlive this process by the request's wait.
-                // (A range whose first is past its last is refused and closes nothing.)
-                if low > 0 {
-                    libc::syscall(libc::SYS_close_range, 0u32, low as u32 - 1, 0u32);
-                }
-                libc::syscall(libc::SYS_close_range, low as u32 + 1, high as u32 - 1, 0u32);
-                libc::syscall(libc::SYS_close_range, high as u32 + 1, u32::MAX, 0u32);
-                let mut transid = 0u64;
-                libc::ioctl(dir_fd, BTRFS_IOC_START_SYNC as _, &mut transid as *mut u64);
+/// [`drop_deleted_subvolumes`] with the in-flight lock in `lock_dir` and the helper started
+/// by `helper` (a command to which the helper's arguments are added).
+fn ask(
+    path: &Path,
+    lock_dir: &Path,
+    helper: impl FnOnce() -> std::process::Command,
+) -> Option<u32> {
+    let dir = std::fs::File::open(path).ok()?;
+    let waiting = queued(&dir).filter(|&count| count > 0)?;
+    let uuid = filesystem_uuid(&dir)?;
+    let lock = take_in_flight(&lock_dir.join(lock_name(&uuid)))?;
+    spawn_helper(helper(), lock, path, crate::cgroup::origin_procs()).map(|_| waiting)
+}
+
+/// The id of the btrfs filesystem holding `dir` (`BTRFS_IOC_FS_INFO`), the same for every
+/// subvolume of it. `statfs`'s `f_fsid` is not: btrfs folds the subvolume's root id into it.
+fn filesystem_uuid(dir: &std::fs::File) -> Option<[u8; 16]> {
+    // SAFETY: an all-zero FsInfo is valid; zero flags ask for the fields every kernel fills.
+    let mut info: FsInfo = unsafe { std::mem::zeroed() };
+    // SAFETY: the descriptor is open and `info` is a live, writable struct of the layout
+    // the request number encodes.
+    let rc = unsafe {
+        libc::ioctl(
+            dir.as_raw_fd(),
+            BTRFS_IOC_FS_INFO as _,
+            &mut info as *mut FsInfo,
+        )
+    };
+    (rc == 0).then_some(info.fsid)
+}
+
+/// The in-flight lock's file name for the filesystem `uuid`.
+fn lock_name(uuid: &[u8; 16]) -> String {
+    let hex: String = uuid.iter().map(|b| format!("{b:02x}")).collect();
+    format!("btrfs-kick-{hex}.lock")
+}
+
+/// The lock file at `path`, locked exclusively by this call; None when another process holds
+/// it (a request is in flight) or it cannot be made. Mode 0600, and when root makes it in a
+/// directory another user owns, it is handed to that user: only the store's owner and root
+/// can hold it, so no other user can keep the requests off.
+fn take_in_flight(path: &Path) -> Option<std::os::fd::OwnedFd> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) => {
+            tracing::debug!(path = %path.display(), error = %e,
+                "cannot open the btrfs commit request's lock; not asking");
+            return None;
+        }
+    };
+    if nix::unistd::geteuid().is_root() {
+        if let Some(owner) = path.parent().and_then(|dir| std::fs::metadata(dir).ok()) {
+            if owner.uid() != 0 {
+                let _ = std::os::unix::fs::fchown(&file, Some(owner.uid()), Some(owner.gid()));
             }
-            libc::_exit(0);
         }
     }
-    let mut status = 0;
-    // SAFETY: `child` is this process's child, which exits at once.
-    unsafe { libc::waitpid(child, &mut status, 0) };
-    true
+    // SAFETY: flock on a descriptor this function owns.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Some(file.into());
+    }
+    let e = std::io::Error::last_os_error();
+    if e.raw_os_error() != Some(libc::EWOULDBLOCK) {
+        tracing::debug!(path = %path.display(), error = %e,
+            "cannot lock the btrfs commit request's lock; not asking");
+    }
+    None
+}
+
+/// Start `command` as the helper, `<command> __btrfs-kick <lock fd> <dir>`, which makes the
+/// commit request for the filesystem holding `dir` and exits; return its pid without waiting
+/// for it. A thread of this process reaps it, so it is never left a zombie, whoever this
+/// process's parent or subreaper is; if this process exits first, its new parent does.
+///
+/// Before its exec the helper, which starts as a copy of this process:
+/// - moves itself to the cgroup this process left for its VM scope (`origin_procs`, the
+///   `cgroup.procs` there), so the scope holds no process once this one leaves it and its
+///   `rmdir` does not fail with EBUSY;
+/// - starts a session of its own, so a signal to this process's group does not reach it;
+/// - marks every descriptor but the lock close-on-exec: a lock or a pipe end this process
+///   holds (an inherited harness pipe included) must not stay open for the request's wait.
+///
+/// The exec drops every mapping of this process (a memory server's memory file, for one).
+/// The helper's stdin, stdout and stderr are /dev/null. It holds two descriptors on the
+/// store for up to one commit interval: the lock and `dir`. An `umount` of the store in that
+/// time fails with EBUSY; `fuser -vm <store>` names `fcvm-btrfs-kick`, which exits by itself.
+///
+/// The lock stays held by the helper's copy of the descriptor until it exits: this process
+/// drops its own when the helper is started, and when it could not be.
+fn spawn_helper(
+    mut command: std::process::Command,
+    lock: std::os::fd::OwnedFd,
+    dir: &Path,
+    origin_procs: Option<&'static std::ffi::CStr>,
+) -> Option<u32> {
+    use std::os::unix::process::CommandExt;
+    // Kept clear of 0 to 2, which the null stdio is put on before the hook runs.
+    let lock = if lock.as_raw_fd() < 3 {
+        // SAFETY: F_DUPFD_CLOEXEC on an open descriptor returns a new one this owns.
+        let fd = unsafe { libc::fcntl(lock.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: `fd` was just made and nothing else owns it.
+        unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) }
+    } else {
+        lock
+    };
+    let lock_fd = lock.as_raw_fd();
+    command
+        .arg(HELPER_ARG)
+        .arg(lock_fd.to_string())
+        .arg(dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // SAFETY: the hook calls only open, write, close, setsid, close_range and fcntl, all
+    // async-signal-safe, on memory made before the fork (`origin_procs` is 'static).
+    unsafe {
+        command.pre_exec(move || {
+            if let Some(procs) = origin_procs {
+                let fd = libc::open(procs.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                if fd >= 0 {
+                    // "0" moves the writing process. A failure leaves the helper in the
+                    // scope, which the next sweep of the parent removes after it exits.
+                    libc::write(fd, c"0".as_ptr().cast(), 1);
+                    libc::close(fd);
+                }
+            }
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+            let cloexec = |first: libc::c_uint, last: libc::c_uint| {
+                if first <= last
+                    && libc::syscall(libc::SYS_close_range, first, last, CLOSE_RANGE_CLOEXEC) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            };
+            cloexec(3, lock_fd as libc::c_uint - 1)?;
+            cloexec(lock_fd as libc::c_uint + 1, libc::c_uint::MAX)?;
+            if libc::fcntl(lock_fd, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            tracing::debug!(dir = %dir.display(), error = %e,
+                "cannot start the btrfs commit request's helper; not asking");
+            return None;
+        }
+    };
+    drop(lock);
+    let pid = child.id();
+    if let Err(e) = std::thread::Builder::new()
+        .name("fcvm-kick-reap".into())
+        .spawn(move || {
+            let _ = child.wait();
+        })
+    {
+        tracing::debug!(pid, error = %e,
+            "cannot start the thread that reaps the btrfs commit request's helper");
+    }
+    Some(pid)
+}
+
+/// The helper's whole life, when this process was started as `fcvm __btrfs-kick <lock fd>
+/// <dir>`: name itself [`HELPER_COMM`], make the commit request for the filesystem holding
+/// `dir`, exit. It holds the lock descriptor it was handed, never reading it, until it exits.
+/// None when this process is not the helper. Runs before anything else in `main`: no runtime,
+/// no logging, no config.
+pub fn main_if_helper() -> Option<i32> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next()? != HELPER_ARG {
+        return None;
+    }
+    let (Some(lock), Some(dir)) = (args.next(), args.next()) else {
+        return Some(2);
+    };
+    Some(helper_main(&lock, Path::new(&dir)))
+}
+
+fn helper_main(lock: &std::ffi::OsStr, dir: &Path) -> i32 {
+    // SAFETY: PR_SET_NAME reads a NUL-terminated string of at most 16 bytes.
+    unsafe { libc::prctl(libc::PR_SET_NAME, HELPER_COMM.as_ptr()) };
+    let Some(lock) = lock.to_str().and_then(|fd| fd.parse::<libc::c_int>().ok()) else {
+        return 2;
+    };
+    // The lock is held through this descriptor until exit; nothing here closes it.
+    // SAFETY: fcntl F_GETFD only reads the descriptor's flags.
+    if unsafe { libc::fcntl(lock, libc::F_GETFD) } < 0 {
+        return 2;
+    }
+    let Ok(dir) = std::fs::File::open(dir) else {
+        return 1;
+    };
+    let mut transid = 0u64;
+    // SAFETY: the descriptor is open and `transid` is a live u64, the size the request
+    // number encodes.
+    let rc = unsafe {
+        libc::ioctl(
+            dir.as_raw_fd(),
+            BTRFS_IOC_START_SYNC as _,
+            &mut transid as *mut u64,
+        )
+    };
+    if rc == 0 {
+        0
+    } else {
+        1
+    }
 }
 
 /// [`drop_deleted_subvolumes`] on a blocking thread.
@@ -205,13 +398,18 @@ mod tests {
             ioc(WRITE, 0x94, 65, std::mem::size_of::<SubvolWait>())
         );
         assert_eq!(BTRFS_IOC_START_SYNC, ioc(READ, 0x94, 24, 8));
+        assert_eq!(std::mem::size_of::<FsInfo>(), 1024);
+        assert_eq!(std::mem::offset_of!(FsInfo, fsid), 16);
+        assert_eq!(std::mem::offset_of!(FsInfo, metadata_uuid), 64);
+        assert_eq!(BTRFS_IOC_FS_INFO, ioc(READ, 0x94, 31, 1024));
     }
 
     /// A path that cannot be opened asks nothing and fails nothing.
     #[test]
     fn a_missing_path_asks_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(drop_deleted_subvolumes(&dir.path().join("gone")), None);
+        let helper = || -> std::process::Command { unreachable!("nothing to ask") };
+        assert_eq!(ask(&dir.path().join("gone"), dir.path(), helper), None);
     }
 
     /// The body of `name` in `source`, up to the closing brace at the start of a line.
@@ -225,56 +423,238 @@ mod tests {
 
     /// The deleting process never makes the commit request itself: it can wait out the
     /// transaction kthread's whole interval, and a bulk prune that made it once per deleted
-    /// snapshot ran for over 86 minutes (#2307). The request is made only in the grandchild
-    /// of `request_commit_detached`, which nothing waits for, and only by a caller that holds
-    /// the filesystem's in-flight name. A kernel that loses the kthread's wakeup is not
-    /// something a unit test can produce on every run, so the structure is held here.
+    /// snapshot ran for over 86 minutes (#2307). The request is made only by the helper
+    /// ([`helper_main`]), and only by a caller that holds the filesystem's in-flight lock.
     #[test]
-    fn the_commit_request_is_made_by_a_detached_grandchild() {
+    fn the_commit_request_is_made_by_the_helper_alone() {
         let source = include_str!("cleaner.rs");
-        let drop_now = body(source, "pub fn drop_deleted_subvolumes(");
+        let drop_now = body(source, "fn ask(");
         assert!(
             !drop_now.contains("BTRFS_IOC_START_SYNC as"),
             "drop_deleted_subvolumes makes the commit request in the deleting process"
         );
-        let named = drop_now
-            .find("kick_in_flight_socket(&dir)?")
-            .expect("one request in flight");
-        let detached = drop_now
-            .find("request_commit_detached(")
-            .expect("the request is detached");
-        assert!(
-            named < detached,
-            "the in-flight name is taken before the request"
-        );
-        let request = body(source, "fn request_commit_detached(");
-        let grandchild = request
-            .find("if libc::fork() == 0 {")
-            .expect("a grandchild");
-        let ioctl = request
-            .find("BTRFS_IOC_START_SYNC as")
-            .expect("the request");
-        let reaped = request
-            .find("libc::waitpid(child")
-            .expect("the child is reaped");
-        assert!(grandchild < ioctl && ioctl < reaped, "{request}");
+        let locked = drop_now.find("take_in_flight(").expect("one request in flight");
+        let spawned = drop_now.find("spawn_helper(").expect("the request is the helper's");
+        assert!(locked < spawned, "the in-flight lock is taken before the helper starts");
+        let helper = body(source, "fn helper_main(");
+        assert!(helper.contains("BTRFS_IOC_START_SYNC as"), "{helper}");
         let code = &source[..source.find("#[cfg(test)]").unwrap()];
         assert_eq!(code.matches("BTRFS_IOC_START_SYNC as").count(), 1);
     }
 
-    /// While another process holds the filesystem's in-flight name, a caller asks nothing,
-    /// and once the name is free it is taken again.
+    /// While another process holds the in-flight lock a caller asks nothing, and once it is
+    /// free it is taken again. The lock file is the store owner's alone (0600): any user who
+    /// could open it could keep every request off.
     #[test]
-    fn one_commit_request_in_flight_per_filesystem() {
+    fn one_commit_request_in_flight_per_lock() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let file = std::fs::File::open(dir.path()).unwrap();
-        let held = kick_in_flight_socket(&file).expect("the name is free");
+        let path = dir.path().join("test-kick.lock");
+        let held = take_in_flight(&path).expect("the lock is free");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         assert!(
-            kick_in_flight_socket(&file).is_none(),
+            take_in_flight(&path).is_none(),
             "a second request while one is in flight"
         );
         drop(held);
-        assert!(kick_in_flight_socket(&file).is_some());
+        assert!(take_in_flight(&path).is_some());
+    }
+
+    /// "One request per filesystem" is keyed on the filesystem's id, which every subvolume of
+    /// it shares. `statfs`'s `f_fsid` is per subvolume on btrfs (the snapshots directory and a
+    /// VM's disk directory differ), so a key on it let one request per subvolume run at once.
+    #[tokio::test]
+    async fn two_subvolumes_of_one_filesystem_share_one_key() {
+        let dir = tempfile::tempdir_in("/mnt/fcvm-btrfs").expect("temp dir on the btrfs store");
+        assert_eq!(
+            nix::sys::statfs::statfs(dir.path()).unwrap().filesystem_type(),
+            nix::sys::statfs::BTRFS_SUPER_MAGIC,
+            "/mnt/fcvm-btrfs is not btrfs here, so this test would not cover a subvolume"
+        );
+        let subvolume = dir.path().join("subvolume");
+        crate::storage::disk::create_dir_or_subvolume(&subvolume)
+            .await
+            .unwrap();
+        assert!(crate::storage::disk::is_btrfs_subvolume(&subvolume));
+        let outer = std::fs::File::open(dir.path()).unwrap();
+        let inner = std::fs::File::open(&subvolume).unwrap();
+        let fsid = |f: &std::fs::File| nix::sys::statfs::fstatfs(f).unwrap().filesystem_id();
+        assert_ne!(
+            fsid(&outer),
+            fsid(&inner),
+            "f_fsid no longer differs per subvolume, so this test shows nothing"
+        );
+        let key = filesystem_uuid(&outer).expect("btrfs answers BTRFS_IOC_FS_INFO");
+        assert_eq!(
+            filesystem_uuid(&inner),
+            Some(key),
+            "two subvolumes of one filesystem have different in-flight keys"
+        );
+    }
+
+    /// Run as the helper when this test binary was started as one (below).
+    fn helper_if_asked() {
+        let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        if let Some(at) = args.iter().position(|arg| arg == HELPER_ARG) {
+            std::process::exit(helper_main(&args[at + 1], Path::new(&args[at + 2])));
+        }
+    }
+
+    /// Wait for `ready` at most two minutes, polling the state it reads; panic naming `what`.
+    fn await_state(what: &str, mut ready: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while !ready() {
+            assert!(std::time::Instant::now() < deadline, "never saw {what}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// The helper is a process of its own and not a copy of the caller: it is exec'd (no
+    /// mapping of the caller's), has its own name, moves itself to the cgroup the caller came
+    /// from, runs in a session of its own and holds the lock and nothing else of the caller's.
+    /// The call returns while the helper is still in its request, and the helper is reaped
+    /// once it exits, leaving the lock free.
+    ///
+    /// The helper is this test binary run as one ([`helper_if_asked`]). Its `dir` is a FIFO,
+    /// whose open blocks until the test opens the other end, so the helper is inspected while
+    /// it waits there; the ioctl on the FIFO then fails at once (ENOTTY), as on any filesystem
+    /// but btrfs. The cgroup's `cgroup.procs` is a plain file here, which shows the write.
+    #[test]
+    fn the_helper_is_exec_d_and_holds_only_the_lock() {
+        use std::os::fd::AsRawFd;
+        helper_if_asked();
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("dir");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let lock_path = dir.path().join("test-kick.lock");
+        let lock = take_in_flight(&lock_path).unwrap();
+        let procs = dir.path().join("cgroup.procs");
+        std::fs::write(&procs, "").unwrap();
+        let procs: &'static std::ffi::CStr = Box::leak(
+            std::ffi::CString::new(procs.to_str().unwrap())
+                .unwrap()
+                .into_boxed_c_str(),
+        );
+
+        // A descriptor this process inherited without close-on-exec (a harness's pipe), and
+        // a mapping of a file.
+        let (pipe_read, pipe_write) = nix::unistd::pipe().unwrap();
+        // SAFETY: clearing FD_CLOEXEC on an open descriptor this test owns.
+        assert_eq!(unsafe { libc::fcntl(pipe_write.as_raw_fd(), libc::F_SETFD, 0) }, 0);
+        let pipe_link = std::fs::read_link(format!("/proc/self/fd/{}", pipe_write.as_raw_fd()))
+            .unwrap();
+        let mapped_path = dir.path().join("mapped");
+        std::fs::write(&mapped_path, [1u8; 4096]).unwrap();
+        let mapped = std::fs::File::open(&mapped_path).unwrap();
+        // SAFETY: a private read-only mapping of a 4 KiB file, unmapped below.
+        let map = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                mapped.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(map, libc::MAP_FAILED);
+
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args([
+            "--exact",
+            "storage::cleaner::tests::the_helper_is_exec_d_and_holds_only_the_lock",
+            "--nocapture",
+            "--test-threads=1",
+        ]);
+        let pid = spawn_helper(command, lock, &fifo, Some(procs)).expect("the helper started");
+        // Whatever fails below, the helper does not stay blocked on the FIFO.
+        struct Release(std::path::PathBuf);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&self.0);
+            }
+        }
+        use std::os::unix::fs::OpenOptionsExt;
+        let release = Release(fifo.clone());
+
+        let tasks = || -> Vec<std::path::PathBuf> {
+            std::fs::read_dir(format!("/proc/{pid}/task"))
+                .map(|dir| dir.flatten().map(|task| task.path()).collect())
+                .unwrap_or_default()
+        };
+        await_state("the helper waiting in its open of the FIFO", || {
+            tasks().iter().any(|task| {
+                std::fs::read_to_string(task.join("syscall")).is_ok_and(|call| {
+                    call.split_whitespace().next() == Some(&libc::SYS_openat.to_string())
+                })
+            })
+        });
+
+        let comms: Vec<String> = tasks()
+            .iter()
+            .filter_map(|task| std::fs::read_to_string(task.join("comm")).ok())
+            .map(|comm| comm.trim().to_string())
+            .collect();
+        assert!(
+            comms.iter().any(|comm| comm.as_bytes() == HELPER_COMM.to_bytes()),
+            "no thread of the helper is named {HELPER_COMM:?}: {comms:?}"
+        );
+        let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
+        assert!(
+            !maps.contains(mapped_path.to_str().unwrap()),
+            "the helper holds the caller's mapping of {}",
+            mapped_path.display()
+        );
+        let links: Vec<std::path::PathBuf> = std::fs::read_dir(format!("/proc/{pid}/fd"))
+            .unwrap()
+            .flatten()
+            .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+            .collect();
+        assert!(
+            !links.contains(&pipe_link),
+            "the helper holds the caller's pipe: {links:?}"
+        );
+        assert!(
+            links.contains(&lock_path),
+            "the helper does not hold the lock: {links:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&procs.to_str().unwrap()).unwrap(),
+            "0",
+            "the helper did not move itself to the caller's origin cgroup"
+        );
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let session: u32 = stat[stat.rfind(')').unwrap() + 2..]
+            .split_whitespace()
+            .nth(3)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(session, pid, "the helper is not in a session of its own");
+
+        drop(release);
+        await_state("the helper exiting and being reaped", || {
+            std::fs::metadata(format!("/proc/{pid}")).is_err()
+        });
+        assert!(
+            take_in_flight(&lock_path).is_some(),
+            "the lock outlived the helper"
+        );
+        drop(pipe_write);
+        let mut buf = [0u8; 1];
+        assert_eq!(
+            nix::unistd::read(&pipe_read, &mut buf).unwrap(),
+            0,
+            "the pipe has another writer"
+        );
+        // SAFETY: the mapping made above, unused since.
+        unsafe { libc::munmap(map, 4096) };
     }
 
     /// Every deletion of a snapshot subvolume asks the cleaner to drop it now (#2266). A

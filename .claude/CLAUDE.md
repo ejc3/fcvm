@@ -3489,10 +3489,17 @@ fcvm runs two microVM backends behind a pluggable `Hypervisor` trait (`src/hyper
   reflink waited on a reservation ticket behind it, 0.6 to 1.3 s, together. `remove_snapshot_dir` and a VM's teardown
   (a generation mapped by the VMM is queued only when the VMM exits) count the queued dead subvolumes
   (`BTRFS_IOC_SUBVOL_SYNC_WAIT`) and, when there are some, ask for a commit (`BTRFS_IOC_START_SYNC`), on whose pass the
-  transaction kthread wakes the cleaner. The request is made by a detached grandchild, never by the deleting process,
-  and at most one is in flight per filesystem (an abstract socket named by the filesystem id): the request waits for
-  its transaction to start committing, and one made while the kthread is in a commit of its own waits the kthread's
-  whole 30 s interval. Made in the deleting process (#2277), teardowns waited 30.0 s in
+  transaction kthread wakes the cleaner. The request is made by a helper, `fcvm __btrfs-kick` (comm
+  `fcvm-btrfs-kick`), never by the deleting process: the request waits for its transaction to start committing, and
+  one made while the kthread is in a commit of its own waits the kthread's whole 30 s interval. The helper is exec'd
+  (none of the caller's mappings), moves itself to the cgroup its caller left for its VM scope before the exec (the
+  scope's `rmdir` does not meet it), keeps none of the caller's descriptors but the lock, and is reaped by a thread
+  of the caller. At most one is in flight per filesystem and data directory: it holds an exclusive `flock` on
+  `<data_dir>/btrfs-kick-<filesystem uuid>.lock` (0600; the uuid from `BTRFS_IOC_FS_INFO`, which every subvolume
+  shares), and a caller that finds it held asks nothing. Only the fcvm binary starts it (`cleaner::enable`), not a
+  library caller. It holds two descriptors on the store until it exits, so an `umount` of the store within one
+  commit interval of a deletion can fail with EBUSY. The stray-VM checks (`scripts/lib/vm-evidence.sh`,
+  `bench/chromium/corpus_mem.py`) leave it out. Made in the deleting process (#2277), teardowns waited 30.0 s in
   `btrfs_commit_transaction_async < btrfs_ioctl_start_sync`, and a bulk `snapshots prune --all` of 447 snapshots ran
   over 86 minutes on CI (#2307). Remounting the store with `commit=1` (a commit and a cleaner pass every
   second) measured worse: p50 142 ms and p99 354 ms, against 130 and 172 on the default in the same session.
