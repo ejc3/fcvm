@@ -1897,8 +1897,9 @@ either, so nothing is named for it. While a report says `false` (the frame proce
 cannot bind) the coordinator publishes none of the host's frame
 names: they leave `state.renders.frame_url`, `frame_url_v4` and the subzone, as a host's that
 leaves do, and the coordinator mints none. The first report after that without `false` names
-the socket again under a new label, and so does a new hello from the host (an agent that
-dialed again), which starts without the old agent's `false`. A report without the field (an agent built before it)
+the socket again under a new label. A new hello does not: it says nothing of the socket and
+can come from the same agent dialing again, so a `false` stands until a report says
+otherwise. A report without the field (an agent built before it)
 counts as serving, so a rolling deploy in either order keeps a serving host's names; a
 coordinator built before the field ignores it.
 
