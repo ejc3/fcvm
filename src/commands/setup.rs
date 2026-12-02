@@ -457,17 +457,29 @@ fn stage_runner_bundle(
     extras: &[(&str, &std::path::Path)],
     out: &std::path::Path,
 ) -> Result<usize> {
+    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    let parent = match out.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-        _ => PathBuf::from("."),
+    // Stage beside the destination itself, not beside a spelling of it: the parent of `.` or
+    // `out/.` is the destination.
+    let out = if out.exists() {
+        std::fs::canonicalize(out).with_context(|| format!("resolving {}", out.display()))?
+    } else {
+        std::path::absolute(out).with_context(|| format!("resolving {}", out.display()))?
     };
+    let out = out.as_path();
+    let parent = out
+        .parent()
+        .with_context(|| format!("{} has no parent directory", out.display()))?
+        .to_path_buf();
     std::fs::create_dir_all(&parent).with_context(|| format!("creating {}", parent.display()))?;
     let staging = tempfile::Builder::new()
         .prefix(".runner-bundle-")
         .tempdir_in(&parent)
         .with_context(|| format!("making a staging directory in {}", parent.display()))?;
     let root = staging.path().to_path_buf();
+    // tempfile makes the directory 0700; the bundle is read by whoever runs fcvm.
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755))
+        .with_context(|| format!("opening {} to every user", root.display()))?;
     let mut copied: Vec<PathBuf> = Vec::new();
     let mut copy = |from: &Path, rel: PathBuf| -> Result<()> {
         let to = root.join(&rel);
@@ -490,16 +502,25 @@ fn stage_runner_bundle(
             .and_then(|n| n.to_str())
             .with_context(|| format!("{} has no file name", asset.display()))?;
         let parent = asset.parent().context("an asset has no directory")?;
-        let mut siblings: Vec<PathBuf> = std::fs::read_dir(parent)
-            .with_context(|| format!("reading {}", parent.display()))?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| {
-                p.is_file()
-                    && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                        n.starts_with(&format!("{name}.")) && !n.ends_with(".lock")
-                    })
-            })
-            .collect();
+        let mut siblings: Vec<PathBuf> = Vec::new();
+        for entry in
+            std::fs::read_dir(parent).with_context(|| format!("reading {}", parent.display()))?
+        {
+            let entry = entry.with_context(|| format!("reading {}", parent.display()))?;
+            let file_name = entry.file_name();
+            let Some(n) = file_name.to_str() else {
+                continue;
+            };
+            if !n.starts_with(&format!("{name}.")) || n.ends_with(".lock") {
+                continue;
+            }
+            let kind = entry
+                .file_type()
+                .with_context(|| format!("reading {}", entry.path().display()))?;
+            if kind.is_file() {
+                siblings.push(entry.path());
+            }
+        }
         siblings.sort();
         for sibling in siblings {
             let rel = sibling.strip_prefix(assets_dir)?.to_path_buf();
