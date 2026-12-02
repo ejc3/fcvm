@@ -41,8 +41,8 @@ jobs:
         with:
           name: runner-bundle-x86_64
           path: |
-            /out/fcvm-runner-bundle-x86_64.tar.zst
-            /out/fcvm-runner-bundle-x86_64.tar.zst.sha256
+            /out/fcvm-runner-bundle-x86_64.tar.gz
+            /out/fcvm-runner-bundle-x86_64.tar.gz.sha256
             /out/bundle/MANIFEST
           if-no-files-found: error
           retention-days: 14
@@ -75,16 +75,16 @@ jobs:
             echo "$tag already exists; it is never replaced" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          sha=$(cut -d' ' -f1 fcvm-runner-bundle-x86_64.tar.zst.sha256)
+          sha=$(cut -d' ' -f1 fcvm-runner-bundle-x86_64.tar.gz.sha256)
           {
             echo "fcvm runner bundle of $SHA, built in rust:1-bookworm (glibc 2.36)."
             echo
-            echo "fcvm-runner-bundle-x86_64.tar.zst sha256: $sha"
+            echo "fcvm-runner-bundle-x86_64.tar.gz sha256: $sha"
             echo
             echo '```'
             cat MANIFEST
             echo '```'
           } > notes.md
           gh release create "$tag" -R "$REPO" --target "$SHA" --title "$tag" --notes-file notes.md --latest=false \
-            fcvm-runner-bundle-x86_64.tar.zst fcvm-runner-bundle-x86_64.tar.zst.sha256
+            fcvm-runner-bundle-x86_64.tar.gz fcvm-runner-bundle-x86_64.tar.gz.sha256
           echo "Published $tag, sha256 $sha" >> "$GITHUB_STEP_SUMMARY"
