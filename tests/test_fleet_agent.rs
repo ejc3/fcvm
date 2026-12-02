@@ -1156,8 +1156,7 @@ async fn the_agent_runs_and_feeds_its_aggregator() {
     // Browsers: TLS on the IPv4 port, the stream and the health check only.
     let https = reqwest::Client::builder()
         .use_rustls_tls()
-        .tls_built_in_root_certs(false)
-        .add_root_certificate(reqwest::Certificate::from_pem(ck.cert.pem().as_bytes()).unwrap())
+        .tls_certs_only([reqwest::Certificate::from_pem(ck.cert.pem().as_bytes()).unwrap()])
         .resolve(
             "agg.fleet.test",
             std::net::SocketAddr::from((publish_ip, tls_port)),

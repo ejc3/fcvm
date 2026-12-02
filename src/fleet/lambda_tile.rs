@@ -50,7 +50,7 @@ pub async fn run(args: FleetLambdaTileArgs) -> Result<()> {
 /// The environment as the tunnel names it: a random id and when it started.
 fn environment() -> (String, u64) {
     let mut b = [0u8; 6];
-    rand::Rng::fill(&mut rand::rng(), &mut b[..]);
+    rand::RngExt::fill(&mut rand::rng(), &mut b[..]);
     (hex::encode(b), super::now_ms())
 }
 

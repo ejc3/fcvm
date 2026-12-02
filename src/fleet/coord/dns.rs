@@ -173,7 +173,7 @@ pub fn needs_names(zone: &str, f: &Fact) -> bool {
 
 /// A label for one launch of `id`, never made before (8 random base32 characters).
 pub fn mint(id: &str) -> String {
-    use rand::Rng;
+    use rand::RngExt;
     const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz234567";
     let mut r = rand::rng();
     let token: String = (0..8)
