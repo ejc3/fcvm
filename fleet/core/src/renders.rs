@@ -467,8 +467,12 @@ impl Renders {
             Some(h) => {
                 let state = self.hosts.entry(host.to_string()).or_default();
                 state.hello = h.clone();
-                // A new agent: no notice of its own yet.
+                // A new agent: no notice of its own yet, and nothing said yet of its frame
+                // socket. The last report is still shown.
                 state.draining = false;
+                if let Some(r) = &mut state.report {
+                    r.serving = None;
+                }
             }
             None => {
                 self.hosts.remove(host);
@@ -944,6 +948,28 @@ mod tests {
         );
         assert_eq!(r.hosts.len(), 1);
         assert_eq!(r.hosts["h1"].report_at, 5);
+    }
+
+    /// A host that says hello again (an agent that dialed again replaces its connection
+    /// with no `AgentGone`) is a new agent: what the old one said of its frame socket does
+    /// not keep the new one unnamed until its first report. Its last report is still shown.
+    #[test]
+    fn a_new_hello_does_not_keep_the_old_agents_not_serving() {
+        let mut r = with_host();
+        r.report(
+            "h1",
+            &RendersReport {
+                at: 1,
+                serving: Some(false),
+                ..Default::default()
+            },
+            2,
+        );
+        assert!(!r.hosts["h1"].serving());
+        r.agent_hello("h1", Some(&host()));
+        assert!(r.hosts["h1"].serving());
+        assert_eq!(r.hosts["h1"].report_at, 2);
+        assert!(r.hosts["h1"].report.is_some());
     }
 
     #[test]
