@@ -675,6 +675,36 @@ mod runner_bundle_tests {
     }
 
     #[test]
+    fn every_user_can_read_the_bundle() {
+        // An image unpacks the bundle as root and runs fcvm as another user, and tar keeps
+        // the bundle root's mode, so a private (0700) staging directory locks that user out.
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        fs::create_dir_all(&store).unwrap();
+        let exe = tmp.path().join("fcvm-bin");
+        fs::write(&exe, b"fcvm").unwrap();
+        let out = tmp.path().join("out");
+        stage_runner_bundle(&store, &[], &[("fcvm", exe.as_path())], &out).unwrap();
+        let mode = fs::metadata(&out).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755, "bundle root mode {mode:o}");
+    }
+
+    #[test]
+    fn a_destination_named_with_a_dot_stages_beside_it() {
+        // `--runner-bundle .` from an empty directory: staging must not land inside it.
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        fs::create_dir_all(&store).unwrap();
+        let exe = tmp.path().join("fcvm-bin");
+        fs::write(&exe, b"fcvm").unwrap();
+        let out = tmp.path().join("out");
+        fs::create_dir_all(&out).unwrap();
+        stage_runner_bundle(&store, &[], &[("fcvm", exe.as_path())], &out.join(".")).unwrap();
+        assert_eq!(fs::read(out.join("fcvm")).unwrap(), b"fcvm");
+    }
+
+    #[test]
     fn a_firecracker_set_only_on_the_default_profile_is_bundled() {
         let mut plan: crate::setup::rootfs::Plan =
             toml::from_str(include_str!("../../rootfs-config.toml")).unwrap();
