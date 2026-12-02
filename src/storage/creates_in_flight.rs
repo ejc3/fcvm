@@ -13,13 +13,14 @@
 //! against 124 to 125 ms and 163 ms (#2301). On the stock 7.0 kernel with the store on a
 //! loop device the median moved too (33 to 40 ms against 12).
 //!
-//! The mark is per directory of snapshots, so per data directory: a create in another data
-//! directory on the same filesystem (root's beside a user's) commits on the same filesystem
-//! and is not seen.
+//! The mark is per btrfs filesystem, because the commit it predicts is: the file is named
+//! by the filesystem's UUID (`BTRFS_IOC_FS_INFO`) in a directory every user can write
+//! ([`MARK_DIR`]), so a create in another data directory on the same filesystem (root's
+//! beside a user's) is seen. A directory of snapshots on a filesystem that answers no such
+//! ioctl keeps its own file inside it, as it did before.
 //!
 //! Every snapshot create holds a read lock (an open file description lock, which the kernel
-//! drops when the process dies) on the first byte of one file in the directory that holds the
-//! snapshots ([`CreateInFlight`]). A clone tests that byte without taking it
+//! drops when the process dies) on the first byte of that file ([`CreateInFlight`]). A clone tests that byte without taking it
 //! ([`a_create_is_in_flight`]), and takes one of the file's [`REFLINK_SLOTS`] reflink slots
 //! (a write lock on one of the bytes after it, [`take_reflink_slot`]) while it reflinks, so at
 //! most that many clones reflink at once: reflinks run one after another on the tree the
@@ -31,10 +32,50 @@ use std::path::{Path, PathBuf};
 /// The most clones of one store that reflink their disk at once.
 pub const REFLINK_SLOTS: u64 = 8;
 
-/// The mark file of the snapshots directory `snapshots_dir`. `+` is not a character of a
-/// snapshot name, so the name is never a snapshot's or one of its sibling files'.
+/// The directory that holds the per-filesystem mark files: world-writable with the sticky
+/// bit, as `/tmp` is, so root and every user share the file of one filesystem.
+pub const MARK_DIR: &str = "/tmp/fcvm-fs-marks";
+
+/// Replaces [`MARK_DIR`] when set (tests give each process a directory of its own).
+pub const MARK_DIR_ENV: &str = "FCVM_FS_MARK_DIR";
+
+/// `BTRFS_IOC_FS_INFO`: `_IOR(0x94, 31, struct btrfs_ioctl_fs_info_args)`, a 1024-byte struct.
+const BTRFS_IOC_FS_INFO: libc::c_ulong = (2 << 30) | (1024 << 16) | (0x94 << 8) | 31;
+
+/// The UUID of the btrfs filesystem that holds `dir`, or None when `dir` is not on one (or
+/// does not exist). `struct btrfs_ioctl_fs_info_args` is `max_id: u64`, `num_devices: u64`
+/// and then `fsid: [u8; 16]`.
+fn filesystem_id(dir: &Path) -> Option<[u8; 16]> {
+    let dir = std::fs::File::open(dir).ok()?;
+    let mut args = [0u8; 1024];
+    // SAFETY: the descriptor is open and `args` is the 1024 bytes the ioctl writes.
+    let rc = unsafe { libc::ioctl(dir.as_raw_fd(), BTRFS_IOC_FS_INFO as _, args.as_mut_ptr()) };
+    (rc == 0).then(|| args[16..32].try_into().unwrap())
+}
+
+/// The mark file for a directory of snapshots whose filesystem is `fsid`: one file per
+/// filesystem in `mark_dir`, else (no `fsid`) one inside the directory. `+` is not a
+/// character of a snapshot name, so the in-directory name is never a snapshot's or one of
+/// its sibling files'.
+fn mark_path_in(snapshots_dir: &Path, mark_dir: &Path, fsid: Option<[u8; 16]>) -> PathBuf {
+    match fsid {
+        Some(id) => {
+            let hex: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
+            mark_dir.join(format!("{hex}.lock"))
+        }
+        None => snapshots_dir.join("+creates-in-flight.lock"),
+    }
+}
+
+fn mark_dir() -> PathBuf {
+    std::env::var_os(MARK_DIR_ENV)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(MARK_DIR))
+}
+
+/// The mark file of the snapshots directory `snapshots_dir`.
 pub fn mark_path(snapshots_dir: &Path) -> PathBuf {
-    snapshots_dir.join("+creates-in-flight.lock")
+    mark_path_in(snapshots_dir, &mark_dir(), filesystem_id(snapshots_dir))
 }
 
 /// `fcntl(F_OFD_*)` on byte `byte` of `file`, with lock type `kind`. Returns the lock type
@@ -58,29 +99,83 @@ fn ofd_lock(
     Ok(lock.l_type as libc::c_int)
 }
 
-/// The mark file, made readable and writable by every user when this call makes it, as the
-/// store's other lock files are: root and a user can share a data directory.
-fn open_mark(snapshots_dir: &Path, create: bool) -> std::io::Result<std::fs::File> {
+/// Make `dir` (and its parents) if need be, world-writable with the sticky bit, for the
+/// per-filesystem files. Failure is left to the open that follows.
+fn ensure_mark_dir(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if std::fs::create_dir_all(dir).is_ok() {
+        // Only the directory this call made is changed: a failure (not the owner) is fine.
+        let mode = std::fs::metadata(dir).map(|m| m.permissions().mode());
+        if mode.is_ok_and(|mode| mode & 0o7777 != 0o1777) {
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o1777));
+        }
+    }
+}
+
+/// Make the mark file `path` readable and writable by every user, atomically: it is made
+/// under a name of its own, given its mode, and only then linked to `path`, so no other user
+/// can open it while it is still read-only (the creating process's umask would leave it 0644
+/// until a later `set_permissions`, and an opener then gets the read-only fallback and takes
+/// no slot). A file that is already there is left alone.
+fn make_mark_file(path: &Path) -> std::io::Result<()> {
+    make_mark_file_with(path, || ())
+}
+
+/// [`make_mark_file`], calling `before_link` once the file is staged and has its mode, which
+/// is the last moment `path` does not exist.
+fn make_mark_file_with(path: &Path, before_link: impl FnOnce()) -> std::io::Result<()> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let path = mark_path(snapshots_dir);
-    match std::fs::OpenOptions::new()
-        .read(true)
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let staged = path.with_extension(format!(
+        "tmp.{}.{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let file = std::fs::OpenOptions::new()
         .write(true)
-        .open(&path)
-    {
+        .create_new(true)
+        .mode(0o666)
+        .open(&staged)?;
+    let linked = file
+        .set_permissions(std::fs::Permissions::from_mode(0o666))
+        .and_then(|()| {
+            before_link();
+            std::fs::hard_link(&staged, path)
+        });
+    let _ = std::fs::remove_file(&staged);
+    match linked {
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        other => other,
+    }
+}
+
+/// The mark file of `snapshots_dir`, made readable and writable by every user when this call
+/// makes it, as the store's other lock files are: root and a user can share a data directory.
+fn open_mark(snapshots_dir: &Path, create: bool) -> std::io::Result<std::fs::File> {
+    let dir = mark_dir();
+    let path = mark_path_in(snapshots_dir, &dir, filesystem_id(snapshots_dir));
+    open_mark_file(&path, create)
+}
+
+fn open_mark_file(path: &Path, create: bool) -> std::io::Result<std::fs::File> {
+    let open_rw = || {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+    };
+    match open_rw() {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && create => {
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(0o666)
-                .open(&path)?;
-            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o666));
-            Ok(file)
+            if let Some(parent) = path.parent() {
+                if parent == mark_dir() {
+                    ensure_mark_dir(parent);
+                }
+            }
+            make_mark_file(path)?;
+            open_rw()
         }
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            std::fs::OpenOptions::new().read(true).open(&path)
+            std::fs::OpenOptions::new().read(true).open(path)
         }
         opened => opened,
     }
@@ -120,6 +215,23 @@ pub fn take_reflink_slot(snapshots_dir: &Path) -> Option<ReflinkSlot> {
     (1..=REFLINK_SLOTS)
         .any(|byte| ofd_lock(&file, libc::F_OFD_SETLK, libc::F_WRLCK, byte).is_ok())
         .then_some(ReflinkSlot { _file: file })
+}
+
+/// Take a reflink slot of `snapshots_dir`, waiting for one to be released when all
+/// [`REFLINK_SLOTS`] are held: for a reflink that has no cheaper way to be made (an extra
+/// disk), where [`take_reflink_slot`] gives a clone the subvolume snapshot instead. Blocks in
+/// the kernel on one slot's byte, chosen by a counter so that waiters spread over the slots,
+/// and returns when its holder drops it or dies. None when the mark file cannot be written.
+pub fn wait_reflink_slot(snapshots_dir: &Path) -> Option<ReflinkSlot> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let file = open_mark(snapshots_dir, true).ok()?;
+    let free = (1..=REFLINK_SLOTS)
+        .any(|byte| ofd_lock(&file, libc::F_OFD_SETLK, libc::F_WRLCK, byte).is_ok());
+    if !free {
+        let turn = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % REFLINK_SLOTS;
+        ofd_lock(&file, libc::F_OFD_SETLKW, libc::F_WRLCK, 1 + turn).ok()?;
+    }
+    Some(ReflinkSlot { _file: file })
 }
 
 #[cfg(test)]
@@ -259,6 +371,120 @@ mod tests {
                 "{create} marks itself after it touches the store"
             );
         }
+    }
+
+    /// A mark file made on a filesystem every mark of which is the same file: two directories
+    /// of snapshots with one filesystem id share a mark and its slots, and one with none keeps
+    /// its own file inside it.
+    #[test]
+    fn marks_are_per_filesystem_when_there_is_a_filesystem_id() {
+        let marks = Path::new("/m");
+        let id = Some([0xab; 16]);
+        assert_eq!(
+            mark_path_in(Path::new("/a/snapshots"), marks, id),
+            mark_path_in(Path::new("/b/snapshots"), marks, id),
+        );
+        assert_ne!(
+            mark_path_in(Path::new("/a"), marks, id),
+            mark_path_in(Path::new("/a"), marks, Some([0xcd; 16])),
+        );
+        assert_eq!(
+            mark_path_in(Path::new("/a"), marks, None),
+            Path::new("/a/+creates-in-flight.lock")
+        );
+        assert_ne!(
+            mark_path_in(Path::new("/a"), marks, None),
+            mark_path_in(Path::new("/b"), marks, None)
+        );
+    }
+
+    /// Where a store's snapshots directory is on btrfs, a create in one data directory is
+    /// seen by a clone of another on the same filesystem.
+    #[test]
+    fn a_create_in_another_data_directory_on_the_filesystem_is_seen() {
+        let Ok(root) = tempfile::tempdir_in("/mnt/fcvm-btrfs") else {
+            panic!("no temp dir on the btrfs store, which every host that runs these tests has");
+        };
+        let marks = tempfile::tempdir().unwrap();
+        std::env::set_var(MARK_DIR_ENV, marks.path());
+        let (one, two) = (root.path().join("one"), root.path().join("two"));
+        std::fs::create_dir_all(&one).unwrap();
+        std::fs::create_dir_all(&two).unwrap();
+        assert!(filesystem_id(&one).is_some(), "the store is not btrfs here");
+        assert!(!a_create_is_in_flight(&two));
+        let create = mark_create_in_flight(&one).unwrap();
+        assert!(
+            a_create_is_in_flight(&two),
+            "a create in another data directory on the same filesystem was not seen"
+        );
+        drop(create);
+        assert!(!a_create_is_in_flight(&two));
+        // the slots are the filesystem's too
+        let held: Vec<_> = (0..REFLINK_SLOTS)
+            .map(|_| take_reflink_slot(&one).expect("a free slot"))
+            .collect();
+        assert!(
+            take_reflink_slot(&two).is_none(),
+            "every slot of the filesystem is held"
+        );
+        drop(held);
+    }
+
+    /// The mark file does not exist at its path until it has its final mode: it is staged
+    /// under another name and linked, so no other user can open it read-only (and then take
+    /// no slot) in between, and it ends up readable and writable whatever the umask.
+    #[test]
+    fn the_mark_file_appears_with_its_final_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mark.lock");
+        // SAFETY: umask only changes this process's mask; it is put back below.
+        let before = unsafe { libc::umask(0o077) };
+        let mut seen_before_link = None;
+        let made = make_mark_file_with(&path, || {
+            seen_before_link = Some(path.exists());
+        });
+        unsafe { libc::umask(before) };
+        made.unwrap();
+        assert_eq!(
+            seen_before_link,
+            Some(false),
+            "the file was at its path before its mode was set"
+        );
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o666);
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            1,
+            "the staged name is gone"
+        );
+        // a second maker finds it there and leaves it
+        make_mark_file(&path).unwrap();
+    }
+
+    /// Waiting for a reflink slot never lets more than REFLINK_SLOTS holders at once, and
+    /// every waiter gets one.
+    #[test]
+    fn waiting_for_a_reflink_slot_is_bounded_by_the_slots() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let (active, most) = (AtomicU64::new(0), AtomicU64::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..(REFLINK_SLOTS * 3) {
+                scope.spawn(|| {
+                    let slot = wait_reflink_slot(dir.path()).expect("a slot");
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(now, Ordering::SeqCst);
+                    for _ in 0..50 {
+                        std::thread::yield_now();
+                    }
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    drop(slot);
+                });
+            }
+        });
+        assert!(most.load(Ordering::SeqCst) <= REFLINK_SLOTS);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
     }
 
     /// The mark file's name is never a snapshot's or a snapshot sibling's.
