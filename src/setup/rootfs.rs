@@ -3109,6 +3109,8 @@ async fn boot_vm_for_setup(
                 is_read_only: false,
                 partuuid: None,
                 rate_limiter: None,
+                io_engine: crate::firecracker::api::measured_io_engine(),
+                num_queues: crate::firecracker::api::measured_num_queues(),
             },
         )
         .await?;

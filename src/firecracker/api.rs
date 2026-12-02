@@ -336,6 +336,32 @@ pub struct Drive {
     pub partuuid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate_limiter: Option<RateLimiter>,
+    /// Measurement only: the drive's io_engine, from FCVM_DRIVE_IO_ENGINE.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_engine: Option<String>,
+    /// Measurement only: the drive's num_queues, from FCVM_DRIVE_NUM_QUEUES.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_queues: Option<u16>,
+}
+
+/// Measurement only: the num_queues every drive gets, when FCVM_DRIVE_NUM_QUEUES names one.
+pub fn measured_num_queues() -> Option<u16> {
+    let queues = std::env::var("FCVM_DRIVE_NUM_QUEUES").ok().and_then(|v| v.parse::<u16>().ok()).filter(|n| *n > 0);
+    if let Some(queues) = queues {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!("IOENGINE every drive is given num_queues={queues}"));
+    }
+    queues
+}
+
+/// Measurement only: the io_engine every drive gets, when FCVM_DRIVE_IO_ENGINE names one.
+pub fn measured_io_engine() -> Option<String> {
+    let engine = std::env::var("FCVM_DRIVE_IO_ENGINE").ok().filter(|v| !v.is_empty());
+    if let Some(engine) = &engine {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!("IOENGINE every drive is given io_engine={engine}"));
+    }
+    engine
 }
 
 /// Body of `PUT /pmem/{id}`. Firecracker's PmemConfig is `deny_unknown_fields`, so

@@ -792,14 +792,29 @@ fn publish(path: &Path, content: &[u8]) -> Result<()> {
     use std::io::Write;
     let dir = path.parent().context("a marker has a directory")?;
     let temp = dir.join(format!("{STAGING_PREFIX}{}", uuid::Uuid::new_v4()));
+    let started = std::time::Instant::now();
+    let mut marks: Vec<(&str, u128)> = Vec::new();
     let written = (|| {
         let mut file = std::fs::File::create(&temp)?;
+        marks.push(("create", started.elapsed().as_millis()));
         file.write_all(content)?;
         file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+        marks.push(("write+chmod", started.elapsed().as_millis()));
         file.sync_all()?;
+        marks.push(("fsync", started.elapsed().as_millis()));
         std::fs::rename(&temp, path)?;
-        std::fs::File::open(dir)?.sync_all()
+        marks.push(("rename", started.elapsed().as_millis()));
+        let dir_file = std::fs::File::open(dir)?;
+        marks.push(("open dir", started.elapsed().as_millis()));
+        let synced = dir_file.sync_all();
+        marks.push(("fsync dir", started.elapsed().as_millis()));
+        synced
     })();
+    tracing::info!(
+        "BINDDIAG publish {}: cumulative ms {:?}",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        marks
+    );
     if written.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
@@ -910,12 +925,28 @@ fn bound(scan: &StoreScan, record: Option<&Record>, host: &Host) -> bool {
 /// another place than `located` between the two calls. `Ok(None)`, for a reader only: the
 /// store has no runtime directory in this boot, so it has no VMs. An error refuses the
 /// command; the table in the module documentation says when.
+/// Measurement only: one line per step, with the time since the step before.
+pub(crate) fn binddiag(step: &str) {
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, std::time::Instant)>> =
+        std::sync::Mutex::new(None);
+    let now = std::time::Instant::now();
+    let mut last = LAST.lock().unwrap();
+    let (first, previous) = last.unwrap_or((now, now));
+    tracing::info!(
+        "BINDDIAG step {step}: +{} ms (at {} ms)",
+        now.duration_since(previous).as_millis(),
+        now.duration_since(first).as_millis()
+    );
+    *last = Some((first, now));
+}
+
 pub fn bind(
     data_dir: &Path,
     located: &RuntimeDir,
     access: Access,
     host: &Host,
 ) -> Result<Option<RuntimeDir>> {
+    binddiag("bind entered");
     let store = data_dir.join(STORE_MARKERS);
     let served = canonical(data_dir);
     // The directory to go on in: the one the store's record of this boot names, unless
@@ -961,6 +992,7 @@ pub fn bind(
     let runtime = settle(&scan);
     let record = read_record(&runtime.dir)?;
     check(&scan, record.as_ref(), &runtime)?;
+    binddiag("first scan, record and check");
     if access == Access::Read {
         let agree = scan
             .binding
@@ -976,6 +1008,7 @@ pub fn bind(
         .with_context(|| format!("making the data directory {}", data_dir.display()))?;
     let owner = store_owner(data_dir)?;
     make_dir(&store, 0o755, owner, host)?;
+    binddiag("data directory and store directory made");
     let lock_path = store.join(BINDING_LOCK);
     let lock_file = std::fs::OpenOptions::new()
         .read(true)
@@ -992,18 +1025,24 @@ pub fn bind(
     let _lock = Flock::lock(lock_file, FlockArg::LockExclusive)
         .map_err(|(_, error)| error)
         .with_context(|| format!("locking {}", lock_path.display()))?;
+    binddiag("lock taken");
 
     // What another writer did while this one waited for the lock: it may have bound the
     // store, and to another place than this command located.
     let scan = scan_store(&store)?;
     let runtime = settle(&scan);
     let record = read_record(&runtime.dir)?;
+    binddiag(&format!(
+        "second scan and record, {} entries in the store",
+        std::fs::read_dir(&store).map(|entries| entries.count()).unwrap_or(0)
+    ));
     if bound(&scan, record.as_ref(), host) {
         check_runtime_dir(&runtime, owner.0, host)?;
         return Ok(Some(found(runtime)));
     }
     check(&scan, record.as_ref(), &runtime)?;
 
+    binddiag("second check");
     // The marker first: a build that keeps its states here refuses the store from now on,
     // so what is removed next is not written again behind this one's back.
     if scan.layout.as_deref() != Some(STORE_LAYOUT) {
@@ -1012,14 +1051,19 @@ pub fn bind(
             format!("{STORE_LAYOUT}\n").as_bytes(),
         )?;
     }
+    binddiag("layout marker");
     remove_old_entries(&store)?;
+    binddiag("old entries removed");
 
     make_runtime_dir(&runtime, owner, host)?;
+    binddiag("runtime directory made");
     let _place = hold_place(&runtime, owner, host)?;
+    binddiag("place held");
     // No process of an earlier boot is left to own a state: its directories go, here and
     // in the store's own place when this boot's states are kept elsewhere.
     let this_boot = runtime.dir.file_name().unwrap_or_default();
     remove_other_boots(place_dir(&runtime)?, this_boot);
+    binddiag("other boots removed from the place");
     let on_store = data_dir.join(STORE_PLACE);
     if runtime.place != Place::Store && check_dir(&on_store, &[owner.0, 0]).is_ok() {
         remove_other_boots(&on_store, this_boot);
@@ -1041,7 +1085,9 @@ pub fn bind(
             id
         }
     };
+    binddiag("other boots on the store, and the record");
     make_dir(&runtime.dir.join("state"), 0o755, owner, host)?;
+    binddiag("state directory made");
     let binding = Binding {
         runtime_dir: runtime.dir.clone(),
         place: runtime.place,
@@ -1052,6 +1098,7 @@ pub fn bind(
         &store.join(BINDING_FILE),
         &serde_json::to_vec_pretty(&binding)?,
     )?;
+    binddiag("binding published");
     tracing::info!(
         data_dir = %data_dir.display(),
         runtime_dir = %runtime.dir.display(),

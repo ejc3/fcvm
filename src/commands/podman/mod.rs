@@ -2293,10 +2293,12 @@ async fn prepare_vm_for_lifecycle(
     // sun_path. bind() then fails with ENAMETOOLONG and surfaces far away from
     // the cause (observed as "VolumeServer failed to signal ready: channel
     // closed"), so refuse it here where the path can still be named.
+    crate::runtime_dir::binddiag("launch: before the runtime directory");
     paths::check_socket_path_budget(&vm_id)?;
     let data_dir = paths::create_vm_runtime_dir(&vm_id)
         .await
         .context("creating VM data directory")?;
+    crate::runtime_dir::binddiag("launch: runtime directory made");
 
     // All image modes use the cache path directly (read-only):
     // - Overlay: ext4 storage image as additionalImageStore

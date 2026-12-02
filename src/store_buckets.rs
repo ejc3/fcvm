@@ -92,14 +92,36 @@ pub fn ensure_at(parent: &impl AsFd, parent_path: &Path, bucket: &str) -> Result
         .metadata()
         .with_context(|| format!("reading {}", parent_path.display()))?;
     let mut made = 0;
+    let loop_started = std::time::Instant::now();
+    let mut slowest = (0u128, String::new());
+    let mut slow = 0;
+    let mut marks: Vec<u128> = Vec::new();
     for name in names() {
+        let one = std::time::Instant::now();
         if exists(&*lockable, &name).with_context(|| at(parent_path, &name))? {
             continue;
         }
         make(&lockable, &name, &owner)
             .with_context(|| format!("making the bucket {}", parent_path.join(&name).display()))?;
         made += 1;
+        let ms = one.elapsed().as_millis();
+        if ms > slowest.0 {
+            slowest = (ms, name.to_string());
+        }
+        if ms >= 20 {
+            slow += 1;
+        }
+        if made % 32 == 0 {
+            marks.push(loop_started.elapsed().as_millis());
+        }
     }
+    tracing::info!(
+        "BINDDIAG buckets: made {made} in {} ms; slowest {} ms ({}); {slow} took 20 ms or more; elapsed ms at every 32nd {:?}",
+        loop_started.elapsed().as_millis(),
+        slowest.0,
+        slowest.1,
+        marks
+    );
     Ok(made)
 }
 

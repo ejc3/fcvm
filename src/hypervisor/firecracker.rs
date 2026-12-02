@@ -168,6 +168,8 @@ impl Hypervisor for FirecrackerBackend {
                     is_read_only: drive.is_read_only,
                     partuuid: None,
                     rate_limiter: None,
+                    io_engine: crate::firecracker::api::measured_io_engine(),
+                    num_queues: crate::firecracker::api::measured_num_queues(),
                 },
             )
             .await

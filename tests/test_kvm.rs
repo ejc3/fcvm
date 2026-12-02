@@ -1390,6 +1390,7 @@ set -e
 LEVEL=${1:-unknown}
 echo "=== L${LEVEL} BASIC CHECK ==="
 echo "Kernel: $(uname -r)"
+dmesg 2>/dev/null | grep -E "arch_timer|cp15 timer" | sed "s/^/TIMER_L${LEVEL} /" || true
 echo "Memory: $(grep MemAvailable /proc/meminfo | awk '{print $2/1024 " MB"}')"
 # One COUNTER_L<level> line: whether this level's user space reads the counter its
 # kernel keeps time with (tests/nested/counter_check.py). It never fails the level;
@@ -1398,6 +1399,10 @@ echo "Memory: $(grep MemAvailable /proc/meminfo | awk '{print $2/1024 " MB"}')"
 # here would be reported as a missing marker 19 minutes later instead of as this line.
 timeout 30 python3 "$(dirname "$0")/counter_check.py" "$LEVEL" ||
     echo "COUNTER_L${LEVEL} FAIL the check did not finish in 30 s (exit $?)"
+if [ -c /dev/ttyS0 ]; then timeout 120 python3 -c 'import os,sys,time,termios
+fd=os.open("/dev/ttyS0",os.O_WRONLY|os.O_NOCTTY)
+t=time.monotonic(); os.write(fd,b"."*2047+b"\n"); termios.tcdrain(fd)
+print("CONSOLE_L%s 2048 bytes to ttyS0 in %.3f s" % (sys.argv[1], time.monotonic()-t))' "$LEVEL" || echo "CONSOLE_L${LEVEL} write failed ($?)"; else echo "CONSOLE_L${LEVEL} no /dev/ttyS0"; fi
 echo "=== END L${LEVEL} ==="
 echo "MARKER_L${LEVEL}_OK"
 "#
@@ -2092,6 +2097,81 @@ set -ex
 {level_script} {level}
 {large_script_call} {level}
 
+mkdir -p /mnt/fcvm-btrfs/l3cap/out /mnt/fcvm-btrfs/nd
+python3 -c 'import os,sys,time
+d,out=sys.argv[1],sys.argv[2]
+f=open(out,"a",buffering=1)
+n=0; worst=0.0; last=time.monotonic()
+up=lambda: open("/proc/uptime").read().split()[0]
+while True:
+    t=time.monotonic()
+    try:
+        os.mkdir(d); os.rmdir(d)
+    except OSError:
+        pass
+    dt=time.monotonic()-t; n+=1
+    worst=max(worst,dt)
+    if dt>=0.05:
+        f.write("SLOW wall=%.3f uptime=%s took_ms=%.0f\n" % (time.time(), up(), dt*1000))
+    if t-last>=5:
+        f.write("BEAT wall=%.3f uptime=%s ops=%d worst_ms=%.0f\n" % (time.time(), up(), n, worst*1000)); n=0; worst=0.0; last=t
+    time.sleep(0.05)' /mnt/fcvm-btrfs/nd/.fuse-probe-{level}-$$ /mnt/fcvm-btrfs/l3cap/out/fuse-probe-L{level}.log &
+
+python3 -c 'import sys,time
+out=sys.argv[1]
+f=open(out,"a",buffering=1<<20)
+def vm():
+    d=dict(l.split() for l in open("/proc/vmstat"))
+    return d.get("nr_dirty","?"),d.get("nr_writeback","?")
+def disk():
+    try:
+        v=open("/sys/block/vda/stat").read().split()
+        return v[4],v[6],v[8]
+    except OSError:
+        return "?","?","?"
+i=0
+while True:
+    a,b=vm(); w,sec,infl=disk()
+    f.write("DISK wall=%.3f uptime=%s dirty=%s writeback=%s writes=%s write_sectors=%s inflight=%s\n" % (time.time(), open("/proc/uptime").read().split()[0], a, b, w, sec, infl))
+    i+=1
+    if i%20==0: f.flush()
+    time.sleep(0.5)' /mnt/fcvm-btrfs/l3cap/out/disk-probe-L{level}.log &
+
+python3 -c 'import os,sys,time,collections
+out=sys.argv[1]
+f=open(out,"a",buffering=1<<20)
+pid=None; n=0
+def find():
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            try:
+                if open("/proc/"+d+"/comm").read().strip()=="firecracker": return d
+            except OSError: pass
+    return None
+sec=None; c=collections.Counter()
+while True:
+    if pid is None or not os.path.exists("/proc/"+pid):
+        pid=find()
+        if pid is None:
+            time.sleep(0.2); continue
+        t0=time.time()
+        f.write("FCPID wall=%.3f pid=%s\n" % (t0, pid))
+    now=time.time()
+    if sec is not None and int(now)!=sec:
+        f.write("FC wall=%d since_start=%d %s\n" % (sec, sec-int(t0), " ".join("%s=%d" % (k,v) for k,v in sorted(c.items()))))
+        c.clear(); n+=1
+        if n%10==0: f.flush()
+    sec=int(now)
+    try:
+        for tid in os.listdir("/proc/"+pid+"/task"):
+            b="/proc/"+pid+"/task/"+tid
+            name=open(b+"/comm").read().strip().replace(" ","_")
+            sc=open(b+"/syscall").read().split()
+            c[name+":"+(sc[0] if sc and sc[0]!="running" and sc[0]!="-1" else "run")]+=1
+    except OSError:
+        pass
+    time.sleep(0.05)' /mnt/fcvm-btrfs/l3cap/out/fc-probe-L{level}.log &
+
 echo "L{level}: Importing image from shared cache..."
 podman load -i {image_cache}/{digest}.oci.tar
 podman tag sha256:{digest} localhost/nested-test 2>/dev/null || true
@@ -2123,6 +2203,10 @@ echo "L{level}: Starting L{next_level} VM..."
 # path length, not the filesystem.
 NESTED_DATA=/mnt/fcvm-btrfs/nd/$(cut -c1-8 /proc/sys/kernel/random/uuid)
 mkdir -p $NESTED_DATA/state $NESTED_DATA/vm-disks
+( for _ in $(seq 1 900); do p=$(pgrep -f "fcvm podman run --no-snapshot --name l{next_level}" | head -1); [ -n "$p" ] && break; sleep 0.2; done
+  for _ in $(seq 1 120); do FCVM_DATA_DIR=$NESTED_DATA timeout 10 fcvm exec --pid "$p" --vm -- true >/dev/null 2>&1 && break; sleep 2; done
+  sleep 42
+  FCVM_DATA_DIR=$NESTED_DATA timeout 90 fcvm exec --pid "$p" --vm -- sh -c "echo ==UPTIME; cat /proc/uptime; echo ==JOURNAL; journalctl -b -o short-monotonic --no-pager | tail -n 600; echo ==TIMERS; systemctl list-timers --all --no-pager; echo ==PROCESSES; ps -eo pid,etimes,stat,comm --sort=-etimes | tail -n 80; echo ==INTERRUPTS; cat /proc/interrupts; echo ==VMSTAT; grep -E 'oom_kill|pgfault|pgmajfault|nr_dirty|nr_writeback|allocstall|compact_stall' /proc/vmstat" > /mnt/fcvm-btrfs/l3cap/out/guest-L{next_level}.log 2>&1 ) &
 FCVM_DATA_DIR=$NESTED_DATA FCVM_FUSE_TRACE_RATE=100 FCVM_FUSE_MAX_WRITE={fuse_max_write} fcvm podman run \
     --no-snapshot \
     --name l{next_level} \
@@ -2156,6 +2240,81 @@ set -ex
 {net_script_call} {level}
 {hop} serve {level}
 
+mkdir -p /mnt/fcvm-btrfs/l3cap/out /mnt/fcvm-btrfs/nd
+python3 -c 'import os,sys,time
+d,out=sys.argv[1],sys.argv[2]
+f=open(out,"a",buffering=1)
+n=0; worst=0.0; last=time.monotonic()
+up=lambda: open("/proc/uptime").read().split()[0]
+while True:
+    t=time.monotonic()
+    try:
+        os.mkdir(d); os.rmdir(d)
+    except OSError:
+        pass
+    dt=time.monotonic()-t; n+=1
+    worst=max(worst,dt)
+    if dt>=0.05:
+        f.write("SLOW wall=%.3f uptime=%s took_ms=%.0f\n" % (time.time(), up(), dt*1000))
+    if t-last>=5:
+        f.write("BEAT wall=%.3f uptime=%s ops=%d worst_ms=%.0f\n" % (time.time(), up(), n, worst*1000)); n=0; worst=0.0; last=t
+    time.sleep(0.05)' /mnt/fcvm-btrfs/nd/.fuse-probe-{level}-$$ /mnt/fcvm-btrfs/l3cap/out/fuse-probe-L{level}.log &
+
+python3 -c 'import sys,time
+out=sys.argv[1]
+f=open(out,"a",buffering=1<<20)
+def vm():
+    d=dict(l.split() for l in open("/proc/vmstat"))
+    return d.get("nr_dirty","?"),d.get("nr_writeback","?")
+def disk():
+    try:
+        v=open("/sys/block/vda/stat").read().split()
+        return v[4],v[6],v[8]
+    except OSError:
+        return "?","?","?"
+i=0
+while True:
+    a,b=vm(); w,sec,infl=disk()
+    f.write("DISK wall=%.3f uptime=%s dirty=%s writeback=%s writes=%s write_sectors=%s inflight=%s\n" % (time.time(), open("/proc/uptime").read().split()[0], a, b, w, sec, infl))
+    i+=1
+    if i%20==0: f.flush()
+    time.sleep(0.5)' /mnt/fcvm-btrfs/l3cap/out/disk-probe-L{level}.log &
+
+python3 -c 'import os,sys,time,collections
+out=sys.argv[1]
+f=open(out,"a",buffering=1<<20)
+pid=None; n=0
+def find():
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            try:
+                if open("/proc/"+d+"/comm").read().strip()=="firecracker": return d
+            except OSError: pass
+    return None
+sec=None; c=collections.Counter()
+while True:
+    if pid is None or not os.path.exists("/proc/"+pid):
+        pid=find()
+        if pid is None:
+            time.sleep(0.2); continue
+        t0=time.time()
+        f.write("FCPID wall=%.3f pid=%s\n" % (t0, pid))
+    now=time.time()
+    if sec is not None and int(now)!=sec:
+        f.write("FC wall=%d since_start=%d %s\n" % (sec, sec-int(t0), " ".join("%s=%d" % (k,v) for k,v in sorted(c.items()))))
+        c.clear(); n+=1
+        if n%10==0: f.flush()
+    sec=int(now)
+    try:
+        for tid in os.listdir("/proc/"+pid+"/task"):
+            b="/proc/"+pid+"/task/"+tid
+            name=open(b+"/comm").read().strip().replace(" ","_")
+            sc=open(b+"/syscall").read().split()
+            c[name+":"+(sc[0] if sc and sc[0]!="running" and sc[0]!="-1" else "run")]+=1
+    except OSError:
+        pass
+    time.sleep(0.05)' /mnt/fcvm-btrfs/l3cap/out/fc-probe-L{level}.log &
+
 echo "L{level}: Importing image from shared cache..."
 podman load -i {image_cache}/{digest}.oci.tar
 podman tag sha256:{digest} localhost/nested-test 2>/dev/null || true
@@ -2187,6 +2346,10 @@ echo "L{level}: Starting L{next_level} VM..."
 # path length, not the filesystem.
 NESTED_DATA=/mnt/fcvm-btrfs/nd/$(cut -c1-8 /proc/sys/kernel/random/uuid)
 mkdir -p $NESTED_DATA/state $NESTED_DATA/vm-disks
+( for _ in $(seq 1 900); do p=$(pgrep -f "fcvm podman run --no-snapshot --name l{next_level}" | head -1); [ -n "$p" ] && break; sleep 0.2; done
+  for _ in $(seq 1 120); do FCVM_DATA_DIR=$NESTED_DATA timeout 10 fcvm exec --pid "$p" --vm -- true >/dev/null 2>&1 && break; sleep 2; done
+  sleep 42
+  FCVM_DATA_DIR=$NESTED_DATA timeout 90 fcvm exec --pid "$p" --vm -- sh -c "echo ==UPTIME; cat /proc/uptime; echo ==JOURNAL; journalctl -b -o short-monotonic --no-pager | tail -n 600; echo ==TIMERS; systemctl list-timers --all --no-pager; echo ==PROCESSES; ps -eo pid,etimes,stat,comm --sort=-etimes | tail -n 80; echo ==INTERRUPTS; cat /proc/interrupts; echo ==VMSTAT; grep -E 'oom_kill|pgfault|pgmajfault|nr_dirty|nr_writeback|allocstall|compact_stall' /proc/vmstat" > /mnt/fcvm-btrfs/l3cap/out/guest-L{next_level}.log 2>&1 ) &
 FCVM_DATA_DIR=$NESTED_DATA FCVM_FUSE_TRACE_RATE=100 FCVM_FUSE_MAX_WRITE={fuse_max_write} fcvm podman run \
     --no-snapshot \
     --name l{next_level} \
@@ -2218,6 +2381,81 @@ set -ex
 # Run script for this level
 {level_script} {level}
 
+mkdir -p /mnt/fcvm-btrfs/l3cap/out /mnt/fcvm-btrfs/nd
+python3 -c 'import os,sys,time
+d,out=sys.argv[1],sys.argv[2]
+f=open(out,"a",buffering=1)
+n=0; worst=0.0; last=time.monotonic()
+up=lambda: open("/proc/uptime").read().split()[0]
+while True:
+    t=time.monotonic()
+    try:
+        os.mkdir(d); os.rmdir(d)
+    except OSError:
+        pass
+    dt=time.monotonic()-t; n+=1
+    worst=max(worst,dt)
+    if dt>=0.05:
+        f.write("SLOW wall=%.3f uptime=%s took_ms=%.0f\n" % (time.time(), up(), dt*1000))
+    if t-last>=5:
+        f.write("BEAT wall=%.3f uptime=%s ops=%d worst_ms=%.0f\n" % (time.time(), up(), n, worst*1000)); n=0; worst=0.0; last=t
+    time.sleep(0.05)' /mnt/fcvm-btrfs/nd/.fuse-probe-{level}-$$ /mnt/fcvm-btrfs/l3cap/out/fuse-probe-L{level}.log &
+
+python3 -c 'import sys,time
+out=sys.argv[1]
+f=open(out,"a",buffering=1<<20)
+def vm():
+    d=dict(l.split() for l in open("/proc/vmstat"))
+    return d.get("nr_dirty","?"),d.get("nr_writeback","?")
+def disk():
+    try:
+        v=open("/sys/block/vda/stat").read().split()
+        return v[4],v[6],v[8]
+    except OSError:
+        return "?","?","?"
+i=0
+while True:
+    a,b=vm(); w,sec,infl=disk()
+    f.write("DISK wall=%.3f uptime=%s dirty=%s writeback=%s writes=%s write_sectors=%s inflight=%s\n" % (time.time(), open("/proc/uptime").read().split()[0], a, b, w, sec, infl))
+    i+=1
+    if i%20==0: f.flush()
+    time.sleep(0.5)' /mnt/fcvm-btrfs/l3cap/out/disk-probe-L{level}.log &
+
+python3 -c 'import os,sys,time,collections
+out=sys.argv[1]
+f=open(out,"a",buffering=1<<20)
+pid=None; n=0
+def find():
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            try:
+                if open("/proc/"+d+"/comm").read().strip()=="firecracker": return d
+            except OSError: pass
+    return None
+sec=None; c=collections.Counter()
+while True:
+    if pid is None or not os.path.exists("/proc/"+pid):
+        pid=find()
+        if pid is None:
+            time.sleep(0.2); continue
+        t0=time.time()
+        f.write("FCPID wall=%.3f pid=%s\n" % (t0, pid))
+    now=time.time()
+    if sec is not None and int(now)!=sec:
+        f.write("FC wall=%d since_start=%d %s\n" % (sec, sec-int(t0), " ".join("%s=%d" % (k,v) for k,v in sorted(c.items()))))
+        c.clear(); n+=1
+        if n%10==0: f.flush()
+    sec=int(now)
+    try:
+        for tid in os.listdir("/proc/"+pid+"/task"):
+            b="/proc/"+pid+"/task/"+tid
+            name=open(b+"/comm").read().strip().replace(" ","_")
+            sc=open(b+"/syscall").read().split()
+            c[name+":"+(sc[0] if sc and sc[0]!="running" and sc[0]!="-1" else "run")]+=1
+    except OSError:
+        pass
+    time.sleep(0.05)' /mnt/fcvm-btrfs/l3cap/out/fc-probe-L{level}.log &
+
 echo "L{level}: Importing image from shared cache..."
 podman load -i {image_cache}/{digest}.oci.tar
 podman tag sha256:{digest} localhost/nested-test 2>/dev/null || true
@@ -2249,7 +2487,17 @@ echo "L{level}: Starting L{next_level} VM..."
 # path length, not the filesystem.
 NESTED_DATA=/mnt/fcvm-btrfs/nd/$(cut -c1-8 /proc/sys/kernel/random/uuid)
 mkdir -p $NESTED_DATA/state $NESTED_DATA/vm-disks
-FCVM_DATA_DIR=$NESTED_DATA FCVM_FUSE_TRACE_RATE=100 FCVM_FUSE_MAX_WRITE={fuse_max_write} fcvm podman run \
+( for _ in $(seq 1 900); do p=$(pgrep -f "fcvm podman run --no-snapshot --name l{next_level}" | head -1); [ -n "$p" ] && break; sleep 0.2; done
+  for _ in $(seq 1 120); do FCVM_DATA_DIR=$NESTED_DATA timeout 10 fcvm exec --pid "$p" --vm -- true >/dev/null 2>&1 && break; sleep 2; done
+  sleep 42
+  FCVM_DATA_DIR=$NESTED_DATA timeout 90 fcvm exec --pid "$p" --vm -- sh -c "echo ==UPTIME; cat /proc/uptime; echo ==JOURNAL; journalctl -b -o short-monotonic --no-pager | tail -n 600; echo ==TIMERS; systemctl list-timers --all --no-pager; echo ==PROCESSES; ps -eo pid,etimes,stat,comm --sort=-etimes | tail -n 80; echo ==INTERRUPTS; cat /proc/interrupts; echo ==VMSTAT; grep -E 'oom_kill|pgfault|pgmajfault|nr_dirty|nr_writeback|allocstall|compact_stall' /proc/vmstat" > /mnt/fcvm-btrfs/l3cap/out/guest-L{next_level}.log 2>&1 ) &
+if [ -e /mnt/fcvm-btrfs/l3cap/burst-{level} ]; then
+  echo "BURST start uptime=$(cut -d' ' -f1 /proc/uptime)" >> /mnt/fcvm-btrfs/l3cap/out/burst-L{level}.log
+  ( dd if=/dev/zero of=/var/tmp/fcup-burst bs=1M count=700 conv=fsync 2>&1 | tail -n 1 >> /mnt/fcvm-btrfs/l3cap/out/burst-L{level}.log
+    echo "BURST done uptime=$(cut -d' ' -f1 /proc/uptime)" >> /mnt/fcvm-btrfs/l3cap/out/burst-L{level}.log
+    rm -f /var/tmp/fcup-burst ) &
+fi
+env FCVM_DATA_DIR=$NESTED_DATA FCVM_FUSE_TRACE_RATE=100 FCVM_FUSE_MAX_WRITE={fuse_max_write} $(cat /mnt/fcvm-btrfs/l3cap/env-{level} 2>/dev/null) fcvm podman run \
     --no-snapshot \
     --name l{next_level} \
     --network bridged \
@@ -2259,7 +2507,8 @@ FCVM_DATA_DIR=$NESTED_DATA FCVM_FUSE_TRACE_RATE=100 FCVM_FUSE_MAX_WRITE={fuse_ma
     --kernel {kernel} \
     --map /mnt/fcvm-btrfs:/mnt/fcvm-btrfs \
     --cmd {next_script} \
-    localhost/nested-test
+    localhost/nested-test 2>&1 | /mnt/fcvm-btrfs/l3cap/tap.sh {level} "$NESTED_DATA"
+exit ${{PIPESTATUS[0]}}
 "#,
                 level_script = level_script,
                 level = level,
