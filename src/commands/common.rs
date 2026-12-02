@@ -6556,7 +6556,11 @@ const GUEST_FREEZE_MARK_DIR: &str = "/run/fcvm";
 
 fn thaw_guest_filesystems_command_in(mark_dir: &str, token: Option<&str>) -> Vec<String> {
     let mark = match token {
-        Some(token) => format!(": > '{mark_dir}/freeze-cancel.{token}'; "),
+        // In a subshell: a failed redirection on a special builtin ends a dash script, and
+        // the unfreezes below must run whether or not the mark could be written.
+        Some(token) => format!(
+            "mkdir -p '{mark_dir}' 2>/dev/null; ( : > '{mark_dir}/freeze-cancel.{token}' ) 2>/dev/null; "
+        ),
         None => String::new(),
     };
     vec![
@@ -12397,6 +12401,18 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         guest.release_freeze();
         assert!(freeze.wait().unwrap().success());
         assert_eq!(guest.frozen(), ["frozen._"]);
+    }
+
+    /// A thaw whose mark cannot be written still unfreezes: dash ends a script when a
+    /// redirection on a special builtin such as `:` fails.
+    #[test]
+    fn a_thaw_whose_mark_cannot_be_written_still_unfreezes() {
+        let guest = FakeFreezeGuest::new();
+        std::fs::write(guest.dir.path().join("frozen._"), "").unwrap();
+        let command = thaw_guest_filesystems_command_in("/proc/no-such-dir/fcvm", Some("t"));
+        let status = guest.run(&command).wait().unwrap();
+        assert!(status.success());
+        assert_eq!(guest.frozen(), Vec::<String>::new());
     }
 
     /// Fail unless each of `steps` appears in `body`, in that order.
