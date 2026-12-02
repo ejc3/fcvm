@@ -71,10 +71,14 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP/bundle"
           tag="runner-bundle-${SHA:0:12}"
-          if gh release view "$tag" -R "$REPO" >/dev/null 2>&1; then
+          if out=$(gh release view "$tag" -R "$REPO" 2>&1); then
             echo "$tag already exists; it is never replaced" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
+          case "$out" in
+            *"release not found"*) ;;
+            *) echo "cannot tell whether release $tag exists: $out" >&2; exit 1 ;;
+          esac
           sha=$(cut -d' ' -f1 fcvm-runner-bundle-x86_64.tar.gz.sha256)
           {
             echo "fcvm runner bundle of $SHA, built in rust:1-bookworm (glibc 2.36)."
