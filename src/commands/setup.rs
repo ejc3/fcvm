@@ -88,6 +88,17 @@ pub async fn cmd_setup(args: SetupArgs) -> Result<()> {
         return write_vmm_artifacts(&config, std::path::Path::new(dir)).await;
     }
 
+    // Make the default profile's runtime assets and write them, with this fcvm, as a bundle
+    // for runner-bundle.yml, then exit. Before the store setup for the same reason as above.
+    if let Some(dir) = args.runner_bundle.as_deref() {
+        let config_path = crate::setup::rootfs::find_config_file(args.config.as_deref())?;
+        let (config, _, _) = load_config(args.config.as_deref())?;
+        paths::init_from_loaded_config(&config);
+        std::fs::create_dir_all(paths::assets_dir())
+            .with_context(|| format!("creating {}", paths::assets_dir().display()))?;
+        return write_runner_bundle(&config, &config_path, std::path::Path::new(dir)).await;
+    }
+
     // Ensure btrfs storage is ready (creates loopback if needed)
     // This must be done before accessing any paths under the configured assets_dir
     crate::setup::ensure_storage(args.config.as_deref()).context("initializing storage")?;
@@ -367,6 +378,220 @@ async fn write_vmm_artifacts(
         .with_context(|| format!("writing {}", manifest.display()))?;
     println!("Wrote {} builds and {}", files.len(), manifest.display());
     Ok(())
+}
+
+/// Make the default profile's kernel, pasta, Firecracker and fc-agent initrd in the store and
+/// write them with this fcvm, its fc-agent and the config to `dir` (`fcvm setup
+/// --runner-bundle`). The rootfs is not made: an image that boots its own disks does not need it.
+async fn write_runner_bundle(
+    config: &crate::setup::rootfs::Plan,
+    config_path: &std::path::Path,
+    dir: &std::path::Path,
+) -> Result<()> {
+    let mut assets = vec![crate::setup::ensure_kernel("default", true, false)
+        .await
+        .context("setting up kernel")?];
+    if let Some(path) = crate::setup::ensure_pasta(config.pasta.as_ref())
+        .await
+        .context("setting up pasta")?
+    {
+        assets.push(path);
+    }
+    // The static archive a Firecracker source build links; the bundle does not carry it.
+    crate::setup::ensure_libseccomp(config.libseccomp.as_ref())
+        .await
+        .context("setting up libseccomp")?;
+    if config.firecracker.is_some() {
+        let profile = get_kernel_profile("default")?
+            .ok_or_else(|| anyhow::anyhow!("default kernel profile not found in config"))?;
+        if let Some(path) = crate::setup::ensure_profile_firecracker(&profile, "default")
+            .await
+            .context("setting up default firecracker")?
+        {
+            assets.push(path);
+        }
+    }
+    assets.push(
+        crate::setup::ensure_fc_agent_initrd(true)
+            .await
+            .context("setting up fc-agent initrd")?,
+    );
+    let fcvm = std::env::current_exe().context("finding this fcvm")?;
+    let fc_agent = crate::setup::rootfs::find_fc_agent_binary()?;
+    let files = stage_runner_bundle(
+        &paths::assets_dir(),
+        &assets,
+        &[
+            ("fcvm", fcvm.as_path()),
+            ("fc-agent", fc_agent.as_path()),
+            ("rootfs-config.toml", config_path),
+        ],
+        dir,
+    )?;
+    println!("Wrote {} files and MANIFEST to {}", files, dir.display());
+    Ok(())
+}
+
+/// Copy `assets` (files under `assets_dir`) to `out/assets/` at the same relative paths, with
+/// each one's siblings named `<file>.<suffix>` (Firecracker's confinement filters), and
+/// `extras` to `out/<name>`, then write `out/MANIFEST`: `fcvm <version>` and one
+/// `<sha256>  ./<path>` line per file, sorted by path. `out` must be absent or empty, so a
+/// bundle never mixes two builds. Returns the number of files copied.
+fn stage_runner_bundle(
+    assets_dir: &std::path::Path,
+    assets: &[std::path::PathBuf],
+    extras: &[(&str, &std::path::Path)],
+    out: &std::path::Path,
+) -> Result<usize> {
+    use std::path::{Path, PathBuf};
+    if out.exists()
+        && std::fs::read_dir(out)
+            .with_context(|| format!("reading {}", out.display()))?
+            .next()
+            .is_some()
+    {
+        anyhow::bail!("{} is not empty", out.display());
+    }
+    let mut copied: Vec<PathBuf> = Vec::new();
+    let mut copy = |from: &Path, rel: PathBuf| -> Result<()> {
+        let to = out.join(&rel);
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        std::fs::copy(from, &to)
+            .with_context(|| format!("copying {} to {}", from.display(), to.display()))?;
+        copied.push(rel);
+        Ok(())
+    };
+    for asset in assets {
+        let rel = asset.strip_prefix(assets_dir).with_context(|| {
+            format!("{} is not under {}", asset.display(), assets_dir.display())
+        })?;
+        copy(asset, Path::new("assets").join(rel))?;
+        let name = asset
+            .file_name()
+            .and_then(|n| n.to_str())
+            .with_context(|| format!("{} has no file name", asset.display()))?;
+        let parent = asset.parent().context("an asset has no directory")?;
+        let mut siblings: Vec<PathBuf> = std::fs::read_dir(parent)
+            .with_context(|| format!("reading {}", parent.display()))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with(&format!("{name}.")))
+            })
+            .collect();
+        siblings.sort();
+        for sibling in siblings {
+            let rel = sibling.strip_prefix(assets_dir)?.to_path_buf();
+            copy(&sibling, Path::new("assets").join(rel))?;
+        }
+    }
+    for (name, from) in extras {
+        copy(from, PathBuf::from(name))?;
+    }
+    copied.sort();
+    let mut manifest = format!("fcvm {}\n", env!("CARGO_PKG_VERSION"));
+    for rel in &copied {
+        let sha = crate::commands::snapshot_export::sha256_hex(&out.join(rel))?;
+        manifest.push_str(&format!("{sha}  ./{}\n", rel.display()));
+    }
+    std::fs::write(out.join("MANIFEST"), manifest)
+        .with_context(|| format!("writing {}", out.join("MANIFEST").display()))?;
+    Ok(copied.len())
+}
+
+#[cfg(test)]
+mod runner_bundle_tests {
+    use super::stage_runner_bundle;
+    use std::fs;
+
+    fn sha(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(bytes))
+    }
+
+    #[test]
+    fn stages_assets_with_their_filters_and_writes_a_sorted_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        fs::create_dir_all(store.join("firecracker")).unwrap();
+        fs::create_dir_all(store.join("initrd")).unwrap();
+        let fc = store.join("firecracker/firecracker-default-abc.bin");
+        fs::write(&fc, b"fc").unwrap();
+        fs::write(
+            store.join("firecracker/firecracker-default-abc.bin.confined-log-1.bpf"),
+            b"bpf",
+        )
+        .unwrap();
+        // Another build in the same store directory is not part of the bundle.
+        fs::write(
+            store.join("firecracker/firecracker-default-old.bin"),
+            b"old",
+        )
+        .unwrap();
+        let initrd = store.join("initrd/fc-agent-123.initrd");
+        fs::write(&initrd, b"initrd").unwrap();
+        fs::write(store.join("initrd/fc-agent-123.lock"), b"").unwrap();
+        let exe = tmp.path().join("fcvm-bin");
+        fs::write(&exe, b"fcvm").unwrap();
+        let out = tmp.path().join("out");
+
+        let n =
+            stage_runner_bundle(&store, &[fc, initrd], &[("fcvm", exe.as_path())], &out).unwrap();
+
+        assert_eq!(n, 4);
+        assert_eq!(
+            fs::read(out.join("assets/firecracker/firecracker-default-abc.bin.confined-log-1.bpf"))
+                .unwrap(),
+            b"bpf"
+        );
+        assert!(!out
+            .join("assets/firecracker/firecracker-default-old.bin")
+            .exists());
+        assert!(!out.join("assets/initrd/fc-agent-123.lock").exists());
+        let manifest = fs::read_to_string(out.join("MANIFEST")).unwrap();
+        let lines: Vec<&str> = manifest.lines().collect();
+        assert_eq!(lines[0], format!("fcvm {}", env!("CARGO_PKG_VERSION")));
+        assert_eq!(
+            &lines[1..],
+            &[
+                format!(
+                    "{}  ./assets/firecracker/firecracker-default-abc.bin",
+                    sha(b"fc")
+                )
+                .as_str(),
+                format!(
+                    "{}  ./assets/firecracker/firecracker-default-abc.bin.confined-log-1.bpf",
+                    sha(b"bpf")
+                )
+                .as_str(),
+                format!("{}  ./assets/initrd/fc-agent-123.initrd", sha(b"initrd")).as_str(),
+                format!("{}  ./fcvm", sha(b"fcvm")).as_str(),
+            ]
+        );
+    }
+
+    #[test]
+    fn refuses_a_non_empty_output_and_an_asset_outside_the_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        fs::create_dir_all(&store).unwrap();
+        let outside = tmp.path().join("elsewhere.bin");
+        fs::write(&outside, b"x").unwrap();
+        let err =
+            stage_runner_bundle(&store, &[outside], &[], &tmp.path().join("out1")).unwrap_err();
+        assert!(format!("{err:#}").contains("is not under"), "{err:#}");
+
+        let full = tmp.path().join("full");
+        fs::create_dir_all(&full).unwrap();
+        fs::write(full.join("left-over"), b"").unwrap();
+        let err = stage_runner_bundle(&store, &[], &[], &full).unwrap_err();
+        assert!(format!("{err:#}").contains("is not empty"), "{err:#}");
+    }
 }
 
 #[cfg(test)]
