@@ -764,8 +764,6 @@ jobs:
         run: |
           sudo rm -rf /tmp/fcvm-test-logs
           mkdir -p /tmp/fcvm-test-logs
-          # Teardown's VMM log copies from an earlier job on this runner are not this job's.
-          sudo find /tmp -maxdepth 1 -name 'fcvm-firecracker-*.log' -delete
           # Record disk I/O for the rest of the job in 10 s samples. The suite's real
           # throughput and IOPS decide whether a runner type without local NVMe (btrfs on
           # EBS instead) would slow it down. It goes to $RUNNER_TEMP, which the runner empties
@@ -783,6 +781,11 @@ jobs:
       - name: Stray microVM guard (pre)
         working-directory: fcvm
         run: ./scripts/ci-stray-vm-guard.sh pre
+      # Teardown's VMM log copies from an earlier job on this runner are not this job's. After
+      # the guard, not before: an fcvm whose VMM the guard kills copies that VMM's log into
+      # /tmp on its way out, and the guard waits for what it killed.
+      - name: Clear earlier jobs' VMM logs
+        run: sudo find /tmp -maxdepth 1 -name 'fcvm-firecracker-*.log' -delete
       - uses: ./fcvm/.github/actions/checkout-deps
       - name: Install Rust
         run: |
@@ -1129,8 +1132,6 @@ jobs:
         run: |
           sudo rm -rf /tmp/fcvm-test-logs
           mkdir -p /tmp/fcvm-test-logs
-          # Teardown's VMM log copies from an earlier job on this runner are not this job's.
-          sudo find /tmp -maxdepth 1 -name 'fcvm-firecracker-*.log' -delete
           # Record disk I/O for the rest of the job in 10 s samples. The suite's real
           # throughput and IOPS decide whether a runner type without local NVMe (btrfs on
           # EBS instead) would slow it down. It goes to $RUNNER_TEMP, which the runner empties
@@ -1148,6 +1149,11 @@ jobs:
       - name: Stray microVM guard (pre)
         working-directory: fcvm
         run: ./scripts/ci-stray-vm-guard.sh pre
+      # Teardown's VMM log copies from an earlier job on this runner are not this job's. After
+      # the guard, not before: an fcvm whose VMM the guard kills copies that VMM's log into
+      # /tmp on its way out, and the guard waits for what it killed.
+      - name: Clear earlier jobs' VMM logs
+        run: sudo find /tmp -maxdepth 1 -name 'fcvm-firecracker-*.log' -delete
       # The root volume is restored lazily from the AMI's snapshot, and the x64 AMI holds
       # root-store image layers the localhost image tests build on. Read them now, while
       # the job builds. Read first in the suite, the pjdfstest export held the layer store
@@ -1502,8 +1508,6 @@ jobs:
         run: |
           sudo rm -rf /tmp/fcvm-test-logs
           mkdir -p /tmp/fcvm-test-logs
-          # Teardown's VMM log copies from an earlier job on this runner are not this job's.
-          sudo find /tmp -maxdepth 1 -name 'fcvm-firecracker-*.log' -delete
           # Record disk I/O for the rest of the job in 10 s samples. The suite's real
           # throughput and IOPS decide whether a runner type without local NVMe (btrfs on
           # EBS instead) would slow it down. It goes to $RUNNER_TEMP, which the runner empties
@@ -1521,6 +1525,11 @@ jobs:
       - name: Stray microVM guard (pre)
         working-directory: fcvm
         run: ./scripts/ci-stray-vm-guard.sh pre
+      # Teardown's VMM log copies from an earlier job on this runner are not this job's. After
+      # the guard, not before: an fcvm whose VMM the guard kills copies that VMM's log into
+      # /tmp on its way out, and the guard waits for what it killed.
+      - name: Clear earlier jobs' VMM logs
+        run: sudo find /tmp -maxdepth 1 -name 'fcvm-firecracker-*.log' -delete
       - uses: ./fcvm/.github/actions/checkout-deps
       - name: Setup KVM and rootless podman
         run: |

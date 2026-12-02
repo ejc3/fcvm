@@ -1246,7 +1246,7 @@ const UPLOADED_DIRECTORIES: &[&str] = &["/tmp/fcvm-test-logs", "/tmp/fcvm-teardo
 /// action, a glob, an expression, a copy of the logs uploaded from elsewhere) is a finding
 /// until it is given a shape here. Not seen: what a composite action or a `run:` command
 /// uploads.
-fn test_log_upload_finding(job: &Value) -> Option<String> {
+fn test_log_upload_finding(job: &Value, workflow_shell: Option<&Value>) -> Option<String> {
     let steps = job.get("steps").and_then(Value::as_sequence)?;
     fn run_of(step: &Value) -> &str {
         step.get("run").and_then(Value::as_str).unwrap_or_default()
@@ -1357,6 +1357,18 @@ fn test_log_upload_finding(job: &Value) -> Option<String> {
     {
         return Some(format!("the reset step `{}` sets {key}", name_of(reset)));
     }
+    // A default shell, on the job or the workflow, replaces the runner's as a step's own
+    // `shell` does: without `-e` a failed removal is followed by a `mkdir -p` that succeeds.
+    let job_shell = job
+        .get("defaults")
+        .and_then(|defaults| defaults.get("run"))
+        .and_then(|run| run.get("shell"));
+    if job_shell.or(workflow_shell).is_some() {
+        return Some(format!(
+            "a default shell is set for the reset step `{}`",
+            name_of(reset)
+        ));
+    }
     let Some(id) = reset.get("id").and_then(Value::as_str) else {
         return Some(format!("the reset step `{}` has no id", name_of(reset)));
     };
@@ -1458,7 +1470,11 @@ fn test_log_uploads_require_the_jobs_own_log_reset() {
             if uploads {
                 uploading.insert(format!("{file}/{name}"));
             }
-            if let Some(finding) = test_log_upload_finding(job) {
+            let workflow_shell = workflow
+                .get("defaults")
+                .and_then(|defaults| defaults.get("run"))
+                .and_then(|run| run.get("shell"));
+            if let Some(finding) = test_log_upload_finding(job, workflow_shell) {
                 findings.push(format!("{file}/{name}: {finding}"));
             }
         }
@@ -1482,7 +1498,7 @@ fn test_log_uploads_require_the_jobs_own_log_reset() {
             "runs-on: [self-hosted, Linux, ARM64]\nsteps:\n{check}{steps}"
         ))
         .unwrap();
-        test_log_upload_finding(&job)
+        test_log_upload_finding(&job, None)
     };
     let reset = "  - name: reset\n    id: logs\n    run: |\n      sudo rm -rf /tmp/fcvm-test-logs\n      mkdir -p /tmp/fcvm-test-logs\n";
     let upload = |condition: &str, paths: &str| {
@@ -1659,6 +1675,26 @@ fn test_log_uploads_require_the_jobs_own_log_reset() {
             &format!("the reset step `reset` sets {key}"),
         );
     }
+    // a default shell on the job, and on the workflow
+    let with_defaults: Value = serde_norway::from_str(&format!(
+        "runs-on: [self-hosted, Linux, ARM64]\ndefaults:\n  run:\n    shell: sh\nsteps:\n{check}{reset}{}",
+        upload(gated, logs)
+    ))
+    .unwrap();
+    assert_eq!(
+        test_log_upload_finding(&with_defaults, None).as_deref(),
+        Some("a default shell is set for the reset step `reset`")
+    );
+    let plain: Value = serde_norway::from_str(&format!(
+        "runs-on: [self-hosted, Linux, ARM64]\nsteps:\n{check}{reset}{}",
+        upload(gated, logs)
+    ))
+    .unwrap();
+    assert_eq!(test_log_upload_finding(&plain, None), None);
+    assert_eq!(
+        test_log_upload_finding(&plain, Some(&Value::String("sh".into()))).as_deref(),
+        Some("a default shell is set for the reset step `reset`")
+    );
     wrong(
         format!(
             "  - name: reset\n    id: logs\n    run: |\n      set +e\n      \
@@ -4329,18 +4365,31 @@ fn host_jobs_upload_the_vmm_logs_teardown_keeps() {
             save < upload,
             "job {job} saves the VMM logs after uploading"
         );
-        // Runners are reused, so the job clears earlier jobs' copies before its tests run.
-        let create = position("Create test log directory")
-            .unwrap_or_else(|| panic!("job {job} creates no test log directory"));
-        assert!(create < save, "job {job}");
-        let clear = steps[create]
-            .get("run")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        assert!(
-            clear.contains("-name 'fcvm-firecracker-*.log' -delete"),
-            "job {job} uploads VMM logs earlier jobs left: {clear}"
+        // Runners are reused, so the job clears earlier jobs' copies before its tests run,
+        // and directly after the pre-run stray microVM guard: an fcvm whose VMM the guard
+        // kills first copies that VMM's log into /tmp on its way out (cleanup_vm's
+        // save_vm_logs), and the guard waits for what it killed, so nothing an earlier job
+        // started writes there once the guard has returned.
+        let guard = position("Stray microVM guard (pre)")
+            .unwrap_or_else(|| panic!("job {job} has no pre-run stray microVM guard"));
+        let clears: Vec<usize> = steps
+            .iter()
+            .enumerate()
+            .filter(|(_, step)| {
+                step.get("run")
+                    .and_then(Value::as_str)
+                    .is_some_and(|run| run.contains("-name 'fcvm-firecracker-*.log' -delete"))
+            })
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(
+            clears,
+            [guard + 1],
+            "job {job} clears earlier jobs' VMM logs somewhere other than directly after \
+             the pre-run guard (step {guard})"
         );
+        assert!(steps[guard + 1].get("if").is_none(), "job {job}");
+        assert!(guard + 1 < save, "job {job}");
         // After a failed test step too, and only when this job cleared the directory (#2164).
         let step = &steps[save];
         assert_eq!(
