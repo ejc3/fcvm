@@ -8757,7 +8757,8 @@ async fn a_cache_hit_without_a_hook_runs_none() -> anyhow::Result<()> {
 /// (`a_clone_reflinks_a_small_disk_while_a_snapshot_create_runs` in src/storage/disk.rs),
 /// into a subvolume created empty, which is inode 256 as well. In a parallel run another
 /// test's create can be running at any moment, so this test holds a create's mark across
-/// the clone, which makes that window open on every run.
+/// the clone, which makes that window open on every run, and runs the clone with an extent
+/// limit of 0 (`FCVM_REFLINK_MAX_EXTENTS`), which no disk is under.
 ///
 /// RED BEFORE THE FIX: the snapshot held its disk beside the memory image in an
 /// ordinary directory (inode not 256) and the clone's disk directory held a reflink.
@@ -8871,7 +8872,9 @@ async fn clone_disks_case(prefix: &str) -> anyhow::Result<CloneDisksCase> {
         let clone = async {
             common::poll_serve_ready(&snap_tag, serve_pid, 60).await?;
             let serve_pid_text = serve_pid.to_string();
-            let (mut clone, clone_pid) = common::spawn_fcvm_with_logs(
+            // With an extent limit of 0 no disk is cheaper to reflink, so the clone takes the
+            // subvolume snapshot whether or not a create runs.
+            let (mut clone, clone_pid) = common::spawn_fcvm_with_env(
                 &[
                     "snapshot",
                     "run",
@@ -8880,7 +8883,7 @@ async fn clone_disks_case(prefix: &str) -> anyhow::Result<CloneDisksCase> {
                     "--name",
                     &clone_name,
                 ],
-                &clone_name,
+                &[(fcvm::storage::disk::REFLINK_MAX_EXTENTS_ENV, "0")],
             )
             .await?;
             let result = async {
