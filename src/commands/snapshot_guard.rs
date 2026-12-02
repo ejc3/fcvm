@@ -1246,6 +1246,14 @@ mod tests {
             .unwrap();
         let disarm = body[warm..].find("guard.disarm().await").unwrap() + warm;
         assert!(spawn < warm && warm < disarm);
+        // A guard that did not stand down fails the create: the result is merged into the
+        // warm result, never only logged.
+        let after = &body[disarm..];
+        let after = &after[..after.find("let warm = warm?;").unwrap()];
+        assert!(
+            after.contains("did not stand down") && !after.contains("warn!("),
+            "the warm path must fail a create whose guard did not stand down"
+        );
         // The core is handed the guard through the steps, from a lend of it.
         assert!(source.contains("core(self.guard.as_ref().map(|guard| guard.lend()))"));
         // The park step is the first thing that touches the guest's GPUs.

@@ -1918,11 +1918,21 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                     };
                     let warm = crate::gpu::warm_gpu_snapshot(&mut steps, &devices).await;
                     // Every GPU step has run or been given up on: the guard stands down.
-                    if let Some(guard) = steps.guard.take() {
-                        if let Err(error) = guard.disarm().await {
-                            warn!(error = %format!("{error:#}"), "the warm snapshot's source guard");
-                        }
-                    }
+                    // The lent guard's core only reported its reopen, so this is the one
+                    // check that the guard started: a create it did not guard fails.
+                    let guard_result = match steps.guard.take() {
+                        Some(guard) => guard.disarm().await,
+                        None => Ok(()),
+                    };
+                    let warm = match (warm, guard_result) {
+                        (warm, Ok(())) => warm,
+                        (Ok(_), Err(error)) => Err(error.context(
+                            "the warm snapshot was taken, but its source guard did not stand down",
+                        )),
+                        (Err(error), Err(guard_error)) => Err(error.context(format!(
+                            "and the warm snapshot's source guard did not stand down: {guard_error:#}"
+                        ))),
+                    };
                     info!(
                         snapshot = %snapshot_name,
                         gpus = devices.len(),
