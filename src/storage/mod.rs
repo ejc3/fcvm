@@ -108,8 +108,9 @@ mod helper_spawn_tests {
             .expect("no src/storage/cleaner.rs");
         let kick = body_of(&cleaner.1, "pub fn drop_deleted_subvolumes(").to_string();
         assert!(
-            kick.contains("std::process::Command::new(\"/proc/self/exe\")"),
-            "{kick}"
+            kick.contains("std::process::Command::new(\"/proc/self/exe\")")
+                && kick.matches("Command::new(").count() == 1,
+            "drop_deleted_subvolumes spawns something besides its helper: {kick}"
         );
         assert!(
             body_of(&cleaner.1, "fn spawn_helper(").contains("libc::setsid()"),
