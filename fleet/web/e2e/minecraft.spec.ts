@@ -60,6 +60,31 @@ async function drivenBot(page: Page, id: string): Promise<{ x: number; z: number
 
 const isPhone = (info: TestInfo) => info.project.name === "phone";
 
+/**
+ * Stop the page's timers; `page.clock.install()` must have run before the page loaded. The page
+ * clock first jumps 1 s ahead, running the timers due in that second.
+ */
+async function pausePageTimers(page: Page): Promise<void> {
+  await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 1000);
+}
+
+/**
+ * Wait until tile `slot` has no connect in flight. One the page made before its timers stopped
+ * can still be on its way to the mock: the browser may hold a new WebSocket for up to 5 s.
+ */
+async function noConnectInFlight(page: Page, slot: string): Promise<void> {
+  const id = slot.replace("mc-", "mc:");
+  await expect.poll(async () => (await tilesNow(page))[id]!.pending).toBe(false);
+}
+
+/** Click tile `slot`'s Retry and check that the click itself created the tile's new WebSocket. */
+async function clickRetry(page: Page, slot: string): Promise<void> {
+  const id = slot.replace("mc-", "mc:");
+  const before = (await tilesNow(page))[id]!.connects;
+  await page.getByTestId(`mc-stream-retry-${slot}`).click();
+  expect((await tilesNow(page))[id]!.connects).toBe(before + 1);
+}
+
 test.describe.configure({ mode: "serial" });
 
 test.beforeEach(async () => {
@@ -279,6 +304,8 @@ test("a viewer with no IPv6 reaches every server over its IPv4 name: the worlds 
 });
 
 test("a server whose view cannot be reached says so on its tile with a Retry, cannot be taken over, and draws once it can be reached", async ({ page }) => {
+  // The page's timers are faked so the test can stop them below.
+  await page.clock.install();
   await admin("/mock/fault", { minecraft_down: true });
   try {
     await page.goto("/?mode=minecraft&debug=1");
@@ -296,31 +323,50 @@ test("a server whose view cannot be reached says so on its tile with a Retry, ca
     const exposed = nodes.filter((n) => !n.ignored);
     expect(exposed.filter((n) => n.role?.value === "button" && n.name?.value === "Retry")).toHaveLength(SLOTS.length);
     for (const slot of SLOTS) expect(exposed.some((n) => n.role?.value === "StaticText" && n.name?.value === `Cannot reach ${slot}'s view. Trying again.`), slot).toBe(true);
+    // Stop the page's timers while every connect is still refused. Otherwise the tile's own
+    // backoff can reconnect once the fault is cleared and take the Retry away before the click.
+    await pausePageTimers(page);
+    await noConnectInFlight(page, "mc-1");
   } finally {
     await admin("/mock/fault", { minecraft_down: false });
   }
-  await page.getByTestId("mc-stream-retry-mc-1").click();
+  await clickRetry(page, "mc-1");
+  // Chromium sends a new WebSocket's handshake up to 5 s late from a page whose handshakes have
+  // failed (services/network/websocket_throttler.cc); this page has had about 30 refused.
   await expect(page.getByTestId("mc-stream-mc-1")).toHaveCount(0, { timeout: 10_000 });
+  await page.clock.resume();
   await expect.poll(async () => (await drawnShare(page, "mc-1")).share, { timeout: 10_000 }).toBeGreaterThan(0.9);
   await expect(page.getByTestId("mc-take-mc-1")).toBeEnabled();
 });
 
 test("a handshake that never answers is given up after the deadline, and Retry starts a fresh one at once", async ({ page }) => {
-  await admin("/mock/fault", { minecraft_hang: true });
+  await page.clock.install();
+  // Only mc-1's handshakes go unanswered. With every server's hung, the other tiles' handshakes
+  // to the same host and port are still in flight when Retry is pressed: Chromium sends one
+  // WebSocket handshake per address and port at a time, and sends a new one up to 5 s late from
+  // a page whose handshakes have failed, so the time to draw would measure the browser.
+  await admin("/mock/fault", { minecraft_hang: "mc-1" });
   try {
     await page.goto("/?mode=minecraft&debug=1");
     await page.waitForFunction(() => window.__minecraft !== undefined);
     await expect(page.getByTestId("mc-stream-mc-1")).toContainText("Cannot reach mc-1's view. Trying again.", { timeout: 15_000 });
     // Retry under the same fault starts over: the tile says it is connecting again, without Retry
-    await page.getByTestId("mc-stream-retry-mc-1").click();
+    await clickRetry(page, "mc-1");
     await expect(page.getByTestId("mc-stream-mc-1")).toContainText("Connecting to mc-1.", { timeout: 1000 });
     await expect(page.getByTestId("mc-stream-retry-mc-1")).toHaveCount(0);
     await expect(page.getByTestId("mc-stream-mc-1")).toContainText("Cannot reach mc-1's view. Trying again.", { timeout: 15_000 });
+    // Stop the page's timers under the fault: the tile's own retry, 500 ms after the deadline,
+    // would otherwise reach the cleared mock before the click. Then refuse mc-1's handshakes,
+    // the held ones and any still on its way, so none is left to be answered once cleared.
+    await pausePageTimers(page);
+    await admin("/mock/fault", { minecraft_hang: false, minecraft_down: "mc-1" });
+    await noConnectInFlight(page, "mc-1");
   } finally {
-    await admin("/mock/fault", { minecraft_hang: false });
+    await admin("/mock/fault", { minecraft_hang: false, minecraft_down: false });
   }
-  await page.getByTestId("mc-stream-retry-mc-1").click();
+  await clickRetry(page, "mc-1");
   await expect(page.getByTestId("mc-stream-mc-1")).toHaveCount(0, { timeout: 2000 });
+  await page.clock.resume();
   await expect.poll(async () => (await drawnShare(page, "mc-1")).share, { timeout: 5000 }).toBeGreaterThan(0.9);
 });
 

@@ -48,6 +48,8 @@ class TileSocket {
   tps: number | null = null;
   /** Messages the page could not read, for the test hook. */
   errors = 0;
+  /** WebSockets this tile has created, for the test hook. */
+  connects = 0;
   /** Connection attempts that ended without opening since the socket last opened. */
   failures = 0;
   /** When the socket began trying to connect without being open (local ms); null while open. */
@@ -80,6 +82,7 @@ class TileSocket {
     let ws: WebSocket;
     try {
       ws = new WebSocket(this.url);
+      this.connects++;
     } catch {
       this.failures++;
       this.owner.changed();
@@ -374,9 +377,9 @@ export class McTiles {
   getLive = (): Record<string, McTileLive> => this.snap;
 
   /** For the test hook: what each socket holds. */
-  debug(): Record<string, { url: string; open: boolean; viewer: string | null; tps: number | null; worldSeq: number | null; players: McPlayer[]; errors: number }> {
+  debug(): Record<string, { url: string; open: boolean; pending: boolean; viewer: string | null; tps: number | null; worldSeq: number | null; players: McPlayer[]; errors: number; connects: number }> {
     const out: ReturnType<McTiles["debug"]> = {};
-    for (const [id, s] of this.sockets) out[id] = { url: s.url, open: s.open, viewer: s.viewer, tps: s.tps, worldSeq: s.world?.seq ?? null, players: s.players, errors: s.errors };
+    for (const [id, s] of this.sockets) out[id] = { url: s.url, open: s.open, pending: s.ws !== null && !s.open, viewer: s.viewer, tps: s.tps, worldSeq: s.world?.seq ?? null, players: s.players, errors: s.errors, connects: s.connects };
     return out;
   }
 

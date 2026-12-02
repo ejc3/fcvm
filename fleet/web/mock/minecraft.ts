@@ -274,13 +274,13 @@ export class MockMinecraft {
         return;
       }
       // Tests: a handshake that is never answered (the connection stays open, silent).
-      if (this.hang) {
-        this.hung.add(socket);
+      if (this.hang === true || this.hang === s.slot) {
+        this.hung.set(socket, s.slot);
         socket.on("close", () => this.hung.delete(socket));
         return;
       }
-      // Tests: no view socket can be reached at all.
-      if (this.down) {
+      // Tests: no view socket can be reached at all, or none of one slot's.
+      if (this.down === true || this.down === s.slot) {
         socket.destroy();
         return;
       }
@@ -294,7 +294,10 @@ export class MockMinecraft {
         socket.end("HTTP/1.1 503 Service Unavailable\r\n\r\n");
         return;
       }
-      this.wss.handleUpgrade(req, socket, head, (ws) => this.view(s, ws));
+      this.wss.handleUpgrade(req, socket, head, (ws) => {
+        this.slotOf.set(ws, s.slot);
+        this.view(s, ws);
+      });
     });
   }
 
@@ -331,21 +334,30 @@ export class MockMinecraft {
     return `ws://${this.v4Host}:${this.port}/${slot}/view`;
   }
 
-  private hang = false;
-  private hung = new Set<import("node:stream").Duplex>();
+  private hang: boolean | string = false;
+  /** Each view socket's slot. */
+  private slotOf = new WeakMap<WebSocket, string>();
+  /** The held handshakes, with their slots. */
+  private hung = new Map<import("node:stream").Duplex, string>();
   /**
-   * Tests: leave every new view socket's handshake unanswered. Turning it off answers new ones
-   * again and leaves the held ones hanging, as a lost packet would: only the page can end them.
+   * Tests: leave every new view socket's handshake unanswered, or only those of one slot
+   * (`"mc-1"`). Turning it off answers new ones again and leaves the held ones hanging, as a lost
+   * packet would: only the page can end them.
    */
-  setHang(hang: boolean): void {
+  setHang(hang: boolean | string): void {
     this.hang = hang;
   }
 
-  private down = false;
-  /** Tests: refuse every view socket, by either name, and drop the open ones. */
-  setDown(down: boolean): void {
+  private down: boolean | string = false;
+  /**
+   * Tests: refuse every view socket by either name, or only one slot's (`"mc-1"`), and drop the
+   * open ones and the held handshakes.
+   */
+  setDown(down: boolean | string): void {
     this.down = down;
-    if (down) for (const c of this.wss.clients) c.terminate();
+    if (down === false) return;
+    for (const c of this.wss.clients) if (down === true || down === this.slotOf.get(c)) c.terminate();
+    for (const [socket, slot] of this.hung) if (down === true || down === slot) socket.destroy();
   }
 
   private v6Down = false;
@@ -855,7 +867,7 @@ export class MockMinecraft {
       if (s.borrow) clearTimeout(s.borrow.timer);
       for (const v of s.sockets) v.ws.terminate();
     }
-    for (const s of this.hung) s.destroy();
+    for (const s of this.hung.keys()) s.destroy();
     this.hung.clear();
     this.wss.close();
     await new Promise<void>((r) => this.http.close(() => r()));
