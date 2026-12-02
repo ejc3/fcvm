@@ -1254,6 +1254,13 @@ mod tests {
             after.contains("did not stand down") && !after.contains("warn!("),
             "the warm path must fail a create whose guard did not stand down"
         );
+        // The snapshot is published by then, and Firecracker has reset its dirty bitmap:
+        // the failure rides in the recovery failure, which is reported only after the
+        // snapshot is recorded as the VM's diff parent, never in place of the snapshot.
+        assert!(
+            after.contains("(Ok(mut warm), Err(guard_error))") && after.contains("warm.recovery"),
+            "a guard failure after a published snapshot must not discard the snapshot"
+        );
         // The core is handed the guard through the steps, from a lend of it.
         assert!(source.contains("core(self.guard.as_ref().map(|guard| guard.lend()))"));
         // The park step is the first thing that touches the guest's GPUs.

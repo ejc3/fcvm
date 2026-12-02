@@ -1926,9 +1926,19 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                     };
                     let warm = match (warm, guard_result) {
                         (warm, Ok(())) => warm,
-                        (Ok(_), Err(error)) => Err(error.context(
-                            "the warm snapshot was taken, but its source guard did not stand down",
-                        )),
+                        // Published and Firecracker's dirty bitmap is reset: keep the
+                        // snapshot, so it is recorded as the VM's diff parent, and report
+                        // the guard beside the recovery failure afterwards.
+                        (Ok(mut warm), Err(guard_error)) => {
+                            let guard_failure = format!(
+                                "the warm snapshot's source guard did not stand down: {guard_error:#}"
+                            );
+                            warm.recovery = Some(match warm.recovery.take() {
+                                Some(recovery) => recovery.context(guard_failure),
+                                None => anyhow::anyhow!(guard_failure),
+                            });
+                            Ok(warm)
+                        }
                         (Err(error), Err(guard_error)) => Err(error.context(format!(
                             "and the warm snapshot's source guard did not stand down: {guard_error:#}"
                         ))),
