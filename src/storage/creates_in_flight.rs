@@ -253,10 +253,19 @@ pub fn wait_reflink_slot(snapshots_dir: &Path) -> Option<ReflinkSlot> {
 mod tests {
     use super::*;
 
+    /// Give this test process its own mark directory: `tempfile::tempdir()` is on the btrfs
+    /// store on some hosts, where every directory would share the filesystem's one mark.
+    /// Nextest runs one test per process, so the variable reaches no other test.
+    fn private_marks() {
+        let marks = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+        std::env::set_var(MARK_DIR_ENV, marks.path());
+    }
+
     /// A create's mark is seen by a clone while the create holds it, and not after; the
     /// test reads it from a descriptor of its own, as another process would.
     #[test]
     fn a_clone_sees_a_create_while_it_runs() {
+        private_marks();
         let dir = tempfile::tempdir().unwrap();
         assert!(
             !a_create_is_in_flight(dir.path()),
@@ -277,6 +286,7 @@ mod tests {
     /// A create's mark dies with its process, SIGKILL included.
     #[test]
     fn a_killed_creates_mark_is_gone() {
+        private_marks();
         use std::os::unix::ffi::OsStrExt;
         let dir = tempfile::tempdir().unwrap();
         let path = std::ffi::CString::new(mark_path(dir.path()).as_os_str().as_bytes()).unwrap();
@@ -342,6 +352,7 @@ mod tests {
     /// is free again, and none of them reads as a create in flight.
     #[test]
     fn reflink_slots_are_counted_and_are_not_creates() {
+        private_marks();
         let dir = tempfile::tempdir().unwrap();
         let mut held: Vec<_> = (0..REFLINK_SLOTS)
             .map(|_| take_reflink_slot(dir.path()).expect("a free slot"))
@@ -527,6 +538,7 @@ mod tests {
     /// every waiter gets one.
     #[test]
     fn waiting_for_a_reflink_slot_is_bounded_by_the_slots() {
+        private_marks();
         use std::sync::atomic::{AtomicU64, Ordering};
         let dir = tempfile::tempdir().unwrap();
         let (active, most) = (AtomicU64::new(0), AtomicU64::new(0));
