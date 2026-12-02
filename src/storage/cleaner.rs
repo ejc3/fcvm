@@ -433,9 +433,16 @@ mod tests {
             !drop_now.contains("BTRFS_IOC_START_SYNC as"),
             "drop_deleted_subvolumes makes the commit request in the deleting process"
         );
-        let locked = drop_now.find("take_in_flight(").expect("one request in flight");
-        let spawned = drop_now.find("spawn_helper(").expect("the request is the helper's");
-        assert!(locked < spawned, "the in-flight lock is taken before the helper starts");
+        let locked = drop_now
+            .find("take_in_flight(")
+            .expect("one request in flight");
+        let spawned = drop_now
+            .find("spawn_helper(")
+            .expect("the request is the helper's");
+        assert!(
+            locked < spawned,
+            "the in-flight lock is taken before the helper starts"
+        );
         let helper = body(source, "fn helper_main(");
         assert!(helper.contains("BTRFS_IOC_START_SYNC as"), "{helper}");
         let code = &source[..source.find("#[cfg(test)]").unwrap()];
@@ -470,7 +477,9 @@ mod tests {
     async fn two_subvolumes_of_one_filesystem_share_one_key() {
         let dir = tempfile::tempdir_in("/mnt/fcvm-btrfs").expect("temp dir on the btrfs store");
         assert_eq!(
-            nix::sys::statfs::statfs(dir.path()).unwrap().filesystem_type(),
+            nix::sys::statfs::statfs(dir.path())
+                .unwrap()
+                .filesystem_type(),
             nix::sys::statfs::BTRFS_SUPER_MAGIC,
             "/mnt/fcvm-btrfs is not btrfs here, so this test would not cover a subvolume"
         );
@@ -543,9 +552,12 @@ mod tests {
         // a mapping of a file.
         let (pipe_read, pipe_write) = nix::unistd::pipe().unwrap();
         // SAFETY: clearing FD_CLOEXEC on an open descriptor this test owns.
-        assert_eq!(unsafe { libc::fcntl(pipe_write.as_raw_fd(), libc::F_SETFD, 0) }, 0);
-        let pipe_link = std::fs::read_link(format!("/proc/self/fd/{}", pipe_write.as_raw_fd()))
-            .unwrap();
+        assert_eq!(
+            unsafe { libc::fcntl(pipe_write.as_raw_fd(), libc::F_SETFD, 0) },
+            0
+        );
+        let pipe_link =
+            std::fs::read_link(format!("/proc/self/fd/{}", pipe_write.as_raw_fd())).unwrap();
         let mapped_path = dir.path().join("mapped");
         std::fs::write(&mapped_path, [1u8; 4096]).unwrap();
         let mapped = std::fs::File::open(&mapped_path).unwrap();
@@ -602,7 +614,9 @@ mod tests {
             .map(|comm| comm.trim().to_string())
             .collect();
         assert!(
-            comms.iter().any(|comm| comm.as_bytes() == HELPER_COMM.to_bytes()),
+            comms
+                .iter()
+                .any(|comm| comm.as_bytes() == HELPER_COMM.to_bytes()),
             "no thread of the helper is named {HELPER_COMM:?}: {comms:?}"
         );
         let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
@@ -625,7 +639,7 @@ mod tests {
             "the helper does not hold the lock: {links:?}"
         );
         assert_eq!(
-            std::fs::read_to_string(&procs.to_str().unwrap()).unwrap(),
+            std::fs::read_to_string(procs.to_str().unwrap()).unwrap(),
             "0",
             "the helper did not move itself to the caller's origin cgroup"
         );

@@ -830,7 +830,7 @@ pub fn enter_this_process(no_swap: bool) -> Result<Option<VmScope>> {
                 std::ffi::CString::new(std::os::unix::ffi::OsStringExt::into_vec(
                     origin.join("cgroup.procs").into_os_string(),
                 ))
-                    .ok()
+                .ok()
             }) {
                 let _ = ORIGIN_PROCS.set(procs);
             }
