@@ -103,24 +103,17 @@ fn ofd_lock(
 /// per-filesystem files. A symlink there is refused, not followed: `/tmp` is writable by
 /// everyone, and following another user's link would change a directory of theirs choosing.
 fn ensure_mark_dir(dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    if std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(std::io::Error::other(format!(
-            "{} is a symlink",
-            dir.display()
-        )));
-    }
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     std::fs::create_dir_all(dir)?;
-    let metadata = std::fs::symlink_metadata(dir)?;
-    if !metadata.file_type().is_dir() {
-        return Err(std::io::Error::other(format!(
-            "{} is not a directory",
-            dir.display()
-        )));
-    }
-    if metadata.permissions().mode() & 0o7777 != 0o1777 {
+    // Opened without following a symlink, and checked and changed through the descriptor, so
+    // the path cannot be swapped for a link between the check and the change.
+    let handle = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)?;
+    if handle.metadata()?.permissions().mode() & 0o7777 != 0o1777 {
         // A directory this user does not own stays as it is: the open that follows decides.
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o1777));
+        let _ = handle.set_permissions(std::fs::Permissions::from_mode(0o1777));
     }
     Ok(())
 }
@@ -492,6 +485,21 @@ mod tests {
             .map(|pid| slot_to_wait_on(pid, 0))
             .collect();
         assert_eq!(bytes, (1..=REFLINK_SLOTS).collect());
+    }
+
+    /// The mark directory's mode is changed through a descriptor opened with O_NOFOLLOW, never
+    /// through its path again after a check (a link swapped in between would be changed).
+    #[test]
+    fn the_mark_directory_is_changed_through_a_nofollow_descriptor() {
+        let source = include_str!("creates_in_flight.rs");
+        let body = &source[source.find("fn ensure_mark_dir(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains("O_NOFOLLOW") && body.contains("O_DIRECTORY"));
+        assert!(body.contains("handle.set_permissions("));
+        assert!(
+            !body.contains("std::fs::set_permissions("),
+            "the path is changed by name"
+        );
     }
 
     /// A symlinked mark directory is refused and its target is left alone.
