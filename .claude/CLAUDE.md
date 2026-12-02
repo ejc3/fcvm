@@ -3461,7 +3461,12 @@ fcvm runs two microVM backends behind a pluggable `Hypervisor` trait (`src/hyper
   reflink waited on a reservation ticket behind it, 0.6 to 1.3 s, together. `remove_snapshot_dir` and a VM's teardown
   (a generation mapped by the VMM is queued only when the VMM exits) count the queued dead subvolumes
   (`BTRFS_IOC_SUBVOL_SYNC_WAIT`) and, when there are some, ask for a commit (`BTRFS_IOC_START_SYNC`), on whose pass the
-  transaction kthread wakes the cleaner. Remounting the store with `commit=1` (a commit and a cleaner pass every
+  transaction kthread wakes the cleaner. The ask is made by a grandchild process that nothing waits for: the
+  kthread reads START_SYNC's flag only at the top of its loop, so a START_SYNC that wakes it while it is finishing a
+  commit is missed and waits for the next periodic commit. Made in the caller, every deletion of `snapshots prune`
+  after the first waited 30.2 s, and a prune of the 447 snapshots CI leaves ran past the job's 120 minutes (#2277).
+  Waiting for the commit in flight first still left one of 12 asks waiting 30 s, and a thread waiting in the ioctl
+  keeps its process from finishing its exit. Remounting the store with `commit=1` (a commit and a cleaner pass every
   second) measured worse: p50 142 ms and p99 354 ms, against 130 and 172 on the default in the same session.
 - Each write into an in-place diff's memory file costs about the same whatever its length (0.2 to 0.4 ms on a
   file shared with its parent), so the save time follows the number of writes, and a diff of a 128 GiB guest is
