@@ -231,6 +231,22 @@ impl Clone for TestLogger {
 
 /// Polling interval for status checks (100ms)
 pub const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Resolve the same active fcvm config directory used by the test wrapper.
+/// L1 runs its nested fcvm process as root, so callers mount this directory at
+/// `/root/.config/fcvm` instead of letting L2 reopen a shared host config.
+pub fn active_fcvm_config_dir() -> std::path::PathBuf {
+    if let Some(config_dir) = std::env::var_os("FCVM_CONFIG_DIR") {
+        std::path::PathBuf::from(config_dir).join("fcvm")
+    } else if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME") {
+        std::path::PathBuf::from(config_home).join("fcvm")
+    } else if let Some(home) = std::env::var_os("HOME") {
+        std::path::PathBuf::from(home).join(".config/fcvm")
+    } else {
+        std::path::PathBuf::from("/tmp/fcvm-config")
+    }
+}
+
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Once;
