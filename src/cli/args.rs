@@ -1260,6 +1260,11 @@ pub struct SetupArgs {
     #[arg(long)]
     pub generate_config: bool,
 
+    /// With --generate-config, write the config beside this binary (`build-config/`), which
+    /// this binary reads before the user-wide one, instead of ~/.config/fcvm
+    #[arg(long, requires = "generate_config")]
+    pub build_config: bool,
+
     /// Overwrite existing config when using --generate-config
     #[arg(long, requires = "generate_config")]
     pub force: bool,
