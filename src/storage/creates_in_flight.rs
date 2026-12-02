@@ -100,16 +100,29 @@ fn ofd_lock(
 }
 
 /// Make `dir` (and its parents) if need be, world-writable with the sticky bit, for the
-/// per-filesystem files. Failure is left to the open that follows.
-fn ensure_mark_dir(dir: &Path) {
+/// per-filesystem files. A symlink there is refused, not followed: `/tmp` is writable by
+/// everyone, and following another user's link would change a directory of theirs choosing.
+fn ensure_mark_dir(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    if std::fs::create_dir_all(dir).is_ok() {
-        // Only the directory this call made is changed: a failure (not the owner) is fine.
-        let mode = std::fs::metadata(dir).map(|m| m.permissions().mode());
-        if mode.is_ok_and(|mode| mode & 0o7777 != 0o1777) {
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o1777));
-        }
+    if std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(std::io::Error::other(format!(
+            "{} is a symlink",
+            dir.display()
+        )));
     }
+    std::fs::create_dir_all(dir)?;
+    let metadata = std::fs::symlink_metadata(dir)?;
+    if !metadata.file_type().is_dir() {
+        return Err(std::io::Error::other(format!(
+            "{} is not a directory",
+            dir.display()
+        )));
+    }
+    if metadata.permissions().mode() & 0o7777 != 0o1777 {
+        // A directory this user does not own stays as it is: the open that follows decides.
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o1777));
+    }
+    Ok(())
 }
 
 /// Make the mark file `path` readable and writable by every user, atomically: it is made
@@ -168,7 +181,7 @@ fn open_mark_file(path: &Path, create: bool) -> std::io::Result<std::fs::File> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && create => {
             if let Some(parent) = path.parent() {
                 if parent == mark_dir() {
-                    ensure_mark_dir(parent);
+                    ensure_mark_dir(parent)?;
                 }
             }
             make_mark_file(path)?;
@@ -217,19 +230,28 @@ pub fn take_reflink_slot(snapshots_dir: &Path) -> Option<ReflinkSlot> {
         .then_some(ReflinkSlot { _file: file })
 }
 
+/// The slot's byte a waiter blocks on. Each clone is a process of its own whose counter
+/// starts at 0, so the process id is part of the choice: otherwise every queued clone waits
+/// on the same slot while the others fall idle.
+fn slot_to_wait_on(pid: u32, turn: u64) -> u64 {
+    1 + (u64::from(pid).wrapping_add(turn)) % REFLINK_SLOTS
+}
+
 /// Take a reflink slot of `snapshots_dir`, waiting for one to be released when all
 /// [`REFLINK_SLOTS`] are held: for a reflink that has no cheaper way to be made (an extra
 /// disk), where [`take_reflink_slot`] gives a clone the subvolume snapshot instead. Blocks in
-/// the kernel on one slot's byte, chosen by a counter so that waiters spread over the slots,
-/// and returns when its holder drops it or dies. None when the mark file cannot be written.
+/// the kernel on one slot's byte, chosen by process id and a counter so that waiters spread
+/// over the slots, and returns when its holder drops it or dies. None when the mark file
+/// cannot be written.
 pub fn wait_reflink_slot(snapshots_dir: &Path) -> Option<ReflinkSlot> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let file = open_mark(snapshots_dir, true).ok()?;
     let free = (1..=REFLINK_SLOTS)
         .any(|byte| ofd_lock(&file, libc::F_OFD_SETLK, libc::F_WRLCK, byte).is_ok());
     if !free {
-        let turn = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % REFLINK_SLOTS;
-        ofd_lock(&file, libc::F_OFD_SETLKW, libc::F_WRLCK, 1 + turn).ok()?;
+        let turn = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let byte = slot_to_wait_on(std::process::id(), turn);
+        ofd_lock(&file, libc::F_OFD_SETLKW, libc::F_WRLCK, byte).ok()?;
     }
     Some(ReflinkSlot { _file: file })
 }
@@ -460,6 +482,37 @@ mod tests {
         );
         // a second maker finds it there and leaves it
         make_mark_file(&path).unwrap();
+    }
+
+    /// Fresh processes (counter 0) queued behind full slots wait on all of the slots, not on
+    /// one: consecutive process ids cover every slot's byte.
+    #[test]
+    fn waiters_of_separate_processes_spread_over_the_slots() {
+        let bytes: std::collections::BTreeSet<u64> = (1000..1000 + REFLINK_SLOTS as u32)
+            .map(|pid| slot_to_wait_on(pid, 0))
+            .collect();
+        assert_eq!(bytes, (1..=REFLINK_SLOTS).collect());
+    }
+
+    /// A symlinked mark directory is refused and its target is left alone.
+    #[test]
+    fn a_symlinked_mark_directory_is_refused() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = dir.path().join("marks");
+        symlink(&target, &link).unwrap();
+        assert!(ensure_mark_dir(&link).is_err());
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o755, "the link's target was changed");
+        let fresh = dir.path().join("fresh");
+        ensure_mark_dir(&fresh).unwrap();
+        assert_eq!(
+            std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o7777,
+            0o1777
+        );
     }
 
     /// Waiting for a reflink slot never lets more than REFLINK_SLOTS holders at once, and
