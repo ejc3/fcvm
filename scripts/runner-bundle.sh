@@ -20,6 +20,10 @@ docker run --rm -v "$PWD:/workspace/fcvm" -v /out:/out -w /workspace/fcvm \
     rustup target add "$(uname -m)-unknown-linux-musl"
     make build
     ./target/release/fcvm setup --runner-bundle /out/bundle --config /out/bundle-config.toml
+    # Every binary in the bundle runs on this glibc, the oldest the bundle supports.
+    /out/bundle/fcvm --version
+    /out/bundle/assets/firecracker/firecracker-default-*.bin --version | head -1
+    /out/bundle/assets/pasta/pasta-*.bin --version | head -1
     tar -C /out/bundle --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - . |
       gzip -n -9 > /out/fcvm-runner-bundle-'"$arch"'.tar.gz
     chown -R "$HOST_UID:$HOST_GID" /out'

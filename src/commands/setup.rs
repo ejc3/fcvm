@@ -433,7 +433,8 @@ async fn write_runner_bundle(
 }
 
 /// Copy `assets` (files under `assets_dir`) to `out/assets/` at the same relative paths, with
-/// each one's siblings named `<file>.<suffix>` (Firecracker's confinement filters), and
+/// each one's siblings named `<file>.<suffix>` (Firecracker's confinement filters) except the
+/// store's `.lock` files, and
 /// `extras` to `out/<name>`, then write `out/MANIFEST`: `fcvm <version>` and one
 /// `<sha256>  ./<path>` line per file, sorted by path. `out` must be absent or empty, so a
 /// bundle never mixes two builds. Returns the number of files copied.
@@ -479,9 +480,9 @@ fn stage_runner_bundle(
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| {
                 p.is_file()
-                    && p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with(&format!("{name}.")))
+                    && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                        n.starts_with(&format!("{name}.")) && !n.ends_with(".lock")
+                    })
             })
             .collect();
         siblings.sort();
@@ -536,6 +537,12 @@ mod runner_bundle_tests {
         let initrd = store.join("initrd/fc-agent-123.initrd");
         fs::write(&initrd, b"initrd").unwrap();
         fs::write(store.join("initrd/fc-agent-123.lock"), b"").unwrap();
+        // The store's per-build lock file beside the binary stays behind too.
+        fs::write(
+            store.join("firecracker/firecracker-default-abc.bin.lock"),
+            b"",
+        )
+        .unwrap();
         let exe = tmp.path().join("fcvm-bin");
         fs::write(&exe, b"fcvm").unwrap();
         let out = tmp.path().join("out");
@@ -553,6 +560,9 @@ mod runner_bundle_tests {
             .join("assets/firecracker/firecracker-default-old.bin")
             .exists());
         assert!(!out.join("assets/initrd/fc-agent-123.lock").exists());
+        assert!(!out
+            .join("assets/firecracker/firecracker-default-abc.bin.lock")
+            .exists());
         let manifest = fs::read_to_string(out.join("MANIFEST")).unwrap();
         let lines: Vec<&str> = manifest.lines().collect();
         assert_eq!(lines[0], format!("fcvm {}", env!("CARGO_PKG_VERSION")));
