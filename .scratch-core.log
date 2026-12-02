@@ -1,0 +1,1000 @@
+━━━ fcvm ━━━  FILTER=-E 'package(fleet-core)' STREAM=  Assets=SHA-cached  (see .claude/CLAUDE.md)
+Disk check passed: /mnt/fcvm-btrfs has 5233GB free
+fuse-backend-rs: git+https://github.com/ejc3/fuse-backend-rs.git?branch=master#60364425ae45ac64e26d784c99ebf850544530b1
+fuser: git+https://github.com/ejc3/fuser.git?branch=read-buf-noreserve#711525f9a85c10088e6594e0589f61607550afa2
+==> Building...
+    Finished `release` profile [optimized] target(s) in 0.14s
+    Finished `release` profile [optimized] target(s) in 0.09s
+Generated config at: /home/ubuntu/.config/fcvm/rootfs-config.toml
+
+Customize the config file, then run:
+  sudo fcvm setup
+./scripts/with-test-config.sh "/home/ubuntu/src/fcvm-no-agent/scripts/cargo-target-run.sh" cargo  nextest run  --release --no-default-features -E 'package(fleet-core)'
+    Finished `release` profile [optimized] target(s) in 0.19s
+────────────
+ Nextest run ID db8e7861-5f3b-4737-aee2-e9ad2dde04c1 with nextest profile: default
+    Starting 105 tests across 6 binaries (135 binaries skipped)
+        PASS [   0.004s] (  1/105) fleet-core budget::tests::the_reference_rounds
+  stdout ───
+
+    running 1 test
+    test budget::tests::the_reference_rounds ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.004s] (  2/105) fleet-core budget::tests::a_grant_stays_with_the_renderer_it_was_given_to
+  stdout ───
+
+    running 1 test
+    test budget::tests::a_grant_stays_with_the_renderer_it_was_given_to ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.004s] (  3/105) fleet-core autopilot::tests::the_loop_closes_with_matching_position_and_velocity
+  stdout ───
+
+    running 1 test
+    test autopilot::tests::the_loop_closes_with_matching_position_and_velocity ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.005s] (  4/105) fleet-core history::tests::styles_rotate
+  stdout ───
+
+    running 1 test
+    test history::tests::styles_rotate ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.005s] (  5/105) fleet-core state::tests::a_resumed_coordinator_drops_a_race_with_either_half_unfinished
+  stdout ───
+
+    running 1 test
+    test state::tests::a_resumed_coordinator_drops_a_race_with_either_half_unfinished ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.005s] (  6/105) fleet-core budget::tests::a_tile_whose_fit_draws_every_pixel_draws_every_pixel
+  stdout ───
+
+    running 1 test
+    test budget::tests::a_tile_whose_fit_draws_every_pixel_draws_every_pixel ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.005s] (  7/105) fleet-core phone::tests::phones_are_laid_out_in_rows_of_up_to_six
+  stdout ───
+
+    running 1 test
+    test phone::tests::phones_are_laid_out_in_rows_of_up_to_six ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.005s] (  8/105) fleet-core history::tests::the_order_is_the_same_every_time_and_depends_on_the_seed
+  stdout ───
+
+    running 1 test
+    test history::tests::the_order_is_the_same_every_time_and_depends_on_the_seed ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.006s] (  9/105) fleet-core director::tests::a_director_stored_before_the_open_vote_fields_still_loads
+  stdout ───
+
+    running 1 test
+    test director::tests::a_director_stored_before_the_open_vote_fields_still_loads ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.006s] ( 10/105) fleet-core minecraft::tests::players_join_the_frame_urls_dns_name_and_nothing_else
+  stdout ───
+
+    running 1 test
+    test minecraft::tests::players_join_the_frame_urls_dns_name_and_nothing_else ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.006s] ( 11/105) fleet-core potato::tests::a_completed_lap_is_a_record_before_the_ball_drops
+  stdout ───
+
+    running 1 test
+    test potato::tests::a_completed_lap_is_a_record_before_the_ball_drops ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.006s] ( 12/105) fleet-core protocol::tests::messages_have_the_documented_shapes
+  stdout ───
+
+    running 1 test
+    test protocol::tests::messages_have_the_documented_shapes ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.006s] ( 13/105) fleet-core history::tests::the_rotation_shows_every_line_before_any_repeats
+  stdout ───
+
+    running 1 test
+    test history::tests::the_rotation_shows_every_line_before_any_repeats ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.005s] ( 14/105) fleet-core tiling::tests::uneven_counts_put_the_longer_rows_last
+  stdout ───
+
+    running 1 test
+    test tiling::tests::uneven_counts_put_the_longer_rows_last ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.006s] ( 15/105) fleet-core history::tests::the_list_is_about_forty_lines
+  stdout ───
+
+    running 1 test
+    test history::tests::the_list_is_about_forty_lines ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.006s] ( 16/105) fleet-core budget::tests::a_tile_without_a_fit_does_not_hold_the_grid_up
+  stdout ───
+
+    running 1 test
+    test budget::tests::a_tile_without_a_fit_does_not_hold_the_grid_up ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.006s] ( 17/105) fleet-core director::tests::picking_the_same_stop_again_keeps_its_place_in_a_tie
+  stdout ───
+
+    running 1 test
+    test director::tests::picking_the_same_stop_again_keeps_its_place_in_a_tie ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.007s] ( 18/105) fleet-core director::tests::every_stop_clears_the_ground
+  stdout ───
+
+    running 1 test
+    test director::tests::every_stop_clears_the_ground ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.007s] ( 19/105) fleet-core state::tests::a_host_aggregator_is_named_only_when_its_host_name_fits_a_label
+  stdout ───
+
+    running 1 test
+    test state::tests::a_host_aggregator_is_named_only_when_its_host_name_fits_a_label ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.007s] ( 20/105) fleet-core potato::tests::a_throw_before_the_wake_is_reported_keeps_the_player_sleeping
+  stdout ───
+
+    running 1 test
+    test potato::tests::a_throw_before_the_wake_is_reported_keeps_the_player_sleeping ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.007s] ( 21/105) fleet-core phone::tests::an_action_from_a_newer_coordinator_parses_as_unknown
+  stdout ───
+
+    running 1 test
+    test phone::tests::an_action_from_a_newer_coordinator_parses_as_unknown ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.007s] ( 22/105) fleet-core director::tests::a_coordinator_back_from_a_pause_flies_on_from_where_the_camera_was
+  stdout ───
+
+    running 1 test
+    test director::tests::a_coordinator_back_from_a_pause_flies_on_from_where_the_camera_was ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.007s] ( 23/105) fleet-core protocol::tests::a_health_reply_gives_the_fit_only_when_ready
+  stdout ───
+
+    running 1 test
+    test protocol::tests::a_health_reply_gives_the_fit_only_when_ready ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.007s] ( 24/105) fleet-core potato::tests::deadlines_run_on_the_coordinators_clock
+  stdout ───
+
+    running 1 test
+    test potato::tests::deadlines_run_on_the_coordinators_clock ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.007s] ( 25/105) fleet-core tiling::tests::square_counts_give_square_grids_of_16_by_9_tiles
+  stdout ───
+
+    running 1 test
+    test tiling::tests::square_counts_give_square_grids_of_16_by_9_tiles ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.008s] ( 26/105) fleet-core scene::tests::drag_with_no_turn_moves_along_the_view
+  stdout ───
+
+    running 1 test
+    test scene::tests::drag_with_no_turn_moves_along_the_view ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.008s] ( 27/105) fleet-core potato::tests::a_lap_is_credited_with_its_slowest_hold
+  stdout ───
+
+    running 1 test
+    test potato::tests::a_lap_is_credited_with_its_slowest_hold ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.008s] ( 28/105) fleet-core potato::tests::a_catch_not_reported_by_its_deadline_drops_the_ball
+  stdout ───
+
+    running 1 test
+    test potato::tests::a_catch_not_reported_by_its_deadline_drops_the_ball ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.008s] ( 29/105) fleet-core scene::tests::steering_keeps_the_path_bounded
+  stdout ───
+
+    running 1 test
+    test scene::tests::steering_keeps_the_path_bounded ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.008s] ( 30/105) fleet-core windows::tests::a_sandbox_offers_what_its_host_lists_and_reset
+  stdout ───
+
+    running 1 test
+    test windows::tests::a_sandbox_offers_what_its_host_lists_and_reset ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.008s] ( 31/105) fleet-core potato::tests::a_player_that_cannot_wake_drops_the_ball_and_the_next_round_is_scheduled
+  stdout ───
+
+    running 1 test
+    test potato::tests::a_player_that_cannot_wake_drops_the_ball_and_the_next_round_is_scheduled ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.008s] ( 32/105) fleet-core state::tests::a_resumed_coordinator_keeps_the_last_arrival
+  stdout ───
+
+    running 1 test
+    test state::tests::a_resumed_coordinator_keeps_the_last_arrival ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.008s] ( 33/105) fleet-core minecraft::tests::servers_are_laid_out_in_rows_of_up_to_four_square_tiles
+  stdout ───
+
+    running 1 test
+    test minecraft::tests::servers_are_laid_out_in_rows_of_up_to_four_square_tiles ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.008s] ( 34/105) fleet-core potato::tests::a_late_report_does_not_move_the_ball_back
+  stdout ───
+
+    running 1 test
+    test potato::tests::a_late_report_does_not_move_the_ball_back ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.008s] ( 35/105) fleet-core tiling::tests::one_band_is_the_plain_grid
+  stdout ───
+
+    running 1 test
+    test tiling::tests::one_band_is_the_plain_grid ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.008s] ( 36/105) fleet-core state::tests::a_resumed_coordinator_forgets_which_viewers_were_hidden
+  stdout ───
+
+    running 1 test
+    test state::tests::a_resumed_coordinator_forgets_which_viewers_were_hidden ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.009s] ( 37/105) fleet-core phone::tests::every_action_has_one_name_and_nothing_else_parses
+  stdout ───
+
+    running 1 test
+    test phone::tests::every_action_has_one_name_and_nothing_else_parses ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.009s] ( 38/105) fleet-core potato::tests::a_host_that_leaves_keeps_its_rounds_statistics_and_its_size
+  stdout ───
+
+    running 1 test
+    test potato::tests::a_host_that_leaves_keeps_its_rounds_statistics_and_its_size ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.009s] ( 39/105) fleet-core potato::tests::events_have_a_flat_wire_form
+  stdout ───
+
+    running 1 test
+    test potato::tests::events_have_a_flat_wire_form ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.009s] ( 40/105) fleet-core state::tests::a_layout_leaves_every_renderer_half_a_second_after_its_post
+  stdout ───
+
+    running 1 test
+    test state::tests::a_layout_leaves_every_renderer_half_a_second_after_its_post ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.009s] ( 41/105) fleet-core history::tests::every_line_fits_the_limit_the_core_and_the_renderer_enforce
+  stdout ───
+
+    running 1 test
+    test history::tests::every_line_fits_the_limit_the_core_and_the_renderer_enforce ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.009s] ( 42/105) fleet-core potato::tests::a_lap_counts_only_once_every_catch_in_it_is_verified
+  stdout ───
+
+    running 1 test
+    test potato::tests::a_lap_counts_only_once_every_catch_in_it_is_verified ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.009s] ( 43/105) fleet-core history::tests::no_line_is_listed_twice
+  stdout ───
+
+    running 1 test
+    test history::tests::no_line_is_listed_twice ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.009s] ( 44/105) fleet-core potato::tests::a_catch_must_match_the_hello_that_ran_ahead_of_it
+  stdout ───
+
+    running 1 test
+    test potato::tests::a_catch_must_match_the_hello_that_ran_ahead_of_it ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.009s] ( 45/105) fleet-core scene::tests::camera_interpolates_and_holds_at_the_ends
+  stdout ───
+
+    running 1 test
+    test scene::tests::camera_interpolates_and_holds_at_the_ends ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.004s] ( 46/105) fleet-core::history every_line_fits_the_word_limit_in_a_scene
+  stdout ───
+
+    running 1 test
+    test every_line_fits_the_word_limit_in_a_scene ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+
+        PASS [   0.008s] ( 47/105) fleet-core windows::tests::an_action_from_a_newer_coordinator_parses_as_unknown
+  stdout ───
+
+    running 1 test
+    test windows::tests::an_action_from_a_newer_coordinator_parses_as_unknown ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.009s] ( 48/105) fleet-core scene::tests::weather_keys_default_and_stay_off_the_wire_when_absent
+  stdout ───
+
+    running 1 test
+    test scene::tests::weather_keys_default_and_stay_off_the_wire_when_absent ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.008s] ( 49/105) fleet-core::apply a_returned_sandbox_whose_reset_never_ran_is_reset_after_a_restart
+  stdout ───
+
+    running 1 test
+    test a_returned_sandbox_whose_reset_never_ran_is_reset_after_a_restart ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.00s
+
+
+        PASS [   0.009s] ( 50/105) fleet-core terrain::tests::matches_the_renderer
+  stdout ───
+
+    running 1 test
+    test terrain::tests::matches_the_renderer ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.009s] ( 51/105) fleet-core minecraft::tests::a_server_slot_round_trips_and_omits_what_it_lacks
+  stdout ───
+
+    running 1 test
+    test minecraft::tests::a_server_slot_round_trips_and_omits_what_it_lacks ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.010s] ( 52/105) fleet-core budget::tests::the_ladder_matches_the_reference
+  stdout ───
+
+    running 1 test
+    test budget::tests::the_ladder_matches_the_reference ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.010s] ( 53/105) fleet-core director::tests::the_vote_after_a_decision_opens_when_the_decision_is_made
+  stdout ───
+
+    running 1 test
+    test director::tests::the_vote_after_a_decision_opens_when_the_decision_is_made ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.006s] ( 54/105) fleet-core::history a_system_word_appears_after_the_idle_gap_when_nobody_types
+  stdout ───
+
+    running 1 test
+    test a_system_word_appears_after_the_idle_gap_when_nobody_types ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+
+        PASS [   0.010s] ( 55/105) fleet-core::autopilot the_lap_fixture_comparison_catches_a_moved_camera
+  stdout ───
+
+    running 1 test
+    test the_lap_fixture_comparison_catches_a_moved_camera ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+
+        PASS [   0.005s] ( 56/105) fleet-core::view_account_ids the_view_shows_an_aws_error_without_its_account_id
+  stdout ───
+
+    running 1 test
+    test the_view_shows_an_aws_error_without_its_account_id ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+        PASS [   0.006s] ( 57/105) fleet-core::history a_viewer_word_preempts_and_delays_the_next_system_word
+  stdout ───
+
+    running 1 test
+    test a_viewer_word_preempts_and_delays_the_next_system_word ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+
+        PASS [   0.011s] ( 58/105) fleet-core tiling::tests::host_bands_partition_the_side_and_each_band_is_one_rectangle
+  stdout ───
+
+    running 1 test
+    test tiling::tests::host_bands_partition_the_side_and_each_band_is_one_rectangle ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.012s] ( 59/105) fleet-core director::tests::the_next_leg_is_committed_ahead_of_the_segment_that_needs_it
+  stdout ───
+
+    running 1 test
+    test director::tests::the_next_leg_is_committed_ahead_of_the_segment_that_needs_it ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.01s
+
+
+        PASS [   0.012s] ( 60/105) fleet-core director::tests::the_day_comes_round_and_moves_only_in_flight
+  stdout ───
+
+    running 1 test
+    test director::tests::the_day_comes_round_and_moves_only_in_flight ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.01s
+
+
+        PASS [   0.008s] ( 61/105) fleet-core::history a_system_word_never_pushes_a_viewer_word_out_of_the_sky
+  stdout ───
+
+    running 1 test
+    test a_system_word_never_pushes_a_viewer_word_out_of_the_sky ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+
+        PASS [   0.013s] ( 62/105) fleet-core::autopilot a_pause_before_the_first_frame_keeps_the_camera_still
+  stdout ───
+
+    running 1 test
+    test a_pause_before_the_first_frame_keeps_the_camera_still ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+
+        PASS [   0.014s] ( 63/105) fleet-core state::tests::a_resumed_coordinator_starts_its_registration_record_again
+  stdout ───
+
+    running 1 test
+    test state::tests::a_resumed_coordinator_starts_its_registration_record_again ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.013s] ( 64/105) fleet-core windows::tests::sandboxes_are_laid_out_in_rows_of_up_to_four
+  stdout ───
+
+    running 1 test
+    test windows::tests::sandboxes_are_laid_out_in_rows_of_up_to_four ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.014s] ( 65/105) fleet-core tiling::tests::every_split_of_live_gpus_partitions_the_image
+  stdout ───
+
+    running 1 test
+    test tiling::tests::every_split_of_live_gpus_partitions_the_image ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.014s] ( 66/105) fleet-core windows::tests::every_action_has_one_name_and_nothing_else_parses
+  stdout ───
+
+    running 1 test
+    test windows::tests::every_action_has_one_name_and_nothing_else_parses ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.014s] ( 67/105) fleet-core::apply forgetting_a_rate_limit_keeps_the_version
+  stdout ───
+
+    running 1 test
+    test forgetting_a_rate_limit_keeps_the_version ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.00s
+
+
+        PASS [   0.014s] ( 68/105) fleet-core::apply every_launched_host_connected_leaves_no_place_for_a_gpu_no_host_listed
+  stdout ───
+
+    running 1 test
+    test every_launched_host_connected_leaves_no_place_for_a_gpu_no_host_listed ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.00s
+
+
+        PASS [   0.014s] ( 69/105) fleet-core::apply an_ec2_tile_waiting_for_capacity_does_not_hold_back_the_budget
+  stdout ───
+
+    running 1 test
+    test an_ec2_tile_waiting_for_capacity_does_not_hold_back_the_budget ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.00s
+
+
+        PASS [   0.014s] ( 70/105) fleet-core::apply an_fcvm_tile_that_came_up_at_a_wake_has_a_last_launch_and_its_hosts_place
+  stdout ───
+
+    running 1 test
+    test an_fcvm_tile_that_came_up_at_a_wake_has_a_last_launch_and_its_hosts_place ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.00s
+
+
+        PASS [   0.015s] ( 71/105) fleet-core::apply a_running_ec2_tile_reports_its_gpu_place_and_last_launch
+  stdout ───
+
+    running 1 test
+    test a_running_ec2_tile_reports_its_gpu_place_and_last_launch ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.00s
+
+
+        PASS [   0.015s] ( 72/105) fleet-core::apply a_side_with_no_live_gpu_still_holds_its_half_as_dark_tiles
+  stdout ───
+
+    running 1 test
+    test a_side_with_no_live_gpu_still_holds_its_half_as_dark_tiles ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.00s
+
+
+        PASS [   0.015s] ( 73/105) fleet-core::autopilot a_claim_starts_on_autopilot_and_flies_from_its_first_frame
+  stdout ───
+
+    running 1 test
+    test a_claim_starts_on_autopilot_and_flies_from_its_first_frame ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+
+        PASS [   0.015s] ( 74/105) fleet-core::apply only_a_launch_that_copied_its_source_is_shown_as_a_fork
+  stdout ───
+
+    running 1 test
+    test only_a_launch_that_copied_its_source_is_shown_as_a_fork ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.00s
+
+
+        PASS [   0.015s] ( 75/105) fleet-core::apply a_coordinator_restart_resets_a_lent_server_and_keeps_the_cooldown
+  stdout ───
+
+    running 1 test
+    test a_coordinator_restart_resets_a_lent_server_and_keeps_the_cooldown ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.00s
+
+
+        PASS [   0.015s] ( 76/105) fleet-core::apply a_coordinator_restart_resets_a_lent_sandbox_and_keeps_the_cooldown
+  stdout ───
+
+    running 1 test
+    test a_coordinator_restart_resets_a_lent_sandbox_and_keeps_the_cooldown ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.00s
+
+
+        PASS [   0.015s] ( 77/105) fleet-core::apply a_race_that_darkens_every_tile_keeps_both_sides_and_every_place
+  stdout ───
+
+    running 1 test
+    test a_race_that_darkens_every_tile_keeps_both_sides_and_every_place ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.00s
+
+
+        PASS [   0.016s] ( 78/105) fleet-core director::tests::committed_keyframes_never_change
+  stdout ───
+
+    running 1 test
+    test director::tests::committed_keyframes_never_change ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.01s
+
+
+        PASS [   0.015s] ( 79/105) fleet-core::autopilot the_button_pauses_at_the_current_pose_and_resumes_the_flight
+  stdout ───
+
+    running 1 test
+    test the_button_pauses_at_the_current_pose_and_resumes_the_flight ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+
+        PASS [   0.016s] ( 80/105) fleet-core::apply a_quarantined_gpu_holds_for_its_instance_and_is_listed_while_its_host_is_connected
+  stdout ───
+
+    running 1 test
+    test a_quarantined_gpu_holds_for_its_instance_and_is_listed_while_its_host_is_connected ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.00s
+
+
+        PASS [   0.016s] ( 81/105) fleet-core::autopilot a_drag_takes_the_camera_where_it_is_and_stops_the_autopilot
+  stdout ───
+
+    running 1 test
+    test a_drag_takes_the_camera_where_it_is_and_stops_the_autopilot ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+
+        PASS [   0.016s] ( 82/105) fleet-core::apply a_server_nobody_holds_is_reset_on_a_schedule
+  stdout ───
+
+    running 1 test
+    test a_server_nobody_holds_is_reset_on_a_schedule ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.00s
+
+
+        PASS [   0.007s] ( 83/105) fleet-core::apply phone_gpus_take_no_place_on_the_wall
+  stdout ───
+
+    running 1 test
+    test phone_gpus_take_no_place_on_the_wall ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.00s
+
+
+        PASS [   0.016s] ( 84/105) fleet-core::apply taps_reach_only_the_holders_phone_with_robot_park_in_front
+  stdout ───
+
+    running 1 test
+    test taps_reach_only_the_holders_phone_with_robot_park_in_front ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.00s
+
+
+        PASS [   0.016s] ( 85/105) fleet-core::apply a_resumed_coordinator_does_not_count_a_decided_vote_again
+  stdout ───
+
+    running 1 test
+    test a_resumed_coordinator_does_not_count_a_decided_vote_again ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.00s
+
+
+        PASS [   0.016s] ( 86/105) fleet-core::apply a_host_that_comes_up_after_the_fleet_is_awake_still_records_its_wake
+  stdout ───
+
+    running 1 test
+    test a_host_that_comes_up_after_the_fleet_is_awake_still_records_its_wake ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.00s
+
+
+        PASS [   0.016s] ( 87/105) fleet-core::apply an_ec2_place_without_an_instance_is_not_counted_as_a_live_gpu
+  stdout ───
+
+    running 1 test
+    test an_ec2_place_without_an_instance_is_not_counted_as_a_live_gpu ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.00s
+
+
+        PASS [   0.016s] ( 88/105) fleet-core::autopilot the_lap_fixture_is_what_the_code_flies
+  stdout ───
+
+    running 1 test
+    test the_lap_fixture_is_what_the_code_flies ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+
+        PASS [   0.016s] ( 89/105) fleet-core state::tests::every_agent_registration_is_recorded_from_the_coordinators_start
+  stdout ───
+
+    running 1 test
+    test state::tests::every_agent_registration_is_recorded_from_the_coordinators_start ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+
+        PASS [   0.016s] ( 90/105) fleet-core::apply a_borrowed_phone_holds_the_fleet_awake_past_the_arrival_limit
+  stdout ───
+
+    running 1 test
+    test a_borrowed_phone_holds_the_fleet_awake_past_the_arrival_limit ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.00s
+
+
+        PASS [   0.016s] ( 91/105) fleet-core::apply the_potato_ladder_and_records_survive_a_coordinator_restart
+  stdout ───
+
+    running 1 test
+    test the_potato_ladder_and_records_survive_a_coordinator_restart ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.00s
+
+
+        PASS [   0.019s] ( 92/105) fleet-core::autopilot a_long_flight_keeps_its_keyframes_bounded_and_on_the_grid
+  stdout ───
+
+    running 1 test
+    test a_long_flight_keeps_its_keyframes_bounded_and_on_the_grid ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.01s
+
+
+        PASS [   0.019s] ( 93/105) fleet-core::apply the_wall_camera_velocity_is_continuous_at_every_keyframe
+  stdout ───
+
+    running 1 test
+    test the_wall_camera_velocity_is_continuous_at_every_keyframe ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.01s
+
+
+        PASS [   0.019s] ( 94/105) fleet-core::apply version_moves_exactly_when_the_view_or_a_receipt_changes
+  stdout ───
+
+    running 1 test
+    test version_moves_exactly_when_the_view_or_a_receipt_changes ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.01s
+
+
+        PASS [   0.020s] ( 95/105) fleet-core::apply the_wall_camera_never_stands_still
+  stdout ───
+
+    running 1 test
+    test the_wall_camera_never_stands_still ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.01s
+
+
+        PASS [   0.022s] ( 96/105) fleet-core director::tests::the_weather_changes_at_stops_eases_over_flights_and_covers_every_kind
+  stdout ───
+
+    running 1 test
+    test director::tests::the_weather_changes_at_stops_eases_over_flights_and_covers_every_kind ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.01s
+
+
+        PASS [   0.022s] ( 97/105) fleet-core director::tests::the_path_clears_the_ground
+  stdout ───
+
+    running 1 test
+    test director::tests::the_path_clears_the_ground ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.02s
+
+
+        PASS [   0.022s] ( 98/105) fleet-core::history the_rotation_shows_every_line_before_repeating
+  stdout ───
+
+    running 1 test
+    test the_rotation_shows_every_line_before_repeating ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.02s
+
+
+        PASS [   0.029s] ( 99/105) fleet-core::history a_replay_of_the_same_events_gives_the_same_words
+  stdout ───
+
+    running 1 test
+    test a_replay_of_the_same_events_gives_the_same_words ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.02s
+
+
+        PASS [   0.034s] (100/105) fleet-core::history nothing_is_written_to_an_empty_wall_or_when_the_setting_is_off
+  stdout ───
+
+    running 1 test
+    test nothing_is_written_to_an_empty_wall_or_when_the_setting_is_off ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.03s
+
+
+        PASS [   0.059s] (101/105) fleet-core state::tests::the_registration_record_keeps_the_latest_hosts_within_its_bound
+  stdout ───
+
+    running 1 test
+    test state::tests::the_registration_record_keeps_the_latest_hosts_within_its_bound ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.04s
+
+
+        PASS [   0.081s] (102/105) fleet-core director::tests::the_program_does_not_repeat_within_ten_minutes
+  stdout ───
+
+    running 1 test
+    test director::tests::the_program_does_not_repeat_within_ten_minutes ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.08s
+
+
+        PASS [   0.083s] (103/105) fleet-core::vectors replayed_vectors_hold
+  stdout ───
+
+    running 1 test
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/01_intent_idempotency.json: 22 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/02_relaunch_generations.json: 39 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/03_no_ec2_tiles.json: 12 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/04_retile_join_leave.json: 48 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/05_draining.json: 21 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/06_race_cadence.json: 27 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/07_words.json: 20 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/08_max_tiles_and_capacity.json: 8 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/09_ec2_half.json: 48 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/10_director.json: 33 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/11_relaunch_rate.json: 14 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/12_nudges_and_actions.json: 14 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/13_failures.json: 12 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/14_claim_gpu.json: 32 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/15_scoreboard.json: 14 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/16_lights.json: 7 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/17_borrow_a_tile.json: 41 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/18_counters.json: 10 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/19_standby_and_quarantine.json: 33 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/20_power.json: 40 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/21_agent_reconnect.json: 6 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/22_layout_generations.json: 62 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/23_grid_budget.json: 38 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/24_text_style.json: 12 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/25_stop_choice_after_decision.json: 25 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/26_stop_choice_fairness.json: 6 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/27_history_words.json: 18 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/28_claim_autopilot.json: 16 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/29_phones.json: 71 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/30_phone_actions_by_host.json: 13 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/31_no_new_viewer.json: 39 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/32_quarantine_shrinks_the_side.json: 20 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/33_potato.json: 68 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/34_windows.json: 100 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/35_windows_borrow_edges.json: 28 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/36_minecraft.json: 152 checks
+    /home/ubuntu/src/fcvm-no-agent/fleet/core/tests/vectors/37_minecraft_borrow_edges.json: 46 checks
+    test replayed_vectors_hold ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+
+        PASS [   0.127s] (104/105) fleet-core::apply hosts_joining_one_by_one_retile_every_n_up_to_max_tiles
+  stdout ───
+
+    running 1 test
+    test hosts_joining_one_by_one_retile_every_n_up_to_max_tiles ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.11s
+
+
+        PASS [   0.153s] (105/105) fleet-core::apply the_wall_program_does_not_repeat_within_ten_minutes
+  stdout ───
+
+    running 1 test
+    test the_wall_program_does_not_repeat_within_ten_minutes ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.15s
+
+
+────────────
+     Summary [   0.163s] 105 tests run: 105 passed, 0 skipped
