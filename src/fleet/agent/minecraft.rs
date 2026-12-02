@@ -113,9 +113,11 @@ pub struct Place {
     pub ipv6: Option<Ipv6Addr>,
     /// Where the agent reaches its tile's plain HTTP.
     pub http: SocketAddr,
-    /// The host port its view socket's TLS (443 in the VM) is published on at the publish
-    /// address (`--tls-publish-base` plus its index): the IPv4 path, for viewers with no IPv6,
-    /// that every GPU slot and Windows sandbox has too.
+    /// The host port its view socket's TLS (443 in the VM) listens on at the publish address
+    /// (`--tls-publish-base` plus its offset in Minecraft's range of
+    /// `fleet/published-ports.json` plus its index): the backend of its IPv4 path, for viewers
+    /// with no IPv6. Viewers reach it only through the host's front on 443 (`sni.rs`); the
+    /// range is not published, so a host runs as many servers as the range holds.
     pub tls_port: Option<u16>,
 }
 
@@ -129,8 +131,9 @@ impl Place {
     }
 
     /// What a server reports of its IPv4 path: the host's one public address and this server's
-    /// published TLS port, which the coordinator names `<label>-v4` and the page falls back to
-    /// when the viewer has no IPv6 (fleet/web/core/net.ts). Neither without both.
+    /// TLS listener port, which the front records as the route for the server's id and reports
+    /// as 443. The coordinator names it `<label>-v4` and the page falls back to it when the
+    /// viewer has no IPv6 (fleet/web/core/net.ts). Neither without both.
     pub fn v4_path(&self, public_ipv4: Option<&str>) -> (Option<String>, Option<u16>) {
         match (public_ipv4, self.tls_port) {
             (Some(ip), Some(port)) => (Some(ip.to_string()), Some(port)),
