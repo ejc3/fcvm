@@ -237,14 +237,32 @@ async fn a_restarted_agent_reruns_a_container_whose_volumes_died_with_it() -> Re
             .await,
             "the restarted agent did not run the workload again"
         );
+        // The agent removes the old container and then runs the workload again: between
+        // the two podman has no `fcvm-container`, and the host's health record still holds
+        // the old run's "healthy". Wait for a container that is another process.
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let after = loop {
+            let now = common::exec_in_vm(pid, &[CONTAINER_PID]).await;
+            match &now {
+                Ok(now) if now.trim() != container.trim() && now.trim() != "0" => {
+                    break now.trim().to_string()
+                }
+                _ => {}
+            }
+            anyhow::ensure!(
+                std::path::Path::new(&format!("/proc/{pid}")).exists(),
+                "the VM is gone while its workload was being run again: {now:?}"
+            );
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "the container was not run again within 120 s: pid {} before, {now:?} now",
+                container.trim()
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        anyhow::ensure!(!after.is_empty(), "the new container has no process");
+        common::wait_for_nginx(pid, Duration::from_secs(60)).await?;
         common::poll_health_by_pid(pid, 120).await?;
-        let after = common::exec_in_vm(pid, &[CONTAINER_PID]).await?;
-        anyhow::ensure!(
-            after.trim() != container.trim() && after.trim() != "0",
-            "the container was not run again: pid {} before, {} after",
-            container.trim(),
-            after.trim()
-        );
         std::fs::write(shared.path().join("kept"), "written after the restart\n")?;
         let read = common::exec_in_container(pid, &["cat /data/kept"]).await?;
         anyhow::ensure!(
