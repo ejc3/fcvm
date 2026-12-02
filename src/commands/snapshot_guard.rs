@@ -1121,13 +1121,7 @@ mod tests {
     #[test]
     fn a_killed_warm_create_has_its_gpus_attached_and_unparked_after_the_resume() {
         let log = undo_of(
-            &[
-                GPU_PARKED,
-                GPU_DETACHING | 0,
-                GPU_DETACHING | 1,
-                PREPARE,
-                PAUSE,
-            ],
+            &[GPU_PARKED, GPU_DETACHING, GPU_DETACHING | 1, PREPARE, PAUSE],
             vec![],
         );
         assert_eq!(
@@ -1147,13 +1141,7 @@ mod tests {
     #[test]
     fn a_gpu_that_cannot_be_attached_leaves_the_guest_parked() {
         let log = undo_of(
-            &[
-                GPU_PARKED,
-                GPU_DETACHING | 0,
-                GPU_DETACHING | 1,
-                PREPARE,
-                PAUSE,
-            ],
+            &[GPU_PARKED, GPU_DETACHING, GPU_DETACHING | 1, PREPARE, PAUSE],
             vec!["attach gpu0"],
         );
         assert_eq!(
@@ -1168,14 +1156,14 @@ mod tests {
     fn a_warm_create_killed_in_its_recovery_undoes_only_what_is_left() {
         let after_core = [
             GPU_PARKED,
-            GPU_DETACHING | 0,
+            GPU_DETACHING,
             GPU_DETACHING | 1,
             PREPARE,
             PAUSE,
             REOPENED,
         ];
         let mut sent = after_core.to_vec();
-        sent.push(GPU_ATTACHED | 0);
+        sent.push(GPU_ATTACHED);
         assert_eq!(undo_of(&sent, vec![]), ["attach gpu1", "unpark"]);
         sent.push(GPU_ATTACHED | 1);
         assert_eq!(undo_of(&sent, vec![]), ["unpark"]);
@@ -1185,7 +1173,7 @@ mod tests {
         assert_eq!(undo_of(&[GPU_PARKED], vec![]), ["unpark"]);
         // A detach that failed was reported as attached.
         assert_eq!(
-            undo_of(&[GPU_PARKED, GPU_DETACHING | 0, GPU_ATTACHED | 0], vec![]),
+            undo_of(&[GPU_PARKED, GPU_DETACHING, GPU_ATTACHED], vec![]),
             ["unpark"]
         );
     }
@@ -1198,11 +1186,11 @@ mod tests {
             undo_of(
                 &[
                     GPU_PARKED,
-                    GPU_DETACHING | 0,
+                    GPU_DETACHING,
                     PREPARE,
                     PAUSE,
                     REOPENED,
-                    GPU_ATTACHED | 0,
+                    GPU_ATTACHED,
                     GPU_UNPARKED,
                     DONE
                 ],
@@ -1212,7 +1200,7 @@ mod tests {
         );
         // Stood down before its recovery finished: DONE is the create's word.
         assert_eq!(
-            undo_of(&[GPU_PARKED, GPU_DETACHING | 0, REOPENED, DONE], vec![]),
+            undo_of(&[GPU_PARKED, GPU_DETACHING, REOPENED, DONE], vec![]),
             ["stood down"]
         );
         // And nothing GPU-side is added to a create that never parked.
