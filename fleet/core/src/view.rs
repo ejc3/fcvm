@@ -1682,11 +1682,15 @@ pub fn host_aggregate_urls(state: &State, h: &Host) -> (Option<String>, Option<S
 
 /// Pages mode's host's frame URLs (IPv6, IPv4), as for a host aggregator: with published
 /// names, those of the addresses its hello gave, once published; otherwise the URLs of its
-/// last report.
+/// last report. None while its last report says the frame socket is not serving.
 pub fn renders_urls(state: &State, host: &str) -> (Option<String>, Option<String>) {
     let Some(h) = state.fleet.renders.hosts.get(host) else {
         return (None, None);
     };
+    // A frame socket that is not serving is named nowhere.
+    if !h.serving() {
+        return (None, None);
+    }
     if !state.config.names_published {
         let r = h.report.as_ref();
         return (

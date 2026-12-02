@@ -355,6 +355,7 @@ impl Wall {
             at: now,
             frame_url,
             frame_url_v4,
+            serving: None,
             sides,
             tiles,
             overlay_seq: self.serving_seq,
