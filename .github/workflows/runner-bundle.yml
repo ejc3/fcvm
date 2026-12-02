@@ -1,0 +1,94 @@
+name: Runner bundle
+
+# Builds the bundle `fcvm setup --runner-bundle` writes (fcvm, fc-agent, the config, the default
+# profile's released kernel, pasta, the pinned Firecracker and the fc-agent initrd, with a
+# MANIFEST of SHA-256 sums) inside rust:1-bookworm, and publishes it as the asset of release
+# runner-bundle-<commit>. An image that runs VMs without running setup downloads it and checks
+# the sha256 recorded in the release notes and the .sha256 asset (scripts/runner-bundle.sh).
+#
+# The build runs on a GitHub-hosted runner: it needs no KVM (no rootfs is made), and the job
+# that holds `contents: write` then never shares an instance with a pull request's jobs (#2223).
+# A release that exists is never replaced: a rerun on the same commit stops at publishing.
+on:
+  workflow_dispatch:
+  # A change to what makes the bundle builds it, so a pull request shows the build works.
+  pull_request:
+    paths:
+      - .github/workflows/runner-bundle.yml
+      - scripts/runner-bundle.sh
+      - src/commands/setup.rs
+
+permissions: {}
+
+concurrency:
+  group: runner-bundle
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build (x86_64)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Build the bundle
+        run: scripts/runner-bundle.sh x86_64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: runner-bundle-x86_64
+          path: |
+            /out/fcvm-runner-bundle-x86_64.tar.gz
+            /out/fcvm-runner-bundle-x86_64.tar.gz.sha256
+            /out/bundle/MANIFEST
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish
+    needs: [build]
+    # Only a dispatch on main publishes: a pull request or a dispatch on another branch builds
+    # and stops here.
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: runner-bundle-x86_64
+          path: ${{ runner.temp }}/bundle
+      - name: Publish the bundle as a release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/bundle"
+          tag="runner-bundle-${SHA:0:12}"
+          if out=$(gh release view "$tag" -R "$REPO" 2>&1); then
+            echo "$tag already exists; it is never replaced" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          case "$out" in
+            *"release not found"*) ;;
+            *) echo "cannot tell whether release $tag exists: $out" >&2; exit 1 ;;
+          esac
+          sha=$(cut -d' ' -f1 fcvm-runner-bundle-x86_64.tar.gz.sha256)
+          {
+            echo "fcvm runner bundle of $SHA, built in rust:1-bookworm for images with glibc 2.36 (the libc line of MANIFEST)."
+            echo
+            echo "fcvm-runner-bundle-x86_64.tar.gz sha256: $sha"
+            echo
+            echo '```'
+            cat bundle/MANIFEST
+            echo '```'
+          } > notes.md
+          gh release create "$tag" -R "$REPO" --target "$SHA" --title "$tag" --notes-file notes.md --latest=false \
+            fcvm-runner-bundle-x86_64.tar.gz fcvm-runner-bundle-x86_64.tar.gz.sha256
+          echo "Published $tag, sha256 $sha" >> "$GITHUB_STEP_SUMMARY"

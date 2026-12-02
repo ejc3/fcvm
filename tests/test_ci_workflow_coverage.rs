@@ -5607,3 +5607,62 @@ fn clean_test_data_links_target_without_a_build() {
          {prerequisites:?}"
     );
 }
+
+/// runner-bundle.yml's publish job reads the artifact the build job uploaded. upload-artifact
+/// keeps each file's path relative to the uploaded paths' common ancestor, so every file the
+/// publish step names must be one of those relative paths. A name that is not (`MANIFEST` for
+/// an upload of `/out/bundle/MANIFEST` beside `/out/*.tar.gz`) fails the first publish of
+/// each release under `set -e`, after the build has passed.
+#[test]
+fn runner_bundle_publish_reads_the_paths_the_artifact_keeps() {
+    let workflow = parse_workflow("runner-bundle.yml");
+    let upload = workflow_job(&workflow, "build")["steps"]
+        .as_sequence()
+        .expect("build steps")
+        .iter()
+        .find(|s| {
+            s["uses"]
+                .as_str()
+                .is_some_and(|u| u.starts_with("actions/upload-artifact"))
+        })
+        .expect("build uploads an artifact");
+    let paths: Vec<&str> = upload["with"]["path"]
+        .as_str()
+        .expect("upload path list")
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let first: Vec<&str> = paths[0].split('/').collect();
+    let common = (0..first.len())
+        .take_while(|&i| paths.iter().all(|p| p.split('/').nth(i) == Some(first[i])))
+        .count()
+        .min(first.len() - 1);
+    let prefix = first[..common].join("/") + "/";
+    let kept: BTreeSet<String> = paths
+        .iter()
+        .map(|p| p.strip_prefix(prefix.as_str()).unwrap().to_string())
+        .collect();
+    let publish = workflow_job(&workflow, "publish")["steps"]
+        .as_sequence()
+        .expect("publish steps")
+        .iter()
+        .filter_map(|s| s["run"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut named = 0;
+    for word in publish.split_whitespace() {
+        let word = word.trim_matches(|c| c == '"' || c == '\'' || c == ';' || c == ')');
+        if word.ends_with("MANIFEST") || word.starts_with("fcvm-runner-bundle-") {
+            named += 1;
+            assert!(
+                kept.contains(word),
+                "the publish step reads `{word}`, which the artifact does not hold; it holds {kept:?}"
+            );
+        }
+    }
+    assert!(
+        named >= 3,
+        "found only {named} artifact files named in the publish step"
+    );
+}
