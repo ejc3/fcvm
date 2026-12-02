@@ -6626,7 +6626,7 @@ pub async fn create_disk_only_snapshot_core(
         },
         vm_lock,
     );
-    let mut source_guard = match spawned {
+    let source_guard = match spawned {
         Ok(guard) => guard,
         Err(error) => {
             let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
@@ -7766,6 +7766,13 @@ fn hand_memory_file_to_publication(
     )
 }
 
+/// How long a memory snapshot's pause and save may take: `max(300, mem_gib * 10)` seconds
+/// (64 GiB is 640 s, 128 GiB 1280 s). 64 GiB at about 500 MB/s takes 128 s for a full
+/// snapshot, and dirty-page tracking costs two to three times that.
+pub(crate) fn snapshot_timeout_secs(memory_mib: impl Into<u64>) -> u64 {
+    std::cmp::max(300, (memory_mib.into() / 1024) * 10)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn create_snapshot_core(
     client: &crate::firecracker::FirecrackerClient,
@@ -7777,6 +7784,7 @@ pub async fn create_snapshot_core(
     source_disposition: SnapshotSourceDisposition,
     memory_dir: Option<&Path>,
     vm_lock: &std::fs::File,
+    lent_guard: Option<super::snapshot_guard::SourceGuard>,
 ) -> Result<PublishedMemoryFile> {
     use crate::firecracker::api::{SnapshotCreate, VmState as ApiVmState};
 
@@ -7792,28 +7800,30 @@ pub async fn create_snapshot_core(
         .map_err(|e| anyhow::anyhow!("snapshot semaphore closed: {}", e))?;
 
     // Pause timeout: should be fast (just pauses vCPU threads). 30s is generous.
-    // Snapshot timeout: scales with memory size for large VMs.
-    // 64GB at ~500MB/s ≈ 128s for full, but with dirty page tracking overhead can be 2-3x.
-    // Formula: max(300, mem_gib * 10) seconds: 300s minimum, 64GB=640s, 128GB=1280s.
-    let mem_gib = snapshot_config.metadata.memory_mib / 1024;
-    let snapshot_timeout_secs = std::cmp::max(300, (mem_gib as u64) * 10);
+    // Snapshot timeout: scales with memory size for large VMs (`snapshot_timeout_secs`).
+    let snapshot_timeout_secs = snapshot_timeout_secs(snapshot_config.metadata.memory_mib);
 
     // A source that keeps running gets a guard before anything changes it: a process that
     // undoes the prepare and the pause if this create stops without reopening the source,
     // SIGKILL included (#1936, `snapshot_guard`). It holds what it needs from the fork, so
     // nothing waits for it to start; the stand-down after the reopen checks that it did.
+    // A `--gpu-warm` create spawned its guard before it parked the GPUs and lends it here:
+    // this create then reports its reopen to it and the caller stands it down.
     let mut source_guard = match source_disposition {
-        SnapshotSourceDisposition::Resume => Some(super::snapshot_guard::SourceGuard::spawn(
-            &super::snapshot_guard::GuardTarget {
-                hypervisor: crate::cli::Hypervisor::Firecracker,
-                api_socket: client.socket_path(),
-                vsock_socket: Some(vsock_socket_path),
-                vm_id: &snapshot_config.vm_id,
-                snapshot: &snapshot_config.name,
-                resume_timeout: std::time::Duration::from_secs(snapshot_timeout_secs),
-            },
-            vm_lock,
-        )?),
+        SnapshotSourceDisposition::Resume => Some(match lent_guard {
+            Some(guard) => guard,
+            None => super::snapshot_guard::SourceGuard::spawn(
+                &super::snapshot_guard::GuardTarget {
+                    hypervisor: crate::cli::Hypervisor::Firecracker,
+                    api_socket: client.socket_path(),
+                    vsock_socket: Some(vsock_socket_path),
+                    vm_id: &snapshot_config.vm_id,
+                    snapshot: &snapshot_config.name,
+                    resume_timeout: std::time::Duration::from_secs(snapshot_timeout_secs),
+                },
+                vm_lock,
+            )?,
+        }),
         SnapshotSourceDisposition::LeavePaused => None,
     };
 
@@ -12878,7 +12888,11 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
                 name,
                 body,
                 &[
-                    "SnapshotSourceDisposition::Resume => Some(super::snapshot_guard::SourceGuard::spawn(",
+                    if name == "create_snapshot_core" {
+                        "SnapshotSourceDisposition::Resume => Some(match lent_guard {"
+                    } else {
+                        "SnapshotSourceDisposition::Resume => Some(super::snapshot_guard::SourceGuard::spawn("
+                    },
                     "SnapshotSourceDisposition::LeavePaused => None,",
                     "guard.arm().await",
                     prepare,
@@ -12924,15 +12938,14 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         // The guard's undo is the create's own reopen, the one that records the gate on the
         // VM's state and reads the boundary's token from it.
         let guard = include_str!("snapshot_guard.rs");
-        assert!(guard.contains(
-            "super::common::reopen_source_network(vsock, vm_id, phase == Phase::Paused)"
-        ));
+        assert!(guard.contains("super::common::reopen_source_network(vsock, vm_id, paused)"));
         // `cmd_snapshot_create` also hands it to the disk-only creator, whose guard holds it.
         for (file, caller, creators) in [
             (
                 include_str!("snapshot.rs"),
                 "async fn cmd_snapshot_create(",
-                3,
+                // the disk-only creator, the memory creator, and the warm path's guard
+                4,
             ),
             (
                 include_str!("podman/snapshot.rs"),

@@ -208,7 +208,7 @@ pub fn check_driver_supports_device(
 /// The steps of a warm GPU snapshot (`snapshot create --gpu-warm`), each one call
 /// to the guest or the VMM. [`warm_gpu_snapshot`] fixes their order and recovery.
 #[allow(async_fn_in_trait)]
-pub trait WarmGpuSteps {
+pub trait WarmGpuSteps: GpuRecoverySteps {
     /// What a successful snapshot returns.
     type Snapshot;
     /// `fc-agent --gpu-park` in the guest: checkpoint the CUDA processes into guest
@@ -219,11 +219,47 @@ pub trait WarmGpuSteps {
     async fn detach(&mut self, id: &str) -> Result<()>;
     /// Take the memory snapshot (pause, save, resume).
     async fn snapshot(&mut self) -> Result<Self::Snapshot>;
+}
+
+/// The steps that give a source its GPUs back. A live warm snapshot takes them through
+/// [`recover_gpus`], and so does the source guard of a create that was killed
+/// (`commands::snapshot_guard`).
+#[allow(async_fn_in_trait)]
+pub trait GpuRecoverySteps {
     /// Attach one GPU to the VMM again (`PUT /device-passthrough/{id}`).
     async fn attach(&mut self, device: &crate::firecracker::api::DevicePassthrough) -> Result<()>;
     /// `fc-agent --gpu-unpark` in the guest: bring the GPUs up and restore the
     /// checkpointed processes onto them.
     async fn unpark(&mut self) -> Result<()>;
+}
+
+/// Attach each of `detached`, then unpark, but only when every attach succeeded: the
+/// guest's processes cannot be restored onto a GPU the VMM does not have. Returns what
+/// went wrong, empty when the source has its GPUs back.
+pub async fn recover_gpus<S: GpuRecoverySteps>(
+    steps: &mut S,
+    detached: &[&crate::firecracker::api::DevicePassthrough],
+) -> Vec<String> {
+    let mut recovery: Vec<String> = Vec::new();
+    for device in detached {
+        if let Err(error) = steps.attach(device).await {
+            recovery.push(format!(
+                "re-attaching {} ({}): {error:#}",
+                device.id, device.sbdf
+            ));
+        }
+    }
+    if recovery.is_empty() {
+        if let Err(error) = steps.unpark().await {
+            recovery.push(format!("unparking the source's GPUs: {error:#}"));
+        }
+    } else {
+        recovery.push(
+            "the source's CUDA processes stay checkpointed: a GPU could not be attached again"
+                .to_string(),
+        );
+    }
+    recovery
 }
 
 /// A warm GPU snapshot that was taken, and whether the source got its GPUs back.
@@ -275,25 +311,7 @@ pub async fn warm_gpu_snapshot<S: WarmGpuSteps>(
     }
 
     // Give the source its GPUs back.
-    let mut recovery: Vec<String> = Vec::new();
-    for device in &detached {
-        if let Err(error) = steps.attach(device).await {
-            recovery.push(format!(
-                "re-attaching {} ({}): {error:#}",
-                device.id, device.sbdf
-            ));
-        }
-    }
-    if recovery.is_empty() {
-        if let Err(error) = steps.unpark().await {
-            recovery.push(format!("unparking the source's GPUs: {error:#}"));
-        }
-    } else {
-        recovery.push(
-            "the source's CUDA processes stay checkpointed: a GPU could not be attached again"
-                .to_string(),
-        );
-    }
+    let recovery = recover_gpus(steps, &detached).await;
     match (result, recovery.is_empty()) {
         (Ok(snapshot), true) => Ok(WarmSnapshot {
             snapshot,
@@ -590,6 +608,15 @@ mod warm_tests {
         }
     }
 
+    impl GpuRecoverySteps for Recorder {
+        async fn attach(&mut self, device: &DevicePassthrough) -> Result<()> {
+            self.step(format!("attach {}", device.id))
+        }
+        async fn unpark(&mut self) -> Result<()> {
+            self.step("unpark".into())
+        }
+    }
+
     impl WarmGpuSteps for Recorder {
         type Snapshot = &'static str;
         async fn park(&mut self) -> Result<()> {
@@ -600,12 +627,6 @@ mod warm_tests {
         }
         async fn snapshot(&mut self) -> Result<&'static str> {
             self.step("snapshot".into()).map(|()| "snap")
-        }
-        async fn attach(&mut self, device: &DevicePassthrough) -> Result<()> {
-            self.step(format!("attach {}", device.id))
-        }
-        async fn unpark(&mut self) -> Result<()> {
-            self.step("unpark".into())
         }
     }
 
