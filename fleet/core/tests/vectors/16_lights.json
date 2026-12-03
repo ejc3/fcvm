@@ -280,7 +280,7 @@
         "id": "l6",
         "name": "light",
         "outcome": "refused",
-        "summary": "one light per 1 s per client",
+        "summary": "light refused",
         "viewer": "v1"
       }
     ],
