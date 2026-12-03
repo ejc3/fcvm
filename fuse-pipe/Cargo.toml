@@ -36,7 +36,7 @@ tracing-log = "0.2"  # Bridge log crate to tracing
 
 # fuse-backend-rs for passthrough filesystem (Cloud Hypervisor's production-grade FUSE backend)
 # The rev pins the fork (fbsource vendors git dependencies only at a commit); Make's FUSE_BACKEND_RS_OVERRIDE opts into local development.
-fuse-backend-rs = { git = "https://github.com/ejc3/fuse-backend-rs.git", rev = "60364425ae45ac64e26d784c99ebf850544530b1", default-features = false, features = ["fusedev"] }
+fuse-backend-rs = { git = "https://github.com/ejc3/fuse-backend-rs.git", rev = "8c738e751c00f3aa54e31431c341e187bbffcd10", default-features = false, features = ["fusedev"] }
 
 # FUSE client (fork with clone_fd for true parallel readers + remap_file_range)
 # Based on upstream PR #636 (clone_fd for parallel processing) + remap_file_range,

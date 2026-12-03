@@ -973,7 +973,7 @@ dependencies = [
 [[package]]
 name = "fuse-backend-rs"
 version = "0.13.1"
-source = "git+https://github.com/ejc3/fuse-backend-rs.git?rev=60364425ae45ac64e26d784c99ebf850544530b1#60364425ae45ac64e26d784c99ebf850544530b1"
+source = "git+https://github.com/ejc3/fuse-backend-rs.git?rev=8c738e751c00f3aa54e31431c341e187bbffcd10#8c738e751c00f3aa54e31431c341e187bbffcd10"
 dependencies = [
  "arc-swap",
  "bitflags 1.3.2",
