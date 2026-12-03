@@ -758,6 +758,32 @@ class PipelineTests(unittest.TestCase):
         self.assertNotIn("DefaultDependencies", settings)
         self.assertIn("DefaultDependencies=no", (HERE / "host/fcvm-fleet-store.service").read_text())
 
+    def test_multi_user_target_does_not_wait_for_the_store_through_the_agent(self):
+        # A target orders itself after every unit it wants that has default dependencies. The
+        # agent keeps them (the test above) and orders itself after the store, so an agent
+        # wanted by multi-user.target held multi-user.target, and cloud-final after it, until
+        # the store was restored: on a gpubox from the host image multi-user.target was reached
+        # within 10 ms of the store's end on a cold and a warm boot (2026-12-03, #2344). The
+        # fleet's user data runs in cloud-final and writes agent.env, so the agent started only
+        # after the user data ran behind the restore (1.7 s from store ready to agent on a
+        # staging wake) instead of at the restore's end. The store wants the agent instead, and
+        # each build re-enables it so a builder from a base image drops the old symlink.
+        for family, unit, build in (("host", "host/fcvm-fleet-agent.service", "host/build.sh"),
+                                    ("renders", "renders/fcvm-fleet-renders-agent.service", "renders/build.sh")):
+            with self.subTest(family=family):
+                text = (HERE / unit).read_text()
+                settings = [line.split("=", 1) for line in text.splitlines()
+                            if "=" in line and not line.lstrip().startswith("#")]
+                self.assertNotIn("DefaultDependencies", [k.strip() for k, _ in settings])
+                self.assertIn("fcvm-fleet-store.service",
+                              " ".join(v for k, v in settings if k.strip() == "After").split())
+                wanted_by = " ".join(v for k, v in settings if k.strip() in ("WantedBy", "RequiredBy")).split()
+                self.assertEqual(wanted_by, ["fcvm-fleet-store.service"])
+                name = unit.rsplit("/", 1)[1]
+                source = (HERE / build).read_text()
+                self.assertIn(f"systemctl reenable {name}", source)
+                self.assertNotRegex(source, rf"systemctl enable [^\n]*{re.escape(name)}")
+
     def test_build_user_can_open_only_its_private_warm_log_under_the_actual_preamble(self):
         source = (HERE / "host/build.sh").read_text()
         preamble, _ = source.split('\ncase "$PHASE" in\n', 1)
@@ -2119,8 +2145,10 @@ class RendersRecipeTests(unittest.TestCase):
                 self.assertIn('"$HERE/../host/fcvm-fleet-store.service"', phases[phase])
         enable = [line for line in phases["prep"].splitlines() if line.strip().startswith("systemctl enable ")]
         self.assertEqual(len(enable), 1)
-        for unit in ("fcvm-fleet-hugepages.service", "fcvm-fleet-store.service", "fcvm-fleet-renders-agent.service"):
+        for unit in ("fcvm-fleet-hugepages.service", "fcvm-fleet-store.service"):
             self.assertIn(unit, enable[0])
+        # The agent is re-enabled on a line of its own (test_multi_user_target_does_not_wait_...).
+        self.assertIn("\n  systemctl reenable fcvm-fleet-renders-agent.service\n", phases["prep"] + "\n")
 
     def test_the_agents_unit_is_the_benchs_unit(self):
         unit = unit_settings(RENDERS / "fcvm-fleet-renders-agent.service")
