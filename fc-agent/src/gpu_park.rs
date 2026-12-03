@@ -1062,6 +1062,8 @@ async fn steps_taken<S: RecoverySteps>(steps: &S, intent: &Done) -> (Done, Vec<S
     let persistenced_stopped = if intent.persistenced_stopped && steps.persistenced_running() {
         match steps.stop_persistenced().await {
             Ok(()) => true,
+            // It exited between the look and the stop: the park's signal, landing late.
+            Err(_) if !steps.persistenced_running() => true,
             Err(error) => {
                 errors.push(format!("{error:#}"));
                 false
@@ -1372,7 +1374,9 @@ mod tests {
     #[derive(Default)]
     struct FakeGuest {
         states: BTreeMap<u32, &'static str>,
-        persistenced_running: bool,
+        persistenced_running: std::sync::atomic::AtomicBool,
+        /// The daemon exits on its own as the stop starts, which then fails.
+        persistenced_exits_before_the_stop: bool,
         undo_errors: std::sync::Mutex<Vec<Vec<String>>>,
         calls: std::sync::Mutex<Vec<String>>,
         undone: std::sync::Mutex<Vec<Done>>,
@@ -1384,12 +1388,18 @@ mod tests {
         }
         fn persistenced_running(&self) -> bool {
             self.persistenced_running
+                .load(std::sync::atomic::Ordering::SeqCst)
         }
         async fn stop_persistenced(&self) -> Result<()> {
             self.calls
                 .lock()
                 .unwrap()
                 .push("stop persistenced".to_string());
+            self.persistenced_running
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            if self.persistenced_exits_before_the_stop {
+                bail!("nvidia-persistenced is not running");
+            }
             Ok(())
         }
         async fn wait_for_release(&self, hook: &str) {
@@ -1479,11 +1489,22 @@ mod tests {
         let mut journal = Journal::begin(&files.journal).unwrap();
         journal.note(|j| j.persistenced_stopped = true).unwrap();
         let guest = FakeGuest {
-            persistenced_running: true,
+            persistenced_running: true.into(),
             ..FakeGuest::default()
         };
         recover_source(&guest, &files, None).await.unwrap();
         assert_eq!(*guest.calls.lock().unwrap(), ["stop persistenced", "undo"]);
+        assert!(guest.undone.lock().unwrap()[0].persistenced_stopped);
+        // It exits between the look and the stop, so the stop fails: still started again.
+        // RED WITHOUT IT: the failed stop was an error and the undo started nothing.
+        let mut journal = Journal::begin(&files.journal).unwrap();
+        journal.note(|j| j.persistenced_stopped = true).unwrap();
+        let guest = FakeGuest {
+            persistenced_running: true.into(),
+            persistenced_exits_before_the_stop: true,
+            ..FakeGuest::default()
+        };
+        recover_source(&guest, &files, None).await.unwrap();
         assert!(guest.undone.lock().unwrap()[0].persistenced_stopped);
     }
 
