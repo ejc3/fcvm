@@ -373,6 +373,7 @@ pub const RTM_NEWROUTE: u16 = 24;
 const RTA_DST: u16 = 1;
 const RTA_OIF: u16 = 4;
 const RTA_GATEWAY: u16 = 5;
+const RTA_MULTIPATH: u16 = 9;
 /// `rtm_flags`: answer with the FIB entry the lookup matched (its prefix, type and
 /// nexthop), not with the route the lookup resolved to (`ip route get fibmatch`).
 const RTM_F_FIB_MATCH: u32 = 0x2000;
@@ -380,8 +381,6 @@ const RTM_F_FIB_MATCH: u32 = 0x2000;
 pub const RTN_UNICAST: u8 = 1;
 /// `rtm_type` of an address of this host.
 pub const RTN_LOCAL: u8 = 2;
-/// `RT_SCOPE_LINK`: a route's destinations are on the link itself.
-pub const RT_SCOPE_LINK: u8 = 253;
 /// `rtm_protocol` of a route the kernel made itself, such as an address's network.
 pub const RTPROT_KERNEL: u8 = 2;
 const NLM_F_REPLACE: u16 = 0x100;
@@ -395,10 +394,10 @@ pub struct Route {
     pub prefix_len: u8,
     /// `rtm_protocol`: [`RTPROT_KERNEL`] for the route the kernel made for an address.
     pub protocol: u8,
-    /// `rtm_scope`: [`RT_SCOPE_LINK`] for a network reached straight on a link, universe
-    /// (0) for one reached through a gateway, a multipath route's included.
-    pub scope: u8,
     pub gateway: Option<std::net::Ipv4Addr>,
+    /// An ECMP route: its nexthops, and their gateways, are in `RTA_MULTIPATH`, not in
+    /// [`Route::gateway`].
+    pub multipath: bool,
     /// The output link, absent for a multipath route.
     pub oif: Option<u32>,
 }
@@ -430,8 +429,8 @@ fn parse_route(message: &Message) -> io::Result<Route> {
         kind: header[7],
         prefix_len: header[1],
         protocol: header[5],
-        scope: header[6],
         gateway: None,
+        multipath: false,
         oif: None,
     };
     for (kind, value) in message.attrs(12) {
@@ -442,6 +441,7 @@ fn parse_route(message: &Message) -> io::Result<Route> {
             RTA_GATEWAY if value.len() == 4 => {
                 route.gateway = Some(<[u8; 4]>::try_from(value).unwrap().into())
             }
+            RTA_MULTIPATH => route.multipath = true,
             _ => {}
         }
     }

@@ -59,10 +59,10 @@ fn fib_match(rtnl: &mut rtnl::Rtnl, address: Ipv4Addr) -> Result<Found> {
 }
 
 /// What one lookup says of the address it was asked about: an address of a link (a
-/// `local` entry), or inside a network routed straight onto a link (link scope: the route
-/// the kernel made when an address was added, or one added by hand for an address added
-/// with `noprefixroute`), is held by that link. A route through gateways (universe scope,
-/// an ECMP route whose gateways are in RTA_MULTIPATH included) holds nothing: a clone's
+/// `local` entry), or inside a network routed straight onto a link (no gateway: the route
+/// the kernel made when an address was added, or one added by hand or through a nexthop
+/// object for an address added with `noprefixroute`), is held by that link. A route through
+/// gateways holds nothing, an ECMP route (gateways in `RTA_MULTIPATH`) included: a clone's
 /// `/32` to its guest is one. Neither does a default route, even one straight onto a link
 /// (`default dev wg0`): it names no network the host is on.
 ///
@@ -75,8 +75,9 @@ fn classify(found: &Found) -> Candidate {
     };
     let holds = route.kind == rtnl::RTN_LOCAL
         || (route.kind == rtnl::RTN_UNICAST
-            && route.scope == rtnl::RT_SCOPE_LINK
-            && route.prefix_len > 0);
+            && route.prefix_len > 0
+            && route.gateway.is_none()
+            && !route.multipath);
     match (holds, link.starts_with("veth0-")) {
         (false, _) => Candidate::Free,
         (true, true) => Candidate::HeldByAVm,
@@ -1045,16 +1046,9 @@ mod tests {
                     } else {
                         3
                     },
-                    // `local` is host scope; a gateway (`via`) and `multipath` (an ECMP
-                    // route, whose gateways are in RTA_MULTIPATH) are universe; the rest
-                    // (`kernel`, `static`, `dev` routes) are link.
-                    scope: match *kind {
-                        "local" => 254,
-                        "multipath" => 0,
-                        k if k.starts_with("via ") => 0,
-                        _ => rtnl::RT_SCOPE_LINK,
-                    },
                     gateway: kind.strip_prefix("via ").map(|g| g.parse().unwrap()),
+                    // An ECMP route, whose gateways are in RTA_MULTIPATH.
+                    multipath: *kind == "multipath",
                     oif: Some(1),
                 };
                 (network, len, route, link.to_string())
@@ -1093,6 +1087,22 @@ mod tests {
                 "{candidate}"
             );
         }
+    }
+
+    /// A network routed straight onto a link through a nexthop object (`ip nexthop add id
+    /// 85 dev eth0; ip route add 10.20.30.0/24 nhid 85`) is universe scope and has no
+    /// gateway: it is still a network the host is on (codex review of #2204's second repair).
+    #[test]
+    fn a_gatewayless_nexthop_route_is_the_hosts_network() {
+        let mut host = table(&[
+            ("0.0.0.0/0", "via 192.0.2.1", "eth1"),
+            ("10.20.30.0/24", "nhdev", "eth0"),
+            ("10.20.30.40/32", "local", "eth0"),
+        ]);
+        assert_eq!(
+            classify_subnet(&mut host, "10.20.30.121".parse().unwrap()).unwrap(),
+            Candidate::OnAHostNetwork
+        );
     }
 
     /// A route with no gateway of its own is not a network the host is on when it is reached
@@ -1436,12 +1446,8 @@ mod tests {
             kind: rtnl::RTN_UNICAST,
             prefix_len: 32,
             protocol: 0,
-            scope: if gateway.is_some() {
-                0
-            } else {
-                rtnl::RT_SCOPE_LINK
-            },
             gateway: gateway.map(|g| g.parse().unwrap()),
+            multipath: false,
             oif: Some(oif),
         }
     }
