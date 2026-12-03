@@ -219,12 +219,15 @@ async fn main() {
     // They run podman (the container's GPU hook) as the container's user, whose
     // context the agent set up and recorded.
     let gpu_result = match one_shot.as_deref() {
+        // The host passes its create's token as the next argument.
         Some("--gpu-park") => Some(match container::restore_podman_cmd_prefix() {
-            Ok(()) => gpu_park::park().await.map(|_| ()),
+            Ok(()) => gpu_park::park(std::env::args().nth(2).as_deref())
+                .await
+                .map(|_| ()),
             Err(e) => Err(e),
         }),
         Some("--gpu-unpark") => Some(match container::restore_podman_cmd_prefix() {
-            Ok(()) => gpu_park::unpark_source().await,
+            Ok(()) => gpu_park::unpark_source(std::env::args().nth(2).as_deref()).await,
             Err(e) => Err(e),
         }),
         _ => None,
@@ -489,7 +492,7 @@ mod tests {
     fn the_gpu_one_shots_take_the_agents_podman_prefix_first() {
         let source = include_str!("main.rs");
         let code = source.split("#[cfg(test)]").next().unwrap();
-        for one_shot in ["gpu_park::park()", "gpu_park::unpark_source()"] {
+        for one_shot in ["gpu_park::park(", "gpu_park::unpark_source("] {
             let call = code.find(one_shot).expect(one_shot);
             let arm = code[..call].rfind("Some(\"--gpu-").unwrap();
             assert!(

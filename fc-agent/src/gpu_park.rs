@@ -54,6 +54,11 @@ pub const PARKING_JOURNAL: &str = "/run/fcvm-gpu/parking.json";
 /// Held by a park for its whole run and by an unpark while it works, so an unpark waits
 /// for a dying park to be gone before it reads the journal.
 pub const PARK_LOCK: &str = "/run/fcvm-gpu/park.lock";
+/// Where the park's files live: the record, the journal, the lock and each create's
+/// cancel mark (`park-cancel.<token>`, written by an unpark that found nothing to undo).
+const PARK_DIR: &str = "/run/fcvm-gpu";
+/// A cancel mark older than this belongs to a create long over and is removed by a park.
+const CANCEL_MARK_MAX_AGE: Duration = Duration::from_secs(3600);
 
 /// nvidia-persistenced's pid file (its default `--run-dir` is /var/run/nvidia-persistenced).
 const PERSISTENCED_PID_FILE: &str = "/var/run/nvidia-persistenced/nvidia-persistenced.pid";
@@ -546,24 +551,115 @@ fn recovery_plan(record: Option<Parked>, journal: Option<Done>) -> Recovery {
     }
 }
 
-/// `fc-agent --gpu-park`. On failure every step already taken is undone, and the
-/// error says what was undone and what could not be.
-pub async fn park() -> Result<Parked> {
-    let _lock = lock_exclusive(Path::new(PARK_LOCK), false)
+/// The files of a park and an unpark: the guest's /run in fc-agent, a directory of its
+/// own in a test.
+struct ParkFiles {
+    dir: PathBuf,
+    record: PathBuf,
+    journal: PathBuf,
+    lock: PathBuf,
+}
+
+impl ParkFiles {
+    fn guest() -> Self {
+        Self {
+            dir: PathBuf::from(PARK_DIR),
+            record: PathBuf::from(PARKED_RECORD),
+            journal: PathBuf::from(PARKING_JOURNAL),
+            lock: PathBuf::from(PARK_LOCK),
+        }
+    }
+
+    // Not `cfg(test)`: the source-order tests cut this file at its first one.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn in_dir(dir: &Path) -> Self {
+        Self {
+            dir: dir.to_path_buf(),
+            record: dir.join("parked.json"),
+            journal: dir.join("parking.json"),
+            lock: dir.join("park.lock"),
+        }
+    }
+
+    fn cancel_mark(&self, token: &str) -> PathBuf {
+        self.dir.join(format!("park-cancel.{token}"))
+    }
+
+    /// Remove cancel marks older than [`CANCEL_MARK_MAX_AGE`]. Best effort.
+    fn remove_old_cancel_marks(&self) {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let old = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > CANCEL_MARK_MAX_AGE);
+            if old
+                && entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("park-cancel.")
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+/// A create's token, as the host passes it to `--gpu-park` and `--gpu-unpark`: it names a
+/// file, so it is letters, digits and `-` only.
+pub fn check_token(token: &str) -> Result<()> {
+    anyhow::ensure!(
+        !token.is_empty()
+            && token.len() <= 64
+            && token.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'),
+        "a park token is 1 to 64 letters, digits and '-'"
+    );
+    Ok(())
+}
+
+/// Everything a park does before its first step, under the park lock: a park whose
+/// create's unpark already ran (its cancel mark is there) is refused, as is a park over a
+/// record or a journal. Returns the lock, held until the park ends, and the new journal.
+fn begin_park(files: &ParkFiles, token: Option<&str>) -> Result<(std::fs::File, Journal)> {
+    let lock = lock_exclusive(&files.lock, false)
         .context("another park or unpark of the GPUs is running")?;
-    if let Some(parked) = Parked::load(Path::new(PARKED_RECORD))? {
+    if let Some(token) = token {
+        check_token(token)?;
+        let mark = files.cancel_mark(token);
+        if mark.exists() {
+            bail!(
+                "this create's unpark ran before its park ({} exists); nothing was parked",
+                mark.display()
+            );
+        }
+    }
+    files.remove_old_cancel_marks();
+    if let Some(parked) = Parked::load(&files.record)? {
         bail!(
             "the GPUs are already parked ({} process(es), GPUs {}); unpark them first",
             parked.pids.len(),
             parked.uuids.join(", ")
         );
     }
-    if load_journal(Path::new(PARKING_JOURNAL))?.is_some() {
+    if load_journal(&files.journal)?.is_some() {
         bail!(
-            "an earlier park left {PARKING_JOURNAL}; run --gpu-unpark to undo it before parking again"
+            "an earlier park left {}; run --gpu-unpark to undo it before parking again",
+            files.journal.display()
         );
     }
-    let mut journal = Journal::begin(Path::new(PARKING_JOURNAL))?;
+    let journal = Journal::begin(&files.journal)?;
+    Ok((lock, journal))
+}
+
+/// `fc-agent --gpu-park [TOKEN]`. On failure every step already taken is undone, and the
+/// error says what was undone and what could not be. With the create's `token`, a park
+/// that starts after that create's unpark has run is refused before it takes a step.
+pub async fn park(token: Option<&str>) -> Result<Parked> {
+    let (_lock, mut journal) = begin_park(&ParkFiles::guest(), token)?;
     let mut done = Done::default();
     match park_steps(&mut done, &mut journal).await {
         Ok(parked) => {
@@ -828,35 +924,204 @@ pub async fn unpark(
     Ok(report)
 }
 
-/// `fc-agent --gpu-unpark`, in the source VM after the host attached its GPUs again.
+/// `fc-agent --gpu-unpark [TOKEN]`, in the source VM after the host attached its GPUs again.
 ///
 /// A park that was killed with its exec wrote no record, so its journal says what to undo.
 /// The lock is waited for: a park whose process group was just killed may still be dying.
-pub async fn unpark_source() -> Result<()> {
-    let lock = tokio::task::spawn_blocking(|| lock_exclusive(Path::new(PARK_LOCK), true))
+/// With the create's `token`, finding nothing to undo is not an error: the unpark leaves
+/// that create's cancel mark, so a park of it that has yet to take the lock is refused.
+pub async fn unpark_source(token: Option<&str>) -> Result<()> {
+    if let Some(token) = token {
+        check_token(token)?;
+    }
+    let files = ParkFiles::guest();
+    let lock_path = files.lock.clone();
+    let lock = tokio::task::spawn_blocking(move || lock_exclusive(&lock_path, true))
         .await
         .context("waiting for the park lock")??;
-    let result = recover_source(Path::new(PARKED_RECORD), Path::new(PARKING_JOURNAL)).await;
+    let result = recover_source(&Guest, &files, token).await;
     drop(lock);
     result
 }
 
-async fn recover_source(record: &Path, journal: &Path) -> Result<()> {
-    match recovery_plan(Parked::load(record)?, load_journal(journal)?) {
-        Recovery::Nothing => bail!("no GPUs are parked ({PARKED_RECORD} does not exist)"),
-        Recovery::Parked(parked) => {
-            // The source keeps its own GPUs: they hold nobody else's memory, and no host scrub ran.
-            unpark(&parked, &parked.addresses, false).await?;
-            remove_if_present(journal)
+/// What recovering a source asks of the guest, so its decisions can be tested on a fake.
+#[allow(async_fn_in_trait)]
+trait RecoverySteps {
+    /// The process's CUDA state (`running`, `locked`, `checkpointed`, ...), or `None` when
+    /// the process is gone. A state that cannot be read is some other text.
+    async fn cuda_state(&self, pid: u32) -> Option<String>;
+    /// Whether nvidia-persistenced is running.
+    fn persistenced_running(&self) -> bool;
+    /// Wait until no `hook release` started by a park is still running in the container.
+    async fn wait_for_release(&self, hook: &str);
+    /// Undo `done`, returning the errors.
+    async fn undo(&self, done: &Done) -> Vec<String>;
+    /// Unpark a finished park.
+    async fn unpark(&self, parked: &Parked) -> Result<()>;
+}
+
+/// The guest itself.
+struct Guest;
+
+impl RecoverySteps for Guest {
+    async fn cuda_state(&self, pid: u32) -> Option<String> {
+        if !pid_alive(pid) {
+            return None;
         }
-        Recovery::Interrupted(done) => {
-            eprintln!("[fc-agent] gpu: undoing a park that did not finish: {done:?}");
-            let errors = undo(&done).await;
-            remove_if_present(journal)?;
-            if errors.is_empty() {
+        Some(
+            checkpoint_state(pid)
+                .await
+                .unwrap_or_else(|error| format!("unreadable: {error:#}")),
+        )
+    }
+
+    fn persistenced_running(&self) -> bool {
+        persistenced_pid().is_some_and(pid_alive)
+    }
+
+    async fn wait_for_release(&self, hook: &str) {
+        let deadline = Instant::now() + GPU_HOOK_TIMEOUT;
+        loop {
+            let running = release_hook_pids(Path::new("/proc"), hook);
+            if running.is_empty() {
+                return;
+            }
+            if Instant::now() >= deadline {
+                eprintln!(
+                    "[fc-agent] gpu: WARNING {hook} release (pids {running:?}) still runs after \
+                     {GPU_HOOK_TIMEOUT:?}; retaking anyway"
+                );
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    async fn undo(&self, done: &Done) -> Vec<String> {
+        undo(done).await
+    }
+
+    async fn unpark(&self, parked: &Parked) -> Result<()> {
+        // The source keeps its own GPUs: they hold nobody else's memory, and no host scrub ran.
+        unpark(parked, &parked.addresses, false).await.map(|_| ())
+    }
+}
+
+/// The processes under `proc_root` running `hook release`: the hook executed directly, or
+/// as a script under its interpreter. A park runs the hook through `podman exec`, and the
+/// process in the container outlives a park killed with its exec. Only processes whose
+/// `comm` is the hook's file name have their command line read.
+fn release_hook_pids(proc_root: &Path, hook: &str) -> Vec<u32> {
+    let name = Path::new(hook)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // The kernel keeps 15 bytes of a command name.
+    let comm: String = name.chars().take(15).collect();
+    let Ok(entries) = std::fs::read_dir(proc_root) else {
+        return Vec::new();
+    };
+    let mut pids = Vec::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let same_comm = std::fs::read_to_string(entry.path().join("comm"))
+            .is_ok_and(|c| c.trim_end_matches('\n') == comm);
+        if !same_comm {
+            continue;
+        }
+        let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
+        let at = |i: usize| args.get(i).copied().unwrap_or_default();
+        let is_release = (0..2).any(|i| at(i) == hook.as_bytes() && at(i + 1) == b"release");
+        if is_release {
+            pids.push(pid);
+        }
+    }
+    pids.sort();
+    pids
+}
+
+/// The steps of `intent` the guest shows were taken. The journal records a step before it
+/// is taken, so a park killed between the two leaves a step that was never taken, and
+/// undoing it can fail (an unlock of a process that is running, a second
+/// nvidia-persistenced). A step whose state cannot be read is kept: its undo then reports.
+async fn steps_taken<S: RecoverySteps>(steps: &S, intent: &Done) -> Done {
+    let mut taken = Done {
+        // A retake of a GPU that was never released does nothing, and a rescan finds what
+        // is on the bus.
+        released_by_hook: intent.released_by_hook.clone(),
+        removed: intent.removed.clone(),
+        persistenced_stopped: intent.persistenced_stopped && !steps.persistenced_running(),
+        ..Done::default()
+    };
+    for &pid in &intent.locked {
+        match steps.cuda_state(pid).await.as_deref() {
+            None | Some("running") => {}
+            Some(_) => taken.locked.push(pid),
+        }
+    }
+    for &pid in &intent.checkpointed {
+        match steps.cuda_state(pid).await.as_deref() {
+            None | Some("running") | Some("locked") => {}
+            Some(_) => taken.checkpointed.push(pid),
+        }
+    }
+    taken
+}
+
+async fn recover_source<S: RecoverySteps>(
+    steps: &S,
+    files: &ParkFiles,
+    token: Option<&str>,
+) -> Result<()> {
+    match recovery_plan(Parked::load(&files.record)?, load_journal(&files.journal)?) {
+        Recovery::Nothing => match token {
+            Some(token) => {
+                let mark = files.cancel_mark(token);
+                std::fs::create_dir_all(&files.dir)
+                    .with_context(|| format!("creating {}", files.dir.display()))?;
+                std::fs::write(&mark, b"")
+                    .with_context(|| format!("writing {}", mark.display()))?;
+                eprintln!(
+                    "[fc-agent] gpu: nothing is parked; a park of this create is refused from now on"
+                );
                 Ok(())
+            }
+            None => bail!(
+                "no GPUs are parked ({} does not exist)",
+                files.record.display()
+            ),
+        },
+        Recovery::Parked(parked) => {
+            steps.unpark(&parked).await?;
+            remove_if_present(&files.journal)
+        }
+        Recovery::Interrupted(intent) => {
+            if let Some(hook) = &intent.released_by_hook {
+                steps.wait_for_release(hook).await;
+            }
+            let taken = steps_taken(steps, &intent).await;
+            eprintln!(
+                "[fc-agent] gpu: undoing a park that did not finish: journal {intent:?}, taken {taken:?}"
+            );
+            let errors = steps.undo(&taken).await;
+            if errors.is_empty() {
+                remove_if_present(&files.journal)
             } else {
-                bail!("undoing an unfinished park failed: {}", errors.join("; "))
+                bail!(
+                    "undoing an unfinished park failed, and {} is kept for the next \
+                     --gpu-unpark: {}",
+                    files.journal.display(),
+                    errors.join("; ")
+                )
             }
         }
     }
@@ -1086,22 +1351,190 @@ mod tests {
         journal.remove().unwrap();
     }
 
+    /// The guest as a recovery sees it: CUDA states by pid, whether nvidia-persistenced
+    /// runs, the errors each undo returns in turn, and every call made.
+    #[derive(Default)]
+    struct FakeGuest {
+        states: BTreeMap<u32, &'static str>,
+        persistenced_running: bool,
+        undo_errors: std::sync::Mutex<Vec<Vec<String>>>,
+        calls: std::sync::Mutex<Vec<String>>,
+        undone: std::sync::Mutex<Vec<Done>>,
+    }
+
+    impl RecoverySteps for FakeGuest {
+        async fn cuda_state(&self, pid: u32) -> Option<String> {
+            self.states.get(&pid).map(|s| s.to_string())
+        }
+        fn persistenced_running(&self) -> bool {
+            self.persistenced_running
+        }
+        async fn wait_for_release(&self, hook: &str) {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("wait for {hook} release"));
+        }
+        async fn undo(&self, done: &Done) -> Vec<String> {
+            self.calls.lock().unwrap().push("undo".to_string());
+            self.undone.lock().unwrap().push(done.clone());
+            let mut errors = self.undo_errors.lock().unwrap();
+            if errors.is_empty() {
+                Vec::new()
+            } else {
+                errors.remove(0)
+            }
+        }
+        async fn unpark(&self, _parked: &Parked) -> Result<()> {
+            self.calls.lock().unwrap().push("unpark".to_string());
+            Ok(())
+        }
+    }
+
     /// An unpark of a park killed before its record undoes the journal and removes it; with
-    /// neither a record nor a journal it still refuses.
+    /// neither a record nor a journal and no token it still refuses.
     #[tokio::test]
     async fn an_unpark_after_a_killed_park_undoes_the_journal_and_clears_it() {
         let dir = tempfile::tempdir().unwrap();
-        let record = dir.path().join("parked.json");
-        let journal = dir.path().join("parking.json");
-        let error = recover_source(&record, &journal).await.unwrap_err();
+        let files = ParkFiles::in_dir(dir.path());
+        let guest = FakeGuest::default();
+        let error = recover_source(&guest, &files, None).await.unwrap_err();
         assert!(
             format!("{error:#}").contains("no GPUs are parked"),
             "{error:#}"
         );
         // A park killed at its very start: nothing was taken, the journal is empty.
-        Journal::begin(&journal).unwrap();
-        recover_source(&record, &journal).await.unwrap();
-        assert!(!journal.exists());
+        Journal::begin(&files.journal).unwrap();
+        recover_source(&guest, &files, None).await.unwrap();
+        assert!(!files.journal.exists());
+    }
+
+    /// The journal names each step before it is taken, so the undo of a killed park undoes
+    /// only what the guest shows was taken: a process still running was never locked, one
+    /// only locked was never checkpointed, a running nvidia-persistenced was never stopped.
+    /// RED WITHOUT THE STATE CHECKS: the undo is given the journal as it stands.
+    #[tokio::test]
+    async fn the_undo_of_a_journal_skips_steps_the_guest_shows_were_not_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = ParkFiles::in_dir(dir.path());
+        let mut journal = Journal::begin(&files.journal).unwrap();
+        journal
+            .note(|j| {
+                j.locked = vec![7, 8, 9, 10];
+                j.checkpointed = vec![7, 8, 9];
+                j.persistenced_stopped = true;
+                j.removed = vec!["0000:00:05.0".to_string()];
+            })
+            .unwrap();
+        let guest = FakeGuest {
+            // 7 checkpointed, 8 locked, 9 running, 10 gone.
+            states: BTreeMap::from([(7, "checkpointed"), (8, "locked"), (9, "running")]),
+            persistenced_running: true,
+            ..FakeGuest::default()
+        };
+        recover_source(&guest, &files, None).await.unwrap();
+        assert_eq!(
+            *guest.undone.lock().unwrap(),
+            [Done {
+                released_by_hook: None,
+                locked: vec![7, 8],
+                checkpointed: vec![7],
+                persistenced_stopped: false,
+                removed: vec!["0000:00:05.0".to_string()],
+            }]
+        );
+    }
+
+    /// An undo of a journal that fails keeps the journal, so the next unpark tries again and
+    /// a park is still refused meanwhile; the try that succeeds removes it.
+    /// RED WITHOUT IT: the journal is removed before the errors are looked at.
+    #[tokio::test]
+    async fn a_journal_whose_undo_fails_is_kept_for_the_next_unpark() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = ParkFiles::in_dir(dir.path());
+        let mut journal = Journal::begin(&files.journal).unwrap();
+        journal.note(|j| j.checkpointed.push(7)).unwrap();
+        let guest = FakeGuest {
+            states: BTreeMap::from([(7, "checkpointed")]),
+            undo_errors: std::sync::Mutex::new(vec![vec!["restoring 7 failed".to_string()]]),
+            ..FakeGuest::default()
+        };
+        let error = recover_source(&guest, &files, None).await.unwrap_err();
+        assert!(format!("{error:#}").contains("is kept"), "{error:#}");
+        assert!(files.journal.exists());
+        assert!(begin_park(&files, None).is_err());
+        recover_source(&guest, &files, None).await.unwrap();
+        assert!(!files.journal.exists());
+        assert_eq!(guest.undone.lock().unwrap().len(), 2);
+    }
+
+    /// The guard's unpark can run after its create told it the park was coming and before
+    /// that park took the lock. With the create's token it leaves a cancel mark, and the park
+    /// of that create is refused before its first step; another create's park is not.
+    /// RED WITHOUT THE TOKEN: the unpark finds nothing and fails, and the park goes ahead.
+    #[tokio::test]
+    async fn an_unpark_that_runs_before_its_creates_park_refuses_that_park() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = ParkFiles::in_dir(dir.path());
+        let guest = FakeGuest::default();
+        recover_source(&guest, &files, Some("create-a"))
+            .await
+            .unwrap();
+        let error = begin_park(&files, Some("create-a")).err().unwrap();
+        assert!(
+            format!("{error:#}").contains("unpark ran before its park"),
+            "{error:#}"
+        );
+        assert!(!files.journal.exists(), "a refused park began a journal");
+        let (_lock, journal) = begin_park(&files, Some("create-b")).unwrap();
+        journal.remove().unwrap();
+        assert!(check_token("../x").is_err());
+        assert!(check_token("").is_err());
+    }
+
+    /// A park killed while its container hook releases the GPU leaves the hook running in
+    /// the container (`podman exec` does not end it), so the undo waits for that release to
+    /// finish before its retake. RED WITHOUT THE WAIT: the undo runs first.
+    #[tokio::test]
+    async fn the_undo_of_a_park_killed_in_its_release_waits_for_the_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = ParkFiles::in_dir(dir.path());
+        let mut journal = Journal::begin(&files.journal).unwrap();
+        journal
+            .note(|j| j.released_by_hook = Some("/gpu-hook".to_string()))
+            .unwrap();
+        let guest = FakeGuest::default();
+        recover_source(&guest, &files, None).await.unwrap();
+        assert_eq!(
+            *guest.calls.lock().unwrap(),
+            ["wait for /gpu-hook release", "undo"]
+        );
+    }
+
+    /// The release is found run directly and as a script under its interpreter, and not in
+    /// `podman exec`'s own command line or under another action.
+    #[test]
+    fn a_running_release_is_found_by_its_command_line() {
+        let proc_root = tempfile::tempdir().unwrap();
+        let process = |pid: u32, comm: &str, argv: &[&str]| {
+            let dir = proc_root.path().join(pid.to_string());
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("comm"), format!("{comm}\n")).unwrap();
+            let mut cmdline = argv.join("\0");
+            cmdline.push('\0');
+            std::fs::write(dir.join("cmdline"), cmdline).unwrap();
+        };
+        let hook = "/opt/emulator/fcvm-gpu-hook-long-name";
+        process(10, "fcvm-gpu-hook-l", &[hook, "release"]);
+        process(11, "fcvm-gpu-hook-l", &["/bin/sh", hook, "release"]);
+        process(
+            12,
+            "podman",
+            &["podman", "exec", "fcvm-container", hook, "release"],
+        );
+        process(13, "fcvm-gpu-hook-l", &[hook, "retake"]);
+        process(14, "sh", &["/bin/sh", hook, "release"]);
+        assert_eq!(release_hook_pids(proc_root.path(), hook), [10, 11]);
     }
 
     /// The park holds the lock for its whole run and an unpark waits for it, so a park whose
@@ -1166,12 +1599,13 @@ mod tests {
                 "{note} must come before {step}"
             );
         }
-        let entry = &code[code.find("pub async fn park()").unwrap()..];
-        let entry = &entry[..entry.find("async fn park_steps(").unwrap()];
-        assert!(
-            at(entry, "lock_exclusive(Path::new(PARK_LOCK), false)") < at(entry, "Journal::begin(")
-        );
+        let entry = &code[code.find("fn begin_park(").unwrap()..];
+        let entry = &entry[..entry.find("pub async fn park(").unwrap()];
+        assert!(at(entry, "lock_exclusive(&files.lock, false)") < at(entry, "cancel_mark(token)"));
+        assert!(at(entry, "cancel_mark(token)") < at(entry, "Journal::begin("));
         assert!(at(entry, "load_journal(") < at(entry, "Journal::begin("));
+        let park = &code[code.find("pub async fn park(").unwrap()..];
+        assert!(park.find("begin_park(").unwrap() < park.find("park_steps(").unwrap());
     }
 
     /// The hook releases the GPU before any holder is read or checkpointed (a process
