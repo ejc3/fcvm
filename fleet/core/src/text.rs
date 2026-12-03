@@ -189,9 +189,11 @@ fn in_place(t: &[char], i: usize, flag_tags: &[bool], rtl: bool) -> bool {
             shows(prev) && prev.is_some_and(|c| used_in(c, Script::Mongolian))
         }
         '\u{180E}' => {
-            shows(prev)
+            // after a visible Mongolian letter, or a variation selector (which its own rule
+            // holds to one after such a letter); never after another separator
+            (prev.is_some_and(|c| matches!(c, '\u{180B}'..='\u{180D}' | '\u{180F}'))
+                || (shows(prev) && prev.is_some_and(|c| used_in(c, Script::Mongolian))))
                 && shows(next)
-                && prev.is_some_and(|c| used_in(c, Script::Mongolian))
                 && next.is_some_and(|c| used_in(c, Script::Mongolian))
         }
         '\u{E0000}'..='\u{E0FFF}' => flag_tags[i],
@@ -341,6 +343,8 @@ mod tests {
             "\u{0628}\u{064E}\u{200C}\u{062A}",
             "\u{182C}\u{1820}\u{1828}\u{180E}\u{1820}",
             "\u{0DAF}\u{200D}\u{0DCA}\u{0DB0}",
+            // second review of #2345: a variation selector on the letter before the separator
+            "\u{1820}\u{182D}\u{180B}\u{180E}\u{1820}",
         ] {
             for (which, got) in ["overlay", "word"].iter().zip(both(kept)) {
                 if got.as_deref() != Ok(kept) {
