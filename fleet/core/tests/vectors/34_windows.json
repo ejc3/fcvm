@@ -870,7 +870,7 @@
         "id": "r2",
         "name": "windows_reset",
         "outcome": "refused",
-        "summary": "one reset per 2 s per client",
+        "summary": "windows_reset refused",
         "viewer": "v1"
       },
       {
@@ -879,7 +879,7 @@
         "id": "r3",
         "name": "windows_reset",
         "outcome": "refused",
-        "summary": "args must name a slot or say all",
+        "summary": "windows_reset refused",
         "viewer": "v2"
       },
       {
@@ -888,7 +888,7 @@
         "id": "r4",
         "name": "windows_reset",
         "outcome": "refused",
-        "summary": "no sandbox \"win-9\"",
+        "summary": "windows_reset refused",
         "viewer": "v2"
       },
       {
@@ -897,7 +897,7 @@
         "id": "r4b",
         "name": "windows_reset",
         "outcome": "refused",
-        "summary": "args must name a slot or say all",
+        "summary": "windows_reset refused",
         "viewer": "v2"
       },
       {
@@ -928,7 +928,7 @@
         "id": "a2",
         "name": "windows_action",
         "outcome": "refused",
-        "summary": "args.action must be one of start_menu, notepad, explorer, task_manager, about, terminal, close_all, reset",
+        "summary": "windows_action refused",
         "viewer": "v1"
       },
       {
@@ -937,7 +937,7 @@
         "id": "a2b",
         "name": "windows_action",
         "outcome": "refused",
-        "summary": "args.text is not accepted",
+        "summary": "windows_action refused",
         "viewer": "v1"
       },
       {
@@ -946,7 +946,7 @@
         "id": "a3",
         "name": "windows_action",
         "outcome": "refused",
-        "summary": "one action a second; wait 500 ms",
+        "summary": "windows_action refused",
         "viewer": "v1"
       },
       {
@@ -955,7 +955,7 @@
         "id": "a4",
         "name": "windows_action",
         "outcome": "refused",
-        "summary": "win-2's host does not support terminal",
+        "summary": "windows_action refused",
         "viewer": "v1"
       },
       {
@@ -964,7 +964,7 @@
         "id": "a5",
         "name": "windows_action",
         "outcome": "refused",
-        "summary": "sandbox actions need a sandbox of your own (claim_windows)",
+        "summary": "windows_action refused",
         "viewer": "v2"
       },
       {
@@ -973,7 +973,7 @@
         "id": "c2",
         "name": "claim_windows",
         "outcome": "refused",
-        "summary": "1 of 1 sandboxes are already lent; the next comes back in 28 s",
+        "summary": "claim_windows refused",
         "viewer": "v2"
       },
       {
@@ -982,7 +982,7 @@
         "id": "r5",
         "name": "windows_reset",
         "outcome": "refused",
-        "summary": "win-2 is lent to a viewer",
+        "summary": "windows_reset refused",
         "viewer": "v2"
       },
       {
@@ -1002,7 +1002,7 @@
         "id": "r7",
         "name": "windows_reset",
         "outcome": "refused",
-        "summary": "one reset all per 10 s per client",
+        "summary": "windows_reset refused",
         "viewer": "v2"
       },
       {
@@ -1023,7 +1023,7 @@
         "id": "c3",
         "name": "claim_windows",
         "outcome": "refused",
-        "summary": "your last sandbox was returned 1 s ago; borrow again in 59 s",
+        "summary": "claim_windows refused",
         "viewer": "v1"
       },
       {
@@ -1032,7 +1032,7 @@
         "id": "c4",
         "name": "claim_windows",
         "outcome": "refused",
-        "summary": "win-2 is not running",
+        "summary": "claim_windows refused",
         "viewer": "v2"
       },
       {
@@ -1050,7 +1050,7 @@
         "id": "x1",
         "name": "release_windows",
         "outcome": "refused",
-        "summary": "this viewer holds no sandbox",
+        "summary": "release_windows refused",
         "viewer": "v1"
       }
     ],

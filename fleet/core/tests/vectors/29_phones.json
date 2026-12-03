@@ -579,7 +579,7 @@
         "id": "c3",
         "name": "phone_action",
         "outcome": "refused",
-        "summary": "args.action must be one of switch_screen, rotate, dark_mode, dance, wave, gpu_benchmark, restart_app, open_browser, open_app, reboot_phone, tap",
+        "summary": "phone_action refused",
         "viewer": "v1"
       },
       {
@@ -588,7 +588,7 @@
         "id": "c4",
         "name": "phone_action",
         "outcome": "refused",
-        "summary": "one action a second; wait 500 ms",
+        "summary": "phone_action refused",
         "viewer": "v1"
       },
       {
@@ -597,7 +597,7 @@
         "id": "c5",
         "name": "phone_action",
         "outcome": "refused",
-        "summary": "phone actions need a phone of your own (claim_phone)",
+        "summary": "phone_action refused",
         "viewer": "v2"
       },
       {
@@ -606,7 +606,7 @@
         "id": "c6",
         "name": "claim_phone",
         "outcome": "refused",
-        "summary": "1 of 1 phones are already lent; the next comes back in 28 s",
+        "summary": "claim_phone refused",
         "viewer": "v2"
       },
       {
@@ -627,7 +627,7 @@
         "id": "c8",
         "name": "claim_phone",
         "outcome": "refused",
-        "summary": "your last phone was returned 1 s ago; borrow again in 59 s",
+        "summary": "claim_phone refused",
         "viewer": "v1"
       },
       {
@@ -656,7 +656,7 @@
         "id": "z2",
         "name": "phones_zoom",
         "outcome": "refused",
-        "summary": "one zoom every 2 s; wait 1000 ms",
+        "summary": "phones_zoom refused",
         "viewer": "v1"
       },
       {
@@ -687,7 +687,7 @@
         "id": "z5",
         "name": "phones_zoom",
         "outcome": "refused",
-        "summary": "args.out must be true or false",
+        "summary": "phones_zoom refused",
         "viewer": "v3"
       },
       {
@@ -705,7 +705,7 @@
         "id": "r2",
         "name": "release_phone",
         "outcome": "refused",
-        "summary": "\"phone-claim-9\" is not this viewer's phone",
+        "summary": "release_phone refused",
         "viewer": "v3"
       },
       {

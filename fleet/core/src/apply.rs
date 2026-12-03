@@ -253,10 +253,12 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
                 parsed.and_then(|intent| intent_effect(state, &ctx, &intent, check.as_ref()));
             let (outcome, reason, summary) = match result {
                 Ok(summary) => (Outcome::Committed, None, summary),
-                // The reason reaches the public actions feed and the viewer's receipt.
+                // The full reason goes to the sender's receipt only. Some reasons name a
+                // value the client sent, so the public actions feed (every viewer's
+                // snapshot) shows a fixed summary per intent name instead.
                 Err(reason) => {
                     let reason = crate::view::hide_account_ids(&reason);
-                    (Outcome::Refused, Some(reason.clone()), reason)
+                    (Outcome::Refused, Some(reason), format!("{name} refused"))
                 }
             };
             // An action shows what was parsed and committed, never what was sent: a refused

@@ -418,7 +418,7 @@
         "id": "a1",
         "name": "windows_action",
         "outcome": "refused",
-        "summary": "sandbox actions need a sandbox of your own (claim_windows)",
+        "summary": "windows_action refused",
         "viewer": "v1"
       },
       {
@@ -438,7 +438,7 @@
         "id": "c3a",
         "name": "claim_windows",
         "outcome": "refused",
-        "summary": "win-2 is not running",
+        "summary": "claim_windows refused",
         "viewer": "v3"
       },
       {
@@ -447,7 +447,7 @@
         "id": "c3",
         "name": "claim_windows",
         "outcome": "refused",
-        "summary": "your last sandbox was returned 2 s ago; borrow again in 58 s",
+        "summary": "claim_windows refused",
         "viewer": "v2"
       },
       {
@@ -456,7 +456,7 @@
         "id": "c4",
         "name": "claim_windows",
         "outcome": "refused",
-        "summary": "win-2 is not running",
+        "summary": "claim_windows refused",
         "viewer": "v3"
       },
       {

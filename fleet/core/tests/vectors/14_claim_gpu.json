@@ -329,7 +329,7 @@
         "id": "c2",
         "name": "claim_gpu",
         "outcome": "refused",
-        "summary": "one GPU per client at a time",
+        "summary": "claim_gpu refused",
         "viewer": "v1"
       },
       {
@@ -338,7 +338,7 @@
         "id": "c3",
         "name": "claim_gpu",
         "outcome": "refused",
-        "summary": "no wall tile can be lent now: every tile is relaunching or racing",
+        "summary": "claim_gpu refused",
         "viewer": "v2"
       },
       {
@@ -362,7 +362,7 @@
         "id": "s2",
         "name": "claim_camera",
         "outcome": "refused",
-        "summary": "claim_camera needs a GPU of your own (claim_gpu)",
+        "summary": "claim_camera refused",
         "viewer": "v2"
       },
       {
@@ -371,7 +371,7 @@
         "id": "c4",
         "name": "claim_gpu",
         "outcome": "refused",
-        "summary": "your last GPU was returned 7 s ago; claim again in 113 s",
+        "summary": "claim_gpu refused",
         "viewer": "v1"
       },
       {
@@ -389,7 +389,7 @@
         "id": "rel",
         "name": "release_gpu",
         "outcome": "refused",
-        "summary": "\"claim-9\" is not this viewer's claim",
+        "summary": "release_gpu refused",
         "viewer": "v2"
       },
       {
@@ -398,7 +398,7 @@
         "id": "res",
         "name": "resume_claim",
         "outcome": "refused",
-        "summary": "no claim waits for that token: it ended, or the coordinator did not restart",
+        "summary": "resume_claim refused",
         "viewer": "v3"
       }
     ],

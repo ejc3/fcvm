@@ -176,7 +176,7 @@
         "id": "r1",
         "name": "relaunch",
         "outcome": "refused",
-        "summary": "slot-1 is on a draining host",
+        "summary": "relaunch refused",
         "viewer": "v1"
       },
       {
