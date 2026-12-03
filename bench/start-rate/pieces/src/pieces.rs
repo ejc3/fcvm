@@ -553,7 +553,8 @@ struct FirstError(Option<anyhow::Error>);
 impl FirstError {
     fn note<T>(&mut self, step: &str, result: Result<T>) {
         if let Err(error) = result {
-            self.0.get_or_insert_with(|| error.context(format!("teardown: {step}")));
+            self.0
+                .get_or_insert_with(|| error.context(format!("teardown: {step}")));
         }
     }
 }
@@ -759,7 +760,9 @@ mod teardown_tests {
             state: Some(manager),
             ..Default::default()
         };
-        let error = teardown(&mut held).await.expect_err("the runtime dir step fails");
+        let error = teardown(&mut held)
+            .await
+            .expect_err("the runtime dir step fails");
         assert!(format!("{error:#}").contains("runtime-dir"), "{error:#}");
         let manager = fcvm::state::StateManager::new(dir.path().join("state"));
         assert!(

@@ -1390,10 +1390,17 @@ mod tests {
             ipi_delta(&a, &ipi_rows(&[("IPI0", 130), ("IPI1", 60)])),
             Some(ipi_rows(&[("IPI0", 30), ("IPI1", 10)]))
         );
-        assert_eq!(ipi_delta(&a, &ipi_rows(&[("IPI0", 90), ("IPI1", 60)])), None);
+        assert_eq!(
+            ipi_delta(&a, &ipi_rows(&[("IPI0", 90), ("IPI1", 60)])),
+            None
+        );
         assert_eq!(ipi_delta(&a, &ipi_rows(&[("IPI0", 130)])), None);
         let at = Instant::now();
-        let before = Counters { at: Some(at), irqs: a, ..Default::default() };
+        let before = Counters {
+            at: Some(at),
+            irqs: a,
+            ..Default::default()
+        };
         let after = Counters {
             at: Some(at),
             irqs: ipi_rows(&[("IPI0", 90), ("IPI1", 60)]),
@@ -1423,7 +1430,12 @@ mod tests {
             tap_no_pasta: false,
         };
         let argv = piece_argv(&args);
-        assert_eq!(argv.iter().filter(|a| a.as_os_str() == odd.as_os_str()).count(), 2);
+        assert_eq!(
+            argv.iter()
+                .filter(|a| a.as_os_str() == odd.as_os_str())
+                .count(),
+            2
+        );
     }
 
     /// The stat starts disabled and is driven over a control channel.
@@ -1460,7 +1472,12 @@ mod tests {
         let err = dir.path().join("t.err");
         let mut perf = Perf::start(
             "python3",
-            &["-c".into(), FAKE_CONTROLLED_PERF.into(), ctl.into(), ack.into()],
+            &[
+                "-c".into(),
+                FAKE_CONTROLLED_PERF.into(),
+                ctl.into(),
+                ack.into(),
+            ],
             &err,
         )
         .unwrap();
@@ -1469,10 +1486,16 @@ mod tests {
         perf.control("enable").unwrap();
         perf.control("disable").unwrap();
         let log = std::fs::read_to_string(&err).unwrap();
-        assert!(log.contains("got enable") && log.contains("got disable"), "{log}");
+        assert!(
+            log.contains("got enable") && log.contains("got disable"),
+            "{log}"
+        );
         // The collector quits on the next word without answering: an error naming it.
         let error = perf.control("quit").expect_err("no answer");
-        assert!(format!("{error:#}").contains("before it answered"), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("before it answered"),
+            "{error:#}"
+        );
         let _ = perf.stop();
     }
 }

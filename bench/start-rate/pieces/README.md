@@ -72,7 +72,7 @@ says `torn`. The driver:
 | `timed.per_op.cgroup_cpu_s` | the run's cgroup `usage_usec` delta / ops: every descendant, alive or reaped |
 | `timed.cgroup_cpu_s_per_op_net` | the same less the idle CPU, over the window, of everything held before it: the ALIVE instances and the COUNT prepared ones (null without a cgroup of its own) |
 | `timed.per_op.host_busy_cpu_s`, `host_cpu_s_per_op_net` | `/proc/stat` busy time / ops, which also counts kernel threads outside the cgroup (netns cleanup, RCU, btrfs commits, kworkers) |
-| `timed.per_op.ctxt`, `ipi` | host-wide context switches and IPIs (`/proc/interrupts` IPI rows) per op |
+| `timed.per_op.ctxt`, `ipi` | host-wide context switches and IPIs (`/proc/interrupts` IPI rows) per op; `ipi` and `ipi_total` are null when a row's total went down between the samples (a CPU went offline) |
 
 The run needs a cgroup of its own, so the Makefile target starts it with
 `systemd-run --user --scope`; `drive` refuses to run in a cgroup that holds other processes.
@@ -86,7 +86,7 @@ the kernel has destroyed the cell's namespaces, which it does after the driver h
 it traces `rtnl_mutex` as a mutex: a probe on `rtnl_lock()` misses every hold taken inside
 rtnetlink.c, where that function is inlined. `rtnl.py CELL.bt OPS` prints the hold per op by
 holder, with the `rcu_barrier()` time under it apart.
-`perftop.sh` writes each cell's top frames, and `table.py` prints the table in `RESULTS.md`.
+`attribution.sh` marks a cell done (`CELL.done`) only after the tracer exited cleanly over it. `perftop.sh` writes each cell's top frames (both reports or neither), and `table.py` prints the table in `RESULTS.md`.
 The `kernel.bt` output of the first table's attribution pass (C=128, 1000 held, one file per
 piece; start, steady and teardown in one window) is in `traces/`.
 Those dumps were taken with the tracer stopped at the driver's exit and with probes on
