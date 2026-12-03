@@ -25,7 +25,11 @@ for data in "$root"/*/perf.data; do
     && [ -n "$report" ] \
     && grep -v '^#' <<< "$report" | grep -v '^$' | sed -n '1,20p' > "$comm" \
     && [ -s "$top" ] && [ -s "$comm" ]; then
-    mv -f "$top" "$cell/perf-top.txt" && mv -f "$comm" "$cell/perf-comm.txt"
+    if ! { mv -f "$top" "$cell/perf-top.txt" && mv -f "$comm" "$cell/perf-comm.txt"; }; then
+      echo "perftop.sh: publishing $cell failed; removing what was published" >&2
+      rm -f "$top" "$comm" "$cell/perf-top.txt" "$cell/perf-comm.txt"
+      status=1
+    fi
   else
     echo "perftop.sh: perf report failed for $cell; nothing published" >&2
     rm -f "$top" "$comm"

@@ -72,7 +72,7 @@ says `torn`. The driver:
 | `timed.per_op.cgroup_cpu_s` | the run's cgroup `usage_usec` delta / ops: every descendant, alive or reaped |
 | `timed.cgroup_cpu_s_per_op_net` | the same less the idle CPU, over the window, of everything held before it: the ALIVE instances and the COUNT prepared ones (null without a cgroup of its own) |
 | `timed.per_op.host_busy_cpu_s`, `host_cpu_s_per_op_net` | `/proc/stat` busy time / ops, which also counts kernel threads outside the cgroup (netns cleanup, RCU, btrfs commits, kworkers) |
-| `timed.per_op.ctxt`, `ipi` | host-wide context switches and IPIs (`/proc/interrupts` IPI rows) per op; `ipi` and `ipi_total` are null when a row's total went down between the samples (a CPU went offline) |
+| `timed.per_op.ctxt`, `ipi` | host-wide context switches and IPIs (`/proc/interrupts` IPI rows) per op; `ipi` and `ipi_total` are null when a row's total went down or a row disappeared between the samples (a CPU went offline) |
 
 The run needs a cgroup of its own, so the Makefile target starts it with
 `systemd-run --user --scope`; `drive` refuses to run in a cgroup that holds other processes.

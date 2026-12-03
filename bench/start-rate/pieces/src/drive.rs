@@ -604,6 +604,12 @@ impl Control {
             dir.join(format!("{name}.ctl")),
             dir.join(format!("{name}.ack")),
         );
+        // perf splits the specification at the first comma and does not escape one.
+        anyhow::ensure!(
+            !ctl_path.to_string_lossy().contains(',') && !ack_path.to_string_lossy().contains(','),
+            "the output directory {} has a comma in its path, which perf --control cannot carry",
+            dir.display()
+        );
         let spec = format!("fifo:{},{}", ctl_path.display(), ack_path.display());
         Ok((
             Control {
@@ -1436,6 +1442,17 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    /// perf cannot be told a control path with a comma in it: refused before a collector starts.
+    #[test]
+    fn a_control_path_with_a_comma_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let odd = dir.path().join("a,b");
+        std::fs::create_dir(&odd).unwrap();
+        let error = Control::create(&odd, "t").err().expect("refused");
+        assert!(format!("{error:#}").contains("comma"), "{error:#}");
+        assert!(Control::create(dir.path(), "t").is_ok());
     }
 
     /// The stat starts disabled and is driven over a control channel.
