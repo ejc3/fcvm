@@ -53,7 +53,7 @@ fn fib_match(rtnl: &mut rtnl::Rtnl, address: Ipv4Addr) -> Result<Found> {
             let link = route.oif.and_then(rtnl::link_name).unwrap_or_default();
             Ok(Some((route, link)))
         }
-        Err(e) if e.raw_os_error() == Some(libc::ENETUNREACH) => Ok(None),
+        Err(e) if rtnl::is_no_route(&e) => Ok(None),
         Err(e) => Err(e).with_context(|| format!("looking up the route to {address}")),
     }
 }

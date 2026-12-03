@@ -835,7 +835,7 @@ pub async fn add_host_route_to_guest(
     // alive (`ip route get fibmatch`; #2204).
     let existing = match rtnl.route_get(guest, true) {
         Ok(route) => Some(route),
-        Err(e) if e.raw_os_error() == Some(libc::ENETUNREACH) => None,
+        Err(e) if super::rtnl::is_no_route(&e) => None,
         Err(e) => {
             return Err(e).with_context(|| format!("looking up the route to {guest_ip}"));
         }

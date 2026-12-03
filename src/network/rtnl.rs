@@ -442,6 +442,16 @@ fn parse_route(message: &Message) -> io::Result<Route> {
     Ok(route)
 }
 
+/// Whether a [`Rtnl::route_get`] error says that no usable route covers the address: none
+/// at all (`ENETUNREACH`), or an `unreachable` (`EHOSTUNREACH`), `prohibit` (`EACCES`) or
+/// `blackhole` (`EINVAL`) entry. Such an address is on no network of the host's.
+pub fn is_no_route(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::ENETUNREACH | libc::EHOSTUNREACH | libc::EACCES | libc::EINVAL)
+    )
+}
+
 impl Rtnl {
     /// A request answered with messages and then an acknowledgement (`RTM_GET*` for one
     /// object): the messages.
@@ -743,6 +753,20 @@ pub fn drain_tap(queue: &OwnedFd) -> io::Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The kernel answers a route lookup that a `blackhole`, `unreachable` or `prohibit` entry
+    /// covers with that entry's error, and an address under one is on no network of the host's
+    /// (a /30 assigned there is more specific and routes); any other error is not an answer.
+    #[test]
+    fn only_the_errors_of_a_lookup_with_no_usable_route_mean_no_route() {
+        for errno in [libc::ENETUNREACH, libc::EHOSTUNREACH, libc::EACCES, libc::EINVAL] {
+            assert!(is_no_route(&io::Error::from_raw_os_error(errno)), "{errno}");
+        }
+        for errno in [libc::EPERM, libc::ENOBUFS, libc::EBADMSG, libc::EAGAIN] {
+            assert!(!is_no_route(&io::Error::from_raw_os_error(errno)), "{errno}");
+        }
+        assert!(!is_no_route(&io::Error::other("not a system error")));
+    }
 
     /// The queue is emptied without waiting even when a tenant cleared non-blocking mode
     /// on it, and is left non-blocking for the next one. A socket pair stands in for the
