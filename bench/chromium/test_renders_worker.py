@@ -5,6 +5,7 @@ The worker imports reqbench and cdpdrive from the directory --bench names, so th
 tests give it a directory holding small modules with the same entry points.
 """
 
+import contextlib
 import io
 import json
 import os
@@ -192,12 +193,15 @@ class WorkerProtocol(unittest.TestCase):
                      ["--side", "fcvm", "--run-id", "r", "--out-dir", self.dir.name,
                       "--fcvm", "/bin/true", "--serve-pid", "42", "--data-root", self.dir.name,
                       "--cgroup-procs", "/sys/fs/cgroup/x/cgroup.procs"]):
-            stdout = io.StringIO()
-            with self.assertRaises(SystemExit):
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with self.assertRaises(SystemExit) as ended, contextlib.redirect_stderr(stderr):
                 renders_worker.main(side + ["--index", "0", "--bench", self.dir.name,
                                             "--viewport", "1280-720"],
                                     stdin=io.StringIO(""), stdout=stdout)
             self.assertEqual(stdout.getvalue(), "")
+            # the viewport's refusal, not another argument's
+            self.assertEqual(ended.exception.code, 2)
+            self.assertIn("--viewport wants WIDTHxHEIGHT, got '1280-720'", stderr.getvalue())
 
     def test_an_fcvm_that_cannot_name_its_state_directory_ends_the_worker(self):
         """No render is tried, and the worker never says it is ready."""
