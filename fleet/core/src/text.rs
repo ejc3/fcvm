@@ -142,13 +142,13 @@ fn flag_tags(t: &[char]) -> Vec<bool> {
 ///   next emoji, or beside a virama (Indic conjuncts; Sinhala puts it before the virama);
 /// - a zero-width non-joiner after a virama, or between a letter that joins to the left and
 ///   one that joins to the right, past marks transparent to joining (Persian, Arabic);
-/// - a zero-width space or word joiner between two characters used in a script written
-///   without spaces, by Script_Extensions (Thai, Japanese);
+/// - a zero-width space or word joiner between two visible characters used in a script
+///   written without spaces, by Script_Extensions (Thai, Japanese);
 /// - a direction mark beside a character that draws something, in a text with a
 ///   right-to-left letter;
 /// - a variation selector right after a character that draws something (so one per base);
 /// - a Mongolian variation selector after a Mongolian letter, and the Mongolian vowel
-///   separator between two;
+///   separator between two visible ones (the separator is Mongolian itself);
 /// - a tag in a subdivision flag.
 ///
 /// Every other such character is out of place: a soft hyphen, the combining grapheme
@@ -180,14 +180,18 @@ fn in_place(t: &[char], i: usize, flag_tags: &[bool], rtl: bool) -> bool {
                     )
                 }))
         }
-        '\u{200B}' | '\u{2060}' => prev.is_some_and(spaceless) && next.is_some_and(spaceless),
+        '\u{200B}' | '\u{2060}' => {
+            shows(prev) && shows(next) && prev.is_some_and(spaceless) && next.is_some_and(spaceless)
+        }
         '\u{200E}' | '\u{200F}' | '\u{061C}' => rtl && (shows(prev) || shows(next)),
         '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}' => shows(prev),
         '\u{180B}'..='\u{180D}' | '\u{180F}' => {
             shows(prev) && prev.is_some_and(|c| used_in(c, Script::Mongolian))
         }
         '\u{180E}' => {
-            prev.is_some_and(|c| used_in(c, Script::Mongolian))
+            shows(prev)
+                && shows(next)
+                && prev.is_some_and(|c| used_in(c, Script::Mongolian))
                 && next.is_some_and(|c| used_in(c, Script::Mongolian))
         }
         '\u{E0000}'..='\u{E0FFF}' => flag_tags[i],
@@ -286,6 +290,9 @@ mod tests {
             "b\u{2060}ad".to_string(),
             "b\u{00AD}ad".to_string(),
             "b\u{FEFF}ad".to_string(),
+            // review of #2345: two separators each took the other for a Mongolian letter
+            "\u{1828}\u{180E}\u{180E}\u{1820}".to_string(),
+            "\u{0E2A}\u{200B}\u{200B}\u{0E14}".to_string(),
             "a\u{FE0F}\u{FE0F}".to_string(),
             "\u{1F600}\u{E0100}\u{E0101}\u{E0102}".to_string(),
             "\u{1F3F4}\u{E0067}\u{E0062}".to_string(),
