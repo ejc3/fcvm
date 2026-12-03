@@ -759,11 +759,19 @@ mod tests {
     /// (a /30 assigned there is more specific and routes); any other error is not an answer.
     #[test]
     fn only_the_errors_of_a_lookup_with_no_usable_route_mean_no_route() {
-        for errno in [libc::ENETUNREACH, libc::EHOSTUNREACH, libc::EACCES, libc::EINVAL] {
+        for errno in [
+            libc::ENETUNREACH,
+            libc::EHOSTUNREACH,
+            libc::EACCES,
+            libc::EINVAL,
+        ] {
             assert!(is_no_route(&io::Error::from_raw_os_error(errno)), "{errno}");
         }
         for errno in [libc::EPERM, libc::ENOBUFS, libc::EBADMSG, libc::EAGAIN] {
-            assert!(!is_no_route(&io::Error::from_raw_os_error(errno)), "{errno}");
+            assert!(
+                !is_no_route(&io::Error::from_raw_os_error(errno)),
+                "{errno}"
+            );
         }
         assert!(!is_no_route(&io::Error::other("not a system error")));
     }
