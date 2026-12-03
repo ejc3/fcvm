@@ -745,7 +745,9 @@ mod teardown_tests {
     #[tokio::test]
     async fn teardown_runs_every_step_and_reports_the_first_error() {
         let dir = tempfile::tempdir().unwrap();
-        let manager = fcvm::state::StateManager::new(dir.path().join("state"));
+        // The state manager's own directory, apart from the scratch files below.
+        let state_dir = tempfile::tempdir().unwrap();
+        let manager = fcvm::state::StateManager::new(state_dir.path().to_path_buf());
         manager.init().await.unwrap();
         let mut vm_state = fcvm::state::VmState::new("vm-teardown".into(), "t".into(), 1, 256);
         vm_state.name = Some("vm-teardown".into());
@@ -764,7 +766,7 @@ mod teardown_tests {
             .await
             .expect_err("the runtime dir step fails");
         assert!(format!("{error:#}").contains("runtime-dir"), "{error:#}");
-        let manager = fcvm::state::StateManager::new(dir.path().join("state"));
+        let manager = fcvm::state::StateManager::new(state_dir.path().to_path_buf());
         assert!(
             manager.load_state("vm-teardown").await.is_err(),
             "the state step must still have run"
