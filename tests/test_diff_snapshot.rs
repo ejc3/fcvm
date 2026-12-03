@@ -285,9 +285,10 @@ async fn test_diff_snapshot_cache_hit_fast() -> Result<()> {
 ///
 /// When a user creates a snapshot from a VM that was cloned from another snapshot,
 /// the new snapshot should use the source snapshot as its parent (creating a Diff).
-/// On a btrfs store the clone's disk directory is a subvolume snapshot of the first
-/// snapshot's, whatever the disk's extent count, and the second snapshot takes it whole
-/// as a subvolume snapshot.
+/// The clone starts while a snapshot create is held in flight, so on a btrfs store it
+/// reflinks its small disk into a plain directory (or takes a subvolume snapshot of the
+/// first snapshot's disk directory when every reflink slot is held), and the second
+/// snapshot reflinks the disks (or takes the subvolume whole).
 #[tokio::test]
 async fn test_user_snapshot_from_clone_uses_parent() -> Result<()> {
     user_snapshot_from_clone_uses_parent("user-parent").await
