@@ -96,6 +96,25 @@ struct Sockets {
     left: usize,
 }
 
+/// Sweep the stale VM states of this boot's runtime directory, given the result of
+/// binding it (read only). Returns whether the sweep ran: a store with no runtime
+/// directory in this boot has no state to sweep, and a binding that cannot be read (its
+/// directory hidden, or another base named) is a sweep that did not run.
+async fn sweep_state(bound: anyhow::Result<bool>) -> bool {
+    match bound {
+        Ok(false) => true,
+        Ok(true) => {
+            crate::state::StateManager::new(crate::paths::state_dir())
+                .sweep_stale()
+                .await
+        }
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "stale-state sweep: cannot read the store's runtime directory");
+            false
+        }
+    }
+}
+
 /// Whether the memory server a socket names is running: the process at `pid` has the
 /// recorded start time and has not exited. A zombie (exited, not yet waited for) is gone;
 /// a /proc read that fails for another reason counts as alive, so its socket is kept.
@@ -157,9 +176,8 @@ pub async fn sweep(target: &Target) -> Reaped {
     out.owners = reclaimed.owners;
     out.resources = reclaimed.resources;
     out.resources_left = reclaimed.remaining;
-    out.state_unswept = !crate::state::StateManager::new(crate::paths::state_dir())
-        .sweep_stale()
-        .await;
+    let bound = crate::paths::bind_runtime_dir(crate::runtime_dir::Access::Read);
+    out.state_unswept = !sweep_state(bound).await;
     let sockets = remove_dead_sockets(
         &crate::paths::data_dir(),
         &target.snapshot_tag,
@@ -453,6 +471,30 @@ mod tests {
         assert_eq!(socket_owner("uffd-gold-huge-42-1000.sock", "gold"), None);
         assert_eq!(socket_owner("uffd-gold-42.sock", "gold"), None);
         assert_eq!(socket_owner("gold-42-1000.sock", "gold"), None);
+    }
+
+    /// The state sweep looks in the runtime directory the store is bound to in this boot:
+    /// a binding that cannot be read (its directory hidden, or another base named by
+    /// `FCVM_RUNTIME_DIR`) is a sweep that did not run, and a store with no runtime
+    /// directory in this boot has no state to sweep (#2352).
+    #[tokio::test]
+    async fn the_state_sweep_runs_only_in_the_bound_runtime_directory() {
+        assert!(
+            !sweep_state(Err(anyhow::anyhow!(
+                "the recorded runtime directory is not here"
+            )))
+            .await
+        );
+        assert!(sweep_state(Ok(false)).await);
+        let src = include_str!("reap.rs");
+        let body = &src[src.find("pub async fn sweep(").unwrap()..];
+        let body: String = body[..body.find("\n}\n").unwrap()]
+            .split_whitespace()
+            .collect();
+        assert!(
+            body.contains("letbound=crate::paths::bind_runtime_dir(crate::runtime_dir::Access::Read);out.state_unswept=!sweep_state(bound).await;"),
+            "sweep binds the runtime directory before it sweeps the states"
+        );
     }
 
     /// A dead server's socket the sweep could not remove is counted as left, and a sweep
