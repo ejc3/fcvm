@@ -11,7 +11,7 @@
 //! | the cgroups | rmdir, children first |
 //! | a killed clone's runtime directory | fcvm's owner records (`reclaim::reclaim_abandoned`) |
 //! | a killed clone's and a killed memory server's state file | fcvm's stale-state sweep; one that could not run is reported (`state_unswept`) |
-//! | a killed memory server's socket | by name: the snapshot's sockets whose process is gone or a zombie; the ones left are counted (`sockets_left`) |
+//! | a killed memory server's socket | by name: the snapshot's sockets whose process is gone or a zombie; the ones it could not remove are counted (`sockets_left`) |
 //! | the run directory (certificates, logs, injected files) | `remove_dir_all`, when the path was claimed (`RunLock::claim`) |
 //!
 //! Listening ports, network namespaces and 2 MiB page reservations go with the processes.
@@ -46,8 +46,7 @@ pub struct Reaped {
     pub resources_left: usize,
     /// Memory server sockets of the snapshot removed because their process was gone.
     pub sockets: usize,
-    /// Memory server sockets of the snapshot still there after the sweep: their process is
-    /// alive, or the removal failed.
+    /// Sockets of gone memory servers of the snapshot that the sweep could not remove.
     #[serde(default)]
     pub sockets_left: usize,
     /// The stale-state sweep did not run (its lock could not be opened, or another sweep
@@ -105,7 +104,9 @@ fn memory_server_alive(pid: u32, start: u64) -> bool {
 }
 
 /// Remove the snapshot's memory server sockets in `dir` whose process is gone; count the
-/// ones left.
+/// ones of gone processes that could not be removed. A live server's socket is not counted:
+/// it can be another serve of the same snapshot, and one of the module's that outlived
+/// `cgroup.kill` holds its cgroup, which the sweep counts.
 fn remove_dead_sockets(dir: &Path, tag: &str, alive: &dyn Fn(u32, u64) -> bool) -> Sockets {
     let mut out = Sockets::default();
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -116,7 +117,10 @@ fn remove_dead_sockets(dir: &Path, tag: &str, alive: &dyn Fn(u32, u64) -> bool) 
         let Some((pid, start)) = socket_owner(&name.to_string_lossy(), tag) else {
             continue;
         };
-        if !alive(pid, start) && std::fs::remove_file(e.path()).is_ok() {
+        if alive(pid, start) {
+            continue;
+        }
+        if std::fs::remove_file(e.path()).is_ok() {
             out.removed += 1;
         } else {
             out.left += 1;
@@ -451,14 +455,18 @@ mod tests {
         assert_eq!(socket_owner("gold-42-1000.sock", "gold"), None);
     }
 
-    /// A socket the sweep keeps (its owner is alive) is counted as left, and a sweep that
-    /// left one is not clean (#2148).
+    /// A dead server's socket the sweep could not remove is counted as left, and a sweep
+    /// that left one is not clean (#2148). A live server's socket is not counted: it can be
+    /// another serve of the same snapshot, and a server of the module that outlived
+    /// `cgroup.kill` is counted by the cgroup it holds (#2352).
     #[test]
     fn a_socket_the_sweep_keeps_is_counted_and_makes_the_sweep_unclean() {
         let dir = tempfile::tempdir().unwrap();
         for name in ["uffd-gold-42-1000.sock", "uffd-gold-43-2000.sock"] {
             std::fs::write(dir.path().join(name), "").unwrap();
         }
+        // a dead server's entry that cannot be unlinked as a file
+        std::fs::create_dir(dir.path().join("uffd-gold-44-3000.sock")).unwrap();
         let swept = remove_dead_sockets(dir.path(), "gold", &|pid, _| pid == 43);
         assert_eq!(
             swept,

@@ -213,7 +213,7 @@ class Summary(unittest.TestCase):
         self.assertIn("the whole campaign", self.refused([("one", "a", 0.0, 0.0)]))
 
     def test_a_teardown_that_counts_sockets_left_must_count_none(self):
-        """The module's teardown does not count sockets it left yet; a record that does must say zero."""
+        """A record that counts the sockets its sweep could not remove must count none."""
         ok = {"cgroups_left": [], "resources_left": 0, "run_dir_left": False, "sockets_left": 0}
         write_run(self.root, "ok", left=ok)
         renders_campaign.summarize(self.root, "c", [("one", "ok", 0.0, 0.0)])
@@ -221,6 +221,16 @@ class Summary(unittest.TestCase):
             with self.subTest(value=value):
                 write_run(self.root, f"s{i}", left=dict(ok, sockets_left=value))
                 self.refused([("one", f"s{i}", 0.0, 0.0)])
+
+    def test_a_teardown_whose_state_sweep_did_not_run_is_refused(self):
+        """state_unswept true means killed clones' state files may be left (#2352)."""
+        ok = {"cgroups_left": [], "resources_left": 0, "run_dir_left": False, "sockets_left": 0}
+        write_run(self.root, "ok", left=dict(ok, state_unswept=False))
+        renders_campaign.summarize(self.root, "c", [("one", "ok", 0.0, 0.0)])
+        for i, value in enumerate((True, "false", None)):
+            with self.subTest(value=value):
+                write_run(self.root, f"u{i}", left=dict(ok, state_unswept=value))
+                self.refused([("one", f"u{i}", 0.0, 0.0)])
 
     def test_no_regime_or_a_label_twice_is_refused(self):
         write_run(self.root, "a")
