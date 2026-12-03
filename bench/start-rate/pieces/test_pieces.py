@@ -147,6 +147,13 @@ class ScriptTest(unittest.TestCase):
                 except subprocess.TimeoutExpired:
                     proc.kill()
 
+    def test_the_attached_marker_is_written_with_a_flushing_bpftrace_call(self):
+        # bpftrace 0.20.2 buffers printf output written with -o until exit; print() flushes.
+        # Measured: with printf the file held only "Attaching 2 probes..." while it ran.
+        text = (HERE / "tap.bt").read_text()
+        self.assertIn('print("tap-bt: probes attached")', text)
+        self.assertNotIn('printf("tap-bt', text)
+
     def test_perftop_publishes_both_reports_or_neither(self):
         with tempfile.TemporaryDirectory() as root:
             bin_dir = fake_bin(

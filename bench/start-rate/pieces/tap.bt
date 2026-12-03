@@ -5,7 +5,7 @@
 
 // tap-bt.sh waits for this line before it acknowledges the driver's enable; the summary parser
 // reads only `@` lines and skips it.
-BEGIN { printf("tap-bt: probes attached\n"); }
+BEGIN { print("tap-bt: probes attached"); }
 
 kprobe:tun_chr_ioctl /comm == "tap-helper"/ { @call[tid] = arg1; @calls[arg1] = count(); }
 kretprobe:tun_chr_ioctl /@call[tid]/ { delete(@call[tid]); }
