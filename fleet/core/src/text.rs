@@ -16,6 +16,7 @@ use icu_properties::props::{
     BidiClass, CanonicalCombiningClass, DefaultIgnorableCodePoint, EmojiModifier,
     ExtendedPictographic, GeneralCategory, JoiningType, Script,
 };
+use icu_properties::script::ScriptWithExtensions;
 use icu_properties::{CodePointMapData, CodePointSetData};
 
 /// The Unicode version of the data `icu_properties` compiles in (its 2.1 releases).
@@ -82,8 +83,29 @@ fn virama(c: char) -> bool {
     CodePointMapData::<CanonicalCombiningClass>::new().get(c) == CanonicalCombiningClass::Virama
 }
 
+/// Whether `c` is used in `script`, by its Script_Extensions: a Japanese prolonged sound
+/// mark is Common and used in Hiragana and Katakana.
+fn used_in(c: char, script: Script) -> bool {
+    ScriptWithExtensions::new().has_script(c, script)
+}
+
 fn spaceless(c: char) -> bool {
-    NO_SPACE_SCRIPTS.contains(&CodePointMapData::<Script>::new().get(c))
+    NO_SPACE_SCRIPTS.iter().any(|&s| used_in(c, s))
+}
+
+fn joining(c: char) -> JoiningType {
+    CodePointMapData::<JoiningType>::new().get(c)
+}
+
+/// The nearest character on one side of `i` that is not transparent to joining (a vowel
+/// mark between two Arabic letters does not break their join).
+fn joining_neighbour(t: &[char], i: usize, before: bool) -> Option<char> {
+    let opaque = |c: &&char| joining(**c) != JoiningType::Transparent;
+    if before {
+        t[..i].iter().rev().find(opaque).copied()
+    } else {
+        t[i + 1..].iter().find(opaque).copied()
+    }
 }
 
 fn right_to_left(c: char) -> bool {
@@ -117,15 +139,16 @@ fn flag_tags(t: &[char]) -> Vec<bool> {
 /// a script or an emoji uses it:
 ///
 /// - a zero-width joiner between an emoji (or its variation selector or skin tone) and the
-///   next emoji, or after a virama (Indic conjuncts);
+///   next emoji, or beside a virama (Indic conjuncts; Sinhala puts it before the virama);
 /// - a zero-width non-joiner after a virama, or between a letter that joins to the left and
-///   one that joins to the right (Persian, Arabic);
-/// - a zero-width space or word joiner between two letters of a script written without
-///   spaces (Thai, Japanese);
+///   one that joins to the right, past marks transparent to joining (Persian, Arabic);
+/// - a zero-width space or word joiner between two characters used in a script written
+///   without spaces, by Script_Extensions (Thai, Japanese);
 /// - a direction mark beside a character that draws something, in a text with a
 ///   right-to-left letter;
 /// - a variation selector right after a character that draws something (so one per base);
-/// - a Mongolian variation selector after a Mongolian letter;
+/// - a Mongolian variation selector after a Mongolian letter, and the Mongolian vowel
+///   separator between two;
 /// - a tag in a subdivision flag.
 ///
 /// Every other such character is out of place: a soft hyphen, the combining grapheme
@@ -137,6 +160,7 @@ fn in_place(t: &[char], i: usize, flag_tags: &[bool], rtl: bool) -> bool {
     match t[i] {
         '\u{200D}' => {
             prev.is_some_and(virama)
+                || next.is_some_and(virama)
                 || (prev.is_some_and(emoji_before_joiner)
                     && next.is_some_and(|c| {
                         CodePointSetData::new::<ExtendedPictographic>().contains(c)
@@ -144,14 +168,14 @@ fn in_place(t: &[char], i: usize, flag_tags: &[bool], rtl: bool) -> bool {
         }
         '\u{200C}' => {
             prev.is_some_and(virama)
-                || (prev.is_some_and(|c| {
+                || (joining_neighbour(t, i, true).is_some_and(|c| {
                     matches!(
-                        CodePointMapData::<JoiningType>::new().get(c),
+                        joining(c),
                         JoiningType::DualJoining | JoiningType::LeftJoining
                     )
-                }) && next.is_some_and(|c| {
+                }) && joining_neighbour(t, i, false).is_some_and(|c| {
                     matches!(
-                        CodePointMapData::<JoiningType>::new().get(c),
+                        joining(c),
                         JoiningType::DualJoining | JoiningType::RightJoining
                     )
                 }))
@@ -160,9 +184,11 @@ fn in_place(t: &[char], i: usize, flag_tags: &[bool], rtl: bool) -> bool {
         '\u{200E}' | '\u{200F}' | '\u{061C}' => rtl && (shows(prev) || shows(next)),
         '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}' => shows(prev),
         '\u{180B}'..='\u{180D}' | '\u{180F}' => {
-            shows(prev)
-                && prev
-                    .is_some_and(|c| CodePointMapData::<Script>::new().get(c) == Script::Mongolian)
+            shows(prev) && prev.is_some_and(|c| used_in(c, Script::Mongolian))
+        }
+        '\u{180E}' => {
+            prev.is_some_and(|c| used_in(c, Script::Mongolian))
+                && next.is_some_and(|c| used_in(c, Script::Mongolian))
         }
         '\u{E0000}'..='\u{E0FFF}' => flag_tags[i],
         _ => false,
@@ -287,6 +313,7 @@ mod tests {
     /// a subdivision flag.
     #[test]
     fn a_text_keeps_what_ordinary_texts_hold() {
+        let mut refused = Vec::new();
         for kept in [
             "\u{0E2A}\u{0E27}\u{0E31}\u{200B}\u{0E2A}\u{0E14}\u{0E35}",
             "\u{3053}\u{3093}\u{200B}\u{306B}\u{3061}\u{306F}",
@@ -300,10 +327,20 @@ mod tests {
             "1\u{FE0F}\u{20E3}",
             "go \u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}",
             "caf\u{00E9} \u{4F60}\u{597D}",
+            // review of #2345: a prolonged sound mark is Common with Japanese extensions,
+            // a vowel mark is transparent to joining, Mongolian spells with its vowel
+            // separator, and Sinhala puts the joiner before the virama
+            "\u{30B3}\u{30FC}\u{30D2}\u{30FC}\u{200B}\u{30AB}\u{30C3}\u{30D7}",
+            "\u{0628}\u{064E}\u{200C}\u{062A}",
+            "\u{182C}\u{1820}\u{1828}\u{180E}\u{1820}",
+            "\u{0DAF}\u{200D}\u{0DCA}\u{0DB0}",
         ] {
             for (which, got) in ["overlay", "word"].iter().zip(both(kept)) {
-                assert_eq!(got.as_deref(), Ok(kept), "{which} {kept:?}");
+                if got.as_deref() != Ok(kept) {
+                    refused.push(format!("{which} {kept:?}: {got:?}"));
+                }
             }
         }
+        assert!(refused.is_empty(), "refused: {refused:#?}");
     }
 }
