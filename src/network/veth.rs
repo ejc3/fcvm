@@ -143,194 +143,28 @@ pub async fn create_veth_pair(
     Ok((host_mac, guest_mac))
 }
 
-/// Check whether an `ip -o addr show` output line shows a fcvm-managed veth
-/// (`veth0-*`) carrying exactly `ip`.
+/// Configures the host side of a veth pair, apart from its address: brings it up, adds
+/// its FORWARD rule and turns on forwarding on it, and returns its index.
 ///
-/// The IP is matched as `inet <ip>/` so that 172.30.0.1 never matches a parallel
-/// VM's 172.30.0.13 (or its broadcast address) — a bare substring match here can
-/// select another VM's veth and delete it during that VM's setup window.
-fn line_has_exact_ip_on_managed_veth(line: &str, ip: &str) -> bool {
-    let inet_pattern = format!("inet {}/", ip);
-    line.contains(&inet_pattern) && line.contains("veth0-")
-}
+/// Everything here is this VM's own link and rule, so it runs before the subnet lock; the
+/// address is assigned under the lock, where the candidate is checked
+/// (`bridged::first_subnet_off_the_host`).
+pub async fn prepare_host_veth(veth_name: &str) -> Result<u32> {
+    debug!(veth = %veth_name, "configuring host veth");
 
-/// Extract the nexthop ("via") address from `ip route show <prefix>` output.
-///
-/// Returns None when the route has no gateway (direct/dev route) or the output
-/// is empty. Token-exact comparison avoids substring false positives
-/// (e.g. 10.0.1.2 vs 10.0.1.20).
-fn route_nexthop(route_output: &str) -> Option<&str> {
-    let mut tokens = route_output.split_whitespace();
-    while let Some(token) = tokens.next() {
-        if token == "via" {
-            return tokens.next();
-        }
-    }
-    None
-}
-
-/// The `veth0-*` interface, in `ip -o -4 addr show` output, whose subnet holds `address`:
-/// a cold-booted bridged VM's host veth, whose `/30` holds its guest's address.
-fn veth_whose_subnet_holds(addresses: &str, address: &str) -> Option<String> {
-    let address: std::net::Ipv4Addr = address.parse().ok()?;
-    addresses.lines().find_map(|line| {
-        let mut words = line.split_whitespace();
-        let dev = words.nth(1)?.split('@').next()?;
-        if !dev.starts_with("veth0-") {
-            return None;
-        }
-        let cidr = words.skip_while(|w| *w != "inet").nth(1)?;
-        let (ip, len) = cidr.split_once('/')?;
-        let ip: std::net::Ipv4Addr = ip.parse().ok()?;
-        let len: u32 = len.parse().ok().filter(|l| *l <= 32)?;
-        let mask = u32::MAX.checked_shl(32 - len).unwrap_or(0);
-        (u32::from(ip) & mask == u32::from(address) & mask).then(|| dev.to_string())
-    })
-}
-
-/// Check if a network namespace has any running processes
-async fn namespace_has_processes(ns_name: &str) -> bool {
-    // Use ip netns pids to check for processes in the namespace
-    let output = Command::new("ip")
-        .args(["netns", "pids", ns_name])
-        .output()
-        .await;
-
-    match output {
-        Ok(result) if result.status.success() => {
-            // If there are any PIDs output, the namespace is active
-            let stdout = String::from_utf8_lossy(&result.stdout);
-            !stdout.trim().is_empty()
-        }
-        _ => {
-            // Namespace doesn't exist or command failed - consider it inactive
-            false
-        }
-    }
-}
-
-/// Cleans up any stale veth interface with the same IP address
-///
-/// This is a proactive cleanup for cases where a previous fcvm process was killed
-/// with SIGKILL and didn't get a chance to clean up its network resources.
-/// Without this, the stale veth's IP would conflict with the new one, causing
-/// routing issues (return traffic goes to wrong interface).
-///
-/// IMPORTANT: Only cleans up veths whose associated namespace has no running processes.
-/// This prevents race conditions when multiple VMs from the same cache entry run in parallel.
-async fn cleanup_stale_veth_with_ip(ip_with_cidr: &str, exclude_veth: &str) -> Result<()> {
-    // Extract just the IP (without CIDR)
-    let ip = ip_with_cidr.split('/').next().unwrap_or(ip_with_cidr);
-
-    // Find all interfaces with this IP
-    let output = Command::new("ip")
-        .args(["-o", "addr", "show"])
-        .output()
-        .await
-        .context("listing interfaces")?;
-
-    if !output.status.success() {
-        return Ok(()); // Best effort - if we can't list, skip cleanup
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-
-    // Parse output to find veth interfaces with matching IP
-    // Format: "4: veth0-vm-abc@if3: <...> inet 10.0.1.1/30 ..."
-    for line in stdout.lines() {
-        if line_has_exact_ip_on_managed_veth(line, ip) {
-            // Extract interface name
-            if let Some(iface) = line.split_whitespace().nth(1) {
-                // Remove trailing @... and colon
-                let iface_name = iface
-                    .split('@')
-                    .next()
-                    .unwrap_or(iface)
-                    .trim_end_matches(':');
-
-                // Don't delete the veth we're about to configure
-                if iface_name == exclude_veth {
-                    continue;
-                }
-
-                // Extract vm_id suffix from veth name (veth0-vm-XXXXX -> vm-XXXXX)
-                // and construct the namespace name (fcvm-vm-XXXXX)
-                let ns_name = if let Some(suffix) = iface_name.strip_prefix("veth0-") {
-                    format!("fcvm-{}", suffix)
-                } else {
-                    continue; // Not a veth we manage
-                };
-
-                // Check if the namespace still has running processes
-                // If so, this veth belongs to an active VM - DON'T delete it!
-                if namespace_has_processes(&ns_name).await {
-                    debug!(
-                        veth = %iface_name,
-                        namespace = %ns_name,
-                        ip = %ip,
-                        "skipping veth cleanup - namespace has running processes (concurrent VM)"
-                    );
-                    continue;
-                }
-
-                warn!(
-                    stale_veth = %iface_name,
-                    ip = %ip,
-                    "cleaning up stale veth with conflicting IP"
-                );
-
-                // Delete the FORWARD rule
-                let _ = delete_veth_forward_rule(iface_name).await;
-
-                // Delete the stale veth
-                let _ = delete_veth_pair(iface_name).await;
-            }
-        }
-    }
-
-    Ok(())
-}
-
-/// Configures the host side of a veth pair
-///
-/// Sets up the host-side veth interface with an IP address and brings it up.
-/// Includes proactive cleanup of stale veths with conflicting IPs.
-pub async fn setup_host_veth(veth_name: &str, ip_with_cidr: &str) -> Result<()> {
-    debug!(veth = %veth_name, ip = %ip_with_cidr, "configuring host veth");
-
-    // Proactive cleanup: remove any stale veth with the same IP
-    // This handles cases where a previous fcvm was killed with SIGKILL
-    cleanup_stale_veth_with_ip(ip_with_cidr, veth_name).await?;
-
-    // Bring up the interface
-    let output = Command::new("ip")
-        .args(["link", "set", veth_name, "up"])
-        .output()
-        .await
-        .context("bringing up host veth")?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("failed to bring up host veth {}: {}", veth_name, stderr);
-    }
-
-    // Assign primary IP address
-    let output = Command::new("ip")
-        .args(["addr", "add", ip_with_cidr, "dev", veth_name])
-        .output()
-        .await
-        .context("assigning IP to host veth")?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        // Ignore "File exists" - IP already assigned
-        if !stderr.contains("File exists") {
-            anyhow::bail!("failed to assign IP to host veth {}: {}", veth_name, stderr);
-        }
-    }
-
-    // DNS: VMs now use host DNS servers directly (read from /etc/resolv.conf)
-    // No dnsmasq needed - the host DNS servers are reachable via the veth bridge
+    let index = super::rtnl::link_index(veth_name)
+        .with_context(|| format!("looking up the index of host veth {veth_name}"))?;
+    super::rtnl::Rtnl::open()
+        .and_then(|mut rtnl| {
+            rtnl.set_link(
+                index,
+                &super::rtnl::LinkChange {
+                    up: true,
+                    ..Default::default()
+                },
+            )
+        })
+        .with_context(|| format!("bringing up host veth {veth_name}"))?;
 
     // Add FORWARD rule to allow outbound traffic from this veth (`forward_rule`)
     let forward_rule = format!("-A FORWARD -i {} -j ACCEPT", veth_name);
@@ -359,19 +193,12 @@ pub async fn setup_host_veth(veth_name: &str, ip_with_cidr: &str) -> Result<()> 
 
     // Enable per-interface forwarding on this veth
     // (required even when global ip_forward=1, as per-interface default may be 0)
-    let iface_forwarding = format!("net.ipv4.conf.{}.forwarding=1", veth_name);
-    let output = Command::new("sysctl")
-        .args(["-w", &iface_forwarding])
-        .output()
-        .await
-        .with_context(|| format!("enabling forwarding on {}", veth_name))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        warn!(veth = %veth_name, "failed to enable per-interface forwarding: {}", stderr);
+    let forwarding = format!("/proc/sys/net/ipv4/conf/{veth_name}/forwarding");
+    if let Err(e) = std::fs::write(&forwarding, b"1") {
+        warn!(veth = %veth_name, "failed to enable per-interface forwarding ({forwarding}): {e}");
     }
 
-    Ok(())
+    Ok(index)
 }
 
 /// Configures the guest side of a veth pair inside a namespace
@@ -974,7 +801,7 @@ pub async fn setup_in_namespace_nat(
 /// A cold-booted bridged VM whose `/30` holds `guest_ip` keeps it (#1882). Its guest
 /// has that address, its published ports DNAT to it, and the `/32` would take those
 /// connections to this VM instead. The VM's subnet was chosen so that the address
-/// routes through its veth (`bridged::kernel_routes_peer_via_veth`), and that holds
+/// routes through its veth (`bridged::peer_routes_via_veth`), and that holds
 /// while it runs: no route is added then, and this VM is reached at its own veth
 /// address as before (`bridged::host_reachable_ip`). The check and the route are made
 /// under `bridged-subnet.lock`, which a cold boot holds from choosing its subnet
@@ -991,97 +818,59 @@ pub async fn add_host_route_to_guest(
         via = %veth_inner_ip,
         "adding host route to guest IP via namespace veth"
     );
+    let guest: std::net::Ipv4Addr = guest_ip
+        .parse()
+        .with_context(|| format!("guest address {guest_ip:?}"))?;
+    let via: std::net::Ipv4Addr = veth_inner_ip
+        .parse()
+        .with_context(|| format!("namespace veth address {veth_inner_ip:?}"))?;
+    let veth_index = super::rtnl::link_index(host_veth)
+        .with_context(|| format!("looking up the index of host veth {host_veth}"))?;
 
     let _subnet_lock = super::acquire_host_network_lock("bridged-subnet.lock")
         .await
         .context("acquiring the bridged subnet lock for the host route to the guest")?;
-    let addresses = Command::new("ip")
-        .args(["-o", "-4", "addr", "show"])
-        .output()
-        .await
-        .context("listing the host's addresses")?;
-    anyhow::ensure!(
-        addresses.status.success(),
-        "`ip -o -4 addr show` failed: {}",
-        String::from_utf8_lossy(&addresses.stderr).trim()
-    );
-    if let Some(owner) =
-        veth_whose_subnet_holds(&String::from_utf8_lossy(&addresses.stdout), guest_ip)
-    {
-        info!(
-            veth = %host_veth,
-            guest_ip = %guest_ip,
-            owner = %owner,
-            "a running VM's veth holds the guest address; leaving its route there"
-        );
-        return Ok(());
-    }
-
-    // Check for existing route and clean up if it's stale (points to dead veth)
-    let route = format!("{}/32", guest_ip);
-    let check_output = Command::new("ip")
-        .args(["route", "show", &route])
-        .output()
-        .await
-        .context("checking existing route")?;
-
-    if check_output.status.success() {
-        let existing_route = String::from_utf8_lossy(&check_output.stdout);
-        if !existing_route.trim().is_empty() {
-            // Route exists - check if it points to our veth or a different one
-            // (token-exact via match: 10.0.1.2 must not "match" a route via 10.0.1.20)
-            if route_nexthop(&existing_route) != Some(veth_inner_ip) {
-                // Route points to a different gateway - likely stale from crashed VM
-                // Check if the device in the route still exists
-                if let Some(dev_start) = existing_route.find("dev ") {
-                    let dev_part = &existing_route[dev_start + 4..];
-                    let old_dev = dev_part.split_whitespace().next().unwrap_or("");
-
-                    let device_exists = device_exists(old_dev);
-
-                    if !device_exists {
-                        // Stale route pointing to dead device - delete it
-                        warn!(
-                            guest_ip = %guest_ip,
-                            old_route = %existing_route.trim(),
-                            "removing stale route to dead device"
-                        );
-                    } else {
-                        // Route exists and device is alive - likely a snapshot clone
-                        // replacing a base VM or another clone with the same guest IP.
-                        // We must replace the route so the new clone is reachable.
-                        warn!(
-                            guest_ip = %guest_ip,
-                            existing_route = %existing_route.trim(),
-                            "replacing route to live device with new clone route"
-                        );
-                    }
-                    let _ = crate::utils::helper_command("ip")
-                        .args(["route", "del", &route])
-                        .output()
-                        .await;
-                }
-            } else {
-                // Route already points to the correct gateway
+    let mut rtnl = super::rtnl::Rtnl::open().context("opening a netlink socket")?;
+    // One lookup of the entry the guest's address falls in, whatever the number of VMs
+    // alive (`ip route get fibmatch`; #2204).
+    let existing = match rtnl.route_get(guest, true) {
+        Ok(route) => Some(route),
+        Err(e) if e.raw_os_error() == Some(libc::ENETUNREACH) => None,
+        Err(e) => {
+            return Err(e).with_context(|| format!("looking up the route to {guest_ip}"));
+        }
+    };
+    if let Some(route) = &existing {
+        match host_route_decision(route, route.oif.and_then(super::rtnl::link_name), via) {
+            HostRoute::ColdBootHolds(owner) => {
+                info!(
+                    veth = %host_veth,
+                    guest_ip = %guest_ip,
+                    owner = %owner,
+                    "a running VM's veth holds the guest address; leaving its route there"
+                );
+                return Ok(());
+            }
+            HostRoute::AlreadyOurs => {
                 debug!(guest_ip = %guest_ip, "route already exists with correct gateway");
                 return Ok(());
+            }
+            HostRoute::Replace => {
+                if route.prefix_len == 32 {
+                    // Another clone of the same snapshot, or one that died: the newest
+                    // clone takes the route, so it is reachable.
+                    warn!(
+                        guest_ip = %guest_ip,
+                        old_gateway = ?route.gateway,
+                        "replacing the host route to the guest address"
+                    );
+                }
             }
         }
     }
 
-    let output = Command::new("ip")
-        .args(["route", "add", &route, "via", veth_inner_ip])
-        .output()
-        .await
-        .context("adding host route to guest IP")?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        // Ignore "File exists" - race condition, route was added between check and add
-        if !stderr.contains("File exists") {
-            anyhow::bail!("failed to add host route to {}: {}", guest_ip, stderr);
-        }
-    }
+    rtnl.replace_route(guest, 32, via, veth_index)
+        .with_context(|| format!("adding host route to {guest_ip} via {veth_inner_ip}"))?;
 
     info!(
         veth = %host_veth,
@@ -1093,15 +882,33 @@ pub async fn add_host_route_to_guest(
     Ok(())
 }
 
-/// Whether this network namespace has a device named `name`, asked of the kernel by name.
-///
-/// `ip link show <name>` exiting 0 answered the same, and was `false` for a device that
-/// is gone, for an empty name, for one too long to be a device's and for an `ip` that
-/// could not be started. For a veth it also listed /run/netns, to print the name of the
-/// namespace the peer is in: an entry for every bridged or routed VM running, read by
-/// every clone's start while it held the subnet lock (#2194).
-fn device_exists(name: &str) -> bool {
-    nix::net::if_::if_nametoindex(name).is_ok()
+/// What `add_host_route_to_guest` does, given the entry the guest's address falls in.
+#[derive(Debug, PartialEq, Eq)]
+enum HostRoute {
+    /// A cold-booted bridged VM's veth holds a `/30` with the address: its guest has it.
+    ColdBootHolds(String),
+    /// The `/32` already goes through this clone's namespace veth.
+    AlreadyOurs,
+    /// Add the `/32`, replacing one through another gateway.
+    Replace,
+}
+
+fn host_route_decision(
+    route: &super::rtnl::Route,
+    link: Option<String>,
+    via: std::net::Ipv4Addr,
+) -> HostRoute {
+    let link = link.unwrap_or_default();
+    let connected = route.kind == super::rtnl::RTN_UNICAST
+        && route.protocol == super::rtnl::RTPROT_KERNEL
+        && route.gateway.is_none();
+    if connected && link.starts_with("veth0-") {
+        return HostRoute::ColdBootHolds(link);
+    }
+    if route.prefix_len == 32 && route.gateway == Some(via) {
+        return HostRoute::AlreadyOurs;
+    }
+    HostRoute::Replace
 }
 
 /// Deletes the host route to a guest IP, but only the route this clone owns
@@ -1171,7 +978,7 @@ pub async fn delete_veth_pair(host_veth: &str) -> Result<()> {
     Ok(())
 }
 
-/// The FORWARD rule `setup_host_veth` adds for `veth_name`, as the record that lets a
+/// The FORWARD rule `prepare_host_veth` adds for `veth_name`, as the record that lets a
 /// later launch remove it (`crate::reclaim`).
 pub fn forward_rule(veth_name: &str) -> crate::reclaim::Resource {
     crate::reclaim::Resource::Rule {
@@ -1223,21 +1030,6 @@ pub async fn delete_veth_forward_rule(veth_name: &str) -> Result<()> {
 mod parse_tests {
     use super::*;
 
-    /// Each answer `ip link show <name>` gave by its exit status.
-    #[test]
-    fn a_device_exists_only_under_its_own_name() {
-        // A device that is there. Every network namespace has the loopback device.
-        assert!(device_exists("lo"));
-        // A device that is gone: `ip` exited 1 with "does not exist".
-        assert!(!device_exists("veth0-gone-0a1b"));
-        // No name: the route's line ended at "dev".
-        assert!(!device_exists(""));
-        // Longer than a device name can be (15 bytes): `ip` refused it.
-        assert!(!device_exists("veth0-a-name-longer-than-ifnamsiz"));
-        // A name `ip` could not have been started with.
-        assert!(!device_exists("veth0\0x"));
-    }
-
     #[test]
     fn rps_mask_names_every_cpu_in_32_bit_words() {
         assert_eq!(rps_mask(1), "1");
@@ -1248,69 +1040,80 @@ mod parse_tests {
         assert_eq!(rps_mask(100), "f,ffffffff,ffffffff,ffffffff");
     }
 
-    #[test]
-    fn exact_ip_on_managed_veth_matches() {
-        let line = "4: veth0-vm-abc12345    inet 172.30.0.1/30 brd 172.30.0.3 scope global veth0-vm-abc12345";
-        assert!(line_has_exact_ip_on_managed_veth(line, "172.30.0.1"));
+    fn route(
+        kind: u8,
+        protocol: u8,
+        prefix_len: u8,
+        gateway: Option<&str>,
+    ) -> super::super::rtnl::Route {
+        super::super::rtnl::Route {
+            kind,
+            prefix_len,
+            protocol,
+            gateway: gateway.map(|g| g.parse().unwrap()),
+            oif: Some(7),
+        }
     }
 
+    /// A cold-booted VM's veth holds the guest's address in its /30 (#1882): the route
+    /// there is left alone. Its network is the kernel's own route for the veth's address.
     #[test]
-    fn prefix_ip_does_not_match_other_vm() {
-        // 172.30.0.1 must NOT match a parallel VM's veth carrying 172.30.0.13
-        // (substring match here previously deleted the other VM's veth)
-        let line = "7: veth0-vm-def67890    inet 172.30.0.13/30 brd 172.30.0.15 scope global veth0-vm-def67890";
-        assert!(!line_has_exact_ip_on_managed_veth(line, "172.30.0.1"));
-    }
-
-    #[test]
-    fn broadcast_address_does_not_match() {
-        // The brd field must not trigger a match either
-        let line = "7: veth0-vm-def67890    inet 172.30.0.13/30 brd 172.30.0.15 scope global veth0-vm-def67890";
-        assert!(!line_has_exact_ip_on_managed_veth(line, "172.30.0.15"));
-    }
-
-    #[test]
-    fn unmanaged_interface_does_not_match() {
-        let line = "2: eth0    inet 172.30.0.1/30 brd 172.30.0.3 scope global eth0";
-        assert!(!line_has_exact_ip_on_managed_veth(line, "172.30.0.1"));
-    }
-
-    #[test]
-    fn veth_whose_subnet_holds_names_the_cold_boot_whose_30_holds_the_address() {
-        let addresses = "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever\n\
-            2: eth0    inet 192.0.2.10/24 brd 192.0.2.255 scope global eth0\n\
-            7: veth0-vm-aaaaaa    inet 172.30.40.1/30 scope global veth0-vm-aaaaaa\n\
-            9: veth0-vm-bbbbbb@if8    inet 10.20.30.1/30 scope global veth0-vm-bbbbbb\n";
+    fn a_cold_boots_30_holding_the_guest_address_keeps_it() {
+        use super::super::rtnl::{RTN_UNICAST, RTPROT_KERNEL};
+        let via = "10.0.1.2".parse().unwrap();
         assert_eq!(
-            veth_whose_subnet_holds(addresses, "172.30.40.2").as_deref(),
-            Some("veth0-vm-aaaaaa")
+            host_route_decision(
+                &route(RTN_UNICAST, RTPROT_KERNEL, 30, None),
+                Some("veth0-vm-aaaaaa".into()),
+                via
+            ),
+            HostRoute::ColdBootHolds("veth0-vm-aaaaaa".into())
         );
-        // The next /30 and the host's own network are no cold boot's guest address.
-        assert_eq!(veth_whose_subnet_holds(addresses, "172.30.40.6"), None);
-        assert_eq!(veth_whose_subnet_holds(addresses, "192.0.2.20"), None);
-        // `ip` writes `name@peer` for a veth in some versions.
+        // The host's own network is no cold boot's.
         assert_eq!(
-            veth_whose_subnet_holds(addresses, "10.20.30.2").as_deref(),
-            Some("veth0-vm-bbbbbb")
+            host_route_decision(
+                &route(RTN_UNICAST, RTPROT_KERNEL, 24, None),
+                Some("eth0".into()),
+                via
+            ),
+            HostRoute::Replace
         );
-        assert_eq!(veth_whose_subnet_holds(addresses, "not-an-address"), None);
     }
 
+    /// A clone's /32 through this clone's namespace veth is kept; one through another
+    /// gateway (another clone of the snapshot, or one that died) is replaced, and so is
+    /// the default route's answer.
     #[test]
-    fn route_nexthop_extracts_via() {
-        let output = "172.30.90.2 via 10.0.1.2 dev veth0-vm-abc12345 \n";
-        assert_eq!(route_nexthop(output), Some("10.0.1.2"));
-    }
-
-    #[test]
-    fn route_nexthop_none_for_dev_route() {
-        let output = "172.30.90.2 dev veth0-vm-abc12345 scope link \n";
-        assert_eq!(route_nexthop(output), None);
-    }
-
-    #[test]
-    fn route_nexthop_none_for_empty_output() {
-        assert_eq!(route_nexthop(""), None);
+    fn a_32_is_kept_only_when_it_goes_through_this_clones_veth() {
+        use super::super::rtnl::{RTN_UNICAST, RTPROT_KERNEL};
+        const RTPROT_BOOT: u8 = 3;
+        let via = "10.0.1.2".parse().unwrap();
+        let link = || Some("veth0-vm-bbbbbb".to_string());
+        assert_eq!(
+            host_route_decision(
+                &route(RTN_UNICAST, RTPROT_BOOT, 32, Some("10.0.1.2")),
+                link(),
+                via
+            ),
+            HostRoute::AlreadyOurs
+        );
+        // Token-exact: a route via 10.0.1.20 is not via 10.0.1.2.
+        assert_eq!(
+            host_route_decision(
+                &route(RTN_UNICAST, RTPROT_BOOT, 32, Some("10.0.1.20")),
+                link(),
+                via
+            ),
+            HostRoute::Replace
+        );
+        assert_eq!(
+            host_route_decision(
+                &route(RTN_UNICAST, RTPROT_KERNEL, 0, Some("192.0.2.1")),
+                Some("eth0".into()),
+                via
+            ),
+            HostRoute::Replace
+        );
     }
 
     /// RED BEFORE THE FIX: the pair was added with no address on either end, so
@@ -1384,14 +1187,6 @@ mod parse_tests {
             "create_veth_pair must not move the guest end after creating it"
         );
     }
-
-    #[test]
-    fn route_nexthop_is_token_exact() {
-        // 10.0.1.2 must not be considered the nexthop of a route via 10.0.1.20
-        let output = "172.30.90.2 via 10.0.1.20 dev veth0-vm-def67890 \n";
-        assert_ne!(route_nexthop(output), Some("10.0.1.2"));
-        assert_eq!(route_nexthop(output), Some("10.0.1.20"));
-    }
 }
 
 #[cfg(test)]
@@ -1460,7 +1255,7 @@ mod tests {
             .unwrap();
 
         // Setup host side
-        setup_host_veth(host_veth, "172.30.0.1/30").await.unwrap();
+        prepare_host_veth(host_veth).await.unwrap();
 
         // Setup guest side
         setup_guest_veth_in_ns(ns_name, guest_veth).await.unwrap();

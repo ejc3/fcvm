@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
-use std::path::Path;
+use std::net::Ipv4Addr;
 use tracing::{debug, info, warn};
 
 use super::{
-    names, namespace, portmap, types::generate_mac, veth, NetworkConfig, NetworkManager,
+    names, namespace, portmap, rtnl, types::generate_mac, veth, NetworkConfig, NetworkManager,
     PortMapping,
 };
 
@@ -29,90 +29,94 @@ fn derive_host_ip(subnet_id: u16, is_clone: bool) -> String {
 /// tries them once more, and then before it gives up.
 const SUBNET_ATTEMPTS: u32 = 100;
 
-/// Check if an IP address is already assigned to a veth interface
-async fn is_ip_in_use_on_veth(ip: &str) -> bool {
-    let output = match tokio::process::Command::new("ip")
-        .args(["-o", "addr", "show"])
-        .output()
-        .await
-    {
-        Ok(o) if o.status.success() => o,
-        _ => return false, // Can't check — assume no collision
-    };
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    // Match "inet <ip>/" exactly to avoid substring false positives
-    // (e.g., checking 10.1.1.1 should not match 10.1.1.10 or 210.1.1.1)
-    let inet_pattern = format!("inet {}/", ip);
-    for line in stdout.lines() {
-        if line.contains(&inet_pattern) && line.contains("veth0-") {
-            return true;
-        }
-    }
-    false
+/// What the host's routing tables say about one candidate /30.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Candidate {
+    /// Nothing of the host or of a VM is in it.
+    Free,
+    /// A VM's veth (`veth0-*`) holds one of its addresses.
+    HeldByAVm,
+    /// It is on a network the host is on, or holds one of the host's own addresses.
+    OnAHostNetwork,
 }
 
-/// Whether the /30 around `host_ip` overlaps a network the host is on, from
-/// `ip -o -4 addr show` output. fcvm's own veths (`veth0-*`) are not the host's.
-///
-/// A clone's /30 is drawn from 10.0.0.0/8 and a baseline VM's from 172.30.0.0/16,
-/// where a host's own LAN can be (10.20.30.0/24 on a cloud VPC). The /30 is a more
-/// specific route than the LAN's, so it would take the host's traffic to the LAN
-/// addresses it covers (#1735), and the routing probe after it cannot see that: the
-/// /30 wins there by design.
-///
-fn overlaps_a_host_network(host_ip: &str, addresses: &str) -> bool {
-    let Ok(candidate) = host_ip.parse::<std::net::Ipv4Addr>() else {
-        return false;
-    };
-    let network = |address: std::net::Ipv4Addr, len: u32| {
-        u32::from(address) & u32::MAX.checked_shl(32 - len).unwrap_or(0)
-    };
-    addresses.lines().any(|line| {
-        let words: Vec<&str> = line.split_whitespace().collect();
-        let device = words.get(1).copied().unwrap_or("");
-        if device.starts_with("veth0-") {
-            return false;
-        }
-        let Some(cidr) = words
-            .iter()
-            .position(|w| *w == "inet")
-            .and_then(|at| words.get(at + 1))
-        else {
-            return false;
-        };
-        let Some((address, len)) = cidr.split_once('/') else {
-            return false;
-        };
-        let (Ok(address), Ok(len)) = (address.parse::<std::net::Ipv4Addr>(), len.parse::<u32>())
-        else {
-            return false;
-        };
-        let shorter = len.min(30);
-        len <= 32 && network(address, shorter) == network(candidate, shorter)
-    })
-}
+/// The kernel's answer to `ip route get fibmatch ADDRESS`, with the name of the link it
+/// names, or None when no route covers the address.
+type Found = Option<(rtnl::Route, String)>;
 
-/// The host's IPv4 addresses (`ip -o -4 addr show`). An unreadable list is empty,
-/// so nothing counts as overlapping, as `is_ip_in_use_on_veth` treats it.
-async fn host_addresses() -> String {
-    match tokio::process::Command::new("ip")
-        .args(["-o", "-4", "addr", "show"])
-        .output()
-        .await
-    {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
-        _ => String::new(),
+/// One fib-match lookup through `rtnl`. No route at all (a host with no default route)
+/// is None; any other failure is an error, so a candidate nobody could check is never
+/// taken.
+fn fib_match(rtnl: &mut rtnl::Rtnl, address: Ipv4Addr) -> Result<Found> {
+    match rtnl.route_get(address, true) {
+        Ok(route) => {
+            let link = route.oif.and_then(rtnl::link_name).unwrap_or_default();
+            Ok(Some((route, link)))
+        }
+        Err(e) if e.raw_os_error() == Some(libc::ENETUNREACH) => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("looking up the route to {address}")),
     }
 }
 
-/// The first subnet id from `start` (wrapping) whose /30 is off every network the
-/// host is on, or None when all 16384 are on one.
+/// What one lookup says of the address it was asked about: an address of a link (a
+/// `local` entry), or inside the network the kernel made a route for when an address was
+/// added to a link (no gateway, protocol `kernel`), is held by that link. A route through a
+/// gateway, the default route included, holds nothing: a clone's `/32` to its guest is one.
 ///
-fn first_subnet_off_the_host(start: u16, is_clone: bool, addresses: &str) -> Option<u16> {
-    (0..16384u16)
-        .map(|offset| (start + offset) % 16384)
-        .find(|&id| !overlaps_a_host_network(&derive_host_ip(id, is_clone), addresses))
+/// A VM's /30 must not overlap a network the host is on (#1735): on a VPC host at
+/// 10.20.30.40/24 a clone's 10.20.30.4/30 would take the host's traffic to 10.20.30.4-7,
+/// and the routing probe after the assignment cannot see that, since the /30 wins there.
+fn classify(found: &Found) -> Candidate {
+    let Some((route, link)) = found else {
+        return Candidate::Free;
+    };
+    let holds = route.kind == rtnl::RTN_LOCAL
+        || (route.kind == rtnl::RTN_UNICAST
+            && route.protocol == rtnl::RTPROT_KERNEL
+            && route.gateway.is_none());
+    match (holds, link.starts_with("veth0-")) {
+        (false, _) => Candidate::Free,
+        (true, true) => Candidate::HeldByAVm,
+        (true, false) => Candidate::OnAHostNetwork,
+    }
+}
+
+/// The /30 whose host side is `host_ip`, asked of the kernel one address at a time, the host
+/// side first. Four lookups whatever the number of VMs alive, where reading every address on
+/// the host grew by two lines per bridged VM running (#2204).
+fn classify_subnet(
+    lookup: &mut dyn FnMut(Ipv4Addr) -> Result<Found>,
+    host_ip: Ipv4Addr,
+) -> Result<Candidate> {
+    let base = u32::from(host_ip) & !3;
+    for offset in [1, 0, 2, 3] {
+        let verdict = classify(&lookup(Ipv4Addr::from(base + offset))?);
+        if verdict != Candidate::Free {
+            return Ok(verdict);
+        }
+    }
+    Ok(Candidate::Free)
+}
+
+/// The first subnet id from `start` (wrapping) whose /30 is off every network the host is
+/// on, and whether a VM's veth holds it, or None when all 16384 are on one.
+fn first_subnet_off_the_host(
+    lookup: &mut dyn FnMut(Ipv4Addr) -> Result<Found>,
+    start: u16,
+    is_clone: bool,
+) -> Result<Option<(u16, bool)>> {
+    for offset in 0..16384u16 {
+        let id = (start + offset) % 16384;
+        let host_ip: Ipv4Addr = derive_host_ip(id, is_clone)
+            .parse()
+            .expect("derive_host_ip renders an IPv4 address");
+        match classify_subnet(lookup, host_ip)? {
+            Candidate::OnAHostNetwork => continue,
+            Candidate::HeldByAVm => return Ok(Some((id, true))),
+            Candidate::Free => return Ok(Some((id, false))),
+        }
+    }
+    Ok(None)
 }
 
 /// The /30 peer of a derived host-side veth address (.1 → .2).
@@ -136,7 +140,7 @@ fn peer_of(host_ip: &str) -> Option<String> {
 /// whatever the host's routing table says about the address.
 ///
 /// Either way `setup` has required the kernel to route this address through the VM's own
-/// veth (`kernel_routes_peer_via_veth`).
+/// veth (`peer_routes_via_veth`).
 ///
 /// `guest_ip` does not identify a VM. Every VM restored from one snapshot has the same
 /// one, and the host's `/32` route to it belongs to whichever of them set up last
@@ -155,52 +159,14 @@ pub fn host_reachable_ip(net: &NetworkConfig) -> Option<String> {
 /// the exact question the data path will ask.
 /// Fails closed: an unavailable verdict is an error, never an acceptance. The
 /// whole point of the probe is that an unverified candidate costs a clone its
-/// entire life on a hung port, and every other step here shells out to the
-/// same `ip` binary, so a run that cannot ask this question was never going
-/// to finish setup anyway.
-async fn kernel_routes_peer_via_veth(veth_name: &str, peer_ip: &str) -> Result<bool> {
-    kernel_routes_peer_via_veth_with(Path::new("ip"), veth_name, peer_ip).await
-}
-
-/// The probe, with the `ip` binary named.
-///
-/// A parameter so the unavailable-verdict case is exercised by pointing this
-/// at a stub, rather than by prepending a directory to the process's PATH:
-/// `std::env::set_var` is undefined behaviour while any other thread reads the
-/// environment, and plain `cargo test` runs this crate's suite with a thread
-/// per test, about twenty of which spawn a program by bare name.
-async fn kernel_routes_peer_via_veth_with(
-    ip_bin: &Path,
-    veth_name: &str,
-    peer_ip: &str,
+/// entire life on a hung port.
+fn peer_routes_via_veth(
+    answer: std::io::Result<rtnl::Route>,
+    veth_index: u32,
+    peer: Ipv4Addr,
 ) -> Result<bool> {
-    let ip = ip_bin.display();
-    let output = tokio::process::Command::new(ip_bin)
-        .args(["route", "get", peer_ip])
-        .output()
-        .await
-        .with_context(|| format!("running `{ip} route get {peer_ip}`"))?;
-    if !output.status.success() {
-        anyhow::bail!(
-            "`{ip} route get {peer_ip}` failed ({}): {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    Ok(route_get_names_dev(
-        &String::from_utf8_lossy(&output.stdout),
-        veth_name,
-    ))
-}
-
-/// Token-exact scan of `ip route get` output for `dev <veth_name>`.
-/// Token-exact so veth0-vm-abc12 never matches veth0-vm-abc123 (same trap as
-/// veth.rs route_nexthop).
-fn route_get_names_dev(route_get_output: &str, veth_name: &str) -> bool {
-    let tokens: Vec<&str> = route_get_output.split_whitespace().collect();
-    tokens
-        .windows(2)
-        .any(|w| w[0] == "dev" && w[1] == veth_name)
+    let route = answer.with_context(|| format!("asking the kernel for the route to {peer}"))?;
+    Ok(route.oif == Some(veth_index))
 }
 
 /// A host proxy variable, lowercase first.
@@ -386,19 +352,6 @@ impl NetworkManager for BridgedNetwork {
         id_for_subnet.hash(&mut hasher);
         let mut subnet_id = (hasher.finish() % 16384) as u16;
 
-        // Serialize subnet selection through host-IP assignment across fcvm processes.
-        // is_ip_in_use_on_veth() only sees IPs already assigned to veth interfaces, and
-        // the chosen IP is not assigned until setup_host_veth() in step 3 below. Without
-        // a cross-process lock, two concurrently starting VMs could both pass the check
-        // for the same subnet (check-then-act race) and end up with duplicate host IPs
-        // and ambiguous DNAT/return routing.
-        // Lock ordering: this lock may be held while portmap takes bridged-nat.lock
-        // (cleanup() on the error paths below); the reverse never happens.
-        let subnet_lock = super::acquire_host_network_lock("bridged-subnet.lock")
-            .await
-            .context("acquiring bridged subnet allocation lock")?;
-        failpoint::hit_async("bridged.subnet_locked").await;
-
         // Everything below outlives this process unless cleanup() removes it, so it is
         // recorded with the VM's owner (crate::reclaim): the shared NAT first, so that it
         // is undone last, then each object before it exists, except the namespace, whose
@@ -435,7 +388,7 @@ impl NetworkManager for BridgedNetwork {
             crate::reclaim::Resource::Link {
                 name: host_veth.clone(),
             },
-            // Added by setup_host_veth below.
+            // Added by prepare_host_veth below.
             veth::forward_rule(&host_veth),
         ]
         .into_iter()
@@ -453,51 +406,104 @@ impl NetworkManager for BridgedNetwork {
         self.host_veth = Some(host_veth.clone());
         self.guest_veth = Some(guest_veth.clone());
 
-        // Select a subnet: skip candidates whose address is already on a
-        // veth (live VM), then assign the /30 and require the kernel to
-        // route the pair's namespace-side address through OUR veth. A more
-        // specific host route claiming it (#820: AWS DHCP's /32 to the VPC
-        // resolver beats the /30 drawn by subnet_id 0) fails the probe and
-        // the candidate is stripped and skipped instead of producing a
-        // clone whose forwarded ports time out for its whole life.
-        // The host's own networks, read once: a candidate inside one is skipped
-        // without spending an attempt, since one host network can cover many /30s.
-        let host_addresses = host_addresses().await;
+        // The veth's own setup (up, its FORWARD rule, forwarding) is this VM's alone and
+        // is done before the host-wide lock below.
+        let veth_index = match veth::prepare_host_veth(&host_veth).await {
+            Ok(index) => index,
+            Err(e) => {
+                let _ = self.cleanup().await;
+                return Err(e).context("configuring host veth");
+            }
+        };
+
+        // Serialize subnet selection through host-IP assignment across fcvm processes.
+        // The check sees an address only once a veth holds it, and the chosen address is
+        // assigned inside the loop below. Without a cross-process lock, two concurrently
+        // starting VMs could both pass the check for the same subnet (check-then-act race)
+        // and end up with duplicate host IPs and ambiguous DNAT/return routing. The lock
+        // covers that check, the assignment and the routing probe, and nothing else: the
+        // namespace and the veth pair are named by `names::reserve`, which needs no lock,
+        // and every step under it is a netlink request from this process, so no other
+        // bridged start waits on a child program (#2204).
+        // Lock ordering: this lock may be held while portmap takes bridged-nat.lock
+        // (cleanup() on the error paths below); the reverse never happens.
+        let subnet_lock = match super::acquire_host_network_lock("bridged-subnet.lock").await {
+            Ok(lock) => lock,
+            Err(e) => {
+                let _ = self.cleanup().await;
+                return Err(e).context("acquiring bridged subnet allocation lock");
+            }
+        };
+        failpoint::hit_async("bridged.subnet_locked").await;
+        let mut rtnl = match rtnl::Rtnl::open() {
+            Ok(rtnl) => rtnl,
+            Err(e) => {
+                let _ = self.cleanup().await;
+                return Err(e).context("opening a netlink socket for subnet selection");
+            }
+        };
+
+        // Select a subnet: skip candidates a veth already holds (live VM), then assign
+        // the /30 and require the kernel to route the pair's namespace-side address
+        // through OUR veth. A more specific host route claiming it (#820: AWS DHCP's /32
+        // to the VPC resolver beats the /30 drawn by subnet_id 0) fails the probe and
+        // the candidate is stripped and skipped instead of producing a clone whose
+        // forwarded ports time out for its whole life. A candidate on one of the host's
+        // own networks is skipped without spending an attempt, since one host network
+        // can cover many /30s.
         let subnet_id = {
             let first_candidate = subnet_id;
             let mut attempts = 0u32;
             let mut swept = false;
             loop {
-                subnet_id =
-                    match first_subnet_off_the_host(subnet_id, self.is_clone, &host_addresses) {
-                        Some(id) => id,
-                        None => {
-                            let _ = self.cleanup().await;
-                            anyhow::bail!(
-                                "subnet allocation failed: every candidate subnet overlaps a \
-                                 network this host is on"
-                            );
-                        }
-                    };
-                let host_ip = derive_host_ip(subnet_id, self.is_clone);
-                if !is_ip_in_use_on_veth(&host_ip).await {
-                    let host_ip_with_cidr = format!("{}/30", host_ip);
-                    if let Err(e) = veth::setup_host_veth(&host_veth, &host_ip_with_cidr).await {
+                let found = first_subnet_off_the_host(
+                    &mut |address| fib_match(&mut rtnl, address),
+                    subnet_id,
+                    self.is_clone,
+                );
+                let held;
+                (subnet_id, held) = match found {
+                    Ok(Some(found)) => found,
+                    Ok(None) => {
                         let _ = self.cleanup().await;
-                        return Err(e).context("configuring host veth");
+                        anyhow::bail!(
+                            "subnet allocation failed: every candidate subnet overlaps a \
+                             network this host is on"
+                        );
+                    }
+                    Err(e) => {
+                        let _ = self.cleanup().await;
+                        return Err(e)
+                            .context("checking candidate subnets against the host's routes");
+                    }
+                };
+                let host_ip = derive_host_ip(subnet_id, self.is_clone);
+                if !held {
+                    let address: Ipv4Addr = host_ip
+                        .parse()
+                        .expect("derive_host_ip renders an IPv4 address");
+                    match rtnl.add_address(veth_index, address, 30) {
+                        Ok(()) => {}
+                        Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {}
+                        Err(e) => {
+                            let _ = self.cleanup().await;
+                            return Err(e).context(format!(
+                                "configuring host veth: assigning {host_ip}/30 to {host_veth}"
+                            ));
+                        }
                     }
                     // Derived addresses always end .1 with a .2 peer, so a
                     // candidate the derivation cannot pair is a bug in
                     // derive_host_ip, not a routing verdict — fail rather
                     // than accept it unprobed.
-                    let peer = match peer_of(&host_ip) {
+                    let peer = match peer_of(&host_ip).and_then(|p| p.parse::<Ipv4Addr>().ok()) {
                         Some(peer) => peer,
                         None => {
                             let _ = self.cleanup().await;
                             anyhow::bail!("derived host IP {host_ip} has no /30 peer address");
                         }
                     };
-                    match kernel_routes_peer_via_veth(&host_veth, &peer).await {
+                    match peer_routes_via_veth(rtnl.route_get(peer, false), veth_index, peer) {
                         Ok(true) => break subnet_id,
                         Ok(false) => {}
                         Err(e) => {
@@ -510,27 +516,11 @@ impl NetworkManager for BridgedNetwork {
                     // rejected address on the veth, and the next accepted
                     // candidate would return with that routed address still
                     // configured alongside it.
-                    let del = crate::utils::helper_command("ip")
-                        .args(["addr", "del", &host_ip_with_cidr, "dev", &host_veth])
-                        .output()
-                        .await;
-                    match del {
-                        Ok(o) if o.status.success() => {}
-                        Ok(o) => {
-                            let _ = self.cleanup().await;
-                            anyhow::bail!(
-                                "removing rejected address {host_ip_with_cidr} from {host_veth} \
-                                 failed ({}): {}",
-                                o.status,
-                                String::from_utf8_lossy(&o.stderr).trim()
-                            );
-                        }
-                        Err(e) => {
-                            let _ = self.cleanup().await;
-                            return Err(e).context(format!(
-                                "removing rejected address {host_ip_with_cidr} from {host_veth}"
-                            ));
-                        }
+                    if let Err(e) = rtnl.del_address(veth_index, address, 30) {
+                        let _ = self.cleanup().await;
+                        return Err(e).context(format!(
+                            "removing rejected address {host_ip}/30 from {host_veth}"
+                        ));
                     }
                 }
                 attempts += 1;
@@ -646,6 +636,7 @@ impl NetworkManager for BridgedNetwork {
         // The winning host IP was assigned inside the selection loop, so other
         // processes' collision checks can see it. The remaining steps don't
         // touch subnet allocation state.
+        drop(rtnl);
         drop(subnet_lock);
 
         // Step 4: Create TAP device inside namespace
@@ -1029,53 +1020,139 @@ mod tests {
         assert!(retry.contains("if attempts >= SUBNET_ATTEMPTS {"));
     }
 
+    /// A routing table for `classify_subnet`, answered as `ip route get fibmatch` does:
+    /// the longest prefix that holds the address. Each entry is a CIDR, a kind
+    /// (`local`, `kernel` for an address's network, or `via <gateway>`) and a link.
+    fn table(entries: &[(&str, &str, &str)]) -> impl FnMut(Ipv4Addr) -> Result<Found> {
+        let entries: Vec<(u32, u8, rtnl::Route, String)> = entries
+            .iter()
+            .map(|(cidr, kind, link)| {
+                let (network, len) = cidr.split_once('/').unwrap();
+                let len: u8 = len.parse().unwrap();
+                let network = u32::from(network.parse::<Ipv4Addr>().unwrap());
+                let route = rtnl::Route {
+                    kind: if *kind == "local" {
+                        rtnl::RTN_LOCAL
+                    } else {
+                        rtnl::RTN_UNICAST
+                    },
+                    prefix_len: len,
+                    protocol: if *kind == "kernel" || *kind == "local" {
+                        rtnl::RTPROT_KERNEL
+                    } else {
+                        3
+                    },
+                    gateway: kind.strip_prefix("via ").map(|g| g.parse().unwrap()),
+                    oif: Some(1),
+                };
+                (network, len, route, link.to_string())
+            })
+            .collect();
+        move |address| {
+            let address = u32::from(address);
+            let mask = |len: u8| u32::MAX.checked_shl(32 - u32::from(len)).unwrap_or(0);
+            Ok(entries
+                .iter()
+                .filter(|(network, len, _, _)| address & mask(*len) == network & mask(*len))
+                .max_by_key(|(_, len, route, _)| (*len, route.kind == rtnl::RTN_LOCAL))
+                .map(|(_, _, route, link)| (route.clone(), link.clone())))
+        }
+    }
+
     /// One host network covers many /30s, and they are skipped without spending the
     /// allocation's attempts: a host on 172.30.0.0/23 gets the first /30 after it.
     #[test]
     fn subnets_on_the_hosts_network_are_skipped_not_counted() {
-        let addresses = "2: eth0    inet 172.30.1.5/23 scope global eth0\n";
-        assert_eq!(first_subnet_off_the_host(0, false, addresses), Some(128));
-        assert_eq!(first_subnet_off_the_host(200, false, addresses), Some(200));
+        let mut host = table(&[
+            ("0.0.0.0/0", "via 192.0.2.1", "eth1"),
+            ("172.30.0.0/23", "kernel", "eth0"),
+            ("172.30.1.5/32", "local", "eth0"),
+        ]);
         assert_eq!(
-            first_subnet_off_the_host(
-                0,
-                false,
-                "2: eth0    inet 172.30.0.1/16 scope global eth0\n"
-            ),
-            None
+            first_subnet_off_the_host(&mut host, 0, false).unwrap(),
+            Some((128, false))
         );
+        assert_eq!(
+            first_subnet_off_the_host(&mut host, 200, false).unwrap(),
+            Some((200, false))
+        );
+        let mut all = table(&[
+            ("172.30.0.0/16", "kernel", "eth0"),
+            ("172.30.0.1/32", "local", "eth0"),
+        ]);
+        assert_eq!(first_subnet_off_the_host(&mut all, 0, false).unwrap(), None);
     }
 
     /// A VM's /30 never overlaps a network the host is on (#1735): on a VPC host at
     /// 10.20.30.40/24, a clone's 10.20.30.4/30 would take the host's traffic to
-    /// 10.20.30.4-7. fcvm's own veths and loopback do not count.
+    /// 10.20.30.4-7. fcvm's own veths and gateway routes do not count as the host's, and a
+    /// veth holding the candidate's address is a VM's.
     #[test]
     fn a_vms_subnet_never_overlaps_the_hosts_own_network() {
-        let addresses = "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever\n\
-            2: eth0    inet 10.20.30.40/24 metric 100 brd 10.20.30.255 scope global dynamic eth0\n\
-            9: veth0-abc    inet 10.0.2.9/30 scope global veth0-abc\n";
-        for (candidate, overlaps) in [
-            ("10.20.30.5", true),  // 10.20.30.4/30, inside the host's /24
-            ("10.20.30.41", true), // 10.20.30.40/30, around the host's own address
-            ("10.0.2.9", false),   // another VM's veth: not the host's network
-            ("10.1.0.1", false),
-            ("172.30.0.1", false),
+        let mut host = table(&[
+            ("0.0.0.0/0", "via 10.20.30.1", "eth0"),
+            ("127.0.0.0/8", "kernel", "lo"),
+            ("10.20.30.0/24", "kernel", "eth0"),
+            ("10.20.30.40/32", "local", "eth0"),
+            ("10.0.2.8/30", "kernel", "veth0-abc"),
+            ("10.0.2.9/32", "local", "veth0-abc"),
+            ("172.30.5.2/32", "via 10.0.2.10", "veth0-abc"),
+            ("10.8.0.0/16", "via 10.20.30.1", "eth0"),
+        ]);
+        for (candidate, verdict) in [
+            ("10.20.30.5", Candidate::OnAHostNetwork), // 10.20.30.4/30, inside the host's /24
+            ("10.20.30.41", Candidate::OnAHostNetwork), // around the host's own address
+            ("10.0.2.9", Candidate::HeldByAVm),        // another VM's veth holds it
+            ("10.1.0.1", Candidate::Free),
+            ("10.8.0.1", Candidate::Free), // a route through a gateway is no network
+            ("172.30.5.1", Candidate::Free), // a clone's /32 to its guest holds nothing
+            ("172.30.0.1", Candidate::Free),
         ] {
             assert_eq!(
-                overlaps_a_host_network(candidate, addresses),
-                overlaps,
+                classify_subnet(&mut host, candidate.parse().unwrap()).unwrap(),
+                verdict,
                 "{candidate}"
             );
         }
-        // A host network wider than the /30 and one inside it both overlap.
-        assert!(overlaps_a_host_network(
-            "10.9.9.1",
-            "3: eth1    inet 10.0.0.1/8 scope global eth1\n"
-        ));
-        assert!(overlaps_a_host_network(
-            "10.9.9.1",
-            "3: eth1    inet 10.9.9.2/32 scope global eth1\n"
-        ));
+        // A host network wider than the /30 and an address of the host inside it both
+        // overlap, wherever in the /30 the address is.
+        let mut wide = table(&[("10.0.0.0/8", "kernel", "eth1")]);
+        assert_eq!(
+            classify_subnet(&mut wide, "10.9.9.1".parse().unwrap()).unwrap(),
+            Candidate::OnAHostNetwork
+        );
+        for inside in ["10.9.9.0/32", "10.9.9.2/32", "10.9.9.3/32"] {
+            let mut one = table(&[
+                ("0.0.0.0/0", "via 192.0.2.1", "eth0"),
+                (inside, "local", "eth1"),
+            ]);
+            assert_eq!(
+                classify_subnet(&mut one, "10.9.9.1".parse().unwrap()).unwrap(),
+                Candidate::OnAHostNetwork,
+                "{inside}"
+            );
+        }
+        // No route at all: nothing holds it.
+        let mut none = table(&[]);
+        assert_eq!(
+            classify_subnet(&mut none, "10.9.9.1".parse().unwrap()).unwrap(),
+            Candidate::Free
+        );
+    }
+
+    /// The kernel's own answer for loopback, through a real netlink socket: an address of
+    /// this host is `local` on a link that is not a VM's.
+    #[test]
+    fn the_kernel_answers_a_fib_match_for_an_address_of_this_host() {
+        let mut rtnl = rtnl::Rtnl::open().unwrap();
+        let found = fib_match(&mut rtnl, Ipv4Addr::LOCALHOST).unwrap();
+        let (route, link) = found.as_ref().expect("127.0.0.1 has a route");
+        assert_eq!(route.kind, rtnl::RTN_LOCAL, "{route:?}");
+        assert_eq!(link, "lo");
+        assert_eq!(classify(&found), Candidate::OnAHostNetwork);
+        // The resolved route to the same address leaves through loopback too.
+        let resolved = rtnl.route_get(Ipv4Addr::LOCALHOST, false).unwrap();
+        assert_eq!(resolved.oif, Some(rtnl::link_index("lo").unwrap()));
     }
 
     /// The guest reaches the host side of its veth at its gateway: a fresh boot's gateway
@@ -1302,62 +1379,36 @@ mod tests {
         }
     }
 
-    /// The #820 collision as the kernel reports it, verbatim from the box
-    /// that hit it: with the veth's 10.0.0.1/30 assigned, `ip route get
-    /// 10.0.0.2` still resolves via the VPC gateway because AWS DHCP's /32
-    /// host route to the VPC resolver beats the /30. The probe must reject.
-    #[test]
-    fn dhcp_claimed_peer_resolves_off_veth_and_fails_probe() {
-        let out = "10.0.0.2 via 10.0.1.1 dev enP1s33 src 192.0.2.10 uid 0 \n    cache \n";
-        assert!(!route_get_names_dev(out, "veth0-vm-7f55a"));
-    }
-
-    /// The healthy case: the connected /30 wins and the kernel names our
-    /// veth as the device.
-    #[test]
-    fn unclaimed_peer_resolves_on_veth_and_passes_probe() {
-        let out = "10.31.23.94 dev veth0-vm-8fe5a scope link src 10.31.23.93 uid 0 \n    cache \n";
-        assert!(route_get_names_dev(out, "veth0-vm-8fe5a"));
-    }
-
-    /// Token-exact device match: a longer veth name sharing our prefix is a
-    /// different interface (same trap as veth.rs route_nexthop).
-    #[test]
-    fn dev_match_is_token_exact() {
-        let out = "10.31.23.94 dev veth0-vm-8fe5a4 scope link src 10.31.23.93 \n";
-        assert!(!route_get_names_dev(out, "veth0-vm-8fe5a"));
-    }
-
-    /// The probe must FAIL, not accept, when it cannot get a verdict.
-    ///
-    /// RED before the fix: kernel_routes_peer_via_veth returned `true` on any
-    /// spawn error or nonzero exit, so a candidate nobody could verify was
-    /// taken as verified, the same silent acceptance #820 is about. The fake
-    /// `ip` here exits 1, and it is named to the probe instead of being put on
-    /// PATH: the process is shared with every sibling test under plain
-    /// `cargo test`, and nothing this test does may be visible to them.
-    #[tokio::test]
-    async fn an_unavailable_route_verdict_is_an_error_not_an_acceptance() {
-        let dir = tempfile::tempdir().expect("temp dir for the stub ip");
-        let fake = dir.path().join("ip");
-        std::fs::write(
-            &fake,
-            "#!/bin/sh\necho 'RTNETLINK answers: Network is unreachable' >&2\nexit 1\n",
-        )
-        .unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fn resolved(oif: u32, gateway: Option<&str>) -> rtnl::Route {
+        rtnl::Route {
+            kind: rtnl::RTN_UNICAST,
+            prefix_len: 32,
+            protocol: 0,
+            gateway: gateway.map(|g| g.parse().unwrap()),
+            oif: Some(oif),
         }
+    }
 
-        let verdict = kernel_routes_peer_via_veth_with(&fake, "veth0-vm-abc12", "10.0.0.2").await;
+    /// The #820 collision: with the veth's 10.0.0.1/30 assigned, the route to 10.0.0.2
+    /// still leaves through the VPC gateway on the primary link, because AWS DHCP's /32
+    /// host route to the VPC resolver beats the /30. The probe must reject. The healthy
+    /// case: the connected /30 wins and the kernel names our veth.
+    #[test]
+    fn the_probe_accepts_only_a_peer_routed_through_our_veth() {
+        let peer = "10.0.0.2".parse().unwrap();
+        assert!(!peer_routes_via_veth(Ok(resolved(2, Some("10.0.1.1"))), 9, peer).unwrap());
+        assert!(peer_routes_via_veth(Ok(resolved(9, None)), 9, peer).unwrap());
+    }
 
-        let err = verdict.expect_err(
-            "an `ip route get` that cannot answer must be an error; returning true \
-             accepts an unverified subnet, which is the #820 failure itself",
-        );
+    /// The probe must FAIL, not accept, when it cannot get a verdict: a candidate nobody
+    /// could verify taken as verified is the silent acceptance #820 is about.
+    #[test]
+    fn an_unavailable_route_verdict_is_an_error_not_an_acceptance() {
+        let unreachable = std::io::Error::from_raw_os_error(libc::ENETUNREACH);
+        let err = peer_routes_via_veth(Err(unreachable), 9, "10.0.0.2".parse().unwrap())
+            .expect_err("a lookup that cannot answer must be an error");
         assert!(
-            format!("{err:#}").contains("ip route get"),
+            format!("{err:#}").contains("route to 10.0.0.2"),
             "the error must name the probe that failed: {err:#}"
         );
     }
