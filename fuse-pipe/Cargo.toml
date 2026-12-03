@@ -35,14 +35,14 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-log = "0.2"  # Bridge log crate to tracing
 
 # fuse-backend-rs for passthrough filesystem (Cloud Hypervisor's production-grade FUSE backend)
-# Cargo.lock pins the fork; Make's FUSE_BACKEND_RS_OVERRIDE opts into local development.
-fuse-backend-rs = { git = "https://github.com/ejc3/fuse-backend-rs.git", branch = "master", default-features = false, features = ["fusedev"] }
+# The rev pins the fork (fbsource vendors git dependencies only at a commit); Make's FUSE_BACKEND_RS_OVERRIDE opts into local development.
+fuse-backend-rs = { git = "https://github.com/ejc3/fuse-backend-rs.git", rev = "60364425ae45ac64e26d784c99ebf850544530b1", default-features = false, features = ["fusedev"] }
 
 # FUSE client (fork with clone_fd for true parallel readers + remap_file_range)
 # Based on upstream PR #636 (clone_fd for parallel processing) + remap_file_range,
 # with each reader's 16 MiB request buffer mapped MAP_NORESERVE so it is not
 # commit-accounted (fuse-pipe/tests/integration.rs reader_buffers_are_not_commit_accounted)
-fuser = { git = "https://github.com/ejc3/fuser.git", branch = "read-buf-noreserve", features = ["abi-7-28"] }
+fuser = { git = "https://github.com/ejc3/fuser.git", rev = "711525f9a85c10088e6594e0589f61607550afa2", features = ["abi-7-28"] }
 
 # Concurrent data structures
 dashmap = "5.5"
@@ -50,7 +50,7 @@ dashmap = "5.5"
 [dev-dependencies]
 tokio = { version = "1.51.6", features = ["rt-multi-thread", "macros", "test-util", "process", "time"] }
 tempfile = "3"
-criterion = "0.5"
+criterion = "0.8"
 
 [[bench]]
 name = "protocol"

@@ -1432,7 +1432,7 @@ sudo sysctl -w vm.unprivileged_userfaultfd=1
 #    check-disk moves it there), recreate the target first: mkdir -p /mnt/fcvm-btrfs/cargo
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 
-# 6. Sources on the DURABLE disk. Cargo.lock pins the FUSE forks; sibling
+# 6. Sources on the DURABLE disk. Cargo.toml pins the FUSE forks by commit; sibling
 #    checkouts are for local dependency development and container mounts.
 mkdir -p ~/src && cd ~/src
 git clone https://github.com/ejc3/fcvm.git
@@ -2930,7 +2930,7 @@ rate (#2077, #2126, #2178, #2202). `src/sweep.rs` is the one mechanism they shar
 
 **Symlinks for sudo access**: The Containerfile creates symlinks in `/usr/local/bin/` so that `sudo cargo` works (sudo uses secure_path which includes `/usr/local/bin`). This matches how the host is configured.
 
-Cargo.lock pins the Git revision of `fuse-backend-rs` for normal builds and CI.
+Cargo.toml pins `fuse-backend-rs` and `fuser` to a Git commit (`rev`) for normal builds and CI.
 Host builds do not need a sibling checkout. Container recipes retain the
 `FUSE_BACKEND_RS` and `FUSER` source mounts, so those directories must exist;
 an explicit backend override replaces that mount's source directory.

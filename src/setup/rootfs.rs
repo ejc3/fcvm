@@ -1,5 +1,4 @@
 use anyhow::{bail, Context, Result};
-use directories::ProjectDirs;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -928,9 +927,9 @@ fn fcvm_config_dir_from(
         );
         return Ok(dir.join("fcvm"));
     }
-    let proj_dirs =
-        ProjectDirs::from("", "", "fcvm").context("Could not determine config directory")?;
-    Ok(proj_dirs.config_dir().to_path_buf())
+    Ok(dirs::config_dir()
+        .context("Could not determine config directory")?
+        .join("fcvm"))
 }
 
 /// Generate the default config file into the resolved config directory.
@@ -4512,6 +4511,22 @@ firecracker_commit = "27305f49ab3a5d862dc56b5108713b6536d2baa7"
             format!("{err:#}").contains("absolute"),
             "error should name the absolute-path requirement: {err:#}"
         );
+    }
+
+    /// With no override, the config directory is the XDG one documented above:
+    /// `$XDG_CONFIG_HOME/fcvm`, else `~/.config/fcvm`. Read from the environment,
+    /// never written to it (see `fcvm_config_dir_from`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn default_config_dir_is_the_xdg_config_dir() {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))
+            })
+            .expect("HOME or XDG_CONFIG_HOME is set");
+        assert_eq!(fcvm_config_dir_from(None).unwrap(), base.join("fcvm"));
     }
 
     /// The wrapper reads the variable the chain is documented to honour.
