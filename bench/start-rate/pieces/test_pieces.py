@@ -23,6 +23,74 @@ def summary(failed=0, torn_failed=0, perf_errors=None, rate=100.0):
     }
 
 
+def fake_bin(root, **scripts):
+    """A directory of stub commands (name -> shell body) to put first on PATH."""
+    bin_dir = pathlib.Path(root) / "bin"
+    bin_dir.mkdir()
+    for name, body in scripts.items():
+        path = bin_dir / name
+        path.write_text("#!/bin/bash\n" + body)
+        path.chmod(0o755)
+    return bin_dir
+
+
+class ScriptTest(unittest.TestCase):
+    def run_script(self, script, args, bin_dir, **env):
+        e = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "QUIET_TRIES": "1", **env}
+        return subprocess.run(["bash", str(HERE / script), *map(str, args)], env=e,
+                              capture_output=True, text=True, timeout=120)
+
+    def test_attribution_marks_a_cell_done_only_after_the_tracer_succeeded(self):
+        with tempfile.TemporaryDirectory() as root:
+            calls = pathlib.Path(root) / "makes"
+            bin_dir = fake_bin(
+                root,
+                sudo='exec "$@"',
+                # Stands for a bpftrace that cannot attach (FAKE_BT=fail) or one that traces
+                # until it is interrupted.
+                bpftrace='[ "$FAKE_BT" = fail ] && { echo "cannot attach" >&2; exit 1; }\n'
+                         'exec python3 -c "import signal, sys, time\n'
+                         'signal.signal(signal.SIGINT, lambda *a: (print(1), sys.exit(0)))\n'
+                         'time.sleep(60)"',
+                make='for a in "$@"; do case $a in OUT=*) mkdir -p "${a#OUT=}"; '
+                     'echo {} > "${a#OUT=}/summary.json";; esac; done\n'
+                     f'echo run >> {calls}',
+            )
+            out = pathlib.Path(root) / "out"
+            first = self.run_script("attribution.sh", [out, "noop"], bin_dir, C="1", N="1", ALIVE="0",
+                                    FAKE_BT="fail")
+            self.assertNotEqual(first.returncode, 0, first.stdout)
+            self.assertFalse(list(out.glob("*.done")), "a failed tracer must not complete the cell")
+            second = self.run_script("attribution.sh", [out, "noop"], bin_dir, C="1", N="1", ALIVE="0")
+            self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+            self.assertEqual(len(list(out.glob("*.done"))), 1)
+            runs = calls.read_text().count("run") if calls.exists() else 0
+            third = self.run_script("attribution.sh", [out, "noop"], bin_dir, C="1", N="1", ALIVE="0")
+            self.assertEqual(third.returncode, 0)
+            self.assertEqual(calls.read_text().count("run") if calls.exists() else 0, runs,
+                             "a done cell is skipped")
+
+    def test_perftop_publishes_both_reports_or_neither(self):
+        with tempfile.TemporaryDirectory() as root:
+            bin_dir = fake_bin(
+                root,
+                sudo='exec "$@"',
+                perf='case "$*" in *comm,sym*) echo "10.00% fcvm [k] work";; '
+                     '*) [ -n "$FAKE_COMM_FAILS" ] && exit 1; echo "10.00% fcvm";; esac',
+            )
+            cell = pathlib.Path(root) / "cells" / "a"
+            cell.mkdir(parents=True)
+            (cell / "perf.data").write_text("x")
+            failed = self.run_script("perftop.sh", [cell.parent], bin_dir, FAKE_COMM_FAILS="1")
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertFalse((cell / "perf-top.txt").exists(), "a half-published cell would be skipped for ever")
+            self.assertFalse((cell / "perf-comm.txt").exists())
+            ok = self.run_script("perftop.sh", [cell.parent], bin_dir)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertIn("work", (cell / "perf-top.txt").read_text())
+            self.assertTrue((cell / "perf-comm.txt").read_text().strip())
+
+
 class TableTest(unittest.TestCase):
     def test_a_cell_with_a_failure_does_not_reach_the_table(self):
         self.assertFalse(table.failed(summary()))
