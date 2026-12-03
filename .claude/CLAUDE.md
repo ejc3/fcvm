@@ -455,12 +455,14 @@ in the image:
   frozen at `snapshot.disk_only.frozen`.
   The freeze exec can still be running in the guest when the guard's thaw lands, which
   would leave the guest frozen: both scripts share a per-create lock file in guest tmpfs
-  (`/run/fcvm/freeze-lock.<token>`, the token passed as `--create-token`), and the thaw's
-  cancel mark is a byte it appends to that file, so a thaw after the freeze opened it needs
-  no new inode in `/run`
-  (`a_thaw_that_can_make_no_file_still_cancels_a_freeze_that_opened_its_lock`, #2351). The
-  thaw writes the mark first, then unfreezes; the freeze script checks the file is non-empty
-  before freezing and after its last freeze, and unfreezes itself if it is
+  (`/run/fcvm/freeze-lock.<token>`, the token passed as `--create-token`). The freeze writes
+  an `f` into it before it locks it and freezes nothing if it cannot, and the thaw's cancel
+  mark is a `c` appended to it, so a thaw after the freeze opened it needs no new inode or
+  block in `/run`
+  (`a_thaw_that_can_make_no_file_still_cancels_a_freeze_that_opened_its_lock`,
+  `a_lock_file_that_takes_no_byte_fails_the_thaw_and_the_freeze_freezes_nothing`, #2351). The
+  thaw writes the mark first, then unfreezes; the freeze script looks for the `c` before
+  freezing and after its last freeze, and unfreezes itself if it is there
   (`a_thaw_that_runs_during_the_freeze_leaves_the_guest_thawed`, #2323). A freeze killed
   inside `FIFREEZE` can still land after the thaw (its `fsfreeze` child outlives the exec's
   kill until the ioctl returns), so the freeze holds that lock on a descriptor its children

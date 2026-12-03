@@ -6547,8 +6547,9 @@ const GUEST_STORAGE_MOUNT: &str = "/var/lib/containers/storage";
 /// With a `token` (one per disk-only create), the thaw first writes that create's cancel
 /// mark and then waits for that create's freeze lock, so it unfreezes only once the freeze
 /// exec has finished or is gone (see [`freeze_guest_filesystems_command`]). The mark is a
-/// byte appended to the freeze's lock file, so a thaw that comes after the freeze opened
-/// that file needs no new inode in `/run` (#2351). The unfreezes run whatever came of the
+/// `c` appended to the freeze's lock file, which the freeze has already given a page, so a
+/// thaw that comes after the freeze opened that file needs no new inode or block in `/run`
+/// (#2351). The unfreezes run whatever came of the
 /// mark and the wait. The script then exits 3 if the mark could not be written, and
 /// [`THAW_FREEZE_STILL_LOCKED`] if the freeze still held its lock after
 /// [`GUEST_FREEZE_LOCK_WAIT_SECS`].
@@ -6582,15 +6583,16 @@ fn thaw_guest_filesystems_command_in(
         // written. The mark's directory is made by itself and only when missing: `mkdir -p`
         // also calls mkdir on each ancestor, and a mkdir of `/run` on the frozen rootfs
         // waits for the thaw (mnt_want_write takes the frozen superblock's write side before
-        // the lookup). The lock is waited for only when the mark was written: a lock file
-        // that could not be made is one the freeze cannot make either.
+        // the lookup). The lock is waited for whenever its file exists, the mark written or
+        // not: a freeze that holds it is still to be outlasted. A missing file was not
+        // made by a freeze, and `flock` would make it.
         Some(token) => format!(
             "L='{mark_dir}/freeze-lock.{token}'; \
              [ -d '{mark_dir}' ] || mkdir '{mark_dir}' 2>/dev/null; \
-             if ( printf c >> \"$L\" ) 2>/dev/null; then \
-             flock -w {lock_wait_secs} \"$L\" true 2>/dev/null || \
-             {{ echo \"the freeze still held $L\" >&2; s={locked}; }}; \
-             else echo \"could not write the cancel mark into $L\" >&2; s=3; fi; ",
+             ( printf c >> \"$L\" ) 2>/dev/null || \
+             {{ echo \"could not write the cancel mark into $L\" >&2; s=3; }}; \
+             if [ -e \"$L\" ]; then flock -w {lock_wait_secs} \"$L\" true 2>/dev/null || \
+             {{ echo \"the freeze still held $L\" >&2; [ $s = 3 ] || s={locked}; }}; fi; ",
             locked = THAW_FREEZE_STILL_LOCKED
         ),
         None => String::new(),
@@ -6689,10 +6691,12 @@ where
 /// a thaw that comes first leaves a mark this script finds before it freezes anything, and
 /// one that comes later unfreezes after this script and its children are gone. The script
 /// still looks for the mark after its last freeze and unfreezes itself if it is there, so a
-/// thaw that gave up waiting is not needed. The mark is the lock file being non-empty: the
-/// script opens it for appending and writes nothing to it, and the thaw appends a byte. A
-/// freeze that cannot make its lock freezes nothing, and a thaw that could not write its
-/// mark could not make that file either.
+/// thaw that gave up waiting is not needed. The mark is a `c` in the lock file: the script
+/// appends an `f` before it takes the lock and exits if it cannot, so the page the thaw's
+/// byte lands in is already the file's, and a thaw after that needs no new inode or block
+/// in `/run` (#2351). A freeze that cannot make its lock file or write its byte freezes
+/// nothing, so a thaw that could not write its mark (no inode or block for it) is not
+/// followed by a freeze that could, short of space freed in between.
 pub(crate) fn freeze_guest_filesystems_command(token: &str) -> Vec<String> {
     freeze_guest_filesystems_command_in(GUEST_FREEZE_MARK_DIR, token)
 }
@@ -6703,11 +6707,13 @@ fn freeze_guest_filesystems_command_in(mark_dir: &str, token: &str) -> Vec<Strin
          find '{dir}' -maxdepth 1 -name 'freeze-lock.*' -mmin +60 -delete 2>/dev/null; \
          [ -d '{dir}' ] || mkdir '{dir}' 2>/dev/null; \
          {{ exec 9>>\"$L\"; }} 2>/dev/null || exit 1; \
+         printf f >&9 2>/dev/null || exit 1; \
          flock -w {wait} 9 || exit 1; \
-         if [ -s \"$L\" ]; then exit 0; fi; \
+         c() {{ IFS= read -r x < \"$L\"; case \"$x\" in *c*) return 0;; esac; return 1; }}; \
+         if c; then exit 0; fi; \
          if findmnt -n {m} >/dev/null 2>&1; then fsfreeze --freeze {m} || exit 1; fi; \
          fsfreeze --freeze / || exit 1; \
-         if [ -s \"$L\" ]; then fsfreeze --unfreeze / 2>/dev/null; \
+         if c; then fsfreeze --unfreeze / 2>/dev/null; \
          fsfreeze --unfreeze {m} 2>/dev/null; fi; exit 0",
         dir = mark_dir,
         m = GUEST_STORAGE_MOUNT,
@@ -12803,6 +12809,33 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         assert_eq!(
             after, before,
             "the thaw made a new entry in the mark directory"
+        );
+    }
+
+    /// A lock file that takes no byte (`/dev/full` stands in for a `/run` with an inode left
+    /// and no block): the thaw cannot write its mark and says so, and the freeze that follows
+    /// freezes nothing, because it writes a byte of its own before it locks.
+    /// RED WITH THE MARK AS A NON-EMPTY LOCK FILE: the freeze finds the file empty and freezes.
+    #[test]
+    fn a_lock_file_that_takes_no_byte_fails_the_thaw_and_the_freeze_freezes_nothing() {
+        let guest = FakeFreezeGuest::new();
+        let dir = guest.mark_dir();
+        std::os::unix::fs::symlink("/dev/full", format!("{dir}/freeze-lock.tok")).unwrap();
+        let thaw = guest
+            .command(&thaw_guest_filesystems_command_in(&dir, Some("tok"), 1))
+            .output()
+            .unwrap();
+        assert_eq!(thaw.status.code(), Some(3), "{thaw:?}");
+        let freeze = guest
+            .run_unblocked(&freeze_guest_filesystems_command_in(&dir, "tok"))
+            .wait()
+            .unwrap();
+        assert!(!freeze.success());
+        assert_eq!(
+            guest.frozen(),
+            Vec::<String>::new(),
+            "log: {:?}",
+            guest.log()
         );
     }
 
