@@ -4514,19 +4514,50 @@ firecracker_commit = "27305f49ab3a5d862dc56b5108713b6536d2baa7"
     }
 
     /// With no override, the config directory is the XDG one documented above:
-    /// `$XDG_CONFIG_HOME/fcvm`, else `~/.config/fcvm`. Read from the environment,
-    /// never written to it (see `fcvm_config_dir_from`).
+    /// `$XDG_CONFIG_HOME/fcvm` when that is absolute, else `$HOME/.config/fcvm`.
+    /// The resolver runs in a child copy of this test binary with a fixed
+    /// environment, because this process's own may lack HOME or hold an empty
+    /// one, which the resolver replaces with the passwd home.
     #[cfg(target_os = "linux")]
     #[test]
     fn default_config_dir_is_the_xdg_config_dir() {
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .map(std::path::PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| {
-                std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))
-            })
-            .expect("HOME or XDG_CONFIG_HOME is set");
-        assert_eq!(fcvm_config_dir_from(None).unwrap(), base.join("fcvm"));
+        const PROBE: &str = "FCVM_TEST_CONFIG_DIR_PROBE";
+        if std::env::var_os(PROBE).is_some() {
+            println!(
+                "CONFIG_DIR={}",
+                fcvm_config_dir_from(None).unwrap().display()
+            );
+            return;
+        }
+        let module = module_path!().split_once("::").unwrap().1;
+        let name = format!("{module}::default_config_dir_is_the_xdg_config_dir");
+        let resolve = |xdg: Option<&str>| -> String {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", &name, "--nocapture", "--test-threads=1"])
+                .env_clear()
+                .env(PROBE, "1")
+                .env("HOME", "/fcvm-test-home");
+            if let Some(xdg) = xdg {
+                cmd.env("XDG_CONFIG_HOME", xdg);
+            }
+            let out = cmd.output().expect("run the probe");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success(),
+                "probe failed: {stdout}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            stdout
+                .lines()
+                // libtest prints the line after its own "test <name> ... ".
+                .find_map(|l| l.split_once("CONFIG_DIR=").map(|(_, dir)| dir))
+                .unwrap_or_else(|| panic!("probe printed no CONFIG_DIR: {stdout}"))
+                .to_string()
+        };
+        assert_eq!(resolve(None), "/fcvm-test-home/.config/fcvm");
+        assert_eq!(resolve(Some("/fcvm-test-xdg")), "/fcvm-test-xdg/fcvm");
+        // A relative XDG_CONFIG_HOME is invalid by the XDG spec and ignored.
+        assert_eq!(resolve(Some("relative")), "/fcvm-test-home/.config/fcvm");
     }
 
     /// The wrapper reads the variable the chain is documented to honour.
