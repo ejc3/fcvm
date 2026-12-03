@@ -6557,9 +6557,13 @@ const GUEST_FREEZE_MARK_DIR: &str = "/run/fcvm";
 fn thaw_guest_filesystems_command_in(mark_dir: &str, token: Option<&str>) -> Vec<String> {
     let mark = match token {
         // In a subshell: a failed redirection on a special builtin ends a dash script, and
-        // the unfreezes below must run whether or not the mark could be written.
+        // the unfreezes below must run whether or not the mark could be written. The mark's
+        // directory is made by itself and only when missing: `mkdir -p` also calls mkdir on
+        // each ancestor, and a mkdir of `/run` on the frozen rootfs waits for the thaw
+        // (mnt_want_write takes the frozen superblock's write side before the lookup).
         Some(token) => format!(
-            "mkdir -p '{mark_dir}' 2>/dev/null; ( : > '{mark_dir}/freeze-cancel.{token}' ) 2>/dev/null; "
+            "[ -d '{mark_dir}' ] || mkdir '{mark_dir}' 2>/dev/null; \
+             ( : > '{mark_dir}/freeze-cancel.{token}' ) 2>/dev/null; "
         ),
         None => String::new(),
     };
@@ -12413,6 +12417,48 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         let status = guest.run(&command).wait().unwrap();
         assert!(status.success());
         assert_eq!(guest.frozen(), Vec::<String>::new());
+    }
+
+    /// The thaw runs on a guest whose rootfs is frozen, where a mkdir of any directory on the
+    /// rootfs blocks until it is thawed, even one that exists. So it makes no directory but
+    /// the mark's own, and only when that is missing.
+    /// RED WITH `mkdir -p`: it calls mkdir on the existing mark directory, and coreutils
+    /// `mkdir -p` calls mkdir on every ancestor (`/run` on the rootfs) first, which hung
+    /// `test_lifecycle_interleave_killed_disk_only_create_thaws_its_source` until teardown.
+    #[test]
+    fn the_thaw_makes_no_directory_on_the_frozen_rootfs() {
+        use std::os::unix::fs::PermissionsExt;
+        let guest = FakeFreezeGuest::new();
+        let mkdir = guest.dir.path().join("bin/mkdir");
+        std::fs::write(
+            &mkdir,
+            "#!/bin/sh\necho \"$*\" >> \"$FAKE/mkdir.log\"\nexec /bin/mkdir \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&mkdir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let log = guest.dir.path().join("mkdir.log");
+        // The mark directory exists: nothing is made.
+        let dir = guest.mark_dir();
+        assert!(guest
+            .run(&thaw_guest_filesystems_command_in(&dir, Some("t")))
+            .wait()
+            .unwrap()
+            .success());
+        assert!(!log.exists(), "{:?}", std::fs::read_to_string(&log));
+        // It is missing: only it is made, without -p.
+        let missing = format!("{dir}/fcvm");
+        assert!(guest
+            .run(&thaw_guest_filesystems_command_in(&missing, Some("t")))
+            .wait()
+            .unwrap()
+            .success());
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            format!("{missing}\n")
+        );
+        assert!(std::path::Path::new(&missing)
+            .join("freeze-cancel.t")
+            .exists());
     }
 
     /// Fail unless each of `steps` appears in `body`, in that order.
