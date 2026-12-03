@@ -952,6 +952,8 @@ trait RecoverySteps {
     async fn cuda_state(&self, pid: u32) -> Option<String>;
     /// Whether nvidia-persistenced is running.
     fn persistenced_running(&self) -> bool;
+    /// Stop nvidia-persistenced and wait for it to exit.
+    async fn stop_persistenced(&self) -> Result<()>;
     /// Wait until no `hook release` started by a park is still running in the container.
     async fn wait_for_release(&self, hook: &str);
     /// Undo `done`, returning the errors.
@@ -977,6 +979,10 @@ impl RecoverySteps for Guest {
 
     fn persistenced_running(&self) -> bool {
         persistenced_pid().is_some_and(pid_alive)
+    }
+
+    async fn stop_persistenced(&self) -> Result<()> {
+        stop_persistenced().await
     }
 
     async fn wait_for_release(&self, hook: &str) {
@@ -1008,16 +1014,12 @@ impl RecoverySteps for Guest {
 }
 
 /// The processes under `proc_root` running `hook release`: the hook executed directly, or
-/// as a script under its interpreter. A park runs the hook through `podman exec`, and the
-/// process in the container outlives a park killed with its exec. Only processes whose
-/// `comm` is the hook's file name have their command line read.
+/// as a script under its interpreter, with or without the interpreter's own options. A park
+/// runs the hook through `podman exec`, and the process in the container outlives a park
+/// killed with its exec. Every process's command line is read: a script started through
+/// `#!/usr/bin/env` has the interpreter's command name, not the hook's. `podman` itself,
+/// whose command line also holds `hook release`, is not the release.
 fn release_hook_pids(proc_root: &Path, hook: &str) -> Vec<u32> {
-    let name = Path::new(hook)
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    // The kernel keeps 15 bytes of a command name.
-    let comm: String = name.chars().take(15).collect();
     let Ok(entries) = std::fs::read_dir(proc_root) else {
         return Vec::new();
     };
@@ -1030,18 +1032,16 @@ fn release_hook_pids(proc_root: &Path, hook: &str) -> Vec<u32> {
         else {
             continue;
         };
-        let same_comm = std::fs::read_to_string(entry.path().join("comm"))
-            .is_ok_and(|c| c.trim_end_matches('\n') == comm);
-        if !same_comm {
-            continue;
-        }
         let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
             continue;
         };
         let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
-        let at = |i: usize| args.get(i).copied().unwrap_or_default();
-        let is_release = (0..2).any(|i| at(i) == hook.as_bytes() && at(i + 1) == b"release");
-        if is_release {
+        let program = args.first().copied().unwrap_or_default();
+        let is_podman = program.rsplit(|b| *b == b'/').next() == Some(b"podman".as_slice());
+        let is_release = args
+            .windows(2)
+            .any(|pair| pair[0] == hook.as_bytes() && pair[1] == b"release");
+        if is_release && !is_podman {
             pids.push(pid);
         }
     }
@@ -1049,17 +1049,33 @@ fn release_hook_pids(proc_root: &Path, hook: &str) -> Vec<u32> {
     pids
 }
 
-/// The steps of `intent` the guest shows were taken. The journal records a step before it
-/// is taken, so a park killed between the two leaves a step that was never taken, and
-/// undoing it can fail (an unlock of a process that is running, a second
-/// nvidia-persistenced). A step whose state cannot be read is kept: its undo then reports.
-async fn steps_taken<S: RecoverySteps>(steps: &S, intent: &Done) -> Done {
+/// The steps of `intent` the guest shows were taken, and the errors of settling them. The
+/// journal records a step before it is taken, so a park killed between the two leaves a
+/// step that was never taken, and undoing it can fail (an unlock of a process that is
+/// running). A step whose state cannot be read is kept: its undo then reports.
+///
+/// nvidia-persistenced is the exception: a running daemon may be one the park signalled
+/// and that has not exited yet, so it is stopped here and started again by the undo, which
+/// leaves it running either way.
+async fn steps_taken<S: RecoverySteps>(steps: &S, intent: &Done) -> (Done, Vec<String>) {
+    let mut errors = Vec::new();
+    let persistenced_stopped = if intent.persistenced_stopped && steps.persistenced_running() {
+        match steps.stop_persistenced().await {
+            Ok(()) => true,
+            Err(error) => {
+                errors.push(format!("{error:#}"));
+                false
+            }
+        }
+    } else {
+        intent.persistenced_stopped
+    };
     let mut taken = Done {
         // A retake of a GPU that was never released does nothing, and a rescan finds what
         // is on the bus.
         released_by_hook: intent.released_by_hook.clone(),
         removed: intent.removed.clone(),
-        persistenced_stopped: intent.persistenced_stopped && !steps.persistenced_running(),
+        persistenced_stopped,
         ..Done::default()
     };
     for &pid in &intent.locked {
@@ -1074,7 +1090,7 @@ async fn steps_taken<S: RecoverySteps>(steps: &S, intent: &Done) -> Done {
             Some(_) => taken.checkpointed.push(pid),
         }
     }
-    taken
+    (taken, errors)
 }
 
 async fn recover_source<S: RecoverySteps>(
@@ -1108,11 +1124,11 @@ async fn recover_source<S: RecoverySteps>(
             if let Some(hook) = &intent.released_by_hook {
                 steps.wait_for_release(hook).await;
             }
-            let taken = steps_taken(steps, &intent).await;
+            let (taken, mut errors) = steps_taken(steps, &intent).await;
             eprintln!(
                 "[fc-agent] gpu: undoing a park that did not finish: journal {intent:?}, taken {taken:?}"
             );
-            let errors = steps.undo(&taken).await;
+            errors.extend(steps.undo(&taken).await);
             if errors.is_empty() {
                 remove_if_present(&files.journal)
             } else {
@@ -1369,6 +1385,13 @@ mod tests {
         fn persistenced_running(&self) -> bool {
             self.persistenced_running
         }
+        async fn stop_persistenced(&self) -> Result<()> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push("stop persistenced".to_string());
+            Ok(())
+        }
         async fn wait_for_release(&self, hook: &str) {
             self.calls
                 .lock()
@@ -1410,8 +1433,8 @@ mod tests {
     }
 
     /// The journal names each step before it is taken, so the undo of a killed park undoes
-    /// only what the guest shows was taken: a process still running was never locked, one
-    /// only locked was never checkpointed, a running nvidia-persistenced was never stopped.
+    /// only what the guest shows was taken: a process still running was never locked, and
+    /// one only locked was never checkpointed.
     /// RED WITHOUT THE STATE CHECKS: the undo is given the journal as it stands.
     #[tokio::test]
     async fn the_undo_of_a_journal_skips_steps_the_guest_shows_were_not_taken() {
@@ -1429,7 +1452,6 @@ mod tests {
         let guest = FakeGuest {
             // 7 checkpointed, 8 locked, 9 running, 10 gone.
             states: BTreeMap::from([(7, "checkpointed"), (8, "locked"), (9, "running")]),
-            persistenced_running: true,
             ..FakeGuest::default()
         };
         recover_source(&guest, &files, None).await.unwrap();
@@ -1439,10 +1461,30 @@ mod tests {
                 released_by_hook: None,
                 locked: vec![7, 8],
                 checkpointed: vec![7],
-                persistenced_stopped: false,
+                persistenced_stopped: true,
                 removed: vec!["0000:00:05.0".to_string()],
             }]
         );
+    }
+
+    /// A park killed after it signalled nvidia-persistenced and before the daemon exited
+    /// leaves it running for a moment and then gone. The undo stops it and starts it again,
+    /// so it runs afterwards whether or not the park reached its signal.
+    /// RED WITHOUT IT: the running daemon was taken as never stopped, the undo started
+    /// nothing, and the daemon then exited for good.
+    #[tokio::test]
+    async fn a_daemon_the_killed_park_was_stopping_is_started_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = ParkFiles::in_dir(dir.path());
+        let mut journal = Journal::begin(&files.journal).unwrap();
+        journal.note(|j| j.persistenced_stopped = true).unwrap();
+        let guest = FakeGuest {
+            persistenced_running: true,
+            ..FakeGuest::default()
+        };
+        recover_source(&guest, &files, None).await.unwrap();
+        assert_eq!(*guest.calls.lock().unwrap(), ["stop persistenced", "undo"]);
+        assert!(guest.undone.lock().unwrap()[0].persistenced_stopped);
     }
 
     /// An undo of a journal that fails keeps the journal, so the next unpark tries again and
@@ -1511,8 +1553,8 @@ mod tests {
         );
     }
 
-    /// The release is found run directly and as a script under its interpreter, and not in
-    /// `podman exec`'s own command line or under another action.
+    /// The release is found run directly and as a script under its interpreter, whatever
+    /// its command name, and not in `podman exec`'s own command line or under another action.
     #[test]
     fn a_running_release_is_found_by_its_command_line() {
         let proc_root = tempfile::tempdir().unwrap();
@@ -1533,8 +1575,15 @@ mod tests {
             &["podman", "exec", "fcvm-container", hook, "release"],
         );
         process(13, "fcvm-gpu-hook-l", &[hook, "retake"]);
-        process(14, "sh", &["/bin/sh", hook, "release"]);
-        assert_eq!(release_hook_pids(proc_root.path(), hook), [10, 11]);
+        process(14, "python3", &["python3", "-u", hook, "release"]);
+        process(
+            15,
+            "podman",
+            &["/usr/bin/podman", "exec", "c", hook, "release"],
+        );
+        // RED WITH A COMMAND NAME FILTER: 14, a hook run through `#!/usr/bin/env python3`
+        // with an interpreter option, was not found.
+        assert_eq!(release_hook_pids(proc_root.path(), hook), [10, 11, 14]);
     }
 
     /// The park holds the lock for its whole run and an unpark waits for it, so a park whose
