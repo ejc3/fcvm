@@ -143,6 +143,11 @@ pub async fn create_veth_pair(
     Ok((host_mac, guest_mac))
 }
 
+/// How long `prepare_host_veth`'s iptables calls wait for the xtables lock: bridged starts
+/// run them at the same time, and without `-w` iptables-legacy fails a call at once when
+/// another holds the lock.
+const XTABLES_WAIT_SECS: &str = "10";
+
 /// Configures the host side of a veth pair, apart from its address: brings it up, adds
 /// its FORWARD rule and turns on forwarding on it, and returns its index.
 ///
@@ -169,6 +174,7 @@ pub async fn prepare_host_veth(veth_name: &str) -> Result<u32> {
     // Add FORWARD rule to allow outbound traffic from this veth (`forward_rule`)
     let forward_rule = format!("-A FORWARD -i {} -j ACCEPT", veth_name);
     let output = Command::new("iptables")
+        .args(["-w", XTABLES_WAIT_SECS])
         .args(["-t", "filter", "-C", "FORWARD"]) // Include chain name for -C check
         .args(forward_rule.split_whitespace().skip(2)) // Skip "-A FORWARD"
         .output()
@@ -178,6 +184,7 @@ pub async fn prepare_host_veth(veth_name: &str) -> Result<u32> {
     if !output.status.success() {
         // Rule doesn't exist, add it
         let output = Command::new("iptables")
+            .args(["-w", XTABLES_WAIT_SECS])
             .args(["-t", "filter"])
             .args(forward_rule.split_whitespace())
             .output()
@@ -1029,6 +1036,28 @@ pub async fn delete_veth_forward_rule(veth_name: &str) -> Result<()> {
 #[cfg(test)]
 mod parse_tests {
     use super::*;
+
+    /// Bridged starts run `prepare_host_veth` at the same time (it is outside the subnet lock),
+    /// so each of its iptables calls waits for the xtables lock, bounded, instead of failing
+    /// when another start holds it, as iptables-legacy does without `-w` (codex review of #2204).
+    #[test]
+    fn the_forward_rule_waits_for_the_xtables_lock() {
+        let source = include_str!("veth.rs");
+        let start = source
+            .find("pub async fn prepare_host_veth")
+            .expect("prepare_host_veth");
+        let body = &source[start..];
+        let body = &body[..body.find("\n}\n").expect("end of prepare_host_veth")];
+        let calls: Vec<&str> = body.split("Command::new(\"iptables\")").skip(1).collect();
+        assert_eq!(calls.len(), 2, "the check and the append");
+        for call in calls {
+            let call = &call[..call.find(".output()").expect("the call runs")];
+            assert!(
+                call.contains("XTABLES_WAIT"),
+                "an iptables call in prepare_host_veth does not wait for the xtables lock: {call}"
+            );
+        }
+    }
 
     #[test]
     fn rps_mask_names_every_cpu_in_32_bit_words() {

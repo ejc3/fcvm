@@ -59,9 +59,10 @@ fn fib_match(rtnl: &mut rtnl::Rtnl, address: Ipv4Addr) -> Result<Found> {
 }
 
 /// What one lookup says of the address it was asked about: an address of a link (a
-/// `local` entry), or inside the network the kernel made a route for when an address was
-/// added to a link (no gateway, protocol `kernel`), is held by that link. A route through a
-/// gateway, the default route included, holds nothing: a clone's `/32` to its guest is one.
+/// `local` entry), or inside a network routed straight onto a link (no gateway: the route
+/// the kernel made when an address was added, or one added by hand for an address added
+/// with `noprefixroute`), is held by that link. A route through a gateway, the default
+/// route included, holds nothing: a clone's `/32` to its guest is one.
 ///
 /// A VM's /30 must not overlap a network the host is on (#1735): on a VPC host at
 /// 10.20.30.40/24 a clone's 10.20.30.4/30 would take the host's traffic to 10.20.30.4-7,
@@ -71,9 +72,7 @@ fn classify(found: &Found) -> Candidate {
         return Candidate::Free;
     };
     let holds = route.kind == rtnl::RTN_LOCAL
-        || (route.kind == rtnl::RTN_UNICAST
-            && route.protocol == rtnl::RTPROT_KERNEL
-            && route.gateway.is_none());
+        || (route.kind == rtnl::RTN_UNICAST && route.gateway.is_none());
     match (holds, link.starts_with("veth0-")) {
         (false, _) => Candidate::Free,
         (true, true) => Candidate::HeldByAVm,
@@ -1056,6 +1055,30 @@ mod tests {
                 .filter(|(network, len, _, _)| address & mask(*len) == network & mask(*len))
                 .max_by_key(|(_, len, route, _)| (*len, route.kind == rtnl::RTN_LOCAL))
                 .map(|(_, _, route, link)| (route.clone(), link.clone())))
+        }
+    }
+
+    /// A network the host is on overlaps whoever made its route: an address added with
+    /// `noprefixroute` and its network routed by hand (`proto static`, no gateway) is as
+    /// much the host's as the kernel's prefix route (codex review of #2204).
+    #[test]
+    fn a_connected_route_of_any_protocol_is_the_hosts_network() {
+        let mut host = table(&[
+            ("0.0.0.0/0", "via 10.20.30.1", "eth0"),
+            ("10.20.30.0/24", "static", "eth0"),
+            ("10.20.30.40/32", "local", "eth0"),
+            ("10.0.2.8/30", "static", "veth0-abc"),
+        ]);
+        for (candidate, verdict) in [
+            ("10.20.30.121", Candidate::OnAHostNetwork),
+            ("10.0.2.9", Candidate::HeldByAVm),
+            ("10.1.0.1", Candidate::Free),
+        ] {
+            assert_eq!(
+                classify_subnet(&mut host, candidate.parse().unwrap()).unwrap(),
+                verdict,
+                "{candidate}"
+            );
         }
     }
 

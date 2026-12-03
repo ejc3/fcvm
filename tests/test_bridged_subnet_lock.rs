@@ -30,6 +30,7 @@ struct Hold {
 /// A call strace logged the start of and not yet the end, by process.
 enum Pending {
     Lock,
+    Unlock,
     Exec(String),
     Other,
 }
@@ -89,13 +90,11 @@ fn holds_of(log: &str) -> Result<Vec<Hold>> {
                     }
                 }
                 "close" => {
-                    if descriptor_path(args).is_some_and(|p| p.ends_with(LOCK))
-                        && args.trim_end().ends_with(") = 0")
-                        && held
-                    {
-                        held = false;
+                    if descriptor_path(args).is_some_and(|p| p.ends_with(LOCK)) {
+                        Pending::Unlock
+                    } else {
+                        continue;
                     }
-                    continue;
                 }
                 "execve" => Pending::Exec(exec_program(args)),
                 _ => continue,
@@ -117,6 +116,7 @@ fn holds_of(log: &str) -> Result<Vec<Hold>> {
                 held = true;
                 holds.push(Hold::default());
             }
+            (Pending::Unlock, Some("0")) => held = false,
             (Pending::Exec(program), Some("0")) if held => {
                 holds
                     .last_mut()
@@ -156,6 +156,31 @@ fn a_program_run_inside_a_hold_is_found_and_one_outside_is_not() {
                 programs: vec!["/usr/sbin/ip".into()]
             },
             Hold::default(),
+            Hold::default(),
+        ]
+    );
+}
+
+/// A close of the lock that strace splits (another thread of the process was in a call when
+/// it began) ends the hold when it resumes with 0 (codex review of #2204).
+#[test]
+fn a_split_close_of_the_lock_ends_the_hold() {
+    let log = "\
+100 flock(9</run/fcvm-net/bridged-subnet.lock>, LOCK_EX) = 0
+100 close(9</run/fcvm-net/bridged-subnet.lock> <unfinished ...>
+101 execve(\"/usr/sbin/ip\", [\"ip\"], 0xffff /* 5 vars */) = 0
+100 <... close resumed>) = 0
+102 execve(\"/usr/sbin/iptables\", [\"iptables\"], 0xffff /* 5 vars */) = 0
+100 flock(9</run/fcvm-net/bridged-subnet.lock>, LOCK_EX) = 0
+100 close(9</run/fcvm-net/bridged-subnet.lock>) = 0
+";
+    let holds = holds_of(log).unwrap();
+    assert_eq!(
+        holds,
+        vec![
+            Hold {
+                programs: vec!["/usr/sbin/ip".into()]
+            },
             Hold::default(),
         ]
     );
