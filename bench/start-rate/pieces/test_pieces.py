@@ -78,9 +78,9 @@ class ScriptTest(unittest.TestCase):
                 sudo='shift; exec "$@"',  # sudo -n
                 bpftrace='exec python3 -c "import signal, sys, time\n'
                          'out = sys.argv[2]\n'
-                         'def stop(*a):\n open(out, \'w\').write(\'maps\'); sys.exit(0)\n'
+                         'def stop(*a):\n open(out, \'a\').write(\'maps\'); sys.exit(0)\n'
                          'signal.signal(signal.SIGINT, stop)\n'
-                         'open(out, \'w\').write(\'\')\n'
+                         'open(out, \'w\').write(\'tap-bt: probes attached\\n\')\n'
                          'time.sleep(60)" x "$2"',
             )
             ctl, ack = pathlib.Path(root) / "ctl", pathlib.Path(root) / "ack"
@@ -101,9 +101,50 @@ class ScriptTest(unittest.TestCase):
                     self.assertEqual(os.read(fd_a, 16), b"ack\n")
                 proc.send_signal(signal.SIGINT)
                 self.assertEqual(proc.wait(timeout=60), 0)
-                self.assertEqual((pathlib.Path(root) / "t.bt").read_text(), "maps")
+                self.assertEqual((pathlib.Path(root) / "t.bt").read_text(), "tap-bt: probes attached\nmaps")
             finally:
                 if proc.poll() is None:
+                    proc.kill()
+
+    def test_tap_bt_acknowledges_enable_only_once_the_probes_are_attached(self):
+        import select
+        import signal
+        with tempfile.TemporaryDirectory() as root:
+            # bpftrace opens its output file at once and attaches its probes (the BEGIN
+            # marker) a second and a half later.
+            bin_dir = fake_bin(
+                root,
+                sudo='shift; exec "$@"',
+                bpftrace='exec python3 -c "import signal, sys, time\n'
+                         'out = sys.argv[2]\n'
+                         'f = open(out, \'w\')\n'
+                         'signal.signal(signal.SIGINT, lambda *a: sys.exit(0))\n'
+                         'time.sleep(1.5)\n'
+                         'f.write(\'tap-bt: probes attached\\n\'); f.flush()\n'
+                         'time.sleep(60)" x "$2"',
+            )
+            out = pathlib.Path(root) / "t.bt"
+            ctl, ack = pathlib.Path(root) / "ctl", pathlib.Path(root) / "ack"
+            os.mkfifo(ctl)
+            os.mkfifo(ack)
+            fd_c = os.open(ctl, os.O_RDWR)
+            fd_a = os.open(ack, os.O_RDWR)
+            env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+            proc = subprocess.Popen(
+                ["bash", str(HERE / "tap-bt.sh"), "stat", "-D", "-1", "--control", f"fifo:{ctl},{ack}",
+                 "-o", str(pathlib.Path(root) / "t.csv")], env=env,
+                preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+            try:
+                os.write(fd_c, b"enable\n")
+                self.assertTrue(select.select([fd_a], [], [], 60)[0], "no acknowledgement")
+                self.assertEqual(os.read(fd_a, 16), b"ack\n")
+                self.assertIn("probes attached", out.read_text(),
+                              "enable was acknowledged before bpftrace had attached its probes")
+            finally:
+                proc.send_signal(signal.SIGINT)
+                try:
+                    proc.wait(timeout=60)
+                except subprocess.TimeoutExpired:
                     proc.kill()
 
     def test_perftop_publishes_both_reports_or_neither(self):

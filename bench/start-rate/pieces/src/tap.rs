@@ -428,7 +428,7 @@ mod tests {
 
     /// Two windows of one cell: 4 cycles, each call once per cycle, one grace period per
     /// close, and each cycle's carrier-on and carrier-off handled by the link worker.
-    const TIMED: &str = "Attaching 14 probes...\n\n\
+    const TIMED: &str = "Attaching 14 probes...\ntap-bt: probes attached\n\n\
         @calls[1]: 3\n@calls[1074025674]: 4\n@calls[1074025688]: 4\n@calls[1074025680]: 4\n\
         @helper_hold_us[1074025674]: 400\n@helper_hold_us[1074025688]: 8\n\
         @helper_hold_us[1074025680]: 40\n@helper_hold_us[1]: 900\n\

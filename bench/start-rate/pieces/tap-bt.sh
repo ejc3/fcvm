@@ -22,13 +22,21 @@ stop() { kill -INT "$bt" 2> /dev/null; wait "$bt"; exit $?; }
 trap stop INT
 if [ -n "$ctl" ]; then
   exec 3<> "$ctl" 4<> "$ack"
-  # The first answer waits for bpftrace to have opened its output file, which it does as it
-  # starts; an answer before that would put the start of the window ahead of the tracer.
-  for _ in $(seq 1 600); do
-    [ -e "${out%.csv}.bt" ] && break
+  # The first answer waits for bpftrace to have attached its probes: tap.bt's BEGIN writes
+  # the marker once they are, which is after it has compiled the program and opened its
+  # output file. An answer before that would put the start of the window ahead of the tracer.
+  attached=
+  for _ in $(seq 1 1200); do
+    if grep -qs '^tap-bt: probes attached$' "${out%.csv}.bt"; then attached=1; break; fi
     kill -0 "$bt" 2> /dev/null || break
     sleep 0.1
   done
+  if [ -z "$attached" ]; then
+    echo "tap-bt.sh: bpftrace did not attach its probes within 120 s" >&2
+    kill -INT "$bt" 2> /dev/null
+    wait "$bt"
+    exit 1
+  fi
   while read -r _ <&3; do
     kill -0 "$bt" 2> /dev/null || { wait "$bt"; exit 1; }
     echo ack >&4
