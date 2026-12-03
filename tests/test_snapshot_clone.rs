@@ -8755,7 +8755,7 @@ async fn a_cache_hit_without_a_hook_runs_none() -> anyhow::Result<()> {
 ///
 /// A clone reflinks a small disk instead while a snapshot create runs on the store
 /// (`a_clone_reflinks_a_small_disk_while_a_snapshot_create_runs` in src/storage/disk.rs),
-/// into a subvolume created empty, which is inode 256 as well. In a parallel run another
+/// into a plain directory (#2338). In a parallel run another
 /// test's create can be running at any moment, so this test holds a create's mark across
 /// the clone, which makes that window open on every run, and runs the clone with an extent
 /// limit of 0 (`FCVM_REFLINK_MAX_EXTENTS`), which no disk is under.
