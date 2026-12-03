@@ -6722,7 +6722,7 @@ pub async fn create_disk_only_snapshot_core(
             vm_id: &snapshot_config.vm_id,
             snapshot: &snapshot_config.name,
             resume_timeout: std::time::Duration::from_secs(30),
-            freeze_token: Some(&freeze_token),
+            create_token: Some(&freeze_token),
         },
         vm_lock,
     );
@@ -7642,9 +7642,9 @@ async fn read_guest_page_reporting_order(vsock_socket: &Path, vm_id: &str) -> Op
 pub(crate) async fn run_fc_agent_one_shot(
     vsock_socket: &Path,
     vm_id: &str,
-    flag: &str,
+    args: &[&str],
 ) -> Result<()> {
-    run_fc_agent_command(vsock_socket, vm_id, &[flag])
+    run_fc_agent_command(vsock_socket, vm_id, args)
         .await
         .map(|_| ())
 }
@@ -7915,7 +7915,7 @@ pub async fn create_snapshot_core(
                     vm_id: &snapshot_config.vm_id,
                     snapshot: &snapshot_config.name,
                     resume_timeout: std::time::Duration::from_secs(snapshot_timeout_secs),
-                    freeze_token: None,
+                    create_token: None,
                 },
                 vm_lock,
             )?,
@@ -8862,7 +8862,7 @@ pub async fn create_snapshot_ch(
                 vm_id: &snapshot_config.vm_id,
                 snapshot: &snapshot_config.name,
                 resume_timeout: snapshot_timeout,
-                freeze_token: None,
+                create_token: None,
             },
             vm_lock,
         )?),
@@ -12466,10 +12466,17 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         assert_eq!(unsafe { libc::kill(-pgid, libc::SIGKILL) }, 0);
         freeze.wait().unwrap();
         thaw.wait().unwrap();
-        assert_eq!(guest.frozen(), Vec::<String>::new(), "log: {:?}", guest.log());
+        assert_eq!(
+            guest.frozen(),
+            Vec::<String>::new(),
+            "log: {:?}",
+            guest.log()
+        );
         let froze = guest.log().iter().position(|l| l == "froze /").unwrap();
         assert!(
-            guest.log()[..froze].iter().all(|l| !l.starts_with("unfreeze")),
+            guest.log()[..froze]
+                .iter()
+                .all(|l| !l.starts_with("unfreeze")),
             "the thaw unfroze before the freeze landed: {:?}",
             guest.log()
         );

@@ -198,8 +198,9 @@ pub(crate) struct GuardTarget<'a> {
     pub vm_id: &'a str,
     pub snapshot: &'a str,
     pub resume_timeout: Duration,
-    /// A disk-only create's token: its guard's thaw writes the cancel mark it names.
-    pub freeze_token: Option<&'a str>,
+    /// A disk-only or `--gpu-warm` create's token: the guard's thaw writes the freeze cancel
+    /// mark it names, and its `--gpu-unpark` cancels a park of that create not yet begun.
+    pub create_token: Option<&'a str>,
 }
 
 /// The create's handle on its guard. Dropping it without [`SourceGuard::disarm`] closes
@@ -247,8 +248,8 @@ impl SourceGuard {
         if let Some(vsock) = target.vsock_socket {
             command.arg("--vsock-socket").arg(vsock);
         }
-        if let Some(token) = target.freeze_token {
-            command.arg("--freeze-token").arg(token);
+        if let Some(token) = target.create_token {
+            command.arg("--create-token").arg(token);
         }
         command
             // The create's failpoints are the create's: a hold armed for it must not hold
@@ -624,9 +625,11 @@ impl crate::gpu::GpuRecoverySteps for SocketSteps<'_> {
             .vsock_socket
             .as_deref()
             .context("no fc-agent to unpark the GPUs")?;
+        let mut unpark = vec!["--gpu-unpark"];
+        unpark.extend(self.args.create_token.as_deref());
         tokio::time::timeout(
             self.guest_timeout,
-            super::common::run_fc_agent_one_shot(vsock, &self.args.vm_id, "--gpu-unpark"),
+            super::common::run_fc_agent_one_shot(vsock, &self.args.vm_id, &unpark),
         )
         .await
         .map_err(|_| anyhow::anyhow!("no answer within {}s", self.guest_timeout.as_secs_f64()))?
@@ -678,7 +681,7 @@ async fn undo(
     if phase == Phase::Frozen {
         let guest = match &args.vsock_socket {
             Some(vsock) => {
-                thaw_guest(vsock, vm_id, args.freeze_token.as_deref(), guest_timeout).await
+                thaw_guest(vsock, vm_id, args.create_token.as_deref(), guest_timeout).await
             }
             None => "no fc-agent".to_string(),
         };
@@ -877,7 +880,7 @@ mod tests {
             api_socket: api,
             vsock_socket: Some(vsock),
             resume_timeout_secs: 1,
-            freeze_token: Some("tok".to_string()),
+            create_token: Some("tok".to_string()),
         };
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -945,7 +948,7 @@ mod tests {
             api_socket: api,
             vsock_socket: Some(vsock),
             resume_timeout_secs: 1,
-            freeze_token: Some("tok".to_string()),
+            create_token: Some("tok".to_string()),
         };
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -1028,7 +1031,7 @@ mod tests {
             api_socket: api,
             vsock_socket: None,
             resume_timeout_secs: 1,
-            freeze_token: Some("tok".to_string()),
+            create_token: Some("tok".to_string()),
         };
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
