@@ -930,6 +930,7 @@ name = "fleet-core"
 version = "0.1.0"
 dependencies = [
  "fleet-potato",
+ "icu_properties",
  "serde",
  "serde_json",
 ]

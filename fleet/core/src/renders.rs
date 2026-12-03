@@ -401,54 +401,11 @@ pub fn chromium_only(name: &str) -> Option<bool> {
     }
 }
 
-/// Whether `c` changes the direction of the text around it: the embeddings, the overrides
-/// and the isolates. The direction marks (U+200E, U+200F, U+061C) do not: keyboards insert
-/// them in ordinary Hebrew and Arabic text.
-fn direction_control(c: char) -> bool {
-    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
-}
-
-/// Whether `c` draws nothing on its own: a space, a zero-width or other format character,
-/// a filler, the blank braille pattern, a variation selector, a tag. A text needs one
-/// character that is none of these; it may hold these beside it (a word-break hint in
-/// Thai, a joiner or a tag in an emoji).
-fn draws_nothing(c: char) -> bool {
-    c.is_whitespace()
-        || matches!(c,
-            '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}'
-            | '\u{17B4}' | '\u{17B5}' | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}'
-            | '\u{2060}'..='\u{2065}' | '\u{206A}'..='\u{206F}' | '\u{2800}' | '\u{3164}'
-            | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFFB}'
-            | '\u{16FE4}' | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D159}' | '\u{1D173}'..='\u{1D17A}'
-            | '\u{E0000}'..='\u{E0FFF}')
-}
-
-/// An overlay's text as it is kept: trimmed, each run of whitespace one space, 1 to [`MAX_OVERLAY_CHARS`]
-/// characters. Refused: a control character (a tab or a newline is one), a character that
-/// changes the direction of the text around it, and a text that shows nothing. Plain text:
-/// the host escapes it into the page.
+/// An overlay's text as it is kept: trimmed, each run of whitespace one space, 1 to
+/// [`MAX_OVERLAY_CHARS`] characters, under the rule of [`crate::text`]. Plain text: the host
+/// escapes it into the page.
 pub fn normalise_overlay(text: &str) -> Result<String, String> {
-    if text.chars().any(|c| c.is_control()) {
-        return Err("text holds control characters".into());
-    }
-    if text.chars().any(direction_control) {
-        return Err("text holds direction controls".into());
-    }
-    if text.chars().all(draws_nothing) {
-        return Err(if text.trim().is_empty() {
-            "text is empty".into()
-        } else {
-            "text shows nothing".into()
-        });
-    }
-    let t = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let n = t.chars().count();
-    if n > MAX_OVERLAY_CHARS {
-        return Err(format!(
-            "text is {n} characters; the limit is {MAX_OVERLAY_CHARS}"
-        ));
-    }
-    Ok(t)
+    crate::text::normalise(text, MAX_OVERLAY_CHARS)
 }
 
 /// A change a viewer asks of the overlay.
