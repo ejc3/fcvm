@@ -168,9 +168,13 @@ impl LimitSearch {
 
     /// The most renders in flight this side may run (its workers, its engines, its memory).
     /// The sides share every other parameter; this one is each side's own, and a restart
-    /// keeps it. A level above the new most comes down at the next decision.
+    /// keeps it. A level above the new most comes down now, and so do the limit and the
+    /// level a baseline taken again goes back to.
     pub fn set_max_in_flight(&mut self, most: u32) {
         self.params.max_in_flight = most.max(1);
+        let most = self.params.max_in_flight;
+        self.limit = self.limit.map(|l| l.min(most));
+        self.return_to = self.return_to.map(|l| l.min(most));
         if self.level > self.params.max_in_flight {
             self.level = self.params.max_in_flight;
             for v in &mut self.at_level {
@@ -475,6 +479,23 @@ mod tests {
     use super::*;
 
     /// Each side has its own most renders in flight, and starting again keeps it.
+    /// A cap lowered while a baseline is taken again holds: the level the search goes back
+    /// to and the limit it shows come down to the new most (#2148).
+    #[test]
+    fn a_lower_cap_during_a_rebaseline_holds_after_it() {
+        let mut s = LimitSearch::new(params(), 1);
+        s.set_max_in_flight(8);
+        s.step(0, None);
+        s.level = 6;
+        s.limit = Some(6);
+        s.phase = Phase::Holding;
+        s.rebaseline(1_000, None);
+        assert_eq!(s.in_flight(), 1);
+        s.set_max_in_flight(3);
+        assert_eq!(s.limit(), Some(3));
+        assert_eq!(s.return_to, Some(3));
+    }
+
     #[test]
     fn a_sides_own_most_survives_a_restart_and_caps_its_level() {
         let mut pair = Pair::new(SearchParams::default(), 2);
