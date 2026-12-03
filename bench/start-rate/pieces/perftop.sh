@@ -14,15 +14,16 @@ for data in "$root"/*/perf.data; do
   top=$(mktemp "$cell/.perf-top.XXXXXX") || { status=1; continue; }
   comm=$(mktemp "$cell/.perf-comm.XXXXXX") || { rm -f "$top"; status=1; continue; }
   # Self time by command and symbol; the idle loop (swapper's default_idle_call, cpu_do_idle)
-  # is not work. Each report is captured whole before it is filtered, so a perf that failed
+  # is not work. The limit is a sed that reads all its input, so an upstream grep never meets
+  # a closed pipe under pipefail. Each report is captured whole before it is filtered, so a perf that failed
   # is seen as a failure and not as an empty list.
   if report=$(sudo perf report -i "$data" --no-children --sort comm,sym --stdio -g none --percent-limit 0.3 2>/dev/null) \
     && [ -n "$report" ] \
     && grep -v '^#' <<< "$report" | grep -v '^$' | grep -vE 'swapper|cpu_do_idle|default_idle_call|arch_cpu_idle|do_idle' \
-      | head -n "$limit" | awk '{$1=$1; print}' > "$top" \
+      | sed -n "1,${limit}p" | awk '{$1=$1; print}' > "$top" \
     && report=$(sudo perf report -i "$data" --no-children --sort comm --stdio -g none 2>/dev/null) \
     && [ -n "$report" ] \
-    && grep -v '^#' <<< "$report" | grep -v '^$' | head -n 20 > "$comm" \
+    && grep -v '^#' <<< "$report" | grep -v '^$' | sed -n '1,20p' > "$comm" \
     && [ -s "$top" ] && [ -s "$comm" ]; then
     mv -f "$top" "$cell/perf-top.txt" && mv -f "$comm" "$cell/perf-comm.txt"
   else

@@ -686,9 +686,9 @@ impl Perf {
             if said.contains(&b'\n') {
                 let line = String::from_utf8_lossy(&said);
                 anyhow::ensure!(
-                    line.trim() == "ack",
+                    line.trim_matches(|c: char| c.is_whitespace() || c == '\0') == "ack",
                     "the perf collector answered {word} with {:?}",
-                    line.trim()
+                    line.trim_matches(|c: char| c.is_whitespace() || c == '\0')
                 );
                 return Ok(());
             }
@@ -1459,7 +1459,7 @@ mod tests {
         \x20       word, buf = buf.split(b'\\n', 1)\n\
         \x20       print('got', word.decode(), file=sys.stderr, flush=True)\n\
         \x20       if word == b'quit': sys.exit(0)\n\
-        \x20       os.write(w, b'ack\\n')\n";
+        \x20       os.write(w, b'ack\\n\\0')\n";
 
     /// `enable` and `disable` reach the collector and return once it has answered; a
     /// collector that exits instead of answering is an error, not a hang.

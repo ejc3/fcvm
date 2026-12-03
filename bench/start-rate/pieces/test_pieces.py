@@ -70,6 +70,42 @@ class ScriptTest(unittest.TestCase):
             self.assertEqual(calls.read_text().count("run") if calls.exists() else 0, runs,
                              "a done cell is skipped")
 
+    def test_tap_bt_answers_the_control_channel_and_stops_on_sigint(self):
+        import signal
+        with tempfile.TemporaryDirectory() as root:
+            bin_dir = fake_bin(
+                root,
+                sudo='shift; exec "$@"',  # sudo -n
+                bpftrace='exec python3 -c "import signal, sys, time\n'
+                         'out = sys.argv[2]\n'
+                         'def stop(*a):\n open(out, \'w\').write(\'maps\'); sys.exit(0)\n'
+                         'signal.signal(signal.SIGINT, stop)\n'
+                         'open(out, \'w\').write(\'\')\n'
+                         'time.sleep(60)" x "$2"',
+            )
+            ctl, ack = pathlib.Path(root) / "ctl", pathlib.Path(root) / "ack"
+            os.mkfifo(ctl)
+            os.mkfifo(ack)
+            fd_c = os.open(ctl, os.O_RDWR)
+            fd_a = os.open(ack, os.O_RDWR)
+            env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+            proc = subprocess.Popen(
+                ["bash", str(HERE / "tap-bt.sh"), "stat", "-D", "-1", "--control", f"fifo:{ctl},{ack}",
+                 "-o", str(pathlib.Path(root) / "t.csv")], env=env,
+                preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))  # as the driver starts it
+            try:
+                for word in (b"enable\n", b"disable\n"):
+                    os.write(fd_c, word)
+                    import select
+                    self.assertTrue(select.select([fd_a], [], [], 60)[0], "no acknowledgement")
+                    self.assertEqual(os.read(fd_a, 16), b"ack\n")
+                proc.send_signal(signal.SIGINT)
+                self.assertEqual(proc.wait(timeout=60), 0)
+                self.assertEqual((pathlib.Path(root) / "t.bt").read_text(), "maps")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
     def test_perftop_publishes_both_reports_or_neither(self):
         with tempfile.TemporaryDirectory() as root:
             bin_dir = fake_bin(
@@ -81,13 +117,17 @@ class ScriptTest(unittest.TestCase):
             cell = pathlib.Path(root) / "cells" / "a"
             cell.mkdir(parents=True)
             (cell / "perf.data").write_text("x")
+            # A report longer than the limit must not fail on a closed pipe.
+            many = "".join(f"echo '1.00% fcvm [k] {'long' * 200}{i}'; " for i in range(300))
+            (bin_dir / "perf").write_text((bin_dir / "perf").read_text().replace(
+                'echo "10.00% fcvm [k] work"', many + 'echo "10.00% fcvm [k] work"'))
             failed = self.run_script("perftop.sh", [cell.parent], bin_dir, FAKE_COMM_FAILS="1")
             self.assertNotEqual(failed.returncode, 0)
             self.assertFalse((cell / "perf-top.txt").exists(), "a half-published cell would be skipped for ever")
             self.assertFalse((cell / "perf-comm.txt").exists())
             ok = self.run_script("perftop.sh", [cell.parent], bin_dir)
             self.assertEqual(ok.returncode, 0, ok.stderr)
-            self.assertIn("work", (cell / "perf-top.txt").read_text())
+            self.assertEqual(len((cell / "perf-top.txt").read_text().splitlines()), 25)
             self.assertTrue((cell / "perf-comm.txt").read_text().strip())
 
 
