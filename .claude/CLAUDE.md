@@ -3479,7 +3479,8 @@ fcvm runs two microVM backends behind a pluggable `Hypervisor` trait (`src/hyper
   owner, so it would get a disk it cannot write or remove). Every other clone takes the subvolume snapshot, a small
   disk included, and falls back to a reflink only when the snapshot is refused, with one exception: while a snapshot
   create runs on the store, a clone of disks of at most `REFLINK_MAX_EXTENTS` extents reflinks, holding one of the
-  store's 8 reflink slots (`src/storage/creates_in_flight.rs`, #2301). The snapshot ends in a transaction commit, and
+  store's 8 reflink slots (`src/storage/creates_in_flight.rs`, #2301), into a plain directory, since creating an empty
+  subvolume waits on the same commit (#2338). The snapshot ends in a transaction commit, and
   that commit waits out what the create has dirtied: in `potatobench burst` at 8 wakes beside 8 sleeps (7.3.6-fcvm,
   three local NVMe disks in btrfs RAID0) the clone's disk step took 17 to 21 ms at the median and 55 to 62 ms at
   p90 as a subvolume snapshot, 19 and 28 to 30 ms as a reflink, and wakes took p50 140 to 152 ms, p90 233 ms against

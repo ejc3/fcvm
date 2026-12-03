@@ -352,8 +352,9 @@ async fn user_snapshot_from_clone_uses_parent(prefix: &str) -> Result<()> {
     // Step 3: Clone from snapshot
     println!("\nStep 3: Creating clone from snapshot...");
     // A snapshot create is in flight on the store while the clone starts (another test's, in
-    // CI; held here so that every run takes that path): the clone reflinks its disk, and its
-    // disk directory must still be a subvolume, so the second snapshot takes it whole (#2311).
+    // CI; held here so that every run takes that path): the clone reflinks its disk into a
+    // plain directory (#2338), unless every reflink slot is held, and the second snapshot then
+    // reflinks the disks into a disk subvolume of its own (#2311).
     let create_in_flight = fcvm::storage::creates_in_flight::mark_create_in_flight(&snapshot_dir())
         .context("marking a snapshot create in flight")?;
     let (_clone_child, clone_pid) = common::spawn_fcvm_with_logs(
@@ -436,11 +437,15 @@ async fn user_snapshot_from_clone_uses_parent(prefix: &str) -> Result<()> {
             stderr.contains("staged as a subvolume snapshot of the parent"),
             "the diff was not staged from the parent's subvolume:\n{stderr}"
         );
-        // The clone's disk directory is a subvolume snapshot of the first snapshot's disk/,
-        // a test VM's small disk included, and the second snapshot takes it whole.
-        assert!(
+        // A clone whose disk directory is a subvolume (it took the subvolume snapshot) has it
+        // taken whole by the second snapshot; one that reflinked while the create ran has a
+        // plain directory, whose disks the second snapshot reflinks.
+        let clone_disks = fcvm::paths::vm_runtime_dir(&clone_state.vm_id).join("disks");
+        assert_eq!(
             stderr.contains("snapshotted the VM's disk subvolume"),
-            "the clone's disks were not taken as a subvolume snapshot:\n{stderr}"
+            fcvm::storage::disk::is_btrfs_subvolume(&clone_disks),
+            "the second snapshot did not take the clone's disks the way its disk directory {} allows:\n{stderr}",
+            clone_disks.display()
         );
         let snapshot2_dir = snapshot_dir().join(&snapshot2_name);
         assert!(
