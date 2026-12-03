@@ -16,8 +16,6 @@ while [ $# -gt 0 ]; do
   shift
 done
 [ -n "$out" ] || { echo "tap-bt.sh: no -o FILE among the arguments" >&2; exit 2; }
-# Job control, so the background tracer does not start with SIGINT ignored.
-set -m
 sudo -n bpftrace -o "${out%.csv}.bt" "$(dirname "$0")/tap.bt" &
 bt=$!
 stop() { kill -INT "$bt" 2> /dev/null; wait "$bt"; exit $?; }
