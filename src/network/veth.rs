@@ -1079,6 +1079,11 @@ mod parse_tests {
             kind,
             prefix_len,
             protocol,
+            scope: if gateway.is_some() {
+                0
+            } else {
+                super::super::rtnl::RT_SCOPE_LINK
+            },
             gateway: gateway.map(|g| g.parse().unwrap()),
             oif: Some(7),
         }
