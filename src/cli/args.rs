@@ -1896,6 +1896,9 @@ pub struct SnapshotSourceGuardArgs {
     /// running in the VMM, and the resume waits behind it
     #[arg(long)]
     pub resume_timeout_secs: u64,
+    /// A disk-only create's freeze token, which names the cancel mark the guard's thaw writes
+    #[arg(long)]
+    pub freeze_token: Option<String>,
 }
 
 #[derive(Args, Debug)]

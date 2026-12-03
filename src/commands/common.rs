@@ -6542,16 +6542,64 @@ const GUEST_STORAGE_MOUNT: &str = "/var/lib/containers/storage";
 /// lets the storage mount's loop device write again (the rootfs first). A filesystem that
 /// is not frozen is not an error. Run over exec by the create when its freeze or unfreeze
 /// failed, and by its source guard when the create stopped while frozen (#1939).
-pub(crate) fn thaw_guest_filesystems_command() -> Vec<String> {
+///
+/// With a `token` (one per disk-only create), the thaw first writes that create's cancel
+/// mark, so a freeze exec still running in the guest unfreezes for itself when it lands
+/// (see [`freeze_guest_filesystems_command`]).
+pub(crate) fn thaw_guest_filesystems_command(token: Option<&str>) -> Vec<String> {
+    thaw_guest_filesystems_command_in(GUEST_FREEZE_MARK_DIR, token)
+}
+
+/// Where the guest keeps a disk-only create's cancel mark: tmpfs, so writing it needs
+/// nothing from the filesystems the create freezes.
+const GUEST_FREEZE_MARK_DIR: &str = "/run/fcvm";
+
+fn thaw_guest_filesystems_command_in(mark_dir: &str, token: Option<&str>) -> Vec<String> {
+    let mark = match token {
+        // In a subshell: a failed redirection on a special builtin ends a dash script, and
+        // the unfreezes below must run whether or not the mark could be written.
+        Some(token) => format!(
+            "mkdir -p '{mark_dir}' 2>/dev/null; ( : > '{mark_dir}/freeze-cancel.{token}' ) 2>/dev/null; "
+        ),
+        None => String::new(),
+    };
     vec![
         "sh".to_string(),
         "-c".to_string(),
         format!(
-            "fsfreeze --unfreeze / 2>/dev/null; \
+            "{mark}fsfreeze --unfreeze / 2>/dev/null; \
              fsfreeze --unfreeze {m} 2>/dev/null; true",
             m = GUEST_STORAGE_MOUNT
         ),
     ]
+}
+
+/// The disk-only create's freeze, storage mount first and then the rootfs, ordered against
+/// [`thaw_guest_filesystems_command`] of the same `token` without a lock.
+///
+/// The create's guard can thaw while this exec is still running in the guest, because
+/// fc-agent kills the exec only once it sees the connection close. The thaw writes the
+/// token's cancel mark before it unfreezes. This script looks for the mark before it
+/// freezes anything and again after its last freeze, and unfreezes itself if it is there:
+/// a second look that finds no mark means the mark is written after the last freeze, so the
+/// thaw that follows it finds everything frozen.
+pub(crate) fn freeze_guest_filesystems_command(token: &str) -> Vec<String> {
+    freeze_guest_filesystems_command_in(GUEST_FREEZE_MARK_DIR, token)
+}
+
+fn freeze_guest_filesystems_command_in(mark_dir: &str, token: &str) -> Vec<String> {
+    let script = format!(
+        "M='{dir}/freeze-cancel.{token}'; \
+         find '{dir}' -maxdepth 1 -name 'freeze-cancel.*' -mmin +60 -delete 2>/dev/null; \
+         if [ -e \"$M\" ]; then exit 0; fi; \
+         if findmnt -n {m} >/dev/null 2>&1; then fsfreeze --freeze {m} || exit 1; fi; \
+         fsfreeze --freeze / || exit 1; \
+         if [ -e \"$M\" ]; then fsfreeze --unfreeze / 2>/dev/null; \
+         fsfreeze --unfreeze {m} 2>/dev/null; fi; exit 0",
+        dir = mark_dir,
+        m = GUEST_STORAGE_MOUNT,
+    );
+    vec!["sh".to_string(), "-c".to_string(), script]
 }
 
 /// Disk-only capture: quiesce the guest, reflink only the disk (no memory dump,
@@ -6576,6 +6624,9 @@ pub async fn create_disk_only_snapshot_core(
     vm_lock: &std::fs::File,
 ) -> Result<()> {
     use crate::commands::exec::run_exec_in_vm_captured;
+
+    // One token per create: its freeze and the thaw of its guard order themselves by it.
+    let freeze_token = uuid::Uuid::new_v4().simple().to_string();
 
     // memory_path's parent is the snapshot dir (the disk sits one level down, in `disk/`).
     let snapshot_dir = snapshot_config
@@ -6644,6 +6695,7 @@ pub async fn create_disk_only_snapshot_core(
             vm_id: &snapshot_config.vm_id,
             snapshot: &snapshot_config.name,
             resume_timeout: std::time::Duration::from_secs(30),
+            freeze_token: Some(&freeze_token),
         },
         vm_lock,
     );
@@ -6661,12 +6713,7 @@ pub async fn create_disk_only_snapshot_core(
     }
     let captured: Result<()> = async {
         const STORAGE_MOUNT: &str = GUEST_STORAGE_MOUNT;
-        let freeze_script = format!(
-            "if findmnt -n {m} >/dev/null 2>&1; then fsfreeze --freeze {m} || exit 1; fi; \
-         fsfreeze --freeze /",
-            m = STORAGE_MOUNT
-        );
-        let freeze_cmd = vec!["sh".to_string(), "-c".to_string(), freeze_script];
+        let freeze_cmd = freeze_guest_filesystems_command(&freeze_token);
         // An exec-level error (vsock reset after the request was written) can leave the
         // guest frozen with no response — always attempt a best-effort thaw of BOTH
         // mounts before bailing, never leave the source wedged.
@@ -6676,7 +6723,7 @@ pub async fn create_disk_only_snapshot_core(
             {
                 Ok(out) => out,
                 Err(e) => {
-                    let thaw = thaw_guest_filesystems_command();
+                    let thaw = thaw_guest_filesystems_command(Some(&freeze_token));
                     let _ =
                         run_exec_in_vm_captured(vsock_socket, &thaw, false, &snapshot_config.vm_id)
                             .await;
@@ -7841,6 +7888,7 @@ pub async fn create_snapshot_core(
                     vm_id: &snapshot_config.vm_id,
                     snapshot: &snapshot_config.name,
                     resume_timeout: std::time::Duration::from_secs(snapshot_timeout_secs),
+                    freeze_token: None,
                 },
                 vm_lock,
             )?,
@@ -8787,6 +8835,7 @@ pub async fn create_snapshot_ch(
                 vm_id: &snapshot_config.vm_id,
                 snapshot: &snapshot_config.name,
                 resume_timeout: snapshot_timeout,
+                freeze_token: None,
             },
             vm_lock,
         )?),
@@ -12207,6 +12256,163 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
                 "{what} after the save does not skip a LeavePaused source"
             );
         }
+    }
+
+    /// Runs the freeze and thaw scripts of one disk-only create against a fake `fsfreeze`
+    /// that blocks the rootfs freeze until released, so each ordering is driven by events
+    /// and not by timing. The fake records a filesystem as frozen from its freeze until an
+    /// unfreeze finds it frozen.
+    struct FakeFreezeGuest {
+        dir: tempfile::TempDir,
+    }
+
+    impl FakeFreezeGuest {
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            std::fs::create_dir(dir.path().join("run")).unwrap();
+            let fsfreeze = bin.join("fsfreeze");
+            std::fs::write(
+                &fsfreeze,
+                "#!/bin/sh\n\
+                 f=\"$FAKE/frozen.$(echo \"$2\" | tr / _)\"\n\
+                 case \"$1\" in\n\
+                 --freeze) if [ \"$2\" = / ]; then echo in > \"$FAKE/entered\"; read go < \"$FAKE/go\"; fi; : > \"$f\";;\n\
+                 --unfreeze) [ -e \"$f\" ] || exit 1; rm \"$f\";;\n\
+                 esac\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&fsfreeze, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let findmnt = bin.join("findmnt");
+            std::fs::write(&findmnt, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&findmnt, std::fs::Permissions::from_mode(0o755)).unwrap();
+            for fifo in ["entered", "go"] {
+                let status = std::process::Command::new("mkfifo")
+                    .arg(dir.path().join(fifo))
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+            Self { dir }
+        }
+
+        fn mark_dir(&self) -> String {
+            self.dir.path().join("run").to_str().unwrap().to_string()
+        }
+
+        fn run(&self, command: &[String]) -> std::process::Child {
+            let path = format!(
+                "{}:{}",
+                self.dir.path().join("bin").display(),
+                std::env::var("PATH").unwrap()
+            );
+            std::process::Command::new(&command[0])
+                .args(&command[1..])
+                .env("PATH", path)
+                .env("FAKE", self.dir.path())
+                .spawn()
+                .unwrap()
+        }
+
+        fn frozen(&self) -> Vec<String> {
+            let mut frozen: Vec<String> = std::fs::read_dir(self.dir.path())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|name| name.starts_with("frozen."))
+                .collect();
+            frozen.sort();
+            frozen
+        }
+
+        /// Blocks until the freeze script is inside its rootfs freeze.
+        fn wait_until_freezing(&self) {
+            std::fs::read_to_string(self.dir.path().join("entered")).unwrap();
+        }
+
+        /// Lets the rootfs freeze in the fake return.
+        fn release_freeze(&self) {
+            std::fs::write(self.dir.path().join("go"), "go\n").unwrap();
+        }
+    }
+
+    /// A thaw that runs while the freeze exec is still inside its last freeze (the guard
+    /// thaws before fc-agent has seen the hangup and killed the exec) leaves the guest
+    /// unfrozen: the freeze notices the thaw's mark after its last freeze and undoes it.
+    /// RED WITHOUT THE MARK: the freeze lands after the thaw and `frozen._` stays.
+    #[test]
+    fn a_thaw_that_runs_during_the_freeze_leaves_the_guest_thawed() {
+        let guest = FakeFreezeGuest::new();
+        let dir = guest.mark_dir();
+        let mut freeze = guest.run(&freeze_guest_filesystems_command_in(&dir, "tok"));
+        guest.wait_until_freezing();
+        let thaw = guest
+            .run(&thaw_guest_filesystems_command_in(&dir, Some("tok")))
+            .wait()
+            .unwrap();
+        assert!(thaw.success());
+        assert!(guest.frozen().is_empty(), "nothing is frozen yet");
+        guest.release_freeze();
+        assert!(freeze.wait().unwrap().success());
+        assert_eq!(guest.frozen(), Vec::<String>::new());
+    }
+
+    /// A thaw that runs before the freeze exec has started at all cancels it: nothing is
+    /// ever frozen. A thaw that runs after a completed freeze unfreezes it. A thaw of
+    /// another create's token does not cancel this create's freeze.
+    #[test]
+    fn the_freeze_and_thaw_of_one_create_order_every_way_and_only_for_that_create() {
+        let guest = FakeFreezeGuest::new();
+        let dir = guest.mark_dir();
+        // Thaw first.
+        assert!(guest
+            .run(&thaw_guest_filesystems_command_in(&dir, Some("a")))
+            .wait()
+            .unwrap()
+            .success());
+        assert!(guest
+            .run(&freeze_guest_filesystems_command_in(&dir, "a"))
+            .wait()
+            .unwrap()
+            .success());
+        assert_eq!(guest.frozen(), Vec::<String>::new());
+        // Freeze completes, then thaw.
+        let mut freeze = guest.run(&freeze_guest_filesystems_command_in(&dir, "b"));
+        guest.wait_until_freezing();
+        guest.release_freeze();
+        assert!(freeze.wait().unwrap().success());
+        assert_eq!(guest.frozen(), ["frozen._"]);
+        assert!(guest
+            .run(&thaw_guest_filesystems_command_in(&dir, Some("b")))
+            .wait()
+            .unwrap()
+            .success());
+        assert_eq!(guest.frozen(), Vec::<String>::new());
+        // Another create's mark cancels nothing here.
+        assert!(guest
+            .run(&thaw_guest_filesystems_command_in(&dir, Some("other")))
+            .wait()
+            .unwrap()
+            .success());
+        let mut freeze = guest.run(&freeze_guest_filesystems_command_in(&dir, "c"));
+        guest.wait_until_freezing();
+        guest.release_freeze();
+        assert!(freeze.wait().unwrap().success());
+        assert_eq!(guest.frozen(), ["frozen._"]);
+    }
+
+    /// A thaw whose mark cannot be written still unfreezes: dash ends a script when a
+    /// redirection on a special builtin such as `:` fails.
+    #[test]
+    fn a_thaw_whose_mark_cannot_be_written_still_unfreezes() {
+        let guest = FakeFreezeGuest::new();
+        std::fs::write(guest.dir.path().join("frozen._"), "").unwrap();
+        let command = thaw_guest_filesystems_command_in("/proc/no-such-dir/fcvm", Some("t"));
+        let status = guest.run(&command).wait().unwrap();
+        assert!(status.success());
+        assert_eq!(guest.frozen(), Vec::<String>::new());
     }
 
     /// Fail unless each of `steps` appears in `body`, in that order.
