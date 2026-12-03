@@ -954,8 +954,9 @@ trait RecoverySteps {
     fn persistenced_running(&self) -> bool;
     /// Stop nvidia-persistenced and wait for it to exit.
     async fn stop_persistenced(&self) -> Result<()>;
-    /// Wait until no `hook release` started by a park is still running in the container.
-    async fn wait_for_release(&self, hook: &str);
+    /// Wait until no `hook release` started by a park is still running in the container;
+    /// an error when one still runs at the hook's timeout.
+    async fn wait_for_release(&self, hook: &str) -> Result<()>;
     /// Undo `done`, returning the errors.
     async fn undo(&self, done: &Done) -> Vec<String>;
     /// Unpark a finished park.
@@ -985,19 +986,15 @@ impl RecoverySteps for Guest {
         stop_persistenced().await
     }
 
-    async fn wait_for_release(&self, hook: &str) {
+    async fn wait_for_release(&self, hook: &str) -> Result<()> {
         let deadline = Instant::now() + GPU_HOOK_TIMEOUT;
         loop {
             let running = release_hook_pids(Path::new("/proc"), hook);
             if running.is_empty() {
-                return;
+                return Ok(());
             }
             if Instant::now() >= deadline {
-                eprintln!(
-                    "[fc-agent] gpu: WARNING {hook} release (pids {running:?}) still runs after \
-                     {GPU_HOOK_TIMEOUT:?}; retaking anyway"
-                );
-                return;
+                bail!("{hook} release (pids {running:?}) still runs after {GPU_HOOK_TIMEOUT:?}");
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -1124,7 +1121,15 @@ async fn recover_source<S: RecoverySteps>(
         }
         Recovery::Interrupted(intent) => {
             if let Some(hook) = &intent.released_by_hook {
-                steps.wait_for_release(hook).await;
+                // A retake while the release still runs could be followed by the release
+                // giving the GPU up again, so nothing is undone and the journal is kept.
+                steps.wait_for_release(hook).await.with_context(|| {
+                    format!(
+                        "undoing an unfinished park: nothing undone, and {} is kept for the \
+                         next --gpu-unpark",
+                        files.journal.display()
+                    )
+                })?;
             }
             let (taken, mut errors) = steps_taken(steps, &intent).await;
             eprintln!(
@@ -1377,6 +1382,8 @@ mod tests {
         persistenced_running: std::sync::atomic::AtomicBool,
         /// The daemon exits on its own as the stop starts, which then fails.
         persistenced_exits_before_the_stop: bool,
+        /// The release a killed park started never exits.
+        release_never_ends: bool,
         undo_errors: std::sync::Mutex<Vec<Vec<String>>>,
         calls: std::sync::Mutex<Vec<String>>,
         undone: std::sync::Mutex<Vec<Done>>,
@@ -1402,11 +1409,15 @@ mod tests {
             }
             Ok(())
         }
-        async fn wait_for_release(&self, hook: &str) {
+        async fn wait_for_release(&self, hook: &str) -> Result<()> {
             self.calls
                 .lock()
                 .unwrap()
                 .push(format!("wait for {hook} release"));
+            if self.release_never_ends {
+                bail!("{hook} release still runs");
+            }
+            Ok(())
         }
         async fn undo(&self, done: &Done) -> Vec<String> {
             self.calls.lock().unwrap().push("undo".to_string());
@@ -1572,6 +1583,27 @@ mod tests {
             *guest.calls.lock().unwrap(),
             ["wait for /gpu-hook release", "undo"]
         );
+    }
+
+    /// A release that still runs at the hook's timeout fails the unpark with nothing undone
+    /// and the journal kept, so a later unpark tries again.
+    /// RED WITHOUT IT: the undo ran with the release still running and removed the journal.
+    #[tokio::test]
+    async fn a_release_that_does_not_end_keeps_the_journal_and_undoes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = ParkFiles::in_dir(dir.path());
+        let mut journal = Journal::begin(&files.journal).unwrap();
+        journal
+            .note(|j| j.released_by_hook = Some("/gpu-hook".to_string()))
+            .unwrap();
+        let guest = FakeGuest {
+            release_never_ends: true,
+            ..FakeGuest::default()
+        };
+        let error = recover_source(&guest, &files, None).await.unwrap_err();
+        assert!(format!("{error:#}").contains("is kept"), "{error:#}");
+        assert_eq!(*guest.calls.lock().unwrap(), ["wait for /gpu-hook release"]);
+        assert!(files.journal.exists());
     }
 
     /// The release is found run directly and as a script under its interpreter, whatever

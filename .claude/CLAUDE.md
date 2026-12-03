@@ -484,7 +484,8 @@ in the image:
   `/run/fcvm-gpu/parking.json` and holds `/run/fcvm-gpu/park.lock`. `--gpu-unpark` waits for
   that lock, then unparks from the record if there is one, else undoes the journal, else
   refuses as before. A journal names steps the park meant to take, so the undo first waits
-  for a release hook the killed park started (found by its command line), then skips each
+  for a release hook the killed park started (found by its command line; one still running
+  at the hook's timeout fails the unpark with nothing undone), then skips each
   step the guest shows was not taken (a process not locked or not checkpointed), stops a
   nvidia-persistenced the park may have signalled before the undo starts it again, and an
   undo that fails keeps the journal for the next unpark (#2330). Park and unpark carry the
