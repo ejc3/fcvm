@@ -3357,6 +3357,12 @@ case "$step" in
     echo '  503  Service Unavailable [IP: 192.0.2.1 80]'
     echo 'E: Failed to fetch http://us-east-2.ec2.archive.ubuntu.com/ubuntu/pool/universe/m/musl/musl-tools_1.2.4-2_amd64.deb  503  Service Unavailable [IP: 192.0.2.1 80]'
     exit 100 ;;
+  warned)
+    echo 'Err:2 http://archive.ubuntu.com/ubuntu noble InRelease'
+    echo '  503  Service Unavailable [IP: 192.0.2.1 80]'
+    echo 'W: Failed to fetch http://archive.ubuntu.com/ubuntu/dists/noble/InRelease  503  Service Unavailable [IP: 192.0.2.1 80]'
+    echo 'W: Some index files failed to download. They have been ignored, or old ones used instead.'
+    exit 0 ;;
   *) exit 0 ;;
 esac
 "#,
@@ -3461,6 +3467,16 @@ esac
         )),
         "{calls:?}"
     );
+    // The primary archive's package lists are its own: an update against it must not remove
+    // the regional mirror's lists from the system directory, and a system update must not
+    // remove its lists (Codex CLI review of #2354).
+    assert!(
+        calls[3..]
+            .iter()
+            .all(|c| c.contains(&format!("Dir::State::lists={}/lists", fallback.display()))),
+        "{calls:?}"
+    );
+    assert!(fallback.join("lists/partial").is_dir());
     let copied = std::fs::read_to_string(fallback.join("sources.list.d/ubuntu.sources")).unwrap();
     assert!(
         copied.contains("URIs: http://archive.ubuntu.com/ubuntu/")
@@ -3479,6 +3495,41 @@ esac
     assert_eq!(code, 0, "{calls:?} {err}");
     assert_eq!(calls.len(), 1, "{calls:?}");
     assert!(on_primary(&calls[0]), "{calls:?}");
+
+    // apt-get update exits 0 when an index fetch was refused, with W: lines. Such an update
+    // of the primary archive is retried, not recorded as done, so the install does not run
+    // on lists that update did not fetch (Codex CLI review of #2354).
+    fresh_job();
+    let (code, calls, err) = run(
+        &["refused", "refused", "refused", "warned", "ok", "ok"],
+        &etc,
+        &install,
+    );
+    assert_eq!(code, 0, "{calls:?} {err}");
+    assert_eq!(
+        calls.len(),
+        6,
+        "an update that warned of a 5xx is tried again before the install: {calls:?}"
+    );
+    assert!(
+        calls[3].ends_with(" update") && calls[4].ends_with(" update"),
+        "{calls:?}"
+    );
+    assert!(calls[5].ends_with(" install -y musl-tools"), "{calls:?}");
+
+    // An update of the primary archive that warns on every try leaves the install unrun and
+    // fails.
+    fresh_job();
+    let mut plan = vec!["refused"; 3];
+    plan.extend(["warned"; 10]);
+    let (code, calls, err) = run(&plan, &etc, &install);
+    assert_ne!(code, 0, "the install never ran: {calls:?} {err}");
+    assert_eq!(calls.len(), 6, "{calls:?}");
+    assert!(
+        calls[3..].iter().all(|c| c.ends_with(" update")),
+        "{calls:?}"
+    );
+    assert!(!fallback.join("updated").exists());
 
     // `update` refused everywhere: the primary archive gets its own bounded tries, then the
     // status is apt-get's.

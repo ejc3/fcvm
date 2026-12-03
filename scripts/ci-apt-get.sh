@@ -30,9 +30,15 @@
 # changed. The copy is kept in $RUNNER_TEMP, so every later call in the same job uses the
 # primary archive too: its package lists are the ones that copy's update fetched.
 #
+# apt-get update exits 0 when an index fetch was refused, with W: lines, so an update that
+# reports a 5xx counts as refused too. The primary archive's package lists are kept in the
+# copy's own directory (Dir::State::lists), so its update neither removes the regional
+# mirror's lists from /var/lib/apt/lists nor loses its own to a later system update.
+#
 # Any other failure, a lock still held at the deadline, a refusal with no regional mirror to
 # replace, or a refusal from the primary archive after its tries returns apt-get's own exit
-# status.
+# status (100 when the primary archive's update never succeeded and the command never ran; an
+# update of the caller's own that warned on every try keeps its 0, as before).
 #
 # Usage: scripts/ci-apt-get.sh <apt-get arguments>
 # APT_GET, SUDO, APT_ETC, APT_LOCK_RETRY_S and APT_FETCH_RETRY_S exist for
@@ -88,7 +94,8 @@ refused() {
 
 use_primary_archive() {
   mirror_opts=(-o "Dir::Etc::sourcelist=$fallback/sources.list"
-               -o "Dir::Etc::sourceparts=$fallback/sources.list.d")
+               -o "Dir::Etc::sourceparts=$fallback/sources.list.d"
+               -o "Dir::State::lists=$fallback/lists")
 }
 
 # Copy the runner's sources with the regional EC2 mirror replaced by the primary archive.
@@ -96,7 +103,7 @@ use_primary_archive() {
 make_primary_archive_sources() {
   local tmp f
   tmp=$(mktemp -d "$fallback.XXXXXX") || return 1
-  mkdir "$tmp/sources.list.d"
+  mkdir -p "$tmp/sources.list.d" "$tmp/lists/partial"
   : > "$tmp/sources.list"
   [ ! -f "$apt_etc/sources.list" ] || cp "$apt_etc/sources.list" "$tmp/sources.list"
   for f in "$apt_etc"/sources.list.d/*.list "$apt_etc"/sources.list.d/*.sources; do
@@ -122,19 +129,31 @@ if [ -d "$fallback" ]; then
   [ -e "$fallback/updated" ] || need_update=1
 fi
 
+# apt-get update exits 0 when an index fetch was refused, printing W: lines, so an update is
+# done only when it exited 0 and reported no 5xx.
+updated_ok() {
+  [ "$1" -eq 0 ] && ! refused
+}
+
 tries=0
 while :; do
   rc=0
   if [ -n "$need_update" ] && [ -z "$is_update" ]; then
     run_apt update || rc=$?
-    [ "$rc" -ne 0 ] || { touch "$fallback/updated"; need_update=; }
+    if updated_ok "$rc"; then
+      touch "$fallback/updated"
+      need_update=
+    elif [ "$rc" -eq 0 ]; then
+      rc=100  # the command has not run: a refused update here can never end in success
+    fi
   fi
   if [ "$rc" -eq 0 ]; then
     run_apt "$@" || rc=$?
-    if [ "$rc" -eq 0 ]; then
-      [ -z "$is_update" ] || [ ${#mirror_opts[@]} -eq 0 ] || touch "$fallback/updated"
+    if [ -n "$is_update" ] && updated_ok "$rc"; then
+      [ ${#mirror_opts[@]} -eq 0 ] || touch "$fallback/updated"
       exit 0
     fi
+    [ -n "$is_update" ] || [ "$rc" -ne 0 ] || exit 0
   fi
   refused || exit "$rc"
   tries=$((tries + 1))
