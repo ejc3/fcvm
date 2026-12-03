@@ -2472,8 +2472,10 @@ Nothing the module starts is trusted to end itself. Before anything else it star
 (`fcvm fleet renders-reap`) that holds the read end of a pipe. When the module is gone, however
 it went, the reaper kills the three cgroups, waits until they are empty, removes them, runs
 fcvm's own sweeps for what killed clones leave (owner records, state files), removes the
-sockets of the snapshot's memory servers that are gone and the run directory, and writes what
-it found to `teardown.json`. The same sweep runs when a module starts. The module ends every
+sockets of the snapshot's memory servers that are gone (a zombie counts as gone) and the run
+directory, and writes what it found to `teardown.json`. A sweep is clean only when it left no
+cgroup, owner resource, socket (`sockets_left`) or run directory and the stale-state sweep ran
+(`state_unswept` is false). The same sweep runs when a module starts. The module ends every
 engine start that is under way before it lets the reaper go, and the reaper writes
 `cgroup.kill` again for as long as a cgroup is populated.
 

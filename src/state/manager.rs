@@ -1857,8 +1857,9 @@ impl StateManager {
     /// Remove the state files of processes that no longer exist, now. For a caller that
     /// has just killed a set of VMs and must leave nothing of them behind.
     /// Takes the sweep's turn, waiting up to 30 s for a launch's own sweep to finish, so two
-    /// sweeps never scan at once, and stamps it as any sweep is.
-    pub async fn sweep_stale(&self) {
+    /// sweeps never scan at once, and stamps it as any sweep is. Returns whether the sweep
+    /// ran: false when the lock could not be opened or the turn did not come in 30 s.
+    pub async fn sweep_stale(&self) -> bool {
         let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
         let _turn = loop {
             match self.with_sweep_place(crate::sweep::turn_now) {
@@ -1866,10 +1867,18 @@ impl StateManager {
                 Ok(None) if std::time::Instant::now() < until => {
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 }
-                Ok(None) | Err(_) => return,
+                Ok(None) => {
+                    tracing::warn!(state_dir = %self.dir().display(), "stale-state sweep: another sweep held the turn for 30 s");
+                    return false;
+                }
+                Err(error) => {
+                    tracing::warn!(state_dir = %self.dir().display(), error = %format!("{error:#}"), "stale-state sweep: cannot take the turn");
+                    return false;
+                }
             }
         };
         self.cleanup_stale_state().await;
+        true
     }
 
     /// Clean up stale state files from processes that no longer exist.

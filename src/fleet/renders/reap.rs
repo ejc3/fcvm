@@ -10,8 +10,8 @@
 //! | every process (replays, the memory server, clones, engines, workers) | `cgroup.kill` on the module's cgroups, then a wait until they are empty |
 //! | the cgroups | rmdir, children first |
 //! | a killed clone's runtime directory | fcvm's owner records (`reclaim::reclaim_abandoned`) |
-//! | a killed clone's and a killed memory server's state file | fcvm's stale-state sweep |
-//! | a killed memory server's socket | by name: the snapshot's sockets whose process is gone |
+//! | a killed clone's and a killed memory server's state file | fcvm's stale-state sweep; one that could not run is reported (`state_unswept`) |
+//! | a killed memory server's socket | by name: the snapshot's sockets whose process is gone or a zombie; the ones left are counted (`sockets_left`) |
 //! | the run directory (certificates, logs, injected files) | `remove_dir_all`, when the path was claimed (`RunLock::claim`) |
 //!
 //! Listening ports, network namespaces and 2 MiB page reservations go with the processes.
@@ -44,8 +44,16 @@ pub struct Reaped {
     pub resources: usize,
     /// Owner resources that could not be undone yet.
     pub resources_left: usize,
-    /// Memory server sockets of the snapshot whose process was gone.
+    /// Memory server sockets of the snapshot removed because their process was gone.
     pub sockets: usize,
+    /// Memory server sockets of the snapshot still there after the sweep: their process is
+    /// alive, or the removal failed.
+    #[serde(default)]
+    pub sockets_left: usize,
+    /// The stale-state sweep did not run (its lock could not be opened, or another sweep
+    /// held it for 30 s), so state files of killed clones may be left.
+    #[serde(default)]
+    pub state_unswept: bool,
     /// Whether the run directory is still there.
     pub run_dir_left: bool,
 }
@@ -53,7 +61,11 @@ pub struct Reaped {
 impl Reaped {
     /// Nothing of the module is left.
     pub fn clean(&self) -> bool {
-        self.cgroups_left.is_empty() && self.resources_left == 0 && !self.run_dir_left
+        self.cgroups_left.is_empty()
+            && self.resources_left == 0
+            && self.sockets_left == 0
+            && !self.state_unswept
+            && !self.run_dir_left
     }
 }
 
@@ -78,22 +90,39 @@ fn socket_owner(name: &str, tag: &str) -> Option<(u32, u64)> {
     Some((pid.parse().ok()?, start.parse().ok()?))
 }
 
-/// Remove the snapshot's memory server sockets in `dir` whose process is gone.
-fn remove_dead_sockets(dir: &Path, tag: &str, alive: &dyn Fn(u32, u64) -> bool) -> usize {
+/// What a socket sweep removed and what it left.
+#[derive(Debug, Default, PartialEq)]
+struct Sockets {
+    removed: usize,
+    left: usize,
+}
+
+/// Whether the memory server a socket names is running: the process at `pid` has the
+/// recorded start time and has not exited. A zombie (exited, not yet waited for) is gone;
+/// a /proc read that fails for another reason counts as alive, so its socket is kept.
+fn memory_server_alive(pid: u32, start: u64) -> bool {
+    crate::state::manager::process_is_live(pid, Some(start))
+}
+
+/// Remove the snapshot's memory server sockets in `dir` whose process is gone; count the
+/// ones left.
+fn remove_dead_sockets(dir: &Path, tag: &str, alive: &dyn Fn(u32, u64) -> bool) -> Sockets {
+    let mut out = Sockets::default();
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
+        return out;
     };
-    let mut removed = 0;
     for e in entries.flatten() {
         let name = e.file_name();
         let Some((pid, start)) = socket_owner(&name.to_string_lossy(), tag) else {
             continue;
         };
         if !alive(pid, start) && std::fs::remove_file(e.path()).is_ok() {
-            removed += 1;
+            out.removed += 1;
+        } else {
+            out.left += 1;
         }
     }
-    removed
+    out
 }
 
 /// Remove everything a module with this target made. Idempotent.
@@ -124,14 +153,16 @@ pub async fn sweep(target: &Target) -> Reaped {
     out.owners = reclaimed.owners;
     out.resources = reclaimed.resources;
     out.resources_left = reclaimed.remaining;
-    crate::state::StateManager::new(crate::paths::state_dir())
+    out.state_unswept = !crate::state::StateManager::new(crate::paths::state_dir())
         .sweep_stale()
         .await;
-    out.sockets = remove_dead_sockets(
+    let sockets = remove_dead_sockets(
         &crate::paths::data_dir(),
         &target.snapshot_tag,
-        &|pid, start| crate::utils::process_start_time(pid) == Some(start),
+        &memory_server_alive,
     );
+    out.sockets = sockets.removed;
+    out.sockets_left = sockets.left;
 
     out.run_dir_left = remove_run_dir(&target.run_dir);
     out
@@ -420,6 +451,51 @@ mod tests {
         assert_eq!(socket_owner("gold-42-1000.sock", "gold"), None);
     }
 
+    /// A socket the sweep keeps (its owner is alive) is counted as left, and a sweep that
+    /// left one is not clean (#2148).
+    #[test]
+    fn a_socket_the_sweep_keeps_is_counted_and_makes_the_sweep_unclean() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["uffd-gold-42-1000.sock", "uffd-gold-43-2000.sock"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        let swept = remove_dead_sockets(dir.path(), "gold", &|pid, _| pid == 43);
+        assert_eq!(
+            swept,
+            Sockets {
+                removed: 1,
+                left: 1
+            }
+        );
+        assert!(!Reaped {
+            sockets_left: 1,
+            ..Default::default()
+        }
+        .clean());
+    }
+
+    /// A memory server that has exited and not been reaped by its parent is not alive: its
+    /// socket goes (#2148).
+    #[test]
+    fn a_zombie_memory_server_is_not_alive() {
+        let child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        let start = crate::utils::process_start_time(pid).unwrap();
+        // Wait for the exit and leave the child a zombie.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: waitid writes only into `info`.
+        let rc =
+            unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) };
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+        assert!(!memory_server_alive(pid, start));
+        let mut child = child;
+        child.wait().unwrap();
+        assert!(memory_server_alive(
+            std::process::id(),
+            crate::utils::process_start_time(std::process::id()).unwrap()
+        ));
+    }
+
     #[test]
     fn only_the_snapshots_sockets_of_dead_processes_are_removed() {
         let dir = tempfile::tempdir().unwrap();
@@ -431,8 +507,8 @@ mod tests {
         ] {
             std::fs::write(dir.path().join(name), "").unwrap();
         }
-        let removed = remove_dead_sockets(dir.path(), "gold", &|pid, _| pid == 43);
-        assert_eq!(removed, 1);
+        let swept = remove_dead_sockets(dir.path(), "gold", &|pid, _| pid == 43);
+        assert_eq!(swept.removed, 1);
         let mut left: Vec<String> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -626,6 +702,10 @@ mod tests {
             },
             Reaped {
                 run_dir_left: true,
+                ..Default::default()
+            },
+            Reaped {
+                state_unswept: true,
                 ..Default::default()
             },
         ] {
