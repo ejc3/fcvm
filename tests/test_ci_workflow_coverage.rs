@@ -3218,13 +3218,14 @@ fn self_hosted_apt_calls_wait_for_apt_locks() {
     );
 }
 
-/// `scripts/ci-apt-get.sh` retries a held apt lock until its deadline, and nothing else.
+/// `scripts/ci-apt-get.sh` retries a held apt lock until its deadline, and not a failure that
+/// is neither a held lock nor a mirror's 5xx refusal (that one has its own test below).
 ///
 /// Driven with a fake apt-get that records its arguments and plays one outcome per call:
 /// `lock` prints apt's held-lock error, `other` prints a different error (both exit 100),
 /// and anything else exits 0.
 #[test]
-fn ci_apt_get_retries_a_held_lock_and_nothing_else() {
+fn ci_apt_get_retries_a_held_lock_and_not_other_failures() {
     use std::os::unix::fs::PermissionsExt;
 
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-apt-get.sh");
@@ -3255,6 +3256,7 @@ esac
             .arg("update")
             .env("APT_GET", &fake)
             .env("SUDO", "")
+            .env("RUNNER_TEMP", &dir)
             .env("APT_LOCK_RETRY_S", "0")
             .env("APT_LOCK_WAIT", wait_s)
             .output()
@@ -3304,6 +3306,7 @@ esac
         .arg("update")
         .env("APT_GET", &fake)
         .env("SUDO", "")
+        .env("RUNNER_TEMP", &dir)
         .env("APT_LOCK_RETRY_S", "2")
         .env("APT_LOCK_WAIT", "1")
         .output()
@@ -3323,6 +3326,236 @@ esac
         1,
         "no apt-get attempt may start after the sleep crossed the deadline: {calls:?}"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `scripts/ci-apt-get.sh` retries a fetch the mirror refused with a 5xx status, and after
+/// its bounded tries moves the rest of the job to the primary Ubuntu archive without changing
+/// the runner's sources (#2184: the regional EC2 mirror answered 503 for hours at a time).
+///
+/// The fake apt-get records its arguments and plays one outcome per call: `refused` prints
+/// apt's 503 lines and exits 100, anything else exits 0.
+#[test]
+fn ci_apt_get_moves_to_the_primary_archive_when_the_regional_mirror_refuses() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-apt-get.sh");
+    let dir = std::env::temp_dir().join(format!("fcvm-ci-apt-get-5xx-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let fake = dir.join("apt-get");
+    std::fs::write(
+        &fake,
+        r#"#!/bin/bash
+d=$(dirname "$0")
+echo "$*" >> "$d/calls"
+step=$(sed -n "$(wc -l < "$d/calls")p" "$d/plan")
+case "$step" in
+  refused)
+    echo 'Err:1 http://us-east-2.ec2.archive.ubuntu.com/ubuntu noble/universe amd64 musl-tools amd64 1.2.4-2'
+    echo '  503  Service Unavailable [IP: 192.0.2.1 80]'
+    echo 'E: Failed to fetch http://us-east-2.ec2.archive.ubuntu.com/ubuntu/pool/universe/m/musl/musl-tools_1.2.4-2_amd64.deb  503  Service Unavailable [IP: 192.0.2.1 80]'
+    exit 100 ;;
+  warned)
+    echo 'Err:2 http://archive.ubuntu.com/ubuntu noble InRelease'
+    echo '  503  Service Unavailable [IP: 192.0.2.1 80]'
+    echo 'W: Failed to fetch http://archive.ubuntu.com/ubuntu/dists/noble/InRelease  503  Service Unavailable [IP: 192.0.2.1 80]'
+    echo 'W: Some index files failed to download. They have been ignored, or old ones used instead.'
+    exit 0 ;;
+  *) exit 0 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // The runner's sources as an EC2 amd64 Ubuntu 24.04 image has them.
+    let regional = "Types: deb\nURIs: http://us-east-2.ec2.archive.ubuntu.com/ubuntu/\n\
+                    Suites: noble noble-updates\nComponents: main universe\n\n\
+                    Types: deb\nURIs: http://security.ubuntu.com/ubuntu/\nSuites: noble-security\n";
+    let etc = dir.join("etc-apt");
+    std::fs::create_dir_all(etc.join("sources.list.d")).unwrap();
+    std::fs::write(etc.join("sources.list"), "# moved to sources.list.d\n").unwrap();
+    std::fs::write(etc.join("sources.list.d/ubuntu.sources"), regional).unwrap();
+    let primary_etc = dir.join("etc-apt-primary");
+    std::fs::create_dir_all(primary_etc.join("sources.list.d")).unwrap();
+    std::fs::write(
+        primary_etc.join("sources.list.d/ubuntu.sources"),
+        regional.replace("us-east-2.ec2.archive.", "archive."),
+    )
+    .unwrap();
+
+    let job = dir.join("runner-temp");
+    let fallback = job.join("ci-apt-get-primary-archive");
+    let run = |plan: &[&str], etc: &std::path::Path, args: &[&str]| -> (i32, Vec<String>, String) {
+        let _ = std::fs::remove_file(dir.join("calls"));
+        std::fs::write(dir.join("plan"), plan.join("\n") + "\n").unwrap();
+        let out = std::process::Command::new("bash")
+            .arg(&script)
+            .args(args)
+            .env("APT_GET", &fake)
+            .env("SUDO", "")
+            .env("APT_ETC", etc)
+            .env("RUNNER_TEMP", &job)
+            .env("APT_LOCK_RETRY_S", "0")
+            .env("APT_FETCH_RETRY_S", "0")
+            .output()
+            .expect("bash must be runnable");
+        let calls = std::fs::read_to_string(dir.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        (
+            out.status.code().unwrap_or(-1),
+            calls,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let fresh_job = || {
+        let _ = std::fs::remove_dir_all(&job);
+        std::fs::create_dir_all(&job).unwrap();
+    };
+    let on_primary =
+        |c: &String| c.contains("Dir::Etc::sourcelist=") && c.contains("Dir::Etc::sourceparts=");
+    let install = ["install", "-y", "musl-tools"];
+
+    // A refusal that clears within the tries stays on the regional mirror.
+    fresh_job();
+    let (code, calls, err) = run(&["refused", "ok"], &etc, &install);
+    assert_eq!(
+        code, 0,
+        "a refusal followed by a fetch must end in success: {calls:?} {err}"
+    );
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(!calls.iter().any(on_primary), "{calls:?}");
+    assert!(
+        !fallback.exists(),
+        "no move to the primary archive was needed"
+    );
+
+    // A refusal on every try moves to the primary archive: update against it, then the command.
+    fresh_job();
+    let (code, calls, err) = run(
+        &["refused", "refused", "refused", "ok", "ok"],
+        &etc,
+        &install,
+    );
+    assert_eq!(
+        code, 0,
+        "the primary archive must take over: {calls:?} {err}"
+    );
+    assert_eq!(
+        calls.len(),
+        5,
+        "three tries on the regional mirror, then update and install: {calls:?}"
+    );
+    assert!(!calls[..3].iter().any(on_primary), "{calls:?}");
+    assert!(
+        calls[3].ends_with(" update") && on_primary(&calls[3]),
+        "{calls:?}"
+    );
+    assert!(
+        calls[4].ends_with(" install -y musl-tools") && on_primary(&calls[4]),
+        "{calls:?}"
+    );
+    assert!(
+        calls[4].contains(&format!(
+            "Dir::Etc::sourcelist={}/sources.list",
+            fallback.display()
+        )),
+        "{calls:?}"
+    );
+    // The primary archive's package lists are its own: an update against it must not remove
+    // the regional mirror's lists from the system directory, and a system update must not
+    // remove its lists (Codex CLI review of #2354).
+    assert!(
+        calls[3..]
+            .iter()
+            .all(|c| c.contains(&format!("Dir::State::lists={}/lists", fallback.display()))),
+        "{calls:?}"
+    );
+    assert!(fallback.join("lists/partial").is_dir());
+    let copied = std::fs::read_to_string(fallback.join("sources.list.d/ubuntu.sources")).unwrap();
+    assert!(
+        copied.contains("URIs: http://archive.ubuntu.com/ubuntu/")
+            && copied.contains("URIs: http://security.ubuntu.com/ubuntu/")
+            && !copied.contains(".ec2."),
+        "the copy must name the primary archive and keep the other sources: {copied}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(etc.join("sources.list.d/ubuntu.sources")).unwrap(),
+        regional,
+        "the runner's own sources must not change"
+    );
+
+    // A later call in the same job stays on the primary archive, with no second update.
+    let (code, calls, err) = run(&["ok"], &etc, &install);
+    assert_eq!(code, 0, "{calls:?} {err}");
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(on_primary(&calls[0]), "{calls:?}");
+
+    // apt-get update exits 0 when an index fetch was refused, with W: lines. Such an update
+    // of the primary archive is retried, not recorded as done, so the install does not run
+    // on lists that update did not fetch (Codex CLI review of #2354).
+    fresh_job();
+    let (code, calls, err) = run(
+        &["refused", "refused", "refused", "warned", "ok", "ok"],
+        &etc,
+        &install,
+    );
+    assert_eq!(code, 0, "{calls:?} {err}");
+    assert_eq!(
+        calls.len(),
+        6,
+        "an update that warned of a 5xx is tried again before the install: {calls:?}"
+    );
+    assert!(
+        calls[3].ends_with(" update") && calls[4].ends_with(" update"),
+        "{calls:?}"
+    );
+    assert!(calls[5].ends_with(" install -y musl-tools"), "{calls:?}");
+
+    // An update of the primary archive that warns on every try leaves the install unrun and
+    // fails.
+    fresh_job();
+    let mut plan = vec!["refused"; 3];
+    plan.extend(["warned"; 10]);
+    let (code, calls, err) = run(&plan, &etc, &install);
+    assert_ne!(code, 0, "the install never ran: {calls:?} {err}");
+    assert_eq!(calls.len(), 6, "{calls:?}");
+    assert!(
+        calls[3..].iter().all(|c| c.ends_with(" update")),
+        "{calls:?}"
+    );
+    assert!(!fallback.join("updated").exists());
+
+    // `update` refused everywhere: the primary archive gets its own bounded tries, then the
+    // status is apt-get's.
+    fresh_job();
+    let refused = vec!["refused"; 20];
+    let (code, calls, err) = run(&refused, &etc, &["update"]);
+    assert_eq!(code, 100, "{calls:?} {err}");
+    assert_eq!(
+        calls.len(),
+        6,
+        "three tries on each mirror and no more: {calls:?}"
+    );
+    assert!(
+        calls[3..]
+            .iter()
+            .all(|c| on_primary(c) && c.ends_with(" update")),
+        "{calls:?}"
+    );
+
+    // Sources with no regional mirror have nothing to fall back to.
+    fresh_job();
+    let (code, calls, err) = run(&refused, &primary_etc, &install);
+    assert_eq!(code, 100, "{calls:?} {err}");
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert!(!calls.iter().any(on_primary), "{calls:?}");
+    assert!(!fallback.exists());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
