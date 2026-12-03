@@ -213,7 +213,8 @@ pub trait WarmGpuSteps: GpuRecoverySteps {
     type Snapshot;
     /// `fc-agent --gpu-park` in the guest: checkpoint the CUDA processes into guest
     /// memory, stop nvidia-persistenced and remove the GPUs from the guest's bus.
-    /// The guest undoes its own steps when it fails.
+    /// The guest undoes its own steps when it fails; what it could not undo stays in its
+    /// journal, which [`warm_gpu_snapshot`] has the unpark undo.
     async fn park(&mut self) -> Result<()>;
     /// Detach one GPU from the VMM (`DELETE /device-passthrough/{id}`).
     async fn detach(&mut self, id: &str) -> Result<()>;
@@ -288,7 +289,15 @@ pub async fn warm_gpu_snapshot<S: WarmGpuSteps>(
         !devices.is_empty(),
         "a warm GPU snapshot needs a GPU to park"
     );
-    steps.park().await.context("parking the guest's GPUs")?;
+    if let Err(error) = steps.park().await {
+        // A park that could not undo its own steps leaves its journal, which refuses every
+        // later park; the unpark undoes it, and finds nothing to undo otherwise.
+        let error = match steps.unpark().await {
+            Ok(()) => error,
+            Err(unpark) => error.context(format!("and the unpark after it failed too: {unpark:#}")),
+        };
+        return Err(error.context("parking the guest's GPUs"));
+    }
 
     let mut detached = Vec::new();
     let mut result: Result<S::Snapshot> = Err(anyhow::anyhow!("no GPU was detached"));
@@ -655,8 +664,12 @@ mod warm_tests {
         );
     }
 
+    /// A park that failed and could not undo itself leaves its journal in the guest, which
+    /// refuses every later park of the VM. The unpark that follows undoes it (one that finds
+    /// nothing to undo for this create succeeds), and nothing else is touched.
+    /// RED WITHOUT IT: the log is only `park`.
     #[tokio::test]
-    async fn a_failed_park_touches_nothing_else() {
+    async fn a_failed_park_is_followed_by_an_unpark_and_touches_nothing_else() {
         let mut steps = Recorder {
             fail: vec!["park"],
             ..Default::default()
@@ -665,7 +678,17 @@ mod warm_tests {
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("parking"), "{error:#}");
-        assert_eq!(steps.log, ["park"]);
+        assert_eq!(steps.log, ["park", "unpark"]);
+        // An unpark that fails too is reported with the park's error.
+        let mut steps = Recorder {
+            fail: vec!["park", "unpark"],
+            ..Default::default()
+        };
+        let error = warm_gpu_snapshot(&mut steps, &two_gpus())
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("unpark failed"), "{error:#}");
+        assert_eq!(steps.log, ["park", "unpark"]);
     }
 
     #[tokio::test]
