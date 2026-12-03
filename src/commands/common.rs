@@ -12425,6 +12425,7 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
                 format!(
                     "#!/bin/sh\n\
                      if [ \"$3\" = 9 ] && [ -n \"$FAKE_FLOCK_HOLD\" ]; then echo in > \"$FAKE/flock_entered\"; read go < \"$FAKE/flock_go\"; fi\n\
+                     if [ \"$3\" != 9 ]; then : > \"$FAKE/thaw-flock\"; fi\n\
                      exec {} \"$@\"\n",
                     real_flock.trim()
                 ),
@@ -12502,25 +12503,22 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             std::fs::read_to_string(self.dir.path().join("landed")).unwrap();
         }
 
-        /// Blocks until `thaw` has exited or waits for a lock on `lock` (a `->` line in
-        /// /proc/locks naming the file's inode), whichever comes first.
-        fn wait_until_thaw_done_or_blocked(&self, thaw: &mut std::process::Child, lock: &str) {
-            use std::os::unix::fs::MetadataExt;
+        /// Blocks until `thaw` has exited or has written its mark and started its wait for
+        /// the freeze lock (the fake `flock` was called on the lock file by path). This reads
+        /// no /proc/locks: on an overlay `/tmp`, as in the container lanes, the inode a lock
+        /// is listed under is not the one `stat` returns, and the wait never saw the thaw
+        /// blocked. Starting the wait is enough for the tests: the mark is written before it,
+        /// and a lock released before `flock` asks for it is taken at once.
+        fn wait_until_thaw_done_or_blocked(&self, thaw: &mut std::process::Child) {
+            let started = self.dir.path().join("thaw-flock");
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
             loop {
-                if thaw.try_wait().unwrap().is_some() {
+                if thaw.try_wait().unwrap().is_some() || started.exists() {
                     return;
-                }
-                if let Ok(meta) = std::fs::metadata(format!("{}/{lock}", self.mark_dir())) {
-                    let ino = format!(":{} ", meta.ino());
-                    let locks = std::fs::read_to_string("/proc/locks").unwrap();
-                    if locks.lines().any(|l| l.contains("->") && l.contains(&ino)) {
-                        return;
-                    }
                 }
                 assert!(
                     std::time::Instant::now() < deadline,
-                    "the thaw neither exited nor waited for {lock} within 120 s"
+                    "the thaw neither exited nor started its lock wait within 120 s"
                 );
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
@@ -12563,7 +12561,7 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             Some("tok"),
             GUEST_FREEZE_LOCK_WAIT_SECS,
         ));
-        guest.wait_until_thaw_done_or_blocked(&mut thaw, "freeze-lock.tok");
+        guest.wait_until_thaw_done_or_blocked(&mut thaw);
         assert!(guest.frozen().is_empty(), "nothing is frozen yet");
         guest.release_freeze();
         assert!(freeze.wait().unwrap().success());
@@ -12588,7 +12586,7 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             Some("tok"),
             GUEST_FREEZE_LOCK_WAIT_SECS,
         ));
-        guest.wait_until_thaw_done_or_blocked(&mut thaw, "freeze-lock.tok");
+        guest.wait_until_thaw_done_or_blocked(&mut thaw);
         guest.release_freeze();
         guest.wait_until_landed();
         // SAFETY: kill(2) of the process group this test spawned.
