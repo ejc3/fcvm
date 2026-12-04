@@ -454,17 +454,25 @@ in the image:
   `test_lifecycle_interleave_killed_disk_only_create_thaws_its_source` SIGKILLs one held
   frozen at `snapshot.disk_only.frozen`.
   The freeze exec can still be running in the guest when the guard's thaw lands, which
-  would leave the guest frozen: both scripts share a per-create cancel mark in guest tmpfs
-  (`/run/fcvm/freeze-cancel.<token>`, the token passed as `--create-token`). The thaw writes
-  the mark first, then unfreezes; the freeze script checks it before freezing and after its
-  last freeze, and unfreezes itself if it is there
+  would leave the guest frozen: both scripts share a per-create lock file in guest tmpfs
+  (`/run/fcvm/freeze-lock.<token>`, the token passed as `--create-token`). The freeze writes
+  an `f` into it before it locks it and freezes nothing if it cannot, and the thaw's cancel
+  mark is a `c` appended to it, so a thaw after the freeze opened it needs no new inode or
+  block in `/run`
+  (`a_thaw_that_can_make_no_file_still_cancels_a_freeze_that_opened_its_lock`,
+  `a_lock_file_that_takes_no_byte_fails_the_thaw_and_the_freeze_freezes_nothing`, #2351). The
+  thaw writes the mark first, then unfreezes; the freeze script looks for the `c` before
+  freezing and after its last freeze, and unfreezes itself if it is there
   (`a_thaw_that_runs_during_the_freeze_leaves_the_guest_thawed`, #2323). A freeze killed
   inside `FIFREEZE` can still land after the thaw (its `fsfreeze` child outlives the exec's
-  kill until the ioctl returns), so the freeze holds `/run/fcvm/freeze-lock.<token>` on a
-  descriptor its children inherit, and the thaw waits up to 60 s for that lock after writing
-  its mark and before it unfreezes
-  (`a_freeze_killed_inside_fifreeze_is_thawed_by_the_thaw_that_ran_meanwhile`, #2330). A thaw
-  that could not write its mark or take the lock exits 3, so the guard reports it failed.
+  kill until the ioctl returns), so the freeze holds that lock on a descriptor its children
+  inherit, and the thaw waits up to 60 s for it after writing its mark and before it
+  unfreezes (`a_freeze_killed_inside_fifreeze_is_thawed_by_the_thaw_that_ran_meanwhile`,
+  #2330). A thaw that could not write its mark exits 3; one whose wait ran out exits 4, and
+  `thaw_guest_filesystems` runs it again while the caller's bound (the guard's 180 s guest
+  bound) leaves room for a whole try, so an ioctl that returns after one wait is undone by
+  the next (`a_freeze_that_lands_after_one_thaws_wait_is_thawed_by_the_next_try`, #2351).
+  The guard reports a thaw that still failed.
   Neither script runs `mkdir -p`: on a frozen rootfs a mkdir of `/run` blocks even though it
   exists (`the_thaw_makes_no_directory_on_the_frozen_rootfs`, #2346).
 - **A `--gpu-warm` create is guarded across its park, detach and attach.** One guard is

@@ -99,7 +99,7 @@ const STAND_DOWN_TIMEOUT: Duration = Duration::from_secs(30);
 /// (`SOURCE_REOPEN_BOUND`), whose every try is cut off at what is left of it, and a margin
 /// for the last try's teardown. An exec whose command never finishes would otherwise wait
 /// for ever, and the guard holds the per-VM snapshot lock until it exits.
-const GUEST_REOPEN_TIMEOUT: Duration =
+pub(crate) const GUEST_REOPEN_TIMEOUT: Duration =
     Duration::from_secs(super::common::SOURCE_REOPEN_BOUND.as_secs() + 30);
 
 /// How far a create got with its source, as the guard knows it.
@@ -742,20 +742,11 @@ async fn run_undo<S: UndoSteps>(
 }
 
 /// Thaw the guest's filesystems the way the create's own failure paths do, within
-/// `limit`: an exec whose command never finishes would otherwise hold the guard.
+/// `limit`: an exec whose command never finishes would otherwise hold the guard, and a
+/// thaw that reports its create's freeze still holding the freeze lock is run again within
+/// the same `limit` ([`super::common::thaw_guest_filesystems`]).
 async fn thaw_guest(vsock: &Path, vm_id: &str, token: Option<&str>, limit: Duration) -> String {
-    let thaw = super::common::thaw_guest_filesystems_command(token);
-    match tokio::time::timeout(
-        limit,
-        super::exec::run_exec_in_vm_captured_within(vsock, &thaw, false, vm_id, Some(limit)),
-    )
-    .await
-    {
-        Ok(Ok(out)) if out.exit_code == 0 => "ok".to_string(),
-        Ok(Ok(out)) => format!("exit {}: {}", out.exit_code, out.stderr.trim()),
-        Ok(Err(error)) => format!("{error:#}"),
-        Err(_) => format!("no answer within {}s", limit.as_secs_f64()),
-    }
+    super::common::thaw_guest_filesystems(vsock, vm_id, token, limit).await
 }
 
 fn outcome(result: Result<()>) -> String {
