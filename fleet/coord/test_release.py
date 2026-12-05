@@ -3504,5 +3504,30 @@ class ProdWorkflowTests(unittest.TestCase):
             self.assertTrue(any(fnmatch.fnmatchcase(f"tests/{test}.rs", p) for p in patterns), test)
 
 
+class NoBroadcastAnswerTest(unittest.TestCase):
+    """A playback request that brings no broadcast URL names what /live answered (#1988: a prod
+    promotion failed on "no broadcast to play" with nothing to say why)."""
+
+    def test_each_answer_is_told_apart(self):
+        self.assertEqual(smoke.no_broadcast_answer(None, ["a fresh playback token at most every 2 s"]), "error")
+        self.assertEqual(smoke.no_broadcast_answer({"type": "admission", "broadcast": None}, ["x"]), "error")
+        self.assertEqual(smoke.no_broadcast_answer(None, []), "silent")
+        self.assertEqual(smoke.no_broadcast_answer({"type": "admission", "broadcast": None}, []), "no token")
+        self.assertEqual(smoke.no_broadcast_answer({"type": "admission"}, []), "no token")
+        self.assertEqual(smoke.no_broadcast_answer({"type": "admission", "broadcast": {"value": ""}}, []), "empty")
+
+    def test_each_answer_has_its_own_printed_message_and_errors_are_recorded(self):
+        source = (HERE / "stage-smoke.py").read_text()
+        step = source.split('step("broadcast: a fresh playback token")', 1)[1].split("prove_broadcast(", 1)[0]
+        self.assertIn("why = no_broadcast_answer(answered, errors[errors_before:])", step)
+        messages = [m for m in smoke.own_messages() if m.startswith("no broadcast to play: ")]
+        self.assertEqual(len(messages), 4)
+        for m in messages:
+            self.assertIn(f'raise AssertionError("{m}")', step)
+            self.assertEqual(smoke.describe(AssertionError(m)), m)
+        take = source.split("        def take(message):", 1)[1].split("        def reopen(", 1)[0]
+        self.assertIn('elif message.get("type") == "error":\n                errors.append(message.get("reason"))', take)
+
+
 if __name__ == "__main__":
     unittest.main(buffer=True)
