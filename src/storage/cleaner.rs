@@ -140,7 +140,7 @@ pub fn drop_deleted_subvolumes(path: &Path) -> Option<u32> {
 
 /// [`drop_deleted_subvolumes`] with the in-flight lock in `lock_dir` and the helper started
 /// by `helper` (a command to which the helper's arguments are added).
-fn ask(
+pub(crate) fn ask(
     path: &Path,
     lock_dir: &Path,
     helper: impl FnOnce() -> std::process::Command,
