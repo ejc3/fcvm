@@ -191,60 +191,60 @@ commit = "65e8301c5c79577b5de49cac640194e954e718ff"
 repo = "ejc3/fcvm"
 
 [[vmm_artifacts.files]]
-name = "cloud-hypervisor-243d1c8ffff4.bin"
-commit = "4969a51a3d3fcb08685a022cc3efa205b7a44ed7"
-arch = "x86_64"
-libc = "libc-2.39"
-sha256 = "d8999c7baf176ec124cd48bb4cb5dffe5a584a4e105f0e416232ed27383e35b3"
-
-[[vmm_artifacts.files]]
-name = "cloud-hypervisor-af878066d491.bin"
-commit = "4969a51a3d3fcb08685a022cc3efa205b7a44ed7"
+name = "cloud-hypervisor-0d3432785091.bin"
+commit = "65e8301c5c79577b5de49cac640194e954e718ff"
 arch = "x86_64"
 libc = "libc-2.36"
-sha256 = "adb7e3ec2521514c8a3d361e2647f0b81b7ecaaf2eba8eaa998ddb52e811354c"
+sha256 = "45749bacb1529308d289a6e28da645ced24532a2da7a800f31f2aba95a8cb34b"
 
 [[vmm_artifacts.files]]
-name = "cloud-hypervisor-b857d4ccd8bc.bin"
-commit = "4969a51a3d3fcb08685a022cc3efa205b7a44ed7"
-arch = "aarch64"
-libc = "libc-2.36"
-sha256 = "0588ddf36dbdf419ed1e500548dec6809ec9bb7048b218b9d74db9247b8fc4aa"
-
-[[vmm_artifacts.files]]
-name = "cloud-hypervisor-f65bbba51d6a.bin"
-commit = "4969a51a3d3fcb08685a022cc3efa205b7a44ed7"
-arch = "aarch64"
-libc = "libc-2.39"
-sha256 = "3d9121a05b45dc55b2f937ac147bec7d90a5805b0faecd3b7e6c45cad92ce963"
-
-[[vmm_artifacts.files]]
-name = "firecracker-default-22be8e6e2431.bin"
-commit = "df341d66cfef596c957d4ebd0865d6f39b787784"
-arch = "x86_64"
-libc = "libc-2.36"
-sha256 = "fa4138bfdcd89835d666a2309687cfa2486b4f5030e058a9244f8238be990862"
-
-[[vmm_artifacts.files]]
-name = "firecracker-default-56214b50b7a5.bin"
-commit = "df341d66cfef596c957d4ebd0865d6f39b787784"
-arch = "aarch64"
-libc = "libc-2.39"
-sha256 = "b98c7e646b1df3c6b94ff4d19e17d7160a4ec82ed702fac85da4580dc8ba892a"
-
-[[vmm_artifacts.files]]
-name = "firecracker-default-cbb3df61508a.bin"
-commit = "df341d66cfef596c957d4ebd0865d6f39b787784"
-arch = "aarch64"
-libc = "libc-2.36"
-sha256 = "ea144a8afba92f3915a05a6b117c18a5a67b1a70eb10d351f2b5f33857969be9"
-
-[[vmm_artifacts.files]]
-name = "firecracker-default-f8cb4eaa1956.bin"
-commit = "df341d66cfef596c957d4ebd0865d6f39b787784"
+name = "cloud-hypervisor-76b9972d1812.bin"
+commit = "65e8301c5c79577b5de49cac640194e954e718ff"
 arch = "x86_64"
 libc = "libc-2.39"
-sha256 = "bcbefd56b5c163d22b21b8ca234dc0876d0e83eac4edf59549e7047c4ad867c8"
+sha256 = "ef1133bc274443db215ac9adad19ad46b26b7b583d571136987ddd6410ae510e"
+
+[[vmm_artifacts.files]]
+name = "cloud-hypervisor-8667f6d9f138.bin"
+commit = "65e8301c5c79577b5de49cac640194e954e718ff"
+arch = "aarch64"
+libc = "libc-2.36"
+sha256 = "c7b286d7a04bc002739014c5a2dc36a4860522865b46a0ca74a1926e367718ef"
+
+[[vmm_artifacts.files]]
+name = "cloud-hypervisor-f48503b41b12.bin"
+commit = "65e8301c5c79577b5de49cac640194e954e718ff"
+arch = "aarch64"
+libc = "libc-2.39"
+sha256 = "685b997ee9a530661503851ab1cbc184b112e7f4c4a25f3036c7e6e5eaa75da7"
+
+[[vmm_artifacts.files]]
+name = "firecracker-default-399057fe8580.bin"
+commit = "091b3d9c811b1dab9cabafdea0119e9388c3c474"
+arch = "x86_64"
+libc = "libc-2.36"
+sha256 = "97d13db686eca05038e339e02facd6f61e59b71d583d879d12c6a1c57248d77a"
+
+[[vmm_artifacts.files]]
+name = "firecracker-default-7db7fe6c4ea6.bin"
+commit = "091b3d9c811b1dab9cabafdea0119e9388c3c474"
+arch = "x86_64"
+libc = "libc-2.39"
+sha256 = "fedc9b00fe502dd2d315826f82af437f221b9e0729aafadb80960a8af34a7fa8"
+
+[[vmm_artifacts.files]]
+name = "firecracker-default-ca996c559ce0.bin"
+commit = "091b3d9c811b1dab9cabafdea0119e9388c3c474"
+arch = "aarch64"
+libc = "libc-2.39"
+sha256 = "9fa27912ba0fa6a2a00a3c6f32fd9d5dd62ccae2ff9cfb141f9b952135033ac7"
+
+[[vmm_artifacts.files]]
+name = "firecracker-default-d8f15e717612.bin"
+commit = "091b3d9c811b1dab9cabafdea0119e9388c3c474"
+arch = "aarch64"
+libc = "libc-2.36"
+sha256 = "81bdf96eb78810baf21b3857641807689574b274aebae74a0a79e999568cf271"
 
 [[vmm_artifacts.files]]
 name = "firecracker-nested-32142642e8b2.bin"
@@ -261,18 +261,18 @@ libc = "libc-2.39"
 sha256 = "fa0383038131ab113bc029720cf0580624fed5663fbd3800443d4140d0a549eb"
 
 [[vmm_artifacts.files]]
-name = "firecracker-nested-bfef5f6122d9.bin"
-commit = "8750b52190681dbc6fbf633243e1793b1841290d"
+name = "firecracker-nested-e0ee5c93d407.bin"
+commit = "790258178c9702f3eb7efe876f683a5f236103a1"
 arch = "aarch64"
 libc = "libc-2.36"
-sha256 = "09c92382893aa1ad240aaf1911a6cec4f64c1fcee5e219f88e2fae3b05bddedc"
+sha256 = "c1e7e8304f0e940cb25c6cf57b3e7d7ac4ffe5266a16e06a1cf6882985483f63"
 
 [[vmm_artifacts.files]]
-name = "firecracker-nested-ceaab5b7a449.bin"
-commit = "8750b52190681dbc6fbf633243e1793b1841290d"
+name = "firecracker-nested-f13bc701d348.bin"
+commit = "790258178c9702f3eb7efe876f683a5f236103a1"
 arch = "aarch64"
 libc = "libc-2.39"
-sha256 = "b307855f7cbfe8530d17dd6a8e07a725b1da93082fa649b680c14b8ab5d81dd9"
+sha256 = "128bb90f73513113b4f22c61773b249d7decf1c81651b10fdfccc953efd688d4"
 
 # Rootfs Modification Plan
 #
