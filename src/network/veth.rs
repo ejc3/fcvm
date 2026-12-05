@@ -457,335 +457,230 @@ pub async fn setup_in_namespace_nat(
         veth_ip = %config.veth_ip_cidr,
         "setting up in-namespace NAT for clone"
     );
-
-    let bridge_name = "br0";
-
-    // Step 1: Create bridge and attach ONLY the TAP (not veth!)
-    let output = exec_in_namespace(
-        ns_name,
-        &["ip", "link", "add", bridge_name, "type", "bridge"],
-    )
-    .await?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if !stderr.contains("File exists") {
-            anyhow::bail!("failed to create bridge in namespace: {}", stderr);
-        }
-    }
-
-    // Attach TAP to bridge
-    let output = exec_in_namespace(
-        ns_name,
-        &["ip", "link", "set", tap_name, "master", bridge_name],
-    )
-    .await?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("failed to attach TAP to bridge: {}", stderr);
-    }
-
-    // Step 2: Assign gateway IP to bridge (e.g., 172.30.90.1/30)
-    // This makes br0 act as the gateway for the guest VM
-    let gateway_cidr = format!("{}/30", config.gateway_ip);
-    let output = exec_in_namespace(
-        ns_name,
-        &["ip", "addr", "add", &gateway_cidr, "dev", bridge_name],
-    )
-    .await?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if !stderr.contains("File exists") {
-            anyhow::bail!("failed to assign gateway IP to bridge: {}", stderr);
-        }
-    }
-
-    // Step 3: Bring up bridge
-    let output = exec_in_namespace(ns_name, &["ip", "link", "set", bridge_name, "up"]).await?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("failed to bring up bridge: {}", stderr);
-    }
-
-    // Step 4: Configure veth inside namespace (NOT attached to bridge!)
-    // This is the egress path with unique IP per clone
-    let output = exec_in_namespace(ns_name, &["ip", "link", "set", veth_name, "up"]).await?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("failed to bring up veth in namespace: {}", stderr);
-    }
-
-    // Assign unique IP to veth inside namespace (e.g., 10.0.1.2/30)
-    let output = exec_in_namespace(
-        ns_name,
-        &["ip", "addr", "add", &config.veth_ip_cidr, "dev", veth_name],
-    )
-    .await?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if !stderr.contains("File exists") {
-            anyhow::bail!("failed to assign IP to veth in namespace: {}", stderr);
-        }
-    }
-
-    // Step 5: Add default route via veth peer (host side)
-    // Extract host IP from host_veth_ip_cidr (e.g., "10.0.1.1/30" -> "10.0.1.1")
-    let host_ip = config
-        .host_veth_ip_cidr
-        .split('/')
-        .next()
-        .unwrap_or(&config.host_veth_ip_cidr);
-    let output = exec_in_namespace(
-        ns_name,
-        &[
-            "ip", "route", "add", "default", "via", host_ip, "dev", veth_name,
-        ],
-    )
-    .await?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if !stderr.contains("File exists") {
-            anyhow::bail!("failed to add default route in namespace: {}", stderr);
-        }
-    }
-
-    // Step 6: Enable IP forwarding inside namespace
-    // Must enable both global and per-interface forwarding.
-    // The host's net.ipv4.conf.default.forwarding=0 means new interfaces
-    // inherit forwarding=0 even when ip_forward=1.
-    let output = exec_in_namespace(ns_name, &["sysctl", "-w", "net.ipv4.ip_forward=1"]).await?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("failed to enable IP forwarding in namespace: {}", stderr);
-    }
-
-    // Enable forwarding on all interfaces (catches any we might miss)
-    let output =
-        exec_in_namespace(ns_name, &["sysctl", "-w", "net.ipv4.conf.all.forwarding=1"]).await?;
-    if !output.status.success() {
-        warn!(
-            "failed to enable conf.all.forwarding: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    // Enable forwarding on the bridge (where TAP is attached)
-    let output = exec_in_namespace(
-        ns_name,
-        &[
-            "sysctl",
-            "-w",
-            &format!("net.ipv4.conf.{}.forwarding=1", bridge_name),
-        ],
-    )
-    .await?;
-    if !output.status.success() {
-        warn!(
-            "failed to enable forwarding on {}: {}",
-            bridge_name,
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    // Enable forwarding on the veth (egress interface)
-    let output = exec_in_namespace(
-        ns_name,
-        &[
-            "sysctl",
-            "-w",
-            &format!("net.ipv4.conf.{}.forwarding=1", veth_name),
-        ],
-    )
-    .await?;
-    if !output.status.success() {
-        warn!(
-            "failed to enable forwarding on {}: {}",
-            veth_name,
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    // Step 7: Add MASQUERADE rule for NAT on veth outgoing
-    // This changes source IP from guest IP (172.30.90.2) to veth IP (10.x.y.2)
-    // IMPORTANT: Only MASQUERADE traffic going to the INTERNET, not to the local host.
-    // Traffic to host_ip (10.x.y.1) is direct access responses - don't masquerade those.
-    // Without this exclusion, direct guest IP access wouldn't work because the response
-    // would have src=veth_ip instead of src=guest_ip.
-    let output = exec_in_namespace(
-        ns_name,
-        &[
-            "iptables",
-            "-t",
-            "nat",
-            "-A",
-            "POSTROUTING",
-            "-s",
-            &config.guest_ip,
-            "!",
-            "-d",
-            host_ip,
-            "-o",
-            veth_name,
-            "-j",
-            "MASQUERADE",
-        ],
-    )
-    .await?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("failed to add MASQUERADE rule in namespace: {}", stderr);
-    }
-
-    // Step 8: Add DNAT rules for incoming traffic to reach the guest
-    // This allows health checks from host to reach the guest via the veth IP
-    // Host connects to veth_ip:80 → DNAT to guest_ip:80
-    // We add rules for both TCP and UDP so port forwarding works for all protocols
-    let veth_ip = config
-        .veth_ip_cidr
-        .split('/')
-        .next()
-        .unwrap_or(&config.veth_ip_cidr);
-    for proto in ["tcp", "udp"] {
-        let output = exec_in_namespace(
-            ns_name,
-            &[
-                "iptables",
-                "-t",
-                "nat",
-                "-A",
-                "PREROUTING",
-                "-d",
-                veth_ip,
-                "-p",
-                proto,
-                "-j",
-                "DNAT",
-                "--to-destination",
-                &config.guest_ip,
-            ],
-        )
-        .await?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!("failed to add {} DNAT rule in namespace: {}", proto, stderr);
-        }
-    }
-
-    // Step 9: Give the guest the same gateway-is-the-host contact surface a
-    // baseline VM has. In a baseline namespace the gateway IP lives on the
-    // host side of the veth (init netns), so guest→gateway:PORT reaches host
-    // services — NFS exports in particular. In a clone namespace br0 owns
-    // that IP, so such traffic would terminate here with nothing listening.
-    // DNAT it to the host's veth IP, and MASQUERADE those flows so replies
-    // route back over this clone's own /30. (Clones of one snapshot share
-    // the guest IP; without the masquerade, replies would depend on the
-    // shared guest-IP /32 host route, which only one clone can hold.)
-    //
-    // A restored guest remounts its NFS shares at the next port of the restore range
-    // (`NFS_RESTORE_PORT`), so that the remount gets an NFS client of its own; this
-    // namespace forwards the whole range to the host's nfsd, ahead of the rule that keeps
-    // every other port as it is, so the mounts of every earlier generation of a chain
-    // still reach the host.
-    let nfs_restore_target = format!("{host_ip}:2049");
-    let nfs_restore_port = format!(
-        "{}:{}",
-        NFS_RESTORE_PORT,
-        NFS_RESTORE_PORT + NFS_RESTORE_PORTS - 1
-    );
-    let output = exec_in_namespace(
-        ns_name,
-        &[
-            "iptables",
-            "-t",
-            "nat",
-            "-A",
-            "PREROUTING",
-            "-s",
-            &config.guest_ip,
-            "-d",
-            &config.gateway_ip,
-            "-p",
-            "tcp",
-            "--dport",
-            &nfs_restore_port,
-            "-j",
-            "DNAT",
-            "--to-destination",
-            &nfs_restore_target,
-        ],
-    )
-    .await?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("failed to add the NFS restore port DNAT rule in namespace: {stderr}");
-    }
-    for proto in ["tcp", "udp"] {
-        let output = exec_in_namespace(
-            ns_name,
-            &[
-                "iptables",
-                "-t",
-                "nat",
-                "-A",
-                "PREROUTING",
-                "-s",
-                &config.guest_ip,
-                "-d",
-                &config.gateway_ip,
-                "-p",
-                proto,
-                "-j",
-                "DNAT",
-                "--to-destination",
-                host_ip,
-            ],
-        )
-        .await?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!(
-                "failed to add {} gateway DNAT rule in namespace: {}",
-                proto,
-                stderr
-            );
-        }
-    }
-    let output = exec_in_namespace(
-        ns_name,
-        &[
-            "iptables",
-            "-t",
-            "nat",
-            "-A",
-            "POSTROUTING",
-            "-s",
-            &config.guest_ip,
-            "-d",
-            host_ip,
-            "-o",
-            veth_name,
-            "-j",
-            "MASQUERADE",
-        ],
-    )
-    .await?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!(
-            "failed to add gateway MASQUERADE rule in namespace: {}",
-            stderr
-        );
-    }
+    let ns_path = super::namespace::namespace_path(ns_name);
+    let plan = NatPlan::new(tap_name, veth_name, config)?;
+    // A thread of its own enters the namespace and ends with the step, so no thread of the
+    // runtime is ever left in it. Every request is netlink or a write under /proc/sys from
+    // that thread, and the one child (iptables-restore) is forked from it, so it starts in
+    // the namespace: no `ip netns exec`, whose mount namespace and sysfs mount per child
+    // made this step 1.9 s at the median with 64 clones starting at once (#2355).
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("fcvm-ns-nat".into())
+        .spawn(move || {
+            let _ = tx.send(plan.apply_in(&ns_path));
+        })
+        .context("starting the in-namespace NAT thread")?;
+    rx.await
+        .context("the in-namespace NAT thread ended without an answer")?
+        .with_context(|| format!("setting up in-namespace NAT in {ns_name}"))?;
 
     info!(
         namespace = %ns_name,
-        bridge = %bridge_name,
+        bridge = %NAT_BRIDGE,
         gateway = %config.gateway_ip,
         guest_ip = %config.guest_ip,
         veth = %veth_name,
         veth_ip = %config.veth_ip_cidr,
         "in-namespace NAT configured successfully"
     );
+    Ok(())
+}
 
+/// The bridge a clone namespace holds its TAP and the guest's gateway address on.
+const NAT_BRIDGE: &str = "br0";
+
+/// What [`setup_in_namespace_nat`] makes in a clone namespace.
+struct NatPlan {
+    tap: String,
+    veth: String,
+    gateway: std::net::Ipv4Addr,
+    veth_ip: std::net::Ipv4Addr,
+    veth_prefix: u8,
+    host_ip: std::net::Ipv4Addr,
+    rules: String,
+}
+
+/// An address and prefix length from `A.B.C.D/N`.
+fn parse_cidr(cidr: &str) -> Result<(std::net::Ipv4Addr, u8)> {
+    let (address, len) = cidr
+        .split_once('/')
+        .with_context(|| format!("{cidr:?} has no prefix length"))?;
+    let len: u8 = len
+        .parse()
+        .ok()
+        .filter(|l| *l <= 32)
+        .with_context(|| format!("{cidr:?}: bad prefix length"))?;
+    Ok((address.parse().with_context(|| format!("{cidr:?}"))?, len))
+}
+
+impl NatPlan {
+    fn new(tap: &str, veth: &str, config: &InNamespaceNatConfig) -> Result<Self> {
+        let (veth_ip, veth_prefix) = parse_cidr(&config.veth_ip_cidr)?;
+        let (host_ip, _) = parse_cidr(&config.host_veth_ip_cidr)?;
+        let gateway = config
+            .gateway_ip
+            .parse()
+            .with_context(|| format!("gateway address {:?}", config.gateway_ip))?;
+        let guest: std::net::Ipv4Addr = config
+            .guest_ip
+            .parse()
+            .with_context(|| format!("guest address {:?}", config.guest_ip))?;
+        Ok(Self {
+            tap: tap.to_string(),
+            veth: veth.to_string(),
+            gateway,
+            veth_ip,
+            veth_prefix,
+            host_ip,
+            rules: nat_rules(guest, gateway, veth_ip, host_ip, veth),
+        })
+    }
+
+    /// Enter the namespace at `ns_path` and build everything. Runs on a thread that is
+    /// never used again.
+    fn apply_in(self, ns_path: &std::path::Path) -> Result<()> {
+        use super::rtnl::{link_index, LinkChange, Rtnl};
+        let exists = |e: &std::io::Error| e.raw_os_error() == Some(libc::EEXIST);
+        let namespace = std::fs::File::open(ns_path)
+            .with_context(|| format!("opening namespace {}", ns_path.display()))?;
+        nix::sched::setns(&namespace, nix::sched::CloneFlags::CLONE_NEWNET)
+            .context("entering the namespace")?;
+
+        let mut rtnl = Rtnl::open().context("opening a netlink socket")?;
+        // 1. The bridge, with only the TAP on it (the veth is not a port).
+        match rtnl.add_bridge(NAT_BRIDGE, None) {
+            Err(e) if !exists(&e) => return Err(e).context("creating the bridge"),
+            _ => {}
+        }
+        let bridge = link_index(NAT_BRIDGE).context("looking up the bridge")?;
+        let tap = link_index(&self.tap).with_context(|| format!("looking up {}", self.tap))?;
+        rtnl.set_link(
+            tap,
+            &LinkChange {
+                master: Some(bridge),
+                ..Default::default()
+            },
+        )
+        .context("attaching the TAP to the bridge")?;
+        // 2. The guest's gateway address on the bridge, and 3. the bridge up.
+        match rtnl.add_address(bridge, self.gateway, 30) {
+            Err(e) if !exists(&e) => return Err(e).context("assigning the gateway address"),
+            _ => {}
+        }
+        let up = LinkChange {
+            up: true,
+            ..Default::default()
+        };
+        rtnl.set_link(bridge, &up)
+            .context("bringing the bridge up")?;
+        // 4. The veth up with this clone's own address: the egress path.
+        let veth = link_index(&self.veth).with_context(|| format!("looking up {}", self.veth))?;
+        rtnl.set_link(veth, &up).context("bringing the veth up")?;
+        match rtnl.add_address(veth, self.veth_ip, self.veth_prefix) {
+            Err(e) if !exists(&e) => return Err(e).context("assigning the veth's address"),
+            _ => {}
+        }
+        // 5. The default route through the host side of the veth.
+        match rtnl.add_route(std::net::Ipv4Addr::UNSPECIFIED, 0, self.host_ip, veth) {
+            Err(e) if !exists(&e) => return Err(e).context("adding the default route"),
+            _ => {}
+        }
+        // 6. Forwarding, globally and on each link: a host whose
+        // net.ipv4.conf.default.forwarding is 0 gives new links 0 even with ip_forward on.
+        std::fs::write("/proc/sys/net/ipv4/ip_forward", "1")
+            .context("enabling IP forwarding in the namespace")?;
+        for link in ["all", NAT_BRIDGE, &self.veth] {
+            let path = format!("/proc/sys/net/ipv4/conf/{link}/forwarding");
+            if let Err(e) = std::fs::write(&path, "1") {
+                warn!(path = %path, error = %e, "failed to enable forwarding");
+            }
+        }
+        // 7 to 9. Every NAT rule in one iptables-restore, forked from this thread so it
+        // runs in the namespace.
+        apply_nat_rules(&self.rules)
+    }
+}
+
+/// The nat table rules of a clone namespace, as `iptables-restore --noflush` input:
+///
+/// - MASQUERADE the guest's traffic leaving by the veth, except to the host side of the
+///   veth, so a direct connection's replies keep the guest's address;
+/// - DNAT every TCP and UDP port of the veth's own address to the guest (health checks and
+///   published ports);
+/// - give the guest the gateway-is-the-host contact surface a baseline VM has: in a
+///   baseline namespace the gateway address is the host side of the veth, so the guest
+///   reaches host services (NFS exports in particular) at it; here br0 holds it, so DNAT
+///   the guest's connections to it to the host side of the veth, and MASQUERADE them so
+///   replies route back over this clone's own /30 (clones of one snapshot share the guest
+///   address, and only one can hold the host's /32 to it). A restored guest remounts its
+///   NFS shares at the ports of the restore range (`NFS_RESTORE_PORT`), each to get an NFS
+///   client of its own; that range goes to the host's nfsd, ahead of the rule that keeps
+///   every other port, so every earlier generation's mounts of a chain still reach it.
+fn nat_rules(
+    guest: std::net::Ipv4Addr,
+    gateway: std::net::Ipv4Addr,
+    veth_ip: std::net::Ipv4Addr,
+    host_ip: std::net::Ipv4Addr,
+    veth: &str,
+) -> String {
+    let last = NFS_RESTORE_PORT + NFS_RESTORE_PORTS - 1;
+    let mut rules = String::from("*nat\n");
+    let mut rule = |line: String| {
+        rules.push_str(&line);
+        rules.push('\n');
+    };
+    rule(format!(
+        "-A POSTROUTING -s {guest} ! -d {host_ip} -o {veth} -j MASQUERADE"
+    ));
+    for proto in ["tcp", "udp"] {
+        rule(format!(
+            "-A PREROUTING -d {veth_ip} -p {proto} -j DNAT --to-destination {guest}"
+        ));
+    }
+    rule(format!(
+        "-A PREROUTING -s {guest} -d {gateway} -p tcp --dport {NFS_RESTORE_PORT}:{last} \
+         -j DNAT --to-destination {host_ip}:2049"
+    ));
+    for proto in ["tcp", "udp"] {
+        rule(format!(
+            "-A PREROUTING -s {guest} -d {gateway} -p {proto} -j DNAT --to-destination {host_ip}"
+        ));
+    }
+    rule(format!(
+        "-A POSTROUTING -s {guest} -d {host_ip} -o {veth} -j MASQUERADE"
+    ));
+    rules.push_str("COMMIT\n");
+    rules
+}
+
+/// `iptables-restore --noflush -w` with `rules` on its stdin, in the calling thread's
+/// network namespace.
+fn apply_nat_rules(rules: &str) -> Result<()> {
+    use std::io::Write;
+    let mut child = crate::utils::helper_command_std("iptables-restore")
+        .args(["--noflush", "-w"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("starting iptables-restore in the namespace")?;
+    child
+        .stdin
+        .take()
+        .context("iptables-restore stdin")?
+        .write_all(rules.as_bytes())
+        .context("writing the NAT rules to iptables-restore")?;
+    let output = child
+        .wait_with_output()
+        .context("waiting for iptables-restore")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "iptables-restore of the namespace's NAT rules failed ({}): {}\nrules:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim(),
+        rules.trim_end()
+    );
     Ok(())
 }
 
@@ -838,44 +733,21 @@ pub async fn add_host_route_to_guest(
         .await
         .context("acquiring the bridged subnet lock for the host route to the guest")?;
     let mut rtnl = super::rtnl::Rtnl::open().context("opening a netlink socket")?;
-    // One lookup of the entry the guest's address falls in, whatever the number of VMs
-    // alive (`ip route get fibmatch`; #2204).
-    let existing = match rtnl.route_get(guest, true) {
-        Ok(route) => Some(route),
-        Err(e) if super::rtnl::is_no_route(&e) => None,
-        Err(e) => {
-            return Err(e).with_context(|| format!("looking up the route to {guest_ip}"));
-        }
-    };
-    if let Some(route) = &existing {
-        match host_route_decision(route, route.oif.and_then(super::rtnl::link_name), via) {
-            HostRoute::ColdBootHolds(owner) => {
-                info!(
-                    veth = %host_veth,
-                    guest_ip = %guest_ip,
-                    owner = %owner,
-                    "a running VM's veth holds the guest address; leaving its route there"
-                );
-                return Ok(());
-            }
-            HostRoute::AlreadyOurs => {
-                debug!(guest_ip = %guest_ip, "route already exists with correct gateway");
-                return Ok(());
-            }
-            HostRoute::Replace => {
-                if route.prefix_len == 32 {
-                    // Another clone of the same snapshot, or one that died: the newest
-                    // clone takes the route, so it is reachable.
-                    warn!(
-                        guest_ip = %guest_ip,
-                        old_gateway = ?route.gateway,
-                        "replacing the host route to the guest address"
-                    );
-                }
-            }
-        }
+    // The host's addresses from one netlink dump, as `ip -o -4 addr show` read them; no
+    // route is read (#2204, #2355).
+    let addresses = super::bridged::host_addresses(&mut rtnl)?;
+    if let Some(owner) = veth_whose_subnet_holds(&addresses, guest) {
+        info!(
+            veth = %host_veth,
+            guest_ip = %guest_ip,
+            owner = %owner,
+            "a running VM's veth holds the guest address; leaving its route there"
+        );
+        return Ok(());
     }
 
+    // Another clone of the same snapshot, or one that died, may hold the /32: the newest
+    // clone takes it, so it is reachable. A replace of the same route changes nothing.
     rtnl.replace_route(guest, 32, via, veth_index)
         .with_context(|| format!("adding host route to {guest_ip} via {veth_inner_ip}"))?;
 
@@ -889,33 +761,18 @@ pub async fn add_host_route_to_guest(
     Ok(())
 }
 
-/// What `add_host_route_to_guest` does, given the entry the guest's address falls in.
-#[derive(Debug, PartialEq, Eq)]
-enum HostRoute {
-    /// A cold-booted bridged VM's veth holds a `/30` with the address: its guest has it.
-    ColdBootHolds(String),
-    /// The `/32` already goes through this clone's namespace veth.
-    AlreadyOurs,
-    /// Add the `/32`, replacing one through another gateway.
-    Replace,
-}
-
-fn host_route_decision(
-    route: &super::rtnl::Route,
-    link: Option<String>,
-    via: std::net::Ipv4Addr,
-) -> HostRoute {
-    let link = link.unwrap_or_default();
-    let connected = route.kind == super::rtnl::RTN_UNICAST
-        && route.protocol == super::rtnl::RTPROT_KERNEL
-        && route.gateway.is_none();
-    if connected && link.starts_with("veth0-") {
-        return HostRoute::ColdBootHolds(link);
-    }
-    if route.prefix_len == 32 && route.gateway == Some(via) {
-        return HostRoute::AlreadyOurs;
-    }
-    HostRoute::Replace
+/// The `veth0-*` link of a cold-booted bridged VM whose network holds `address`, if any.
+fn veth_whose_subnet_holds(
+    addresses: &[(super::rtnl::Address, String)],
+    address: std::net::Ipv4Addr,
+) -> Option<String> {
+    addresses.iter().find_map(|(held, link)| {
+        let mask = u32::MAX
+            .checked_shl(32 - u32::from(held.prefix_len.min(32)))
+            .unwrap_or(0);
+        (link.starts_with("veth0-") && u32::from(held.address) & mask == u32::from(address) & mask)
+            .then(|| link.clone())
+    })
 }
 
 /// Deletes the host route to a guest IP, but only the route this clone owns
@@ -1069,81 +926,28 @@ mod parse_tests {
         assert_eq!(rps_mask(100), "f,ffffffff,ffffffff,ffffffff");
     }
 
-    fn route(
-        kind: u8,
-        protocol: u8,
-        prefix_len: u8,
-        gateway: Option<&str>,
-    ) -> super::super::rtnl::Route {
-        super::super::rtnl::Route {
-            kind,
-            prefix_len,
-            protocol,
-            gateway: gateway.map(|g| g.parse().unwrap()),
-            multipath: false,
-            oif: Some(7),
-        }
-    }
-
     /// A cold-booted VM's veth holds the guest's address in its /30 (#1882): the route
-    /// there is left alone. Its network is the kernel's own route for the veth's address.
+    /// there is left alone. The host's own network and the next /30 are no cold boot's.
     #[test]
-    fn a_cold_boots_30_holding_the_guest_address_keeps_it() {
-        use super::super::rtnl::{RTN_UNICAST, RTPROT_KERNEL};
-        let via = "10.0.1.2".parse().unwrap();
-        assert_eq!(
-            host_route_decision(
-                &route(RTN_UNICAST, RTPROT_KERNEL, 30, None),
-                Some("veth0-vm-aaaaaa".into()),
-                via
-            ),
-            HostRoute::ColdBootHolds("veth0-vm-aaaaaa".into())
-        );
-        // The host's own network is no cold boot's.
-        assert_eq!(
-            host_route_decision(
-                &route(RTN_UNICAST, RTPROT_KERNEL, 24, None),
-                Some("eth0".into()),
-                via
-            ),
-            HostRoute::Replace
-        );
-    }
-
-    /// A clone's /32 through this clone's namespace veth is kept; one through another
-    /// gateway (another clone of the snapshot, or one that died) is replaced, and so is
-    /// the default route's answer.
-    #[test]
-    fn a_32_is_kept_only_when_it_goes_through_this_clones_veth() {
-        use super::super::rtnl::{RTN_UNICAST, RTPROT_KERNEL};
-        const RTPROT_BOOT: u8 = 3;
-        let via = "10.0.1.2".parse().unwrap();
-        let link = || Some("veth0-vm-bbbbbb".to_string());
-        assert_eq!(
-            host_route_decision(
-                &route(RTN_UNICAST, RTPROT_BOOT, 32, Some("10.0.1.2")),
-                link(),
-                via
-            ),
-            HostRoute::AlreadyOurs
-        );
-        // Token-exact: a route via 10.0.1.20 is not via 10.0.1.2.
-        assert_eq!(
-            host_route_decision(
-                &route(RTN_UNICAST, RTPROT_BOOT, 32, Some("10.0.1.20")),
-                link(),
-                via
-            ),
-            HostRoute::Replace
-        );
-        assert_eq!(
-            host_route_decision(
-                &route(RTN_UNICAST, RTPROT_KERNEL, 0, Some("192.0.2.1")),
-                Some("eth0".into()),
-                via
-            ),
-            HostRoute::Replace
-        );
+    fn veth_whose_subnet_holds_names_the_cold_boot_whose_30_holds_the_address() {
+        let address = |cidr: &str, link: &str| {
+            let (a, len) = cidr.split_once('/').unwrap();
+            let held = super::super::rtnl::Address {
+                index: 1,
+                address: a.parse().unwrap(),
+                prefix_len: len.parse().unwrap(),
+            };
+            (held, link.to_string())
+        };
+        let host = [
+            address("127.0.0.1/8", "lo"),
+            address("192.0.2.10/24", "eth0"),
+            address("172.30.40.1/30", "veth0-vm-aaaaaa"),
+        ];
+        let holds = |a: &str| veth_whose_subnet_holds(&host, a.parse().unwrap());
+        assert_eq!(holds("172.30.40.2").as_deref(), Some("veth0-vm-aaaaaa"));
+        assert_eq!(holds("172.30.40.6"), None);
+        assert_eq!(holds("192.0.2.20"), None);
     }
 
     /// RED BEFORE THE FIX: the pair was added with no address on either end, so
@@ -1246,13 +1050,19 @@ mod tests {
     /// does so ahead of the rule that keeps every other gateway port as it is.
     #[test]
     fn a_clone_namespace_forwards_the_nfs_restore_port_before_the_other_ports() {
-        let source = include_str!("veth.rs");
-        let body = &source[..source.find("\n#[cfg(test)]").unwrap()];
-        let restore = body
-            .find("&nfs_restore_target,")
+        let ip = |a: &str| a.parse::<std::net::Ipv4Addr>().unwrap();
+        let rules = nat_rules(
+            ip("172.30.90.2"),
+            ip("172.30.90.1"),
+            ip("10.0.1.2"),
+            ip("10.0.1.1"),
+            "veth1-x",
+        );
+        let restore = rules
+            .find("--dport 20049:20064 -j DNAT --to-destination 10.0.1.1:2049")
             .expect("no DNAT rule for the NFS restore port");
-        let general = body
-            .find("failed to add {} gateway DNAT rule in namespace")
+        let general = rules
+            .find("-A PREROUTING -s 172.30.90.2 -d 172.30.90.1 -p tcp -j DNAT --to-destination 10.0.1.1\n")
             .expect("no gateway DNAT rule");
         assert!(
             restore < general,

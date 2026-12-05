@@ -312,13 +312,15 @@ impl Rtnl {
         Err(last.expect("at least one attempt was made"))
     }
 
-    /// `ip link add NAME address MAC type bridge`.
-    pub fn add_bridge(&mut self, name: &str, mac: [u8; 6]) -> io::Result<()> {
+    /// `ip link add NAME [address MAC] type bridge`.
+    pub fn add_bridge(&mut self, name: &str, mac: Option<[u8; 6]>) -> io::Result<()> {
         let mut payload = ifinfomsg(0, 0, 0);
         let mut ifname = name.as_bytes().to_vec();
         ifname.push(0);
         attr(&mut payload, IFLA_IFNAME, &ifname);
-        attr(&mut payload, IFLA_ADDRESS, &mac);
+        if let Some(mac) = mac {
+            attr(&mut payload, IFLA_ADDRESS, &mac);
+        }
         let mut info = Vec::new();
         attr(&mut info, IFLA_INFO_KIND, b"bridge");
         attr(&mut payload, IFLA_LINKINFO, &info);
@@ -373,31 +375,20 @@ pub const RTM_NEWROUTE: u16 = 24;
 const RTA_DST: u16 = 1;
 const RTA_OIF: u16 = 4;
 const RTA_GATEWAY: u16 = 5;
-const RTA_MULTIPATH: u16 = 9;
-/// `rtm_flags`: answer with the FIB entry the lookup matched (its prefix, type and
-/// nexthop), not with the route the lookup resolved to (`ip route get fibmatch`).
-const RTM_F_FIB_MATCH: u32 = 0x2000;
 /// `rtm_type` of an ordinary route.
 pub const RTN_UNICAST: u8 = 1;
-/// `rtm_type` of an address of this host.
-pub const RTN_LOCAL: u8 = 2;
-/// `rtm_protocol` of a route the kernel made itself, such as an address's network.
-pub const RTPROT_KERNEL: u8 = 2;
 const NLM_F_REPLACE: u16 = 0x100;
 
 /// One IPv4 route the kernel answered a lookup with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Route {
-    /// `rtm_type`: [`RTN_UNICAST`], [`RTN_LOCAL`], or another kind.
+    /// `rtm_type`: [`RTN_UNICAST`] or another kind.
     pub kind: u8,
     /// The prefix length of the matched entry (32 for a resolved lookup).
     pub prefix_len: u8,
-    /// `rtm_protocol`: [`RTPROT_KERNEL`] for the route the kernel made for an address.
+    /// `rtm_protocol`: who made the route.
     pub protocol: u8,
     pub gateway: Option<std::net::Ipv4Addr>,
-    /// An ECMP route: its nexthops, and their gateways, are in `RTA_MULTIPATH`, not in
-    /// [`Route::gateway`].
-    pub multipath: bool,
     /// The output link, absent for a multipath route.
     pub oif: Option<u32>,
 }
@@ -430,7 +421,6 @@ fn parse_route(message: &Message) -> io::Result<Route> {
         prefix_len: header[1],
         protocol: header[5],
         gateway: None,
-        multipath: false,
         oif: None,
     };
     for (kind, value) in message.attrs(12) {
@@ -441,21 +431,47 @@ fn parse_route(message: &Message) -> io::Result<Route> {
             RTA_GATEWAY if value.len() == 4 => {
                 route.gateway = Some(<[u8; 4]>::try_from(value).unwrap().into())
             }
-            RTA_MULTIPATH => route.multipath = true,
             _ => {}
         }
     }
     Ok(route)
 }
 
-/// Whether a [`Rtnl::route_get`] error says that no usable route covers the address: none
-/// at all (`ENETUNREACH`), or an `unreachable` (`EHOSTUNREACH`), `prohibit` (`EACCES`) or
-/// `blackhole` (`EINVAL`) entry. Such an address is on no network of the host's.
-pub fn is_no_route(error: &io::Error) -> bool {
-    matches!(
-        error.raw_os_error(),
-        Some(libc::ENETUNREACH | libc::EHOSTUNREACH | libc::EACCES | libc::EINVAL)
-    )
+/// One IPv4 address of a link, as `ip -o -4 addr show` lists it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Address {
+    /// The index of the link that holds it.
+    pub index: u32,
+    /// The address itself (`IFA_LOCAL`; `IFA_ADDRESS` when there is no local address).
+    pub address: std::net::Ipv4Addr,
+    pub prefix_len: u8,
+}
+
+/// The address in an `RTM_NEWADDR` message, or None when it carries no IPv4 address.
+fn parse_address(message: &Message) -> Option<Address> {
+    let header = message.payload.get(..8)?;
+    if header[0] != libc::AF_INET as u8 {
+        return None;
+    }
+    let index = u32::from_ne_bytes(header[4..8].try_into().unwrap());
+    let ipv4 = |value: &[u8]| {
+        <[u8; 4]>::try_from(value)
+            .ok()
+            .map(std::net::Ipv4Addr::from)
+    };
+    let attrs = message.attrs(8);
+    let find = |wanted| {
+        attrs
+            .iter()
+            .find(|(kind, _)| *kind == wanted)
+            .and_then(|(_, v)| ipv4(v))
+    };
+    let address = find(IFA_LOCAL).or_else(|| find(IFA_ADDRESS))?;
+    Some(Address {
+        index,
+        address,
+        prefix_len: header[1],
+    })
 }
 
 impl Rtnl {
@@ -466,17 +482,11 @@ impl Rtnl {
         self.replies(sequence)
     }
 
-    /// `ip route get ADDRESS`, or with `fib_match` `ip route get fibmatch ADDRESS`: one
-    /// lookup in this namespace's routing tables, whatever their size.
-    ///
-    /// With `fib_match` an address of this host is answered with its `local` entry, which
-    /// names the link holding the address, and any other address with the entry it falls
-    /// in (a connected network, a gateway route, the default route). Without it the answer
-    /// is the route a packet to the address takes. An address with no route is the error
-    /// `ENETUNREACH`.
-    pub fn route_get(&mut self, address: std::net::Ipv4Addr, fib_match: bool) -> io::Result<Route> {
-        let flags = if fib_match { RTM_F_FIB_MATCH } else { 0 };
-        let mut payload = rtmsg(32, 0, 0, 0, 0, flags);
+    /// `ip route get ADDRESS`: the route a packet to the address takes, one lookup in this
+    /// namespace's routing tables whatever their size. An address with no route is the
+    /// error `ENETUNREACH`.
+    pub fn route_get(&mut self, address: std::net::Ipv4Addr) -> io::Result<Route> {
+        let mut payload = rtmsg(32, 0, 0, 0, 0, 0);
         attr(&mut payload, RTA_DST, &address.octets());
         let replies = self.request(RTM_GETROUTE, &payload)?;
         let reply = replies
@@ -509,6 +519,41 @@ impl Rtnl {
         attr(&mut payload, RTA_GATEWAY, &gateway.octets());
         attr(&mut payload, RTA_OIF, &index.to_ne_bytes());
         self.change(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_REPLACE, &payload)
+    }
+
+    /// `ip -o -4 addr show`: every IPv4 address in this namespace, on links that are up or
+    /// down, in one dump.
+    pub fn ipv4_addresses(&mut self) -> io::Result<Vec<Address>> {
+        let messages = self.dump(RTM_GETADDR, &[libc::AF_INET as u8, 0, 0, 0, 0, 0, 0, 0])?;
+        Ok(messages.iter().filter_map(parse_address).collect())
+    }
+
+    /// `ip route add DESTINATION/PREFIX via GATEWAY dev INDEX` in the main table; an
+    /// existing route to the destination is an `EEXIST` error.
+    pub fn add_route(
+        &mut self,
+        destination: std::net::Ipv4Addr,
+        prefix: u8,
+        gateway: std::net::Ipv4Addr,
+        index: u32,
+    ) -> io::Result<()> {
+        const RT_TABLE_MAIN: u8 = 254;
+        const RTPROT_BOOT: u8 = 3;
+        const RT_SCOPE_UNIVERSE: u8 = 0;
+        let mut payload = rtmsg(
+            prefix,
+            RT_TABLE_MAIN,
+            RTPROT_BOOT,
+            RT_SCOPE_UNIVERSE,
+            RTN_UNICAST,
+            0,
+        );
+        if prefix > 0 {
+            attr(&mut payload, RTA_DST, &destination.octets());
+        }
+        attr(&mut payload, RTA_GATEWAY, &gateway.octets());
+        attr(&mut payload, RTA_OIF, &index.to_ne_bytes());
+        self.change(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, &payload)
     }
 
     /// `ip addr del ADDRESS/PREFIX dev INDEX`.
@@ -759,28 +804,6 @@ pub fn drain_tap(queue: &OwnedFd) -> io::Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The kernel answers a route lookup that a `blackhole`, `unreachable` or `prohibit` entry
-    /// covers with that entry's error, and an address under one is on no network of the host's
-    /// (a /30 assigned there is more specific and routes); any other error is not an answer.
-    #[test]
-    fn only_the_errors_of_a_lookup_with_no_usable_route_mean_no_route() {
-        for errno in [
-            libc::ENETUNREACH,
-            libc::EHOSTUNREACH,
-            libc::EACCES,
-            libc::EINVAL,
-        ] {
-            assert!(is_no_route(&io::Error::from_raw_os_error(errno)), "{errno}");
-        }
-        for errno in [libc::EPERM, libc::ENOBUFS, libc::EBADMSG, libc::EAGAIN] {
-            assert!(
-                !is_no_route(&io::Error::from_raw_os_error(errno)),
-                "{errno}"
-            );
-        }
-        assert!(!is_no_route(&io::Error::other("not a system error")));
-    }
 
     /// The queue is emptied without waiting even when a tenant cleared non-blocking mode
     /// on it, and is left non-blocking for the next one. A socket pair stands in for the
