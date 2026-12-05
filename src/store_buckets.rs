@@ -96,13 +96,38 @@ pub fn ensure(parent: &Path, bucket: &str) -> Result<usize> {
     let fd = match open() {
         Ok(fd) => fd,
         Err(nix::errno::Errno::ENOENT) => {
-            crate::paths::ensure_dir(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
+            ensure_parent(parent).with_context(|| format!("creating {}", parent.display()))?;
             open().with_context(|| format!("opening {}", parent.display()))?
         }
         Err(errno) => return Err(errno).with_context(|| format!("opening {}", parent.display())),
     };
     ensure_at(&fd, parent, bucket)
+}
+
+/// Make the directory `parent` of a bucketed table when it is missing. Its own parent is made
+/// as before; `parent` itself is made under a name of its own, given the owner of the
+/// directory it is in when root makes it (root and the store's owner share one data
+/// directory, and every bucket takes `parent`'s owner), and renamed into place without
+/// replacing one another process made first.
+fn ensure_parent(parent: &Path) -> Result<()> {
+    let (Some(dir), Some(name)) = (
+        parent.parent().filter(|dir| !dir.as_os_str().is_empty()),
+        parent.file_name().and_then(|name| name.to_str()),
+    ) else {
+        return crate::paths::ensure_dir(parent).map_err(Into::into);
+    };
+    crate::paths::ensure_dir(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let fd = nix::fcntl::open(
+        dir,
+        OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .with_context(|| format!("opening {}", dir.display()))?;
+    if exists(&fd, name).with_context(|| at(dir, name))? {
+        return Ok(());
+    }
+    let owner = nix::sys::stat::fstat(&fd).with_context(|| format!("reading {}", dir.display()))?;
+    make_with(&fd, name, owner.st_uid, owner.st_gid, 0o755).map(|_| ())
 }
 
 /// The bucket `bucket` of `parent`, opened `O_PATH` without following a link: a descriptor
@@ -123,6 +148,17 @@ pub fn open(parent: &impl AsFd, bucket: &str) -> nix::Result<Option<OwnedFd>> {
 /// One bucket made under a name of its own, given the parent's owner and mode, then renamed
 /// into place unless another process put one there first.
 fn make(parent: &impl AsFd, name: &str, owner: &nix::sys::stat::FileStat) -> Result<bool> {
+    make_with(
+        parent,
+        name,
+        owner.st_uid,
+        owner.st_gid,
+        owner.st_mode & 0o7777,
+    )
+}
+
+/// [`make`] with the owner and the permission bits given.
+fn make_with(parent: &impl AsFd, name: &str, uid: u32, gid: u32, mode: u32) -> Result<bool> {
     let staged = format!(".{name}.{}", uuid::Uuid::new_v4().simple());
     nix::sys::stat::mkdirat(parent, staged.as_str(), Mode::from_bits_truncate(0o700))
         .with_context(|| format!("creating {staged}"))?;
@@ -132,8 +168,8 @@ fn make(parent: &impl AsFd, name: &str, owner: &nix::sys::stat::FileStat) -> Res
             nix::unistd::fchownat(
                 parent,
                 staged.as_str(),
-                Some(nix::unistd::Uid::from_raw(owner.st_uid)),
-                Some(nix::unistd::Gid::from_raw(owner.st_gid)),
+                Some(nix::unistd::Uid::from_raw(uid)),
+                Some(nix::unistd::Gid::from_raw(gid)),
                 AtFlags::AT_SYMLINK_NOFOLLOW,
             )
             .context("giving the bucket to its parent's owner")?;
@@ -141,7 +177,7 @@ fn make(parent: &impl AsFd, name: &str, owner: &nix::sys::stat::FileStat) -> Res
         nix::sys::stat::fchmodat(
             parent,
             staged.as_str(),
-            Mode::from_bits_truncate(owner.st_mode & 0o7777),
+            Mode::from_bits_truncate(mode),
             nix::sys::stat::FchmodatFlags::FollowSymlink,
         )
         .context("giving the bucket its parent's permission bits")?;
@@ -180,6 +216,26 @@ mod tests {
         let parent = root.path().join("records");
         std::fs::create_dir(&parent).unwrap();
         (root, parent)
+    }
+
+    /// Root making `vm-disks` in a store another user owns hands it to that user, so the
+    /// owner's later starts can make their buckets (#2372).
+    #[cfg(feature = "privileged-tests")]
+    #[test]
+    fn a_parent_root_makes_in_a_store_another_user_owns_is_given_to_that_owner() {
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path().join("store");
+        std::fs::create_dir(&store).unwrap();
+        std::os::unix::fs::chown(&store, Some(54321), Some(54321)).unwrap();
+        let parent = store.join("vm-disks");
+        ensure(&parent, "20").unwrap();
+        let parent_meta = std::fs::metadata(&parent).unwrap();
+        assert_eq!(parent_meta.uid(), 54321, "vm-disks owner");
+        assert_eq!(parent_meta.gid(), 54321, "vm-disks group");
+        assert_eq!(parent_meta.mode() & 0o7777, 0o755);
+        let bucket = std::fs::metadata(parent.join("20")).unwrap();
+        assert_eq!(bucket.uid(), 54321, "bucket owner");
     }
 
     fn buckets_in(parent: &Path) -> (usize, Vec<String>) {
