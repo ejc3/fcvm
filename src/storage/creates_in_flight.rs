@@ -46,7 +46,7 @@ const BTRFS_IOC_FS_INFO: libc::c_ulong = (2 << 30) | (1024 << 16) | (0x94 << 8) 
 /// None when it is not on one (or does not exist). `struct btrfs_ioctl_fs_info_args` is
 /// `max_id: u64`, `num_devices: u64` and then `fsid: [u8; 16]`.
 ///
-/// The ioctl is sent to [`directory_to_ask`], not to `snapshots_dir`: the ioctl needs an open
+/// The ioctl is sent to a descriptor from [`super::fs_handle::open_for_filesystem_ioctl`], not to `snapshots_dir`: the ioctl needs an open
 /// descriptor, and opening a directory on btrfs (`btrfs_opendir` -> `btrfs_get_dir_last_index`)
 /// takes the directory's inode lock exclusively. Every snapshot create makes its subvolume
 /// snapshots in `snapshots_dir` and holds that lock across their transaction commit, so a
@@ -54,48 +54,11 @@ const BTRFS_IOC_FS_INFO: libc::c_ulong = (2 << 30) | (1024 << 16) | (0x94 << 8) 
 /// [`take_reflink_slot`]: in `potatobench burst` at 8 wakes beside 8 sleeps the clone's disk
 /// step went from 6 to 310 ms at the median and the wake from 135 to 465 ms (#2338).
 fn filesystem_id(snapshots_dir: &Path) -> Option<[u8; 16]> {
-    let dir = std::fs::File::open(directory_to_ask(snapshots_dir)).ok()?;
+    let dir = super::fs_handle::open_for_filesystem_ioctl(snapshots_dir).ok()?;
     let mut args = [0u8; 1024];
     // SAFETY: the descriptor is open and `args` is the 1024 bytes the ioctl writes.
     let rc = unsafe { libc::ioctl(dir.as_raw_fd(), BTRFS_IOC_FS_INFO as _, args.as_mut_ptr()) };
     (rc == 0).then(|| args[16..32].try_into().unwrap())
-}
-
-/// The directory whose filesystem [`filesystem_id`] asks for: the parent of `snapshots_dir`
-/// (the data directory, in which fcvm makes no subvolume) when the two are on one mount, and
-/// so on one filesystem, which gives every process the UUID it would get from
-/// `snapshots_dir` itself. `snapshots_dir` otherwise: a mount on it, a symlink to another
-/// filesystem, or a parent that cannot be read. `statx` reads the mount ids without opening
-/// either directory.
-fn directory_to_ask(snapshots_dir: &Path) -> &Path {
-    match snapshots_dir
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        Some(parent) if mount_id(parent).is_some_and(|id| mount_id(snapshots_dir) == Some(id)) => {
-            parent
-        }
-        _ => snapshots_dir,
-    }
-}
-
-/// The id of the mount that holds `path`, following symlinks, or None when it cannot be read.
-fn mount_id(path: &Path) -> Option<u64> {
-    use std::os::unix::ffi::OsStrExt;
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-    // SAFETY: a zeroed statx is a valid buffer for the kernel to fill.
-    let mut stx: libc::statx = unsafe { std::mem::zeroed() };
-    // SAFETY: `path` is a NUL-terminated string and `stx` a live statx.
-    let rc = unsafe {
-        libc::statx(
-            libc::AT_FDCWD,
-            path.as_ptr(),
-            libc::AT_STATX_DONT_SYNC,
-            libc::STATX_MNT_ID,
-            &mut stx,
-        )
-    };
-    (rc == 0 && stx.stx_mask & libc::STATX_MNT_ID != 0).then_some(stx.stx_mnt_id)
 }
 
 /// The mark file for a directory of snapshots whose filesystem is `fsid`: one file per
@@ -512,90 +475,6 @@ mod tests {
         drop(held);
     }
 
-    /// Holds a directory's inode lock until dropped, as a snapshot create's subvolume snapshot
-    /// holds the lock of the directory it is made in across its transaction commit. A thread
-    /// lists the directory (`getdents64`) into a page registered with a userfaultfd that
-    /// answers nothing: readdir holds the directory's lock while it copies entries out, and
-    /// the copy waits on the page's fault. The lock is held from the moment the fault event
-    /// can be read, so no clock decides whether it is.
-    struct HeldDirectoryLock {
-        uffd: userfaultfd::Uffd,
-        page: *mut libc::c_void,
-        len: usize,
-        lister: Option<std::thread::JoinHandle<i64>>,
-    }
-
-    impl HeldDirectoryLock {
-        fn hold(dir: &Path) -> Self {
-            // SAFETY: sysconf has no preconditions.
-            let len = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
-            // SAFETY: a fresh anonymous mapping, unmapped in Drop after the lister is joined.
-            let page = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    len,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                    -1,
-                    0,
-                )
-            };
-            assert_ne!(page, libc::MAP_FAILED, "mapping the listing's page");
-            // Faults the kernel takes on the page (getdents64's copy) must reach the
-            // userfaultfd, so it is not user-mode-only: this needs /dev/userfaultfd or
-            // vm.unprivileged_userfaultfd=1, which every test host has (snapshot restores do).
-            let uffd = userfaultfd::UffdBuilder::new()
-                .close_on_exec(true)
-                .non_blocking(false)
-                .user_mode_only(false)
-                .create()
-                .expect("creating a userfaultfd that takes kernel faults");
-            uffd.register(page, len).expect("registering the page");
-            let handle = std::fs::File::open(dir).expect("opening the directory to list it");
-            let address = page as usize;
-            let lister = std::thread::spawn(move || {
-                use std::os::fd::AsRawFd;
-                // SAFETY: the page is mapped until this thread is joined.
-                unsafe {
-                    libc::syscall(
-                        libc::SYS_getdents64,
-                        handle.as_raw_fd(),
-                        address as *mut libc::c_void,
-                        len,
-                    )
-                }
-            });
-            match uffd.read_event().expect("reading the listing's fault") {
-                Some(userfaultfd::Event::Pagefault { .. }) => {}
-                other => panic!("the listing did not fault on its page: {other:?}"),
-            }
-            Self {
-                uffd,
-                page,
-                len,
-                lister: Some(lister),
-            }
-        }
-    }
-
-    impl Drop for HeldDirectoryLock {
-        fn drop(&mut self) {
-            // SAFETY: the range is the registered page; zeros answer the fault and wake it.
-            let _ = unsafe { self.uffd.zeropage(self.page, self.len, true) };
-            if let Some(lister) = self.lister.take() {
-                let listed = lister.join().expect("the lister panicked");
-                if !std::thread::panicking() {
-                    assert!(
-                        listed > 0,
-                        "the listing failed after its fault was answered"
-                    );
-                }
-            }
-            // SAFETY: the lister has returned, so nothing uses the page.
-            unsafe { libc::munmap(self.page, self.len) };
-        }
-    }
-
     /// A clone's checks of the mark (and a create's marking) return while the directory of
     /// snapshots is locked, as a sleep's subvolume snapshot locks it across a transaction
     /// commit. Opening that directory to ask for its filesystem's UUID waited for the lock in
@@ -613,7 +492,7 @@ mod tests {
             filesystem_id(&snapshots).is_some(),
             "the store is not btrfs here"
         );
-        let held = HeldDirectoryLock::hold(&snapshots);
+        let held = crate::storage::fs_handle::testing::HeldDirectoryLock::hold(&snapshots);
         let (sender, results) = std::sync::mpsc::channel();
         let dir = snapshots.clone();
         let checker = std::thread::spawn(move || {
@@ -633,24 +512,6 @@ mod tests {
             marked && seen && slot,
             "marked {marked}, seen {seen}, slot {slot}"
         );
-    }
-
-    /// The directory the filesystem id is asked of is the parent of the directory of
-    /// snapshots on one mount, and the directory itself when the parent is unknown.
-    #[test]
-    fn the_filesystem_id_is_asked_of_the_parent_on_its_mount() {
-        let root = tempfile::tempdir().unwrap();
-        let snapshots = root.path().join("snapshots");
-        std::fs::create_dir(&snapshots).unwrap();
-        assert_eq!(directory_to_ask(&snapshots), root.path());
-        assert_eq!(
-            directory_to_ask(Path::new("snapshots")),
-            Path::new("snapshots")
-        );
-        let missing = root.path().join("missing");
-        assert_eq!(directory_to_ask(&missing), missing.as_path());
-        // /proc is a mount of its own on every Linux host: its parent is another filesystem
-        assert_eq!(directory_to_ask(Path::new("/proc")), Path::new("/proc"));
     }
 
     /// The mark file does not exist at its path until it has its final mode: it is staged

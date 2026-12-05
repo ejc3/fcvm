@@ -140,12 +140,12 @@ pub fn drop_deleted_subvolumes(path: &Path) -> Option<u32> {
 
 /// [`drop_deleted_subvolumes`] with the in-flight lock in `lock_dir` and the helper started
 /// by `helper` (a command to which the helper's arguments are added).
-fn ask(
+pub(crate) fn ask(
     path: &Path,
     lock_dir: &Path,
     helper: impl FnOnce() -> std::process::Command,
 ) -> Option<u32> {
-    let dir = std::fs::File::open(path).ok()?;
+    let dir = super::fs_handle::open_for_filesystem_ioctl(path).ok()?;
     let waiting = queued(&dir).filter(|&count| count > 0)?;
     let uuid = filesystem_uuid(&dir)?;
     let lock = take_in_flight(&lock_dir.join(lock_name(&uuid)))?;
@@ -372,6 +372,9 @@ fn helper_main(lock: &std::ffi::OsStr, dir: &Path) -> i32 {
     if unsafe { libc::fcntl(lock, libc::F_GETFD) } < 0 {
         return 2;
     }
+    // Opened by name, unlike `ask`'s descriptor: nothing waits for this process, so an open of
+    // a directory a create holds locked delays only the request, which waits for a commit
+    // anyway, and the helper test holds the open on a FIFO.
     let Ok(dir) = std::fs::File::open(dir) else {
         return 1;
     };
