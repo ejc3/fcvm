@@ -145,7 +145,7 @@ pub(crate) fn ask(
     lock_dir: &Path,
     helper: impl FnOnce() -> std::process::Command,
 ) -> Option<u32> {
-    let dir = std::fs::File::open(path).ok()?;
+    let dir = super::fs_handle::open_for_filesystem_ioctl(path).ok()?;
     let waiting = queued(&dir).filter(|&count| count > 0)?;
     let uuid = filesystem_uuid(&dir)?;
     let lock = take_in_flight(&lock_dir.join(lock_name(&uuid)))?;
@@ -372,7 +372,7 @@ fn helper_main(lock: &std::ffi::OsStr, dir: &Path) -> i32 {
     if unsafe { libc::fcntl(lock, libc::F_GETFD) } < 0 {
         return 2;
     }
-    let Ok(dir) = std::fs::File::open(dir) else {
+    let Ok(dir) = super::fs_handle::open_for_filesystem_ioctl(dir) else {
         return 1;
     };
     let mut transid = 0u64;
