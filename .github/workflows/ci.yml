@@ -880,17 +880,8 @@ jobs:
           needed=$(wc -l < "${{ runner.temp }}/apt-wanted.txt")
           # apt takes a file already in the archives directory on its size alone, so every
           # restored file is checked here against the hash in the fresh package lists, and one
-          # that does not match (or has no SHA256 there) is removed and downloaded again.
-          cached=0
-          while read -r _ name _ hash; do
-            f="$APT_DIR/$name"
-            [ -f "$f" ] || continue
-            if [ "${hash#SHA256:}" != "$hash" ] && [ "$(sha256sum < "$f" | cut -d' ' -f1)" = "${hash#SHA256:}" ]; then
-              cached=$((cached + 1))
-            else
-              sudo rm -f "$f"
-            fi
-          done < "$uris"
+          # that does not match is removed and downloaded again.
+          cached=$(./fcvm/scripts/ci-apt-verify-archives.sh "$APT_DIR" "$uris")
           ls "$APT_DIR" > "${{ runner.temp }}/apt-before.txt"
           ./fcvm/scripts/ci-apt-get.sh install -y -o Dir::Cache::archives="$APT_DIR" $APT_PACKAGES
           # Keep only the files this package set needs, then hand the directory back for the cache save.
@@ -1284,17 +1275,8 @@ jobs:
           needed=$(wc -l < "${{ runner.temp }}/apt-wanted.txt")
           # apt takes a file already in the archives directory on its size alone, so every
           # restored file is checked here against the hash in the fresh package lists, and one
-          # that does not match (or has no SHA256 there) is removed and downloaded again.
-          cached=0
-          while read -r _ name _ hash; do
-            f="$APT_DIR/$name"
-            [ -f "$f" ] || continue
-            if [ "${hash#SHA256:}" != "$hash" ] && [ "$(sha256sum < "$f" | cut -d' ' -f1)" = "${hash#SHA256:}" ]; then
-              cached=$((cached + 1))
-            else
-              sudo rm -f "$f"
-            fi
-          done < "$uris"
+          # that does not match is removed and downloaded again.
+          cached=$(./fcvm/scripts/ci-apt-verify-archives.sh "$APT_DIR" "$uris")
           ls "$APT_DIR" > "${{ runner.temp }}/apt-before.txt"
           ./fcvm/scripts/ci-apt-get.sh install -y -o Dir::Cache::archives="$APT_DIR" $APT_PACKAGES
           # Keep only the files this package set needs, then hand the directory back for the cache save.

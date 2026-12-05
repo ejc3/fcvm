@@ -4583,9 +4583,10 @@ fn host_jobs_install_from_cached_apt_archives_and_save_on_a_miss() {
             "{job}: Install dependencies must install from the cached archives directory"
         );
         // apt takes a file already in its archives directory on size alone, so the step
-        // checks every restored file's SHA256 itself, before the install.
-        let check = run.find("sha256sum <").unwrap_or_else(|| {
-            panic!("{job}: restored archives must be checked against the package lists' SHA256")
+        // checks every restored file against the package lists' hash itself, before the
+        // install (`ci_apt_verify_archives_accepts_the_hash_algorithm_apt_prints`).
+        let check = run.find("ci-apt-verify-archives.sh").unwrap_or_else(|| {
+            panic!("{job}: restored archives must be checked with ci-apt-verify-archives.sh")
         });
         let installs = run.find("ci-apt-get.sh install").unwrap();
         assert!(
@@ -4617,6 +4618,73 @@ fn host_jobs_install_from_cached_apt_archives_and_save_on_a_miss() {
                 "{job}: a cache service failure must not fail the job"
             );
         }
+    }
+}
+
+/// `apt-get install --print-uris` names the hash algorithm apt chose per package, and on
+/// Ubuntu 24.04 that is MD5Sum for archive packages. The check that only knew SHA256 removed
+/// every restored file, so the Host jobs logged `from_cache=0` with a cache hit (#2356).
+#[test]
+fn ci_apt_verify_archives_accepts_the_hash_algorithm_apt_prints() {
+    use std::process::Command;
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-apt-verify-archives.sh");
+    let tmp = tempfile::tempdir().expect("fixture dir");
+    let dir = tmp.path().join("archives");
+    std::fs::create_dir(&dir).unwrap();
+    let hash = |tool: &str, data: &str| -> String {
+        let f = tmp.path().join("data");
+        std::fs::write(&f, data).unwrap();
+        let out = Command::new(tool).arg(&f).output().expect("hash tool");
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .split(' ')
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    let mut uris = String::new();
+    for (name, tool, label, data) in [
+        ("a_1_all.deb", "md5sum", "MD5Sum", "a"),
+        ("b_1%3a2_all.deb", "sha256sum", "SHA256", "b"),
+        ("c_1_all.deb", "sha512sum", "SHA512", "c"),
+        ("d_1_all.deb", "sha1sum", "SHA1", "d"),
+    ] {
+        std::fs::write(dir.join(name), data).unwrap();
+        uris += &format!("'http://x/{name}' {name} 1 {label}:{}\n", hash(tool, data));
+    }
+    // Wrong content, an algorithm the script does not know, and a file that was not restored.
+    std::fs::write(dir.join("e_1_all.deb"), "changed").unwrap();
+    uris += &format!(
+        "'http://x/e' e_1_all.deb 1 MD5Sum:{}\n",
+        hash("md5sum", "e")
+    );
+    std::fs::write(dir.join("f_1_all.deb"), "f").unwrap();
+    uris += "'http://x/f' f_1_all.deb 1 BLAKE:00\n";
+    uris += "'http://x/g' g_1_all.deb 1 MD5Sum:00\n";
+    let list = tmp.path().join("uris");
+    std::fs::write(&list, uris).unwrap();
+    let out = Command::new("bash")
+        .arg(&script)
+        .arg(&dir)
+        .arg(&list)
+        .env("SUDO", "")
+        .output()
+        .expect("bash must be runnable");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "4", "{out:?}");
+    for kept in [
+        "a_1_all.deb",
+        "b_1%3a2_all.deb",
+        "c_1_all.deb",
+        "d_1_all.deb",
+    ] {
+        assert!(
+            dir.join(kept).exists(),
+            "{kept} matched its hash and must stay"
+        );
+    }
+    for gone in ["e_1_all.deb", "f_1_all.deb"] {
+        assert!(!dir.join(gone).exists(), "{gone} must be removed");
     }
 }
 
