@@ -312,13 +312,15 @@ impl Rtnl {
         Err(last.expect("at least one attempt was made"))
     }
 
-    /// `ip link add NAME address MAC type bridge`.
-    pub fn add_bridge(&mut self, name: &str, mac: [u8; 6]) -> io::Result<()> {
+    /// `ip link add NAME [address MAC] type bridge`.
+    pub fn add_bridge(&mut self, name: &str, mac: Option<[u8; 6]>) -> io::Result<()> {
         let mut payload = ifinfomsg(0, 0, 0);
         let mut ifname = name.as_bytes().to_vec();
         ifname.push(0);
         attr(&mut payload, IFLA_IFNAME, &ifname);
-        attr(&mut payload, IFLA_ADDRESS, &mac);
+        if let Some(mac) = mac {
+            attr(&mut payload, IFLA_ADDRESS, &mac);
+        }
         let mut info = Vec::new();
         attr(&mut info, IFLA_INFO_KIND, b"bridge");
         attr(&mut payload, IFLA_LINKINFO, &info);
@@ -366,6 +368,206 @@ impl Rtnl {
         attr(&mut payload, IFA_LOCAL, &address.octets());
         attr(&mut payload, IFA_ADDRESS, &address.octets());
         self.change(RTM_NEWADDR, NLM_F_CREATE | NLM_F_EXCL, &payload)
+    }
+}
+
+pub const RTM_NEWROUTE: u16 = 24;
+const RTA_DST: u16 = 1;
+const RTA_OIF: u16 = 4;
+const RTA_GATEWAY: u16 = 5;
+/// `rtm_type` of an ordinary route.
+pub const RTN_UNICAST: u8 = 1;
+const NLM_F_REPLACE: u16 = 0x100;
+
+/// One IPv4 route the kernel answered a lookup with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Route {
+    /// `rtm_type`: [`RTN_UNICAST`] or another kind.
+    pub kind: u8,
+    /// The prefix length of the matched entry (32 for a resolved lookup).
+    pub prefix_len: u8,
+    /// `rtm_protocol`: who made the route.
+    pub protocol: u8,
+    pub gateway: Option<std::net::Ipv4Addr>,
+    /// The output link, absent for a multipath route.
+    pub oif: Option<u32>,
+}
+
+/// `struct rtmsg` for an IPv4 route: family, destination prefix, source prefix, tos,
+/// table, protocol, scope, type, flags.
+fn rtmsg(dst_len: u8, table: u8, protocol: u8, scope: u8, kind: u8, flags: u32) -> Vec<u8> {
+    let mut out = vec![
+        libc::AF_INET as u8,
+        dst_len,
+        0,
+        0,
+        table,
+        protocol,
+        scope,
+        kind,
+    ];
+    out.extend_from_slice(&flags.to_ne_bytes());
+    out
+}
+
+/// The route in an `RTM_NEWROUTE` message.
+fn parse_route(message: &Message) -> io::Result<Route> {
+    let header = message
+        .payload
+        .get(..12)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short rtmsg"))?;
+    let mut route = Route {
+        kind: header[7],
+        prefix_len: header[1],
+        protocol: header[5],
+        gateway: None,
+        oif: None,
+    };
+    for (kind, value) in message.attrs(12) {
+        match kind {
+            RTA_OIF if value.len() == 4 => {
+                route.oif = Some(u32::from_ne_bytes(value.try_into().unwrap()))
+            }
+            RTA_GATEWAY if value.len() == 4 => {
+                route.gateway = Some(<[u8; 4]>::try_from(value).unwrap().into())
+            }
+            _ => {}
+        }
+    }
+    Ok(route)
+}
+
+/// One IPv4 address of a link, as `ip -o -4 addr show` lists it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Address {
+    /// The index of the link that holds it.
+    pub index: u32,
+    /// The address itself (`IFA_LOCAL`; `IFA_ADDRESS` when there is no local address).
+    pub address: std::net::Ipv4Addr,
+    pub prefix_len: u8,
+}
+
+/// The address in an `RTM_NEWADDR` message, or None when it carries no IPv4 address.
+fn parse_address(message: &Message) -> Option<Address> {
+    let header = message.payload.get(..8)?;
+    if header[0] != libc::AF_INET as u8 {
+        return None;
+    }
+    let index = u32::from_ne_bytes(header[4..8].try_into().unwrap());
+    let ipv4 = |value: &[u8]| {
+        <[u8; 4]>::try_from(value)
+            .ok()
+            .map(std::net::Ipv4Addr::from)
+    };
+    let attrs = message.attrs(8);
+    let find = |wanted| {
+        attrs
+            .iter()
+            .find(|(kind, _)| *kind == wanted)
+            .and_then(|(_, v)| ipv4(v))
+    };
+    let address = find(IFA_LOCAL).or_else(|| find(IFA_ADDRESS))?;
+    Some(Address {
+        index,
+        address,
+        prefix_len: header[1],
+    })
+}
+
+impl Rtnl {
+    /// A request answered with messages and then an acknowledgement (`RTM_GET*` for one
+    /// object): the messages.
+    fn request(&mut self, kind: u16, payload: &[u8]) -> io::Result<Vec<Message>> {
+        let sequence = self.send(kind, NLM_F_ACK, payload)?;
+        self.replies(sequence)
+    }
+
+    /// `ip route get ADDRESS`: the route a packet to the address takes, one lookup in this
+    /// namespace's routing tables whatever their size. An address with no route is the
+    /// error `ENETUNREACH`.
+    pub fn route_get(&mut self, address: std::net::Ipv4Addr) -> io::Result<Route> {
+        let mut payload = rtmsg(32, 0, 0, 0, 0, 0);
+        attr(&mut payload, RTA_DST, &address.octets());
+        let replies = self.request(RTM_GETROUTE, &payload)?;
+        let reply = replies
+            .iter()
+            .find(|m| m.kind == RTM_NEWROUTE)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no route in the reply"))?;
+        parse_route(reply)
+    }
+
+    /// `ip route replace DESTINATION/PREFIX via GATEWAY dev INDEX` in the main table.
+    pub fn replace_route(
+        &mut self,
+        destination: std::net::Ipv4Addr,
+        prefix: u8,
+        gateway: std::net::Ipv4Addr,
+        index: u32,
+    ) -> io::Result<()> {
+        const RT_TABLE_MAIN: u8 = 254;
+        const RTPROT_BOOT: u8 = 3;
+        const RT_SCOPE_UNIVERSE: u8 = 0;
+        let mut payload = rtmsg(
+            prefix,
+            RT_TABLE_MAIN,
+            RTPROT_BOOT,
+            RT_SCOPE_UNIVERSE,
+            RTN_UNICAST,
+            0,
+        );
+        attr(&mut payload, RTA_DST, &destination.octets());
+        attr(&mut payload, RTA_GATEWAY, &gateway.octets());
+        attr(&mut payload, RTA_OIF, &index.to_ne_bytes());
+        self.change(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_REPLACE, &payload)
+    }
+
+    /// `ip -o -4 addr show`: every IPv4 address in this namespace, on links that are up or
+    /// down, in one dump.
+    pub fn ipv4_addresses(&mut self) -> io::Result<Vec<Address>> {
+        let messages = self.dump(RTM_GETADDR, &[libc::AF_INET as u8, 0, 0, 0, 0, 0, 0, 0])?;
+        Ok(messages.iter().filter_map(parse_address).collect())
+    }
+
+    /// `ip route add DESTINATION/PREFIX via GATEWAY dev INDEX` in the main table; an
+    /// existing route to the destination is an `EEXIST` error.
+    pub fn add_route(
+        &mut self,
+        destination: std::net::Ipv4Addr,
+        prefix: u8,
+        gateway: std::net::Ipv4Addr,
+        index: u32,
+    ) -> io::Result<()> {
+        const RT_TABLE_MAIN: u8 = 254;
+        const RTPROT_BOOT: u8 = 3;
+        const RT_SCOPE_UNIVERSE: u8 = 0;
+        let mut payload = rtmsg(
+            prefix,
+            RT_TABLE_MAIN,
+            RTPROT_BOOT,
+            RT_SCOPE_UNIVERSE,
+            RTN_UNICAST,
+            0,
+        );
+        if prefix > 0 {
+            attr(&mut payload, RTA_DST, &destination.octets());
+        }
+        attr(&mut payload, RTA_GATEWAY, &gateway.octets());
+        attr(&mut payload, RTA_OIF, &index.to_ne_bytes());
+        self.change(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, &payload)
+    }
+
+    /// `ip addr del ADDRESS/PREFIX dev INDEX`.
+    pub fn del_address(
+        &mut self,
+        index: u32,
+        address: std::net::Ipv4Addr,
+        prefix: u8,
+    ) -> io::Result<()> {
+        let mut payload = vec![libc::AF_INET as u8, prefix, 0, 0];
+        payload.extend_from_slice(&index.to_ne_bytes());
+        attr(&mut payload, IFA_LOCAL, &address.octets());
+        attr(&mut payload, IFA_ADDRESS, &address.octets());
+        self.change(RTM_DELADDR, 0, &payload)
     }
 }
 
@@ -455,6 +657,20 @@ pub fn link_index(name: &str) -> io::Result<u32> {
         0 => Err(io::Error::last_os_error()),
         index => Ok(index),
     }
+}
+
+/// The name of the link `index` in this namespace, or None when it has none (it was
+/// deleted since its index was read).
+pub fn link_name(index: u32) -> Option<String> {
+    let mut name = [0 as libc::c_char; libc::IF_NAMESIZE];
+    // SAFETY: the buffer is IF_NAMESIZE long, as if_indextoname requires.
+    let found = unsafe { libc::if_indextoname(index, name.as_mut_ptr()) };
+    if found.is_null() {
+        return None;
+    }
+    // SAFETY: if_indextoname wrote a NUL-terminated name into the buffer.
+    let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
+    Some(name.to_string_lossy().into_owned())
 }
 
 const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
