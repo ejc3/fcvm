@@ -17,6 +17,7 @@ scripts/check-bridge-teardown-kernel.sh
 scripts/check-host-kernel-build.sh
 scripts/check-runner-kernel.py
 scripts/ci-apt-get.sh
+scripts/ci-apt-verify-archives.sh
 scripts/ci-dstate-watchdog.sh
 scripts/ci-install-firecracker.sh
 scripts/ci-pool/ci_pool.py
