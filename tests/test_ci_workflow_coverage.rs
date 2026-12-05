@@ -3560,6 +3560,191 @@ esac
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The Containerfiles a test builds: the string literals in `tests/` that name one.
+fn containerfiles_tests_build() -> BTreeSet<String> {
+    fn walk(dir: &std::path::Path, found: &mut BTreeSet<String>) {
+        for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, found);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for (at, _) in text.match_indices("\"Containerfile.") {
+                let name: String = text[at + 1..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
+                    .collect();
+                // This function's own pattern names no file.
+                if name.len() > "Containerfile.".len() {
+                    found.insert(name);
+                }
+            }
+        }
+    }
+    let mut found = BTreeSet::new();
+    walk(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests"),
+        &mut found,
+    );
+    found
+}
+
+/// Every package fetch in an image a test builds goes through `scripts/image-apt-get.sh`,
+/// which refreshes the index and tries again when a fetch fails. A test builds its image
+/// when the runner has none, so a mirror error during the build failed the test before any
+/// VM started: on 2026-11-19 both arm64 Host-Root lanes of one run on main failed
+/// test_nested_l2_nfs with `nginx-common_1.24.0-2ubuntu7.20_all.deb  404  Not Found`
+/// from the ports mirror (#2189). The helper is copied into each stage that uses it, before
+/// its first use.
+#[test]
+fn images_the_tests_build_fetch_packages_through_image_apt_get() {
+    const COPY: &str = "COPY scripts/image-apt-get.sh /usr/local/bin/image-apt-get";
+    let files = containerfiles_tests_build();
+    for expected in [
+        "Containerfile.nested",
+        "Containerfile.pjdfstest",
+        "Containerfile.vsock-integrity",
+    ] {
+        assert!(
+            files.contains(expected),
+            "no test names {expected}: the scan of tests/ is broken ({files:?})"
+        );
+    }
+    let mut fetches = 0usize;
+    let mut findings = Vec::new();
+    for name in &files {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(name);
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{} is named by a test: {e}", path.display()));
+        // Instructions, with continuation lines joined and comment lines dropped.
+        let mut instructions = Vec::new();
+        let mut current = String::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') || (trimmed.is_empty() && current.is_empty()) {
+                continue;
+            }
+            match trimmed.strip_suffix('\\') {
+                Some(head) => {
+                    current.push_str(head);
+                    current.push(' ');
+                }
+                None => {
+                    current.push_str(trimmed);
+                    instructions.push(std::mem::take(&mut current));
+                }
+            }
+        }
+        let mut copied = false;
+        for instruction in &instructions {
+            if instruction.starts_with("FROM ") {
+                copied = false;
+            } else if instruction == COPY {
+                copied = true;
+            } else if instruction.starts_with("RUN ") && instruction.contains("apt-get") {
+                fetches += 1;
+                if instruction.replace("image-apt-get", "").contains("apt-get") {
+                    findings.push(format!(
+                        "{name}: apt-get outside image-apt-get: `{instruction}`"
+                    ));
+                } else if !copied {
+                    findings.push(format!(
+                        "{name}: image-apt-get used in a stage without `{COPY}` before it"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        fetches > 0,
+        "found no package fetch in {files:?}: a check that inspects nothing must not pass"
+    );
+    assert!(findings.is_empty(), "{}", findings.join("\n"));
+}
+
+/// `scripts/image-apt-get.sh` runs `apt-get update` and then the caller's command, and runs
+/// both again when either fails, a bounded number of times, returning apt-get's last status.
+/// Driven with a fake apt-get that records its arguments and plays one outcome per call:
+/// `404` prints apt's not-found error and exits 100, anything else exits 0.
+#[test]
+fn image_apt_get_refreshes_the_index_and_tries_again_when_a_fetch_fails() {
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/image-apt-get.sh");
+    let dir = std::env::temp_dir().join(format!("fcvm-image-apt-get-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fake = dir.join("apt-get");
+    std::fs::write(
+        &fake,
+        r#"#!/bin/sh
+d=$(dirname "$0")
+echo "$*" >> "$d/calls"
+step=$(sed -n "$(wc -l < "$d/calls")p" "$d/plan")
+case "$step" in
+  404) echo 'E: Failed to fetch http://ports.ubuntu.com/ubuntu-ports/pool/main/n/nginx/nginx-common_1.24.0-2ubuntu7.20_all.deb  404  Not Found'; exit 100 ;;
+  *) exit 0 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |plan: &[&str]| -> (Option<i32>, Vec<String>) {
+        let _ = std::fs::remove_file(dir.join("calls"));
+        std::fs::write(dir.join("plan"), plan.join("\n") + "\n").unwrap();
+        let out = std::process::Command::new("sh")
+            .arg(&script)
+            .args(["install", "-y", "nginx"])
+            .env("APT_GET", &fake)
+            .env("IMAGE_APT_RETRY_S", "0")
+            .output()
+            .expect("sh must be runnable");
+        let calls = std::fs::read_to_string(dir.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        (out.status.code(), calls)
+    };
+    let update = "-o Acquire::Retries=3 update";
+    let install = "-o Acquire::Retries=3 install -y nginx";
+
+    let (code, calls) = run(&["ok", "404", "ok", "ok"]);
+    assert_eq!(
+        code,
+        Some(0),
+        "a fetch that succeeds on the second try: {calls:?}"
+    );
+    assert_eq!(
+        calls,
+        [update, install, update, install],
+        "the index is refreshed before each try"
+    );
+
+    let (code, calls) = run(&["404", "ok", "ok"]);
+    assert_eq!(
+        code,
+        Some(0),
+        "a refused index fetch is tried again: {calls:?}"
+    );
+    assert_eq!(calls, [update, update, install]);
+
+    let (code, calls) = run(&["ok", "404", "ok", "404", "ok", "404", "ok", "ok"]);
+    assert_eq!(
+        code,
+        Some(100),
+        "after the last try, apt-get's status: {calls:?}"
+    );
+    assert_eq!(
+        calls.len(),
+        6,
+        "three tries of update and install, no fourth: {calls:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// "Save disk I/O record" must save a finished record of this job's own sampler. It ran
 /// `pkill -x iostat` and copied `/tmp/fcvm-iostat.log` straight away: the copy raced the
 /// sampler's last write, and on a runner that streams jobs, a job whose sampler never
