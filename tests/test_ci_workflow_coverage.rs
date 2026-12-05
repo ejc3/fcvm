@@ -4688,6 +4688,28 @@ fn ci_apt_verify_archives_accepts_the_hash_algorithm_apt_prints() {
     }
 }
 
+/// A mismatched archive that cannot be removed must fail the step, not be installed.
+#[test]
+fn ci_apt_verify_archives_fails_when_a_mismatched_file_cannot_be_removed() {
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-apt-verify-archives.sh");
+    let tmp = tempfile::tempdir().expect("fixture dir");
+    std::fs::write(tmp.path().join("a_1_all.deb"), "changed").unwrap();
+    let list = tmp.path().join("uris");
+    std::fs::write(&list, "'http://x/a' a_1_all.deb 1 MD5Sum:00\n").unwrap();
+    let out = std::process::Command::new("bash")
+        .arg(&script)
+        .arg(tmp.path())
+        .arg(&list)
+        .env("SUDO", "false")
+        .output()
+        .expect("bash must be runnable");
+    assert!(
+        !out.status.success(),
+        "a failed removal must fail the script: {out:?}"
+    );
+}
+
 /// The Lean model of the vCPU wake-up path (`verify/`) is checked by a workflow of its own,
 /// `verify.yml`, whose one job runs `lake build`: every proof, every recorded break and the
 /// axiom check. It is not in `Summary`, so these are the ways it could stop checking while

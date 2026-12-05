@@ -34,7 +34,7 @@ while read -r _ name _ hash; do
   if [ -n "$tool" ] && [ "$($tool < "$f" | cut -d' ' -f1)" = "$want" ]; then
     cached=$((cached + 1))
   else
-    $sudo_cmd rm -f "$f"
+    $sudo_cmd rm -f "$f" || exit 1
   fi
 done < "$uris"
 echo "$cached"
