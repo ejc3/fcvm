@@ -115,6 +115,20 @@ def public(host, port, family):
     raise RuntimeError("no reachable public endpoint in this family")
 
 
+def no_broadcast_answer(answered, errors):
+    """What /live said to a playback request that brought no broadcast URL: "error" (it
+    answered with an error, whose text is the coordinator's and is not printed), "silent" (no
+    admission came back), "no token" (an admission without a broadcast token) or "empty" (a
+    token without a value)."""
+    if errors:
+        return "error"
+    if answered is None:
+        return "silent"
+    if not answered.get("broadcast"):
+        return "no token"
+    return "empty"
+
+
 class WebSocketClosed(RuntimeError):
     """The peer closed the connection, distinct from a malformed WebSocket message."""
 
@@ -1281,6 +1295,8 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
         cooldown = ec2_relaunch_cooldown_seconds()
         state, admission = {}, {}
         seat, reconnects, viewer = None, 0, None
+        # Each `error` /live sent this connection, oldest first: what a refused request was told.
+        errors = []
         def take(message):
             nonlocal state, admission, seat, viewer
             if message.get("type") == "snapshot":
@@ -1290,6 +1306,8 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
                 seat = message.get("seat")
             elif message.get("type") == "hello":
                 viewer = message.get("viewer")
+            elif message.get("type") == "error":
+                errors.append(message.get("reason"))
         def reopen(limit):
             """Replace a /live connection that closed or dropped with a new one that sends the
             seat ticket first, at most three times in the run and only before `limit`; False
@@ -1398,13 +1416,22 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
                                         lambda: (state, admission, viewer), settle_seconds)
         if broadcast:
             step("broadcast: a fresh playback token")
-            before = admission
+            before, errors_before = admission, len(errors)
             connection.send({"type": "playback"})
             until(lambda s: admission is not before and (admission.get("broadcast") or {}).get("value"),
                   by=time.monotonic() + 30)
-            url = (admission.get("broadcast") or {}).get("value") if admission is not before else None
+            answered = admission if admission is not before else None
+            url = ((answered or {}).get("broadcast") or {}).get("value")
             if not url:
-                raise AssertionError("the coordinator gave this viewer no broadcast to play")
+                # One literal message per answer: only literal messages reach the log.
+                why = no_broadcast_answer(answered, errors[errors_before:])
+                if why == "error":
+                    raise AssertionError("no broadcast to play: /live answered the playback request with an error")
+                if why == "silent":
+                    raise AssertionError("no broadcast to play: /live sent no admission within 30 s of the playback request")
+                if why == "no token":
+                    raise AssertionError("no broadcast to play: the coordinator's admission carried no broadcast token")
+                raise AssertionError("no broadcast to play: the coordinator's broadcast token had no value")
             prove_broadcast(url, family)
             print(json.dumps({"broadcast": True, "family": family}), flush=True)
         if not relaunch:
