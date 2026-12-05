@@ -1116,6 +1116,19 @@ async fn recover_source<S: RecoverySteps>(
             ),
         },
         Recovery::Parked(parked) => {
+            // A finished park stopped nvidia-persistenced, so a daemon running now was started
+            // by an unpark that was killed with its exec. It still holds its pid file, and the
+            // daemon this unpark starts fails with "Failed to lock PID file": stop it first,
+            // and wait for it to exit if it is already dying.
+            if steps.persistenced_running() {
+                if let Err(error) = steps.stop_persistenced().await {
+                    if steps.persistenced_running() {
+                        return Err(error.context(
+                            "stopping the nvidia-persistenced of an unpark that did not finish",
+                        ));
+                    }
+                }
+            }
             steps.unpark(&parked).await?;
             remove_if_present(&files.journal)
         }
@@ -1431,8 +1444,53 @@ mod tests {
         }
         async fn unpark(&self, _parked: &Parked) -> Result<()> {
             self.calls.lock().unwrap().push("unpark".to_string());
+            // The bring-up starts nvidia-persistenced, which refuses while another holds
+            // its pid file.
+            if self.persistenced_running() {
+                bail!("nvidia-persistenced failed: Failed to lock PID file");
+            }
             Ok(())
         }
+    }
+
+    /// A create killed during its unpark leaves the record and the nvidia-persistenced that
+    /// unpark started. The guard's unpark stops that daemon before its own bring-up starts
+    /// one, so the source gets its processes back (measured on a g4dn.metal: the guard's
+    /// unpark failed with "Failed to lock PID file" and left the renderer checkpointed).
+    /// RED WITHOUT THE STOP: the unpark fails and the record stays.
+    #[tokio::test]
+    async fn an_unpark_after_a_killed_unpark_stops_the_daemon_it_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = ParkFiles::in_dir(dir.path());
+        Parked {
+            pids: vec![7],
+            uuids: vec!["GPU-a".to_string()],
+            addresses: vec!["0000:00:07.0".to_string()],
+            hook: None,
+            hook_prepared: false,
+        }
+        .store(&files.record)
+        .unwrap();
+        let guest = FakeGuest {
+            persistenced_running: true.into(),
+            ..FakeGuest::default()
+        };
+        recover_source(&guest, &files, None).await.unwrap();
+        assert_eq!(
+            *guest.calls.lock().unwrap(),
+            ["stop persistenced", "unpark"]
+        );
+        // The daemon is already exiting, so the stop finds it gone: the unpark still runs.
+        let guest = FakeGuest {
+            persistenced_running: true.into(),
+            persistenced_exits_before_the_stop: true,
+            ..FakeGuest::default()
+        };
+        recover_source(&guest, &files, None).await.unwrap();
+        assert_eq!(
+            *guest.calls.lock().unwrap(),
+            ["stop persistenced", "unpark"]
+        );
     }
 
     /// An unpark of a park killed before its record undoes the journal and removes it; with
