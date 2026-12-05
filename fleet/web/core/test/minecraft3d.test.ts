@@ -27,6 +27,7 @@ import {
   sceneOf,
   scenePlayer,
   shotOf,
+  stillShotOf,
   shotCue,
   cutOf,
   RECENT_CUT_MS,
@@ -317,6 +318,38 @@ describe("the camera", () => {
     expect(at(1000, true)).toBe(at(987_654, true));
     expect(shotOf({ scene: s, players, seed: 2, timeMs: 0, still: true }).kind).toBe("wide");
     expect(at(0, true, 2)).not.toBe(at(0, true, 3));
+  });
+
+  it("keeps a still tile's view while its world changes, and lifts it only for ground that reaches the eye", () => {
+    const inp = (scene: typeof s) => ({ scene, players, seed: 2, timeMs: 0, still: true });
+    const first = stillShotOf(null, inp(s));
+    expect(first).toEqual(shotOf(inp(s)));
+    const raise = (cols: number[], to: number) => {
+      const ground = s.ground.slice();
+      for (const i of cols) ground[i] = to;
+      return { ...s, ground };
+    };
+    // the bots build at the middle of the region: the view drawn from the new world would move
+    const mid = Math.floor(s.h / 2) * s.w + Math.floor(s.w / 2);
+    const built = raise([mid], s.ground[mid]! + 5);
+    expect(shotOf(inp(built)).cam.eye).not.toEqual(first.cam.eye);
+    // and the tile keeps the view it had, through any number of such changes
+    expect(stillShotOf(first, inp(built))).toBe(first);
+    expect(stillShotOf(stillShotOf(first, inp(built)), inp(s))).toBe(first);
+    // ground that reaches the eye lifts it above that ground, from the same side (a large region,
+    // where the eye stands inside it)
+    const big = sceneOf(world({}, 512), null);
+    const high = stillShotOf(null, inp(big));
+    const [ex, ey, ez] = high.cam.eye;
+    expect(ex >= 0 && ex < big.w && ez >= 0 && ez < big.h).toBe(true);
+    const ground = big.ground.slice();
+    for (let dz = -2; dz <= 2; dz++) for (let dx = -2; dx <= 2; dx++) ground[Math.floor(ez + dz) * big.w + Math.floor(ex + dx)] = Math.ceil(ey);
+    const lifted = stillShotOf(high, inp({ ...big, ground }));
+    expect(lifted.cam.eye[1]).toBeGreaterThan(ey);
+    expect([lifted.cam.eye[0], lifted.cam.eye[2]]).toEqual([ex, ez]);
+    // a moving tile, or a tile at another place in the wall, takes its own view
+    expect(stillShotOf(first, { ...inp(built), still: false })).toEqual(shotOf({ ...inp(built), still: false }));
+    expect(stillShotOf(first, { ...inp(s), seed: 3 }).cam.eye).not.toEqual(first.cam.eye);
   });
 
   it("follows a driven bot from behind, whatever the time, and standing still only for the viewer who drives it", () => {
