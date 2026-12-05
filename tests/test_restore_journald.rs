@@ -2,11 +2,11 @@
 //! works (#2210).
 //!
 //! The restore used to run `systemctl restart systemd-journald`, on the premise that a
-//! snapshot taken while journald writes leaves a corrupted journal. It does not: with
-//! journald paused so nothing writes while it reads, `journalctl --verify` passes on a
-//! clone restored from a source that was logging about 100 lines a second. What fails
-//! is `journalctl --verify` run while journald writes, which reads the online file
-//! under a writer and fails the same way in a VM that was never snapshotted
+//! snapshot taken while journald writes leaves a corrupted journal. It does not: once
+//! journald has closed the file, `journalctl --verify` passes on a clone restored from
+//! a source that was logging about 100 lines a second. What fails is `journalctl
+//! --verify` run while journald writes, which reads the online file under a writer and
+//! fails the same way in a VM that was never snapshotted
 //! (`Data object references invalid entry`, at an entry appended after its first
 //! pass). The restart rotated the journal on every restore and took the restored
 //! guest's CPU in its first second.
@@ -14,9 +14,9 @@
 //! The test restores a clone from a source whose journal is being written, and
 //! requires of the clone: the same journald invocation as the source's at the
 //! snapshot, active, no failed unit, a line logged after the restore readable, a
-//! journal that verifies with journald paused, and, after journald's next watchdog
-//! ping (the watchdog would kill a journald stuck on its file), the same invocation
-//! still active and taking lines.
+//! journal that verifies once journald has archived it, and, after journald's next
+//! watchdog ping (the watchdog would kill a journald stuck on its file), the same
+//! invocation still active and taking lines.
 
 #![cfg(feature = "integration-slow")]
 
@@ -153,24 +153,29 @@ async fn a_restored_clone_keeps_a_working_journald_and_a_journal_that_verifies()
         println!("  clone after the restore: {restored:?}");
         assert_journald_works(&restored, &invocation)?;
 
-        // The journal itself, read with nothing writing it: the writer stopped and
-        // journald paused, so the read cannot race an append.
+        // The journal itself, read once journald has closed it: the writer (its whole
+        // process group) stopped, and `journalctl --rotate`, which returns once journald
+        // has archived the online file, so the read cannot race an append. The archived
+        // file holds every entry the snapshot held and those the clone wrote after.
         let verify = common::exec_in_vm(
             clone_pid,
             &[&format!(
-                "kill $(cat {WRITER_PID}); journalctl --sync; \
-                 systemctl kill -s SIGSTOP systemd-journald; \
-                 journalctl --verify >/tmp/fcvm-journal-verify 2>&1; v=$?; \
-                 systemctl kill -s SIGCONT systemd-journald; \
+                "kill -TERM -$(cat {WRITER_PID}); journalctl --rotate; \
+                 echo ARCHIVED=$(ls /var/log/journal/*/system@*.journal | wc -l); \
+                 journalctl --verify --file='/var/log/journal/*/system@*.journal' \
+                 >/tmp/fcvm-journal-verify 2>&1; v=$?; \
                  grep -v '^PASS' /tmp/fcvm-journal-verify; echo VERIFY=$v"
             )],
         )
         .await?;
-        println!("  clone journalctl --verify, journald paused:\n{verify}");
+        println!("  clone journalctl --verify of the archived journal:\n{verify}");
+        assert!(
+            !verify.lines().any(|line| line == "ARCHIVED=0"),
+            "journalctl --rotate archived no journal file, so nothing was verified:\n{verify}"
+        );
         assert!(
             verify.lines().any(|line| line == "VERIFY=0"),
-            "the restored clone's journal fails journalctl --verify with nothing writing \
-             it:\n{verify}"
+            "the restored clone's archived journal fails journalctl --verify:\n{verify}"
         );
 
         // journald's next watchdog ping after the restore: a journald stuck on its
