@@ -178,7 +178,15 @@ async fn a_restored_clone_keeps_a_working_journald_and_a_journal_that_verifies()
         let before = value(&restored, "WATCHDOG")?.to_string();
         let fcvm = common::find_fcvm_binary()?;
         let wait = tokio::process::Command::new(&fcvm)
-            .args(["exec", "--pid", &clone_pid.to_string(), "--vm", "--", "sh", "-c"])
+            .args([
+                "exec",
+                "--pid",
+                &clone_pid.to_string(),
+                "--vm",
+                "--",
+                "sh",
+                "-c",
+            ])
             .arg(format!(
                 "until [ \"$(systemctl show -p WatchdogTimestampMonotonic --value \
                  systemd-journald)\" != '{before}' ]; do sleep 1; done"
@@ -213,4 +221,3 @@ async fn a_restored_clone_keeps_a_working_journald_and_a_journal_that_verifies()
     let _ = common::delete_snapshot(&snapshot_name).await;
     checked
 }
-
