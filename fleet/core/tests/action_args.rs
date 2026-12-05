@@ -61,3 +61,27 @@ fn a_committed_intent_shows_only_its_own_keys_and_a_words_text_as_parsed() {
     let word = &v["actions"][1];
     assert_eq!(word["args"]["text"], "a b", "{word}");
 }
+
+fn view_of(events: Vec<serde_json::Value>) -> (serde_json::Value, State) {
+    let mut s = State::new(Config::default(), 0);
+    for e in events {
+        let e: Event = serde_json::from_value(e).unwrap();
+        s = apply(s, &e);
+    }
+    (serde_json::to_value(fleet_core::view(&s)).unwrap(), s)
+}
+
+#[test]
+fn a_refused_intents_reason_reaches_its_receipt_and_not_the_action_summary() {
+    // A nudge to a target that is not offered is refused with a reason that names the
+    // target the client sent.
+    let (v, s) = view_of(vec![intent("r-1", "nudge", json!({"target": MARK}))]);
+    let receipt = &s.receipts["r-1"];
+    let reason = receipt.reason.clone().unwrap_or_default();
+    assert!(
+        reason.contains(MARK),
+        "the receipt keeps the full reason: {reason}"
+    );
+    assert!(!v["actions"].to_string().contains(MARK), "{v}");
+    assert_eq!(v["actions"][0]["summary"], "nudge refused", "{v}");
+}

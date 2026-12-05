@@ -4566,8 +4566,8 @@ impl RestoreHook for ContainerRestoreHook {
 /// A restored clone's network between the two phases of its boundary: the
 /// snapshot-time sockets are retired and egress is open, ingress is still
 /// gated, and the guest-wide boundary lock is held until `publish` opens it.
-/// The restore sequence does its other work (the clock step, the journald
-/// restart, the NFS remount, the exec and egress-proxy waits) in between, so
+/// The restore sequence does its other work (the clock step, the NFS remount,
+/// the exec and egress-proxy waits) in between, so
 /// the hook runs with everything a workload may need already restored.
 pub struct RestoredNetwork {
     _transaction_lock: std::fs::File,

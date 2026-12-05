@@ -1226,6 +1226,30 @@ fn setup_values(given: &[String]) -> Result<[BTreeMap<String, String>; 2]> {
 /// the most it may run (what was asked for, lowered to what the 2 MiB pool carries for the
 /// fcvm side). Held levels are reported as run, so one the side would be kept below is
 /// refused.
+/// The viewport as the drivers parse it (`cdpdrive.parse_viewport`): empty, or
+/// WIDTHxHEIGHT with each 1 to 10000.
+fn viewport_refusal(viewport: &str) -> Option<String> {
+    if viewport.is_empty() {
+        return None;
+    }
+    let size = viewport.split_once('x').and_then(|(w, h)| {
+        let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+        (digits(w) && digits(h)).then(|| (w.parse::<u64>().ok(), h.parse::<u64>().ok()))
+    });
+    match size {
+        Some((Some(w), Some(h))) if (1..=10_000).contains(&w) && (1..=10_000).contains(&h) => None,
+        Some(_) => Some(format!("--viewport {viewport:?} is out of range")),
+        None => Some(format!("--viewport wants WIDTHxHEIGHT, got {viewport:?}")),
+    }
+}
+
+/// What a caller got wrong, refused before anything is started: a viewport the drivers
+/// would refuse, and held levels above the most a side was given. The 2 MiB pool can lower
+/// the fcvm side's most later; that is checked again once it is known.
+fn input_refusal(viewport: &str, fixed: Option<[u32; 2]>, most: [u32; 2]) -> Option<String> {
+    viewport_refusal(viewport).or_else(|| fixed.and_then(|f| fixed_levels_refusal(f, most)))
+}
+
 fn fixed_levels_refusal(fixed: [u32; 2], most: [u32; 2]) -> Option<String> {
     (0..2).find(|&side| fixed[side] > most[side]).map(|side| {
         format!(
@@ -1544,6 +1568,9 @@ pub async fn session(
         Some(_) => bail!("--levels takes two numbers"),
         None => None,
     };
+    if let Some(refusal) = input_refusal(&args.viewport, fixed, [args.max_fcvm, args.max_engines]) {
+        bail!(refusal);
+    }
     let pages: Vec<RendersPage> = args
         .urls
         .iter()
@@ -2456,6 +2483,46 @@ mod tests {
             let most = pool_cap(total, pages);
             let busy = u64::from(fcvm_workers(most)) - 1;
             assert!(pool_has_room(total, total, pages, busy), "{total}");
+        }
+    }
+
+    /// A viewport the drivers refuse and held levels above what the arguments allow are
+    /// refused before anything is started: before the start's sweep, the reaper and `run`,
+    /// which makes the cgroups, the replays and the snapshot (#2148). They were refused only once the engines were up.
+    #[test]
+    fn a_callers_error_is_refused_before_anything_is_started() {
+        assert_eq!(input_refusal("1280x720", Some([16, 36]), [40, 48]), None);
+        assert_eq!(input_refusal("", None, [40, 48]), None);
+        for bad in [
+            "1280-720",
+            "x720",
+            "1280x",
+            "0x720",
+            "1280x10001",
+            "１２x3",
+            "12x3x4",
+        ] {
+            let refused = input_refusal(bad, None, [40, 48]).unwrap_or_default();
+            assert!(refused.starts_with("--viewport"), "{bad:?}: {refused:?}");
+        }
+        let refused = input_refusal("1280x720", Some([41, 36]), [40, 48]).unwrap();
+        assert!(refused.contains("fcvm side for 41"), "{refused}");
+        let source = include_str!("mod.rs");
+        let body = &source[source.find("pub async fn session(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let refuse = body
+            .find("input_refusal(&args.viewport")
+            .expect("session checks its inputs");
+        for later in [
+            "reap::Target {",
+            "reap::sweep(",
+            "reap::Reaper::start(",
+            "let outcome = run(",
+        ] {
+            let at = body
+                .find(later)
+                .unwrap_or_else(|| panic!("{later} not in session"));
+            assert!(refuse < at, "the input check comes after {later}");
         }
     }
 

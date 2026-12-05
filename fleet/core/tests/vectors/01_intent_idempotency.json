@@ -135,7 +135,7 @@
         "id": "i-2",
         "name": "relaunch",
         "outcome": "refused",
-        "summary": "no GPU behind fcvm:9",
+        "summary": "relaunch refused",
         "viewer": "v1"
       },
       {

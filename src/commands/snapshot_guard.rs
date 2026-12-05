@@ -72,6 +72,11 @@ const DONE: u8 = b'D';
 /// Create to guard: the create's own reopen of the guest and VMM has run (a lent guard's
 /// core sends this instead of [`DONE`], because the GPUs are still out).
 const REOPENED: u8 = b'O';
+/// Create to guard: `fc-agent --gpu-park` is about to run in the guest. Sent before the
+/// exec, because a create killed while it runs leaves a guest that may be half parked or
+/// parked, and the guest's `--gpu-unpark` undoes either (it waits for the dying park, then
+/// undoes the park's journal or its record).
+pub(crate) const GPU_PARKING: u8 = b'g';
 /// Create to guard: `fc-agent --gpu-park` has succeeded in the guest.
 pub(crate) const GPU_PARKED: u8 = b'G';
 /// Create to guard: `fc-agent --gpu-unpark` has succeeded in the guest.
@@ -94,7 +99,7 @@ const STAND_DOWN_TIMEOUT: Duration = Duration::from_secs(30);
 /// (`SOURCE_REOPEN_BOUND`), whose every try is cut off at what is left of it, and a margin
 /// for the last try's teardown. An exec whose command never finishes would otherwise wait
 /// for ever, and the guard holds the per-VM snapshot lock until it exits.
-const GUEST_REOPEN_TIMEOUT: Duration =
+pub(crate) const GUEST_REOPEN_TIMEOUT: Duration =
     Duration::from_secs(super::common::SOURCE_REOPEN_BOUND.as_secs() + 30);
 
 /// How far a create got with its source, as the guard knows it.
@@ -156,7 +161,7 @@ impl Progress {
             PAUSE if !self.done => self.phase = self.phase.max(Phase::Paused),
             FREEZE if !self.done => self.phase = self.phase.max(Phase::Frozen),
             REOPENED if !self.done => self.phase = self.phase.max(Phase::Reopened),
-            GPU_PARKED if !self.done => self.gpu.parked = true,
+            GPU_PARKING | GPU_PARKED if !self.done => self.gpu.parked = true,
             GPU_UNPARKED if !self.done => self.gpu.parked = false,
             b if b & 0xC0 == GPU_DETACHING && !self.done => {
                 self.gpu.detached |= 1 << (b & 0x3F);
@@ -164,7 +169,7 @@ impl Progress {
             b if b & 0xC0 == GPU_ATTACHED && !self.done => {
                 self.gpu.detached &= !(1 << (b & 0x3F));
             }
-            PREPARE | PAUSE | FREEZE | REOPENED | GPU_PARKED | GPU_UNPARKED => {}
+            PREPARE | PAUSE | FREEZE | REOPENED | GPU_PARKING | GPU_PARKED | GPU_UNPARKED => {}
             b if b & 0x80 != 0 => {}
             other => warn!(
                 byte = other,
@@ -193,6 +198,9 @@ pub(crate) struct GuardTarget<'a> {
     pub vm_id: &'a str,
     pub snapshot: &'a str,
     pub resume_timeout: Duration,
+    /// A disk-only or `--gpu-warm` create's token: the guard's thaw writes the freeze cancel
+    /// mark it names, and its `--gpu-unpark` cancels a park of that create not yet begun.
+    pub create_token: Option<&'a str>,
 }
 
 /// The create's handle on its guard. Dropping it without [`SourceGuard::disarm`] closes
@@ -239,6 +247,9 @@ impl SourceGuard {
             .arg(target.resume_timeout.as_secs().max(1).to_string());
         if let Some(vsock) = target.vsock_socket {
             command.arg("--vsock-socket").arg(vsock);
+        }
+        if let Some(token) = target.create_token {
+            command.arg("--create-token").arg(token);
         }
         command
             // The create's failpoints are the create's: a hold armed for it must not hold
@@ -614,9 +625,11 @@ impl crate::gpu::GpuRecoverySteps for SocketSteps<'_> {
             .vsock_socket
             .as_deref()
             .context("no fc-agent to unpark the GPUs")?;
+        let mut unpark = vec!["--gpu-unpark"];
+        unpark.extend(self.args.create_token.as_deref());
         tokio::time::timeout(
             self.guest_timeout,
-            super::common::run_fc_agent_one_shot(vsock, &self.args.vm_id, "--gpu-unpark"),
+            super::common::run_fc_agent_one_shot(vsock, &self.args.vm_id, &unpark),
         )
         .await
         .map_err(|_| anyhow::anyhow!("no answer within {}s", self.guest_timeout.as_secs_f64()))?
@@ -667,7 +680,9 @@ async fn undo(
     }
     if phase == Phase::Frozen {
         let guest = match &args.vsock_socket {
-            Some(vsock) => thaw_guest(vsock, vm_id, guest_timeout).await,
+            Some(vsock) => {
+                thaw_guest(vsock, vm_id, args.create_token.as_deref(), guest_timeout).await
+            }
             None => "no fc-agent".to_string(),
         };
         warn!(vm_id, snapshot, ?phase, guest_thaw = %guest,
@@ -727,20 +742,11 @@ async fn run_undo<S: UndoSteps>(
 }
 
 /// Thaw the guest's filesystems the way the create's own failure paths do, within
-/// `limit`: an exec whose command never finishes would otherwise hold the guard.
-async fn thaw_guest(vsock: &Path, vm_id: &str, limit: Duration) -> String {
-    let thaw = super::common::thaw_guest_filesystems_command();
-    match tokio::time::timeout(
-        limit,
-        super::exec::run_exec_in_vm_captured_within(vsock, &thaw, false, vm_id, Some(limit)),
-    )
-    .await
-    {
-        Ok(Ok(out)) if out.exit_code == 0 => "ok".to_string(),
-        Ok(Ok(out)) => format!("exit {}: {}", out.exit_code, out.stderr.trim()),
-        Ok(Err(error)) => format!("{error:#}"),
-        Err(_) => format!("no answer within {}s", limit.as_secs_f64()),
-    }
+/// `limit`: an exec whose command never finishes would otherwise hold the guard, and a
+/// thaw that reports its create's freeze still holding the freeze lock is run again within
+/// the same `limit` ([`super::common::thaw_guest_filesystems`]).
+async fn thaw_guest(vsock: &Path, vm_id: &str, token: Option<&str>, limit: Duration) -> String {
+    super::common::thaw_guest_filesystems(vsock, vm_id, token, limit).await
 }
 
 fn outcome(result: Result<()>) -> String {
@@ -865,6 +871,7 @@ mod tests {
             api_socket: api,
             vsock_socket: Some(vsock),
             resume_timeout_secs: 1,
+            create_token: Some("tok".to_string()),
         };
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -932,6 +939,7 @@ mod tests {
             api_socket: api,
             vsock_socket: Some(vsock),
             resume_timeout_secs: 1,
+            create_token: Some("tok".to_string()),
         };
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -960,7 +968,7 @@ mod tests {
         let request: exec_proto::ExecRequest = serde_json::from_str(request.trim()).unwrap();
         assert_eq!(
             request.command,
-            super::super::common::thaw_guest_filesystems_command()
+            super::super::common::thaw_guest_filesystems_command(Some("tok"))
         );
         assert!(
             !request.in_container,
@@ -1014,6 +1022,7 @@ mod tests {
             api_socket: api,
             vsock_socket: None,
             resume_timeout_secs: 1,
+            create_token: Some("tok".to_string()),
         };
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -1113,6 +1122,15 @@ mod tests {
             .unwrap();
         runtime.block_on(run_undo(&mut source, "vm", "snap", phase, gpu, devices));
         source.log
+    }
+
+    /// RED WITHOUT GPU_PARKING: a create killed while `--gpu-park` runs in the guest has told
+    /// the guard nothing else, and the guest may be parked or half parked, so the guard
+    /// unparks it (the guest's unpark undoes whichever it finds).
+    #[test]
+    fn a_warm_create_killed_during_the_park_exec_unparks_the_guest() {
+        assert_eq!(undo_of(&[GPU_PARKING], vec![]), ["unpark"]);
+        assert_eq!(undo_of(&[GPU_PARKING, DONE], vec![]), ["stood down"]);
     }
 
     /// RED WITH THE GUARD UNDOING NOTHING OF THE GPU STEPS: a create killed while the VMM is
@@ -1231,6 +1249,21 @@ mod tests {
             Some(Err(anyhow::anyhow!("no state"))),
         ));
         assert!(source.log.is_empty(), "{:?}", source.log);
+    }
+
+    /// The park tells the guard "parking" before the exec that parks, and does not start the
+    /// exec when the guard cannot be told.
+    #[test]
+    fn the_park_tells_the_guard_before_the_exec_that_parks() {
+        let source = include_str!("snapshot.rs");
+        let body = &source[source.find("async fn park(&mut self)").unwrap()..];
+        let tell = body.find("snapshot_guard::GPU_PARKING").unwrap();
+        let exec = body.find("\"--gpu-park\"").unwrap();
+        assert!(tell < exec);
+        assert!(
+            body[tell..exec].contains("?;"),
+            "a failed tell must end the park"
+        );
     }
 
     /// The warm path arms the guard before it parks the GPUs, lends that guard to the

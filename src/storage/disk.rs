@@ -294,12 +294,19 @@ pub fn create_subvolume_blocking(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// A VM's disk directory for a clone whose root disk is reflinked: an empty subvolume made in
-/// this process, so that a later `snapshot create` of the clone takes its disks as one
-/// subvolume snapshot (`snapshot_disk_subvolume`) where a reflink of the root disk with the VM
-/// paused costs one reference per extent. A store that cannot make one (not btrfs, or btrfs
-/// behind a FUSE map) gets a plain directory. On a kernel before 6.9 the create ends in a
-/// transaction commit, which the reflink path exists to avoid; fcvm's pinned kernels do not.
+/// A VM's disk directory for a clone of a snapshot disk subvolume whose subvolume snapshot was
+/// refused, so its root disk is reflinked: an empty subvolume made in this process, so that a
+/// later `snapshot create` of the clone takes its disks as one subvolume snapshot
+/// (`snapshot_disk_subvolume`) where a reflink of the root disk with the VM paused costs one
+/// reference per extent. A store that cannot make one (not btrfs, or btrfs behind a FUSE map)
+/// gets a plain directory.
+///
+/// A clone that reflinks because a snapshot create runs on the store does not come here: the
+/// create of an empty subvolume waits behind what the running create has dirtied, the wait the
+/// reflink exists to avoid (#2338: the disk step went from 12 to 98 ms at the median with 4
+/// wakes beside 4 sleeps in the potato burst). Its disk directory is a plain one, and a later
+/// snapshot of it reflinks the disks, which were at most `REFLINK_MAX_EXTENTS` extents when
+/// the clone started, into a new disk subvolume.
 async fn create_reflink_target_dir(dir: &Path) -> Result<()> {
     if let Some(parent) = dir.parent() {
         crate::paths::ensure_dir_async(parent)
@@ -944,7 +951,9 @@ impl DiskManager {
 
         {
             let started = std::time::Instant::now();
-            if reflinked_from_snapshot_disks {
+            // While a create runs the directory is a plain one: an empty subvolume's create
+            // waits out what the create has dirtied, as a subvolume snapshot does (#2338).
+            if reflinked_from_snapshot_disks && reflink_slot.is_none() {
                 create_reflink_target_dir(&self.vm_dir)
                     .await
                     .context("creating VM directory")?;
@@ -2203,9 +2212,12 @@ mod snapshot_dir_tests {
         remove_snapshot_dir(&base_dir).await.unwrap();
     }
 
-    /// While a snapshot create runs on the store, a clone of a small disk is reflinked into
-    /// a new subvolume (#2311), since the subvolume snapshot's commit would wait out the create's
-    /// (#2301), and with every reflink slot held it takes the subvolume snapshot.
+    /// While a snapshot create runs on the store, a clone of a small disk is reflinked into a
+    /// plain directory, since the subvolume snapshot's commit would wait out the create's
+    /// (#2301) and so would the create of an empty subvolume (#2338), and with every reflink
+    /// slot held it takes the subvolume snapshot.
+    ///
+    /// RED BEFORE #2338: the reflinked clone's disk directory was a subvolume created empty.
     #[tokio::test]
     async fn a_clone_reflinks_a_small_disk_while_a_snapshot_create_runs() {
         use crate::storage::creates_in_flight::{
@@ -2223,8 +2235,8 @@ mod snapshot_dir_tests {
         let disk = DiskManager::new("vm-test".to_string(), base.clone(), vm_dir.clone());
         let made = disk.create_cow_disk().await.unwrap();
         assert!(
-            is_btrfs_subvolume(&vm_dir),
-            "the reflinked clone's disk directory is not a subvolume, so a snapshot of the clone reflinks its disks (#2311)"
+            vm_dir.is_dir() && !is_btrfs_subvolume(&vm_dir),
+            "the clone reflinked while a create runs made its disk directory a subvolume, which waits behind the create (#2338)"
         );
         // the reflink makes the root disk; the extra disks are the restore's to copy
         assert_eq!(names_in(&vm_dir), ["rootfs.raw"]);

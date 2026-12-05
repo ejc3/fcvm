@@ -1889,6 +1889,9 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                     // killed with the GPUs parked or detached, its undo gives them back
                     // after the resume and reopen (#1939). A source left paused has
                     // nothing to resume into, so it gets none.
+                    // Names this create's park to the guest, so the guard's unpark can
+                    // cancel a park that has yet to begin (#2330).
+                    let create_token = uuid::Uuid::new_v4().simple().to_string();
                     let guard = if args.stop {
                         None
                     } else {
@@ -1904,6 +1907,7 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                                         snapshot_config.metadata.memory_mib,
                                     ),
                                 ),
+                                create_token: Some(&create_token),
                             },
                             &_vm_lock,
                         )?)
@@ -1914,6 +1918,7 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                         vm_id: &vm_state.vm_id,
                         core: Some(core),
                         guard,
+                        create_token: &create_token,
                         timings: Vec::new(),
                     };
                     let warm = crate::gpu::warm_gpu_snapshot(&mut steps, &devices).await;
@@ -2392,6 +2397,8 @@ struct FirecrackerWarmGpu<'a, F> {
     core: Option<F>,
     /// The create's source guard, told each GPU step (None for a source left paused).
     guard: Option<super::snapshot_guard::SourceGuard>,
+    /// Passed to `--gpu-park` and `--gpu-unpark`, as the guard passes it to its unpark.
+    create_token: &'a str,
     /// `step=ms` for each step taken, for the log line.
     timings: Vec<String>,
 }
@@ -2423,8 +2430,17 @@ where
 
     async fn park(&mut self) -> Result<()> {
         let started = std::time::Instant::now();
-        let mut result =
-            super::common::run_fc_agent_one_shot(self.vsock_socket, self.vm_id, "--gpu-park").await;
+        // Before the exec, so a create killed while it runs has its guest unparked. A guard
+        // that cannot be told is gone: nothing would undo a park, so none is started.
+        self.tell_guard(super::snapshot_guard::GPU_PARKING)
+            .await
+            .context("the snapshot source guard is gone; the GPUs were not parked")?;
+        let mut result = super::common::run_fc_agent_one_shot(
+            self.vsock_socket,
+            self.vm_id,
+            &["--gpu-park", self.create_token],
+        )
+        .await;
         if result.is_ok() {
             if let Err(error) = self.tell_guard(super::snapshot_guard::GPU_PARKED).await {
                 // Nothing would give the GPUs back if this create died now: do not go on.
@@ -2495,9 +2511,12 @@ where
 
     async fn unpark(&mut self) -> Result<()> {
         let started = std::time::Instant::now();
-        let result =
-            super::common::run_fc_agent_one_shot(self.vsock_socket, self.vm_id, "--gpu-unpark")
-                .await;
+        let result = super::common::run_fc_agent_one_shot(
+            self.vsock_socket,
+            self.vm_id,
+            &["--gpu-unpark", self.create_token],
+        )
+        .await;
         if result.is_ok() {
             if let Err(error) = self.tell_guard(super::snapshot_guard::GPU_UNPARKED).await {
                 warn!(error = %format!("{error:#}"), "telling the source guard of the unpark");

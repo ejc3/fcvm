@@ -453,6 +453,28 @@ in the image:
   pauses no VMM and closes no gate.
   `test_lifecycle_interleave_killed_disk_only_create_thaws_its_source` SIGKILLs one held
   frozen at `snapshot.disk_only.frozen`.
+  The freeze exec can still be running in the guest when the guard's thaw lands, which
+  would leave the guest frozen: both scripts share a per-create lock file in guest tmpfs
+  (`/run/fcvm/freeze-lock.<token>`, the token passed as `--create-token`). The freeze writes
+  an `f` into it before it locks it and freezes nothing if it cannot, and the thaw's cancel
+  mark is a `c` appended to it, so a thaw after the freeze opened it needs no new inode or
+  block in `/run`
+  (`a_thaw_that_can_make_no_file_still_cancels_a_freeze_that_opened_its_lock`,
+  `a_lock_file_that_takes_no_byte_fails_the_thaw_and_the_freeze_freezes_nothing`, #2351). The
+  thaw writes the mark first, then unfreezes; the freeze script looks for the `c` before
+  freezing and after its last freeze, and unfreezes itself if it is there
+  (`a_thaw_that_runs_during_the_freeze_leaves_the_guest_thawed`, #2323). A freeze killed
+  inside `FIFREEZE` can still land after the thaw (its `fsfreeze` child outlives the exec's
+  kill until the ioctl returns), so the freeze holds that lock on a descriptor its children
+  inherit, and the thaw waits up to 60 s for it after writing its mark and before it
+  unfreezes (`a_freeze_killed_inside_fifreeze_is_thawed_by_the_thaw_that_ran_meanwhile`,
+  #2330). A thaw that could not write its mark exits 3; one whose wait ran out exits 4, and
+  `thaw_guest_filesystems` runs it again while the caller's bound (the guard's 180 s guest
+  bound) leaves room for a whole try, so an ioctl that returns after one wait is undone by
+  the next (`a_freeze_that_lands_after_one_thaws_wait_is_thawed_by_the_next_try`, #2351).
+  The guard reports a thaw that still failed.
+  Neither script runs `mkdir -p`: on a frozen rootfs a mkdir of `/run` blocks even though it
+  exists (`the_thaw_makes_no_directory_on_the_frozen_rootfs`, #2346).
 - **A `--gpu-warm` create is guarded across its park, detach and attach.** One guard is
   spawned before `fc-agent --gpu-park` and lent to `create_snapshot_core`, which reports its
   own reopen as `REOPENED` and leaves the stand-down (`DONE`) to the warm path, after its
@@ -463,9 +485,23 @@ in the image:
   A create that stops without `DONE` has the guard resume and reopen as above, then attach
   each device still marked detached (indexes into the VM state's `gpus`,
   `DevicePassthrough::for_gpus`) and unpark only if every attach succeeded
-  (`gpu::recover_gpus`, which `warm_gpu_snapshot` runs too). A create killed during the
-  park exec itself is not covered (nothing was reported yet), nor one killed with `--stop`,
-  which gets no guard because its source stays paused. The guard's order is tested over a
+  (`gpu::recover_gpus`, which `warm_gpu_snapshot` runs too). The create sends `GPU_PARKING`
+  before the park exec. The exec's process group is SIGKILLed with the create
+  (`kill_on_disconnect`), so the park runs no undo of its own and has written no record
+  (`Parked` is written last); it therefore journals each step it is about to take to
+  `/run/fcvm-gpu/parking.json` and holds `/run/fcvm-gpu/park.lock`. `--gpu-unpark` waits for
+  that lock, then unparks from the record if there is one, else undoes the journal, else
+  refuses as before. A journal names steps the park meant to take, so the undo first waits
+  for a release hook the killed park started (found by its command line; one still running
+  at the hook's timeout fails the unpark with nothing undone), then skips each
+  step the guest shows was not taken (a process not locked or not checkpointed), stops a
+  nvidia-persistenced the park may have signalled before the undo starts it again, and an
+  undo that fails keeps the journal for the next unpark (#2330). Park and unpark carry the
+  create's token (`--gpu-park <token>`, `--gpu-unpark <token>`): an unpark that finds
+  nothing parked writes `/run/fcvm-gpu/park-cancel.<token>`, and a park that finds its
+  token's mark refuses, so a park exec that lands after the guard's recovery parks nothing.
+  A park that fails is followed by an unpark in `warm_gpu_snapshot`. A create killed with `--stop` is not guarded, by design: its source
+  stays paused. The guard's order is tested over a
   fake VMM and guest (`a_killed_warm_create_has_its_gpus_attached_and_unparked_after_the_resume`);
   a SIGKILL of a real warm create needs a GPU host and has not been run.
 - Not covered: a stray one-shot on a clone before its restore is dispatched, which only the
@@ -3468,7 +3504,8 @@ fcvm runs two microVM backends behind a pluggable `Hypervisor` trait (`src/hyper
   owner, so it would get a disk it cannot write or remove). Every other clone takes the subvolume snapshot, a small
   disk included, and falls back to a reflink only when the snapshot is refused, with one exception: while a snapshot
   create runs on the store, a clone of disks of at most `REFLINK_MAX_EXTENTS` extents reflinks, holding one of the
-  store's 8 reflink slots (`src/storage/creates_in_flight.rs`, #2301). The snapshot ends in a transaction commit, and
+  store's 8 reflink slots (`src/storage/creates_in_flight.rs`, #2301), into a plain directory, since creating an empty
+  subvolume waits on the same commit (#2338). The snapshot ends in a transaction commit, and
   that commit waits out what the create has dirtied: in `potatobench burst` at 8 wakes beside 8 sleeps (7.3.6-fcvm,
   three local NVMe disks in btrfs RAID0) the clone's disk step took 17 to 21 ms at the median and 55 to 62 ms at
   p90 as a subvolume snapshot, 19 and 28 to 30 ms as a reflink, and wakes took p50 140 to 152 ms, p90 233 ms against

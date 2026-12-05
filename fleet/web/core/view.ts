@@ -749,7 +749,9 @@ function playView(s: ClientState, st: FleetState, srvNow: number, pend: IntentMs
     ? `${fmt.count(plan.direct.length, "stream", "streams")} straight from the VMs, about ${fmt.mbps(plan.estimatedBps)}`
     : `${fmt.count(plan.aggregated.length, "stream", "streams")}, one per host, each joining its VMs' frames`;
   if (direct && hasAgg && sug.mode === "aggregated") streamsNote += `. ${sug.reason}`;
-  if (s.ui.mode !== s.ui.shownMode) streamsNote = `switching. ${streamsNote}`;
+  // Switching while the worker draws another mode than the plan's. The saved choice is not the
+  // plan: "aggregated" on a fleet with no aggregates, or under the broadcast, plans direct.
+  if (plan.mode !== s.ui.shownMode) streamsNote = `switching. ${streamsNote}`;
 
   return {
     title: "Direct the scene",

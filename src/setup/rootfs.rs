@@ -4093,9 +4093,9 @@ branch = "agent/nv2"
     /// without the kick can halt a vCPU with interrupts off for good (#2131).
     const RESTORE_KICK_COMMITS: [&str; 3] = [
         // [firecracker]: the default, btrfs and mountinfo profiles.
-        "df341d66cfef596c957d4ebd0865d6f39b787784",
+        "091b3d9c811b1dab9cabafdea0119e9388c3c474",
         // gpu.amd64 and phone.amd64.
-        "6ab54b9fe17f81cbfe6e127807c37870313ee3a5",
+        "525f7f5543efd2bb25cc61f430f025af61da0a4d",
         // nested.amd64.
         "af888e7aec38fe4727fd75878aaed017a3113028",
     ];
@@ -4109,9 +4109,9 @@ branch = "agent/nv2"
         // [firecracker]: the default and btrfs profiles. The chain on upstream main carries the
         // fix as its own commit (9e4961dad, firecracker#6486), not as a descendant of the
         // v1.17.0-based branches' commit.
-        "df341d66cfef596c957d4ebd0865d6f39b787784",
+        "091b3d9c811b1dab9cabafdea0119e9388c3c474",
         // gpu.arm64.
-        "51247b891bceddcdd06169f61d5a64b33f5e0ba5",
+        "dcc039b57484f3d80ff980e61654b6f856db54e5",
         // nested.arm64: one commit on 8750b5219068, which carries the fix.
         "790258178c9702f3eb7efe876f683a5f236103a1",
     ];

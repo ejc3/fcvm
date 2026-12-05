@@ -290,7 +290,7 @@
         "id": "c3",
         "name": "phone_action",
         "outcome": "refused",
-        "summary": "phone-1's host does not support open_browser",
+        "summary": "phone_action refused",
         "viewer": "v1"
       },
       {
