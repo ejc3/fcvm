@@ -617,10 +617,10 @@ impl std::error::Error for QuiesceError {}
 
 /// Redirect fd 1/2 to the console pipe and start the writer thread.
 ///
-/// Replaces the old direct dup2-to-/dev/console: systemd's `journal+console`
-/// path dies when journald crashes after a snapshot restore (journal corrupted
-/// mid-write), so fc-agent owns its console output directly — but through the
-/// pipe + writer thread so a dead console can never block a logging thread.
+/// Replaces the old direct dup2-to-/dev/console: fc-agent owns its console output
+/// directly rather than through systemd's `journal+console` path, so it does not
+/// depend on journald, and through the pipe + writer thread so a dead console can
+/// never block a logging thread.
 ///
 /// If `/dev/console` cannot be opened, fd 1/2 are left untouched.
 pub fn init() {

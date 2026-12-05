@@ -37,9 +37,8 @@ async fn start_exec_server(
 /// Main agent logic — fetches plan, runs container, triggers shutdown.
 pub async fn run() -> Result<()> {
     // Route fd 1/2 through the wedge-proof console pipe (writer thread →
-    // /dev/console). Bypasses journald, which crashes after snapshot restore
-    // (journal corrupted mid-write) and would take the console output path
-    // with it — and guarantees a dead console can only LOSE log lines, never
+    // /dev/console). Bypasses journald, so the console output path does not
+    // depend on it, and guarantees a dead console can only LOSE log lines, never
     // block a thread on a full tty buffer. See fc-agent/src/console.rs.
     crate::console::init();
 
