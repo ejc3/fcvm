@@ -372,7 +372,10 @@ fn helper_main(lock: &std::ffi::OsStr, dir: &Path) -> i32 {
     if unsafe { libc::fcntl(lock, libc::F_GETFD) } < 0 {
         return 2;
     }
-    let Ok(dir) = super::fs_handle::open_for_filesystem_ioctl(dir) else {
+    // Opened by name, unlike `ask`'s descriptor: nothing waits for this process, so an open of
+    // a directory a create holds locked delays only the request, which waits for a commit
+    // anyway, and the helper test holds the open on a FIFO.
+    let Ok(dir) = std::fs::File::open(dir) else {
         return 1;
     };
     let mut transid = 0u64;
