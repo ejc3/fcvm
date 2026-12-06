@@ -2422,6 +2422,8 @@ class NameserverAttributionTests(unittest.TestCase):
             name, i = smoke.read_name(query, 12)
             kind = struct.unpack(">H", query[i:i + 2])[0]
             if name == "tiles.example.test" and kind == 2:
+                # Slower than the patched RESOLVE_WITHIN: the attribution has a bound of its own.
+                time.sleep(0.7)
                 target = b"\x03ns1\xc0\x0c"
                 return self.reply(query, [(2, target)])
             if name == "ns1.tiles.example.test" and kind == 1:

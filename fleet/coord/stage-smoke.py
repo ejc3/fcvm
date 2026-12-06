@@ -372,6 +372,9 @@ def fresh(old, new):
 # itself and publishes one only once it answers.
 PUBLIC_RESOLVERS = ("1.1.1.1", "8.8.8.8", "9.9.9.9")
 RESOLVE_WITHIN = 2.0
+# How long each query of a failure's attribution (attribute_lookup) may take; its own bound, so
+# a shorter RESOLVE_WITHIN does not shorten it.
+ATTRIBUTE_WITHIN = 2.0
 DNS_PORT = 53
 
 
@@ -557,10 +560,10 @@ def zone_nameservers(host):
     for resolver in PUBLIC_RESOLVERS:
         try:
             _, query = dns_query(zone, 2)
-            reply, _ = exchange(resolver, query, RESOLVE_WITHIN)
+            reply, _ = exchange(resolver, query, ATTRIBUTE_WITHIN)
             servers = []
             for name in ns_names(reply):
-                found, _ = resolve(resolver, name, 1, RESOLVE_WITHIN)
+                found, _ = resolve(resolver, name, 1, ATTRIBUTE_WITHIN)
                 servers += [str(a) for a in found]
             if servers:
                 return sorted(set(servers))
@@ -572,7 +575,7 @@ def zone_nameservers(host):
 def attribute_lookup(host, qtype):
     """How fast each of the zone's own nameservers, asked directly over IPv4 from this viewer,
     answers a fresh name with an address: ms (retransmits included, every RETRANSMIT_EVERY),
-    or None when it does not within RESOLVE_WITHIN. None for the whole list when the
+    or None when it does not within ATTRIBUTE_WITHIN. None for the whole list when the
     nameservers cannot be found or the attribution itself fails: it only explains a failure
     already decided, so it never replaces it. Never the nameservers' addresses or the name."""
     try:
@@ -583,7 +586,7 @@ def attribute_lookup(host, qtype):
         for server in servers:
             start = time.monotonic()
             try:
-                got, _ = resolve(server, host, qtype, RESOLVE_WITHIN, recursive=False)
+                got, _ = resolve(server, host, qtype, ATTRIBUTE_WITHIN, recursive=False)
                 found.append(round((time.monotonic() - start) * 1000) if got else None)
             except (OSError, ValueError, AssertionError, struct.error):
                 found.append(None)
