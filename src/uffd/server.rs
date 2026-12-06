@@ -1571,7 +1571,8 @@ impl UffdServer {
     }
 
     /// Bind the Unix socket, so that it exists and queues connects before `run` is polled.
-    /// A caller that publishes the socket path calls this first. Binding twice is a no-op.
+    /// A caller that publishes the socket path calls this first. Calling it again before `run`
+    /// has taken the listener is a no-op.
     pub fn bind(&self) -> Result<()> {
         let mut slot = self
             .listener
@@ -14272,8 +14273,11 @@ mod tests {
         server.bind().expect("binding");
         server.bind().expect("binding twice is a no-op");
         assert!(server.socket_path().exists(), "bind makes the socket");
-        let _queued = std::os::unix::net::UnixStream::connect(server.socket_path())
-            .expect("a connect before run is polled queues in the backlog");
+        // The stand-in connects now, before `run` exists: it only gets in if the socket is
+        // bound and listening. The test ends it before `run` can accept it.
+        let mut vmm = connect_stand_in_vmm(server.socket_path());
+        vmm.kill().ok();
+        vmm.wait().ok();
 
         let cancel = tokio_util::sync::CancellationToken::new();
         let server = Arc::new(server);

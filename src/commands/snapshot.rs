@@ -2696,6 +2696,10 @@ async fn cmd_snapshot_serve(args: SnapshotServeArgs) -> Result<()> {
     .await
     .context("creating UFFD server")?;
     let socket_path = server.socket_path().to_path_buf();
+    // Nothing fallible sits between publishing the socket and spawning `run`: a connect
+    // queued in the backlog of a server that then returned early would never be pinned.
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sigint = signal(SignalKind::interrupt())?;
     // Bind before anything names the socket: the ready record below promises it exists.
     server.bind().context("binding the memory server socket")?;
 
@@ -2761,10 +2765,6 @@ async fn cmd_snapshot_serve(args: SnapshotServeArgs) -> Result<()> {
         // A caller that waits for this line would otherwise wait with nothing saying why.
         warn!(%error, "could not write the serve ready record to stdout");
     }
-
-    // Setup signal handlers
-    let mut sigterm = signal(SignalKind::terminate())?;
-    let mut sigint = signal(SignalKind::interrupt())?;
 
     // Run server in background task with cancellation token
     let server_cancel = tokio_util::sync::CancellationToken::new();
@@ -7420,9 +7420,12 @@ mod tests {
         let spawn = code
             .find("server.run(server_cancel_clone)")
             .expect("no run spawn");
+        let state = code
+            .find(".save_state(&serve_state)")
+            .expect("no serve state save");
         assert!(
-            bind < record && record < spawn,
-            "the socket must be bound before the ready record names it"
+            bind < state && bind < record && record < spawn,
+            "the socket must be bound before the serve state and the ready record name it"
         );
     }
 
