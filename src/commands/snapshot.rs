@@ -2958,7 +2958,7 @@ async fn cmd_snapshot_serve(args: SnapshotServeArgs) -> Result<()> {
     }
 
     // Clean up socket file
-    if let Err(e) = std::fs::remove_file(&socket_path) {
+    if let Err(e) = remove_serve_socket(&socket_path) {
         warn!(
             "failed to remove socket file {}: {}",
             socket_path.display(),
@@ -6959,8 +6959,25 @@ fn clone_may_pool(vmm_takes_a_tap_queue: bool, confined: bool) -> bool {
     vmm_takes_a_tap_queue && !confined
 }
 
+/// Removes a stopped memory server's socket. The server's own `Drop` unlinks it when the
+/// server task ends, so on a normal stop the file is already gone and that is not an error.
+fn remove_serve_socket(socket_path: &Path) -> std::io::Result<()> {
+    crate::state::manager::remove_if_exists(socket_path)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_serve_socket_the_server_already_removed_is_not_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("uffd-gone.sock");
+        remove_serve_socket(&gone).expect("a socket the server removed first is the normal stop");
+        let present = dir.path().join("uffd-present.sock");
+        std::fs::write(&present, b"").unwrap();
+        remove_serve_socket(&present).unwrap();
+        assert!(!present.exists());
+    }
+
     #[test]
     fn a_confined_clone_builds_its_own_namespace() {
         assert!(super::clone_may_pool(true, false));
