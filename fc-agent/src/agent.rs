@@ -832,6 +832,29 @@ async fn finish(
     system::shutdown_vm(exit_code).await
 }
 
+/// Why the container `plan` describes cannot be taken over by an agent that did not launch
+/// it, if it cannot.
+fn take_over_refusal(plan: &crate::types::Plan) -> Option<String> {
+    if plan.tty {
+        return Some("the container's terminal was the agent that died, and went with it".into());
+    }
+    // The container's FUSE volumes were served by the agent that died: what the container
+    // mounted is a connection the kernel aborted, and nothing can mount it again inside the
+    // container. The VM ends as it did before an agent could take a container over.
+    if !plan.volumes.is_empty() {
+        return Some(format!(
+            "the container's FUSE volumes ({}) were served by the agent that died and cannot \
+             be served again",
+            plan.volumes
+                .iter()
+                .map(|volume| volume.guest_path.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    None
+}
+
 /// Take over the container an agent of this boot launched and then died with it running
 /// (#2158): `KillMode=process` leaves the container, its conmon and podman's client
 /// running, and everything the boot set up in the guest's kernel (addresses, routes,
@@ -855,23 +878,15 @@ async fn take_over(
          container over"
     );
     let plan = &record.plan;
-    anyhow::ensure!(
-        !plan.tty,
-        "the container's terminal was the agent that died, and went with it"
-    );
-    // The container's FUSE volumes were served by the agent that died: what the container
-    // mounted is a connection the kernel aborted, and nothing can mount it again inside the
-    // container. The VM ends as it did before an agent could take a container over.
-    anyhow::ensure!(
-        plan.volumes.is_empty(),
-        "the container's FUSE volumes ({}) were served by the agent that died and cannot be \
-         served again",
-        plan.volumes
-            .iter()
-            .map(|volume| volume.guest_path.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
+    if let Some(refusal) = take_over_refusal(plan) {
+        if exec_opened_for_an_owed_boundary {
+            // The VM ends below, and a source's create is still asking for its resume.
+            // Served first, as a booting agent's container start waits for it, the create
+            // gets its answer at once rather than asking a VM that is gone for 150 s.
+            crate::snapshot_network::hold_the_container_start_through_a_boundary().await;
+        }
+        anyhow::bail!(refusal);
+    }
     // The restore the agent that died was running cannot be taken up again: its steps
     // were that agent's, and the clone stays unpublished. The VM ends now rather than when
     // the host stops waiting for the restore's acknowledgement.
