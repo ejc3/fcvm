@@ -600,6 +600,7 @@ class TriggerPathsTrace(unittest.TestCase):
         shift
         runs=$(cat "$FAKE_STRACE_RUNS" 2>/dev/null || echo 0)
         echo $((runs + 1)) > "$FAKE_STRACE_RUNS"
+        export FAKE_RUN=$((runs + 1))
         if [ "$runs" -lt "${FAKE_STRACE_DIES:-0}" ] || [ -n "$FAKE_STRACE_SURVIVES" ]; then
             rm -f "$FAKE_STRACE_STARTED"
             "$@" &
@@ -607,7 +608,7 @@ class TriggerPathsTrace(unittest.TestCase):
             # Die only once the command has started, as strace does mid-step.
             until [ -e "$FAKE_STRACE_STARTED" ]; do :; done
             echo 'strace: ptrace(PTRACE_LISTEN,pid:1,sig:0): Input/output error' >&2
-            [ -n "$FAKE_STRACE_SURVIVES" ] || kill -9 "$wrapper"
+            [ -n "$FAKE_STRACE_SURVIVES" ] || { kids=$(pgrep -P "$wrapper"); kill -9 "$wrapper" $kids; }
             exit 1
         fi
         "$@"
@@ -644,8 +645,10 @@ class TriggerPathsTrace(unittest.TestCase):
                 code = tool.record('fake', command)
             return code, int((Path(tmp) / 'runs').read_text())
 
-    # The command marks that it started, then exits as given.
-    STARTED = 'touch "$FAKE_STRACE_STARTED"; '
+    # The command marks that it started. On a run the fake will kill it waits to be killed, so
+    # its exit never races the kill; otherwise it exits as given.
+    STARTED = ('touch "$FAKE_STRACE_STARTED"; '
+               '[ "$FAKE_RUN" -le "$FAKE_STRACE_DIES" ] && exec sleep 1000; ')
 
     def test_a_strace_that_dies_with_the_command_does_not_fail_a_step_that_passes(self):
         # The run strace killed has no status; the step runs the command again and returns its own.

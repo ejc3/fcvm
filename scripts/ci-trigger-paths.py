@@ -120,7 +120,7 @@ def attempt(command):
         # Held open for reading and writing from before the command starts: the wrapper's
         # writes land in this one pipe and a read never sees end of file between them.
         fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
-        wrapper = ['sh', '-c', 'echo "$PPID" > "$0"; echo "$$" > "$0"; "$@"; rc=$?; echo "$rc" > "$0"; exit "$rc"', str(fifo)]
+        wrapper = ['sh', '-c', 'echo "$PPID" > "$0"; echo "$$" > "$0"; ("$@"); rc=$?; echo "$rc" > "$0"; exit "$rc"', str(fifo)]
         tracer = subprocess.Popen([*strace, '--', *wrapper, *command])
         tracer_fd = os.pidfd_open(tracer.pid)
         wrapper_fd = None
@@ -159,8 +159,9 @@ def attempt(command):
             tracer_done = tracer_done or tracer_fd in ready
         status = {'strace': lines[0] if lines else '', 'rc': lines[2] if len(lines) > 2 else ''}
         stopped = False
-        if tracer.poll() is None:
-            # The command is done, or its wrapper is gone: end strace and what it still holds.
+        if tracer.poll() is None and status['rc'].isdigit():
+            # The command is done: end strace and what it still holds. Without a status strace
+            # is left to exit by itself, so that its own exit code is the one read.
             pid = status['strace']
             if pid.isdigit():
                 kill = ['kill', '-TERM', pid]
