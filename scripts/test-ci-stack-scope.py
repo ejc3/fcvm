@@ -611,8 +611,12 @@ class TriggerPathsTrace(unittest.TestCase):
             "$@" &
             wrapper=$!
             # Die only once the command has started, as strace does mid-step.
-            timeout 120 sh -c 'until [ -e "$FAKE_STRACE_STARTED" ]; do sleep 0.01; done' ||
-                { echo 'fake strace: the command never started' >&2; exit 2; }
+            n=0
+            until [ -e "$FAKE_STRACE_STARTED" ]; do
+                sleep 0.01
+                n=$((n + 1))
+                [ "$n" -lt 12000 ] || { echo 'fake strace: the command never started' >&2; exit 2; }
+            done
             if [ -n "$FAKE_STRACE_ORPHAN" ]; then
                 kill -9 "$wrapper"
                 tail --pid="$(cat "$FAKE_STRACE_CHILD")" -f /dev/null
@@ -713,9 +717,9 @@ class TriggerPathsTrace(unittest.TestCase):
     # a loop, which makes strace 6.8's PTRACE_LISTEN fail with EIO within milliseconds, also
     # under --seccomp-bpf. The loop is bounded, so a strace that no longer dies this way ends
     # the command with status 0 and the test fails on the run count, not by hanging.
-    PTRACE_LISTEN_DEATH = ('echo run >> "$REAL_STRACE_RUNS"; i=0; end=$(( $(date +%s) + 20 )); while [ $(date +%s) -lt $end ]; do '
+    PTRACE_LISTEN_DEATH = ('echo run >> "$REAL_STRACE_RUNS"; end=$(( $(date +%s) + 20 )); while [ $(date +%s) -lt $end ]; do '
                            'sleep 30 >/dev/null 2>&1 & p=$!; kill -STOP $p; kill -CONT $p; kill -STOP $p; kill -KILL $p; '
-                           'i=$((i+1)); done')
+                           'done')
 
     def test_a_real_strace_that_dies_of_ptrace_listen_is_run_again_and_the_step_fails_closed(self):
         # strace is installed by the job that runs this test; a missing one is a failure.
@@ -732,8 +736,14 @@ class TriggerPathsTrace(unittest.TestCase):
                 _, stderr = recorder.communicate(timeout=120)
             except subprocess.TimeoutExpired:
                 subprocess.run(['sudo', '-n', 'pkill', '-9', '-s', str(recorder.pid)], capture_output=True)
-                os.killpg(recorder.pid, 9)
-                recorder.communicate()
+                try:
+                    os.killpg(recorder.pid, 9)
+                except ProcessLookupError:
+                    pass
+                try:
+                    recorder.communicate(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
                 self.fail('record did not end within 120 s with the real strace')
             done = subprocess.CompletedProcess(recorder.args, recorder.returncode, '', stderr)
             runs = len(Path(tmp, 'runs').read_text().split())
