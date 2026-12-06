@@ -245,6 +245,8 @@ pub struct BridgedNetwork {
     /// A restore: the TAP drops datagrams to the published UDP guest ports until the
     /// guest acknowledges ([`super::udp_gate`]).
     restore_udp_gate: bool,
+    /// This VM's use of the host's global NAT rules, from setup until cleanup.
+    nat_use: Option<portmap::NatUse>,
 }
 
 impl BridgedNetwork {
@@ -272,6 +274,7 @@ impl BridgedNetwork {
             veth_inner_ip: None,
             proxy_relays: Vec::new(),
             restore_udp_gate: false,
+            nat_use: None,
         }
     }
 
@@ -733,17 +736,14 @@ impl NetworkManager for BridgedNetwork {
             }
         }
 
-        // Step 6: Ensure global NAT is configured
-        // NAT for baseline VMs (172.30.x.x)
-        if let Err(e) = portmap::ensure_global_nat("172.30.0.0/16").await {
-            let _ = self.cleanup().await;
-            return Err(e).context("ensuring global NAT for 172.30.0.0/16");
-        }
-
-        // NAT for clone veth traffic (10.x.x.x) - only needed for clones but harmless for baseline
-        if let Err(e) = portmap::ensure_global_nat("10.0.0.0/8").await {
-            let _ = self.cleanup().await;
-            return Err(e).context("ensuring global NAT for 10.0.0.0/8");
+        // Step 6: Ensure global NAT is configured: baseline VMs' 172.30.x.x, and clones'
+        // veth traffic from 10.x.x.x.
+        match portmap::ensure_global_nat().await {
+            Ok(nat_use) => self.nat_use = Some(nat_use),
+            Err(e) => {
+                let _ = self.cleanup().await;
+                return Err(e).context("ensuring global NAT");
+            }
         }
 
         // Step 7: The guest's DNS server, threaded in by the caller (see the
@@ -932,10 +932,12 @@ impl NetworkManager for BridgedNetwork {
             }
         }
 
-        // Step 5: Remove global NAT rules if no other bridged VMs are running. A failure
-        // leaves the record, so the next sweep tries again. While this VM's own veth
-        // stays for the next sweep, the shared rules stay recorded with it: the reclaim
-        // removes them after the veth (it recorded them first).
+        // Step 5: Remove global NAT rules if no other bridged VMs are running. This VM
+        // gives its own use of them up first. A failure leaves the record, so the next
+        // sweep tries again. While this VM's own veth stays for the next sweep, the shared
+        // rules stay recorded with it: the reclaim removes them after the veth (it
+        // recorded them first).
+        self.nat_use = None;
         if !network_kept {
             match portmap::cleanup_global_nat_if_unused().await {
                 Ok(()) => {

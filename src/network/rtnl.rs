@@ -437,6 +437,54 @@ fn parse_route(message: &Message) -> io::Result<Route> {
     Ok(route)
 }
 
+const RTA_PREFSRC: u16 = 7;
+const RTA_MULTIPATH: u16 = 9;
+const RTA_TABLE: u16 = 15;
+
+/// The host's IPv4 default route: what `ip -4 route show default` prints as `dev` and
+/// `src`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DefaultRoute {
+    /// The output link's index (the first next hop's for a multipath route).
+    pub oif: u32,
+    /// The route's preferred source address, when it names one.
+    pub source: Option<std::net::Ipv4Addr>,
+}
+
+/// The default route in an `RTM_NEWROUTE` message of the main table, or None when the
+/// message is another route or names no output link.
+fn parse_default_route(message: &Message) -> Option<DefaultRoute> {
+    const RT_TABLE_MAIN: u32 = 254;
+    let header = message.payload.get(..12)?;
+    // family, destination prefix length, table, type.
+    if header[0] != libc::AF_INET as u8 || header[1] != 0 || header[7] != RTN_UNICAST {
+        return None;
+    }
+    let mut table = u32::from(header[4]);
+    let mut oif = None;
+    let mut source = None;
+    for (kind, value) in message.attrs(12) {
+        match kind {
+            RTA_TABLE if value.len() == 4 => table = u32::from_ne_bytes(value.try_into().unwrap()),
+            RTA_OIF if value.len() == 4 => {
+                oif = Some(u32::from_ne_bytes(value.try_into().unwrap()))
+            }
+            RTA_PREFSRC if value.len() == 4 => {
+                source = Some(<[u8; 4]>::try_from(value).unwrap().into())
+            }
+            // `struct rtnexthop`: length (2), flags, hops, ifindex (4).
+            RTA_MULTIPATH if oif.is_none() && value.len() >= 8 => {
+                oif = Some(u32::from_ne_bytes(value[4..8].try_into().unwrap()))
+            }
+            _ => {}
+        }
+    }
+    if table != RT_TABLE_MAIN {
+        return None;
+    }
+    Some(DefaultRoute { oif: oif?, source })
+}
+
 /// One IPv4 address of a link, as `ip -o -4 addr show` lists it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Address {
@@ -494,6 +542,23 @@ impl Rtnl {
             .find(|m| m.kind == RTM_NEWROUTE)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no route in the reply"))?;
         parse_route(reply)
+    }
+
+    /// `ip -4 route show default`, first line: the first unicast default route of the main
+    /// table, as its output link and its preferred source (`src`), or None when the table
+    /// has none. One dump of the main table, filtered by the kernel to its unicast routes
+    /// (strict checking is on); an IPv4 route dump is never marked interrupted. A multipath
+    /// route gives its first next hop's link.
+    pub fn default_route(&mut self) -> io::Result<Option<DefaultRoute>> {
+        const RT_TABLE_MAIN: u8 = 254;
+        let header = rtmsg(0, RT_TABLE_MAIN, 0, 0, RTN_UNICAST, 0);
+        let messages = self.dump(RTM_GETROUTE, &header)?;
+        for message in messages.iter().filter(|m| m.kind == RTM_NEWROUTE) {
+            if let Some(route) = parse_default_route(message) {
+                return Ok(Some(route));
+            }
+        }
+        Ok(None)
     }
 
     /// `ip route replace DESTINATION/PREFIX via GATEWAY dev INDEX` in the main table.
@@ -985,5 +1050,63 @@ mod tests {
         payload.extend_from_slice(&[40, 0, 1, 0, 9, 9]);
         let message = Message { kind: 0, payload };
         assert_eq!(message.attrs(4), vec![(IFLA_LINKINFO, &[1u8, 2, 3, 4][..])]);
+    }
+
+    /// The default route is the main table's unicast route of prefix length 0: its link
+    /// and its `src`; any other route is not it, and a multipath route gives its first
+    /// next hop's link.
+    #[test]
+    fn the_default_route_is_read_from_a_route_message() {
+        let route = |dst_len: u8, table: u32, kind: u8, attrs: &[(u16, Vec<u8>)]| {
+            let mut payload = rtmsg(dst_len, table.min(255) as u8, 3, 0, kind, 0);
+            attr(&mut payload, RTA_TABLE, &table.to_ne_bytes());
+            for (k, v) in attrs {
+                attr(&mut payload, *k, v);
+            }
+            Message {
+                kind: RTM_NEWROUTE,
+                payload,
+            }
+        };
+        let oif = [(RTA_OIF, 2u32.to_ne_bytes().to_vec())];
+        let src = (RTA_PREFSRC, vec![10, 20, 30, 40]);
+        assert_eq!(
+            parse_default_route(&route(0, 254, RTN_UNICAST, &[oif[0].clone(), src.clone()])),
+            Some(DefaultRoute {
+                oif: 2,
+                source: Some(std::net::Ipv4Addr::new(10, 20, 30, 40))
+            })
+        );
+        assert_eq!(
+            parse_default_route(&route(0, 254, RTN_UNICAST, &oif)),
+            Some(DefaultRoute {
+                oif: 2,
+                source: None
+            })
+        );
+        assert_eq!(
+            parse_default_route(&route(30, 254, RTN_UNICAST, &oif)),
+            None
+        );
+        assert_eq!(
+            parse_default_route(&route(0, 1000, RTN_UNICAST, &oif)),
+            None
+        );
+        assert_eq!(parse_default_route(&route(0, 254, 7, &oif)), None);
+        assert_eq!(parse_default_route(&route(0, 254, RTN_UNICAST, &[])), None);
+        // Two next hops: length 8, flags, hops, ifindex 5; then ifindex 6.
+        let mut hops = Vec::new();
+        for index in [5u32, 6] {
+            hops.extend_from_slice(&8u16.to_ne_bytes());
+            hops.extend_from_slice(&[0, 0]);
+            hops.extend_from_slice(&index.to_ne_bytes());
+        }
+        assert_eq!(
+            parse_default_route(&route(0, 254, RTN_UNICAST, &[(RTA_MULTIPATH, hops)])),
+            Some(DefaultRoute {
+                oif: 5,
+                source: None
+            })
+        );
     }
 }

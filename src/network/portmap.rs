@@ -258,143 +258,227 @@ pub fn global_nat_rule(subnet: &str, iface: &str, source: Option<&str>) -> Vec<S
     rule
 }
 
-/// The `src` of `ip -4 route show default` output: the address the host's own
-/// connections leave from.
-pub fn parse_default_route_source(stdout: &str) -> Option<String> {
-    let words: Vec<&str> = stdout.lines().next()?.split_whitespace().collect();
-    let at = words.iter().position(|w| *w == "src")?;
-    let source = words.get(at + 1)?;
-    source.parse::<std::net::Ipv4Addr>().ok()?;
-    Some(source.to_string())
+/// Held exclusively while the global NAT rules are placed or removed, and shared while a
+/// start checks them against [`NAT_RECORD`].
+const NAT_LOCK: &str = "bridged-nat.lock";
+
+/// Held shared by every bridged VM from before its start checks the global NAT rules until
+/// its stop gives them up ([`NatUse`]). The rules are removed only by a caller that gets it
+/// exclusively, which no running bridged VM leaves possible.
+const USERS_LOCK: &str = "bridged-users.lock";
+
+/// The global NAT rules the last placement put in POSTROUTING, one per line as the
+/// arguments after the chain name, in [`super::HOST_NETWORK_LOCK_DIR`] (tmpfs, empty after
+/// a reboot). Written under [`NAT_LOCK`] held exclusively after the rules are in, and
+/// removed under it before they are taken out.
+const NAT_RECORD: &str = "bridged-nat.placed";
+
+/// A bridged VM's use of the host's global NAT rules: while it is held, no stop removes
+/// them. Dropping it gives the use up.
+#[derive(Debug)]
+pub struct NatUse {
+    _users: nix::fcntl::Flock<std::fs::File>,
 }
 
-/// Ensures global NAT is enabled for VM traffic
+/// The host's IPv4 default route, as `ip -4 route show default` prints its first line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostRoute {
+    /// The output link's name (`dev`).
+    pub iface: String,
+    /// The route's preferred source (`src`), the address the host's own connections leave
+    /// from, when the route names one.
+    pub source: Option<String>,
+}
+
+/// The default route of the calling thread's network namespace, read over netlink.
+pub fn read_default_route() -> Result<HostRoute> {
+    let mut rtnl = super::rtnl::Rtnl::open().context("opening a netlink socket")?;
+    let route = rtnl
+        .default_route()
+        .context("reading the default route")?
+        .ok_or_else(no_default_route)?;
+    let iface = super::rtnl::link_name(route.oif)
+        .with_context(|| format!("the default route's link {} has no name", route.oif))?;
+    Ok(HostRoute {
+        iface,
+        source: route.source.map(|a| a.to_string()),
+    })
+}
+
+/// A host with no IPv4 default route gets its own diagnosis: a host that routes only over
+/// IPv6 has none at all.
+fn no_default_route() -> anyhow::Error {
+    anyhow::anyhow!(
+        "this host has no IPv4 default route, so bridged networking cannot \
+         pick an interface to NAT through. Hosts that route only over IPv6 \
+         hit this; use --network rootless there, or add an IPv4 default \
+         route."
+    )
+}
+
+/// The global NAT rules for `route`, one per subnet of [`BRIDGED_EGRESS_SUBNETS`].
+fn global_nat_rules(route: &HostRoute) -> Vec<Vec<String>> {
+    BRIDGED_EGRESS_SUBNETS
+        .iter()
+        .map(|subnet| global_nat_rule(subnet, &route.iface, route.source.as_deref()))
+        .collect()
+}
+
+/// The content of [`NAT_RECORD`] for `rules`.
+fn nat_record(rules: &[Vec<String>]) -> String {
+    rules.iter().map(|rule| rule.join(" ") + "\n").collect()
+}
+
+fn nat_record_path() -> std::path::PathBuf {
+    std::path::Path::new(super::HOST_NETWORK_LOCK_DIR).join(NAT_RECORD)
+}
+
+/// Refuse a host with IP forwarding off (we don't set it: that's a system-wide setting
+/// the admin should configure, e.g. via sysctl.conf or cloud-init).
+fn require_ip_forwarding() -> Result<()> {
+    if let Ok(value) = std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward") {
+        if value.trim() != "1" {
+            anyhow::bail!(
+                "IP forwarding is disabled. Bridged networking requires net.ipv4.ip_forward=1.\n\
+                 Enable it with: sudo sysctl -w net.ipv4.ip_forward=1\n\
+                 To persist across reboots: echo 'net.ipv4.ip_forward=1' | sudo tee /etc/sysctl.d/99-ip-forward.conf"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Enable forwarding on the outbound interface specifically (per-interface forwarding may
+/// be disabled even when global ip_forward=1). A write of the value it already has is left
+/// out.
+fn enable_forwarding_on(iface: &str) {
+    let path = format!("/proc/sys/net/ipv4/conf/{iface}/forwarding");
+    if std::fs::read_to_string(&path).is_ok_and(|v| v.trim() == "1") {
+        return;
+    }
+    if let Err(e) = std::fs::write(&path, "1") {
+        warn!("failed to enable forwarding on {}: {}", iface, e);
+    }
+}
+
+/// Ensures global NAT is enabled for VM traffic, and returns this VM's use of it.
 ///
 /// Sets up:
 /// 1. Verifies IP forwarding is enabled (errors if not — admin must configure)
 /// 2. Enables per-interface forwarding on the outbound interface
-/// 3. MASQUERADE rule for outbound traffic from VM subnet (tagged with an
-///    fcvm comment so cleanup only ever removes rules fcvm created)
+/// 3. The NAT rule for each of [`BRIDGED_EGRESS_SUBNETS`] (tagged with an fcvm comment
+///    so cleanup only ever removes rules fcvm created)
 ///
-/// The check-then-add of the MASQUERADE rule runs under the host-level
-/// `bridged-nat.lock`, serializing it against `cleanup_global_nat_if_unused()`
-/// in other fcvm processes. Without the lock, a stopping VM that has already
-/// listed interfaces (and saw no veths) could delete the rule right after this
-/// check sees it, leaving this VM without outbound NAT.
+/// A start runs no program here unless the rules have to be placed (#2378). It takes
+/// [`USERS_LOCK`] shared for the life of the VM before it looks at the rules, so no stop
+/// removes them after it has looked, and checks them against [`NAT_RECORD`] under
+/// [`NAT_LOCK`] held shared, so starts do not wait for each other. The rules are placed,
+/// under [`NAT_LOCK`] held exclusively, when the record is missing or differs from the
+/// rules for the current default route, and by a start that finds no other bridged VM
+/// using them: that one does not take the record's word, so rules removed while no bridged
+/// VM ran (a ruleset reload, an older fcvm's cleanup) are put back by the next start.
+/// While bridged VMs run, a rule removed by someone else stays removed until the record
+/// is removed too (`rm /run/fcvm/host-network/bridged-nat.placed`).
 ///
-/// This should be called once during fcvm initialization, not per-VM.
-pub async fn ensure_global_nat(vm_subnet: &str) -> Result<()> {
-    debug!(subnet = %vm_subnet, "ensuring global NAT configuration");
+/// The interface and the route source are read together from one default route under
+/// [`NAT_LOCK`]: a launch that read them earlier could hold an interface the default route
+/// has since left, and its replacement would delete the rule a later launch made for the
+/// current one.
+pub async fn ensure_global_nat() -> Result<NatUse> {
+    debug!("ensuring global NAT configuration");
+    require_ip_forwarding()?;
 
-    // Verify IP forwarding is enabled (we don't set it — that's a system-wide
-    // setting the admin should configure, e.g. via sysctl.conf or cloud-init)
-    let output = Command::new("sysctl")
-        .args(["-n", "net.ipv4.ip_forward"])
-        .output()
+    // Whether any other bridged VM uses the rules now. Released at once: it only decides
+    // whether to place the rules whatever the record says.
+    let alone = super::try_host_network_lock(USERS_LOCK).await?.is_some();
+    let users = super::acquire_host_network_lock_shared(USERS_LOCK)
         .await
-        .context("checking IP forwarding")?;
+        .context("acquiring the bridged NAT users lock")?;
+    let use_ = NatUse { _users: users };
 
-    if output.status.success() && String::from_utf8_lossy(&output.stdout).trim() != "1" {
-        anyhow::bail!(
-            "IP forwarding is disabled. Bridged networking requires net.ipv4.ip_forward=1.\n\
-             Enable it with: sudo sysctl -w net.ipv4.ip_forward=1\n\
-             To persist across reboots: echo 'net.ipv4.ip_forward=1' | sudo tee /etc/sysctl.d/99-ip-forward.conf"
-        );
+    if !alone {
+        let _nat_lock = super::acquire_host_network_lock_shared(NAT_LOCK)
+            .await
+            .context("acquiring bridged NAT lock")?;
+        let route = read_default_route()?;
+        enable_forwarding_on(&route.iface);
+        let wanted = nat_record(&global_nat_rules(&route));
+        if std::fs::read_to_string(nat_record_path()).is_ok_and(|placed| placed == wanted) {
+            debug!("global NAT rules are in place");
+            return Ok(use_);
+        }
     }
 
-    // Serialize the check-then-add against cleanup_global_nat_if_unused() running
-    // in a concurrently stopping fcvm process, and against other launches.
-    let _nat_lock = super::acquire_host_network_lock("bridged-nat.lock")
+    // Serialize the placement against cleanup_global_nat_if_unused() running in a
+    // concurrently stopping fcvm process, and against other placements.
+    let _nat_lock = super::acquire_host_network_lock(NAT_LOCK)
         .await
         .context("acquiring bridged NAT lock")?;
-
-    // The outbound interface and the source address the host's own connections leave
-    // from, read together from one default route under the lock: a launch that read
-    // them earlier could hold an interface the default route has since left, and its
-    // replacement below would delete the rule a later launch made for the current one.
-    let route = Command::new("ip")
-        .args(["-4", "route", "show", "default"])
-        .output()
-        .await
-        .context("reading the default route")?;
-    let route = String::from_utf8_lossy(&route.stdout);
-    let outbound_iface = parse_default_interface(&route)?;
-    let source = parse_default_route_source(&route);
-    let rule = global_nat_rule(vm_subnet, &outbound_iface, source.as_deref());
-
-    // Enable forwarding on the outbound interface specifically
-    // (per-interface forwarding may be disabled even when global ip_forward=1)
-    let iface_forwarding = format!("net.ipv4.conf.{}.forwarding=1", outbound_iface);
-    let output = Command::new("sysctl")
-        .args(["-w", &iface_forwarding])
-        .output()
-        .await
-        .with_context(|| format!("enabling forwarding on {}", outbound_iface))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        warn!(
-            "failed to enable forwarding on {}: {}",
-            outbound_iface, stderr
-        );
-    }
-
-    place_global_nat_rule(vm_subnet, &rule, &mut |args| {
-        Box::pin(async move {
-            let output = Command::new("iptables")
-                .args(&args)
-                .output()
-                .await
-                .with_context(|| format!("running iptables {args:?}"))?;
-            Ok(IptablesRun {
-                ok: output.status.success(),
-                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    let route = read_default_route()?;
+    enable_forwarding_on(&route.iface);
+    let rules = global_nat_rules(&route);
+    for (subnet, rule) in BRIDGED_EGRESS_SUBNETS.iter().zip(&rules) {
+        place_global_nat_rule(subnet, rule, &mut |args| {
+            Box::pin(async move {
+                let output = Command::new("iptables")
+                    .args(&args)
+                    .output()
+                    .await
+                    .with_context(|| format!("running iptables {args:?}"))?;
+                Ok(IptablesRun {
+                    ok: output.status.success(),
+                    stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                    stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                })
             })
         })
-    })
-    .await?;
-
+        .await?;
+    }
+    let path = nat_record_path();
+    let staged = path.with_extension("placed.tmp");
+    std::fs::write(&staged, nat_record(&rules))
+        .and_then(|()| std::fs::rename(&staged, &path))
+        .with_context(|| format!("recording the global NAT rules in {}", path.display()))?;
     debug!("global NAT configuration complete");
-    Ok(())
+    Ok(use_)
 }
 
 /// Removes global NAT rules if no bridged VMs are running
 ///
-/// Checks for veth0-* interfaces (indicates active bridged VMs).
-/// If none exist, removes the fcvm-tagged MASQUERADE rules for both subnets
-/// (rules without the fcvm comment were added by someone else and are left alone).
-/// IP forwarding is intentionally left enabled (other services may depend on it).
-/// Best-effort — logs warnings but doesn't fail.
+/// A bridged VM holds [`USERS_LOCK`] shared while it runs ([`NatUse`]); the caller gives
+/// its own use up first. If nobody holds it, removes the record and then the fcvm-tagged
+/// rules for both subnets (rules without the fcvm comment were added by someone else and
+/// are left alone). IP forwarding is intentionally left enabled (other services may depend
+/// on it). Best-effort — logs warnings but doesn't fail.
 ///
-/// The list-then-delete sequence runs under the host-level `bridged-nat.lock`,
-/// serializing it against `ensure_global_nat()` in concurrently starting fcvm
-/// processes so this never deletes a MASQUERADE rule another VM just confirmed.
+/// Runs under [`NAT_LOCK`] held exclusively, and tries [`USERS_LOCK`] without waiting
+/// (a start holds that one while it waits for [`NAT_LOCK`]). A start that took its use
+/// first keeps the rules; one that takes it after waits on [`NAT_LOCK`] and finds no
+/// record, so it places them again. No program runs here while a bridged VM remains.
 pub async fn cleanup_global_nat_if_unused() -> Result<()> {
     // Serialize against ensure_global_nat() in other fcvm processes.
-    let _nat_lock = super::acquire_host_network_lock("bridged-nat.lock")
+    let _nat_lock = super::acquire_host_network_lock(NAT_LOCK)
         .await
         .context("acquiring the bridged NAT lock; global NAT rules left in place")?;
-
-    // Check if any veth0- interfaces exist (active bridged VMs)
-    let output = crate::utils::helper_command("ip")
-        .args(["-o", "link", "show"])
-        .output()
-        .await
-        .context("listing interfaces to see whether bridged VMs remain")?;
-    anyhow::ensure!(
-        output.status.success(),
-        "`ip -o link show` failed: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if stdout.lines().any(|line| line.contains("veth0-")) {
+    let Some(_users) = super::try_host_network_lock(USERS_LOCK).await? else {
         debug!("other bridged VMs still running, keeping global NAT rules");
         return Ok(());
-    }
+    };
 
     info!("no bridged VMs running, cleaning up global NAT rules");
+    let path = nat_record_path();
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "removing the global NAT record {}; rules left in place",
+                    path.display()
+                )
+            })
+        }
+    }
 
     // Remove every fcvm-tagged rule for the guests' subnets, whatever its interface
     // or translation: the rule carries the source address the host's default route
@@ -583,46 +667,6 @@ fn global_nat_replacement(
     (insert, stale)
 }
 
-/// Detects the default network interface for outbound traffic
-pub async fn detect_default_interface() -> Result<String> {
-    let output = Command::new("ip")
-        .args(["route", "show", "default"])
-        .output()
-        .await
-        .context("detecting default interface")?;
-
-    if !output.status.success() {
-        anyhow::bail!("failed to get default route");
-    }
-
-    parse_default_interface(&String::from_utf8_lossy(&output.stdout))
-}
-
-/// Pick the interface out of `ip route show default` output.
-///
-/// Empty output gets its own diagnosis rather than being reported as an
-/// unparseable route: a host that routes only over IPv6 has no IPv4 default
-/// route at all, and "could not detect default interface from: " with nothing
-/// after the colon reads like a parser bug instead of an unsupported host.
-fn parse_default_interface(stdout: &str) -> Result<String> {
-    // Output format: "default via 192.168.1.1 dev eth0 ..."
-    if let Some(prev) = stdout.split_whitespace().position(|p| p == "dev") {
-        if let Some(iface) = stdout.split_whitespace().nth(prev + 1) {
-            return Ok(iface.to_string());
-        }
-    }
-
-    if stdout.trim().is_empty() {
-        anyhow::bail!(
-            "this host has no IPv4 default route, so bridged networking cannot \
-             pick an interface to NAT through. Hosts that route only over IPv6 \
-             hit this; use --network rootless there, or add an IPv4 default \
-             route. (`ip route show default` printed nothing.)"
-        );
-    }
-    anyhow::bail!("could not detect default interface from: {}", stdout)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -654,22 +698,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn the_default_routes_source_is_read_from_ip_route() {
-        assert_eq!(
-            parse_default_route_source(
-                "default via 10.20.30.1 dev eth0 proto dhcp src 10.20.30.40 metric 100\n"
-            )
-            .as_deref(),
-            Some("10.20.30.40")
-        );
-        assert_eq!(
-            parse_default_route_source("default via 10.20.30.1 dev eth0\n"),
-            None
-        );
-        assert_eq!(parse_default_route_source(""), None);
     }
 
     /// A rule added under an earlier route source is replaced, not shadowed: it came
@@ -772,23 +800,46 @@ mod tests {
 
     /// The interface and the route source are read together under the NAT lock, so a
     /// launch never replaces another's rule using an interface it read before the
-    /// default route moved.
+    /// default route moved; and a start takes its use of the rules before it looks at
+    /// them, so no stop removes them after it looked.
     #[test]
     fn the_nat_rule_is_built_from_one_default_route_read_under_the_lock() {
         let source = include_str!("portmap.rs");
         let body = &source[source.find("pub async fn ensure_global_nat(").unwrap()..];
         let body = &body[..body.find("\n}\n").unwrap()];
         assert!(
-            body.starts_with("pub async fn ensure_global_nat(vm_subnet: &str) -> Result<()>"),
+            body.starts_with("pub async fn ensure_global_nat() -> Result<NatUse>"),
             "ensure_global_nat takes an interface read before its lock"
         );
-        let lock = body.find("acquire_host_network_lock(").unwrap();
-        let route = body.find("\"route\", \"show\", \"default\"").unwrap();
-        let iface = body.find("parse_default_interface(&route)").unwrap();
-        assert!(
-            lock < route && route < iface,
-            "the default route is read outside the lock"
+        let users = body
+            .find("acquire_host_network_lock_shared(USERS_LOCK)")
+            .unwrap();
+        let reads: Vec<usize> = body
+            .match_indices("read_default_route()")
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(
+            reads.len(),
+            2,
+            "one read in the check, one in the placement"
         );
+        let locks: Vec<usize> = body
+            .match_indices("_host_network_lock")
+            .filter(|(at, _)| {
+                body[*at..].starts_with("_host_network_lock_shared(NAT_LOCK)")
+                    || body[*at..].starts_with("_host_network_lock(NAT_LOCK)")
+            })
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(locks.len(), 2, "{locks:?}");
+        assert!(
+            users < locks[0] && locks[0] < reads[0] && reads[0] < locks[1] && locks[1] < reads[1],
+            "the default route is read outside the NAT lock, or the rules are looked at \
+             before the start's use of them is held"
+        );
+        // The check runs no program: everything that runs one comes after the exclusive lock.
+        let check = &body[locks[0]..locks[1]];
+        assert!(!check.contains("Command::new"), "{check}");
     }
 
     /// Cleanup removes fcvm's rules for the guests' subnets in any form, and nothing
@@ -812,10 +863,9 @@ mod tests {
     #[test]
     fn an_ipv6_only_host_is_diagnosed_not_reported_as_a_parse_failure() {
         // Measured on a devserver whose only default route is IPv6: `ip route
-        // show default` prints nothing, and the old message ended in a colon
+        // show default` printed nothing, and the old message ended in a colon
         // with nothing after it.
-        let error = parse_default_interface("").expect_err("no default route");
-        let text = format!("{error:#}");
+        let text = format!("{:#}", no_default_route());
         assert!(text.contains("no IPv4 default route"), "{text}");
         assert!(
             text.contains("rootless"),
@@ -823,18 +873,28 @@ mod tests {
         );
     }
 
+    /// The record names the rules for both subnets, one per line, as placed.
     #[test]
-    fn an_ordinary_default_route_yields_its_interface() {
-        assert_eq!(
-            parse_default_interface("default via 10.0.0.1 dev eth0 proto dhcp\n").unwrap(),
-            "eth0"
-        );
-    }
-
-    #[test]
-    fn output_without_a_device_still_reports_what_it_saw() {
-        let error = parse_default_interface("default via 10.0.0.1\n").expect_err("no dev");
-        assert!(format!("{error:#}").contains("10.0.0.1"));
+    fn the_record_names_each_subnets_rule() {
+        let route = HostRoute {
+            iface: "eth0".into(),
+            source: Some("10.20.30.40".into()),
+        };
+        let rules = global_nat_rules(&route);
+        assert_eq!(rules.len(), BRIDGED_EGRESS_SUBNETS.len());
+        let record = nat_record(&rules);
+        let lines: Vec<&str> = record.lines().collect();
+        for (subnet, line) in BRIDGED_EGRESS_SUBNETS.iter().zip(&lines) {
+            assert_eq!(
+                *line,
+                global_nat_rule(subnet, "eth0", Some("10.20.30.40")).join(" ")
+            );
+        }
+        let moved = HostRoute {
+            iface: "eth1".into(),
+            ..route.clone()
+        };
+        assert_ne!(record, nat_record(&global_nat_rules(&moved)));
     }
 
     fn mapping(host_ip: Option<&str>) -> PortMapping {
@@ -881,18 +941,6 @@ mod tests {
             dnat_delete,
             "-t nat -D PREROUTING -p tcp --dport 8080 -j DNAT --to-destination 172.30.1.2:80"
         );
-    }
-
-    #[tokio::test]
-    async fn test_detect_default_interface() {
-        // This test just verifies the function doesn't panic
-        // Actual interface name depends on the system
-        let result = detect_default_interface().await;
-        // On most systems this should succeed
-        if let Ok(iface) = result {
-            assert!(!iface.is_empty());
-            println!("Detected interface: {}", iface);
-        }
     }
 
     #[cfg(feature = "privileged-tests")]
