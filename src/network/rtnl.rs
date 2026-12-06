@@ -445,14 +445,16 @@ const RTA_TABLE: u16 = 15;
 /// `src`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DefaultRoute {
-    /// The output link's index (the first next hop's for a multipath route).
-    pub oif: u32,
+    /// The output link's index (the first next hop's for a multipath route), absent when
+    /// the route names none (a route through a nexthop object, without the kernel's
+    /// compatibility attributes).
+    pub oif: Option<u32>,
     /// The route's preferred source address, when it names one.
     pub source: Option<std::net::Ipv4Addr>,
 }
 
 /// The default route in an `RTM_NEWROUTE` message of the main table, or None when the
-/// message is another route or names no output link.
+/// message is another route.
 fn parse_default_route(message: &Message) -> Option<DefaultRoute> {
     const RT_TABLE_MAIN: u32 = 254;
     let header = message.payload.get(..12)?;
@@ -482,7 +484,7 @@ fn parse_default_route(message: &Message) -> Option<DefaultRoute> {
     if table != RT_TABLE_MAIN {
         return None;
     }
-    Some(DefaultRoute { oif: oif?, source })
+    Some(DefaultRoute { oif, source })
 }
 
 /// One IPv4 address of a link, as `ip -o -4 addr show` lists it.
@@ -559,6 +561,23 @@ impl Rtnl {
             }
         }
         Ok(None)
+    }
+
+    /// `ip -o link show`: the name of every link in this namespace, in one dump.
+    pub fn link_names(&mut self) -> io::Result<Vec<String>> {
+        let links = self.dump(RTM_GETLINK, &[0u8; 16])?;
+        Ok(links
+            .iter()
+            .filter_map(|link| {
+                link.attrs(16)
+                    .into_iter()
+                    .find(|(kind, _)| *kind == IFLA_IFNAME)
+                    .map(|(_, name)| {
+                        let name = name.split(|b| *b == 0).next().unwrap_or_default();
+                        String::from_utf8_lossy(name).into_owned()
+                    })
+            })
+            .collect())
     }
 
     /// `ip route replace DESTINATION/PREFIX via GATEWAY dev INDEX` in the main table.
@@ -1073,14 +1092,14 @@ mod tests {
         assert_eq!(
             parse_default_route(&route(0, 254, RTN_UNICAST, &[oif[0].clone(), src.clone()])),
             Some(DefaultRoute {
-                oif: 2,
+                oif: Some(2),
                 source: Some(std::net::Ipv4Addr::new(10, 20, 30, 40))
             })
         );
         assert_eq!(
             parse_default_route(&route(0, 254, RTN_UNICAST, &oif)),
             Some(DefaultRoute {
-                oif: 2,
+                oif: Some(2),
                 source: None
             })
         );
@@ -1093,7 +1112,14 @@ mod tests {
             None
         );
         assert_eq!(parse_default_route(&route(0, 254, 7, &oif)), None);
-        assert_eq!(parse_default_route(&route(0, 254, RTN_UNICAST, &[])), None);
+        // A default route with no link (a nexthop object) is still the default route.
+        assert_eq!(
+            parse_default_route(&route(0, 254, RTN_UNICAST, &[])),
+            Some(DefaultRoute {
+                oif: None,
+                source: None
+            })
+        );
         // Two next hops: length 8, flags, hops, ifindex 5; then ifindex 6.
         let mut hops = Vec::new();
         for index in [5u32, 6] {
@@ -1104,7 +1130,7 @@ mod tests {
         assert_eq!(
             parse_default_route(&route(0, 254, RTN_UNICAST, &[(RTA_MULTIPATH, hops)])),
             Some(DefaultRoute {
-                oif: 5,
+                oif: Some(5),
                 source: None
             })
         );

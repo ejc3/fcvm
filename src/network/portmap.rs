@@ -297,8 +297,12 @@ pub fn read_default_route() -> Result<HostRoute> {
         .default_route()
         .context("reading the default route")?
         .ok_or_else(no_default_route)?;
-    let iface = super::rtnl::link_name(route.oif)
-        .with_context(|| format!("the default route's link {} has no name", route.oif))?;
+    let oif = route.oif.context(
+        "the IPv4 default route names no output link (a route through a nexthop object?), \
+         so bridged networking cannot pick an interface to NAT through",
+    )?;
+    let iface = super::rtnl::link_name(oif)
+        .with_context(|| format!("the default route's link {oif} has no name"))?;
     Ok(HostRoute {
         iface,
         source: route.source.map(|a| a.to_string()),
@@ -331,6 +335,22 @@ fn nat_record(rules: &[Vec<String>]) -> String {
 
 fn nat_record_path() -> std::path::PathBuf {
     std::path::Path::new(super::HOST_NETWORK_LOCK_DIR).join(NAT_RECORD)
+}
+
+/// Whether [`NAT_RECORD`] names exactly `rules`.
+fn nat_record_matches(rules: &[Vec<String>]) -> bool {
+    std::fs::read_to_string(nat_record_path()).is_ok_and(|placed| placed == nat_record(rules))
+}
+
+/// Remove [`NAT_RECORD`]; one that is not there is removed.
+fn remove_nat_record() -> Result<()> {
+    let path = nat_record_path();
+    match std::fs::remove_file(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("removing the global NAT record {}", path.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Refuse a host with IP forwarding off (we don't set it: that's a system-wide setting
@@ -374,11 +394,15 @@ fn enable_forwarding_on(iface: &str) {
 /// removes them after it has looked, and checks them against [`NAT_RECORD`] under
 /// [`NAT_LOCK`] held shared, so starts do not wait for each other. The rules are placed,
 /// under [`NAT_LOCK`] held exclusively, when the record is missing or differs from the
-/// rules for the current default route, and by a start that finds no other bridged VM
-/// using them: that one does not take the record's word, so rules removed while no bridged
-/// VM ran (a ruleset reload, an older fcvm's cleanup) are put back by the next start.
-/// While bridged VMs run, a rule removed by someone else stays removed until the record
-/// is removed too (`rm /run/fcvm/host-network/bridged-nat.placed`).
+/// rules for the current default route. A start that finds no other bridged VM using the
+/// rules removes the record first: rules removed while no bridged VM ran (a ruleset
+/// reload, an older fcvm's cleanup) are put back by the next start. While bridged VMs run,
+/// a rule removed by someone else stays removed until the record is removed too
+/// (`rm /run/fcvm/host-network/bridged-nat.placed`).
+///
+/// flock does not queue a shared request behind a waiting exclusive one, so a stop or a
+/// placement waits for a moment when no start holds the NAT lock. A start holds it shared
+/// for one route dump and one file read (0.5 ms at the median, 64 starts at a time).
 ///
 /// The interface and the route source are read together from one default route under
 /// [`NAT_LOCK`]: a launch that read them earlier could hold an interface the default route
@@ -388,35 +412,44 @@ pub async fn ensure_global_nat() -> Result<NatUse> {
     debug!("ensuring global NAT configuration");
     require_ip_forwarding()?;
 
-    // Whether any other bridged VM uses the rules now. Released at once: it only decides
-    // whether to place the rules whatever the record says.
-    let alone = super::try_host_network_lock(USERS_LOCK).await?.is_some();
+    // No other bridged VM uses the rules: nothing vouches for the record, so it goes, and
+    // this start places the rules below. Holding the users lock exclusively, no start is
+    // between taking its use and trusting the record, and none is placing (both hold a
+    // use), so a start that reads the record after this reads one written after a
+    // placement that succeeded.
+    if let Some(_alone) = super::try_host_network_lock(USERS_LOCK).await? {
+        remove_nat_record()?;
+    }
     let users = super::acquire_host_network_lock_shared(USERS_LOCK)
         .await
         .context("acquiring the bridged NAT users lock")?;
     let use_ = NatUse { _users: users };
 
-    if !alone {
+    {
         let _nat_lock = super::acquire_host_network_lock_shared(NAT_LOCK)
             .await
             .context("acquiring bridged NAT lock")?;
         let route = read_default_route()?;
         enable_forwarding_on(&route.iface);
-        let wanted = nat_record(&global_nat_rules(&route));
-        if std::fs::read_to_string(nat_record_path()).is_ok_and(|placed| placed == wanted) {
+        if nat_record_matches(&global_nat_rules(&route)) {
             debug!("global NAT rules are in place");
             return Ok(use_);
         }
     }
 
     // Serialize the placement against cleanup_global_nat_if_unused() running in a
-    // concurrently stopping fcvm process, and against other placements.
+    // concurrently stopping fcvm process, and against other placements. Starts that
+    // found no record together place the rules once: the others find the record here.
     let _nat_lock = super::acquire_host_network_lock(NAT_LOCK)
         .await
         .context("acquiring bridged NAT lock")?;
     let route = read_default_route()?;
     enable_forwarding_on(&route.iface);
     let rules = global_nat_rules(&route);
+    if nat_record_matches(&rules) {
+        debug!("global NAT rules were placed by another start");
+        return Ok(use_);
+    }
     for (subnet, rule) in BRIDGED_EGRESS_SUBNETS.iter().zip(&rules) {
         place_global_nat_rule(subnet, rule, &mut |args| {
             Box::pin(async move {
@@ -446,8 +479,8 @@ pub async fn ensure_global_nat() -> Result<NatUse> {
 /// Removes global NAT rules if no bridged VMs are running
 ///
 /// A bridged VM holds [`USERS_LOCK`] shared while it runs ([`NatUse`]); the caller gives
-/// its own use up first. If nobody holds it, removes the record and then the fcvm-tagged
-/// rules for both subnets (rules without the fcvm comment were added by someone else and
+/// its own use up first. If nobody holds it and no bridged VM's veth (`veth0-*`) remains,
+/// removes the record and then the fcvm-tagged rules for both subnets (rules without the fcvm comment were added by someone else and
 /// are left alone). IP forwarding is intentionally left enabled (other services may depend
 /// on it). Best-effort — logs warnings but doesn't fail.
 ///
@@ -465,20 +498,19 @@ pub async fn cleanup_global_nat_if_unused() -> Result<()> {
         return Ok(());
     };
 
-    info!("no bridged VMs running, cleaning up global NAT rules");
-    let path = nat_record_path();
-    match std::fs::remove_file(&path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(e).with_context(|| {
-                format!(
-                    "removing the global NAT record {}; rules left in place",
-                    path.display()
-                )
-            })
-        }
+    // A bridged VM of an fcvm from before the users lock holds no use; its veth says it
+    // is there. Read over netlink, and only once no use is held.
+    let mut rtnl = super::rtnl::Rtnl::open().context("opening a netlink socket")?;
+    let links = rtnl
+        .link_names()
+        .context("listing interfaces to see whether bridged VMs remain")?;
+    if links.iter().any(|name| name.starts_with("veth0-")) {
+        debug!("bridged VM interfaces remain, keeping global NAT rules");
+        return Ok(());
     }
+
+    info!("no bridged VMs running, cleaning up global NAT rules");
+    remove_nat_record().context("global NAT rules left in place")?;
 
     // Remove every fcvm-tagged rule for the guests' subnets, whatever its interface
     // or translation: the rule carries the source address the host's default route
@@ -840,6 +872,23 @@ mod tests {
         // The check runs no program: everything that runs one comes after the exclusive lock.
         let check = &body[locks[0]..locks[1]];
         assert!(!check.contains("Command::new"), "{check}");
+        // A start alone drops the record before it takes its use, holding the users lock
+        // exclusively, so no other start trusts a record nothing vouches for.
+        let alone = body
+            .find("try_host_network_lock(USERS_LOCK)")
+            .expect("ensure_global_nat asks whether it is alone");
+        let dropped = body.find("remove_nat_record()").unwrap();
+        assert!(alone < dropped && dropped < users, "{body}");
+
+        // Cleanup removes the record before the rules, and only with no use held.
+        let cleanup = &source[source
+            .find("pub async fn cleanup_global_nat_if_unused(")
+            .unwrap()..];
+        let cleanup = &cleanup[..cleanup.find("\n}\n").unwrap()];
+        let try_users = cleanup.find("try_host_network_lock(USERS_LOCK)").unwrap();
+        let record = cleanup.find("remove_nat_record()").unwrap();
+        let rules = cleanup.find("helper_command(\"iptables\")").unwrap();
+        assert!(try_users < record && record < rules, "{cleanup}");
     }
 
     /// Cleanup removes fcvm's rules for the guests' subnets in any form, and nothing

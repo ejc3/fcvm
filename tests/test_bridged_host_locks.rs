@@ -29,15 +29,17 @@ use anyhow::{bail, ensure, Result};
 const SUBNET_LOCK: &str = "bridged-subnet.lock";
 const NAT_LOCK: &str = "bridged-nat.lock";
 
-/// One hold of the lock: the programs exec'd while it was held.
+/// One hold of the lock: the programs exec'd while it was held, and whether it was shared.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Hold {
     programs: Vec<String>,
+    shared: bool,
 }
 
 /// A call strace logged the start of and not yet the end, by process.
 enum Pending {
-    Lock,
+    /// A `flock` of the lock; true when shared.
+    Lock(bool),
     Unlock,
     Exec(String),
     Other,
@@ -92,7 +94,7 @@ fn holds_of(log: &str, lock: &str) -> Result<Vec<Hold>> {
                 "flock" => {
                     let is_lock = descriptor_path(args).is_some_and(|p| p.ends_with(lock));
                     if is_lock && (args.contains("LOCK_EX") || args.contains("LOCK_SH")) {
-                        Pending::Lock
+                        Pending::Lock(args.contains("LOCK_SH"))
                     } else {
                         Pending::Other
                     }
@@ -116,13 +118,16 @@ fn holds_of(log: &str, lock: &str) -> Result<Vec<Hold>> {
             continue;
         };
         match (call, result) {
-            (Pending::Lock, Some("0")) => {
+            (Pending::Lock(shared), Some("0")) => {
                 ensure!(
                     !held,
                     "the lock was taken twice without a close between: {line}"
                 );
                 held = true;
-                holds.push(Hold::default());
+                holds.push(Hold {
+                    shared,
+                    ..Hold::default()
+                });
             }
             (Pending::Unlock, Some("0")) => held = false,
             (Pending::Exec(program), Some("0")) if held => {
@@ -161,7 +166,8 @@ fn a_program_run_inside_a_hold_is_found_and_one_outside_is_not() {
         holds,
         vec![
             Hold {
-                programs: vec!["/usr/sbin/ip".into()]
+                programs: vec!["/usr/sbin/ip".into()],
+                shared: false,
             },
             Hold::default(),
             Hold::default(),
@@ -171,7 +177,8 @@ fn a_program_run_inside_a_hold_is_found_and_one_outside_is_not() {
     assert_eq!(
         holds_of(log, NAT_LOCK).unwrap(),
         vec![Hold {
-            programs: vec!["/usr/sbin/ip".into()]
+            programs: vec!["/usr/sbin/ip".into()],
+            shared: false,
         }]
     );
 }
@@ -190,7 +197,8 @@ fn a_shared_hold_counts_and_a_refused_try_does_not() {
     assert_eq!(
         holds_of(log, NAT_LOCK).unwrap(),
         vec![Hold {
-            programs: vec!["/usr/sbin/iptables".into()]
+            programs: vec!["/usr/sbin/iptables".into()],
+            shared: true,
         }]
     );
 }
@@ -213,7 +221,8 @@ fn a_split_close_of_the_lock_ends_the_hold() {
         holds,
         vec![
             Hold {
-                programs: vec!["/usr/sbin/ip".into()]
+                programs: vec!["/usr/sbin/ip".into()],
+                shared: false,
             },
             Hold::default(),
         ]
@@ -293,7 +302,7 @@ mod starts {
         Ok((pid, trace))
     }
 
-    fn check(name: &str, trace: &Path, lock: &str, at_least: usize) -> Result<()> {
+    fn check(name: &str, trace: &Path, lock: &str, at_least: usize) -> Result<Vec<Hold>> {
         let text = std::fs::read(trace).with_context(|| format!("reading {}", trace.display()))?;
         let holds = holds_of(&String::from_utf8_lossy(&text), lock)?;
         ensure!(
@@ -315,7 +324,7 @@ mod starts {
             trace.display()
         );
         println!("{name}: {} holds of {lock}, no program inside", holds.len());
-        Ok(())
+        Ok(holds)
     }
 
     #[tokio::test]
@@ -379,8 +388,15 @@ mod starts {
             check("cold boot", &trace, SUBNET_LOCK, 1)?;
             // Subnet selection, then the host route to the guest.
             check("clone", &clone_trace, SUBNET_LOCK, 2)?;
-            // The start's check of the shared rules, then the stop's.
-            check("clone", &clone_trace, NAT_LOCK, 2)
+            // The start's check of the shared rules, then the stop's. The start found them
+            // in place while holding the lock shared, and took it no other way.
+            let nat = check("clone", &clone_trace, NAT_LOCK, 2)?;
+            ensure!(
+                nat.len() == 2 && nat[0].shared && !nat[1].shared,
+                "clone: the start took {NAT_LOCK} other than once shared, with the cold \
+                 boot's rules in place: {nat:?}"
+            );
+            Ok(())
         }
         .await;
         for (mut child, pid) in running.drain(..) {
