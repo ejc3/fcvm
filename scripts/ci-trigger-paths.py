@@ -179,7 +179,9 @@ def attempt(command):
             # exit for a bounded time, then kill it; EXITKILL takes its tracees with it.
             if not select.select([tracer_fd], [], [], STRACE_EXIT_GUARD)[0]:
                 waited_out = True
-                pid = status['strace'] if status['strace'].isdigit() else str(tracer.pid)
+                pid = status['strace']
+                if not pid.isdigit():
+                    sys.exit('record: no strace pid was reported, so the wait for strace cannot be ended')
                 print(f'ci-trigger-paths: WARNING: the command reported no status and strace (pid {pid}) '
                       f'was still waiting for its traced processes after {STRACE_EXIT_GUARD} s; '
                       f'killing it and them, and failing the step', file=sys.stderr)
@@ -192,16 +194,14 @@ def attempt(command):
             if opened_fd is not None and opened_fd >= 0:
                 os.close(opened_fd)
         code = exit_code(status['rc'], tracer.returncode)
-        if waited_out and code == 0:
-            code = 1
         # strace's own failure (PTRACE_LISTEN returning EIO on a group-stopped tracee that is
         # being killed, #2380) exits 1 after the wrapper started, and takes the command with
         # it: strace sets PTRACE_O_EXITKILL, and under --seccomp-bpf what survives could not
         # open the status FIFO anyway. A command killed by something else ends strace with
         # 128 plus the signal, so exit 1 with no status is strace's own.
-        tracer_died = len(lines) >= 2 and not status['rc'].isdigit() and tracer.returncode == 1 and not waited_out
+        tracer_died = len(lines) >= 2 and not status['rc'].isdigit() and tracer.returncode == 1
         # strace exits with the command's status, so a nonzero exit equal to it is no tracer error.
-        if tracer.returncode and not stopped and not tracer_died and str(tracer.returncode) != status['rc']:
+        if tracer.returncode and not stopped and not waited_out and not tracer_died and str(tracer.returncode) != status['rc']:
             kept = (f"the step keeps the command's own status ({code})" if status['rc'].isdigit()
                     else f'no status was reported, so the step fails with {code}')
             print(f'ci-trigger-paths: WARNING: strace exited {tracer.returncode} before the command ended; '

@@ -713,7 +713,7 @@ class TriggerPathsTrace(unittest.TestCase):
     # a loop, which makes strace 6.8's PTRACE_LISTEN fail with EIO within milliseconds, also
     # under --seccomp-bpf. The loop is bounded, so a strace that no longer dies this way ends
     # the command with status 0 and the test fails on the run count, not by hanging.
-    PTRACE_LISTEN_DEATH = ('echo run >> "$REAL_STRACE_RUNS"; i=0; while [ $i -lt 20000 ]; do '
+    PTRACE_LISTEN_DEATH = ('echo run >> "$REAL_STRACE_RUNS"; i=0; end=$(( $(date +%s) + 20 )); while [ $(date +%s) -lt $end ]; do '
                            'sleep 30 >/dev/null 2>&1 & p=$!; kill -STOP $p; kill -CONT $p; kill -STOP $p; kill -KILL $p; '
                            'i=$((i+1)); done')
 
@@ -722,10 +722,20 @@ class TriggerPathsTrace(unittest.TestCase):
         self.assertIsNotNone(shutil.which('strace'), 'strace is not installed: this test needs the real tracer')
         with tempfile.TemporaryDirectory() as tmp:
             env = {**os.environ, 'CI_TRIGGER_READS': tmp, 'REAL_STRACE_RUNS': f'{tmp}/runs'}
-            done = subprocess.run(
+            # The loop ends after 20 s, so a strace that no longer dies ends the step with 0 and
+            # fails the run count; the 120 s limit is a hang guard that ends the whole group.
+            recorder = subprocess.Popen(
                 [sys.executable, '-I', str(ROOT / 'scripts/ci-trigger-paths.py'), 'record', '--job', 'real',
                  '--', 'sh', '-c', self.PTRACE_LISTEN_DEATH],
-                env=env, capture_output=True, text=True, timeout=120)
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+            try:
+                _, stderr = recorder.communicate(timeout=120)
+            except subprocess.TimeoutExpired:
+                subprocess.run(['sudo', '-n', 'pkill', '-9', '-s', str(recorder.pid)], capture_output=True)
+                os.killpg(recorder.pid, 9)
+                recorder.communicate()
+                self.fail('record did not end within 120 s with the real strace')
+            done = subprocess.CompletedProcess(recorder.args, recorder.returncode, '', stderr)
             runs = len(Path(tmp, 'runs').read_text().split())
         self.assertEqual(runs, 3, done.stderr)
         self.assertNotEqual(done.returncode, 0, done.stderr)
