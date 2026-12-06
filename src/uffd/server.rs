@@ -1279,6 +1279,9 @@ pub struct UffdServer {
     /// A COPY server's memory file, opened again for the walk that maps its holes, which
     /// [`UffdServer::run`] starts once the socket is bound. Taken by that start.
     hole_walk: std::sync::Mutex<Option<File>>,
+    /// The listening socket once [`UffdServer::bind`] has made it. [`UffdServer::run`] takes
+    /// it, or binds the socket itself when nothing bound it first.
+    listener: std::sync::Mutex<Option<UnixListener>>,
 }
 
 impl UffdServer {
@@ -1527,6 +1530,7 @@ impl UffdServer {
             warmer,
             _in_use: mem_file,
             hole_walk: std::sync::Mutex::new(hole_walk),
+            listener: std::sync::Mutex::new(None),
         };
         // Copy mode reads every page it serves through the mapping, so with a cold page
         // cache a restore replays from disk one major fault at a time. Start reading the
@@ -1566,6 +1570,19 @@ impl UffdServer {
         self.backing
     }
 
+    /// Bind the Unix socket, so that it exists and queues connects before `run` is polled.
+    /// A caller that publishes the socket path calls this first. Binding twice is a no-op.
+    pub fn bind(&self) -> Result<()> {
+        let mut slot = self
+            .listener
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(UnixListener::bind(&self.socket_path).context("binding Unix socket")?);
+        }
+        Ok(())
+    }
+
     /// Run the UFFD server (blocks until cancelled via CancellationToken)
     pub async fn run(&self, cancel: tokio_util::sync::CancellationToken) -> Result<()> {
         info!(
@@ -1575,8 +1592,13 @@ impl UffdServer {
             "starting UFFD server"
         );
 
-        // Bind Unix socket
-        let listener = UnixListener::bind(&self.socket_path).context("binding Unix socket")?;
+        self.bind()?;
+        let listener = self
+            .listener
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .context("the Unix socket was taken by another run")?;
 
         // A COPY server's memory file can hold millions of data runs, so its holes are
         // mapped on a thread of their own once clones can connect. Faults are served from
@@ -14214,6 +14236,57 @@ mod tests {
             offset, 5,
             "the walk must not move the served descriptor's file offset"
         );
+    }
+
+    /// `bind` makes the socket exist and accept connects before `run` is ever polled, which is
+    /// what a published ready record promises (#2388). A later `run` serves on that socket
+    /// instead of binding a second one.
+    #[tokio::test]
+    async fn a_bound_server_accepts_a_connect_before_run_is_polled() {
+        let memfd = memfd_with_pages(c"fcvm-bind-first", 4, &[(0, 0xAB)]);
+        let image = PathBuf::from(format!("/proc/self/fd/{}", memfd.as_raw_fd()));
+        let dir = tempfile::tempdir().expect("a socket directory");
+        let server = UffdServer::new(
+            "bindfirst".to_string(),
+            &image,
+            &dir.path().join("config.json"),
+            &dir.path().join("snapshot.lock"),
+            dir.path(),
+            ServeShape {
+                backing: UffdBacking::Copy,
+                prefetch: Prefetch::Off,
+                record_window: Duration::ZERO,
+                fault_around: FaultAround::OFF,
+                replay_threads: ReplayThreads::ONE,
+                replay_limit: ReplayLimit::NONE,
+                nv2: false,
+            },
+        )
+        .await
+        .expect("serving the memfd");
+        assert!(
+            !server.socket_path().exists(),
+            "nothing binds the socket in new"
+        );
+
+        server.bind().expect("binding");
+        server.bind().expect("binding twice is a no-op");
+        assert!(server.socket_path().exists(), "bind makes the socket");
+        let _queued = std::os::unix::net::UnixStream::connect(server.socket_path())
+            .expect("a connect before run is polled queues in the backlog");
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let server = Arc::new(server);
+        let running = tokio::spawn({
+            let server = Arc::clone(&server);
+            let cancel = cancel.clone();
+            async move { server.run(cancel).await }
+        });
+        cancel.cancel();
+        running
+            .await
+            .expect("the run task joins")
+            .expect("run serves on the bound socket");
     }
 
     /// A COPY-mode server maps the holes of its memory file once `run` has bound its socket,

@@ -2696,6 +2696,8 @@ async fn cmd_snapshot_serve(args: SnapshotServeArgs) -> Result<()> {
     .await
     .context("creating UFFD server")?;
     let socket_path = server.socket_path().to_path_buf();
+    // Bind before anything names the socket: the ready record below promises it exists.
+    server.bind().context("binding the memory server socket")?;
 
     // Save serve state for tracking
     let serve_id = generate_vm_id();
@@ -7405,6 +7407,23 @@ mod tests {
         };
         drop(early);
         assert_eq!(refills(), 1);
+    }
+
+    #[test]
+    fn the_serve_binds_its_socket_before_it_writes_the_ready_record() {
+        let code = include_str!("snapshot.rs");
+        let code = &code[..code.find("#[cfg(test)]\nmod tests {").unwrap()];
+        let bind = code
+            .find("server.bind().context(\"binding the memory server socket\")")
+            .expect("cmd_snapshot_serve never binds the socket before the record");
+        let record = code.find("&serve_ready_record(").expect("no ready record");
+        let spawn = code
+            .find("server.run(server_cancel_clone)")
+            .expect("no run spawn");
+        assert!(
+            bind < record && record < spawn,
+            "the socket must be bound before the ready record names it"
+        );
     }
 
     #[test]
