@@ -1,35 +1,45 @@
-//! A bridged start runs no program while it holds `bridged-subnet.lock` (#2204).
+//! A bridged start runs no program while it holds `bridged-subnet.lock` (#2204) or
+//! `bridged-nat.lock` (#2378) and takes the NAT lock only shared while the rules are in
+//! place, and a stop with another bridged VM still running does not take the NAT lock.
 //!
-//! The lock is host-wide: every bridged start on the host takes it, a cold boot once
-//! (`BridgedNetwork::setup`, subnet selection) and a clone twice (that, and
-//! `veth::add_host_route_to_guest`). Whatever a start does while it holds it, no other
-//! bridged start can do its own. A child program is a fork and an exec, about 2 ms each as
-//! traced, and three of the fifteen a start used to run were dumps of every address on the
-//! host, which grow with the VMs alive.
+//! The locks are host-wide: every bridged start on the host takes them, a cold boot takes
+//! the subnet lock once (`BridgedNetwork::setup`, subnet selection) and a clone twice (that,
+//! and `veth::add_host_route_to_guest`), and every start takes the NAT lock
+//! (`portmap::ensure_global_nat`, and `portmap::cleanup_global_nat_if_unused` in the last
+//! bridged VM's stop). Whatever a start does while it holds one, every other bridged start
+//! that needs it exclusively waits for. A child program is a fork and an exec, about 2 ms each as traced, and three of the
+//! fifteen a start used to run were dumps of every address on the host, which grow with the
+//! VMs alive; the NAT lock ran three more twice per start, one a dump of a chain that gains
+//! rules with the VMs alive.
 //!
 //! The test starts a bridged cold boot and a bridged clone under `strace -f -y`, finds each
-//! hold in the log (from the `flock(.., LOCK_EX)` on the lock file to the `close` of that
-//! descriptor) and fails on any program a process of the start became inside one. It also
-//! fails when the log shows fewer holds than the start must take, so a log the parser could
-//! not read is not a pass.
+//! hold in the log (from a successful `flock(.., LOCK_EX)` or `flock(.., LOCK_SH)` on the
+//! lock file to the `close` of that descriptor) and fails on any program a process of the
+//! start became inside one. The NAT lock is checked in the clone, which starts and stops
+//! while the cold boot keeps using the shared rules: the cold boot may be the one that
+//! places them. It also fails when the log shows fewer holds than the start must take, so a
+//! log the parser could not read is not a pass.
 
 #[cfg(feature = "privileged-tests")]
 mod common;
 
 use anyhow::{bail, ensure, Result};
 
-/// The lock this test is about, as its file name.
-const LOCK: &str = "bridged-subnet.lock";
+/// The locks this test is about, as their file names.
+const SUBNET_LOCK: &str = "bridged-subnet.lock";
+const NAT_LOCK: &str = "bridged-nat.lock";
 
-/// One hold of the lock: the programs exec'd while it was held.
+/// One hold of the lock: the programs exec'd while it was held, and whether it was shared.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Hold {
     programs: Vec<String>,
+    shared: bool,
 }
 
 /// A call strace logged the start of and not yet the end, by process.
 enum Pending {
-    Lock,
+    /// A `flock` of the lock; true when shared.
+    Lock(bool),
     Unlock,
     Exec(String),
     Other,
@@ -50,8 +60,8 @@ fn exec_program(args: &str) -> String {
         .to_string()
 }
 
-/// The holds of [`LOCK`] in a log of `strace -f -y -e trace=execve,flock,close`.
-fn holds_of(log: &str) -> Result<Vec<Hold>> {
+/// The holds of the lock file `lock` in a log of `strace -f -y -e trace=execve,flock,close`.
+fn holds_of(log: &str, lock: &str) -> Result<Vec<Hold>> {
     let mut holds: Vec<Hold> = Vec::new();
     let mut held = false;
     let mut pending: std::collections::HashMap<u32, Pending> = Default::default();
@@ -82,15 +92,15 @@ fn holds_of(log: &str) -> Result<Vec<Hold>> {
         } else if let Some((name, args)) = rest.split_once('(') {
             let started = match name {
                 "flock" => {
-                    let is_lock = descriptor_path(args).is_some_and(|p| p.ends_with(LOCK));
-                    if is_lock && args.contains("LOCK_EX") {
-                        Pending::Lock
+                    let is_lock = descriptor_path(args).is_some_and(|p| p.ends_with(lock));
+                    if is_lock && (args.contains("LOCK_EX") || args.contains("LOCK_SH")) {
+                        Pending::Lock(args.contains("LOCK_SH"))
                     } else {
                         Pending::Other
                     }
                 }
                 "close" => {
-                    if descriptor_path(args).is_some_and(|p| p.ends_with(LOCK)) {
+                    if descriptor_path(args).is_some_and(|p| p.ends_with(lock)) {
                         Pending::Unlock
                     } else {
                         continue;
@@ -108,13 +118,16 @@ fn holds_of(log: &str) -> Result<Vec<Hold>> {
             continue;
         };
         match (call, result) {
-            (Pending::Lock, Some("0")) => {
+            (Pending::Lock(shared), Some("0")) => {
                 ensure!(
                     !held,
                     "the lock was taken twice without a close between: {line}"
                 );
                 held = true;
-                holds.push(Hold::default());
+                holds.push(Hold {
+                    shared,
+                    ..Hold::default()
+                });
             }
             (Pending::Unlock, Some("0")) => held = false,
             (Pending::Exec(program), Some("0")) if held => {
@@ -148,16 +161,45 @@ fn a_program_run_inside_a_hold_is_found_and_one_outside_is_not() {
 106 execve(\"/usr/sbin/ip\", [\"ip\"], 0xffff /* 5 vars */) = 0
 100 flock(10</run/fcvm-net/bridged-subnet.lock>, LOCK_EX) = 0
 107 execve(\"/usr/sbin/ip\", [\"ip\"], 0xff";
-    let holds = holds_of(log).unwrap();
+    let holds = holds_of(log, SUBNET_LOCK).unwrap();
     assert_eq!(
         holds,
         vec![
             Hold {
-                programs: vec!["/usr/sbin/ip".into()]
+                programs: vec!["/usr/sbin/ip".into()],
+                shared: false,
             },
             Hold::default(),
             Hold::default(),
         ]
+    );
+    // The NAT lock's one hold, never closed in the log.
+    assert_eq!(
+        holds_of(log, NAT_LOCK).unwrap(),
+        vec![Hold {
+            programs: vec!["/usr/sbin/ip".into()],
+            shared: false,
+        }]
+    );
+}
+
+/// A shared hold is a hold, and a try that found the lock taken is not.
+#[test]
+fn a_shared_hold_counts_and_a_refused_try_does_not() {
+    let log = "\
+100 flock(9</run/fcvm/host-network/bridged-nat.lock>, LOCK_EX|LOCK_NB) = -1 EAGAIN (Resource temporarily unavailable)
+101 execve(\"/usr/sbin/ip\", [\"ip\"], 0xffff /* 5 vars */) = 0
+100 close(9</run/fcvm/host-network/bridged-nat.lock>) = 0
+100 flock(9</run/fcvm/host-network/bridged-nat.lock>, LOCK_SH) = 0
+102 execve(\"/usr/sbin/iptables\", [\"iptables\"], 0xffff /* 5 vars */) = 0
+100 close(9</run/fcvm/host-network/bridged-nat.lock>) = 0
+";
+    assert_eq!(
+        holds_of(log, NAT_LOCK).unwrap(),
+        vec![Hold {
+            programs: vec!["/usr/sbin/iptables".into()],
+            shared: true,
+        }]
     );
 }
 
@@ -174,12 +216,13 @@ fn a_split_close_of_the_lock_ends_the_hold() {
 100 flock(9</run/fcvm-net/bridged-subnet.lock>, LOCK_EX) = 0
 100 close(9</run/fcvm-net/bridged-subnet.lock>) = 0
 ";
-    let holds = holds_of(log).unwrap();
+    let holds = holds_of(log, SUBNET_LOCK).unwrap();
     assert_eq!(
         holds,
         vec![
             Hold {
-                programs: vec!["/usr/sbin/ip".into()]
+                programs: vec!["/usr/sbin/ip".into()],
+                shared: false,
             },
             Hold::default(),
         ]
@@ -259,12 +302,12 @@ mod starts {
         Ok((pid, trace))
     }
 
-    fn check(name: &str, trace: &Path, at_least: usize) -> Result<()> {
+    fn check(name: &str, trace: &Path, lock: &str, at_least: usize) -> Result<Vec<Hold>> {
         let text = std::fs::read(trace).with_context(|| format!("reading {}", trace.display()))?;
-        let holds = holds_of(&String::from_utf8_lossy(&text))?;
+        let holds = holds_of(&String::from_utf8_lossy(&text), lock)?;
         ensure!(
             holds.len() >= at_least,
-            "{name}: the trace {} shows {} holds of {LOCK}, and the start takes it at least \
+            "{name}: the trace {} shows {} holds of {lock}, and the start takes it at least \
              {at_least} times: the log was not read",
             trace.display(),
             holds.len()
@@ -276,22 +319,22 @@ mod starts {
             .collect();
         ensure!(
             inside.is_empty(),
-            "{name}: programs run while {LOCK} was held, by hold: {inside:?} (trace {}). \
+            "{name}: programs run while {lock} was held, by hold: {inside:?} (trace {}). \
              Every other bridged start on the host waits for them.",
             trace.display()
         );
-        println!("{name}: {} holds of {LOCK}, no program inside", holds.len());
-        Ok(())
+        println!("{name}: {} holds of {lock}, no program inside", holds.len());
+        Ok(holds)
     }
 
     #[tokio::test]
-    async fn a_bridged_start_runs_no_program_while_it_holds_the_subnet_lock() -> Result<()> {
+    async fn a_bridged_start_runs_no_program_while_it_holds_a_host_lock() -> Result<()> {
         // SAFETY: geteuid has no preconditions.
         ensure!(
             unsafe { libc::geteuid() } == 0,
             "bridged networking needs root; run with make test-root"
         );
-        let (base, clone, snapshot, _) = common::unique_names("subnet-lock");
+        let (base, clone, snapshot, _) = common::unique_names("host-locks");
         let env: Vec<(&str, &str)> = Vec::new();
         let mut running: Vec<(tokio::process::Child, u32)> = Vec::new();
         let result = async {
@@ -336,14 +379,25 @@ mod starts {
                 &mut running,
             )
             .await?;
-            // Stopped before the traces are read, so strace has written every line.
-            for (mut child, pid) in running.drain(..) {
+            // Stopped before the traces are read, so strace has written every line: the
+            // clone first, so its stop finds the cold boot still using the NAT rules.
+            for (mut child, pid) in running.drain(..).rev() {
                 common::kill_process(pid).await;
                 let _ = child.wait().await;
             }
-            check("cold boot", &trace, 1)?;
+            check("cold boot", &trace, SUBNET_LOCK, 1)?;
             // Subnet selection, then the host route to the guest.
-            check("clone", &clone_trace, 2)
+            check("clone", &clone_trace, SUBNET_LOCK, 2)?;
+            // The start's check of the shared rules. The start found them in place while
+            // holding the lock shared, and took it no other way; the stop, with the cold
+            // boot still using the rules, did not take it at all.
+            let nat = check("clone", &clone_trace, NAT_LOCK, 1)?;
+            ensure!(
+                nat.len() == 1 && nat[0].shared,
+                "clone: {NAT_LOCK} was taken other than once shared, with the cold boot \
+                 using the rules: {nat:?}"
+            );
+            Ok(())
         }
         .await;
         for (mut child, pid) in running.drain(..) {

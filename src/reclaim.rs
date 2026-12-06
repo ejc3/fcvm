@@ -107,8 +107,8 @@ pub enum Resource {
     Rule { program: String, args: Vec<String> },
     /// A bridged clone's host route to its guest address through its own veth.
     HostRoute { guest_ip: String, via: String },
-    /// The MASQUERADE rules every bridged VM shares, removed once no bridged VM's veth
-    /// remains (`portmap::cleanup_global_nat_if_unused`).
+    /// The MASQUERADE rules every bridged VM shares, removed once no running bridged VM
+    /// uses them (`portmap::cleanup_global_nat_if_unused`).
     GlobalNat,
     /// A routed VM's proxy NDP entry and, without `--ipv6-prefix`, its MASQUERADE rule,
     /// both keyed by its IPv6 address. Undone only while nobody holds the address's
