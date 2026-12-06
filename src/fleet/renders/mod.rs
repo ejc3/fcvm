@@ -211,6 +211,9 @@ pub struct Bounds {
     pub failed_clone_logs: usize,
 }
 
+/// What makes a records file.
+type Opener = Box<dyn FnMut(&Path) -> std::io::Result<std::fs::File> + Send>;
+
 /// A records file of JSON lines. With a limit, a line that would take it past the limit
 /// first renames it to `<name>.1` (replacing the one before) and starts a new one, so the file
 /// and its previous one hold at most twice the limit and a reader sees whole lines.
@@ -222,7 +225,7 @@ struct Records {
     written: u64,
     limit: Option<u64>,
     /// Makes the file at `path` (a failure to is a test's).
-    open: Box<dyn FnMut(&Path) -> std::io::Result<std::fs::File> + Send>,
+    open: Opener,
 }
 
 impl Records {
