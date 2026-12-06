@@ -346,6 +346,10 @@ jobs:
         run: /tmp/actionlint -shellcheck=
       - name: Test runner acceptance contract without AWS credentials
         run: make test-runner-acceptance
+      # scripts/test-ci-stack-scope.py runs the real strace through the death that
+      # scripts/ci-trigger-paths.py reruns after; the test fails when strace is missing.
+      - name: Install strace
+        run: command -v strace > /dev/null || { sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends strace; }
       - name: Test the pull request scope and stack coverage
         run: make test-ci-scope
       - name: Test the pool tool
