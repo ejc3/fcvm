@@ -2761,6 +2761,10 @@ pub async fn take_over(record: &LaunchRecord, output: &OutputHandle) -> Result<i
         },
         Ordering::Release,
     );
+    // The agent that died stored the record before it told the host that the container
+    // started, and may have died between the two. The host records the start whenever it
+    // hears it, as it does a restored clone's resend.
+    send_container_started(record.healthcheck).await;
 
     let mut attach = Command::from(podman(&[
         "attach",
@@ -3874,6 +3878,36 @@ mod tests {
     /// and the rootfs images carry no podman database. A root reset that ran
     /// while storage.conf still named overlay could leave a database recording
     /// the overlay driver, which the btrfs pull then rejects.
+    /// An agent can die between storing the launch record and telling the host that the
+    /// container started, and the host's health monitor waits for that message. The agent
+    /// that takes the container over sends it again, before it attaches (attach returns
+    /// only when the container ends).
+    #[test]
+    fn a_take_over_tells_the_host_the_container_started_before_it_attaches() {
+        let source = include_str!("container.rs");
+        let body = &source[..source
+            .find("\n#[cfg(test)]\nmod tests {")
+            .expect("container.rs has no test module")];
+        let take_over = body
+            .find("pub async fn take_over(")
+            .expect("container.rs no longer defines take_over");
+        let end = take_over
+            + body[take_over..]
+                .find("\n}\n")
+                .expect("take_over has no closing brace");
+        let function = &body[take_over..end];
+        let sent = function
+            .find("send_container_started(record.healthcheck).await;")
+            .expect("take_over never tells the host the container started");
+        let attach = function
+            .find("\"attach\",")
+            .expect("take_over no longer runs podman attach");
+        assert!(
+            sent < attach,
+            "take_over tells the host the container started only after attach returns"
+        );
+    }
+
     #[test]
     fn only_the_container_user_gets_a_podman_reset() {
         let source = include_str!("container.rs");

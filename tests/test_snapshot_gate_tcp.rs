@@ -1106,23 +1106,48 @@ const GATE_CHAINS: &str =
 #[tokio::test]
 async fn a_sources_gate_is_reopened_after_its_agent_dies_between_the_prepare_and_the_resume(
 ) -> Result<()> {
-    let (golden_name, _, snapshot_name, _) = common::unique_names("agentdies");
-    let (mut golden_child, golden_pid, golden_log) = common::spawn_fcvm_with_env_and_log_path(
-        &[
-            "podman",
-            "run",
-            "--name",
-            &golden_name,
-            "--network",
-            "routed",
-            "--health-check",
-            "http://localhost:80",
-            common::TEST_IMAGE,
-        ],
-        &[("FCVM_NO_SNAPSHOT", "1")],
-    )
-    .await
-    .context("spawning the source VM")?;
+    agent_dies_between_the_prepare_and_the_resume("agentdies", None).await
+}
+
+/// As above, for a source whose container has a FUSE volume (`--map`). Its volume was
+/// served by the agent that died, so the new agent cannot take the container over and the
+/// VM ends; it serves the host's resume first, and the create gets the guest's report that
+/// the gate is open, as it did before an agent could take a container over.
+///
+/// RED BEFORE THE FIX: the new agent refused the take-over and powered the VM off before
+/// it served the resume, and the guest never reported its gate open.
+#[tokio::test]
+async fn a_source_whose_container_cannot_be_taken_over_still_gets_its_resume() -> Result<()> {
+    let shared = tempfile::tempdir()?;
+    agent_dies_between_the_prepare_and_the_resume("agentdiesmap", Some(shared.path())).await
+}
+
+/// Kill the agent of a source between its create's prepare and resume. With `map`, the
+/// source's container has that directory as a FUSE volume and cannot be taken over.
+async fn agent_dies_between_the_prepare_and_the_resume(
+    prefix: &str,
+    map: Option<&std::path::Path>,
+) -> Result<()> {
+    let (golden_name, _, snapshot_name, _) = common::unique_names(prefix);
+    let mapping = map.map(|dir| format!("{}:/shared", dir.display()));
+    let mut args = vec![
+        "podman",
+        "run",
+        "--name",
+        &golden_name,
+        "--network",
+        "routed",
+        "--health-check",
+        "http://localhost:80",
+    ];
+    if let Some(mapping) = &mapping {
+        args.extend(["--map", mapping.as_str()]);
+    }
+    args.push(common::TEST_IMAGE);
+    let (mut golden_child, golden_pid, golden_log) =
+        common::spawn_fcvm_with_env_and_log_path(&args, &[("FCVM_NO_SNAPSHOT", "1")])
+            .await
+            .context("spawning the source VM")?;
     let scratch = tempfile::tempdir()?;
     let hold = scratch.path().join("reopen");
     let create_log = scratch.path().join("create.log");
@@ -1213,6 +1238,18 @@ async fn a_sources_gate_is_reopened_after_its_agent_dies_between_the_prepare_and
         wait_for_log_after(&golden_log, golden_pid, OWED, "taking the container over")
             .await
             .context("the restarted agent never took the container over")?;
+        if map.is_some() {
+            // The container's volume went with the agent that died: the VM ends.
+            tokio::time::timeout(Duration::from_secs(60), golden_child.wait())
+                .await
+                .context("the source did not end within 60 s of its resume")??;
+            let golden = std::fs::read_to_string(&golden_log).unwrap_or_default();
+            anyhow::ensure!(
+                golden.contains("were served by the agent that died"),
+                "the source ended without the agent refusing its FUSE volume:\n{golden}"
+            );
+            return Ok(());
+        }
         // The source is kept: its container still answers.
         common::wait_for_nginx(golden_pid, Duration::from_secs(60))
             .await
