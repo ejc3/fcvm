@@ -802,7 +802,10 @@ mod tests {
         let src = include_str!("reap.rs");
         let start = &src[src.find("pub fn start(").unwrap()..];
         let start = &start[..start.find("let child = tokio::process::Command").unwrap()];
-        assert!(start.contains("for fd in [read_fd, lock_fd]"), "the reaper's pre_exec keeps the lock");
+        assert!(
+            start.contains("for fd in [read_fd, lock_fd]"),
+            "the reaper's pre_exec keeps the lock"
+        );
     }
 
     #[test]
@@ -872,9 +875,14 @@ mod tests {
         let src = include_str!("reap.rs");
         let cmd = &src[src.find("pub async fn cmd(").unwrap()..];
         let cmd = &cmd[..cmd.find("\n}\n").unwrap()];
-        let lock = cmd.find("RunLock::take(&args.run_dir)").expect("takes the lock");
+        let lock = cmd
+            .find("RunLock::take(&args.run_dir)")
+            .expect("takes the lock");
         let wait = cmd.find("spawn_blocking").unwrap();
-        assert!(lock < wait, "the lock is taken before the reaper waits or sweeps");
+        assert!(
+            lock < wait,
+            "the lock is taken before the reaper waits or sweeps"
+        );
         let start = &src[src.find("pub fn start(").unwrap()..];
         assert!(start.contains("\"--lock-fd\""));
     }

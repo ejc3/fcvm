@@ -2132,8 +2132,11 @@ mod tests {
     /// the next poll: the log does not say it waits for the capacity retry.
     #[tokio::test(flavor = "current_thread")]
     async fn a_failed_launch_does_not_log_a_capacity_retry() {
-        let (out, errors, _quota, retry) =
-            short_pass_with(None, Some("template t starts x9z.metal, which has no on-demand rate")).await;
+        let (out, errors, _quota, retry) = short_pass_with(
+            None,
+            Some("template t starts x9z.metal, which has no on-demand rate"),
+        )
+        .await;
         assert!(!retry, "an error is retried at the next poll");
         assert!(!errors.is_empty());
         assert!(!out.contains("still short"), "{out}");

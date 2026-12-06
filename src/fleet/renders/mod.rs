@@ -3104,7 +3104,10 @@ mod tests {
     fn the_start_plans_on_the_pages_that_are_free_not_the_total() {
         assert_eq!(startup_pool(34_000, 34_000), 34_000);
         assert_eq!(startup_pool(34_000, 10_000), 10_000);
-        assert_eq!(pool_cap(startup_pool(34_000, 10_000), 512), pool_cap(10_000, 512));
+        assert_eq!(
+            pool_cap(startup_pool(34_000, 10_000), 512),
+            pool_cap(10_000, 512)
+        );
         let source = include_str!("mod.rs");
         let source = &source[..source.find("#[cfg(test)]").unwrap()];
         assert!(source.contains("pool_cap(pool, clone_pages)"));

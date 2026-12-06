@@ -613,7 +613,10 @@ pub(crate) mod tests {
         let read_until_killed = move |kill: &std::path::Path| {
             let guard = std::time::Instant::now() + Duration::from_secs(120);
             while std::fs::read_to_string(kill).ok().as_deref() != Some("1") {
-                assert!(std::time::Instant::now() < guard, "cgroup.kill was not written");
+                assert!(
+                    std::time::Instant::now() < guard,
+                    "cgroup.kill was not written"
+                );
                 std::thread::yield_now();
             }
         };

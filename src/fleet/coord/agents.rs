@@ -428,8 +428,14 @@ mod tests {
             ignored_wall_offers(&hello(serde_json::json!({"renders": pages, "gpus": t4}))),
             Some("1 GPU".to_string())
         );
-        assert_eq!(ignored_wall_offers(&hello(serde_json::json!({"renders": pages}))), None);
-        assert_eq!(ignored_wall_offers(&hello(serde_json::json!({"gpus": t4}))), None);
+        assert_eq!(
+            ignored_wall_offers(&hello(serde_json::json!({"renders": pages}))),
+            None
+        );
+        assert_eq!(
+            ignored_wall_offers(&hello(serde_json::json!({"gpus": t4}))),
+            None
+        );
         let source = include_str!("agents.rs");
         let source = &source[..source.find("#[cfg(test)]").unwrap()];
         assert!(source.contains("ignored_wall_offers(&hello)"));
