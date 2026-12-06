@@ -1,0 +1,106 @@
+name: Resolver probe (measurement for #2377, not for merge)
+
+on:
+  pull_request:
+    paths: ['.github/workflows/resolver-probe.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    steps:
+      - name: Fresh names at the public resolvers and at the subzone's nameservers
+        env:
+          ZONE: tiles-stage.fcvm.dev
+          SECONDS_TO_RUN: '1200'
+        run: |
+          cat > "$RUNNER_TEMP/probe.py" <<'PY'
+          import base64, json, os, socket, struct, sys, time
+          ZONE = os.environ["ZONE"]
+          def query(name, qtype):
+              ident = os.urandom(2)
+              p = ident + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x01"
+              for label in name.split("."):
+                  p += bytes([len(label)]) + label.encode()
+              p += b"\x00" + struct.pack(">HH", qtype, 1) + b"\x00" + struct.pack(">HHIH", 41, 1232, 0, 0)
+              return ident, p
+          def resolve(server, name, qtype, deadline_s, rd=True):
+              ident, q = query(name, qtype)
+              if not rd:
+                  q = q[:2] + b"\x00" + q[3:]
+              start = time.monotonic(); sends = 0
+              with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                  s.connect((server, 53))
+                  while True:
+                      now = time.monotonic()
+                      if now >= start + deadline_s:
+                          return None, sends, None
+                      if now >= start + sends * 0.5:
+                          s.send(q); sends += 1
+                      s.settimeout(max(min(start + deadline_s, start + sends * 0.5) - time.monotonic(), 0.001))
+                      try:
+                          r = s.recv(4096)
+                      except (socket.timeout, ConnectionRefusedError):
+                          continue
+                      if r[:2] == ident:
+                          return round((time.monotonic() - start) * 1000), sends, struct.unpack(">H", r[2:4])[0] & 0xF
+          def a_of(name):
+              return socket.gethostbyname(name)
+          def pop(server):
+              ident, q = query("id.server", 16)
+              q = q[:-15] + struct.pack(">HH", 16, 3) + q[-11:]
+              try:
+                  with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                      s.settimeout(2); s.connect((server, 53)); s.send(q); r = s.recv(4096)
+                  return r[-40:].split(b"\x00")[-1][-20:].decode("ascii", "replace")
+              except Exception as e:
+                  return repr(e)
+          ns = {f"ns{i}": a_of(f"ns{i}-{ZONE}") for i in (1, 2)}
+          publics = ["9.9.9.9", "149.112.112.112", "1.1.1.1", "8.8.8.8"]
+          end = time.monotonic() + int(os.environ["SECONDS_TO_RUN"])
+          while time.monotonic() < end:
+              label = "probe-" + base64.b32encode(os.urandom(5)).decode().lower()
+              for qtype, suffix in ((28, ""), (1, "-v4")):
+                  name = f"{label}{suffix}.{ZONE}"
+                  row = {"t": round(time.time(), 3), "qtype": qtype}
+                  for k, a in ns.items():
+                      row[k] = resolve(a, name, qtype, 2.0, rd=False)
+                  for r in publics:
+                      row[r] = resolve(r, name, qtype, 10.0)
+                  slow = [r for r in publics if row[r][0] is None or row[r][0] > 2000]
+                  if slow:
+                      row["quad9_pop"] = pop("9.9.9.9")
+                  print(json.dumps(row), flush=True)
+              time.sleep(0.2)
+          PY
+          python3 -I "$RUNNER_TEMP/probe.py" | tee "$RUNNER_TEMP/probe.jsonl" | python3 -c '
+          import json, sys
+          for line in sys.stdin:
+              row = json.loads(line)
+              bad = {k: v for k, v in row.items() if isinstance(v, list) and (v[0] is None or v[0] > 1000)}
+              if bad: print(json.dumps({"t": row["t"], "qtype": row["qtype"], "slow": bad, "pop": row.get("quad9_pop")}), flush=True)
+          '
+          python3 - "$RUNNER_TEMP/probe.jsonl" <<'PY'
+          import json, sys
+          rows = [json.loads(l) for l in open(sys.argv[1])]
+          keys = [k for k in rows[0] if isinstance(rows[0][k], list)]
+          for k in keys:
+              ms = sorted(r[k][0] for r in rows if r[k][0] is not None)
+              lost = sum(1 for r in rows if r[k][0] is None)
+              over2 = sum(1 for m in ms if m > 2000)
+              multi = sum(1 for r in rows if r[k][1] > 1 and r[k][0] is not None)
+              print(json.dumps({"server": k, "n": len(rows), "no_answer": lost, "over_2s": over2, "needed_resend": multi,
+                                "p50": ms[len(ms)//2], "p99": ms[int(len(ms)*.99)], "max": ms[-1]}))
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: probe-${{ matrix.part }}
+          path: ${{ runner.temp }}/probe.jsonl
