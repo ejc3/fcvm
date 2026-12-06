@@ -1093,20 +1093,12 @@ const GATE_CHAINS: &str =
 ///
 /// The create then fails and leaves no image. The new agent wrote into the `owed` mark
 /// that it started in a boundary, the resume reports that, and the host fails the create
-/// on the report: an agent that died before the pause is in the image, with the container
-/// systemd killed, and the host cannot tell that death from this one, after the pause.
+/// on the report: an agent that died before the pause is in the image, and the host cannot
+/// tell that death from this one, after the pause.
 ///
-/// What says the gate is open is read on the host, from two logs:
-///
-/// - the resume one-shot's own report, which the host logs when the one-shot succeeds;
-/// - the new agent fetching its boot plan after it started with the boundary owed. That
-///   fetch is a TCP connection out of the guest, which the gate's egress half refuses.
-///
-/// Nothing is asked of the guest after the restart, because it does not live: systemd
-/// killed the container with the agent, the new agent cannot start it again, and the VM
-/// powers off about a second after the plan arrives, as it does after any death of the
-/// agent with no snapshot in sight (#2158). An exec sent then is a race with the
-/// poweroff, which this test lost in 3 runs of 6 while it sent one.
+/// What says the gate is open is the resume one-shot's own report, which the host logs
+/// when the one-shot succeeds. The new agent then takes over the container the killed one
+/// launched (#2158), and the source is kept: its nginx answers.
 ///
 /// RED BEFORE THE FIX: the guest never reports its gate open (`snapshot create` fails
 /// after its one ask and the gate stays). Before the create failed on the report: it
@@ -1173,7 +1165,7 @@ async fn a_sources_gate_is_reopened_after_its_agent_dies_between_the_prepare_and
             "the source's gate is not closed between the prepare and the resume, so nothing \
              would be tested:\n{gated}"
         );
-        // The exec's own shell dies with the agent's cgroup, so its result says nothing.
+        // The exec's connection goes with the agent, so its result says nothing.
         let _ = common::exec_in_vm(
             golden_pid,
             &["kill -KILL $(systemctl show -p MainPID --value fc-agent)"],
@@ -1208,7 +1200,7 @@ async fn a_sources_gate_is_reopened_after_its_agent_dies_between_the_prepare_and
             );
         }
         // The resume was served by an agent that started behind the closed gate, and
-        // that agent then reached MMDS: a connection out of the guest.
+        // that agent then took over the container the killed one launched (#2158).
         const OWED: &str =
             "a snapshot's boundary is owed its resume and the agent that served it is gone";
         anyhow::ensure!(
@@ -1218,14 +1210,13 @@ async fn a_sources_gate_is_reopened_after_its_agent_dies_between_the_prepare_and
             "no agent started with the boundary owed, so the agent the test killed served the \
              resume itself and nothing was tested:\n{logged}"
         );
-        wait_for_log_after(
-            &golden_log,
-            golden_pid,
-            OWED,
-            "received container plan successfully",
-        )
-        .await
-        .context("the restarted agent never got its boot plan through the gate")?;
+        wait_for_log_after(&golden_log, golden_pid, OWED, "taking the container over")
+            .await
+            .context("the restarted agent never took the container over")?;
+        // The source is kept: its container still answers.
+        common::wait_for_nginx(golden_pid, Duration::from_secs(60))
+            .await
+            .context("the source's container does not answer after its agent's restart")?;
         Ok(())
     }
     .await;
@@ -1259,7 +1250,8 @@ async fn a_restoring_clone_refuses_a_prepare_and_stays_frozen_past_the_watchdogs
 ) -> Result<()> {
     // The request (`cgroup.freeze`) and what the kernel reports of it (`frozen` in
     // `cgroup.events`): a request alone would read 1 for a cgroup that never froze.
-    const FREEZE: &str = "cd /sys/fs/cgroup/system.slice/fc-agent.service/libpod-payload-*/ && \
+    const FREEZE: &str =
+        "cd /sys/fs/cgroup/system.slice/fc-agent.service/container/libpod-payload-*/ && \
                           cat cgroup.freeze && grep '^frozen ' cgroup.events";
     const FROZEN: &str = "1\nfrozen 1";
     const RUNNING: &str = "0\nfrozen 0";

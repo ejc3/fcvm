@@ -162,6 +162,17 @@ async fn main() {
             let args: Vec<String> = std::env::args().collect();
             Some(match snapshot_network::boundary_token(&args) {
                 Err(error) => Err(error),
+                // Refused before anything changes: this guest's agent took its container
+                // over and lacks the boot's state a restore needs (#2158).
+                Ok(_)
+                    if container::taken_over(std::path::Path::new(container::TAKEN_OVER_MARK)) =>
+                {
+                    Err(anyhow::anyhow!(
+                        "this guest's agent took its container over after the agent that \
+                         launched it died, and a snapshot of it would not restore correctly; \
+                         restart the VM to snapshot it"
+                    ))
+                }
                 Ok(token) => {
                     snapshot_network::prepare_snapshot_network(token, payload_freeze::freeze)
                         .await

@@ -845,7 +845,7 @@ pub struct ContainerRuntime {
 /// container's `config.json`, and what decides each (podman 4.9, `prepareProcessExec`
 /// against `generateSpec`). podman builds a session from the spec in its database; the
 /// `config.json` is that spec after the start added to it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ExecSession {
     /// Whether the container was created with a user: the image's USER, or the user
     /// rootless podman keeps (`--userns=keep-id`). With one, the start adds the user's
@@ -1429,7 +1429,7 @@ impl StatusConnector for VsockStatusConnector {
         let sock = socket(
             AddressFamily::Vsock,
             SockType::Stream,
-            SockFlag::empty(),
+            SockFlag::SOCK_CLOEXEC,
             None,
         )?;
         connect(
@@ -2169,14 +2169,26 @@ pub fn create_vm_user(
         let _ = std::fs::write(path, "+cpu +memory +pids");
     }
 
+    // The user's rootless podman (cgroupfs) makes the container's cgroups under the one it
+    // starts in, CONTAINER_CGROUP (`start_in_cgroup`), and an exec session, started in the
+    // agent's own cgroup, is moved into the container's by the user's crun: that move needs
+    // the cgroups' common ancestor, the unit's cgroup, to be the user's too. So the unit's
+    // whole cgroup is the user's, as it was when podman ran in it.
+    let _ = std::fs::create_dir_all(CONTAINER_CGROUP);
+    let unit_cgroup = std::path::Path::new(CONTAINER_CGROUP)
+        .parent()
+        .map(|unit| unit.display().to_string());
+    let mut delegated: Vec<String> = unit_cgroup.into_iter().collect();
     if let Ok(cgroup_path) = std::fs::read_to_string("/proc/self/cgroup") {
         if let Some(path) = cgroup_path.trim().strip_prefix("0::") {
-            let full_path = format!("/sys/fs/cgroup{}", path);
-            let _ = std::process::Command::new("chown")
-                .args(["-R", &format!("{}:{}", uid, gid), &full_path])
-                .output();
-            eprintln!("[fc-agent] delegated cgroup {} to user {}", full_path, uid);
+            delegated.push(format!("/sys/fs/cgroup{}", path));
         }
+    }
+    for full_path in delegated {
+        let _ = std::process::Command::new("chown")
+            .args(["-R", &format!("{}:{}", uid, gid), &full_path])
+            .output();
+        eprintln!("[fc-agent] delegated cgroup {} to user {}", full_path, uid);
     }
 
     // Set up user-level btrfs storage if root btrfs is available
@@ -2349,7 +2361,14 @@ impl StartNotify {
     /// Wait for podman's `READY=1`, then tell the host the container is running. Other
     /// datagrams (podman sends `MAINPID=` and, while it pulls, `EXTEND_TIMEOUT_USEC=`)
     /// are read and ignored.
-    pub fn spawn(self, healthcheck: bool) -> tokio::task::JoinHandle<()> {
+    ///
+    /// `record`, when given, is written once the container runs, for an agent that
+    /// systemd starts after this one dies ([`LaunchRecord`]).
+    pub fn spawn(
+        self,
+        healthcheck: bool,
+        record: Option<LaunchRecord>,
+    ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             if let Err(e) = self.wait_ready().await {
                 eprintln!(
@@ -2365,6 +2384,14 @@ impl StartNotify {
             };
             CONTAINER_START.store(started, std::sync::atomic::Ordering::Release);
             eprintln!("[fc-agent] container running (podman READY=1)");
+            if let Some(record) = record {
+                if let Err(e) = record.store(Path::new(LAUNCH_RECORD)) {
+                    eprintln!(
+                        "[fc-agent] WARNING: recording the container's launch failed: {e:#}; \
+                         an agent restarted in this boot cannot take the container over"
+                    );
+                }
+            }
             send_container_started(healthcheck).await;
         })
     }
@@ -2402,6 +2429,41 @@ pub async fn resend_container_started_after_restore() {
     }
 }
 
+/// The cgroup the container's podman client starts in, under the agent's unit and beside
+/// the agent's own cgroup (`DelegateSubgroup=agent` in the unit). podman with
+/// `--cgroups=split` moves every process of the cgroup it starts in into a `runtime` child,
+/// puts the container in a `libpod-payload-<id>` child, and enables controllers there; a
+/// cgroup that has done that can take no process again. Started from the agent's own
+/// cgroup, it left systemd nowhere to put an agent restarted after a death: the restart
+/// failed with 219/CGROUP (#2158).
+pub const CONTAINER_CGROUP: &str = "/sys/fs/cgroup/system.slice/fc-agent.service/container";
+
+/// Make `cmd`'s child enter `cgroup` (created if missing) before it execs. Register before
+/// any `pre_exec` that drops privileges.
+pub fn start_in_cgroup(cmd: &mut tokio::process::Command, cgroup: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(cgroup)?;
+    let procs = std::ffi::CString::new(format!("{cgroup}/cgroup.procs"))
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    // SAFETY: the closure makes only open, write and close system calls on memory that
+    // was allocated before the fork.
+    unsafe {
+        cmd.pre_exec(move || {
+            let fd = libc::open(procs.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let written = libc::write(fd, b"0".as_ptr().cast(), 1);
+            let error = std::io::Error::last_os_error();
+            libc::close(fd);
+            if written != 1 {
+                return Err(error);
+            }
+            Ok(())
+        });
+    }
+    Ok(())
+}
+
 /// Run container in TTY mode. Never returns: powers the VM off when the container exits.
 pub async fn run_tty(
     podman_args: &[String],
@@ -2409,14 +2471,16 @@ pub async fn run_tty(
     mounted_fuse_paths: &[String],
     start_notify: StartNotify,
     healthcheck: bool,
+    record: LaunchRecord,
 ) -> ! {
-    let start_watch = start_notify.spawn(healthcheck);
+    let start_watch = start_notify.spawn(healthcheck, Some(record));
 
     let exit_code = crate::tty::run_with_pty(
         podman_args,
         vec![("NOTIFY_SOCKET".to_string(), START_NOTIFY_SOCKET.to_string())],
         plan.tty,
         plan.interactive,
+        Some(CONTAINER_CGROUP),
     )
     .await;
     CONTAINER_EXITED.store(true, std::sync::atomic::Ordering::Release);
@@ -2439,63 +2503,29 @@ pub async fn run_async(
     non_blocking_output: bool,
     start_notify: StartNotify,
     healthcheck: bool,
+    record: LaunchRecord,
 ) -> Result<i32> {
     let mut cmd = Command::new(&podman_args[0]);
     cmd.args(&podman_args[1..]);
     cmd.env("NOTIFY_SOCKET", START_NOTIFY_SOCKET);
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
+    start_in_cgroup(&mut cmd, CONTAINER_CGROUP)
+        .with_context(|| format!("placing podman in {CONTAINER_CGROUP}"))?;
 
     let mut child = cmd.spawn().context("spawning Podman container")?;
     // The socket is already bound, so a READY=1 sent before this task first reads it
     // waits in the socket's queue.
-    let start_watch = start_notify.spawn(healthcheck);
+    let start_watch = start_notify.spawn(healthcheck, Some(record));
 
-    // Stream stdout via OutputHandle.
-    // In non-blocking mode, use try_send_line (drops on full) to prevent
-    // backpressure from cascading into the container and deadlocking
-    // FUSE-based services like configerator_fuse.
-    let out = output.clone();
-    let nb = non_blocking_output;
-    let stdout_task = child.stdout.take().map(|stdout| {
-        tokio::spawn(async move {
-            let reader = BufReader::new(stdout);
-            let mut lines = reader.lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if nb {
-                    out.try_send_line("stdout", &line);
-                } else {
-                    out.send_line("stdout", &line).await;
-                }
-            }
-        })
-    });
-
-    let out = output.clone();
-    let nb = non_blocking_output;
-    let stderr_task = child.stderr.take().map(|stderr| {
-        tokio::spawn(async move {
-            let reader = BufReader::new(stderr);
-            let mut lines = reader.lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if nb {
-                    out.try_send_line("stderr", &line);
-                } else {
-                    out.send_line("stderr", &line).await;
-                }
-            }
-        })
-    });
+    let forwarding = forward_output(&mut child, output, non_blocking_output);
 
     let status = child.wait().await?;
     CONTAINER_EXITED.store(true, std::sync::atomic::Ordering::Release);
     start_watch.abort();
     let exit_code = status.code().unwrap_or(1);
 
-    if let Some(task) = stdout_task {
-        let _ = task.await;
-    }
-    if let Some(task) = stderr_task {
+    for task in forwarding {
         let _ = task.await;
     }
 
@@ -2523,24 +2553,409 @@ pub async fn run_async(
         // output forwarding and sent to the host via vsock.
     }
 
-    // Clean up the container (use user prefix for rootless podman)
+    remove_container();
+    Ok(exit_code)
+}
+
+/// Remove `fcvm-container` once it has exited (with the user prefix for rootless podman).
+fn remove_container() {
+    let _ = podman(&["rm", "-f", "fcvm-container"]).output();
+}
+
+/// A podman command with the agent's prefix for rootless podman.
+fn podman(args: &[&str]) -> std::process::Command {
     let prefix = podman_cmd_prefix();
-    if prefix.is_empty() {
-        let _ = std::process::Command::new("podman")
-            .args(["rm", "-f", "fcvm-container"])
-            .output();
-    } else {
-        let _ = std::process::Command::new(&prefix[0])
-            .args(&prefix[1..])
-            .args(["podman", "rm", "-f", "fcvm-container"])
-            .output();
+    let mut command = match prefix.split_first() {
+        None => std::process::Command::new("podman"),
+        Some((first, rest)) => {
+            let mut command = std::process::Command::new(first);
+            command.args(rest).arg("podman");
+            command
+        }
+    };
+    command.args(args);
+    command
+}
+
+/// Forward a podman client's stdout and stderr to the host, line by line. In non-blocking
+/// mode a full output channel drops the line (try_send_line) rather than holding the
+/// container back on its pipe, which deadlocked FUSE-based services like configerator_fuse.
+fn forward_output(
+    child: &mut tokio::process::Child,
+    output: &OutputHandle,
+    non_blocking_output: bool,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    fn forward(
+        stream: impl tokio::io::AsyncRead + Unpin + Send + 'static,
+        name: &'static str,
+        output: OutputHandle,
+        non_blocking_output: bool,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stream).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if non_blocking_output {
+                    output.try_send_line(name, &line);
+                } else {
+                    output.send_line(name, &line).await;
+                }
+            }
+        })
+    }
+    let mut tasks = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        tasks.push(forward(
+            stdout,
+            "stdout",
+            output.clone(),
+            non_blocking_output,
+        ));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        tasks.push(forward(
+            stderr,
+            "stderr",
+            output.clone(),
+            non_blocking_output,
+        ));
+    }
+    tasks
+}
+
+/// Where the agent that launched the container records it ([`LaunchRecord`]). In /run, a
+/// tmpfs: a reboot (a disk-only clone's cold boot) starts without it, and a restored clone
+/// has its snapshot's, which is its own container.
+pub const LAUNCH_RECORD: &str = "/run/fcvm/container-launch.json";
+
+/// Written by an agent that takes a container over ([`take_over`]), before it serves exec.
+/// Such an agent did not run the boot, so it lacks what the boot left in the agent's memory
+/// for a later restore (the boot's transparent huge page mode, the host identity address,
+/// the gate template): a snapshot of this guest would restore wrong. A snapshot's prepare
+/// refuses while this is there, so no image carries it.
+pub const TAKEN_OVER_MARK: &str = "/run/fcvm/agent-took-over";
+
+/// Write [`TAKEN_OVER_MARK`] at `path`.
+pub fn mark_taken_over(path: &Path) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {dir:?}"))?;
+    }
+    std::fs::write(path, std::process::id().to_string())
+        .with_context(|| format!("writing {path:?}"))
+}
+
+/// Whether an agent of this guest took a container over ([`TAKEN_OVER_MARK`]). A mark that
+/// cannot be looked for is taken as there.
+pub fn taken_over(path: &Path) -> bool {
+    path.try_exists().unwrap_or(true)
+}
+
+/// What an agent that systemd restarts in the same boot needs to take over the container
+/// the agent before it launched (#2158). The unit's `KillMode=process` leaves the container,
+/// its conmon and podman's client running when the agent dies; this says which container it
+/// is, how it was launched, and what the boot mounted, so the new agent neither fetches a
+/// boot plan (a restored clone is served none) nor repeats the boot's work on a guest that
+/// has done it (the IPv6 address and resolvers of the boot command line, which a restore
+/// may have replaced; the mounts; the image; the start).
+///
+/// Written once podman reports the container running. An agent that dies before the write
+/// leaves the old behaviour: its successor repeats the boot and its start fails. A TTY
+/// container's terminal was the agent's, so its successor does not take it over and ends
+/// the VM.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct LaunchRecord {
+    /// The boot plan the container was launched with. A restored clone carries its
+    /// source's; the fields read from it (output mode, egress proxy, ports, mounts) are
+    /// what the snapshot carries too.
+    pub plan: Plan,
+    /// The runtime directory of the user rootless podman runs as; None as root.
+    pub runtime_dir: Option<String>,
+    /// What the container's exec sessions leave out (`ExecSession`).
+    pub session: ExecSession,
+    /// Whether the image defines a HEALTHCHECK, as the start told the host.
+    pub healthcheck: bool,
+    /// The captured container a disk-only clone's cold boot started, which has no id file.
+    pub captured: Option<String>,
+    /// What the boot mounted, for the unmounts before the VM powers off.
+    pub mounted: MountedPaths,
+}
+
+/// What the boot mounted, in the order it mounted them.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct MountedPaths {
+    pub fuse: Vec<String>,
+    pub pmem: Vec<String>,
+    pub disks: Vec<String>,
+    /// The overlay image store's mounts, the last one made first.
+    pub image_store: Vec<String>,
+}
+
+impl LaunchRecord {
+    /// Write the record whole or not at all: staged, then renamed over `path`. Mode 0600:
+    /// the plan carries the container's environment.
+    pub fn store(&self, path: &Path) -> Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {dir:?}"))?;
+        }
+        let staged = path.with_extension(format!("tmp.{}", std::process::id()));
+        let written = (|| {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&staged)?;
+            file.write_all(&serde_json::to_vec(self)?)?;
+            std::fs::rename(&staged, path)
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&staged);
+        }
+        written.with_context(|| format!("writing {path:?}"))
     }
 
+    /// The record an agent of this boot left, if one did. A record that cannot be read is
+    /// reported and taken as none.
+    pub fn load(path: &Path) -> Option<Self> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) => {
+                eprintln!("[fc-agent] WARNING: reading {path:?} failed: {e}");
+                return None;
+            }
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(record) => Some(record),
+            Err(e) => {
+                eprintln!("[fc-agent] WARNING: {path:?} is not a launch record: {e}");
+                None
+            }
+        }
+    }
+}
+
+/// Take over the container an earlier agent of this boot launched, and return its exit
+/// code once it exits. Its output reaches the host again through `podman attach`; what it
+/// wrote while no agent was attached is lost (`--log-driver=none`). The exit code comes
+/// from `podman wait`, which also answers for a container that exited while no agent ran.
+pub async fn take_over(record: &LaunchRecord, output: &OutputHandle) -> Result<i32> {
+    use std::sync::atomic::Ordering;
+    // As the launching agent had them: the restore hook reaches the container through these.
+    let _ = CONTAINER_RUNTIME.set(ContainerRuntime {
+        session: record.session,
+        ..ContainerRuntime::new(
+            record.runtime_dir.as_deref(),
+            podman_user_ids(record.plan.user.as_deref()),
+        )
+    });
+    if let Some(id) = &record.captured {
+        record_captured_container(id.clone());
+    }
+    CONTAINER_START.store(
+        if record.healthcheck {
+            STARTED_WITH_HEALTHCHECK
+        } else {
+            STARTED
+        },
+        Ordering::Release,
+    );
+
+    let mut attach = Command::from(podman(&[
+        "attach",
+        "--no-stdin",
+        "--sig-proxy=false",
+        "fcvm-container",
+    ]));
+    attach.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut attach = attach.spawn().context("spawning podman attach")?;
+    let forwarding = forward_output(&mut attach, output, record.plan.non_blocking_output);
+    let attached = attach.wait().await;
+    for task in forwarding {
+        let _ = task.await;
+    }
+    eprintln!("[fc-agent] podman attach returned ({attached:?}); waiting for the container's exit");
+
+    let waited = Command::from(podman(&["wait", "fcvm-container"]))
+        .output()
+        .await
+        .context("running podman wait")?;
+    CONTAINER_EXITED.store(true, Ordering::Release);
+    let exit_code = parse_wait_output(&waited)?;
+    eprintln!("[fc-agent] the container taken over exited with code {exit_code}");
+    remove_container();
     Ok(exit_code)
+}
+
+/// The exit code `podman wait` printed for the one container it waited for.
+fn parse_wait_output(waited: &std::process::Output) -> Result<i32> {
+    let stdout = String::from_utf8_lossy(&waited.stdout);
+    anyhow::ensure!(
+        waited.status.success(),
+        "podman wait fcvm-container failed ({}): {}",
+        waited.status,
+        String::from_utf8_lossy(&waited.stderr).trim()
+    );
+    stdout
+        .trim()
+        .parse()
+        .with_context(|| format!("podman wait printed {:?}, not an exit code", stdout.trim()))
 }
 
 #[cfg(test)]
 mod tests {
+    /// The launch record round-trips the plan and what the launch knew, is written mode
+    /// 0600 (the plan carries the container's environment) and whole, and one that is not
+    /// a record reads as none.
+    #[test]
+    fn a_launch_record_reads_back_what_was_written() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fcvm").join("container-launch.json");
+        assert!(LaunchRecord::load(&path).is_none());
+        let plan: Plan = serde_json::from_str(
+            r#"{"image": "alpine", "env": {"A": "b"}, "egress_proxy": true,
+                "non_blocking_output": true, "forward_localhost": ["8080"],
+                "nfs_mounts": [{"host_ip": "10.0.2.2", "host_path": "/x", "mount_path": "/y"}],
+                "user": "1000:1000"}"#,
+        )
+        .unwrap();
+        let record = LaunchRecord {
+            plan,
+            runtime_dir: Some("/run/user/1000".to_string()),
+            session: ExecSession {
+                user_set: Some(true),
+                hostname_set: None,
+            },
+            healthcheck: true,
+            captured: Some("ab".repeat(32)),
+            mounted: MountedPaths {
+                fuse: vec![],
+                pmem: vec!["/p".to_string()],
+                disks: vec!["/d".to_string()],
+                image_store: vec![IMAGE_STORE_PATH.to_string()],
+            },
+        };
+        record.store(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "mode {mode:o}");
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            1
+        );
+        let read = LaunchRecord::load(&path).unwrap();
+        assert_eq!(
+            serde_json::to_value(&read).unwrap(),
+            serde_json::to_value(&record).unwrap()
+        );
+        assert!(read.plan.egress_proxy && read.plan.non_blocking_output);
+        assert_eq!(read.plan.nfs_mounts[0].mount_path, "/y");
+        std::fs::write(&path, b"{").unwrap();
+        assert!(LaunchRecord::load(&path).is_none());
+    }
+
+    /// An agent that takes a container over marks the guest before it serves exec, and a
+    /// snapshot's prepare refuses a marked guest before it changes anything: the agent
+    /// did not run the boot, so a restore of the snapshot would lack the boot's state.
+    #[test]
+    fn a_guest_whose_agent_took_over_refuses_a_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("fcvm").join("agent-took-over");
+        assert!(!taken_over(&mark));
+        mark_taken_over(&mark).unwrap();
+        assert!(taken_over(&mark));
+
+        let agent = include_str!("agent.rs");
+        let take_over = &agent[agent.find("async fn take_over(").unwrap()..];
+        let take_over = &take_over[..take_over.find("\n}\n").unwrap()];
+        let marked = take_over
+            .find("container::mark_taken_over(std::path::Path::new(container::TAKEN_OVER_MARK))")
+            .expect("the take-over does not mark the guest");
+        for opens in ["start_exec_server(", "exec::serve_everything();"] {
+            assert!(
+                marked < take_over.find(opens).unwrap(),
+                "marked after {opens}"
+            );
+        }
+        let main: String = include_str!("main.rs").split_whitespace().collect();
+        let arm = main
+            .find("Some(\"--prepare-snapshot-network\")=>{")
+            .unwrap();
+        let refused = main[arm..]
+            .find(
+                "Ok(_)ifcontainer::taken_over(std::path::Path::new(container::TAKEN_OVER_MARK))=>{",
+            )
+            .expect("the prepare does not refuse a guest whose agent took over");
+        let prepared = main[arm..]
+            .find("snapshot_network::prepare_snapshot_network(")
+            .unwrap();
+        assert!(refused < prepared);
+    }
+
+    /// The agent's unit keeps the container when the agent dies and starts the agent in a
+    /// cgroup of its own, beside the one podman starts in (#2158). With the agent in the
+    /// cgroup podman started in, podman moved it under `runtime/` and enabled controllers
+    /// there, and systemd could not start the next agent (219/CGROUP).
+    #[test]
+    fn the_unit_keeps_the_container_and_the_agent_out_of_podmans_cgroup() {
+        let rootfs = include_str!("../../src/setup/rootfs.rs");
+        for unit in [
+            "const FC_AGENT_SERVICE: &str",
+            "const FC_AGENT_SERVICE_STRACE: &str",
+        ] {
+            let body = &rootfs[rootfs.find(unit).unwrap()..];
+            let body = &body[..body.find("\"#;").unwrap()];
+            let lines: Vec<&str> = body.lines().map(str::trim).collect();
+            for setting in ["KillMode=process", "DelegateSubgroup=agent", "Delegate=yes"] {
+                assert!(lines.contains(&setting), "{unit} has no {setting}");
+            }
+        }
+        let (unit_cgroup, container) = CONTAINER_CGROUP.rsplit_once('/').unwrap();
+        assert!(unit_cgroup.ends_with("/system.slice/fc-agent.service"));
+        assert_ne!(container, "agent");
+    }
+
+    /// A command placed in a cgroup writes itself (`0`) to the cgroup's `cgroup.procs`
+    /// before it execs.
+    #[tokio::test]
+    async fn a_command_enters_its_cgroup_before_it_execs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cgroup = dir.path().join("container");
+        std::fs::create_dir(&cgroup).unwrap();
+        std::fs::write(cgroup.join("cgroup.procs"), b"").unwrap();
+        let cgroup: &'static str = Box::leak(cgroup.to_str().unwrap().to_string().into_boxed_str());
+        let mut command = Command::new("true");
+        start_in_cgroup(&mut command, cgroup).unwrap();
+        assert!(command.status().await.unwrap().success());
+        assert_eq!(
+            std::fs::read_to_string(format!("{cgroup}/cgroup.procs")).unwrap(),
+            "0"
+        );
+        // A cgroup that cannot be entered fails the start.
+        let mut command = Command::new("true");
+        start_in_cgroup(&mut command, cgroup).unwrap();
+        std::fs::remove_file(format!("{cgroup}/cgroup.procs")).unwrap();
+        std::fs::create_dir(format!("{cgroup}/cgroup.procs")).unwrap();
+        assert!(command.status().await.is_err());
+    }
+
+    /// `podman wait` prints the exit code of the container it waited for; anything else,
+    /// or a wait that failed, is an error.
+    #[test]
+    fn podman_waits_output_is_the_exit_code() {
+        use std::os::unix::process::ExitStatusExt;
+        let output = |code: i32, stdout: &str| std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: b"no such container".to_vec(),
+        };
+        assert_eq!(parse_wait_output(&output(0, "137\n")).unwrap(), 137);
+        assert_eq!(parse_wait_output(&output(0, "0\n")).unwrap(), 0);
+        assert!(parse_wait_output(&output(125, "")).is_err());
+        assert!(parse_wait_output(&output(0, "")).is_err());
+    }
+
     /// A silent pull is reported once it has been silent for `PULL_SILENCE`, once per
     /// silence, and again after podman prints and falls silent again.
     #[test]

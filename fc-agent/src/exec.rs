@@ -523,6 +523,7 @@ fn session_spec(request: &ExecRequest) -> crate::tty::SessionSpec {
         user: request.user.clone().filter(|_| guest),
         detach: request.detach && guest,
         kill_on_disconnect: true,
+        cgroup: None,
     }
 }
 
