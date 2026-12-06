@@ -5116,6 +5116,21 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
             .collect();
         assert_eq!(names, vec!["linux-image-x_base-abc.deb".to_string()]);
 
+        // A rename gives the name a new inode. A writer that wrote the final name in place
+        // would change the bytes of everything else linked to the old file, such as a
+        // reader that has it open.
+        let witness = dir.path().join("witness");
+        std::fs::write(&witness, b"old").unwrap();
+        std::fs::remove_file(&final_path).unwrap();
+        std::fs::hard_link(&witness, &final_path).unwrap();
+        publish_host_kernel_package(&deb, &final_path).unwrap();
+        assert_eq!(std::fs::read(&final_path).unwrap(), payload);
+        assert_eq!(
+            std::fs::read(&witness).unwrap(),
+            b"old",
+            "the package was written in place, not renamed over the old file"
+        );
+
         let other = store.join("other.deb");
         assert!(publish_host_kernel_package(&dir.path().join("missing.deb"), &other).is_err());
         assert!(!other.exists());
