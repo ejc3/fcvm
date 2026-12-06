@@ -33,6 +33,7 @@ import ipaddress
 import json
 import os
 import re
+import select
 import shutil
 import socket
 import ssl
@@ -374,10 +375,11 @@ RESOLVE_WITHIN = 2.0
 DNS_PORT = 53
 
 
-def dns_query(name, qtype):
-    """A recursive query for name (RD set, EDNS0 with a 1232-byte payload); returns (id, packet)."""
+def dns_query(name, qtype, recursive=True):
+    """A query for name (RD set unless `recursive` is false, EDNS0 with a 1232-byte payload);
+    returns (id, packet)."""
     ident = os.urandom(2)
-    packet = ident + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x01"
+    packet = ident + (b"\x01" if recursive else b"\x00") + b"\x00\x00\x01\x00\x00\x00\x00\x00\x01"
     for label in name.rstrip(".").split("."):
         if not 0 < len(label) < 64:
             raise ValueError("invalid DNS name")
@@ -446,35 +448,132 @@ class ResolveTimeout(TimeoutError):
     """A resolver that did not answer in time; `sends` is how many datagrams it was sent."""
 
 
-def resolve(resolver, name, qtype, timeout):
+def resolve(resolver, name, qtype, timeout, recursive=True):
     """One lookup at a resolver: (addresses, datagrams sent). The identical query (same id) is
     resent every RETRANSMIT_EVERY seconds until the answer or timeout, as a stub resolver does,
-    because UDP does not promise delivery. An empty or NXDOMAIN answer still ends the lookup."""
-    ident, query = dns_query(name, qtype)
+    because UDP does not promise delivery. Each send goes from a socket of its own, so from a
+    source port of its own, and a reply on any of them ends the lookup: a stub that picks a
+    random port per attempt (systemd-resolved, Chromium's resolver) does the same. On GitHub-
+    hosted runners a UDP flow can go silent as a whole, every retransmit and reply of it lost,
+    while a new flow to the same server is answered at once (ejc3/fcvm#2377: Cloudflare,
+    Google, Quad9 and the subzone's own nameservers alike), so retransmitting from one socket
+    only repeats the loss. An empty or NXDOMAIN answer still ends the lookup."""
+    ident, query = dns_query(name, qtype, recursive)
     start = time.monotonic()
     deadline = start + timeout
     family, ip, port = resolver_address(resolver)
-    sends = 0
-    with socket.socket(family, socket.SOCK_DGRAM) as s:
-        s.connect((ip, port))
+    socks = []
+    try:
         while True:
             now = time.monotonic()
             if now >= deadline:
                 lost = ResolveTimeout(
                     f"resolver {resolver} did not answer a {'AAAA' if qtype == 28 else 'A'} query "
-                    f"within {timeout:g}s after {sends} datagrams")
-                lost.sends = sends
+                    f"within {timeout:g}s after {len(socks)} datagrams")
+                lost.sends = len(socks)
                 raise lost
-            if now >= start + sends * RETRANSMIT_EVERY:
+            if now >= start + len(socks) * RETRANSMIT_EVERY:
+                s = socket.socket(family, socket.SOCK_DGRAM)
+                socks.append(s)
+                s.setblocking(False)
+                s.connect((ip, port))
+                try:
+                    s.send(query)
+                except OSError:
+                    pass
+            wait = max(min(deadline, start + len(socks) * RETRANSMIT_EVERY) - time.monotonic(), 0.001)
+            ready, _, _ = select.select(socks, [], [], wait)
+            for s in ready:
+                try:
+                    reply = s.recv(4096)
+                except OSError:
+                    continue
+                if reply[:2] == ident:
+                    return addresses(reply, ident, query, qtype), len(socks)
+    finally:
+        for s in socks:
+            s.close()
+
+
+def read_name(m, i):
+    """A name in a DNS message from offset i, following compression pointers (at most 16):
+    the name and the offset after it where it is written."""
+    labels, end, hops = [], None, 0
+    while True:
+        if i >= len(m):
+            raise ValueError("short DNS reply")
+        n = m[i]
+        if n & 0xC0 == 0xC0:
+            if i + 1 >= len(m) or hops == 16:
+                raise ValueError("invalid DNS name")
+            end = i + 2 if end is None else end
+            i, hops = ((n & 0x3F) << 8) | m[i + 1], hops + 1
+            continue
+        if n > 63:
+            raise ValueError("invalid DNS name")
+        if n == 0:
+            return ".".join(labels), (i + 1 if end is None else end)
+        labels.append(m[i + 1:i + 1 + n].decode("ascii", "replace"))
+        i += 1 + n
+
+
+def ns_names(reply):
+    """The NS targets in the answer section of a reply to an NS query."""
+    qd, an = struct.unpack(">HH", reply[4:8])
+    i = 12
+    for _ in range(qd):
+        i = skip_name(reply, i) + 4
+    names = []
+    for _ in range(an):
+        i = skip_name(reply, i)
+        if i + 10 > len(reply):
+            raise ValueError("short DNS reply")
+        kind, _, _, n = struct.unpack(">HHIH", reply[i:i + 10])
+        if kind == 2:
+            names.append(read_name(reply, i + 10)[0])
+        i += 10 + n
+    return names
+
+
+def zone_nameservers(host):
+    """The IPv4 addresses of the nameservers of the zone that holds a launch name (its parent),
+    read through the public resolvers; empty when none says."""
+    zone = host.split(".", 1)[1]
+    for resolver in PUBLIC_RESOLVERS:
+        try:
+            ident, query = dns_query(zone, 2)
+            family, ip, port = resolver_address(resolver)
+            with socket.socket(family, socket.SOCK_DGRAM) as s:
+                s.settimeout(2)
+                s.connect((ip, port))
                 s.send(query)
-                sends += 1
-            s.settimeout(max(min(deadline, start + sends * RETRANSMIT_EVERY) - time.monotonic(), 0.001))
-            try:
                 reply = s.recv(4096)
-            except (socket.timeout, ConnectionRefusedError):
+            if reply[:2] != ident:
                 continue
-            if reply[:2] == ident:
-                return addresses(reply, ident, query, qtype), sends
+            servers = []
+            for name in ns_names(reply):
+                found, _ = resolve(resolver, name, 1, 2)
+                servers += [str(a) for a in found]
+            if servers:
+                return sorted(set(servers))
+        except (OSError, ValueError, AssertionError):
+            continue
+    return []
+
+
+def attribute_lookup(host, qtype):
+    """Where a public resolver's slow lookup of a fresh name was spent: whether each of the
+    zone's own nameservers, asked directly from this viewer, answers the name at once (its
+    time in ms, or None). Never the nameservers' addresses or the name."""
+    found = []
+    for server in zone_nameservers(host):
+        start = time.monotonic()
+        try:
+            got, _ = resolve(server, host, qtype, RESOLVE_WITHIN, recursive=False)
+            found.append(round((time.monotonic() - start) * 1000) if got else None)
+        except (OSError, ValueError, AssertionError):
+            found.append(None)
+    return found
 
 
 def prove_resolves(tile):
@@ -488,9 +587,11 @@ def prove_resolves(tile):
             try:
                 found, sends = resolve(resolver, host, qtype, RESOLVE_WITHIN)
             except ResolveTimeout as error:
-                # Which resolver, record and datagram count; never the tile's host name.
+                # Which resolver, record and datagram count, and how fast the zone's own
+                # nameservers answer this viewer; never the tile's host name.
                 print(json.dumps({"resolve": "no answer", "record": key, "type": "AAAA" if qtype == 28 else "A",
-                                  "resolver": resolver, "sends": error.sends, "within_s": RESOLVE_WITHIN}), flush=True)
+                                  "resolver": resolver, "sends": error.sends, "within_s": RESOLVE_WITHIN,
+                                  "nameserversMs": attribute_lookup(host, qtype)}), flush=True)
                 raise TimeoutError("a public resolver did not answer a fresh launch name in time") from None
             took = time.monotonic() - start
             if not found or took > RESOLVE_WITHIN:
