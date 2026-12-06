@@ -81,11 +81,9 @@ def exit_code(reported, tracer_code):
     return tracer_code if tracer_code > 0 else 128 - tracer_code
 
 
-def record(job, command):
-    if not command:
-        sys.exit('record: no command given')
-    if shutil.which('strace') is None:
-        sys.exit('record: strace is not installed, so this job cannot show what its tests read')
+def attempt(command):
+    """One traced run of `command`: its exit status, the tracked files it read, and whether
+    strace died on an error of its own with the command running (so no status exists)."""
     with tempfile.TemporaryDirectory(prefix='ci-trigger-') as tmp:
         trace = Path(tmp) / 'trace'
         # --seccomp-bpf stops the tracee only on the traced calls. Plain ptrace stops it on
@@ -173,14 +171,48 @@ def record(job, command):
             if opened_fd is not None and opened_fd >= 0:
                 os.close(opened_fd)
         code = exit_code(status['rc'], tracer.returncode)
-        if tracer.returncode and not stopped:
+        # strace's own failure (PTRACE_LISTEN returning EIO on a group-stopped tracee that is
+        # being killed, #2380) exits 1 after the wrapper started, and takes the command with
+        # it: strace sets PTRACE_O_EXITKILL, and under --seccomp-bpf what survives could not
+        # open the status FIFO anyway. A command killed by something else ends strace with
+        # 128 plus the signal, so exit 1 with no status is strace's own.
+        tracer_died = len(lines) >= 2 and not status['rc'].isdigit() and tracer.returncode == 1
+        if tracer.returncode and not stopped and not tracer_died:
             kept = (f"the step keeps the command's own status ({code})" if status['rc'].isdigit()
                     else f'no status was reported, so the step fails with {code}')
             print(f'ci-trigger-paths: WARNING: strace exited {tracer.returncode} before the command ended; '
                   f'{kept}, and its recorded reads may be incomplete', file=sys.stderr)
         if not trace.exists():
             sys.exit(f'record: strace wrote no trace for {command}')
-        found = opened(trace, tracked())
+        return code, opened(trace, tracked()), tracer_died
+
+
+ATTEMPTS = 3
+
+
+def record(job, command):
+    """Runs `command` under strace and records the tracked files it read; returns the
+    command's own exit status.
+
+    A strace that dies on an error of its own ends the command with it, so the step has no
+    status of its own to return. The command is then run again, up to ATTEMPTS runs, as a
+    rerun of the job would do. A step the recorder runs must therefore be safe to run
+    again, which a CI rerun already requires. A tracer that cannot trace at all (strace
+    missing, no pid reported, no trace file) fails at once, as does a tracer that keeps
+    dying: the recorder does not report a read set it did not see.
+    """
+    if not command:
+        sys.exit('record: no command given')
+    if shutil.which('strace') is None:
+        sys.exit('record: strace is not installed, so this job cannot show what its tests read')
+    found = set()
+    for run in range(1, ATTEMPTS + 1):
+        code, reads, tracer_died = attempt(command)
+        found |= reads
+        if not tracer_died:
+            break
+        print(f'ci-trigger-paths: strace died before the command reported a status '
+              f'(run {run} of {ATTEMPTS})', file=sys.stderr)
     out = reads_file(job)
     previous = set(out.read_text().split('\n')) - {''} if out.exists() else set()
     out.write_text('\n'.join(sorted(previous | found)) + '\n')
