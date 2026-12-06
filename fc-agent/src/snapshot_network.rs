@@ -4305,6 +4305,78 @@ fn write_hook_process(process: &str, owner: Option<(u32, u32)>) -> Result<std::p
     Ok(path)
 }
 
+/// The agent unit's cgroup, below the cgroup2 root: the parent of the cgroup podman's client
+/// runs in ([`crate::container::CONTAINER_CGROUP`]).
+fn agent_unit_cgroup() -> &'static str {
+    let container = crate::container::CONTAINER_CGROUP
+        .strip_prefix("/sys/fs/cgroup")
+        .expect("CONTAINER_CGROUP is below the cgroup2 root");
+    container
+        .rsplit_once('/')
+        .map(|(unit, _)| unit)
+        .expect("CONTAINER_CGROUP has a parent")
+}
+
+/// The cgroup a container user's container runs in, from crun's `status` for container
+/// `id`, when it is the one crun makes for it: a child of the agent's unit named by the id.
+/// With no `cgroupsPath` in the spec (rootless podman with the cgroupfs manager gives none)
+/// crun makes the container's cgroup beside the cgroup it runs in, which is podman's
+/// ([`crate::container::CONTAINER_CGROUP`]). None when crun recorded no cgroup, or another
+/// one, which is left to crun.
+fn users_container_cgroup(status: &[u8], id: &str) -> Result<Option<PathBuf>> {
+    let status: serde_json::Value =
+        serde_json::from_slice(status).context("parsing crun's status of the container")?;
+    let Some(path) = status
+        .get("cgroup-path")
+        .and_then(|path| path.as_str())
+        .filter(|path| !path.is_empty())
+    else {
+        return Ok(None);
+    };
+    let expected = format!("{}/{id}", agent_unit_cgroup());
+    if !crate::container::is_container_id(id) || path != expected {
+        eprintln!(
+            "[fc-agent] WARNING: crun put the container in cgroup {path}, not {expected}; \
+             leaving its ownership as it is"
+        );
+        return Ok(None);
+    }
+    Ok(Some(
+        Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/')),
+    ))
+}
+
+/// Give a container user the cgroup its container runs in, so the hook's `crun exec`, run as
+/// that user, can move its process there (#2158). crun made that cgroup as the root of
+/// podman's user namespace, so a subordinate uid owns it; podman's own exec sessions, run
+/// in that namespace, can write it, and the user outside it cannot. The unit's cgroup,
+/// the common ancestor of the agent's cgroup the hook starts in and the container's, is
+/// the user's already (`container::create_vm_user`). Nothing to do for a root container.
+async fn hand_the_container_cgroup_to_its_user(
+    runtime: &crate::container::ContainerRuntime,
+    id: &str,
+) -> Result<()> {
+    let Some((uid, gid)) = runtime.owner else {
+        return Ok(());
+    };
+    let status_path = runtime.crun_root.join(id).join("status");
+    let Some(status) = read_container_file(&status_path, HOOK_CONFIG_LIMIT).await? else {
+        return Ok(());
+    };
+    let Some(cgroup) = users_container_cgroup(&status, id)? else {
+        return Ok(());
+    };
+    for path in [
+        cgroup.clone(),
+        cgroup.join("cgroup.procs"),
+        cgroup.join("cgroup.threads"),
+    ] {
+        std::os::unix::fs::lchown(&path, Some(uid), Some(gid))
+            .with_context(|| format!("handing {} to uid {uid}", path.display()))?;
+    }
+    Ok(())
+}
+
 impl ContainerRestoreHook {
     /// `crun`, run as podman runs it: as root, or as the container's user under
     /// the prefix podman runs under, against the state root podman's crun uses.
@@ -4355,6 +4427,7 @@ impl ContainerRestoreHook {
             .await?
             .with_context(|| format!("{} does not exist", config_path.display()))?;
         let process = exec_process(&config, &self.args(), runtime.session)?;
+        hand_the_container_cgroup_to_its_user(runtime, id).await?;
         let process_file = write_hook_process(&process, runtime.owner)?;
         let output = run_bounded(
             &Self::exec_argv(runtime, id, &process_file),
@@ -8896,6 +8969,56 @@ mod tests {
             hook_container_id(Ok(None), true),
             Err(HookEligibility::Fail(_))
         ));
+    }
+
+    /// The cgroup handed to a container user is the one crun records for the container
+    /// and makes beside podman's: the unit's child named by the id. A status with no
+    /// cgroup, or with any other, hands nothing over. The status is what crun 1.14 wrote
+    /// for a `--userns=keep-id` container started in the unit's `container/` cgroup.
+    #[test]
+    fn a_users_container_cgroup_is_the_units_child_named_by_the_id() {
+        let id = "5fc72ddd9a477c7e893940e14db3af53627e2625855456cca16cd1b55d0428eb";
+        let status = |cgroup: &str| {
+            format!(
+                r#"{{"pid": 550, "process-start-time": 196, "cgroup-path": "{cgroup}",
+                     "scope": "", "systemd-cgroup": false, "owner": "root"}}"#
+            )
+        };
+        let own = format!("/system.slice/fc-agent.service/{id}");
+        assert_eq!(
+            super::users_container_cgroup(status(&own).as_bytes(), id).unwrap(),
+            Some(std::path::PathBuf::from(format!("/sys/fs/cgroup{own}")))
+        );
+        for other in [
+            String::new(),
+            "/".to_string(),
+            "/system.slice/fc-agent.service".to_string(),
+            "/system.slice/fc-agent.service/agent".to_string(),
+            format!("/system.slice/fc-agent.service/container/{id}"),
+            format!("/user.slice/user-1000.slice/{id}"),
+            format!("/system.slice/fc-agent.service/{id}/../agent"),
+        ] {
+            assert_eq!(
+                super::users_container_cgroup(status(&other).as_bytes(), id).unwrap(),
+                None,
+                "{other:?}"
+            );
+        }
+        let no_cgroup = r#"{"pid": 550, "owner": "root"}"#;
+        assert_eq!(
+            super::users_container_cgroup(no_cgroup.as_bytes(), id).unwrap(),
+            None
+        );
+        // An id that is not one is never made into a path.
+        assert_eq!(
+            super::users_container_cgroup(
+                status("/system.slice/fc-agent.service/..").as_bytes(),
+                ".."
+            )
+            .unwrap(),
+            None
+        );
+        assert!(super::users_container_cgroup(b"not json", id).is_err());
     }
 
     /// The process `crun exec` runs for the hook is the container's own (its
