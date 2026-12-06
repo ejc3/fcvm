@@ -585,6 +585,46 @@ class TriggerPathsTrace(unittest.TestCase):
         self.assertEqual(exit_code('', 3), 3)
         self.assertEqual(exit_code('', -9), 137)
 
+    FAKE_STRACE = textwrap.dedent("""\
+        #!/bin/sh
+        # Stands in for a strace that dies with PTRACE_LISTEN's EIO while the traced command
+        # goes on: it starts the command, prints the error and exits 1 at once.
+        while [ "$1" != -- ]; do
+            [ "$1" = -o ] && : > "$2"
+            shift
+        done
+        shift
+        "$@" &
+        # Die only once the command has started, as strace does mid-step.
+        until [ -e "$FAKE_STRACE_STARTED" ]; do :; done
+        echo 'strace: ptrace(PTRACE_LISTEN,pid:1,sig:0): Input/output error' >&2
+        exit 1
+        """)
+
+    def record_under_fake_strace(self, command):
+        """The exit status of `record` for `command` under a strace that dies at once."""
+        from unittest import mock
+        tool = self.tool()
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / 'strace'
+            fake.write_text(self.FAKE_STRACE)
+            fake.chmod(0o755)
+            env = {'PATH': f'{tmp}:{os.environ["PATH"]}', 'CI_TRIGGER_READS': tmp,
+                   'FAKE_STRACE_STARTED': f'{tmp}/started'}
+            # euid 0 keeps record from running strace through sudo, which would not find the fake.
+            with mock.patch.dict(os.environ, env), mock.patch.object(tool.os, 'geteuid', return_value=0):
+                return tool.record('fake', command)
+
+    def test_a_tracer_that_dies_mid_command_does_not_fail_a_command_that_succeeds(self):
+        self.assertEqual(self.record_under_fake_strace(['sh', '-c', 'touch "$FAKE_STRACE_STARTED"; sleep 1; exit 0']), 0)
+
+    def test_a_tracer_that_dies_mid_command_keeps_the_commands_own_failure(self):
+        self.assertEqual(self.record_under_fake_strace(['sh', '-c', 'touch "$FAKE_STRACE_STARTED"; sleep 1; exit 7']), 7)
+
+    def test_a_command_the_tracer_death_killed_fails_the_step(self):
+        # The wrapper is killed before it reports a status: nothing says the command passed.
+        self.assertNotEqual(self.record_under_fake_strace(['sh', '-c', 'touch "$FAKE_STRACE_STARTED"; kill -9 $PPID']), 0)
+
     def test_an_open_of_cached_bytecode_is_a_read_of_its_source(self):
         spec = importlib.util.spec_from_file_location('ci_trigger_paths', ROOT / 'scripts/ci-trigger-paths.py')
         tool = importlib.util.module_from_spec(spec)

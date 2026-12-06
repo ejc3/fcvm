@@ -28,11 +28,11 @@ import os
 import pwd
 from pathlib import Path
 import re
+import select
 import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 
 ROOT = Path(__file__).resolve().parent.parent
 OPENED = re.compile(r'= \d+<(/[^>]*)>')
@@ -108,45 +108,74 @@ def record(job, command):
         # strace -f returns when the last traced process exits, and a test can leave one
         # running: rootless podman's pause process (catatonit) kept fleet-minecraft's step
         # waiting until the job's timeout after every test had passed. The command runs
-        # under a wrapper that writes strace's pid and then the command's exit status to a
-        # FIFO; on the status, strace is stopped. Under --seccomp-bpf a process still
-        # running then does not run again, so a traced step must not leave a process that a
-        # later step uses.
+        # under a wrapper that writes strace's pid, its own pid and then the command's exit
+        # status to a FIFO; on the status, strace is stopped. Under --seccomp-bpf a process
+        # still running then does not run again, so a traced step must not leave a process
+        # that a later step uses.
+        #
+        # The command's status is the step's status. strace can die first on an error of its
+        # own (PTRACE_LISTEN failing with EIO on a group-stopped tracee that is being killed
+        # ended a step whose tests had passed), so the wrapper's status is waited for while
+        # the wrapper lives and strace's exit code is used only when no status ever arrives.
         fifo = Path(tmp) / 'status'
         os.mkfifo(fifo)
         # Held open for reading and writing from before the command starts: the wrapper's
-        # two writes land in this one pipe and a read never sees end of file between them.
-        # Opening it once per line let a read pair with a writer and return nothing, and
-        # `record -- false` then exited 0 (20 of 150 runs).
-        reader = os.fdopen(os.open(fifo, os.O_RDWR), 'r')
-        wrapper = ['sh', '-c', 'echo "$PPID" > "$0"; "$@"; rc=$?; echo "$rc" > "$0"; exit "$rc"', str(fifo)]
+        # writes land in this one pipe and a read never sees end of file between them.
+        fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+        wrapper = ['sh', '-c', 'echo "$PPID" > "$0"; echo "$$" > "$0"; "$@"; rc=$?; echo "$rc" > "$0"; exit "$rc"', str(fifo)]
         tracer = subprocess.Popen([*strace, '--', *wrapper, *command])
-        status = {}
+        tracer_fd = os.pidfd_open(tracer.pid)
+        wrapper_fd = None
+        pending = b''
+        lines = []
 
-        def listen():
-            status['strace'] = reader.readline().strip()
-            status['rc'] = reader.readline().strip()
-            done.set()
+        def drain():
+            nonlocal pending
+            while True:
+                try:
+                    data = os.read(fd, 4096)
+                except BlockingIOError:
+                    break
+                pending += data
+            *whole, pending = pending.split(b'\n')
+            lines.extend(x.decode().strip() for x in whole)
 
-        def reap():
-            tracer.wait()
-            done.set()
-
-        done = threading.Event()
-        listener = threading.Thread(target=listen, daemon=True)
-        listener.start()
-        threading.Thread(target=reap, daemon=True).start()
-        done.wait()
-        if tracer.poll() is None and status.get('rc', '').isdigit():
-            pid = status.get('strace', '')
-            kill = ['kill', '-TERM', pid]
-            subprocess.run(['sudo', '-n', *kill] if as_root else kill, capture_output=True)
+        # Every wait is on an event: the pipe, the tracer's exit or the wrapper's exit.
+        tracer_done = False
+        while True:
+            drain()
+            if wrapper_fd is None and len(lines) >= 2 and lines[1].isdigit():
+                try:
+                    wrapper_fd = os.pidfd_open(int(lines[1]))
+                except ProcessLookupError:
+                    break
+            if len(lines) >= 3 or (tracer_done and wrapper_fd is None):
+                break
+            watched = [fd] + ([] if tracer_done else [tracer_fd]) + ([] if wrapper_fd is None else [wrapper_fd])
+            ready = select.select(watched, [], [])[0]
+            if wrapper_fd is not None and wrapper_fd in ready:
+                drain()
+                break
+            tracer_done = tracer_done or tracer_fd in ready
+        status = {'strace': lines[0] if lines else '', 'rc': lines[2] if len(lines) > 2 else ''}
+        stopped = False
+        if tracer.poll() is None:
+            # The command is done, or its wrapper is gone: end strace and what it still holds.
+            pid = status['strace']
+            if pid.isdigit():
+                kill = ['kill', '-TERM', pid]
+                subprocess.run(['sudo', '-n', *kill] if as_root else kill, capture_output=True)
+                stopped = True
         tracer.wait()
-        # strace can exit before the listener has stored a status the wrapper wrote. Two
-        # empty lines after whatever is in the pipe let the listener finish in every case.
-        os.write(reader.fileno(), b'\n\n')
-        listener.join()
-        code = exit_code(status.get('rc', ''), tracer.returncode)
+        for opened_fd in (fd, tracer_fd, wrapper_fd):
+            if opened_fd is not None and opened_fd >= 0:
+                os.close(opened_fd)
+        code = exit_code(status['rc'], tracer.returncode)
+        if tracer.returncode and not stopped:
+            kept = (f"the step keeps the command's own status ({code})" if status['rc'].isdigit()
+                    else f'no status was reported, so the step fails with {code}')
+            print(f'ci-trigger-paths: WARNING: strace exited {tracer.returncode} before the command ended; '
+                  f'{kept}, and its recorded reads may be incomplete', file=sys.stderr)
         if not trace.exists():
             sys.exit(f'record: strace wrote no trace for {command}')
         found = opened(trace, tracked())
