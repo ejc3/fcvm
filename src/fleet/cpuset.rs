@@ -608,14 +608,22 @@ pub(crate) mod tests {
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("cgroup.events"), "populated 1\n").unwrap();
         let (kill, events) = (dir.join("cgroup.kill"), dir.join("cgroup.events"));
+        // Waits for each write by what the file holds (a write is a truncate and then the data,
+        // so a read between them sees an empty file), under one hang guard.
+        let read_until_killed = move |kill: &std::path::Path| {
+            let guard = std::time::Instant::now() + Duration::from_secs(120);
+            while std::fs::read_to_string(kill).ok().as_deref() != Some("1") {
+                assert!(std::time::Instant::now() < guard, "cgroup.kill was not written");
+                std::thread::yield_now();
+            }
+        };
         let late = std::thread::spawn(move || {
             // the first kill has been written; a late joiner arrives
-            std::thread::sleep(Duration::from_millis(150));
+            read_until_killed(&kill);
             std::fs::write(&kill, "").unwrap();
-            std::thread::sleep(Duration::from_millis(150));
-            let killed_again = std::fs::read_to_string(&kill).unwrap() == "1";
+            read_until_killed(&kill);
             std::fs::write(&events, "populated 0\n").unwrap();
-            killed_again
+            true
         });
         destroy(&dir, Duration::from_secs(5));
         assert!(late.join().unwrap(), "cgroup.kill was written once only");

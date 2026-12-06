@@ -923,9 +923,13 @@ async fn launch_shortfall(
         last = market;
     }
     if launched < short {
-        // `refused` is the last market's: on demand's, when spot fell back to it.
-        tracing::warn!(%region, launched, short, zones = ?zones, reason = %refused.join("; "),
-            "{}s still short; asking again after the capacity retry", cfg.class.noun());
+        // `refused` is the last market's: on demand's, when spot fell back to it. A launch
+        // that failed (not refused for capacity) is asked again at the next poll and has been
+        // logged above: there is no capacity retry to name.
+        if !failed {
+            tracing::warn!(%region, launched, short, zones = ?zones, reason = %refused.join("; "),
+                "{}s still short; asking again after the capacity retry", cfg.class.noun());
+        }
         // A quota refusal is this account's limit, not EC2's capacity: it holds until the
         // quota is raised or the account's other hosts finish shutting down. It is reported
         // (the `scale` failure, kept by `run` until an attempt is not refused for quota, and
@@ -1687,6 +1691,9 @@ pub struct FakeHosts {
     pub hide_new: Mutex<Option<(u32, u32)>>,
     pub stuck: Mutex<u32>,
     pub refusal: Mutex<HashMap<Market, String>>,
+    /// A launch is refused before any request, as for a type with no rate: it comes back
+    /// failed with this text.
+    pub fail_launch: Mutex<Option<String>>,
     stuck_tokens: Mutex<std::collections::HashSet<String>>,
     by_token: Mutex<HashMap<String, Launch>>,
     visibility: Mutex<HashMap<String, (u32, u32)>>,
@@ -1800,6 +1807,12 @@ impl HostDriver for FakeHosts {
             .push(format!("launch {region} {} {count}{named}", market.name()));
         if let Some(l) = self.by_token.lock().unwrap().get(token) {
             return Ok(l.clone());
+        }
+        if let Some(why) = self.fail_launch.lock().unwrap().clone() {
+            return Ok(Launch {
+                failed: vec![why],
+                ..Launch::default()
+            });
         }
         {
             let mut stuck = self.stuck.lock().unwrap();
@@ -2033,6 +2046,14 @@ mod tests {
     /// errors it reported, the quota refusal it reported, and whether the rest waits for
     /// capacity.
     async fn short_pass(od_refusal: Option<&str>) -> (String, Vec<String>, Option<String>, bool) {
+        short_pass_with(od_refusal, None).await
+    }
+
+    /// `short_pass`, with every launch failing before a request when `fail_launch` is set.
+    async fn short_pass_with(
+        od_refusal: Option<&str>,
+        fail_launch: Option<&str>,
+    ) -> (String, Vec<String>, Option<String>, bool) {
         #[derive(Clone)]
         struct Buf(Arc<Mutex<Vec<u8>>>);
         impl std::io::Write for Buf {
@@ -2052,6 +2073,7 @@ mod tests {
             .finish();
         let _guard = tracing::subscriber::set_default(sub);
         let fake = Arc::new(FakeHosts::default());
+        *fake.fail_launch.lock().unwrap() = fail_launch.map(str::to_string);
         for m in [Market::Spot, Market::OnDemand] {
             fake.capacity.lock().unwrap().insert(("r".into(), m), 0);
         }
@@ -2104,6 +2126,18 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(quota, None);
         assert!(!out.contains("EC2 refused a GPU host launch"), "{out}");
+    }
+
+    /// A launch that fails before EC2 is asked (a template's type has no rate) is retried at
+    /// the next poll: the log does not say it waits for the capacity retry.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_launch_does_not_log_a_capacity_retry() {
+        let (out, errors, _quota, retry) =
+            short_pass_with(None, Some("template t starts x9z.metal, which has no on-demand rate")).await;
+        assert!(!retry, "an error is retried at the next poll");
+        assert!(!errors.is_empty());
+        assert!(!out.contains("still short"), "{out}");
+        assert!(!out.contains("capacity retry"), "{out}");
     }
 
     /// A launch that the account's vCPU quota refuses is reported, not only retried. On
