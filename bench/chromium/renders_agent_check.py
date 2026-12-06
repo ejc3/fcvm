@@ -340,7 +340,13 @@ class Check:
                         "answered_s": answered_s}
             rows.append(self.run_case("stop", stop))
         finally:
+            self.stop_problems = []
             self.stop_agent(agent)
+        if self.stop_problems:
+            # no case is left to carry them
+            row = {"case": "stop-agent", "ok": False, "problems": self.stop_problems}
+            print(json.dumps(row), flush=True)
+            rows.append(row)
         return rows
 
     def held_stop(self, stage):
@@ -432,10 +438,7 @@ def main(argv=None):
             stage, _, signame = entry.partition(":")
             signame = signame or "KILL"
             rows.append(check.run_case(f"kill:{stage}:{signame}", lambda s=stage, g=signame: check.kill(s, g)))
-    if not rows:
-        print(json.dumps({"cases": 0, "failed": ["no case ran"]}), flush=True)
-        return 1
-    failed = [r["case"] for r in rows if not r.get("ok")]
+    failed = [r["case"] for r in rows if not r.get("ok")] or (["no case ran"] if not rows else [])
     verdict = {"cases": len(rows), "failed": failed}
     print(json.dumps(verdict), flush=True)
     if opts.out:

@@ -173,6 +173,16 @@ class Cleanup(unittest.TestCase):
         self.assertFalse(row["ok"])
         self.assertIn("stopping the agent", " ".join(row["problems"]))
 
+    def test_a_stop_after_the_last_case_is_a_row_of_its_own(self):
+        c = self.check()
+        c.stop_agent = lambda agent: c.stop_problems.append("stopping the agent: late")
+        with mock.patch.object(check.census_of, "census", return_value={}), \
+                mock.patch.object(c, "start", return_value=(mock.Mock(), {})), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rows = c.running_cases()
+        self.assertEqual(rows[-1]["case"], "stop-agent")
+        self.assertFalse(rows[-1]["ok"])
+
     def test_a_unit_with_no_control_group_is_an_error(self):
         c = self.check()
         with mock.patch.object(check.census_of, "out", return_value="\n"):

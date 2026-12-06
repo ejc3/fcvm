@@ -229,6 +229,8 @@ struct Records {
     /// Lines dropped since a rotation failed, for one warning per failure and one line when
     /// a file is made again.
     dropped: u64,
+    /// A rotation has failed and none has worked since: the warning is given once.
+    failing: bool,
 }
 
 impl Records {
@@ -241,6 +243,7 @@ impl Records {
             limit,
             open: Box::new(|path| std::fs::File::create(path)),
             dropped: 0,
+            failing: false,
         })
     }
 
@@ -253,13 +256,15 @@ impl Records {
         {
             match self.rotate() {
                 Ok(()) if self.dropped > 0 => {
+                    self.failing = false;
                     tracing::warn!(target: "renders", "{} records again; {} lines were dropped", self.path.display(), self.dropped);
                     self.dropped = 0;
                 }
-                Ok(()) => {}
+                Ok(()) => self.failing = false,
                 // One warning for a failure that goes on (a full disk would otherwise log
                 // one for every line), and the count when it ends.
-                Err(e) if self.dropped == 0 => {
+                Err(e) if !self.failing => {
+                    self.failing = true;
                     tracing::warn!(target: "renders", "rotating {}: {e}", self.path.display());
                 }
                 Err(_) => {}
@@ -3106,6 +3111,27 @@ mod tests {
         assert_eq!(r.dropped, 0);
         r.flush();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "again\n");
+    }
+
+    /// A rotation that fails at the rename (the file stays open) is one failure streak, and a
+    /// later success ends it, so the warning is given once per streak and not for every line.
+    #[test]
+    fn a_failing_rename_is_one_streak() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("renders.jsonl");
+        let mut r = Records::create(path.clone(), Some(20)).unwrap();
+        r.line("0123456789");
+        // a non-empty directory at the target makes the rename fail
+        let previous = dir.path().join("renders.jsonl.1");
+        std::fs::create_dir(&previous).unwrap();
+        std::fs::write(previous.join("x"), "x").unwrap();
+        for _ in 0..5 {
+            r.line("0123456789");
+            assert!(r.failing, "the streak goes on");
+        }
+        std::fs::remove_dir_all(&previous).unwrap();
+        r.line("0123456789");
+        assert!(!r.failing, "a rotation that works ends the streak");
     }
 
     /// An engine start that panics is an error result the module retries, so its engine does

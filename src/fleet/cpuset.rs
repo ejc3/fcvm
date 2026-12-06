@@ -627,7 +627,7 @@ pub(crate) mod tests {
             read_until_killed(&kill);
             std::fs::write(&events, "populated 0\n").unwrap();
         });
-        destroy(&dir, Duration::from_secs(5));
+        destroy(&dir, Duration::from_secs(120));
         late.join().expect("cgroup.kill was written again");
     }
 

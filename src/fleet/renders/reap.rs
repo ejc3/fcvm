@@ -276,8 +276,15 @@ pub struct RunLock {
 
 impl RunLock {
     pub fn take(run_dir: &Path) -> anyhow::Result<Self> {
+        // `link/` names the link's target to lstat, so the check is made on the name alone.
+        let bare = run_dir.file_name().map(|n| match run_dir.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.join(n),
+            _ => PathBuf::from(n),
+        });
         anyhow::ensure!(
-            !std::fs::symlink_metadata(run_dir).is_ok_and(|m| m.file_type().is_symlink()),
+            !bare.is_some_and(
+                |b| std::fs::symlink_metadata(b).is_ok_and(|m| m.file_type().is_symlink())
+            ),
             "--run-dir {} is a symbolic link; name the directory itself",
             run_dir.display()
         );
@@ -324,15 +331,22 @@ impl RunLock {
         // The lock is on the open file description the module holds, so locking again through
         // this descriptor succeeds; it fails for a descriptor of anyone else's.
         // SAFETY: flock on a descriptor that is open or not (an error then).
-        let locked = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0;
+        // The path is checked first: a lock taken on some other open file would stay taken.
+        let locked = holds_path(&file, &path)
+            && unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0;
         anyhow::ensure!(
-            locked && holds_path(&file, &path),
+            locked,
             "--lock-fd {fd} is not the lock {} that the module holds",
             path.display()
         );
         // The reaper's own children (it runs `fcvm` helpers) must not keep the lock.
         // SAFETY: F_SETFD on the descriptor just checked.
-        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        let cloexec = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == 0;
+        anyhow::ensure!(
+            cloexec,
+            "--lock-fd {fd}: FD_CLOEXEC: {}",
+            std::io::Error::last_os_error()
+        );
         Ok(RunLock {
             file: std::mem::ManuallyDrop::into_inner(file),
             path,
@@ -871,6 +885,10 @@ mod tests {
         let refused = RunLock::take(&link).err().expect("a link is refused");
         assert!(refused.to_string().contains("symbolic link"), "{refused}");
         assert!(!root.path().join("link.lock").exists());
+        let slashed = std::path::PathBuf::from(format!("{}/", link.display()));
+        let refused = RunLock::take(&slashed).err().expect("a link with a slash");
+        assert!(refused.to_string().contains("symbolic link"), "{refused}");
+        assert!(!root.path().join("link.lock").exists());
     }
 
     /// The lock the reaper is handed is the path's own: a descriptor of anything else (a
@@ -952,6 +970,7 @@ mod tests {
             "the lock is taken before the reaper waits or sweeps"
         );
         let start = &src[src.find("pub fn start(").unwrap()..];
+        let start = &start[..start.find("let child = tokio::process::Command").unwrap()];
         assert!(start.contains("\"--lock-fd\""));
     }
 
