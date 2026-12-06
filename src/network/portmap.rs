@@ -450,6 +450,9 @@ pub async fn ensure_global_nat() -> Result<NatUse> {
         debug!("global NAT rules were placed by another start");
         return Ok(use_);
     }
+    // The record names the rules only while they are exactly the rules it names: a
+    // placement that fails part-way leaves no record, and the next start places again.
+    remove_nat_record()?;
     for (subnet, rule) in BRIDGED_EGRESS_SUBNETS.iter().zip(&rules) {
         place_global_nat_rule(subnet, rule, &mut |args| {
             Box::pin(async move {
@@ -479,17 +482,25 @@ pub async fn ensure_global_nat() -> Result<NatUse> {
 /// Removes global NAT rules if no bridged VMs are running
 ///
 /// A bridged VM holds [`USERS_LOCK`] shared while it runs ([`NatUse`]); the caller gives
-/// its own use up first. If nobody holds it and no bridged VM's veth (`veth0-*`) remains,
-/// removes the record and then the fcvm-tagged rules for both subnets (rules without the fcvm comment were added by someone else and
-/// are left alone). IP forwarding is intentionally left enabled (other services may depend
-/// on it). Best-effort — logs warnings but doesn't fail.
+/// its own use up first. If nobody holds it, removes the record, and then, if no bridged
+/// VM's veth (`veth0-*`) remains, the fcvm-tagged rules for both subnets (rules without
+/// the fcvm comment were added by someone else and are left alone). IP forwarding is
+/// intentionally left enabled (other services may depend on it).
 ///
-/// Runs under [`NAT_LOCK`] held exclusively, and tries [`USERS_LOCK`] without waiting
-/// (a start holds that one while it waits for [`NAT_LOCK`]). A start that took its use
-/// first keeps the rules; one that takes it after waits on [`NAT_LOCK`] and finds no
-/// record, so it places them again. No program runs here while a bridged VM remains.
+/// Tries [`USERS_LOCK`] without waiting, and returns if a use is held; otherwise takes
+/// [`NAT_LOCK`] exclusively and tries again (a start holds [`USERS_LOCK`] while it waits
+/// for [`NAT_LOCK`]). A start that took its use first keeps the rules; one that takes it
+/// after waits on [`NAT_LOCK`] and finds no record, so it places them again. No program
+/// runs here while a bridged VM remains.
 pub async fn cleanup_global_nat_if_unused() -> Result<()> {
-    // Serialize against ensure_global_nat() in other fcvm processes.
+    // A stop while other bridged VMs run takes no lock it would wait for: flock queues no
+    // shared request behind an exclusive one, so the NAT lock waits for a gap in starts.
+    if super::try_host_network_lock(USERS_LOCK).await?.is_none() {
+        debug!("other bridged VMs still running, keeping global NAT rules");
+        return Ok(());
+    }
+    // Serialize against ensure_global_nat() in other fcvm processes, then look again: a
+    // start may have taken its use since.
     let _nat_lock = super::acquire_host_network_lock(NAT_LOCK)
         .await
         .context("acquiring the bridged NAT lock; global NAT rules left in place")?;
@@ -497,6 +508,10 @@ pub async fn cleanup_global_nat_if_unused() -> Result<()> {
         debug!("other bridged VMs still running, keeping global NAT rules");
         return Ok(());
     };
+
+    // No use is held, so nothing vouches for the record. Without it the next start places
+    // the rules again, whatever this cleanup does below.
+    remove_nat_record().context("global NAT rules left in place")?;
 
     // A bridged VM of an fcvm from before the users lock holds no use; its veth says it
     // is there. Read over netlink, and only once no use is held.
@@ -510,7 +525,6 @@ pub async fn cleanup_global_nat_if_unused() -> Result<()> {
     }
 
     info!("no bridged VMs running, cleaning up global NAT rules");
-    remove_nat_record().context("global NAT rules left in place")?;
 
     // Remove every fcvm-tagged rule for the guests' subnets, whatever its interface
     // or translation: the rule carries the source address the host's default route
@@ -885,10 +899,39 @@ mod tests {
             .find("pub async fn cleanup_global_nat_if_unused(")
             .unwrap()..];
         let cleanup = &cleanup[..cleanup.find("\n}\n").unwrap()];
-        let try_users = cleanup.find("try_host_network_lock(USERS_LOCK)").unwrap();
+        // A stop while a use is held returns before it waits for the NAT lock.
+        let first_try = cleanup.find("try_host_network_lock(USERS_LOCK)").unwrap();
+        let nat = cleanup.find("acquire_host_network_lock(NAT_LOCK)").unwrap();
+        assert!(first_try < nat, "{cleanup}");
+        let try_users = nat
+            + cleanup[nat..]
+                .find("try_host_network_lock(USERS_LOCK)")
+                .expect("the stop looks at the uses again under the NAT lock");
+        // Once no use is held the record goes, whether or not the rules do.
         let record = cleanup.find("remove_nat_record()").unwrap();
+        let veths = cleanup
+            .find("name.starts_with(\"veth0-\")")
+            .expect("cleanup keeps the rules while a bridged VM's veth remains");
         let rules = cleanup.find("helper_command(\"iptables\")").unwrap();
-        assert!(try_users < record && record < rules, "{cleanup}");
+        assert!(
+            try_users < record && record < veths && veths < rules,
+            "{cleanup}"
+        );
+
+        // Starts that found no record together place the rules once: under the exclusive
+        // lock each looks at the record again before it runs anything.
+        let placement = &body[locks[1]..];
+        let again = placement
+            .find("nat_record_matches(")
+            .expect("the placement looks at the record again");
+        let dropped = again
+            + placement[again..]
+                .find("remove_nat_record()")
+                .expect("a placement drops the record before it changes a rule");
+        assert!(
+            dropped < placement.find("Command::new").unwrap(),
+            "{placement}"
+        );
     }
 
     /// Cleanup removes fcvm's rules for the guests' subnets in any form, and nothing

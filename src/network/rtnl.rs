@@ -441,6 +441,27 @@ const RTA_PREFSRC: u16 = 7;
 const RTA_MULTIPATH: u16 = 9;
 const RTA_TABLE: u16 = 15;
 
+/// The name in an `RTM_NEWLINK` message, None for a message of another kind. A link
+/// message without a name is an error: a caller looking for a link by name would read it
+/// as absent.
+fn link_name_in(message: &Message) -> io::Result<Option<String>> {
+    if message.kind != RTM_NEWLINK {
+        return Ok(None);
+    }
+    let Some((_, name)) = message
+        .attrs(16)
+        .into_iter()
+        .find(|(kind, _)| *kind == IFLA_IFNAME)
+    else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "a link in the dump carries no name",
+        ));
+    };
+    let name = name.split(|b| *b == 0).next().unwrap_or_default();
+    Ok(Some(String::from_utf8_lossy(name).into_owned()))
+}
+
 /// The host's IPv4 default route: what `ip -4 route show default` prints as `dev` and
 /// `src`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -566,18 +587,11 @@ impl Rtnl {
     /// `ip -o link show`: the name of every link in this namespace, in one dump.
     pub fn link_names(&mut self) -> io::Result<Vec<String>> {
         let links = self.dump(RTM_GETLINK, &[0u8; 16])?;
-        Ok(links
-            .iter()
-            .filter_map(|link| {
-                link.attrs(16)
-                    .into_iter()
-                    .find(|(kind, _)| *kind == IFLA_IFNAME)
-                    .map(|(_, name)| {
-                        let name = name.split(|b| *b == 0).next().unwrap_or_default();
-                        String::from_utf8_lossy(name).into_owned()
-                    })
-            })
-            .collect())
+        let mut names = Vec::with_capacity(links.len());
+        for link in &links {
+            names.extend(link_name_in(link)?);
+        }
+        Ok(names)
     }
 
     /// `ip route replace DESTINATION/PREFIX via GATEWAY dev INDEX` in the main table.
@@ -1074,6 +1088,23 @@ mod tests {
     /// The default route is the main table's unicast route of prefix length 0: its link
     /// and its `src`; any other route is not it, and a multipath route gives its first
     /// next hop's link.
+    #[test]
+    fn a_link_name_is_read_and_a_nameless_link_is_an_error() {
+        let link = |kind: u16, name: Option<&[u8]>| {
+            let mut payload = vec![0u8; 16];
+            if let Some(name) = name {
+                attr(&mut payload, IFLA_IFNAME, name);
+            }
+            Message { kind, payload }
+        };
+        assert_eq!(
+            link_name_in(&link(RTM_NEWLINK, Some(b"veth0-abc\0"))).unwrap(),
+            Some("veth0-abc".to_string())
+        );
+        assert_eq!(link_name_in(&link(RTM_NEWROUTE, None)).unwrap(), None);
+        assert!(link_name_in(&link(RTM_NEWLINK, None)).is_err());
+    }
+
     #[test]
     fn the_default_route_is_read_from_a_route_message() {
         let route = |dst_len: u8, table: u32, kind: u8, attrs: &[(u16, Vec<u8>)]| {

@@ -1,13 +1,13 @@
 //! A bridged start runs no program while it holds `bridged-subnet.lock` (#2204) or
-//! `bridged-nat.lock` (#2378), and a stop runs none while it holds `bridged-nat.lock` with
-//! another bridged VM still running.
+//! `bridged-nat.lock` (#2378) and takes the NAT lock only shared while the rules are in
+//! place, and a stop with another bridged VM still running does not take the NAT lock.
 //!
 //! The locks are host-wide: every bridged start on the host takes them, a cold boot takes
 //! the subnet lock once (`BridgedNetwork::setup`, subnet selection) and a clone twice (that,
-//! and `veth::add_host_route_to_guest`), and every start and stop takes the NAT lock
-//! (`portmap::ensure_global_nat`, `portmap::cleanup_global_nat_if_unused`). Whatever a
-//! start does while it holds one, every other bridged start that needs it exclusively waits
-//! for. A child program is a fork and an exec, about 2 ms each as traced, and three of the
+//! and `veth::add_host_route_to_guest`), and every start takes the NAT lock
+//! (`portmap::ensure_global_nat`, and `portmap::cleanup_global_nat_if_unused` in the last
+//! bridged VM's stop). Whatever a start does while it holds one, every other bridged start
+//! that needs it exclusively waits for. A child program is a fork and an exec, about 2 ms each as traced, and three of the
 //! fifteen a start used to run were dumps of every address on the host, which grow with the
 //! VMs alive; the NAT lock ran three more twice per start, one a dump of a chain that gains
 //! rules with the VMs alive.
@@ -335,7 +335,9 @@ mod starts {
             "bridged networking needs root; run with make test-root"
         );
         let (base, clone, snapshot, _) = common::unique_names("host-locks");
-        let env: Vec<(&str, &str)> = Vec::new();
+        // A reclaim sweep in a traced start can run another launch's NAT cleanup: not the
+        // start's own work, so it is held off.
+        let env = [("FCVM_SWEEP_EVERY_MS", "reclaim=3600000")];
         let mut running: Vec<(tokio::process::Child, u32)> = Vec::new();
         let result = async {
             let (pid, trace) = traced_start(
@@ -388,13 +390,14 @@ mod starts {
             check("cold boot", &trace, SUBNET_LOCK, 1)?;
             // Subnet selection, then the host route to the guest.
             check("clone", &clone_trace, SUBNET_LOCK, 2)?;
-            // The start's check of the shared rules, then the stop's. The start found them
-            // in place while holding the lock shared, and took it no other way.
-            let nat = check("clone", &clone_trace, NAT_LOCK, 2)?;
+            // The start's check of the shared rules. The start found them in place while
+            // holding the lock shared, and took it no other way; the stop, with the cold
+            // boot still using the rules, did not take it at all.
+            let nat = check("clone", &clone_trace, NAT_LOCK, 1)?;
             ensure!(
-                nat.len() == 2 && nat[0].shared && !nat[1].shared,
-                "clone: the start took {NAT_LOCK} other than once shared, with the cold \
-                 boot's rules in place: {nat:?}"
+                nat.len() == 1 && nat[0].shared,
+                "clone: {NAT_LOCK} was taken other than once shared, with the cold boot \
+                 using the rules: {nat:?}"
             );
             Ok(())
         }
