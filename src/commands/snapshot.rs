@@ -6983,7 +6983,7 @@ mod tests {
         let serve = &code[code.find("async fn cmd_snapshot_serve(").unwrap()..];
         let serve = &serve[..serve.find("\n}\n").unwrap()];
         assert!(serve.contains("remove_serve_socket(&socket_path)"));
-        assert!(!serve.contains("std::fs::remove_file(&socket_path)"));
+        assert!(!serve.contains("remove_file("));
     }
 
     #[test]
