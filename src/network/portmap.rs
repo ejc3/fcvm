@@ -487,9 +487,10 @@ pub async fn ensure_global_nat() -> Result<NatUse> {
 /// the fcvm comment were added by someone else and are left alone). IP forwarding is
 /// intentionally left enabled (other services may depend on it).
 ///
-/// Tries [`USERS_LOCK`] without waiting, and returns if a use is held; otherwise takes
-/// [`NAT_LOCK`] exclusively and tries again (a start holds [`USERS_LOCK`] while it waits
-/// for [`NAT_LOCK`]). A start that took its use first keeps the rules; one that takes it
+/// Tries [`USERS_LOCK`] without waiting, and returns if a use is held; otherwise removes
+/// the record before it gives that lock up (a start whose own try failed meanwhile trusts
+/// the record), takes [`NAT_LOCK`] exclusively and tries again (a start holds
+/// [`USERS_LOCK`] while it waits for [`NAT_LOCK`]). A start that took its use first keeps the rules; one that takes it
 /// after waits on [`NAT_LOCK`] and finds no record, so it places them again. No program
 /// runs here while a bridged VM remains.
 pub async fn cleanup_global_nat_if_unused() -> Result<()> {
