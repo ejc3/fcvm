@@ -1703,6 +1703,36 @@ fn host_kernel_store_path(store_dir: &Path, package: &str, base_config: &[u8]) -
     ))
 }
 
+/// A publish killed mid-copy leaves its uuid-named temporary file. Names are unique per call,
+/// so removing those of this package untouched for an hour cannot meet a live publisher.
+fn remove_stale_publish_temporaries(dir: &Path, final_path: &Path) {
+    let Some(name) = final_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+    else {
+        return;
+    };
+    let prefix = format!(".{name}.");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if !(file.starts_with(&prefix) && file.ends_with(".tmp")) {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > std::time::Duration::from_secs(3600));
+        if old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Publish `deb` as `final_path`: copy to a name of this call's own (uuid, so two installs,
 /// or two VMs sharing the store over a mapped directory, never write one file), then rename.
 /// Identical bytes make the rename idempotent when two installs race.
@@ -1711,6 +1741,7 @@ fn publish_host_kernel_package(deb: &Path, final_path: &Path) -> Result<()> {
         .parent()
         .ok_or_else(|| anyhow::anyhow!("no parent directory for {}", final_path.display()))?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    remove_stale_publish_temporaries(dir, final_path);
     let tmp = dir.join(format!(
         ".{}.{}.tmp",
         final_path
@@ -1761,8 +1792,37 @@ enum HostKernelSource {
     Built,
 }
 
-/// Install from the stored package when there is one, else `build`. A stored package that
-/// fails to install is reported and the build runs, which publishes a new one over it.
+/// The stored package is not a readable archive, so nothing of it was unpacked: a build
+/// can still install. Any other failure of the stored install leaves dpkg's state as it
+/// is and is returned, since a build would install into the same state.
+#[derive(Debug)]
+struct UnreadableStoredPackage(String);
+
+impl std::fmt::Display for UnreadableStoredPackage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "stored host kernel package is unreadable: {}", self.0)
+    }
+}
+
+impl std::error::Error for UnreadableStoredPackage {}
+
+/// Install the stored package. An archive `dpkg-deb --info` cannot read is
+/// [`UnreadableStoredPackage`]; anything else is dpkg's own failure.
+async fn install_stored_deb(deb: &Path) -> Result<()> {
+    let info = Command::new("dpkg-deb")
+        .arg("--info")
+        .arg(deb)
+        .output()
+        .await
+        .context("running dpkg-deb --info")?;
+    if !info.status.success() {
+        return Err(UnreadableStoredPackage(String::from_utf8_lossy(&info.stderr).into()).into());
+    }
+    dpkg_install(deb).await
+}
+
+/// Install from the stored package when there is one, else `build`. A stored package that is
+/// an unreadable archive is reported and the build runs, which publishes a new one over it.
 async fn install_stored_or_build<I, IFut, B, BFut>(
     stored: &Path,
     install_deb: I,
@@ -1781,11 +1841,12 @@ where
         );
         match install_deb(stored.to_path_buf()).await {
             Ok(()) => return Ok(HostKernelSource::Store),
-            Err(e) => warn!(
+            Err(e) if e.downcast_ref::<UnreadableStoredPackage>().is_some() => warn!(
                 package = %stored.display(),
                 error = %e,
-                "stored host kernel package did not install, building instead"
+                "building instead"
             ),
+            Err(e) => return Err(e),
         }
     }
     build().await?;
@@ -1886,7 +1947,7 @@ pub async fn install_host_kernel(profile: &KernelProfile, boot_args: Option<&str
 
     let source = install_stored_or_build(
         &stored,
-        |deb| async move { dpkg_install(&deb).await },
+        |deb| async move { install_stored_deb(&deb).await },
         || async {
             println!("Building host kernel with fcvm patches...");
             println!("  SHA: {}", sha);
@@ -5028,7 +5089,7 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
     }
 
     /// A stored package is installed and nothing is built; with none stored, the build runs;
-    /// a stored package that will not install falls back to the build.
+    /// an unreadable stored archive falls back to the build, and a dpkg failure does not.
     #[tokio::test]
     async fn a_stored_host_kernel_package_is_installed_instead_of_building() {
         let dir = tempfile::tempdir().unwrap();
@@ -5078,9 +5139,27 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
         );
         assert_eq!(*installed.lock().unwrap(), vec![stored.clone()]);
 
-        let source = install_stored_or_build(
+        // dpkg failed on a package it unpacked: a build would meet the same state.
+        let err = install_stored_or_build(
             &stored,
             |_| async { bail!("dpkg -i failed") },
+            || async {
+                built.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("dpkg -i failed"), "{err}");
+        assert!(
+            !built.load(std::sync::atomic::Ordering::SeqCst),
+            "a failed dpkg install of the stored package started a build"
+        );
+
+        // An archive that cannot be read unpacked nothing, so the build installs instead.
+        let source = install_stored_or_build(
+            &stored,
+            |_| async { Err(UnreadableStoredPackage("not an archive".into()).into()) },
             || async {
                 built.store(true, std::sync::atomic::Ordering::SeqCst);
                 Ok(())
@@ -5131,10 +5210,35 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
             "the package was written in place, not renamed over the old file"
         );
 
+        // A publish killed mid-copy left a temporary file: an hour old, it goes; a recent one
+        // may be a live publisher's, and another package's is not this call's.
+        let mine = |id: &str| store.join(format!(".linux-image-x_base-abc.deb.{id}.tmp"));
+        let stale = mine("stale");
+        let fresh = mine("fresh");
+        let foreign = store.join(".other.deb.stale.tmp");
+        for f in [&stale, &fresh, &foreign] {
+            std::fs::write(f, b"partial").unwrap();
+        }
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
+        for f in [&stale, &foreign] {
+            std::fs::File::options()
+                .write(true)
+                .open(f)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        publish_host_kernel_package(&deb, &final_path).unwrap();
+        assert!(
+            !stale.exists(),
+            "a stale temporary file of this package was left"
+        );
+        assert!(fresh.exists() && foreign.exists());
+
         let other = store.join("other.deb");
         assert!(publish_host_kernel_package(&dir.path().join("missing.deb"), &other).is_err());
         assert!(!other.exists());
-        assert_eq!(std::fs::read_dir(&store).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&store).unwrap().count(), 3);
     }
 
     /// `install-host-kernel` on a box where the package is already installed (a host
