@@ -1712,36 +1712,45 @@ mod tests {
         // What is not taken over is refused before the guest is marked and exec opens: a
         // TTY and FUSE volumes were the dead agent's, and so was a restore under way.
         let marked = take_over.find("container::mark_taken_over(").unwrap();
-        for (refusal, opens) in [
-            (
-                "if let Some(refusal) = take_over_refusal(plan) {",
-                "anyhow::bail!(refusal);",
-            ),
-            (
-                "!crate::snapshot_network::restore_is_under_way(),",
-                "anyhow::ensure!(",
-            ),
-        ] {
-            let at = take_over
-                .find(refusal)
-                .unwrap_or_else(|| panic!("the take-over no longer refuses {refusal}"));
-            assert!(
-                at < marked,
-                "{refusal} is checked after the guest is marked"
-            );
-            let refuses = take_over
-                .find(opens)
-                .unwrap_or_else(|| panic!("{refusal} no longer ends the take-over"));
-            assert!(refuses < marked, "{opens} comes after the guest is marked");
-        }
-        let refusal = &body[body.find("fn take_over_refusal(").unwrap()..];
-        let refusal = &refusal[..refusal.find("\n}\n").unwrap()];
-        for refused in ["if plan.tty {", "if !plan.volumes.is_empty() {"] {
-            assert!(
-                refusal.contains(refused),
-                "take_over_refusal no longer refuses {refused}"
-            );
-        }
+        // What `take_over_refusal` refuses ends the take-over, before the mark.
+        let refused = take_over
+            .find("if let Some(refusal) = take_over_refusal(plan) {")
+            .expect("the take-over no longer asks take_over_refusal");
+        let bailed = take_over
+            .find("anyhow::bail!(refusal);")
+            .expect("a refusal no longer ends the take-over");
+        assert!(
+            refused < bailed && bailed < marked,
+            "refused={refused} bail={bailed} marked={marked}"
+        );
+        // A restore under way ends it too, before the mark.
+        let restoring = take_over
+            .find("!crate::snapshot_network::restore_is_under_way(),")
+            .expect("the take-over no longer refuses a restore under way");
+        assert!(
+            restoring < marked,
+            "a restore under way is checked after the mark"
+        );
+        assert!(take_over[..restoring]
+            .trim_end()
+            .ends_with("anyhow::ensure!("));
+    }
+
+    /// A container with a terminal or FUSE volumes was the dead agent's, and the agent
+    /// systemd started next does not take it over.
+    #[test]
+    fn a_terminal_or_a_fuse_volume_is_not_taken_over() {
+        let plan = |json: &str| serde_json::from_str::<crate::types::Plan>(json).unwrap();
+        assert_eq!(
+            super::take_over_refusal(&plan(r#"{"image": "alpine"}"#)),
+            None
+        );
+        assert!(super::take_over_refusal(&plan(r#"{"image": "alpine", "tty": true}"#)).is_some());
+        let volume = super::take_over_refusal(&plan(
+            r#"{"image": "alpine", "volumes": [{"guest_path": "/shared", "vsock_port": 5000}]}"#,
+        ))
+        .expect("a FUSE volume is taken over");
+        assert!(volume.contains("/shared"), "{volume}");
     }
 
     /// The NVIDIA driver loads at boot, once its image is mounted and before the
