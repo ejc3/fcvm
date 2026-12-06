@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import subprocess
 import tempfile
 import textwrap
@@ -584,6 +585,91 @@ class TriggerPathsTrace(unittest.TestCase):
         self.assertEqual(exit_code('', 0), 1)
         self.assertEqual(exit_code('', 3), 3)
         self.assertEqual(exit_code('', -9), 137)
+
+    FAKE_STRACE = textwrap.dedent("""\
+        #!/bin/sh
+        # Stands in for strace. The first $FAKE_STRACE_DIES runs die as a real strace does on
+        # PTRACE_LISTEN's EIO: the command is started, the error is printed, the command is
+        # killed with strace (PTRACE_O_EXITKILL) and the exit status is 1. Later runs, and
+        # all runs when $FAKE_STRACE_SURVIVES is set (the wrapper then outlives strace),
+        # report the command's status.
+        while [ "$1" != -- ]; do
+            [ "$1" = -o ] && : > "$2"
+            shift
+        done
+        shift
+        runs=$(cat "$FAKE_STRACE_RUNS" 2>/dev/null || echo 0)
+        echo $((runs + 1)) > "$FAKE_STRACE_RUNS"
+        export FAKE_RUN=$((runs + 1))
+        if [ "$runs" -lt "${FAKE_STRACE_DIES:-0}" ] || [ -n "$FAKE_STRACE_SURVIVES" ]; then
+            rm -f "$FAKE_STRACE_STARTED"
+            "$@" &
+            wrapper=$!
+            # Die only once the command has started, as strace does mid-step.
+            until [ -e "$FAKE_STRACE_STARTED" ]; do :; done
+            echo 'strace: ptrace(PTRACE_LISTEN,pid:1,sig:0): Input/output error' >&2
+            [ -n "$FAKE_STRACE_SURVIVES" ] || { kids=$(pgrep -P "$wrapper"); kill -9 "$wrapper" $kids; }
+            exit 1
+        fi
+        "$@"
+        exit $?
+        """)
+
+    def record_under_fake_strace(self, command, dies=0, survives=False, gone_before_pidfd=False):
+        """(exit status of `record`, number of strace runs) for `command` under the fake."""
+        from unittest import mock
+        tool = self.tool()
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / 'strace'
+            fake.write_text(self.FAKE_STRACE)
+            fake.chmod(0o755)
+            env = {'PATH': f'{tmp}:{os.environ["PATH"]}', 'CI_TRIGGER_READS': tmp,
+                   'FAKE_STRACE_STARTED': f'{tmp}/started', 'FAKE_STRACE_RUNS': f'{tmp}/runs',
+                   'FAKE_STRACE_DIES': str(dies), 'FAKE_STRACE_SURVIVES': '1' if survives else ''}
+            real_pidfd_open = os.pidfd_open
+            calls = []
+
+            def pidfd_open(pid):
+                # The first call is for strace; the second, for the wrapper, finds it already gone.
+                calls.append(pid)
+                fd = real_pidfd_open(pid)
+                if gone_before_pidfd and len(calls) == 2:
+                    select.select([fd], [], [])
+                    os.close(fd)
+                    raise ProcessLookupError(pid)
+                return fd
+
+            # euid 0 keeps record from running strace through sudo, which would not find the fake.
+            with mock.patch.dict(os.environ, env), mock.patch.object(tool.os, 'geteuid', return_value=0), \
+                    mock.patch.object(tool.os, 'pidfd_open', pidfd_open):
+                code = tool.record('fake', command)
+            return code, int((Path(tmp) / 'runs').read_text())
+
+    # The command marks that it started. On a run the fake will kill it waits to be killed, so
+    # its exit never races the kill; otherwise it exits as given.
+    STARTED = ('touch "$FAKE_STRACE_STARTED"; '
+               '[ "$FAKE_RUN" -le "$FAKE_STRACE_DIES" ] && exec sleep 1000; ')
+
+    def test_a_strace_that_dies_with_the_command_does_not_fail_a_step_that_passes(self):
+        # The run strace killed has no status; the step runs the command again and returns its own.
+        self.assertEqual(self.record_under_fake_strace(['sh', '-c', self.STARTED + 'exit 0'], dies=1), (0, 2))
+
+    def test_a_strace_that_dies_once_keeps_the_commands_own_failure(self):
+        self.assertEqual(self.record_under_fake_strace(['sh', '-c', self.STARTED + 'exit 7'], dies=1), (7, 2))
+
+    def test_a_strace_that_keeps_dying_fails_the_step(self):
+        code, runs = self.record_under_fake_strace(['sh', '-c', self.STARTED + 'exit 0'], dies=99)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(runs, self.tool().ATTEMPTS)
+
+    def test_a_wrapper_that_outlives_strace_reports_its_own_status(self):
+        self.assertEqual(self.record_under_fake_strace(
+            ['sh', '-c', self.STARTED + 'sleep 1; exit 7'], survives=True), (7, 1))
+
+    def test_a_wrapper_gone_before_it_is_watched_still_reports_its_status(self):
+        # The wrapper wrote its status and exited before record could open a pidfd on it.
+        self.assertEqual(self.record_under_fake_strace(
+            ['sh', '-c', self.STARTED + 'exit 0'], survives=True, gone_before_pidfd=True), (0, 1))
 
     def test_an_open_of_cached_bytecode_is_a_read_of_its_source(self):
         spec = importlib.util.spec_from_file_location('ci_trigger_paths', ROOT / 'scripts/ci-trigger-paths.py')
