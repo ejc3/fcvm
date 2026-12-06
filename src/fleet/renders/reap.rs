@@ -904,8 +904,15 @@ mod tests {
             .err()
             .expect("another file");
         assert!(refused.to_string().contains("--lock-fd"), "{refused}");
-        // still open: the refusal did not close it
+        // still open: the refusal did not close it, and left no lock on it
         assert!(other.metadata().is_ok());
+        let again = std::fs::File::open(root.path().join("other")).unwrap();
+        // SAFETY: flock on a descriptor this test owns.
+        assert_eq!(
+            unsafe { libc::flock(again.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0,
+            "a refused descriptor is not left locked"
+        );
         let refused = RunLock::inherited(-1, &run)
             .err()
             .expect("no such descriptor");

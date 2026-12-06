@@ -226,11 +226,12 @@ struct Records {
     limit: Option<u64>,
     /// Makes the file at `path` (a failure to is a test's).
     open: Opener,
-    /// Lines dropped since a rotation failed, for one warning per failure and one line when
-    /// a file is made again.
+    /// Lines dropped while no file is open, reported when a file is made again.
     dropped: u64,
     /// A rotation has failed and none has worked since: the warning is given once.
     failing: bool,
+    /// Warnings given for failed rotations (one a streak).
+    warned: u64,
 }
 
 impl Records {
@@ -244,6 +245,7 @@ impl Records {
             open: Box::new(|path| std::fs::File::create(path)),
             dropped: 0,
             failing: false,
+            warned: 0,
         })
     }
 
@@ -265,6 +267,7 @@ impl Records {
                 // one for every line), and the count when it ends.
                 Err(e) if !self.failing => {
                     self.failing = true;
+                    self.warned += 1;
                     tracing::warn!(target: "renders", "rotating {}: {e}", self.path.display());
                 }
                 Err(_) => {}
@@ -3129,6 +3132,7 @@ mod tests {
             r.line("0123456789");
             assert!(r.failing, "the streak goes on");
         }
+        assert_eq!(r.warned, 1, "one warning for the whole streak");
         std::fs::remove_dir_all(&previous).unwrap();
         r.line("0123456789");
         assert!(!r.failing, "a rotation that works ends the streak");
