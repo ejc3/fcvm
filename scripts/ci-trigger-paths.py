@@ -81,6 +81,11 @@ def exit_code(reported, tracer_code):
     return tracer_code if tracer_code > 0 else 128 - tracer_code
 
 
+# How long strace may keep waiting for traced processes after the wrapper is gone without a
+# status. An event wait with one generous guard, not a poll.
+STRACE_EXIT_GUARD = 60
+
+
 def attempt(command):
     """One traced run of `command`: its exit status, the tracked files it read, and whether
     strace died on an error of its own with the command running (so no status exists)."""
@@ -167,6 +172,25 @@ def attempt(command):
                 kill = ['kill', '-TERM', pid]
                 subprocess.run(['sudo', '-n', *kill] if as_root else kill, capture_output=True)
                 stopped = True
+        waited_out = False
+        if tracer.poll() is None and not status['rc'].isdigit():
+            # The wrapper is gone and reported no status, and strace -f waits for every
+            # process it still traces, which can be one that never exits. Wait for strace's
+            # exit for a bounded time, then kill it; EXITKILL takes its tracees with it.
+            if not select.select([tracer_fd], [], [], STRACE_EXIT_GUARD)[0]:
+                waited_out = True
+                # The wrapper's first line is strace's pid, which is always there when the
+                # wrapper was watched; without it, end the tracer itself (under sudo, its child).
+                pid = status['strace'] if status['strace'].isdigit() else ''
+                print(f'ci-trigger-paths: WARNING: the command reported no status and strace (pid {pid or tracer.pid}) '
+                      f'was still waiting for its traced processes after {STRACE_EXIT_GUARD} s; '
+                      f'killing it and them, and failing the step', file=sys.stderr)
+                kill = ['kill', '-KILL', pid] if pid else ['pkill', '-KILL', '-P', str(tracer.pid)]
+                subprocess.run(['sudo', '-n', *kill] if as_root else kill, capture_output=True)
+                if not as_root and not pid:
+                    tracer.kill()
+                if not select.select([tracer_fd], [], [], STRACE_EXIT_GUARD)[0]:
+                    sys.exit(f'record: strace (pid {pid or tracer.pid}) is still running {STRACE_EXIT_GUARD} s after SIGKILL')
         tracer.wait()
         for opened_fd in (fd, tracer_fd, wrapper_fd):
             if opened_fd is not None and opened_fd >= 0:
@@ -179,7 +203,7 @@ def attempt(command):
         # 128 plus the signal, so exit 1 with no status is strace's own.
         tracer_died = len(lines) >= 2 and not status['rc'].isdigit() and tracer.returncode == 1
         # strace exits with the command's status, so a nonzero exit equal to it is no tracer error.
-        if tracer.returncode and not stopped and not tracer_died and str(tracer.returncode) != status['rc']:
+        if tracer.returncode and not stopped and not waited_out and not tracer_died and str(tracer.returncode) != status['rc']:
             kept = (f"the step keeps the command's own status ({code})" if status['rc'].isdigit()
                     else f'no status was reported, so the step fails with {code}')
             print(f'ci-trigger-paths: WARNING: strace exited {tracer.returncode} before the command ended; '

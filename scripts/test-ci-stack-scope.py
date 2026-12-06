@@ -13,9 +13,12 @@ import os
 from pathlib import Path
 import re
 import select
+import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
+import threading
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -592,7 +595,9 @@ class TriggerPathsTrace(unittest.TestCase):
         # PTRACE_LISTEN's EIO: the command is started, the error is printed, the command is
         # killed with strace (PTRACE_O_EXITKILL) and the exit status is 1. Later runs, and
         # all runs when $FAKE_STRACE_SURVIVES is set (the wrapper then outlives strace),
-        # report the command's status.
+        # report the command's status. With $FAKE_STRACE_ORPHAN the wrapper is killed without a
+        # status and strace, as strace -f does, waits for the process the command left
+        # ($FAKE_STRACE_CHILD names its pid) before it exits.
         while [ "$1" != -- ]; do
             [ "$1" = -o ] && : > "$2"
             shift
@@ -601,12 +606,22 @@ class TriggerPathsTrace(unittest.TestCase):
         runs=$(cat "$FAKE_STRACE_RUNS" 2>/dev/null || echo 0)
         echo $((runs + 1)) > "$FAKE_STRACE_RUNS"
         export FAKE_RUN=$((runs + 1))
-        if [ "$runs" -lt "${FAKE_STRACE_DIES:-0}" ] || [ -n "$FAKE_STRACE_SURVIVES" ]; then
+        if [ "$runs" -lt "${FAKE_STRACE_DIES:-0}" ] || [ -n "$FAKE_STRACE_SURVIVES" ] || [ -n "$FAKE_STRACE_ORPHAN" ]; then
             rm -f "$FAKE_STRACE_STARTED"
             "$@" &
             wrapper=$!
             # Die only once the command has started, as strace does mid-step.
-            until [ -e "$FAKE_STRACE_STARTED" ]; do :; done
+            n=0
+            until [ -e "$FAKE_STRACE_STARTED" ]; do
+                sleep 0.01
+                n=$((n + 1))
+                [ "$n" -lt 12000 ] || { echo 'fake strace: the command never started' >&2; exit 2; }
+            done
+            if [ -n "$FAKE_STRACE_ORPHAN" ]; then
+                kill -9 "$wrapper"
+                tail --pid="$(cat "$FAKE_STRACE_CHILD")" -f /dev/null
+                exit 1
+            fi
             echo 'strace: ptrace(PTRACE_LISTEN,pid:1,sig:0): Input/output error' >&2
             [ -n "$FAKE_STRACE_SURVIVES" ] || { kids=$(pgrep -P "$wrapper"); kill -9 "$wrapper" $kids; }
             exit 1
@@ -615,7 +630,7 @@ class TriggerPathsTrace(unittest.TestCase):
         exit $?
         """)
 
-    def record_under_fake_strace(self, command, dies=0, survives=False, gone_before_pidfd=False):
+    def record_under_fake_strace(self, command, dies=0, survives=False, gone_before_pidfd=False, orphan=False):
         """(exit status of `record`, number of strace runs) for `command` under the fake."""
         from unittest import mock
         tool = self.tool()
@@ -625,7 +640,8 @@ class TriggerPathsTrace(unittest.TestCase):
             fake.chmod(0o755)
             env = {'PATH': f'{tmp}:{os.environ["PATH"]}', 'CI_TRIGGER_READS': tmp,
                    'FAKE_STRACE_STARTED': f'{tmp}/started', 'FAKE_STRACE_RUNS': f'{tmp}/runs',
-                   'FAKE_STRACE_DIES': str(dies), 'FAKE_STRACE_SURVIVES': '1' if survives else ''}
+                   'FAKE_STRACE_DIES': str(dies), 'FAKE_STRACE_SURVIVES': '1' if survives else '',
+                   'FAKE_STRACE_ORPHAN': '1' if orphan else '', 'FAKE_STRACE_CHILD': f'{tmp}/child'}
             real_pidfd_open = os.pidfd_open
             calls = []
 
@@ -640,10 +656,37 @@ class TriggerPathsTrace(unittest.TestCase):
                 return fd
 
             # euid 0 keeps record from running strace through sudo, which would not find the fake.
-            with mock.patch.dict(os.environ, env), mock.patch.object(tool.os, 'geteuid', return_value=0), \
-                    mock.patch.object(tool.os, 'pidfd_open', pidfd_open):
-                code = tool.record('fake', command)
-            return code, int((Path(tmp) / 'runs').read_text())
+            # `record` runs on a thread so that a record that waits for ever fails the test
+            # (after 120 s, one hang guard) instead of hanging it. STRACE_EXIT_GUARD is cut to
+            # 1 s here: the test drives the guard itself, not a slow machine.
+            result = {}
+
+            def run():
+                try:
+                    result['code'] = tool.record('fake', command)
+                except BaseException as error:
+                    result['error'] = error
+
+            leftover = Path(tmp, 'child')
+            try:
+                with mock.patch.dict(os.environ, env), mock.patch.object(tool.os, 'geteuid', return_value=0), \
+                        mock.patch.object(tool.os, 'pidfd_open', pidfd_open), \
+                        mock.patch.object(tool, 'STRACE_EXIT_GUARD', 1, create=True):
+                    worker = threading.Thread(target=run, daemon=True)
+                    worker.start()
+                    worker.join(120)
+                    hung = worker.is_alive()
+                    if hung:
+                        subprocess.run(['pkill', '-9', '-f', f'{tmp}/strace'], capture_output=True)
+            finally:
+                # What the command left running is the test's to end, not record's.
+                if leftover.exists() and leftover.read_text().strip().isdigit():
+                    subprocess.run(['kill', '-9', leftover.read_text().strip()], capture_output=True)
+            if hung:
+                self.fail('record waited more than 120 s for strace after the command was gone')
+            if 'error' in result:
+                raise result['error']
+            return result['code'], int((Path(tmp) / 'runs').read_text())
 
     # The command marks that it started. On a run the fake will kill it waits to be killed, so
     # its exit never races the kill; otherwise it exits as given.
@@ -661,6 +704,52 @@ class TriggerPathsTrace(unittest.TestCase):
         code, runs = self.record_under_fake_strace(['sh', '-c', self.STARTED + 'exit 0'], dies=99)
         self.assertNotEqual(code, 0)
         self.assertEqual(runs, self.tool().ATTEMPTS)
+
+    def test_a_wrapper_killed_without_a_status_while_a_traced_process_lives_fails_the_step(self):
+        # strace -f waits for the process the command left behind; record ends strace after
+        # STRACE_EXIT_GUARD and the step fails, once, without a rerun.
+        command = ['sh', '-c', 'sleep 1000 & echo $! > "$FAKE_STRACE_CHILD"; touch "$FAKE_STRACE_STARTED"; wait']
+        code, runs = self.record_under_fake_strace(command, orphan=True)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(runs, 1)
+
+    # Dies the way #2380 did: a traced child is group-stopped, continued, stopped and killed in
+    # a loop, which makes strace 6.8's PTRACE_LISTEN fail with EIO within milliseconds, also
+    # under --seccomp-bpf. The loop is bounded, so a strace that no longer dies this way ends
+    # the command with status 0 and the test fails on the run count, not by hanging.
+    PTRACE_LISTEN_DEATH = ('echo run >> "$REAL_STRACE_RUNS"; end=$(( $(date +%s) + 20 )); while [ $(date +%s) -lt $end ]; do '
+                           'sleep 30 >/dev/null 2>&1 & p=$!; kill -STOP $p; kill -CONT $p; kill -STOP $p; kill -KILL $p; '
+                           'done')
+
+    def test_a_real_strace_that_dies_of_ptrace_listen_is_run_again_and_the_step_fails_closed(self):
+        # strace is installed by the job that runs this test; a missing one is a failure.
+        self.assertIsNotNone(shutil.which('strace'), 'strace is not installed: this test needs the real tracer')
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**os.environ, 'CI_TRIGGER_READS': tmp, 'REAL_STRACE_RUNS': f'{tmp}/runs'}
+            # The loop ends after 20 s, so a strace that no longer dies ends the step with 0 and
+            # fails the run count; the 120 s limit is a hang guard that ends the whole group.
+            recorder = subprocess.Popen(
+                [sys.executable, '-I', str(ROOT / 'scripts/ci-trigger-paths.py'), 'record', '--job', 'real',
+                 '--', 'sh', '-c', self.PTRACE_LISTEN_DEATH],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+            try:
+                _, stderr = recorder.communicate(timeout=120)
+            except subprocess.TimeoutExpired:
+                subprocess.run(['sudo', '-n', 'pkill', '-9', '-s', str(recorder.pid)], capture_output=True)
+                try:
+                    os.killpg(recorder.pid, 9)
+                except ProcessLookupError:
+                    pass
+                try:
+                    recorder.communicate(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
+                self.fail('record did not end within 120 s with the real strace')
+            done = subprocess.CompletedProcess(recorder.args, recorder.returncode, '', stderr)
+            runs = len(Path(tmp, 'runs').read_text().split())
+        self.assertEqual(runs, 3, done.stderr)
+        self.assertNotEqual(done.returncode, 0, done.stderr)
+        self.assertIn('PTRACE_LISTEN', done.stderr)
 
     def test_a_wrapper_that_outlives_strace_reports_its_own_status(self):
         self.assertEqual(self.record_under_fake_strace(
