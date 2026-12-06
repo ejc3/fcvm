@@ -1085,9 +1085,8 @@ mod tests {
         assert_eq!(message.attrs(4), vec![(IFLA_LINKINFO, &[1u8, 2, 3, 4][..])]);
     }
 
-    /// The default route is the main table's unicast route of prefix length 0: its link
-    /// and its `src`; any other route is not it, and a multipath route gives its first
-    /// next hop's link.
+    /// A link's name is read from its message, and a link message without one is an
+    /// error, never a link that is absent.
     #[test]
     fn a_link_name_is_read_and_a_nameless_link_is_an_error() {
         let link = |kind: u16, name: Option<&[u8]>| {
@@ -1105,6 +1104,9 @@ mod tests {
         assert!(link_name_in(&link(RTM_NEWLINK, None)).is_err());
     }
 
+    /// The default route is the main table's unicast route of prefix length 0: its link
+    /// and its `src`; any other route is not it, and a multipath route gives its first
+    /// next hop's link.
     #[test]
     fn the_default_route_is_read_from_a_route_message() {
         let route = |dst_len: u8, table: u32, kind: u8, attrs: &[(u16, Vec<u8>)]| {

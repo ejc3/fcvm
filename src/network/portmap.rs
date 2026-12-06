@@ -495,10 +495,14 @@ pub async fn ensure_global_nat() -> Result<NatUse> {
 pub async fn cleanup_global_nat_if_unused() -> Result<()> {
     // A stop while other bridged VMs run takes no lock it would wait for: flock queues no
     // shared request behind an exclusive one, so the NAT lock waits for a gap in starts.
-    if super::try_host_network_lock(USERS_LOCK).await?.is_none() {
+    let Some(alone) = super::try_host_network_lock(USERS_LOCK).await? else {
         debug!("other bridged VMs still running, keeping global NAT rules");
         return Ok(());
-    }
+    };
+    // Whoever holds the users lock exclusively removes the record: a start whose own try
+    // fails because this one holds it trusts the record, as when another VM holds a use.
+    remove_nat_record().context("global NAT rules left in place")?;
+    drop(alone);
     // Serialize against ensure_global_nat() in other fcvm processes, then look again: a
     // start may have taken its use since.
     let _nat_lock = super::acquire_host_network_lock(NAT_LOCK)
@@ -899,16 +903,26 @@ mod tests {
             .find("pub async fn cleanup_global_nat_if_unused(")
             .unwrap()..];
         let cleanup = &cleanup[..cleanup.find("\n}\n").unwrap()];
-        // A stop while a use is held returns before it waits for the NAT lock.
+        // A stop while a use is held returns before it waits for the NAT lock. Every hold
+        // of the users lock exclusively removes the record before it is given up: a start
+        // whose try it made fail trusts the record.
         let first_try = cleanup.find("try_host_network_lock(USERS_LOCK)").unwrap();
         let nat = cleanup.find("acquire_host_network_lock(NAT_LOCK)").unwrap();
-        assert!(first_try < nat, "{cleanup}");
+        let first_record = cleanup.find("remove_nat_record()").unwrap();
+        let given_up = cleanup.find("drop(alone)").unwrap();
+        assert!(
+            first_try < first_record && first_record < given_up && given_up < nat,
+            "{cleanup}"
+        );
         let try_users = nat
             + cleanup[nat..]
                 .find("try_host_network_lock(USERS_LOCK)")
                 .expect("the stop looks at the uses again under the NAT lock");
         // Once no use is held the record goes, whether or not the rules do.
-        let record = cleanup.find("remove_nat_record()").unwrap();
+        let record = try_users
+            + cleanup[try_users..]
+                .find("remove_nat_record()")
+                .expect("the record is removed under the NAT lock too");
         let veths = cleanup
             .find("name.starts_with(\"veth0-\")")
             .expect("cleanup keeps the rules while a bridged VM's veth remains");

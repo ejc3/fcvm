@@ -335,9 +335,7 @@ mod starts {
             "bridged networking needs root; run with make test-root"
         );
         let (base, clone, snapshot, _) = common::unique_names("host-locks");
-        // A reclaim sweep in a traced start can run another launch's NAT cleanup: not the
-        // start's own work, so it is held off.
-        let env = [("FCVM_SWEEP_EVERY_MS", "reclaim=3600000")];
+        let env: Vec<(&str, &str)> = Vec::new();
         let mut running: Vec<(tokio::process::Child, u32)> = Vec::new();
         let result = async {
             let (pid, trace) = traced_start(
