@@ -2965,7 +2965,7 @@ async fn cmd_snapshot_serve(args: SnapshotServeArgs) -> Result<()> {
             e
         );
     } else {
-        info!("removed socket file: {}", socket_path.display());
+        info!("socket file gone: {}", socket_path.display());
     }
 
     // Delete serve state
@@ -6976,6 +6976,14 @@ mod tests {
         std::fs::write(&present, b"").unwrap();
         remove_serve_socket(&present).unwrap();
         assert!(!present.exists());
+
+        // The serve's cleanup removes its socket through this function, not a bare unlink.
+        let source = include_str!("snapshot.rs");
+        let code = &source[..source.find("#[cfg(test)]").unwrap()];
+        let serve = &code[code.find("async fn cmd_snapshot_serve(").unwrap()..];
+        let serve = &serve[..serve.find("\n}\n").unwrap()];
+        assert!(serve.contains("remove_serve_socket(&socket_path)"));
+        assert!(!serve.contains("std::fs::remove_file(&socket_path)"));
     }
 
     #[test]
