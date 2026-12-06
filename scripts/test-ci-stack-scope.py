@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import subprocess
 import tempfile
 import textwrap
@@ -601,7 +602,7 @@ class TriggerPathsTrace(unittest.TestCase):
         exit 1
         """)
 
-    def record_under_fake_strace(self, command):
+    def record_under_fake_strace(self, command, gone_before_pidfd=False):
         """The exit status of `record` for `command` under a strace that dies at once."""
         from unittest import mock
         tool = self.tool()
@@ -612,7 +613,21 @@ class TriggerPathsTrace(unittest.TestCase):
             env = {'PATH': f'{tmp}:{os.environ["PATH"]}', 'CI_TRIGGER_READS': tmp,
                    'FAKE_STRACE_STARTED': f'{tmp}/started'}
             # euid 0 keeps record from running strace through sudo, which would not find the fake.
-            with mock.patch.dict(os.environ, env), mock.patch.object(tool.os, 'geteuid', return_value=0):
+            real_pidfd_open = os.pidfd_open
+            calls = []
+
+            def pidfd_open(pid):
+                # The first call is for strace; the second, for the wrapper, finds it already gone.
+                calls.append(pid)
+                fd = real_pidfd_open(pid)
+                if gone_before_pidfd and len(calls) == 2:
+                    select.select([fd], [], [])
+                    os.close(fd)
+                    raise ProcessLookupError(pid)
+                return fd
+
+            with mock.patch.dict(os.environ, env), mock.patch.object(tool.os, 'geteuid', return_value=0), \
+                    mock.patch.object(tool.os, 'pidfd_open', pidfd_open):
                 return tool.record('fake', command)
 
     def test_a_tracer_that_dies_mid_command_does_not_fail_a_command_that_succeeds(self):
@@ -620,6 +635,11 @@ class TriggerPathsTrace(unittest.TestCase):
 
     def test_a_tracer_that_dies_mid_command_keeps_the_commands_own_failure(self):
         self.assertEqual(self.record_under_fake_strace(['sh', '-c', 'touch "$FAKE_STRACE_STARTED"; sleep 1; exit 7']), 7)
+
+    def test_a_wrapper_gone_before_it_is_watched_still_reports_its_status(self):
+        # The wrapper wrote its status and exited before record could open a pidfd on it.
+        self.assertEqual(self.record_under_fake_strace(
+            ['sh', '-c', 'touch "$FAKE_STRACE_STARTED"; exit 0'], gone_before_pidfd=True), 0)
 
     def test_a_command_the_tracer_death_killed_fails_the_step(self):
         # The wrapper is killed before it reports a status: nothing says the command passed.

@@ -148,6 +148,8 @@ def record(job, command):
                 try:
                     wrapper_fd = os.pidfd_open(int(lines[1]))
                 except ProcessLookupError:
+                    # Gone already: whatever it reported is in the pipe.
+                    drain()
                     break
             if len(lines) >= 3 or (tracer_done and wrapper_fd is None):
                 break
