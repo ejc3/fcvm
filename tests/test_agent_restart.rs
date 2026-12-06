@@ -351,3 +351,75 @@ async fn a_restored_clones_restarted_agent_keeps_the_clones_ipv6_address() -> Re
     checked?;
     deleted
 }
+
+/// A container user's container (rootless podman, `--user`) is taken over too: its process
+/// is kept across the agent's death, and an exec in it works through the new agent. Such a
+/// container is not in the unit's `container/` cgroup with its podman client but in a
+/// cgroup beside it that crun makes as the root of podman's user namespace (#2313).
+#[tokio::test]
+async fn a_killed_agent_leaves_a_users_container_running() -> Result<()> {
+    let (name, _, _, _) = common::unique_names("agent-death-user");
+    // A command no other process in the guest runs, so the guest can name the container's.
+    const WORKLOAD: &str = "sleep 6000";
+    let identity = guest(&format!(
+        "set -e; p=$(pgrep -xf '{WORKLOAD}'); [ $(echo \"$p\" | wc -w) = 1 ]; \
+         echo \"$p $(awk '{{print $22}}' /proc/$p/stat) $(awk '/^Uid:/ {{print $2}}' /proc/$p/status)\""
+    ));
+    let identity = [identity.as_str()];
+    let (mut child, vm, log) = common::spawn_fcvm_with_env_and_log_path(
+        &[
+            "podman",
+            "run",
+            "--name",
+            &name,
+            "--network",
+            "rootless",
+            "--user",
+            "1000:1000",
+            common::ALPINE_IMAGE,
+            "sleep",
+            "6000",
+        ],
+        &[("FCVM_NO_SNAPSHOT", "1")],
+    )
+    .await
+    .context("spawning the VM")?;
+    let checked: Result<()> = async {
+        common::poll_health_by_pid(vm, 180).await?;
+        let before = common::exec_in_vm(vm, &identity)
+            .await
+            .context("reading the container's process")?;
+        anyhow::ensure!(
+            before.trim().ends_with(" 1000"),
+            "the container's process does not run as uid 1000: {before}"
+        );
+        let killed = agent_pid(vm).await?;
+        kill_agent(vm).await?;
+        wait_for_new_agent(vm, &killed).await?;
+        wait_for_vm_log(&log, vm, TAKE_OVER, 1)
+            .await
+            .context("no agent took the user's container over")?;
+        let after = common::exec_in_vm(vm, &identity)
+            .await
+            .context("reading the container's process after the restart")?;
+        anyhow::ensure!(
+            after == before,
+            "the container's process (pid, start time, uid) was {} before the agent died and \
+             is {} after: it was not kept",
+            before.trim(),
+            after.trim()
+        );
+        let uid = common::exec_in_container(vm, &["id", "-u"])
+            .await
+            .context("exec in the container after the take-over")?;
+        anyhow::ensure!(uid.trim() == "1000", "exec in the container ran as {uid}");
+        common::poll_health_by_pid(vm, 60)
+            .await
+            .context("the VM is not healthy after its agent was restarted")?;
+        Ok(())
+    }
+    .await;
+    common::kill_process(vm).await;
+    let _ = child.wait().await;
+    checked
+}
