@@ -347,7 +347,14 @@ in the image:
   beside it (`container::CONTAINER_CGROUP`, where the freeze looks): podman with
   `--cgroups=split` moves every process of the cgroup it starts in under `runtime/` and
   enables controllers there, and systemd cannot start a process in such a cgroup
-  (219/CGROUP). Once podman reports the container running, the agent writes
+  (219/CGROUP). A container user's podman (rootless, cgroupfs, no `cgroupsPath`) runs in
+  `container/` too, and crun makes the container a cgroup beside it, the unit's child named
+  by the container's id, as the root of podman's user namespace: a subordinate uid owns it.
+  podman's exec sessions run in that namespace and can enter it; the restore hook's crun
+  runs as the user outside it, so the agent hands that cgroup to the user before the hook
+  (`hand_the_container_cgroup_to_its_user`; the unit's cgroup, the common ancestor, is the
+  user's from `create_vm_user`). Without it every restore of a user's container failed
+  closed, which is why the first landing was reverted (#2313). Once podman reports the container running, the agent writes
   `/run/fcvm/container-launch.json` (`container::LaunchRecord`: the plan, what the boot
   mounted, how the container was launched). An agent that finds it takes the container over
   (`agent::take_over`) and repeats nothing of the boot: no boot plan (a restored clone is
