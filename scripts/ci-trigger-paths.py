@@ -177,7 +177,8 @@ def attempt(command):
         # open the status FIFO anyway. A command killed by something else ends strace with
         # 128 plus the signal, so exit 1 with no status is strace's own.
         tracer_died = len(lines) >= 2 and not status['rc'].isdigit() and tracer.returncode == 1
-        if tracer.returncode and not stopped and not tracer_died:
+        # strace exits with the command's status, so a nonzero exit equal to it is no tracer error.
+        if tracer.returncode and not stopped and not tracer_died and str(tracer.returncode) != status['rc']:
             kept = (f"the step keeps the command's own status ({code})" if status['rc'].isdigit()
                     else f'no status was reported, so the step fails with {code}')
             print(f'ci-trigger-paths: WARNING: strace exited {tracer.returncode} before the command ended; '
