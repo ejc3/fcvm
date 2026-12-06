@@ -343,6 +343,98 @@ async fn test_a_guest_with_el2_gets_the_hypervisor_virtual_timer_interrupt() -> 
     checks
 }
 
+/// A pause and a resume with no snapshot between them must leave the guest reachable
+/// over vsock.
+///
+/// Firecracker's vsock device holds back host-to-guest delivery while a
+/// `TRANSPORT_RESET` event it published waits for the guest's acknowledgment. Only a
+/// snapshot's save publishes one. The nested profile's Firecracker armed that wait on
+/// every resume, so after a resume with no save the guest had nothing to acknowledge
+/// and every host-initiated vsock connection, `fcvm exec` included, hung for good
+/// (#2180). fcvm resumes a VM without a save when a snapshot create fails between its
+/// pause and its save.
+///
+/// The name avoids "nested" so the CI root lane's filter keeps the test: it boots one
+/// guest and starts nothing inside it.
+#[cfg(target_arch = "aarch64")]
+#[tokio::test]
+async fn test_exec_answers_after_a_pause_and_resume_with_no_snapshot() -> Result<()> {
+    // `fcvm exec` answers in milliseconds; a gated vsock device never answers.
+    const EXEC_HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(90);
+
+    let (vm_name, _, _, _) = common::unique_names("bare-resume");
+    let (mut child, fcvm_pid) = common::spawn_fcvm(&[
+        "podman",
+        "run",
+        "--name",
+        &vm_name,
+        "--network",
+        "bridged",
+        "--kernel-profile",
+        "nested",
+        "--privileged",
+        common::TEST_IMAGE,
+    ])
+    .await
+    .context("spawning fcvm podman run with the nested profile")?;
+    if let Err(e) = common::poll_health(&mut child, 180).await {
+        let _ = child.kill().await;
+        return Err(e.context("VM failed to become healthy"));
+    }
+
+    let checks = async {
+        let before = tokio::time::timeout(
+            EXEC_HANG_GUARD,
+            common::exec_in_vm(fcvm_pid, &["/usr/bin/echo", "before"]),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("fcvm exec did not answer within {EXEC_HANG_GUARD:?} before the pause")
+        })?
+        .context("fcvm exec before the pause")?;
+        anyhow::ensure!(
+            before.trim() == "before",
+            "exec before the pause printed {before:?}"
+        );
+
+        let client = common::firecracker_client_by_pid(fcvm_pid).await?;
+        client
+            .patch_vm_state(fcvm::firecracker::api::VmState {
+                state: "Paused".to_string(),
+            })
+            .await
+            .context("pausing the VM through the Firecracker API")?;
+        client
+            .patch_vm_state(fcvm::firecracker::api::VmState {
+                state: "Resumed".to_string(),
+            })
+            .await
+            .context("resuming the VM through the Firecracker API")?;
+
+        let after = tokio::time::timeout(
+            EXEC_HANG_GUARD,
+            common::exec_in_vm(fcvm_pid, &["/usr/bin/echo", "after"]),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "fcvm exec did not answer within {EXEC_HANG_GUARD:?} after a pause and a resume \
+                 with no snapshot between: the vsock device holds host-to-guest delivery for a \
+                 TRANSPORT_RESET acknowledgment the guest was never asked for (#2180)"
+            )
+        })?
+        .context("fcvm exec after the pause and resume")?;
+        anyhow::ensure!(
+            after.trim() == "after",
+            "exec after the resume printed {after:?}"
+        );
+        Ok(())
+    }
+    .await;
+    common::kill_process(fcvm_pid).await;
+    checks
+}
+
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn the_timer_interrupt_parsers_read_what_a_guest_prints() {

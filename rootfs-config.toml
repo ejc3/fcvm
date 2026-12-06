@@ -678,9 +678,13 @@ base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecra
 # guest started with --enable-nv2. Without it a guest kernel at EL2 keeps time on the EL2
 # physical timer and the physical counter while its vDSO reads the virtual counter (#2246,
 # .claude/CLAUDE.md "The value is 1, and 2 is a different feature").
+# The pin carries the fork's a34d51c9, as the default build does: a resume arms the vsock
+# device's wait for the guest's TRANSPORT_RESET acknowledgment only when a snapshot's save
+# published the event. Armed on every resume, a pause and resume with no save left every
+# host-initiated vsock connection waiting for good (#2180).
 firecracker_repo = "ejc3/firecracker"
 firecracker_branch = "fix/vsock-restore-tx-kick-nv2-gic-clear-restore"
-firecracker_commit = "790258178c9702f3eb7efe876f683a5f236103a1"
+firecracker_commit = "0f9feb269154f48689156f4bbe21a7b7508f01bc"
 firecracker_args = "--enable-nv2"
 
 # Boot args for nested KVM

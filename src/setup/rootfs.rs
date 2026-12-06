@@ -4123,8 +4123,8 @@ branch = "agent/nv2"
         "091b3d9c811b1dab9cabafdea0119e9388c3c474",
         // gpu.arm64.
         "dcc039b57484f3d80ff980e61654b6f856db54e5",
-        // nested.arm64: one commit on 8750b5219068, which carries the fix.
-        "790258178c9702f3eb7efe876f683a5f236103a1",
+        // nested.arm64: two commits on 8750b5219068, which carries the fix.
+        "0f9feb269154f48689156f4bbe21a7b7508f01bc",
     ];
 
     /// A pin that moves to a commit without that fix brings #2172 back, and only a test that
