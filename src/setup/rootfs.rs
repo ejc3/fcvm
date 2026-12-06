@@ -1767,6 +1767,14 @@ StandardOutput=journal+console
 StandardError=journal+console
 # Delegate cgroup control so podman can use pids/memory/cpu controllers
 Delegate=yes
+# The agent's death ends the agent only. The container runs in this unit's cgroup,
+# so the default (control-group) killed it and its conmon with the agent; the agent
+# systemd starts next takes the container over (#2158).
+KillMode=process
+# The agent runs in agent/ and starts podman in container/ beside it. podman takes
+# over the cgroup it starts in (a runtime/ child, controllers enabled), and systemd
+# cannot start a restarted agent in a cgroup that has controllers enabled.
+DelegateSubgroup=agent
 
 [Install]
 WantedBy=multi-user.target
@@ -1786,6 +1794,9 @@ RestartSec=1
 # Do NOT use journal+console — journald crashes after snapshot restore.
 # Delegate cgroup control so podman can use pids/memory/cpu controllers
 Delegate=yes
+# As in FC_AGENT_SERVICE: the container outlives the agent (#2158).
+KillMode=process
+DelegateSubgroup=agent
 StandardOutput=console
 StandardError=console
 

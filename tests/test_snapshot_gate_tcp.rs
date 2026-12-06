@@ -1093,20 +1093,12 @@ const GATE_CHAINS: &str =
 ///
 /// The create then fails and leaves no image. The new agent wrote into the `owed` mark
 /// that it started in a boundary, the resume reports that, and the host fails the create
-/// on the report: an agent that died before the pause is in the image, with the container
-/// systemd killed, and the host cannot tell that death from this one, after the pause.
+/// on the report: an agent that died before the pause is in the image, and the host cannot
+/// tell that death from this one, after the pause.
 ///
-/// What says the gate is open is read on the host, from two logs:
-///
-/// - the resume one-shot's own report, which the host logs when the one-shot succeeds;
-/// - the new agent fetching its boot plan after it started with the boundary owed. That
-///   fetch is a TCP connection out of the guest, which the gate's egress half refuses.
-///
-/// Nothing is asked of the guest after the restart, because it does not live: systemd
-/// killed the container with the agent, the new agent cannot start it again, and the VM
-/// powers off about a second after the plan arrives, as it does after any death of the
-/// agent with no snapshot in sight (#2158). An exec sent then is a race with the
-/// poweroff, which this test lost in 3 runs of 6 while it sent one.
+/// What says the gate is open is the resume one-shot's own report, which the host logs
+/// when the one-shot succeeds. The new agent then takes over the container the killed one
+/// launched (#2158), and the source is kept: its nginx answers.
 ///
 /// RED BEFORE THE FIX: the guest never reports its gate open (`snapshot create` fails
 /// after its one ask and the gate stays). Before the create failed on the report: it
@@ -1114,23 +1106,48 @@ const GATE_CHAINS: &str =
 #[tokio::test]
 async fn a_sources_gate_is_reopened_after_its_agent_dies_between_the_prepare_and_the_resume(
 ) -> Result<()> {
-    let (golden_name, _, snapshot_name, _) = common::unique_names("agentdies");
-    let (mut golden_child, golden_pid, golden_log) = common::spawn_fcvm_with_env_and_log_path(
-        &[
-            "podman",
-            "run",
-            "--name",
-            &golden_name,
-            "--network",
-            "routed",
-            "--health-check",
-            "http://localhost:80",
-            common::TEST_IMAGE,
-        ],
-        &[("FCVM_NO_SNAPSHOT", "1")],
-    )
-    .await
-    .context("spawning the source VM")?;
+    agent_dies_between_the_prepare_and_the_resume("agentdies", None).await
+}
+
+/// As above, for a source whose container has a FUSE volume (`--map`). Its volume was
+/// served by the agent that died, so the new agent cannot take the container over and the
+/// VM ends; it serves the host's resume first, and the create gets the guest's report that
+/// the gate is open, as it did before an agent could take a container over.
+///
+/// RED BEFORE THE FIX: the new agent refused the take-over and powered the VM off before
+/// it served the resume, and the guest never reported its gate open.
+#[tokio::test]
+async fn a_source_whose_container_cannot_be_taken_over_still_gets_its_resume() -> Result<()> {
+    let shared = tempfile::tempdir()?;
+    agent_dies_between_the_prepare_and_the_resume("agentdiesmap", Some(shared.path())).await
+}
+
+/// Kill the agent of a source between its create's prepare and resume. With `map`, the
+/// source's container has that directory as a FUSE volume and cannot be taken over.
+async fn agent_dies_between_the_prepare_and_the_resume(
+    prefix: &str,
+    map: Option<&std::path::Path>,
+) -> Result<()> {
+    let (golden_name, _, snapshot_name, _) = common::unique_names(prefix);
+    let mapping = map.map(|dir| format!("{}:/shared", dir.display()));
+    let mut args = vec![
+        "podman",
+        "run",
+        "--name",
+        &golden_name,
+        "--network",
+        "routed",
+        "--health-check",
+        "http://localhost:80",
+    ];
+    if let Some(mapping) = &mapping {
+        args.extend(["--map", mapping.as_str()]);
+    }
+    args.push(common::TEST_IMAGE);
+    let (mut golden_child, golden_pid, golden_log) =
+        common::spawn_fcvm_with_env_and_log_path(&args, &[("FCVM_NO_SNAPSHOT", "1")])
+            .await
+            .context("spawning the source VM")?;
     let scratch = tempfile::tempdir()?;
     let hold = scratch.path().join("reopen");
     let create_log = scratch.path().join("create.log");
@@ -1173,7 +1190,7 @@ async fn a_sources_gate_is_reopened_after_its_agent_dies_between_the_prepare_and
             "the source's gate is not closed between the prepare and the resume, so nothing \
              would be tested:\n{gated}"
         );
-        // The exec's own shell dies with the agent's cgroup, so its result says nothing.
+        // The exec's connection goes with the agent, so its result says nothing.
         let _ = common::exec_in_vm(
             golden_pid,
             &["kill -KILL $(systemctl show -p MainPID --value fc-agent)"],
@@ -1208,7 +1225,7 @@ async fn a_sources_gate_is_reopened_after_its_agent_dies_between_the_prepare_and
             );
         }
         // The resume was served by an agent that started behind the closed gate, and
-        // that agent then reached MMDS: a connection out of the guest.
+        // that agent then took over the container the killed one launched (#2158).
         const OWED: &str =
             "a snapshot's boundary is owed its resume and the agent that served it is gone";
         anyhow::ensure!(
@@ -1218,14 +1235,25 @@ async fn a_sources_gate_is_reopened_after_its_agent_dies_between_the_prepare_and
             "no agent started with the boundary owed, so the agent the test killed served the \
              resume itself and nothing was tested:\n{logged}"
         );
-        wait_for_log_after(
-            &golden_log,
-            golden_pid,
-            OWED,
-            "received container plan successfully",
-        )
-        .await
-        .context("the restarted agent never got its boot plan through the gate")?;
+        wait_for_log_after(&golden_log, golden_pid, OWED, "taking the container over")
+            .await
+            .context("the restarted agent never took the container over")?;
+        if map.is_some() {
+            // The container's volume went with the agent that died: the VM ends.
+            tokio::time::timeout(Duration::from_secs(60), golden_child.wait())
+                .await
+                .context("the source did not end within 60 s of its resume")??;
+            let golden = std::fs::read_to_string(&golden_log).unwrap_or_default();
+            anyhow::ensure!(
+                golden.contains("were served by the agent that died"),
+                "the source ended without the agent refusing its FUSE volume:\n{golden}"
+            );
+            return Ok(());
+        }
+        // The source is kept: its container still answers.
+        common::wait_for_nginx(golden_pid, Duration::from_secs(60))
+            .await
+            .context("the source's container does not answer after its agent's restart")?;
         Ok(())
     }
     .await;
@@ -1259,7 +1287,8 @@ async fn a_restoring_clone_refuses_a_prepare_and_stays_frozen_past_the_watchdogs
 ) -> Result<()> {
     // The request (`cgroup.freeze`) and what the kernel reports of it (`frozen` in
     // `cgroup.events`): a request alone would read 1 for a cgroup that never froze.
-    const FREEZE: &str = "cd /sys/fs/cgroup/system.slice/fc-agent.service/libpod-payload-*/ && \
+    const FREEZE: &str =
+        "cd /sys/fs/cgroup/system.slice/fc-agent.service/container/libpod-payload-*/ && \
                           cat cgroup.freeze && grep '^frozen ' cgroup.events";
     const FROZEN: &str = "1\nfrozen 1";
     const RUNNING: &str = "0\nfrozen 0";

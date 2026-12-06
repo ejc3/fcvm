@@ -9640,7 +9640,7 @@ echo "ingress_rules=$(echo "$rules" | grep -c FCVM_SNAPSHOT_IN)"
 echo "egress_rules=$(echo "$rules" | grep -c FCVM_SNAPSHOT_OUT)"
 test -e /run/fcvm/snapshot-network.json && echo manifest=present || echo manifest=absent
 frozen=0
-for f in /sys/fs/cgroup/system.slice/fc-agent.service/libpod-payload-*/cgroup.freeze; do
+for f in /sys/fs/cgroup/system.slice/fc-agent.service/container/libpod-payload-*/cgroup.freeze; do
   [ "$(cat "$f")" = 1 ] && frozen=1
 done
 echo "container_frozen=$frozen"
