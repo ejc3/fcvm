@@ -884,6 +884,14 @@ async fn take_over(
             // Served first, as a booting agent's container start waits for it, the create
             // gets its answer at once rather than asking a VM that is gone for 150 s.
             crate::snapshot_network::hold_the_container_start_through_a_boundary().await;
+            // The gate is open before the resume has finished, and its reply goes out
+            // after: the power-off below must not cut it off.
+            if !exec::wait_for_the_boundary_resumes(Duration::from_secs(60)).await {
+                eprintln!(
+                    "[fc-agent] WARNING: the boundary's resume did not finish within 60 s; \
+                     powering off without its reply"
+                );
+            }
         }
         anyhow::bail!(refusal);
     }
@@ -1745,6 +1753,37 @@ mod tests {
         );
     }
 
+    /// An agent restarted between a create's prepare and its resume, in a source whose
+    /// container it cannot take over, ends the VM. It serves the host's resume first, and
+    /// waits for the resume's reply to go out: the one-shot opens the gate before it
+    /// finishes, so the hold ends while the reply is still to come, and a power-off then
+    /// leaves the host asking a VM that is gone.
+    #[test]
+    fn a_refused_take_over_lets_an_owed_resume_finish_first() {
+        let source = include_str!("agent.rs");
+        let body = &source[..source
+            .find("\n#[cfg(test)]\nmod tests {")
+            .expect("agent.rs has no test module")];
+        let take_over = &body[body.find("async fn take_over(").unwrap()..];
+        let take_over = &take_over[..take_over.find("\n}\n").unwrap()];
+        let refused = take_over
+            .find("if let Some(refusal) = take_over_refusal(plan) {")
+            .expect("the take-over does not refuse what it cannot take over");
+        let held = take_over
+            .find("crate::snapshot_network::hold_the_container_start_through_a_boundary().await;")
+            .expect("the take-over does not wait for a boundary");
+        let waited = take_over
+            .find("exec::wait_for_the_boundary_resumes(")
+            .expect("a refused take-over does not wait for the resume's reply");
+        let bailed = take_over
+            .find("anyhow::bail!(refusal);")
+            .expect("the refusal is not where it was");
+        assert!(
+            refused < held && held < waited && waited < bailed,
+            "refused={refused} hold={held} wait={waited} bail={bailed}"
+        );
+    }
+
     /// fc-agent opens its exec server only after storage.conf names the overlay
     /// driver, storage setup has run, and the container user and podman command
     /// prefix exist.
@@ -1807,9 +1846,10 @@ mod tests {
         let take_over = &body[body.find("async fn take_over(").unwrap()..];
         let take_over = &take_over[..take_over.find("\n}\n").unwrap()];
         let held = take_over
-            .find("crate::snapshot_network::hold_the_container_start_through_a_boundary().await;")
+            .rfind("crate::snapshot_network::hold_the_container_start_through_a_boundary().await;")
             .expect("the take-over does not wait for a boundary");
-        assert!(held < take_over.find("exec::serve_everything();").unwrap());
+        let serve = take_over.find("exec::serve_everything();").unwrap();
+        assert!(held < serve, "hold={held} serve_everything={serve}");
         assert!(
             take_over
                 .find("container::restore_podman_cmd_prefix()")

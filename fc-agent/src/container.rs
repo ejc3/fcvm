@@ -3871,13 +3871,6 @@ mod tests {
         }
     }
 
-    /// fc-agent resets podman state only for a container user, inside
-    /// create_vm_user(). Root storage has nothing to reset on a fresh boot: no
-    /// podman process runs before storage.conf names the final driver, because
-    /// exec opens after storage setup; the btrfs loopback is freshly formatted;
-    /// and the rootfs images carry no podman database. A root reset that ran
-    /// while storage.conf still named overlay could leave a database recording
-    /// the overlay driver, which the btrfs pull then rejects.
     /// An agent can die between storing the launch record and telling the host that the
     /// container started, and the host's health monitor waits for that message. The agent
     /// that takes the container over sends it again, before it attaches (attach returns
@@ -3908,6 +3901,13 @@ mod tests {
         );
     }
 
+    /// fc-agent resets podman state only for a container user, inside
+    /// create_vm_user(). Root storage has nothing to reset on a fresh boot: no
+    /// podman process runs before storage.conf names the final driver, because
+    /// exec opens after storage setup; the btrfs loopback is freshly formatted;
+    /// and the rootfs images carry no podman database. A root reset that ran
+    /// while storage.conf still named overlay could leave a database recording
+    /// the overlay driver, which the btrfs pull then rejects.
     #[test]
     fn only_the_container_user_gets_a_podman_reset() {
         let source = include_str!("container.rs");
