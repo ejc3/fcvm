@@ -1712,10 +1712,15 @@ mod tests {
         // What is not taken over is refused before the guest is marked and exec opens: a
         // TTY and FUSE volumes were the dead agent's, and so was a restore under way.
         let marked = take_over.find("container::mark_taken_over(").unwrap();
-        for refusal in [
-            "!plan.tty,",
-            "plan.volumes.is_empty(),",
-            "!crate::snapshot_network::restore_is_under_way(),",
+        for (refusal, opens) in [
+            (
+                "if let Some(refusal) = take_over_refusal(plan) {",
+                "anyhow::bail!(refusal);",
+            ),
+            (
+                "!crate::snapshot_network::restore_is_under_way(),",
+                "anyhow::ensure!(",
+            ),
         ] {
             let at = take_over
                 .find(refusal)
@@ -1724,7 +1729,18 @@ mod tests {
                 at < marked,
                 "{refusal} is checked after the guest is marked"
             );
-            assert!(take_over[..at].trim_end().ends_with("anyhow::ensure!("));
+            let refuses = take_over
+                .find(opens)
+                .unwrap_or_else(|| panic!("{refusal} no longer ends the take-over"));
+            assert!(refuses < marked, "{opens} comes after the guest is marked");
+        }
+        let refusal = &body[body.find("fn take_over_refusal(").unwrap()..];
+        let refusal = &refusal[..refusal.find("\n}\n").unwrap()];
+        for refused in ["if plan.tty {", "if !plan.volumes.is_empty() {"] {
+            assert!(
+                refusal.contains(refused),
+                "take_over_refusal no longer refuses {refused}"
+            );
         }
     }
 

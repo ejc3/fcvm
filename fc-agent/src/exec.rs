@@ -571,16 +571,30 @@ mod exec_fuzz_tests;
 #[cfg(test)]
 mod tests {
 
-    /// The wait for the boundary's resumes returns once the last one has finished, and
-    /// not before.
+    use super::*;
+
+    /// The wait for the boundary's resumes does not end while one is counted, and ends as
+    /// soon as none is; a resume is counted from before its one-shot starts until its
+    /// session has written its result (`handle_connection`).
     #[tokio::test]
     async fn the_wait_for_the_boundary_resumes_lasts_while_one_runs() {
         let running = ResumeRunning::start();
-        assert!(!wait_for_the_boundary_resumes(Duration::from_millis(100)).await);
+        assert!(!wait_for_the_boundary_resumes(Duration::ZERO).await);
         drop(running);
-        assert!(wait_for_the_boundary_resumes(Duration::from_millis(100)).await);
+        assert!(wait_for_the_boundary_resumes(Duration::from_secs(120)).await);
+
+        let source = include_str!("exec.rs");
+        let handle = &source[source.find("async fn handle_connection(").unwrap()..];
+        let handle = &handle[..handle.find("\n}\n").unwrap()];
+        let counted = handle
+            .find("let _running = is_the_boundary_resume(&request).then(ResumeRunning::start);")
+            .expect("handle_connection does not count the boundary's resume");
+        let session = handle.find("crate::tty::run_session(").unwrap();
+        assert!(
+            counted < session && !handle[session..].contains("_running"),
+            "the resume is not counted for the whole of its session"
+        );
     }
-    use super::*;
 
     fn request(command: &[&str], in_container: bool) -> ExecRequest {
         ExecRequest {
