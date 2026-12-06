@@ -51,6 +51,29 @@ jobs:
                           continue
                       if r[:2] == ident:
                           return round((time.monotonic() - start) * 1000), sends, struct.unpack(">H", r[2:4])[0] & 0xF
+          def resolve_fresh(server, name, qtype, deadline_s):
+              ident, q = query(name, qtype)
+              start = time.monotonic(); socks = []
+              try:
+                  while True:
+                      now = time.monotonic()
+                      if now >= start + deadline_s:
+                          return None, len(socks), None
+                      if now >= start + len(socks) * 0.5:
+                          s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.setblocking(False)
+                          s.connect((server, 53)); s.send(q); socks.append(s)
+                      import select
+                      r, _, _ = select.select(socks, [], [], max(min(start + deadline_s, start + len(socks) * 0.5) - time.monotonic(), 0.001))
+                      for s in r:
+                          try:
+                              m = s.recv(4096)
+                          except OSError:
+                              continue
+                          if m[:2] == ident:
+                              return round((time.monotonic() - start) * 1000), len(socks), struct.unpack(">H", m[2:4])[0] & 0xF
+              finally:
+                  for s in socks:
+                      s.close()
           def a_of(name):
               return socket.gethostbyname(name)
           def pop(server):
@@ -73,12 +96,15 @@ jobs:
                   for k, a in ns.items():
                       row[k] = resolve(a, name, qtype, 2.0, rd=False)
                   for r in publics:
-                      row[r] = resolve(r, name, qtype, 10.0)
+                      row[r] = resolve(r, name, qtype, 2.0)
+                  for k, a in list(ns.items()) + [(r, r) for r in publics]:
+                      if row[k][0] is None:
+                          row[k + "/fresh"] = resolve_fresh(a, f"x{label}{suffix}.{ZONE}", qtype, 2.0)
                   slow = [r for r in publics if row[r][0] is None or row[r][0] > 2000]
                   if slow:
                       row["quad9_pop"] = pop("9.9.9.9")
                   print(json.dumps(row), flush=True)
-              time.sleep(0.2)
+              time.sleep(3)
           PY
           python3 -I "$RUNNER_TEMP/probe.py" | tee "$RUNNER_TEMP/probe.jsonl" | python3 -c '
           import json, sys
@@ -90,13 +116,14 @@ jobs:
           python3 - "$RUNNER_TEMP/probe.jsonl" <<'PY'
           import json, sys
           rows = [json.loads(l) for l in open(sys.argv[1])]
-          keys = [k for k in rows[0] if isinstance(rows[0][k], list)]
+          keys = sorted({k for r in rows for k in r if isinstance(r[k], list)})
           for k in keys:
-              ms = sorted(r[k][0] for r in rows if r[k][0] is not None)
-              lost = sum(1 for r in rows if r[k][0] is None)
+              have = [r for r in rows if k in r]
+              ms = sorted(r[k][0] for r in have if r[k][0] is not None) or [0]
+              lost = sum(1 for r in have if r[k][0] is None)
               over2 = sum(1 for m in ms if m > 2000)
-              multi = sum(1 for r in rows if r[k][1] > 1 and r[k][0] is not None)
-              print(json.dumps({"server": k, "n": len(rows), "no_answer": lost, "over_2s": over2, "needed_resend": multi,
+              multi = sum(1 for r in have if r[k][1] > 1 and r[k][0] is not None)
+              print(json.dumps({"server": k, "n": len(have), "no_answer": lost, "over_2s": over2, "needed_resend": multi,
                                 "p50": ms[len(ms)//2], "p99": ms[int(len(ms)*.99)], "max": ms[-1]}))
           PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
