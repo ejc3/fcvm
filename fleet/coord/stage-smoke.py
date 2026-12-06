@@ -33,7 +33,7 @@ import ipaddress
 import json
 import os
 import re
-import select
+import selectors
 import shutil
 import socket
 import ssl
@@ -448,51 +448,64 @@ class ResolveTimeout(TimeoutError):
     """A resolver that did not answer in time; `sends` is how many datagrams it was sent."""
 
 
-def resolve(resolver, name, qtype, timeout, recursive=True):
-    """One lookup at a resolver: (addresses, datagrams sent). The identical query (same id) is
-    resent every RETRANSMIT_EVERY seconds until the answer or timeout, as a stub resolver does,
-    because UDP does not promise delivery. Each send goes from a socket of its own, so from a
-    source port of its own, and a reply on any of them ends the lookup: a stub that picks a
-    random port per attempt (systemd-resolved, Chromium's resolver) does the same. On GitHub-
-    hosted runners a UDP flow can go silent as a whole, every retransmit and reply of it lost,
-    while a new flow to the same server is answered at once (ejc3/fcvm#2377: Cloudflare,
-    Google, Quad9 and the subzone's own nameservers alike), so retransmitting from one socket
-    only repeats the loss. An empty or NXDOMAIN answer still ends the lookup."""
-    ident, query = dns_query(name, qtype, recursive)
+def exchange(resolver, query, timeout):
+    """Send a DNS query to a resolver and return (its reply, datagrams sent). The identical
+    query (same id) is resent every RETRANSMIT_EVERY seconds until a reply or the timeout, as
+    a stub resolver does, because UDP does not promise delivery. Each send goes from a socket
+    of its own, so from a source port of its own, and a reply on any of them is taken: a stub
+    that picks a random port per attempt (systemd-resolved, Chromium's resolver) does the same.
+    On GitHub-hosted runners a UDP flow can go silent as a whole, every retransmit and reply of
+    it lost, while a new flow to the same server is answered at once (ejc3/fcvm#2377:
+    Cloudflare, Google, Quad9 and the subzone's own nameservers alike), so retransmitting from
+    one socket only repeats the loss. A send that fails raises its error at once; a timeout
+    raises ResolveTimeout, whose `sends` is the datagram count."""
+    ident = query[:2]
     start = time.monotonic()
     deadline = start + timeout
     family, ip, port = resolver_address(resolver)
     socks = []
-    try:
-        while True:
-            now = time.monotonic()
-            if now >= deadline:
-                lost = ResolveTimeout(
-                    f"resolver {resolver} did not answer a {'AAAA' if qtype == 28 else 'A'} query "
-                    f"within {timeout:g}s after {len(socks)} datagrams")
-                lost.sends = len(socks)
-                raise lost
-            if now >= start + len(socks) * RETRANSMIT_EVERY:
-                s = socket.socket(family, socket.SOCK_DGRAM)
-                socks.append(s)
-                s.setblocking(False)
-                s.connect((ip, port))
-                try:
+    with selectors.DefaultSelector() as waiting:
+        try:
+            while True:
+                now = time.monotonic()
+                if now >= deadline:
+                    lost = ResolveTimeout(
+                        f"resolver {resolver} did not answer a query within {timeout:g}s after {len(socks)} datagrams")
+                    lost.sends = len(socks)
+                    raise lost
+                if now >= start + len(socks) * RETRANSMIT_EVERY:
+                    s = socket.socket(family, socket.SOCK_DGRAM)
+                    socks.append(s)
+                    s.setblocking(False)
+                    s.connect((ip, port))
                     s.send(query)
-                except OSError:
-                    pass
-            wait = max(min(deadline, start + len(socks) * RETRANSMIT_EVERY) - time.monotonic(), 0.001)
-            ready, _, _ = select.select(socks, [], [], wait)
-            for s in ready:
-                try:
-                    reply = s.recv(4096)
-                except OSError:
-                    continue
-                if reply[:2] == ident:
-                    return addresses(reply, ident, query, qtype), len(socks)
-    finally:
-        for s in socks:
-            s.close()
+                    waiting.register(s, selectors.EVENT_READ)
+                wait = max(min(deadline, start + len(socks) * RETRANSMIT_EVERY) - time.monotonic(), 0.001)
+                for key, _ in waiting.select(wait):
+                    try:
+                        reply = key.fileobj.recv(4096)
+                    except OSError:
+                        # An ICMP refusal for this flow; the next send tries another.
+                        waiting.unregister(key.fileobj)
+                        continue
+                    if reply[:2] == ident:
+                        return reply, len(socks)
+        finally:
+            for s in socks:
+                s.close()
+
+
+def resolve(resolver, name, qtype, timeout, recursive=True):
+    """One lookup at a resolver (`exchange`): (addresses, datagrams sent). An empty or
+    NXDOMAIN answer still ends the lookup."""
+    ident, query = dns_query(name, qtype, recursive)
+    try:
+        reply, sends = exchange(resolver, query, timeout)
+    except ResolveTimeout as lost:
+        named = ResolveTimeout(str(lost).replace(" a query ", f" a {'AAAA' if qtype == 28 else 'A'} query ", 1))
+        named.sends = lost.sends
+        raise named from None
+    return addresses(reply, ident, query, qtype), sends
 
 
 def read_name(m, i):
@@ -519,6 +532,8 @@ def read_name(m, i):
 
 def ns_names(reply):
     """The NS targets in the answer section of a reply to an NS query."""
+    if len(reply) < 12 or not reply[2] & 0x80 or reply[2] & 0x02 or reply[3] & 0x0F:
+        raise ValueError("not an answer to the NS query")
     qd, an = struct.unpack(">HH", reply[4:8])
     i = 12
     for _ in range(qd):
@@ -537,43 +552,44 @@ def ns_names(reply):
 
 def zone_nameservers(host):
     """The IPv4 addresses of the nameservers of the zone that holds a launch name (its parent),
-    read through the public resolvers; empty when none says."""
-    zone = host.split(".", 1)[1]
+    read through the public resolvers; None when none says."""
+    zone = host.split(".", 1)[-1]
     for resolver in PUBLIC_RESOLVERS:
         try:
-            ident, query = dns_query(zone, 2)
-            family, ip, port = resolver_address(resolver)
-            with socket.socket(family, socket.SOCK_DGRAM) as s:
-                s.settimeout(2)
-                s.connect((ip, port))
-                s.send(query)
-                reply = s.recv(4096)
-            if reply[:2] != ident:
-                continue
+            _, query = dns_query(zone, 2)
+            reply, _ = exchange(resolver, query, RESOLVE_WITHIN)
             servers = []
             for name in ns_names(reply):
-                found, _ = resolve(resolver, name, 1, 2)
+                found, _ = resolve(resolver, name, 1, RESOLVE_WITHIN)
                 servers += [str(a) for a in found]
             if servers:
                 return sorted(set(servers))
-        except (OSError, ValueError, AssertionError):
+        except (OSError, ValueError, AssertionError, struct.error):
             continue
-    return []
+    return None
 
 
 def attribute_lookup(host, qtype):
-    """Where a public resolver's slow lookup of a fresh name was spent: whether each of the
-    zone's own nameservers, asked directly from this viewer, answers the name at once (its
-    time in ms, or None). Never the nameservers' addresses or the name."""
-    found = []
-    for server in zone_nameservers(host):
-        start = time.monotonic()
-        try:
-            got, _ = resolve(server, host, qtype, RESOLVE_WITHIN, recursive=False)
-            found.append(round((time.monotonic() - start) * 1000) if got else None)
-        except (OSError, ValueError, AssertionError):
-            found.append(None)
-    return found
+    """How fast each of the zone's own nameservers, asked directly over IPv4 from this viewer,
+    answers a fresh name with an address: ms (retransmits included, every RETRANSMIT_EVERY),
+    or None when it does not within RESOLVE_WITHIN. None for the whole list when the
+    nameservers cannot be found or the attribution itself fails: it only explains a failure
+    already decided, so it never replaces it. Never the nameservers' addresses or the name."""
+    try:
+        servers = zone_nameservers(host)
+        if servers is None:
+            return None
+        found = []
+        for server in servers:
+            start = time.monotonic()
+            try:
+                got, _ = resolve(server, host, qtype, RESOLVE_WITHIN, recursive=False)
+                found.append(round((time.monotonic() - start) * 1000) if got else None)
+            except (OSError, ValueError, AssertionError, struct.error):
+                found.append(None)
+        return found
+    except Exception:
+        return None
 
 
 def prove_resolves(tile):

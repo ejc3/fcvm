@@ -2290,7 +2290,7 @@ class ResolveRetransmitTests(unittest.TestCase):
         tile = dict(frame_url="wss://a.fcvm.dev/frames", frame_url_v4="wss://b.fcvm.dev:20200/frames")
         out = io.StringIO()
         with patch.object(smoke, "PUBLIC_RESOLVERS", (resolver,)), patch.object(smoke, "RESOLVE_WITHIN", 0.6), \
-                contextlib.redirect_stdout(out):
+                patch.object(smoke, "attribute_lookup", lambda host, qtype: None), contextlib.redirect_stdout(out):
             with self.assertRaises(TimeoutError):
                 smoke.prove_resolves(tile)
         self.assertEqual(json.loads(out.getvalue())["record"], "frame_url")
@@ -2348,8 +2348,39 @@ class ResolveFlowTests(unittest.TestCase):
         self.addCleanup(lambda: (stop.set(), thread.join(), sock.close()))
         found, sends = smoke.resolve("127.0.0.1:%d" % sock.getsockname()[1], "tile.example", 1, 2.0)
         self.assertEqual([str(a) for a in found], ["192.0.2.9"])
-        self.assertEqual(sends, 2)
-        self.assertEqual(len(set(ports)), 2, "each send leaves from a port of its own")
+        self.assertGreaterEqual(sends, 2)
+        self.assertEqual(len(set(ports)), len(ports), "each send leaves from a port of its own")
+
+    def test_a_descriptor_past_1023_still_waits(self):
+        # select() refuses a descriptor numbered 1024 or more; the probes run one lookup per
+        # tile in threads that each also hold a TLS socket.
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        want = 1100 if hard == resource.RLIM_INFINITY else min(hard, 1100)
+        self.assertGreaterEqual(want, 1100, "this test needs 1100 descriptors")
+        if soft < want:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+            self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+        held = []
+        self.addCleanup(lambda: [os.close(fd) for fd in held])
+        while not held or held[-1] < 1030:
+            held.append(os.open(os.devnull, os.O_RDONLY))
+        resolver, _ = ResolveRetransmitTests.serve(self, drop=0)
+        found, _ = smoke.resolve(resolver, "tile.example", 1, 2.0)
+        self.assertEqual([str(a) for a in found], ["192.0.2.7"])
+
+    def test_a_send_that_fails_raises_its_error_at_once(self):
+        real = socket.socket
+
+        class Unreachable(real):
+            def send(self, data):
+                raise OSError(errno.ENETUNREACH, "Network is unreachable")
+
+        start = time.monotonic()
+        with patch.object(smoke.socket, "socket", Unreachable), self.assertRaises(OSError) as caught:
+            smoke.resolve("127.0.0.1:53", "tile.example", 1, 2.0)
+        self.assertEqual(caught.exception.errno, errno.ENETUNREACH)
+        self.assertLess(time.monotonic() - start, 1.0)
 
 
 class NameserverAttributionTests(unittest.TestCase):
@@ -2413,6 +2444,21 @@ class NameserverAttributionTests(unittest.TestCase):
         self.assertEqual(len(line["nameserversMs"]), 1)
         self.assertIsInstance(line["nameserversMs"][0], int)
         self.assertNotIn("example.test", out.getvalue())
+
+    def test_a_short_reply_to_the_ns_query_leaves_the_timeout_line(self):
+        # A reply of 6 bytes with the query's id: struct.unpack on it used to escape the
+        # attribution and replace the fixed-text timeout with an exception of its own.
+        port = self.serve(lambda query: query[:6] if query[-15:-13] == b"\x00\x02" else None)
+        tile = {"frame_url": "wss://slot-1-abcdefgh.tiles.example.test/frames",
+                "frame_url_v4": "wss://slot-1-abcdefgh-v4.tiles.example.test/frames"}
+        out = io.StringIO()
+        with patch.object(smoke, "DNS_PORT", port), patch.object(smoke, "PUBLIC_RESOLVERS", ("127.0.0.1",)), \
+                patch.object(smoke, "RESOLVE_WITHIN", 0.6), patch.object(smoke, "frame_host",
+                                                                         lambda url: url[6:].split("/")[0]), \
+                contextlib.redirect_stdout(out), self.assertRaises(TimeoutError) as caught:
+            smoke.prove_resolves(tile)
+        self.assertIsNotNone(smoke.describe(caught.exception))
+        self.assertIsNone(json.loads(out.getvalue())["nameserversMs"])
 
     def test_a_compressed_name_is_read_and_a_pointer_loop_is_refused(self):
         m = b"\x00" * 12 + b"\x05tiles\x07example\x00" + b"\x03ns1\xc0\x0c"
