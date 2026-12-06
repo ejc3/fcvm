@@ -626,10 +626,9 @@ pub(crate) mod tests {
             std::fs::write(&kill, "").unwrap();
             read_until_killed(&kill);
             std::fs::write(&events, "populated 0\n").unwrap();
-            true
         });
         destroy(&dir, Duration::from_secs(5));
-        assert!(late.join().unwrap(), "cgroup.kill was written once only");
+        late.join().expect("cgroup.kill was written again");
     }
 
     #[test]

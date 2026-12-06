@@ -226,6 +226,9 @@ struct Records {
     limit: Option<u64>,
     /// Makes the file at `path` (a failure to is a test's).
     open: Opener,
+    /// Lines dropped since a rotation failed, for one warning per failure and one line when
+    /// a file is made again.
+    dropped: u64,
 }
 
 impl Records {
@@ -237,6 +240,7 @@ impl Records {
             written: 0,
             limit,
             open: Box::new(|path| std::fs::File::create(path)),
+            dropped: 0,
         })
     }
 
@@ -247,14 +251,26 @@ impl Records {
                 .limit
                 .is_some_and(|limit| self.written > 0 && self.written + size > limit)
         {
-            if let Err(e) = self.rotate() {
-                tracing::warn!(target: "renders", "rotating {}: {e}", self.path.display());
+            match self.rotate() {
+                Ok(()) if self.dropped > 0 => {
+                    tracing::warn!(target: "renders", "{} records again; {} lines were dropped", self.path.display(), self.dropped);
+                    self.dropped = 0;
+                }
+                Ok(()) => {}
+                // One warning for a failure that goes on (a full disk would otherwise log
+                // one for every line), and the count when it ends.
+                Err(e) if self.dropped == 0 => {
+                    tracing::warn!(target: "renders", "rotating {}: {e}", self.path.display());
+                }
+                Err(_) => {}
             }
         }
         if let Some(out) = self.out.as_mut() {
             if writeln!(out, "{line}").is_ok() {
                 self.written += size;
             }
+        } else {
+            self.dropped += 1;
         }
     }
 
@@ -3078,11 +3094,16 @@ mod tests {
             r.line("written after the failed rotation, to nowhere");
         }
         r.flush();
+        assert_eq!(
+            r.dropped, 50,
+            "every line the failed rotation left no file for"
+        );
         let renamed = std::fs::read_to_string(dir.path().join("renders.jsonl.1")).unwrap();
         assert_eq!(renamed, "first\n");
         // once a file can be made again, the next line's own rotation makes it
         r.open = Box::new(|path| std::fs::File::create(path));
         r.line("again");
+        assert_eq!(r.dropped, 0);
         r.flush();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "again\n");
     }
