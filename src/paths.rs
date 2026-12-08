@@ -278,9 +278,7 @@ pub fn runtime() -> crate::runtime_dir::RuntimeDir {
         std::path::Path::new(crate::runtime_dir::RUN),
         &host,
     );
-    // A followed place is fixed for the process only once it is held: the store's old place
-    // can otherwise be retired and removed before this process's first bind.
-    if located.settled() && crate::runtime_dir::hold_followed(&data_dir(), &located) {
+    if located.settled() {
         return RUNTIME_DIR.get_or_init(|| located).clone();
     }
     *RUNTIME_CANDIDATE
