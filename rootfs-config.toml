@@ -254,6 +254,20 @@ libc = "libc-2.36"
 sha256 = "814abae267fddad546677ec23731bb71dc73bf0a079a234c178411bc94d05d89"
 
 [[vmm_artifacts.files]]
+name = "firecracker-nested-7c1b7beacc76.bin"
+commit = "0f9feb269154f48689156f4bbe21a7b7508f01bc"
+arch = "aarch64"
+libc = "libc-2.39"
+sha256 = "ff0437a6bfdbb4c3da644ecfcf6d8f23ca68e9d779b93f6fc2e8fbd2d9280032"
+
+[[vmm_artifacts.files]]
+name = "firecracker-nested-a3f4e282d1b8.bin"
+commit = "0f9feb269154f48689156f4bbe21a7b7508f01bc"
+arch = "aarch64"
+libc = "libc-2.36"
+sha256 = "a85a2f7bb7ce8d289ce991ac3932a0b171fbc6ca3de8f52cfd54d30e7ad19a57"
+
+[[vmm_artifacts.files]]
 name = "firecracker-nested-a419eeec6fe9.bin"
 commit = "af888e7aec38fe4727fd75878aaed017a3113028"
 arch = "x86_64"
