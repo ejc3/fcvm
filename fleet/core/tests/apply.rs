@@ -2346,6 +2346,38 @@ fn a_renders_host_is_no_gpu_host_of_the_wall_or_the_wake() {
     assert!(s.fleet.renders.hosts.contains_key("r1"));
 }
 
+/// A name that was a GPU host of a waking fleet and then says hello as pages mode's host
+/// leaves the wake's record too: it renders no tile, so a record that kept it would stay open
+/// until the fleet sleeps. A reclaimed entry for the name goes as well.
+#[test]
+fn a_gpu_host_that_becomes_a_renders_host_leaves_the_wake_and_the_failure_list() {
+    let config = config_with(serde_json::json!({
+        "power_managed": true, "idle_scale_down_secs": 60, "ec2_max": 0
+    }));
+    let mut s = State::new(config, 0);
+    for e in events(serde_json::json!([
+        {"type": "viewer_joined", "at": 1000, "viewer": "v1", "client": "192.0.2.70"},
+        {"type": "visibility", "at": 1100, "viewer": "v1", "visible": false},
+        {"type": "tick", "at": 62000},
+        {"type": "visibility", "at": 100000, "viewer": "v1", "visible": true},
+        {"type": "tick", "at": 100500},
+    ])) {
+        s = apply(s, &e);
+    }
+    assert_eq!(s.fleet.power.state, "waking");
+    s = apply(s, &hello(111000, "r1", 1));
+    assert!(s.fleet.power.hosts.contains_key("r1"));
+    s.fleet.reclaimed.insert("r1".into(), (111500, None));
+    s = apply(s, &renders_hello(112000, "r1"));
+    assert!(
+        !s.fleet.power.hosts.contains_key("r1"),
+        "{:?}",
+        s.fleet.power.hosts
+    );
+    assert!(!s.fleet.reclaimed.contains_key("r1"));
+    assert!(s.fleet.hosts.is_empty());
+}
+
 /// Pages mode's host's frame socket is named like a host's aggregator: `renders-<host>`
 /// gets the coordinator's names for the addresses its hello gave, and a page is given those
 /// names; names minted for other addresses are not taken. Without the subzone the page gets

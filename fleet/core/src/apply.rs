@@ -1944,6 +1944,10 @@ fn leave_wall(state: &mut State, host: &str, at: u64) {
     let cfg = state.config.potato.clone();
     state.fleet.potato.agent_hello(host, 0, 0, false, at, &cfg);
     let f = &mut state.fleet;
+    // The wake's record would otherwise wait for a host that renders no tile, and the
+    // failure list would name it.
+    f.power.hosts.remove(host);
+    f.reclaimed.remove(host);
     if f.hosts.remove(host).is_none() {
         return;
     }
