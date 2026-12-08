@@ -57,18 +57,29 @@ class ScriptTest(unittest.TestCase):
                      f'echo run >> {calls}',
             )
             out = pathlib.Path(root) / "out"
+            absent = str(pathlib.Path(root) / "no-btf")
             first = self.run_script("attribution.sh", [out, "noop"], bin_dir, C="1", N="1", ALIVE="0",
-                                    FAKE_BT="fail")
+                                    FAKE_BT="fail", FCVM_BTF_PATH=absent)
             self.assertNotEqual(first.returncode, 0, first.stdout)
             self.assertFalse(list(out.glob("*.done")), "a failed tracer must not complete the cell")
-            second = self.run_script("attribution.sh", [out, "noop"], bin_dir, C="1", N="1", ALIVE="0")
+            second = self.run_script("attribution.sh", [out, "noop"], bin_dir, C="1", N="1", ALIVE="0", FCVM_BTF_PATH=absent)
             self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
             self.assertEqual(len(list(out.glob("*.done"))), 1)
             runs = calls.read_text().count("run") if calls.exists() else 0
-            third = self.run_script("attribution.sh", [out, "noop"], bin_dir, C="1", N="1", ALIVE="0")
+            third = self.run_script("attribution.sh", [out, "noop"], bin_dir, C="1", N="1", ALIVE="0", FCVM_BTF_PATH=absent)
             self.assertEqual(third.returncode, 0)
             self.assertEqual(calls.read_text().count("run") if calls.exists() else 0, runs,
                              "a done cell is skipped")
+            # The marker names the tracer; a cell traced without BTF is traced again with it.
+            kprobe = "kernel-kprobe.bt"
+            self.assertEqual(next(out.glob("*.done")).read_text().strip(), kprobe)
+            btf = pathlib.Path(root) / "vmlinux"
+            btf.write_text("")
+            fourth = self.run_script("attribution.sh", [out, "noop"], bin_dir, C="1", N="1", ALIVE="0",
+                                     FCVM_BTF_PATH=str(btf))
+            self.assertEqual(fourth.returncode, 0, fourth.stdout + fourth.stderr)
+            self.assertEqual(calls.read_text().count("run"), runs + 1, "a cell of the other tracer is run again")
+            self.assertEqual(next(out.glob("*.done")).read_text().strip(), "kernel.bt")
 
     def test_tap_bt_answers_the_control_channel_and_stops_on_sigint(self):
         import signal
@@ -346,7 +357,7 @@ class MatrixTest(unittest.TestCase):
         self.assertIn("rtnl_hold_us_total", names)
         bt = "\n".join(l for l in (HERE / "kernel-kprobe.bt").read_text().splitlines() if not l.lstrip().startswith("//"))
         for name in sorted(names):
-            self.assertRegex(bt, rf"@{name}(\[.*\])?\s*=", f"kernel-kprobe.bt does not assign @{name}")
+            self.assertRegex(bt, rf"(?m)(?:^|[{{;])\s*@{name}(?:\[[^;]*?\])?\s*=(?!=)", f"kernel-kprobe.bt does not assign @{name}")
         self.assertIn("@rtnl_oncpu", bt)
 
     def test_the_kprobe_tracer_drops_a_request_whose_return_was_dropped(self):
@@ -354,8 +365,11 @@ class MatrixTest(unittest.TestCase):
         # counted as taking rtnl_mutex after a dropped return, and requests and acquisitions would
         # balance again. A lock entry on another mutex must discard the pending request.
         bt = (HERE / "kernel-kprobe.bt").read_text()
-        self.assertIn("else if (@rtnl_req[tid]) {\n    delete(@rtnl_req[tid]);", bt)
-        self.assertIn("else { delete(@rtnl_try[tid]); }", bt)
+        def body(head):
+            start = bt.index(head)
+            return bt[bt.index("{", start):bt.index("\n}\n", start)]
+        self.assertRegex(body("kprobe:mutex_lock, kprobe:mutex_lock_killable"), r"else if \(@rtnl_req\[tid\]\) \{\s*delete\(@rtnl_req\[tid\]\)")
+        self.assertRegex(body("kprobe:mutex_trylock {"), r"else if \(@rtnl_try\[tid\]\) \{\s*delete\(@rtnl_try\[tid\]\)")
 
     def test_the_tracer_outlives_the_namespace_cleanup(self):
         # The kernel destroys a cell's namespaces after the driver has exited. A tracer stopped

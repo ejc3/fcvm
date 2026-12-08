@@ -30,6 +30,7 @@ tracepoint:workqueue:workqueue_execute_end { delete(@wq_fn[tid]); }
 // The request then stays without an acquisition, which rtnl.py refuses.
 kprobe:mutex_lock, kprobe:mutex_lock_killable, kprobe:mutex_lock_interruptible {
   if (arg0 == kaddr("rtnl_mutex")) {
+    if (@rtnl_req[tid]) { @rtnl_returns_dropped = count(); }
     @rtnl_req[tid] = nsecs; @rtnl_requests = count();
   } else if (@rtnl_req[tid]) {
     delete(@rtnl_req[tid]); @rtnl_returns_dropped = count();
@@ -52,7 +53,7 @@ kretprobe:mutex_lock_killable, kretprobe:mutex_lock_interruptible /@rtnl_req[tid
   delete(@rtnl_req[tid]);
 }
 kprobe:mutex_trylock {
-  if (arg0 == kaddr("rtnl_mutex")) { @rtnl_try[tid] = 1; } else { delete(@rtnl_try[tid]); }
+  if (arg0 == kaddr("rtnl_mutex")) { @rtnl_try[tid] = 1; } else if (@rtnl_try[tid]) { delete(@rtnl_try[tid]); }
 }
 kretprobe:mutex_trylock /@rtnl_try[tid]/ {
   if (retval == 1) { @rtnl_held[tid] = nsecs; }
