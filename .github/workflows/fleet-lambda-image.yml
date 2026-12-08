@@ -33,8 +33,11 @@ on:
       - 'fleet/ami/host/bind-vfio.sh'
       - 'fleet/ami/host/warm-phone.sh'
       - 'fleet/windows/fcvm-agent.ps1'
-      - 'fc-agent/src/gpu.rs'
-      - 'fc-agent/src/types.rs'
+      # The trees the package's sources include files from by path (include!, include_str!): the
+      # guest agent's sources and the tests' shared helpers. Whole directories, so a new include
+      # into one of them needs no edit here.
+      - 'fc-agent/**'
+      - 'tests/common/**'
       - 'fc-mock/src/main.rs'
       - 'fuse-pipe/**'
       - 'exec-proto/**'
@@ -69,8 +72,8 @@ on:
       - 'fleet/ami/host/bind-vfio.sh'
       - 'fleet/ami/host/warm-phone.sh'
       - 'fleet/windows/fcvm-agent.ps1'
-      - 'fc-agent/src/gpu.rs'
-      - 'fc-agent/src/types.rs'
+      - 'fc-agent/**'
+      - 'tests/common/**'
       - 'fc-mock/src/main.rs'
       - 'fuse-pipe/**'
       - 'exec-proto/**'

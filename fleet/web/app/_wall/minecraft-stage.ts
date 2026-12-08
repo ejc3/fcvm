@@ -21,7 +21,7 @@ import {
   pixelScale,
   sceneOf,
   scenePlayer,
-  shotOf,
+  stillShotOf,
   shotCue,
   type ShotCue,
   skyOf,
@@ -294,7 +294,8 @@ export class McStage {
     // The changed column this cut features is chosen when the cut begins and kept for it.
     const cue = still ? null : shotCue(this.cues.get(t.id) ?? null, { seed, timeMs: now, last: s.lastChange });
     if (cue !== null) this.cues.set(t.id, cue);
-    const shot = shotOf({ scene, players, seed, timeMs: now, still, mine: t.mine === true, cue: cue?.site ?? null });
+    // A tile that stands still keeps its view while its world changes (stillShotOf).
+    const shot = stillShotOf(this.shots.get(t.id) ?? null, { scene, players, seed, timeMs: now, still, mine: t.mine === true, cue: cue?.site ?? null });
     const sky = skyOf(s.dayTime);
     const figures: number[] = [];
     for (const p of players) figureBoxes(figures, p, botColor(p, s.botNames), shot.figScale, { glow: sky.night, beacon: shot.figScale >= 1.25 });

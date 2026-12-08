@@ -346,26 +346,40 @@ pub fn clamp_color(c: [f64; 3]) -> [f64; 3] {
     }
 }
 
-/// Normalise viewer text: collapse whitespace, trim; refuse control characters, empty text
-/// and text longer than [`MAX_WORD_CHARS`].
+/// A viewer's word as it is kept: trimmed, each run of whitespace one space, 1 to
+/// [`MAX_WORD_CHARS`] characters, under the rule of [`crate::text`].
 pub fn normalise_word(text: &str) -> Result<String, String> {
-    if text.chars().any(|c| c.is_control()) {
-        return Err("text holds control characters".into());
-    }
-    let t = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let n = t.chars().count();
-    if n == 0 {
-        return Err("text is empty".into());
-    }
-    if n > MAX_WORD_CHARS {
-        return Err(format!(
-            "text is {n} characters; the limit is {MAX_WORD_CHARS}"
-        ));
-    }
-    Ok(t)
+    crate::text::normalise(text, MAX_WORD_CHARS)
 }
 
 impl Intent {
+    /// The keys an intent of this name reads from its args, or `None` for a name that is
+    /// not an intent. The recent-actions list shows only these, and only for a committed
+    /// intent.
+    pub fn arg_keys(name: &str) -> Option<&'static [&'static str]> {
+        Some(match name {
+            "restart_now" | "wake" | "claim_gpu" | "potato_faster" | "potato_restart"
+            | "renders_clear" => &[],
+            "relaunch" => &["tile"],
+            "nudge" => &["target"],
+            "word" => &["text", "text_style"],
+            "light" => &["pos", "color"],
+            "resume_claim" => &["token"],
+            "release_gpu" | "release_phone" | "release_windows" | "release_minecraft" => &["claim"],
+            "claim_camera" => &["drag"],
+            "claim_autopilot" => &["on"],
+            "claim_phone" => &["phone"],
+            "renders_overlay" => &["text"],
+            "renders_transform" => &["name"],
+            "phones_zoom" => &["out"],
+            "phone_action" => &["action", "claim", "x", "y"],
+            "windows_reset" | "minecraft_reset" => &["slot", "all"],
+            "claim_windows" | "claim_minecraft" | "minecraft_fork" => &["slot"],
+            "windows_action" => &["action", "claim"],
+            _ => return None,
+        })
+    }
+
     pub fn parse(name: &str, args: &serde_json::Value) -> Result<Intent, String> {
         match name {
             "relaunch" => {

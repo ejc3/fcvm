@@ -1246,14 +1246,12 @@
         "viewer": "v1"
       },
       {
-        "args": {
-          "slot": "mc-3"
-        },
+        "args": {},
         "at": 3500,
         "id": "r2",
         "name": "minecraft_reset",
         "outcome": "refused",
-        "summary": "one reset per 2 s per client",
+        "summary": "minecraft_reset refused",
         "viewer": "v1"
       },
       {
@@ -1262,78 +1260,61 @@
         "id": "r3",
         "name": "minecraft_reset",
         "outcome": "refused",
-        "summary": "args must name a slot or say all",
+        "summary": "minecraft_reset refused",
         "viewer": "v2"
       },
       {
-        "args": {
-          "slot": "mc-9"
-        },
+        "args": {},
         "at": 3700,
         "id": "r4",
         "name": "minecraft_reset",
         "outcome": "refused",
-        "summary": "no server \"mc-9\"",
+        "summary": "minecraft_reset refused",
         "viewer": "v2"
       },
       {
-        "args": {
-          "all": true,
-          "slot": "mc-3"
-        },
+        "args": {},
         "at": 3800,
         "id": "r4b",
         "name": "minecraft_reset",
         "outcome": "refused",
-        "summary": "args must name a slot or say all",
+        "summary": "minecraft_reset refused",
         "viewer": "v2"
       },
       {
-        "args": {
-          "keys": [
-            "forward"
-          ],
-          "slot": "mc-3"
-        },
+        "args": {},
         "at": 3850,
         "id": "r4c",
         "name": "minecraft_reset",
         "outcome": "refused",
-        "summary": "args.keys is not accepted",
+        "summary": "minecraft_reset refused",
         "viewer": "v2"
       },
       {
-        "args": {
-          "all": "yes"
-        },
+        "args": {},
         "at": 3900,
         "id": "r4d",
         "name": "minecraft_reset",
         "outcome": "refused",
-        "summary": "args.all must be true or false",
+        "summary": "minecraft_reset refused",
         "viewer": "v2"
       },
       {
-        "args": {
-          "slot": 2
-        },
+        "args": {},
         "at": 3950,
         "id": "r4e",
         "name": "minecraft_reset",
         "outcome": "refused",
-        "summary": "args.slot must be a server id",
+        "summary": "minecraft_reset refused",
         "viewer": "v2"
       },
       {
-        "args": {
-          "into": "mc-3",
-          "slot": "mc-1"
-        },
+        "args": {},
         "at": 6500,
         "id": "f0",
         "name": "minecraft_fork",
         "outcome": "refused",
-        "summary": "args.into is not accepted",
+        "summary": "minecraft_fork refused",
         "viewer": "v2"
       },
       {
@@ -1342,7 +1323,7 @@
         "id": "f0b",
         "name": "minecraft_fork",
         "outcome": "refused",
-        "summary": "args.slot must be a server id",
+        "summary": "minecraft_fork refused",
         "viewer": "v2"
       },
       {
@@ -1357,47 +1338,39 @@
         "viewer": "v2"
       },
       {
-        "args": {
-          "slot": "mc-3"
-        },
+        "args": {},
         "at": 8000,
         "id": "f2",
         "name": "minecraft_fork",
         "outcome": "refused",
-        "summary": "one fork per 10 s per client",
+        "summary": "minecraft_fork refused",
         "viewer": "v2"
       },
       {
-        "args": {
-          "slot": "mc-2"
-        },
+        "args": {},
         "at": 8000,
         "id": "f3",
         "name": "minecraft_fork",
         "outcome": "refused",
-        "summary": "mc-2 is not running",
+        "summary": "minecraft_fork refused",
         "viewer": "v1"
       },
       {
-        "args": {
-          "slot": "mc-9"
-        },
+        "args": {},
         "at": 8100,
         "id": "f4",
         "name": "minecraft_fork",
         "outcome": "refused",
-        "summary": "no server \"mc-9\"",
+        "summary": "minecraft_fork refused",
         "viewer": "v3"
       },
       {
-        "args": {
-          "slot": "mc-4"
-        },
+        "args": {},
         "at": 10500,
         "id": "f5",
         "name": "minecraft_fork",
         "outcome": "refused",
-        "summary": "no server on mc-4's host can take a copy",
+        "summary": "minecraft_fork refused",
         "viewer": "v3"
       },
       {
@@ -1434,15 +1407,12 @@
         "viewer": "v1"
       },
       {
-        "args": {
-          "slot": "mc-3",
-          "viewer": "v3"
-        },
+        "args": {},
         "at": 13050,
         "id": "c1b",
         "name": "claim_minecraft",
         "outcome": "refused",
-        "summary": "args.viewer is not accepted",
+        "summary": "claim_minecraft refused",
         "viewer": "v3"
       },
       {
@@ -1451,18 +1421,16 @@
         "id": "c2",
         "name": "claim_minecraft",
         "outcome": "refused",
-        "summary": "one server per client at a time",
+        "summary": "claim_minecraft refused",
         "viewer": "v1"
       },
       {
-        "args": {
-          "slot": "mc-2"
-        },
+        "args": {},
         "at": 13200,
         "id": "r6",
         "name": "minecraft_reset",
         "outcome": "refused",
-        "summary": "mc-2 is lent to a viewer",
+        "summary": "minecraft_reset refused",
         "viewer": "v2"
       },
       {
@@ -1477,25 +1445,21 @@
         "viewer": "v2"
       },
       {
-        "args": {
-          "slot": "mc-3"
-        },
+        "args": {},
         "at": 17100,
         "id": "c3",
         "name": "claim_minecraft",
         "outcome": "refused",
-        "summary": "mc-3 is not running",
+        "summary": "claim_minecraft refused",
         "viewer": "v2"
       },
       {
-        "args": {
-          "slot": "mc-2"
-        },
+        "args": {},
         "at": 17200,
         "id": "c3b",
         "name": "claim_minecraft",
         "outcome": "refused",
-        "summary": "mc-2 is lent to another viewer",
+        "summary": "claim_minecraft refused",
         "viewer": "v2"
       },
       {
@@ -1513,7 +1477,7 @@
         "id": "c5",
         "name": "claim_minecraft",
         "outcome": "refused",
-        "summary": "2 of 2 servers are already lent; the next comes back in 26 s",
+        "summary": "claim_minecraft refused",
         "viewer": "v3"
       },
       {
@@ -1528,37 +1492,30 @@
         "viewer": "v3"
       },
       {
-        "args": {
-          "all": true
-        },
+        "args": {},
         "at": 20000,
         "id": "r8",
         "name": "minecraft_reset",
         "outcome": "refused",
-        "summary": "one reset all per 10 s per client",
+        "summary": "minecraft_reset refused",
         "viewer": "v3"
       },
       {
-        "args": {
-          "claim": "minecraft-claim-1"
-        },
+        "args": {},
         "at": 20100,
         "id": "x0",
         "name": "release_minecraft",
         "outcome": "refused",
-        "summary": "\"minecraft-claim-1\" is not this viewer's server",
+        "summary": "release_minecraft refused",
         "viewer": "v2"
       },
       {
-        "args": {
-          "claim": "minecraft-claim-2",
-          "now": true
-        },
+        "args": {},
         "at": 20200,
         "id": "x0b",
         "name": "release_minecraft",
         "outcome": "refused",
-        "summary": "args.now is not accepted",
+        "summary": "release_minecraft refused",
         "viewer": "v2"
       },
       {
@@ -1567,7 +1524,7 @@
         "id": "c6",
         "name": "claim_minecraft",
         "outcome": "refused",
-        "summary": "your last server was returned 1 s ago; borrow again in 59 s",
+        "summary": "claim_minecraft refused",
         "viewer": "v1"
       },
       {
@@ -1585,7 +1542,7 @@
         "id": "x2",
         "name": "release_minecraft",
         "outcome": "refused",
-        "summary": "this viewer holds no server",
+        "summary": "release_minecraft refused",
         "viewer": "v2"
       },
       {
@@ -1600,25 +1557,21 @@
         "viewer": "v3"
       },
       {
-        "args": {
-          "slot": "mc-4"
-        },
+        "args": {},
         "at": 47200,
         "id": "c8",
         "name": "claim_minecraft",
         "outcome": "refused",
-        "summary": "mc-4 is leaving the fleet",
+        "summary": "claim_minecraft refused",
         "viewer": "v4"
       },
       {
-        "args": {
-          "slot": "mc-4"
-        },
+        "args": {},
         "at": 47300,
         "id": "r9",
         "name": "minecraft_reset",
         "outcome": "refused",
-        "summary": "mc-4 is on a draining host",
+        "summary": "minecraft_reset refused",
         "viewer": "v4"
       }
     ],

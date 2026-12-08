@@ -568,6 +568,49 @@ mod tests {
         assert_eq!(server.config.write_batch_size, 64);
     }
 
+    /// The workspace's shared hang guard for a test's waits, kept under the test runner's
+    /// own kill (tests/common/hang_guard.rs, included by source).
+    #[allow(dead_code)]
+    mod hang_guard {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../tests/common/hang_guard.rs"
+        ));
+    }
+
+    /// A guest whose connect gave up answers the late response with a reset, and the VMM
+    /// closes the host side of that connection: the server has a client that connected
+    /// and never sent a request. Its handler ends, with both of its tasks, and that is not
+    /// an error, so nothing of the orphaned connection is left when the guest connects
+    /// again.
+    #[tokio::test]
+    async fn a_client_that_connected_and_went_away_ends_its_handler() {
+        let guard = hang_guard::HangGuard::start();
+        let (server, client) = tokio::net::UnixStream::pair().unwrap();
+        let handler = tokio::spawn(handle_client_pipelined(
+            Arc::new(EchoHandler),
+            server,
+            ServerConfig::default(),
+            0,
+        ));
+        drop(client);
+
+        let ended = tokio::time::timeout(guard.left(), handler)
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "the handler of a client that went away was still running at the end of \
+                     the test's hang guard ({:?})",
+                    hang_guard::BUDGET
+                )
+            })
+            .expect("the handler task");
+        assert!(
+            ended.is_ok(),
+            "a client that went away before any request is an error: {ended:?}"
+        );
+    }
+
     #[tokio::test]
     async fn test_request_reader_exits_on_oversized_frame() {
         let (server, mut client) = tokio::net::UnixStream::pair().unwrap();

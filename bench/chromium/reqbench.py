@@ -4464,7 +4464,11 @@ def run_cdp_request(args, rep: int, fast: bool, probe=None, op: str = "screensho
 
     # A viewport that does not parse is the caller's error and costs no clone:
     # it is refused here, before anything is spawned.
-    cdpdrive.parse_viewport(getattr(args, "viewport", ""))
+    viewport = cdpdrive.parse_viewport(getattr(args, "viewport", ""))
+    if viewport and getattr(args, "engine", "chromium") == "webkit":
+        # The WebDriver driver sets no viewport: a size asked of it would be dropped
+        # and the render recorded as if it had one.
+        raise ValueError("--viewport is not supported with --engine webkit (wddrive sets none)")
 
     if op == "html":
         arm_name = "html-fast" if fast else "html"

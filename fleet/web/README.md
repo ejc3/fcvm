@@ -87,6 +87,7 @@ pnpm build && pnpm exec playwright test -c playwright.phones.config.ts   # phone
 pnpm build && pnpm exec playwright test -c playwright.windows.config.ts  # windows mode only, against a mock with four sandboxes, on a desktop and a phone screen
 pnpm build && pnpm exec playwright test -c playwright.minecraft.config.ts  # minecraft mode only, against a mock with four servers, on a desktop and a phone screen
 pnpm build && pnpm exec playwright test -c playwright.potato.config.ts   # potato mode only, against a mock host with eight players
+pnpm build && pnpm exec playwright test -c playwright.topbar.config.ts   # every mode's top bar on 390, 360, 1280 and 1728 px screens: each control inside the viewport, 44 px tall on touch
 FLEET_SCREENSHOT_DIR=$PWD/docs/screenshots pnpm test:e2e   # also rewrites the pictures
 pnpm build && pnpm measure [16 50 100]       # decode and draw cost
 ```
@@ -237,7 +238,7 @@ awake and every region of the live image has a frame, the recording fades out ov
 so nothing blank is ever shown. The wake, as measured, appears once under the counter:
 "Last wake: 128 GPUs from zero in 2:07". The page reads the media from `FLEET_MEDIA_URL`
 (default `/media` on its own origin, Workers static assets: a 720p reel stays well under
-the 25 MiB per-file limit); the mock serves a generated 4 s test clip.
+the 25 MiB per-file limit); the mock serves a generated 4 s test clip. The real reel is in `public/media` (a 26 s, 1280x720 recording of the staging wall's image alone, with none of the page's own overlays in it, since the page draws those over the reel: `wall-reel.mp4`, `wall-reel.webm`, `wall-reel.vtt`, `wall-reel.json`). `node scripts/record-reel.ts` redoes the recording by hand from the live staging wall (it hides the selectors listed in `scripts/reel-overlays.ts`, which `core/test/reel-overlays.test.ts` pins against the components in `app/_wall`, so a new overlay has to be added there). `scripts/media-check.ts <origin>` requests every file the page asks for there and requires 200 with the right content type; it runs against the built Worker in `worker-smoke.sh`, against staging after each deploy, and against the prod page in the prod smoke.
 
 **Each side as wide as its GPUs, and re-tiling without a hitch.** The coordinator gives
 every tile its rectangle, and the sides are as wide as the GPUs each has live (fcvm 100

@@ -25,6 +25,7 @@ pub const HOST_POINTS: &[&str] = &[
     "restore.pre_resume",
     "restore.unlocked",
     "snapshot.create.locked",
+    "snapshot.disk_only.frozen",
     "snapshot.export.pre_rename",
     "snapshot.import.externals_staged",
     "snapshot.import.pre_publish",

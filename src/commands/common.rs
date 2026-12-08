@@ -97,6 +97,35 @@ pub const VSOCK_BOOTPLAN_PORT: u32 = 4995;
 /// Must match `fc-agent::vsock::RESTORE_COMPLETE_PORT`.
 pub const VSOCK_RESTORE_COMPLETE_PORT: u32 = 4994;
 
+/// Vsock port the guest agent listens on for the host's nudge after a Cloud Hypervisor
+/// restore. Its vsock device raises no transport reset, so a connection to this port is
+/// the event that tells the agent to read its restore document (#2191). Must match
+/// `fc-agent::vsock::RESTORE_NUDGE_PORT`.
+pub const VSOCK_RESTORE_NUDGE_PORT: u32 = 4993;
+
+/// Connect to the restored guest's nudge port through the VMM's vsock socket and close
+/// again. The guest listener is a kernel socket that the snapshot carries, so the connect
+/// is answered as soon as the guest runs. An error is not fatal: the agent polls as a
+/// backstop, and a restore the nudge did not reach is acknowledged late, not wrongly.
+pub(crate) fn nudge_restored_guest(vsock_socket: &Path) -> Result<()> {
+    use std::io::{Read, Write};
+    let mut stream = std::os::unix::net::UnixStream::connect(vsock_socket)
+        .with_context(|| format!("connecting to {}", vsock_socket.display()))?;
+    let timeout = Some(std::time::Duration::from_secs(1));
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)?;
+    stream.write_all(format!("CONNECT {VSOCK_RESTORE_NUDGE_PORT}\n").as_bytes())?;
+    let mut answer = [0u8; 32];
+    let n = stream.read(&mut answer)?;
+    let answer = String::from_utf8_lossy(&answer[..n]);
+    anyhow::ensure!(
+        answer.starts_with("OK "),
+        "the guest refused the restore nudge: {}",
+        answer.trim()
+    );
+    Ok(())
+}
+
 /// Minimum required Firecracker version. 1.14.0 is the first whose balloon has
 /// free page reporting: its `PUT /balloon` takes the switch, and its
 /// `GET /vm/config` reply says whether a device has it, which every snapshot and
@@ -2774,6 +2803,13 @@ async fn cleanup_vm_inner(
         "reclaiming the VM's recorded resources",
         crate::reclaim::complete(&vm_id).await,
     );
+    // A snapshot generation deleted while this VM's VMM mapped its memory file is queued for
+    // the btrfs cleaner only now that the VMM has exited: ask for it to be dropped now rather
+    // than with every generation deleted in the next 30 s (#2266). Nothing queued, nothing
+    // asked.
+    if let Some(store) = data_dir.parent() {
+        crate::storage::cleaner::drop_deleted_subvolumes_async(store).await;
+    }
     let disk_us = disk_start.elapsed().as_micros();
 
     info!(
@@ -4348,6 +4384,10 @@ async fn prepare_clone_substrate(
                 .parent()
                 .context("the snapshot's source disk has no parent directory")?;
             let mut copied = 0usize;
+            // A reflink of an extra disk has no cheaper way to be made, so it waits for one
+            // of the store's reflink slots, taken once for all the disks, as the root
+            // disk's reflink takes one (`create_cow_disk`).
+            let mut reflink_slot = None;
             for extra_disk in &restore_config.extra_disks {
                 let source = snap_disk_dir.join(&extra_disk.filename);
                 let dest = vm_dir.join(&extra_disk.filename);
@@ -4355,6 +4395,16 @@ async fn prepare_clone_substrate(
                     format!("checking the clone's extra disk {}", extra_disk.filename)
                 })? {
                     continue;
+                }
+                if reflink_slot.is_none() {
+                    if let Some(snapshots_dir) = snap_disk_dir.parent().and_then(Path::parent) {
+                        let snapshots_dir = snapshots_dir.to_path_buf();
+                        reflink_slot = tokio::task::spawn_blocking(move || {
+                            crate::storage::creates_in_flight::wait_reflink_slot(&snapshots_dir)
+                        })
+                        .await
+                        .context("reflink slot task panicked")?;
+                    }
                 }
                 reflink_copy(&source, &dest)
                     .await
@@ -5408,6 +5458,25 @@ pub async fn restore_from_snapshot_ch(
             .resume()
             .await
             .context("resuming Cloud Hypervisor after restore")?;
+        // Cloud Hypervisor raises no vsock transport reset on a restore, so the agent
+        // learns of it from this connection instead of its poll (#2191). The restore
+        // document is already on the host's boot-plan listener.
+        match vm_state.config.vsock_socket_path.clone() {
+            Some(vsock_socket) => {
+                let nudged =
+                    tokio::task::spawn_blocking(move || nudge_restored_guest(&vsock_socket)).await;
+                match nudged {
+                    Ok(Ok(())) => debug!(vm_id = %vm_id, "nudged the restored guest"),
+                    Ok(Err(error)) => warn!(
+                        vm_id = %vm_id,
+                        error = %format!("{error:#}"),
+                        "the restore nudge failed; the agent's backstop poll finds the restore"
+                    ),
+                    Err(error) => warn!(vm_id = %vm_id, %error, "the restore nudge task failed"),
+                }
+            }
+            None => warn!(vm_id = %vm_id, "no vsock socket recorded; the restore is not nudged"),
+        }
         // The resume is answered once the restore has finished, so the mapping is there now
         // if it ever will be.
         ensure_ch_mapped_the_memory_file(vm_pid, memory_ino, &clone_ch_dir.join(CH_MEMORY_FILE))?;
@@ -5619,6 +5688,24 @@ async fn replace_dir(temp_dir: &Path, final_dir: &Path) -> Result<()> {
             .context("renaming temp snapshot to final location")?;
     }
     Ok(())
+}
+
+/// Mark a snapshot create running in the directory that holds `snapshot_dir`, for as long
+/// as the returned value lives: a clone that starts meanwhile reflinks a small disk rather
+/// than take a subvolume snapshot whose commit waits out this create's (#2301,
+/// `storage::creates_in_flight`). A mark that cannot be made only costs those clones the
+/// wait, so it is logged and the create goes on.
+fn mark_create_in_flight(
+    snapshot_dir: &Path,
+) -> Option<crate::storage::creates_in_flight::CreateInFlight> {
+    let snapshots_dir = snapshot_dir.parent()?;
+    // The first create of a store makes the directory that holds the snapshots.
+    let _ = crate::paths::ensure_dir(snapshots_dir);
+    crate::storage::creates_in_flight::mark_create_in_flight(snapshots_dir)
+        .map_err(|error| {
+            debug!(dir = %snapshots_dir.display(), %error, "could not mark the snapshot create in flight")
+        })
+        .ok()
 }
 
 /// Limit concurrent snapshot creation to prevent dirty_ratio writeback throttling.
@@ -6619,6 +6706,194 @@ pub enum SnapshotSourceDisposition {
     LeavePaused,
 }
 
+/// The guest's podman container store: its own filesystem (a btrfs loopback backed by a
+/// file on the rootfs), frozen before the rootfs by a disk-only create.
+const GUEST_STORAGE_MOUNT: &str = "/var/lib/containers/storage";
+
+/// A best-effort thaw of every filesystem a disk-only create freezes, in the order that
+/// lets the storage mount's loop device write again (the rootfs first). A filesystem that
+/// is not frozen is not an error. Run over exec by the create when its freeze or unfreeze
+/// failed, and by its source guard when the create stopped while frozen (#1939), both
+/// through [`thaw_guest_filesystems`].
+///
+/// With a `token` (one per disk-only create), the thaw first writes that create's cancel
+/// mark and then waits for that create's freeze lock, so it unfreezes only once the freeze
+/// exec has finished or is gone (see [`freeze_guest_filesystems_command`]). The mark is a
+/// `c` appended to the freeze's lock file, which the freeze has already given a page, so a
+/// thaw that comes after the freeze opened that file needs no new inode or block in `/run`
+/// (#2351). The unfreezes run whatever came of the
+/// mark and the wait. The script then exits 3 if the mark could not be written, and
+/// [`THAW_FREEZE_STILL_LOCKED`] if the freeze still held its lock after
+/// [`GUEST_FREEZE_LOCK_WAIT_SECS`].
+pub(crate) fn thaw_guest_filesystems_command(token: Option<&str>) -> Vec<String> {
+    thaw_guest_filesystems_command_in(GUEST_FREEZE_MARK_DIR, token, GUEST_FREEZE_LOCK_WAIT_SECS)
+}
+
+/// Where the guest keeps a disk-only create's freeze lock, which also carries the cancel
+/// mark: tmpfs, so writing it needs nothing from the filesystems the create freezes.
+const GUEST_FREEZE_MARK_DIR: &str = "/run/fcvm";
+
+/// How long one thaw waits for its create's freeze to let go of the freeze lock. A freeze
+/// whose exec was killed lets go when its last process dies, which for one killed inside
+/// FIFREEZE is when the ioctl returns; one that runs to its end lets go as it exits. A
+/// thaw that gives up exits [`THAW_FREEZE_STILL_LOCKED`], and [`thaw_guest_filesystems`]
+/// runs it again within its caller's bound.
+const GUEST_FREEZE_LOCK_WAIT_SECS: u32 = 60;
+
+/// The thaw's exit status when it wrote its mark and unfroze, but its create's freeze still
+/// held the freeze lock: a freeze still inside FIFREEZE can land after this thaw, so the
+/// thaw has to be run again once the lock is free.
+pub(crate) const THAW_FREEZE_STILL_LOCKED: i32 = 4;
+
+fn thaw_guest_filesystems_command_in(
+    mark_dir: &str,
+    token: Option<&str>,
+    lock_wait_secs: u32,
+) -> Vec<String> {
+    let ordered = match token {
+        // The mark in a subshell: the unfreezes below must run whether or not it could be
+        // written. The mark's directory is made by itself and only when missing: `mkdir -p`
+        // also calls mkdir on each ancestor, and a mkdir of `/run` on the frozen rootfs
+        // waits for the thaw (mnt_want_write takes the frozen superblock's write side before
+        // the lookup). The lock is waited for whenever its file exists, the mark written or
+        // not: a freeze that holds it is still to be outlasted. A missing file was not
+        // made by a freeze, and `flock` would make it.
+        Some(token) => format!(
+            "L='{mark_dir}/freeze-lock.{token}'; \
+             [ -d '{mark_dir}' ] || mkdir '{mark_dir}' 2>/dev/null; \
+             ( printf c >> \"$L\" ) 2>/dev/null || \
+             {{ echo \"could not write the cancel mark into $L\" >&2; s=3; }}; \
+             if [ -e \"$L\" ]; then flock -w {lock_wait_secs} \"$L\" true 2>/dev/null || \
+             {{ echo \"the freeze still held $L\" >&2; [ $s = 3 ] || s={locked}; }}; fi; ",
+            locked = THAW_FREEZE_STILL_LOCKED
+        ),
+        None => String::new(),
+    };
+    vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        format!(
+            "s=0; {ordered}fsfreeze --unfreeze / 2>/dev/null; \
+             fsfreeze --unfreeze {m} 2>/dev/null; exit $s",
+            m = GUEST_STORAGE_MOUNT
+        ),
+    ]
+}
+
+/// What a thaw try needs of its bound beyond its own lock wait: the exec around it. A try
+/// cut off inside its wait would not get to its unfreezes, so no try starts without this
+/// much and the wait left.
+const THAW_TRY_MARGIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Run [`thaw_guest_filesystems_command`] in the guest over exec, again for as long as it
+/// reports [`THAW_FREEZE_STILL_LOCKED`] and `bound` leaves room for a whole try. A freeze
+/// killed inside FIFREEZE keeps its lock until the ioctl returns, which can be after one
+/// thaw's wait; the try after that returns unfreezes what it froze (#2351). A one-line
+/// outcome: `ok`, or what the last try said.
+pub(crate) async fn thaw_guest_filesystems(
+    vsock: &Path,
+    vm_id: &str,
+    token: Option<&str>,
+    bound: std::time::Duration,
+) -> String {
+    let thaw = thaw_guest_filesystems_command(token);
+    let try_needs =
+        std::time::Duration::from_secs(GUEST_FREEZE_LOCK_WAIT_SECS.into()) + THAW_TRY_MARGIN;
+    thaw_until_the_freeze_lets_go(bound, try_needs, |limit| {
+        let thaw = thaw.clone();
+        async move {
+            crate::commands::exec::run_exec_in_vm_captured_within(
+                vsock,
+                &thaw,
+                false,
+                vm_id,
+                Some(limit),
+            )
+            .await
+            .map(|out| (out.exit_code, out.stderr))
+        }
+    })
+    .await
+}
+
+/// The tries of [`thaw_guest_filesystems`], over `run(limit)`, which runs one thaw within
+/// `limit` and returns its exit status and stderr. A try after one that reported
+/// [`THAW_FREEZE_STILL_LOCKED`] starts only with `try_needs` of `bound` left, and there are
+/// at most `bound / try_needs` tries, so a guest that answers at once cannot make this spin.
+async fn thaw_until_the_freeze_lets_go<F, Fut>(
+    bound: std::time::Duration,
+    try_needs: std::time::Duration,
+    mut run: F,
+) -> String
+where
+    F: FnMut(std::time::Duration) -> Fut,
+    Fut: std::future::Future<Output = Result<(i32, String)>>,
+{
+    let deadline = std::time::Instant::now() + bound;
+    let most = (bound.as_millis() / try_needs.as_millis().max(1)).max(1);
+    let mut tries = 0u128;
+    loop {
+        tries += 1;
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let outcome = match tokio::time::timeout(left, run(left)).await {
+            Ok(Ok((0, _))) => return "ok".to_string(),
+            Ok(Ok((code, stderr))) => {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if code == THAW_FREEZE_STILL_LOCKED && tries < most && left >= try_needs {
+                    continue;
+                }
+                format!("exit {code}: {}", stderr.trim())
+            }
+            Ok(Err(error)) => format!("{error:#}"),
+            Err(_) => format!("no answer within {}s", left.as_secs_f64()),
+        };
+        return format!("{outcome} (try {tries} within {}s)", bound.as_secs());
+    }
+}
+
+/// The disk-only create's freeze, storage mount first and then the rootfs, ordered against
+/// [`thaw_guest_filesystems_command`] of the same `token`.
+///
+/// The create's guard can thaw while this exec is still running in the guest, because
+/// fc-agent kills the exec only once it sees the connection close, and that kill can land
+/// while `fsfreeze` is inside FIFREEZE, after which the freeze completes and the script
+/// does not run another line. So the script holds the token's freeze lock from before its
+/// first look for the cancel mark until it exits, on a descriptor its `fsfreeze` children
+/// inherit, and the thaw writes the mark and then waits for the lock before it unfreezes:
+/// a thaw that comes first leaves a mark this script finds before it freezes anything, and
+/// one that comes later unfreezes after this script and its children are gone. The script
+/// still looks for the mark after its last freeze and unfreezes itself if it is there, so a
+/// thaw that gave up waiting is not needed. The mark is a `c` in the lock file: the script
+/// appends an `f` before it takes the lock and exits if it cannot, so the page the thaw's
+/// byte lands in is already the file's, and a thaw after that needs no new inode or block
+/// in `/run` (#2351). A freeze that cannot make its lock file or write its byte freezes
+/// nothing, so a thaw that could not write its mark (no inode or block for it) is not
+/// followed by a freeze that could, short of space freed in between.
+pub(crate) fn freeze_guest_filesystems_command(token: &str) -> Vec<String> {
+    freeze_guest_filesystems_command_in(GUEST_FREEZE_MARK_DIR, token)
+}
+
+fn freeze_guest_filesystems_command_in(mark_dir: &str, token: &str) -> Vec<String> {
+    let script = format!(
+        "L='{dir}/freeze-lock.{token}'; \
+         find '{dir}' -maxdepth 1 -name 'freeze-lock.*' -mmin +60 -delete 2>/dev/null; \
+         [ -d '{dir}' ] || mkdir '{dir}' 2>/dev/null; \
+         {{ exec 9>>\"$L\"; }} 2>/dev/null || exit 1; \
+         printf f >&9 2>/dev/null || exit 1; \
+         flock -w {wait} 9 || exit 1; \
+         c() {{ IFS= read -r x < \"$L\"; case \"$x\" in *c*) return 0;; esac; return 1; }}; \
+         if c; then exit 0; fi; \
+         if findmnt -n {m} >/dev/null 2>&1; then fsfreeze --freeze {m} || exit 1; fi; \
+         fsfreeze --freeze / || exit 1; \
+         if c; then fsfreeze --unfreeze / 2>/dev/null; \
+         fsfreeze --unfreeze {m} 2>/dev/null; fi; exit 0",
+        dir = mark_dir,
+        m = GUEST_STORAGE_MOUNT,
+        wait = GUEST_FREEZE_LOCK_WAIT_SECS,
+    );
+    vec!["sh".to_string(), "-c".to_string(), script]
+}
+
 /// Disk-only capture: quiesce the guest, reflink only the disk (no memory dump,
 /// no vCPU pause — `fsfreeze` provides consistency), unfreeze, and finalize a
 /// `DiskOnly` snapshot. Clones cold-boot from this disk. See
@@ -6626,16 +6901,24 @@ pub enum SnapshotSourceDisposition {
 ///
 /// `snapshot_config.kind` must already be `DiskOnly`. `vsock_socket` is the VM's exact
 /// recorded exec vsock (including a custom `--vsock-dir`), used to run the quiesce
-/// commands in the guest.
+/// commands in the guest. `api_socket` and `hypervisor` are the source's VMM, which the
+/// source guard checks is still there before it thaws the guest.
 ///
 /// # Locking
-/// Caller holds the per-snapshot-dir + per-VM locks (same as `create_snapshot_core`).
+/// Caller holds the per-snapshot-dir + per-VM locks (same as `create_snapshot_core`), and
+/// passes the per-VM lock as `vm_lock` for the source guard to hold.
 pub async fn create_disk_only_snapshot_core(
     snapshot_config: crate::storage::snapshot::SnapshotConfig,
     disk_path: &Path,
     vsock_socket: &Path,
+    api_socket: &Path,
+    hypervisor: crate::cli::Hypervisor,
+    vm_lock: &std::fs::File,
 ) -> Result<()> {
     use crate::commands::exec::run_exec_in_vm_captured;
+
+    // One token per create: its freeze and the thaw of its guard order themselves by it.
+    let freeze_token = uuid::Uuid::new_v4().simple().to_string();
 
     // memory_path's parent is the snapshot dir (the disk sits one level down, in `disk/`).
     let snapshot_dir = snapshot_config
@@ -6644,6 +6927,7 @@ pub async fn create_disk_only_snapshot_core(
         .ok_or_else(|| anyhow::anyhow!("invalid memory_path in snapshot config"))?
         .to_path_buf();
     let temp_snapshot_dir = snapshot_sibling(&snapshot_dir, "creating");
+    let _create_in_flight = mark_create_in_flight(&snapshot_dir);
 
     let _staging = record_snapshot_staging(&snapshot_dir)?;
     crate::storage::disk::clear_staging(&temp_snapshot_dir).await?;
@@ -6692,106 +6976,141 @@ pub async fn create_disk_only_snapshot_core(
         );
     }
 
-    const STORAGE_MOUNT: &str = "/var/lib/containers/storage";
-    let freeze_script = format!(
-        "if findmnt -n {m} >/dev/null 2>&1; then fsfreeze --freeze {m} || exit 1; fi; \
-         fsfreeze --freeze /",
-        m = STORAGE_MOUNT
+    // The source keeps running, so it gets a guard before the freeze: a process that thaws
+    // the guest if this create stops before its own unfreeze, SIGKILL included (#1939,
+    // `snapshot_guard`).
+    let spawned = super::snapshot_guard::SourceGuard::spawn(
+        &super::snapshot_guard::GuardTarget {
+            hypervisor,
+            api_socket,
+            vsock_socket: Some(vsock_socket),
+            vm_id: &snapshot_config.vm_id,
+            snapshot: &snapshot_config.name,
+            resume_timeout: std::time::Duration::from_secs(30),
+            create_token: Some(&freeze_token),
+        },
+        vm_lock,
     );
-    let freeze_cmd = vec!["sh".to_string(), "-c".to_string(), freeze_script];
-    // An exec-level error (vsock reset after the request was written) can leave the
-    // guest frozen with no response — always attempt a best-effort thaw of BOTH
-    // mounts before bailing, never leave the source wedged.
-    let freeze_out =
-        match run_exec_in_vm_captured(vsock_socket, &freeze_cmd, false, &snapshot_config.vm_id)
-            .await
-        {
-            Ok(out) => out,
-            Err(e) => {
-                let thaw = vec![
-                    "sh".to_string(),
-                    "-c".to_string(),
-                    format!(
-                        "fsfreeze --unfreeze / 2>/dev/null; \
-                     fsfreeze --unfreeze {m} 2>/dev/null; true",
-                        m = STORAGE_MOUNT
-                    ),
-                ];
-                let _ = run_exec_in_vm_captured(vsock_socket, &thaw, false, &snapshot_config.vm_id)
-                    .await;
-                let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
-                return Err(e).context("freezing guest filesystems");
-            }
-        };
-    if freeze_out.exit_code != 0 {
-        // Best-effort thaw in case the storage mount froze but the rootfs didn't.
-        let thaw = vec![
-            "sh".to_string(),
-            "-c".to_string(),
-            format!(
-                "fsfreeze --unfreeze {m} 2>/dev/null; true",
-                m = STORAGE_MOUNT
-            ),
-        ];
-        let _ = run_exec_in_vm_captured(vsock_socket, &thaw, false, &snapshot_config.vm_id).await;
+    let source_guard = match spawned {
+        Ok(guard) => guard,
+        Err(error) => {
+            let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+            return Err(error);
+        }
+    };
+    if let Err(error) = source_guard.mark(super::snapshot_guard::FREEZE).await {
+        let _ = source_guard.disarm().await;
         let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
-        anyhow::bail!(
-            "fsfreeze failed (exit {}): {}",
-            freeze_out.exit_code,
-            freeze_out.stderr
-        );
+        return Err(error).context("telling the snapshot source guard the freeze is next");
     }
-    info!(snapshot = %snapshot_config.name, "guest frozen; reflinking disk");
+    let captured: Result<()> = async {
+        const STORAGE_MOUNT: &str = GUEST_STORAGE_MOUNT;
+        let freeze_cmd = freeze_guest_filesystems_command(&freeze_token);
+        // An exec-level error (vsock reset after the request was written) can leave the
+        // guest frozen with no response — always attempt a best-effort thaw of BOTH
+        // mounts before bailing, never leave the source wedged.
+        let freeze_out =
+            match run_exec_in_vm_captured(vsock_socket, &freeze_cmd, false, &snapshot_config.vm_id)
+                .await
+            {
+                Ok(out) => out,
+                Err(e) => {
+                    let _ = thaw_guest_filesystems(
+                        vsock_socket,
+                        &snapshot_config.vm_id,
+                        Some(&freeze_token),
+                        super::snapshot_guard::GUEST_REOPEN_TIMEOUT,
+                    )
+                    .await;
+                    let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+                    return Err(e).context("freezing guest filesystems");
+                }
+            };
+        if freeze_out.exit_code != 0 {
+            // Best-effort thaw in case the storage mount froze but the rootfs didn't.
+            let thaw = vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                format!(
+                    "fsfreeze --unfreeze {m} 2>/dev/null; true",
+                    m = STORAGE_MOUNT
+                ),
+            ];
+            let _ =
+                run_exec_in_vm_captured(vsock_socket, &thaw, false, &snapshot_config.vm_id).await;
+            let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+            anyhow::bail!(
+                "fsfreeze failed (exit {}): {}",
+                freeze_out.exit_code,
+                freeze_out.stderr
+            );
+        }
+        info!(snapshot = %snapshot_config.name, "guest frozen; reflinking disk");
+        // failpoint: the guest's filesystems are frozen and nothing has thawed them yet.
+        failpoint::hit_async("snapshot.disk_only.frozen").await;
 
-    // Reflink the disk (+ any disk-dir images) while frozen.
-    let copy_result: Result<()> = async {
-        let disk_dir = crate::storage::snapshot::snapshot_disk_dir(&temp_snapshot_dir);
-        crate::storage::disk::create_dir_or_subvolume(&disk_dir)
-            .await
-            .context("creating the snapshot's disk directory")?;
-        let temp_disk = disk_dir.join("disk.raw");
-        reflink_copy(disk_path, &temp_disk).await?;
-        for extra in &snapshot_config.metadata.extra_disks {
-            let source = runtime_disks_of(disk_path, &snapshot_config.vm_id).join(&extra.filename);
-            let dest = disk_dir.join(&extra.filename);
-            reflink_copy(&source, &dest).await?;
+        // Reflink the disk (+ any disk-dir images) while frozen.
+        let copy_result: Result<()> = async {
+            let disk_dir = crate::storage::snapshot::snapshot_disk_dir(&temp_snapshot_dir);
+            crate::storage::disk::create_dir_or_subvolume(&disk_dir)
+                .await
+                .context("creating the snapshot's disk directory")?;
+            let temp_disk = disk_dir.join("disk.raw");
+            reflink_copy(disk_path, &temp_disk).await?;
+            for extra in &snapshot_config.metadata.extra_disks {
+                let source =
+                    runtime_disks_of(disk_path, &snapshot_config.vm_id).join(&extra.filename);
+                let dest = disk_dir.join(&extra.filename);
+                reflink_copy(&source, &dest).await?;
+            }
+            Ok(())
+        }
+        .await;
+
+        // Unfreeze ALWAYS, in reverse order (rootfs first so the loop device can write
+        // again, then the storage mount). A failed unfreeze wedges the source VM — that
+        // is a hard error even when the reflink succeeded, so the caller knows.
+        let unfreeze_script = format!(
+            "fsfreeze --unfreeze /; rc=$?; \
+         if findmnt -n {m} >/dev/null 2>&1; then fsfreeze --unfreeze {m} || rc=1; fi; \
+         exit $rc",
+            m = STORAGE_MOUNT
+        );
+        let unfreeze_cmd = vec!["sh".to_string(), "-c".to_string(), unfreeze_script];
+        let unfreeze_result =
+            run_exec_in_vm_captured(vsock_socket, &unfreeze_cmd, false, &snapshot_config.vm_id)
+                .await;
+
+        if let Err(e) = copy_result {
+            let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+            return Err(e).context("reflinking disk for disk-only snapshot");
+        }
+
+        match unfreeze_result {
+            Ok(o) if o.exit_code == 0 => info!(snapshot = %snapshot_config.name, "guest unfrozen"),
+            Ok(o) => {
+                let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+                anyhow::bail!(
+                    "fsfreeze --unfreeze failed (exit {}): {} — source VM may be wedged",
+                    o.exit_code,
+                    o.stderr
+                );
+            }
+            Err(e) => {
+                let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+                return Err(e).context("unfreezing guest — source VM may be wedged");
+            }
         }
         Ok(())
     }
     .await;
-
-    // Unfreeze ALWAYS, in reverse order (rootfs first so the loop device can write
-    // again, then the storage mount). A failed unfreeze wedges the source VM — that
-    // is a hard error even when the reflink succeeded, so the caller knows.
-    let unfreeze_script = format!(
-        "fsfreeze --unfreeze /; rc=$?; \
-         if findmnt -n {m} >/dev/null 2>&1; then fsfreeze --unfreeze {m} || rc=1; fi; \
-         exit $rc",
-        m = STORAGE_MOUNT
-    );
-    let unfreeze_cmd = vec!["sh".to_string(), "-c".to_string(), unfreeze_script];
-    let unfreeze_result =
-        run_exec_in_vm_captured(vsock_socket, &unfreeze_cmd, false, &snapshot_config.vm_id).await;
-
-    if let Err(e) = copy_result {
+    // The create ran its own unfreeze (whatever its result): the guard stands down. A guard
+    // that never reported ready did not guard the freeze, and the create fails.
+    let disarmed = source_guard.disarm().await;
+    captured?;
+    if let Err(error) = disarmed {
         let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
-        return Err(e).context("reflinking disk for disk-only snapshot");
-    }
-
-    match unfreeze_result {
-        Ok(o) if o.exit_code == 0 => info!(snapshot = %snapshot_config.name, "guest unfrozen"),
-        Ok(o) => {
-            let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
-            anyhow::bail!(
-                "fsfreeze --unfreeze failed (exit {}): {} — source VM may be wedged",
-                o.exit_code,
-                o.stderr
-            );
-        }
-        Err(e) => {
-            let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
-            return Err(e).context("unfreezing guest — source VM may be wedged");
-        }
+        return Err(error);
     }
 
     // Write config.json (kind = DiskOnly; no memory.bin / vmstate.bin).
@@ -6832,7 +7151,7 @@ pub async fn create_disk_only_snapshot_core(
 /// (VM mid-teardown) is expected, and a failed bump must not fail the
 /// snapshot — it only degrades orphan detection for currently-blocked execs
 /// back to the pre-epoch behavior.
-async fn record_vsock_reset_for_snapshot(vm_id: &str, snapshot_name: &str) {
+pub(crate) async fn record_vsock_reset_for_snapshot(vm_id: &str, snapshot_name: &str) {
     let state_manager = crate::state::StateManager::new(paths::state_dir());
     match state_manager.bump_vsock_epoch(vm_id).await {
         Ok(Some(epoch)) => {
@@ -7173,7 +7492,7 @@ fn reopen_try_of(vm_id: &str, output: crate::commands::exec::ExecOutput) -> Reop
 /// the VM test the new agent was up about a second after the kill and the first ask
 /// landed. The bound also covers a stop that waits systemd's 90 s stop timeout for a
 /// frozen container that ignores SIGTERM, which was read from systemd and not observed.
-const SOURCE_REOPEN_BOUND: std::time::Duration = std::time::Duration::from_secs(150);
+pub(crate) const SOURCE_REOPEN_BOUND: std::time::Duration = std::time::Duration::from_secs(150);
 /// The wait between two tries, and the least a try is worth starting for.
 const SOURCE_REOPEN_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
 const SOURCE_REOPEN_LEAST_TRY: std::time::Duration = std::time::Duration::from_secs(5);
@@ -7239,7 +7558,7 @@ enum ReopenTry {
 /// second try writes the record and clears it, and leaves the state as it found it.
 ///
 /// `Ok(true)`: open, and the agent that served the prepare died before the resume.
-async fn reopen_source_network(
+pub(crate) async fn reopen_source_network(
     vsock_socket: &Path,
     vm_id: &str,
     pause_preceded: bool,
@@ -7591,9 +7910,9 @@ async fn read_guest_page_reporting_order(vsock_socket: &Path, vm_id: &str) -> Op
 pub(crate) async fn run_fc_agent_one_shot(
     vsock_socket: &Path,
     vm_id: &str,
-    flag: &str,
+    args: &[&str],
 ) -> Result<()> {
-    run_fc_agent_command(vsock_socket, vm_id, &[flag])
+    run_fc_agent_command(vsock_socket, vm_id, args)
         .await
         .map(|_| ())
 }
@@ -7810,6 +8129,13 @@ fn hand_memory_file_to_publication(
     )
 }
 
+/// How long a memory snapshot's pause and save may take: `max(300, mem_gib * 10)` seconds
+/// (64 GiB is 640 s, 128 GiB 1280 s). 64 GiB at about 500 MB/s takes 128 s for a full
+/// snapshot, and dirty-page tracking costs two to three times that.
+pub(crate) fn snapshot_timeout_secs(memory_mib: impl Into<u64>) -> u64 {
+    std::cmp::max(300, (memory_mib.into() / 1024) * 10)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn create_snapshot_core(
     client: &crate::firecracker::FirecrackerClient,
@@ -7820,6 +8146,8 @@ pub async fn create_snapshot_core(
     extra_files: SnapshotExtraFiles<'_>,
     source_disposition: SnapshotSourceDisposition,
     memory_dir: Option<&Path>,
+    vm_lock: &std::fs::File,
+    lent_guard: Option<super::snapshot_guard::SourceGuard>,
 ) -> Result<PublishedMemoryFile> {
     use crate::firecracker::api::{SnapshotCreate, VmState as ApiVmState};
 
@@ -7834,12 +8162,42 @@ pub async fn create_snapshot_core(
         .await
         .map_err(|e| anyhow::anyhow!("snapshot semaphore closed: {}", e))?;
 
+    // Pause timeout: should be fast (just pauses vCPU threads). 30s is generous.
+    // Snapshot timeout: scales with memory size for large VMs (`snapshot_timeout_secs`).
+    let snapshot_timeout_secs = snapshot_timeout_secs(snapshot_config.metadata.memory_mib);
+
+    // A source that keeps running gets a guard before anything changes it: a process that
+    // undoes the prepare and the pause if this create stops without reopening the source,
+    // SIGKILL included (#1936, `snapshot_guard`). It holds what it needs from the fork, so
+    // nothing waits for it to start; the stand-down after the reopen checks that it did.
+    // A `--gpu-warm` create spawned its guard before it parked the GPUs and lends it here:
+    // this create then reports its reopen to it and the caller stands it down.
+    let mut source_guard = match source_disposition {
+        SnapshotSourceDisposition::Resume => Some(match lent_guard {
+            Some(guard) => guard,
+            None => super::snapshot_guard::SourceGuard::spawn(
+                &super::snapshot_guard::GuardTarget {
+                    hypervisor: crate::cli::Hypervisor::Firecracker,
+                    api_socket: client.socket_path(),
+                    vsock_socket: Some(vsock_socket_path),
+                    vm_id: &snapshot_config.vm_id,
+                    snapshot: &snapshot_config.name,
+                    resume_timeout: std::time::Duration::from_secs(snapshot_timeout_secs),
+                    create_token: None,
+                },
+                vm_lock,
+            )?,
+        }),
+        SnapshotSourceDisposition::LeavePaused => None,
+    };
+
     // Derive directories from snapshot config (memory_path's parent is the snapshot dir)
     let snapshot_dir = snapshot_config
         .memory_path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("invalid memory_path in snapshot config"))?;
     let temp_snapshot_dir = snapshot_sibling(snapshot_dir, "creating");
+    let _create_in_flight = mark_create_in_flight(snapshot_dir);
     // --memory-dir is made ready (created, and checked private and outside the snapshots)
     // before anything else, so the free-space check below reads its filesystem.
     let memory_dir = match memory_dir {
@@ -8044,12 +8402,6 @@ pub async fn create_snapshot_core(
         }
     }
 
-    // Pause timeout: should be fast (just pauses vCPU threads). 30s is generous.
-    // Snapshot timeout: scales with memory size for large VMs.
-    // 64GB at ~500MB/s ≈ 128s for full, but with dirty page tracking overhead can be 2-3x.
-    // Formula: max(300, mem_gib * 10) seconds — 300s minimum, 64GB=640s, 128GB=1280s.
-    let mem_gib = snapshot_config.metadata.memory_mib / 1024;
-    let snapshot_timeout_secs = std::cmp::max(300, (mem_gib as u64) * 10);
     let pause_client = client.with_timeout(std::time::Duration::from_secs(30));
     let snapshot_client =
         client.with_timeout(std::time::Duration::from_secs(snapshot_timeout_secs));
@@ -8072,6 +8424,12 @@ pub async fn create_snapshot_core(
     // failpoint: widen the window before preparation — never sleep after the
     // gate closes and before the pause.
     failpoint::hit_async("snapshot.pre_pause").await;
+    if let Some(guard) = source_guard.as_mut() {
+        if let Err(error) = guard.arm().await {
+            let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+            return Err(error);
+        }
+    }
     info!(snapshot = %snapshot_config.name, "preparing guest network and pausing VM for snapshot");
     let boundary_started = std::time::Instant::now();
     let mut boundary = SnapshotBoundaryTimes::default();
@@ -8083,11 +8441,11 @@ pub async fn create_snapshot_core(
     .await
     {
         // The exec transport can lose the reply after fc-agent has already
-        // closed the gate and brought eth0 down.  Recovery is safe to issue
-        // after every invoked prepare: the guest serializes both commands on
-        // one flock, so this blocks behind an in-flight prepare and then
-        // reopens the exact transaction it completed.  No hypervisor pause was
-        // invoked yet.
+        // closed the gate. Recovery is safe to issue after every invoked
+        // prepare: the guest runs both commands under one flock with this
+        // create's token, so this reopen either follows the prepare or makes a
+        // prepare that has not taken the lock yet refuse. No hypervisor pause
+        // was invoked yet.
         let operation_error =
             error.context("preparing guest network boundary for Firecracker snapshot");
         let guest_network_resume_result = reopen_source_after_failed_prepare(
@@ -8097,6 +8455,9 @@ pub async fn create_snapshot_core(
         )
         .await
         .context("reopening guest network after Firecracker preparation failure");
+        if let Some(guard) = source_guard.take() {
+            let _ = guard.disarm().await;
+        }
         let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
         return combine_snapshot_boundary_results(
             Err(operation_error),
@@ -8105,6 +8466,24 @@ pub async fn create_snapshot_core(
         );
     }
     boundary.prepare_ms = boundary.lap(boundary_started);
+    // A guard that cannot be told about the pause cannot undo it: fail closed, before the
+    // pause, reopening the guest as after a failed prepare.
+    if let Some(guard) = source_guard.as_mut() {
+        if let Err(error) = guard.mark(super::snapshot_guard::PAUSE).await {
+            drop(source_guard.take());
+            let guest_network_resume_result =
+                reopen_source_network(vsock_socket_path, &snapshot_config.vm_id, false)
+                    .await
+                    .map(|_agent_restarted| ())
+                    .context("reopening guest network after the snapshot source guard was lost");
+            let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+            return combine_snapshot_boundary_results(
+                Err(error.context("the snapshot source guard is gone; not pausing the VM")),
+                Ok(()),
+                guest_network_resume_result,
+            );
+        }
+    }
     let pause_result = pause_client
         .patch_vm_state(ApiVmState {
             state: "Paused".to_string(),
@@ -8132,6 +8511,9 @@ pub async fn create_snapshot_core(
             resume_paused_source(vsock_socket_path, &snapshot_config.vm_id)
                 .await
                 .context("reopening guest network after Firecracker pause failure");
+        if let Some(guard) = source_guard.take() {
+            let _ = guard.disarm().await;
+        }
         let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
         return combine_snapshot_boundary_results(
             Err(pause_error),
@@ -8340,11 +8722,17 @@ pub async fn create_snapshot_core(
         error!(snapshot = %snapshot_config.name, error = %e,
             "CRITICAL: failed to reopen guest network after snapshot!");
     }
+    // A create whose guard never started was not guarded, and fails.
+    let guard_result = match source_guard.take() {
+        Some(guard) => guard.disarm().await,
+        None => Ok(()),
+    };
 
     let (operation_result, extra_files_reader) = match extra_files_result {
         Ok(reader) => (snapshot_result.and(disk_copy_result), reader),
         Err(error) => (snapshot_result.and(disk_copy_result).and(Err(error)), None),
     };
+    let operation_result = operation_result.and(guard_result);
     if let Err(error) = combine_snapshot_boundary_results(
         operation_result,
         hypervisor_resume_result,
@@ -8653,6 +9041,27 @@ impl<'a> ChSnapshotGuest<'a> {
         }
     }
 
+    /// Reopen the boundary after a prepare that succeeded and a guard that was lost before
+    /// the pause: no pause preceded it, so the guest's clock is left alone.
+    async fn reopen_after_lost_guard(&self, vm_id: &str) -> Result<()> {
+        match self {
+            ChSnapshotGuest::FcAgent { vsock_socket_path } => {
+                reopen_source_network(vsock_socket_path, vm_id, false)
+                    .await
+                    .map(|_agent_restarted| ())
+            }
+            ChSnapshotGuest::Raw => Ok(()),
+        }
+    }
+
+    /// The exec vsock socket of a guest that runs fc-agent.
+    fn vsock_socket(&self) -> Option<&'a Path> {
+        match self {
+            ChSnapshotGuest::FcAgent { vsock_socket_path } => Some(vsock_socket_path),
+            ChSnapshotGuest::Raw => None,
+        }
+    }
+
     /// Record the vsock reset the pause caused, before the VM resumes.
     async fn record_pause(&self, vm_id: &str, snapshot_name: &str) {
         match self {
@@ -8689,6 +9098,7 @@ pub async fn create_snapshot_ch(
     guest: ChSnapshotGuest<'_>,
     extra_files: SnapshotExtraFiles<'_>,
     source_disposition: SnapshotSourceDisposition,
+    vm_lock: &std::fs::File,
 ) -> Result<()> {
     // First, as in `create_snapshot_core`: a source an earlier create left gated.
     guest.refuse_if_left_gated(&snapshot_config.vm_id).await?;
@@ -8703,6 +9113,30 @@ pub async fn create_snapshot_ch(
         .await
         .map_err(|e| anyhow::anyhow!("snapshot semaphore closed: {}", e))?;
 
+    // Dumping all of guest RAM can take well over the default 30s API timeout for large
+    // `--mem` VMs or slow disks, so scale it like the Firecracker path: max(300s, mem_gib*10).
+    let mem_gib = snapshot_config.metadata.memory_mib / 1024;
+    let snapshot_timeout =
+        std::time::Duration::from_secs(std::cmp::max(300, (mem_gib as u64) * 10));
+
+    // As on Firecracker: a source that keeps running is guarded before anything changes it
+    // (#1936, `snapshot_guard`).
+    let mut source_guard = match source_disposition {
+        SnapshotSourceDisposition::Resume => Some(super::snapshot_guard::SourceGuard::spawn(
+            &super::snapshot_guard::GuardTarget {
+                hypervisor: crate::cli::Hypervisor::CloudHypervisor,
+                api_socket: client.socket_path(),
+                vsock_socket: guest.vsock_socket(),
+                vm_id: &snapshot_config.vm_id,
+                snapshot: &snapshot_config.name,
+                resume_timeout: snapshot_timeout,
+                create_token: None,
+            },
+            vm_lock,
+        )?),
+        SnapshotSourceDisposition::LeavePaused => None,
+    };
+
     // Owned so no borrow of `snapshot_config` is held across the later config write.
     let snapshot_dir = snapshot_config
         .memory_path
@@ -8711,6 +9145,7 @@ pub async fn create_snapshot_ch(
         .to_path_buf();
     let snapshot_dir = snapshot_dir.as_path();
     let temp_snapshot_dir = snapshot_sibling(snapshot_dir, "creating");
+    let _create_in_flight = mark_create_in_flight(snapshot_dir);
 
     // Clean up a stale (incomplete) snapshot dir — one with no config.json.
     if snapshot_dir.exists() && !snapshot_dir.join("config.json").exists() {
@@ -8753,24 +9188,49 @@ pub async fn create_snapshot_ch(
 
     // As on Firecracker, no fallible or blocking work may separate successful
     // guest preparation from the pause that captures its manifest.
+    if let Some(guard) = source_guard.as_mut() {
+        if let Err(error) = guard.arm().await {
+            let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+            return Err(error);
+        }
+    }
     info!(snapshot = %snapshot_config.name, "preparing guest network and pausing Cloud Hypervisor VM for snapshot");
     if let Err(error) = guest.prepare(&snapshot_config.vm_id).await {
         // A failed exec response does not prove that preparation did not run.
-        // Guest-side flock serialization makes an unconditional resume the
-        // exact recovery operation even if the prepare command is still
-        // finishing when this second exec arrives.
+        // The guest's flock and this create's token make an unconditional
+        // resume the exact recovery operation: it waits for a prepare that
+        // holds the lock, and a prepare that comes after it refuses.
         let operation_error =
             error.context("preparing guest network boundary for Cloud Hypervisor snapshot");
         let guest_network_resume_result = guest
             .reopen_after_failed_prepare(&snapshot_config.vm_id, &operation_error)
             .await
             .context("reopening guest network after Cloud Hypervisor preparation failure");
+        if let Some(guard) = source_guard.take() {
+            let _ = guard.disarm().await;
+        }
         let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
         return combine_snapshot_boundary_results(
             Err(operation_error),
             Ok(()),
             guest_network_resume_result,
         );
+    }
+    // As on Firecracker: a guard that cannot be told about the pause fails the create first.
+    if let Some(guard) = source_guard.as_mut() {
+        if let Err(error) = guard.mark(super::snapshot_guard::PAUSE).await {
+            drop(source_guard.take());
+            let guest_network_resume_result = guest
+                .reopen_after_lost_guard(&snapshot_config.vm_id)
+                .await
+                .context("reopening guest network after the snapshot source guard was lost");
+            let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
+            return combine_snapshot_boundary_results(
+                Err(error.context("the snapshot source guard is gone; not pausing the VM")),
+                Ok(()),
+                guest_network_resume_result,
+            );
+        }
     }
     let pause_result = client
         .pause_vm()
@@ -8795,6 +9255,9 @@ pub async fn create_snapshot_ch(
             .resume(&snapshot_config.vm_id)
             .await
             .context("reopening guest network after Cloud Hypervisor pause failure");
+        if let Some(guard) = source_guard.take() {
+            let _ = guard.disarm().await;
+        }
         let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
         return combine_snapshot_boundary_results(
             Err(pause_error),
@@ -8804,12 +9267,7 @@ pub async fn create_snapshot_ch(
     }
 
     // VM is paused — we MUST resume it before returning, regardless of outcome.
-    // Dumping all of guest RAM can take well over the default 30s API timeout for large
-    // `--mem` VMs or slow disks, so scale it like the Firecracker path: max(300s, mem_gib*10).
     let dest_url = format!("file://{}", ch_dir.display());
-    let mem_gib = snapshot_config.metadata.memory_mib / 1024;
-    let snapshot_timeout =
-        std::time::Duration::from_secs(std::cmp::max(300, (mem_gib as u64) * 10));
     let snapshot_result = client
         .with_timeout(snapshot_timeout)
         .snapshot_vm(&dest_url)
@@ -8838,6 +9296,8 @@ pub async fn create_snapshot_ch(
         .record_pause(&snapshot_config.vm_id, &snapshot_config.name)
         .await;
 
+    // failpoint: hold after the save (VM still paused) and before the resume, as on Firecracker.
+    failpoint::hit_async("snapshot.post_save_pre_resume").await;
     // Resume a normal source even if the snapshot or disk copy failed. A `--stop` source
     // never runs again: its fcvm is stopped next, so it stays paused and its guest gate shut.
     let hypervisor_resume_result = match source_disposition {
@@ -8863,11 +9323,17 @@ pub async fn create_snapshot_ch(
         error!(snapshot = %snapshot_config.name, error = %e,
             "CRITICAL: failed to reopen guest network after Cloud Hypervisor snapshot!");
     }
+    // A create whose guard never started was not guarded, and fails.
+    let guard_result = match source_guard.take() {
+        Some(guard) => guard.disarm().await,
+        None => Ok(()),
+    };
 
     let (operation_result, extra_files_reader) = match extra_files_result {
         Ok(reader) => (snapshot_result.and(disk_copy_result), reader),
         Err(error) => (snapshot_result.and(disk_copy_result).and(Err(error)), None),
     };
+    let operation_result = operation_result.and(guard_result);
     if let Err(error) = combine_snapshot_boundary_results(
         operation_result,
         hypervisor_resume_result,
@@ -9963,6 +10429,25 @@ mod tests {
                 "prepare_clone_substrate calls {listing} itself"
             );
         }
+    }
+
+    /// The extra disks a clone reflinks into its disk directory are made while holding one of
+    /// the store's reflink slots, as the root disk's reflink is (#2311).
+    #[test]
+    fn a_clones_extra_disk_reflinks_hold_a_reflink_slot() {
+        let source = include_str!("common.rs");
+        let prepare = &source[source.find("async fn prepare_clone_substrate(").unwrap()..];
+        let prepare = &prepare[..prepare.find("\n}\n").unwrap()];
+        let slot = prepare
+            .find("creates_in_flight::wait_reflink_slot(")
+            .expect("prepare_clone_substrate waits for a reflink slot");
+        let reflink = prepare
+            .find("reflink_copy(&source, &dest)")
+            .expect("prepare_clone_substrate reflinks the extra disks");
+        assert!(
+            slot < reflink,
+            "the slot is taken after the first extra disk's reflink starts"
+        );
     }
 
     /// With buckets in the view: a bucket that holds a redirect's mountpoint or the clone's own
@@ -11991,10 +12476,56 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             body,
             &[
                 ".resume()",
+                "nudge_restored_guest(&vsock_socket)",
                 "ensure_ch_mapped_the_memory_file(",
                 "save_vm_state_with_network(",
             ],
         );
+    }
+
+    /// The nudge is a vsock CONNECT to the guest's nudge port through the VMM's socket, and a
+    /// refusal is an error the restore logs and survives.
+    #[test]
+    fn the_restore_nudge_connects_to_the_guests_nudge_port() {
+        use std::io::{Read, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("vsock.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            for answer in [&b"OK 1073741824\n"[..], &b"NO\n"[..]] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 64];
+                let n = stream.read(&mut buf).unwrap();
+                asked.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                stream.write_all(answer).unwrap();
+            }
+            asked
+        });
+        nudge_restored_guest(&socket).unwrap();
+        assert!(nudge_restored_guest(&socket).is_err());
+        assert_eq!(
+            server.join().unwrap(),
+            vec![format!("CONNECT {VSOCK_RESTORE_NUDGE_PORT}\n"); 2]
+        );
+    }
+
+    /// The two ends of the nudge name one port, and it is none of the others.
+    #[test]
+    fn the_restore_nudge_port_matches_the_guest_agents() {
+        let agent = include_str!("../../fc-agent/src/vsock.rs");
+        assert!(agent.contains(&format!(
+            "pub const RESTORE_NUDGE_PORT: u32 = {VSOCK_RESTORE_NUDGE_PORT};"
+        )));
+        for other in [
+            VSOCK_STATUS_PORT,
+            VSOCK_OUTPUT_PORT,
+            VSOCK_TTY_PORT,
+            VSOCK_BOOTPLAN_PORT,
+            VSOCK_RESTORE_COMPLETE_PORT,
+        ] {
+            assert_ne!(other, VSOCK_RESTORE_NUDGE_PORT);
+        }
     }
 
     /// `snapshot create --memory-dir`, in create_snapshot_core's order: the directory is made
@@ -12119,6 +12650,550 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
                 "{what} after the save does not skip a LeavePaused source"
             );
         }
+    }
+
+    /// Runs the freeze and thaw scripts of one disk-only create against a fake `fsfreeze`
+    /// that blocks the rootfs freeze until released, so each ordering is driven by events
+    /// and not by timing. The fake records a filesystem as frozen from its freeze until an
+    /// unfreeze finds it frozen.
+    struct FakeFreezeGuest {
+        dir: tempfile::TempDir,
+    }
+
+    impl FakeFreezeGuest {
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            std::fs::create_dir(dir.path().join("run")).unwrap();
+            let fsfreeze = bin.join("fsfreeze");
+            std::fs::write(
+                &fsfreeze,
+                "#!/bin/sh\n\
+                 f=\"$FAKE/frozen.$(echo \"$2\" | tr / _)\"\n\
+                 case \"$1\" in\n\
+                 --freeze) if [ \"$2\" = / ] && [ -z \"$FAKE_NOBLOCK\" ]; then echo in > \"$FAKE/entered\"; read go < \"$FAKE/go\"; fi; : > \"$f\"; echo \"froze $2\" >> \"$FAKE/log\";\n\
+                 if [ \"$2\" = / ] && [ -n \"$FAKE_HOLD\" ]; then echo in > \"$FAKE/landed\"; read held < \"$FAKE/hold\"; fi;;\n\
+                 --unfreeze) echo \"unfreeze $2\" >> \"$FAKE/log\"; [ -e \"$f\" ] || exit 1; rm \"$f\";;\n\
+                 esac\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&fsfreeze, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let findmnt = bin.join("findmnt");
+            std::fs::write(&findmnt, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&findmnt, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // flock, held before it takes the freeze's lock on descriptor 9 when FAKE_FLOCK_HOLD
+            // is set: the freeze script has opened its lock file and not locked it yet.
+            let real_flock = std::process::Command::new("sh")
+                .args(["-c", "command -v flock"])
+                .output()
+                .unwrap();
+            let real_flock = String::from_utf8(real_flock.stdout).unwrap();
+            let flock = bin.join("flock");
+            std::fs::write(
+                &flock,
+                format!(
+                    "#!/bin/sh\n\
+                     if [ \"$3\" = 9 ] && [ -n \"$FAKE_FLOCK_HOLD\" ]; then echo in > \"$FAKE/flock_entered\"; read go < \"$FAKE/flock_go\"; fi\n\
+                     if [ \"$3\" != 9 ]; then : > \"$FAKE/thaw-flock\"; fi\n\
+                     exec {} \"$@\"\n",
+                    real_flock.trim()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&flock, std::fs::Permissions::from_mode(0o755)).unwrap();
+            for fifo in [
+                "entered",
+                "go",
+                "landed",
+                "hold",
+                "flock_entered",
+                "flock_go",
+            ] {
+                let status = std::process::Command::new("mkfifo")
+                    .arg(dir.path().join(fifo))
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+            Self { dir }
+        }
+
+        fn mark_dir(&self) -> String {
+            self.dir.path().join("run").to_str().unwrap().to_string()
+        }
+
+        fn command(&self, command: &[String]) -> std::process::Command {
+            let path = format!(
+                "{}:{}",
+                self.dir.path().join("bin").display(),
+                std::env::var("PATH").unwrap()
+            );
+            let mut cmd = std::process::Command::new(&command[0]);
+            cmd.args(&command[1..])
+                .env("PATH", path)
+                .env("FAKE", self.dir.path());
+            cmd
+        }
+
+        fn run(&self, command: &[String]) -> std::process::Child {
+            self.command(command).spawn().unwrap()
+        }
+
+        /// The freeze of the rootfs in the fake returns at once.
+        fn run_unblocked(&self, command: &[String]) -> std::process::Child {
+            self.command(command)
+                .env("FAKE_NOBLOCK", "1")
+                .spawn()
+                .unwrap()
+        }
+
+        /// In a process group of its own, and held after its rootfs freeze has landed until
+        /// the group is killed: a SIGKILL that arrives inside FIFREEZE takes effect there.
+        fn run_held(&self, command: &[String]) -> std::process::Child {
+            use std::os::unix::process::CommandExt;
+            self.command(command)
+                .env("FAKE_HOLD", "1")
+                .process_group(0)
+                .spawn()
+                .unwrap()
+        }
+
+        /// What the fake did, in order: `froze <fs>` and `unfreeze <fs>` lines.
+        fn log(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.path().join("log"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
+        /// Blocks until the held freeze has frozen the rootfs.
+        fn wait_until_landed(&self) {
+            std::fs::read_to_string(self.dir.path().join("landed")).unwrap();
+        }
+
+        /// Blocks until `thaw` has exited or has written its mark and started its wait for
+        /// the freeze lock (the fake `flock` was called on the lock file by path). This reads
+        /// no /proc/locks: on an overlay `/tmp`, as in the container lanes, the inode a lock
+        /// is listed under is not the one `stat` returns, and the wait never saw the thaw
+        /// blocked. Starting the wait is enough for the tests: the mark is written before it,
+        /// and a lock released before `flock` asks for it is taken at once.
+        fn wait_until_thaw_done_or_blocked(&self, thaw: &mut std::process::Child) {
+            let started = self.dir.path().join("thaw-flock");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            loop {
+                if thaw.try_wait().unwrap().is_some() || started.exists() {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the thaw neither exited nor started its lock wait within 120 s"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+
+        fn frozen(&self) -> Vec<String> {
+            let mut frozen: Vec<String> = std::fs::read_dir(self.dir.path())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|name| name.starts_with("frozen."))
+                .collect();
+            frozen.sort();
+            frozen
+        }
+
+        /// Blocks until the freeze script is inside its rootfs freeze.
+        fn wait_until_freezing(&self) {
+            std::fs::read_to_string(self.dir.path().join("entered")).unwrap();
+        }
+
+        /// Lets the rootfs freeze in the fake return.
+        fn release_freeze(&self) {
+            std::fs::write(self.dir.path().join("go"), "go\n").unwrap();
+        }
+    }
+
+    /// A thaw that runs while the freeze exec is still inside its last freeze (the guard
+    /// thaws before fc-agent has seen the hangup and killed the exec) leaves the guest
+    /// unfrozen: the freeze notices the thaw's mark after its last freeze and undoes it.
+    /// RED WITHOUT THE MARK: the freeze lands after the thaw and `frozen._` stays.
+    #[test]
+    fn a_thaw_that_runs_during_the_freeze_leaves_the_guest_thawed() {
+        let guest = FakeFreezeGuest::new();
+        let dir = guest.mark_dir();
+        let mut freeze = guest.run(&freeze_guest_filesystems_command_in(&dir, "tok"));
+        guest.wait_until_freezing();
+        let mut thaw = guest.run(&thaw_guest_filesystems_command_in(
+            &dir,
+            Some("tok"),
+            GUEST_FREEZE_LOCK_WAIT_SECS,
+        ));
+        guest.wait_until_thaw_done_or_blocked(&mut thaw);
+        assert!(guest.frozen().is_empty(), "nothing is frozen yet");
+        guest.release_freeze();
+        assert!(freeze.wait().unwrap().success());
+        assert!(thaw.wait().unwrap().success());
+        assert_eq!(guest.frozen(), Vec::<String>::new());
+    }
+
+    /// The freeze exec is SIGKILLed with its process group (fc-agent's `kill_on_disconnect`)
+    /// while its rootfs freeze is inside FIFREEZE: the freeze lands and the script never gets
+    /// to its second look for the mark. A thaw that started meanwhile waits for the killed
+    /// freeze to be gone before it unfreezes, so the rootfs ends thawed.
+    /// RED WITHOUT THE LOCK: the thaw has already unfrozen nothing and exited when the
+    /// freeze lands, and `frozen._` stays.
+    #[test]
+    fn a_freeze_killed_inside_fifreeze_is_thawed_by_the_thaw_that_ran_meanwhile() {
+        let guest = FakeFreezeGuest::new();
+        let dir = guest.mark_dir();
+        let mut freeze = guest.run_held(&freeze_guest_filesystems_command_in(&dir, "tok"));
+        guest.wait_until_freezing();
+        let mut thaw = guest.run(&thaw_guest_filesystems_command_in(
+            &dir,
+            Some("tok"),
+            GUEST_FREEZE_LOCK_WAIT_SECS,
+        ));
+        guest.wait_until_thaw_done_or_blocked(&mut thaw);
+        guest.release_freeze();
+        guest.wait_until_landed();
+        // SAFETY: kill(2) of the process group this test spawned.
+        let pgid = freeze.id() as libc::pid_t;
+        assert_eq!(unsafe { libc::kill(-pgid, libc::SIGKILL) }, 0);
+        freeze.wait().unwrap();
+        thaw.wait().unwrap();
+        assert_eq!(
+            guest.frozen(),
+            Vec::<String>::new(),
+            "log: {:?}",
+            guest.log()
+        );
+        let froze = guest.log().iter().position(|l| l == "froze /").unwrap();
+        assert!(
+            guest.log()[..froze]
+                .iter()
+                .all(|l| !l.starts_with("unfreeze")),
+            "the thaw unfroze before the freeze landed: {:?}",
+            guest.log()
+        );
+    }
+
+    /// A thaw that runs before the freeze exec has started at all cancels it: nothing is
+    /// ever frozen. A thaw that runs after a completed freeze unfreezes it. A thaw of
+    /// another create's token does not cancel this create's freeze.
+    #[test]
+    fn the_freeze_and_thaw_of_one_create_order_every_way_and_only_for_that_create() {
+        let guest = FakeFreezeGuest::new();
+        let dir = guest.mark_dir();
+        // Thaw first.
+        assert!(guest
+            .run(&thaw_guest_filesystems_command_in(
+                &dir,
+                Some("a"),
+                GUEST_FREEZE_LOCK_WAIT_SECS
+            ))
+            .wait()
+            .unwrap()
+            .success());
+        assert!(guest
+            .run(&freeze_guest_filesystems_command_in(&dir, "a"))
+            .wait()
+            .unwrap()
+            .success());
+        assert_eq!(guest.frozen(), Vec::<String>::new());
+        // Freeze completes, then thaw.
+        let mut freeze = guest.run(&freeze_guest_filesystems_command_in(&dir, "b"));
+        guest.wait_until_freezing();
+        guest.release_freeze();
+        assert!(freeze.wait().unwrap().success());
+        assert_eq!(guest.frozen(), ["frozen._"]);
+        assert!(guest
+            .run(&thaw_guest_filesystems_command_in(
+                &dir,
+                Some("b"),
+                GUEST_FREEZE_LOCK_WAIT_SECS
+            ))
+            .wait()
+            .unwrap()
+            .success());
+        assert_eq!(guest.frozen(), Vec::<String>::new());
+        // Another create's mark cancels nothing here.
+        assert!(guest
+            .run(&thaw_guest_filesystems_command_in(
+                &dir,
+                Some("other"),
+                GUEST_FREEZE_LOCK_WAIT_SECS
+            ))
+            .wait()
+            .unwrap()
+            .success());
+        let mut freeze = guest.run(&freeze_guest_filesystems_command_in(&dir, "c"));
+        guest.wait_until_freezing();
+        guest.release_freeze();
+        assert!(freeze.wait().unwrap().success());
+        assert_eq!(guest.frozen(), ["frozen._"]);
+    }
+
+    /// A thaw whose mark cannot be written still unfreezes: dash ends a script when a
+    /// redirection on a special builtin such as `:` fails.
+    #[test]
+    fn a_thaw_whose_mark_cannot_be_written_still_unfreezes() {
+        let guest = FakeFreezeGuest::new();
+        std::fs::write(guest.dir.path().join("frozen._"), "").unwrap();
+        let command = thaw_guest_filesystems_command_in(
+            "/proc/no-such-dir/fcvm",
+            Some("t"),
+            GUEST_FREEZE_LOCK_WAIT_SECS,
+        );
+        guest.run(&command).wait().unwrap();
+        assert_eq!(guest.frozen(), Vec::<String>::new());
+    }
+
+    /// A thaw that cannot write its mark says so in its exit status, and a freeze of the
+    /// same create that starts after it, with the same directory unwritable, freezes nothing:
+    /// it cannot take the lock it needs before freezing, which is a file in that directory.
+    /// RED WITHOUT THE LOCK: the thaw exits 0 and the later freeze freezes the rootfs.
+    #[test]
+    fn a_thaw_that_cannot_write_its_mark_fails_and_a_later_freeze_freezes_nothing() {
+        let guest = FakeFreezeGuest::new();
+        let dir = "/proc/no-such-dir/fcvm";
+        let thaw = guest
+            .run(&thaw_guest_filesystems_command_in(
+                dir,
+                Some("t"),
+                GUEST_FREEZE_LOCK_WAIT_SECS,
+            ))
+            .wait()
+            .unwrap();
+        assert!(!thaw.success(), "a thaw without its mark reported success");
+        let freeze = guest
+            .run_unblocked(&freeze_guest_filesystems_command_in(dir, "t"))
+            .wait()
+            .unwrap();
+        assert!(!freeze.success());
+        assert_eq!(guest.frozen(), Vec::<String>::new());
+    }
+
+    /// The thaw runs on a guest whose rootfs is frozen, where a mkdir of any directory on the
+    /// rootfs blocks until it is thawed, even one that exists. So it makes no directory but
+    /// the mark's own, and only when that is missing.
+    /// RED WITH `mkdir -p`: it calls mkdir on the existing mark directory, and coreutils
+    /// `mkdir -p` calls mkdir on every ancestor (`/run` on the rootfs) first, which hung
+    /// `test_lifecycle_interleave_killed_disk_only_create_thaws_its_source` until teardown.
+    #[test]
+    fn the_thaw_makes_no_directory_on_the_frozen_rootfs() {
+        use std::os::unix::fs::PermissionsExt;
+        let guest = FakeFreezeGuest::new();
+        let mkdir = guest.dir.path().join("bin/mkdir");
+        std::fs::write(
+            &mkdir,
+            "#!/bin/sh\necho \"$*\" >> \"$FAKE/mkdir.log\"\nexec /bin/mkdir \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&mkdir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let log = guest.dir.path().join("mkdir.log");
+        // The mark directory exists: nothing is made.
+        let dir = guest.mark_dir();
+        assert!(guest
+            .run(&thaw_guest_filesystems_command_in(
+                &dir,
+                Some("t"),
+                GUEST_FREEZE_LOCK_WAIT_SECS
+            ))
+            .wait()
+            .unwrap()
+            .success());
+        assert!(!log.exists(), "{:?}", std::fs::read_to_string(&log));
+        // It is missing: only it is made, without -p.
+        let missing = format!("{dir}/fcvm");
+        assert!(guest
+            .run(&thaw_guest_filesystems_command_in(
+                &missing,
+                Some("t"),
+                GUEST_FREEZE_LOCK_WAIT_SECS
+            ))
+            .wait()
+            .unwrap()
+            .success());
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            format!("{missing}\n")
+        );
+        assert_eq!(
+            std::fs::read(std::path::Path::new(&missing).join("freeze-lock.t")).unwrap(),
+            b"c",
+            "the thaw's mark is a byte appended to the freeze's lock file"
+        );
+    }
+
+    /// The thaw runs on a guest whose `/run` has no inode left to give: the freeze's lock file
+    /// took the last one, and the freeze has opened it but not locked it yet. The thaw's mark
+    /// goes into that file, so the freeze then finds it and freezes nothing, and the thaw
+    /// makes no new entry in the directory (#2351). Read-only stands in for out of inodes,
+    /// and the listing holds the same for root, whom the mode does not stop.
+    /// RED WITH A SEPARATE CANCEL FILE: the thaw cannot make it and exits 3, the freeze finds
+    /// no mark and freezes the rootfs, and `frozen._` stays (as root: the thaw makes a new
+    /// entry).
+    #[test]
+    fn a_thaw_that_can_make_no_file_still_cancels_a_freeze_that_opened_its_lock() {
+        use std::os::unix::fs::PermissionsExt;
+        let guest = FakeFreezeGuest::new();
+        let dir = guest.mark_dir();
+        let mut freeze = guest
+            .command(&freeze_guest_filesystems_command_in(&dir, "tok"))
+            .env("FAKE_FLOCK_HOLD", "1")
+            .env("FAKE_NOBLOCK", "1")
+            .spawn()
+            .unwrap();
+        std::fs::read_to_string(guest.dir.path().join("flock_entered")).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let listing = || {
+            let mut names: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+                .collect();
+            names.sort();
+            names
+        };
+        let before = listing();
+        assert_eq!(before, ["freeze-lock.tok"]);
+        let thaw = guest
+            .command(&thaw_guest_filesystems_command_in(&dir, Some("tok"), 1))
+            .output()
+            .unwrap();
+        let after = listing();
+        std::fs::write(guest.dir.path().join("flock_go"), "go\n").unwrap();
+        assert!(freeze.wait().unwrap().success());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            guest.frozen(),
+            Vec::<String>::new(),
+            "thaw: {thaw:?}, log: {:?}",
+            guest.log()
+        );
+        assert!(thaw.status.success(), "{thaw:?}");
+        assert_eq!(
+            after, before,
+            "the thaw made a new entry in the mark directory"
+        );
+    }
+
+    /// A lock file that takes no byte (`/dev/full` stands in for a `/run` with an inode left
+    /// and no block): the thaw cannot write its mark and says so, and the freeze that follows
+    /// freezes nothing, because it writes a byte of its own before it locks.
+    /// RED WITH THE MARK AS A NON-EMPTY LOCK FILE: the freeze finds the file empty and freezes.
+    #[test]
+    fn a_lock_file_that_takes_no_byte_fails_the_thaw_and_the_freeze_freezes_nothing() {
+        let guest = FakeFreezeGuest::new();
+        let dir = guest.mark_dir();
+        std::os::unix::fs::symlink("/dev/full", format!("{dir}/freeze-lock.tok")).unwrap();
+        let thaw = guest
+            .command(&thaw_guest_filesystems_command_in(&dir, Some("tok"), 1))
+            .output()
+            .unwrap();
+        assert_eq!(thaw.status.code(), Some(3), "{thaw:?}");
+        let freeze = guest
+            .run_unblocked(&freeze_guest_filesystems_command_in(&dir, "tok"))
+            .wait()
+            .unwrap();
+        assert!(!freeze.success());
+        assert_eq!(
+            guest.frozen(),
+            Vec::<String>::new(),
+            "log: {:?}",
+            guest.log()
+        );
+    }
+
+    /// The freeze exec is killed while its rootfs freeze is inside FIFREEZE, and the ioctl
+    /// returns only after one thaw's lock wait has run out: that thaw unfreezes nothing (the
+    /// freeze has not landed) and reports [`THAW_FREEZE_STILL_LOCKED`]. The next try, run
+    /// once the freeze has landed and its lock is gone, unfreezes it (#2351).
+    /// RED WITHOUT THE RETRY: the one thaw returns `exit 4` and `frozen._` stays.
+    #[test]
+    fn a_freeze_that_lands_after_one_thaws_wait_is_thawed_by_the_next_try() {
+        let guest = FakeFreezeGuest::new();
+        let dir = guest.mark_dir();
+        let mut freeze = Some(guest.run_held(&freeze_guest_filesystems_command_in(&dir, "tok")));
+        guest.wait_until_freezing();
+        let thaw = thaw_guest_filesystems_command_in(&dir, Some("tok"), 1);
+        let mut codes = Vec::new();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let outcome = runtime.block_on(thaw_until_the_freeze_lets_go(
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(2),
+            |_limit| {
+                if !codes.is_empty() {
+                    if let Some(mut freeze) = freeze.take() {
+                        guest.release_freeze();
+                        guest.wait_until_landed();
+                        // SAFETY: kill(2) of the process group this test spawned.
+                        let pgid = freeze.id() as libc::pid_t;
+                        assert_eq!(unsafe { libc::kill(-pgid, libc::SIGKILL) }, 0);
+                        freeze.wait().unwrap();
+                    }
+                }
+                let out = guest.command(&thaw).output().unwrap();
+                let code = out.status.code().unwrap_or(-1);
+                codes.push(code);
+                std::future::ready(Ok((code, String::from_utf8_lossy(&out.stderr).to_string())))
+            },
+        ));
+        if let Some(mut freeze) = freeze.take() {
+            guest.release_freeze();
+            guest.wait_until_landed();
+            // SAFETY: kill(2) of the process group this test spawned.
+            let pgid = freeze.id() as libc::pid_t;
+            assert_eq!(unsafe { libc::kill(-pgid, libc::SIGKILL) }, 0);
+            freeze.wait().unwrap();
+        }
+        assert_eq!(
+            guest.frozen(),
+            Vec::<String>::new(),
+            "outcome: {outcome}, log: {:?}",
+            guest.log()
+        );
+        assert_eq!(outcome, "ok");
+        assert_eq!(codes, [THAW_FREEZE_STILL_LOCKED, 0]);
+    }
+
+    /// A guest that keeps reporting the freeze's lock held is asked at most `bound /
+    /// try_needs` times, and never once `try_needs` of the bound is not left: the tries are
+    /// bounded even when each returns at once.
+    #[test]
+    fn thaw_tries_stop_at_the_bound() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut tries = 0;
+        let outcome = runtime.block_on(thaw_until_the_freeze_lets_go(
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(2),
+            |_limit| {
+                tries += 1;
+                std::future::ready(Ok((THAW_FREEZE_STILL_LOCKED, "held".to_string())))
+            },
+        ));
+        assert_eq!(tries, 5);
+        assert_eq!(outcome, "exit 4: held (try 5 within 10s)");
+        let mut tries = 0;
+        let outcome = runtime.block_on(thaw_until_the_freeze_lets_go(
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(2),
+            |_limit| {
+                tries += 1;
+                std::future::ready(Ok((3, "no mark".to_string())))
+            },
+        ));
+        assert_eq!(tries, 1, "only a held lock is tried again");
+        assert_eq!(outcome, "exit 3: no mark (try 1 within 10s)");
     }
 
     /// Fail unless each of `steps` appears in `body`, in that order.
@@ -12799,6 +13874,121 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         assert!(args.contains("if pause_preceded {\n        let host_time = crate::utils::host_clock_now().as_nanos().to_string();"));
     }
 
+    /// A create whose source keeps running holds a source guard from before its first
+    /// change until after its own reopen, on both backends, and hands the guard the per-VM
+    /// snapshot lock (#1936, `snapshot_guard`). The guard is armed before the prepare, told
+    /// before the pause, and stood down only after the reopen on each of the three paths
+    /// that reopen (failed prepare, failed pause, after the save), so a create killed
+    /// anywhere between the first and the last is undone by the guard. A guard that cannot
+    /// be told of the pause reopens the guest and returns before the pause. No fake VMM can
+    /// drive these functions; `test_lifecycle_interleave_killed_snapshot_create_resumes_its_source`
+    /// kills one.
+    #[test]
+    fn a_source_that_keeps_running_is_guarded_from_its_prepare_to_its_reopen() {
+        let source = include_str!("common.rs");
+        for (name, prepare, pause, lost_guard_reopen, reopens) in [
+            (
+                "create_snapshot_core",
+                "\"--prepare-snapshot-network\"",
+                "state: \"Paused\".to_string()",
+                "reopen_source_network(vsock_socket_path, &snapshot_config.vm_id, false)",
+                [
+                    "reopen_source_after_failed_prepare(",
+                    "resume_paused_source(",
+                    "resume_paused_source(",
+                ],
+            ),
+            (
+                "create_snapshot_ch",
+                "guest.prepare(",
+                ".pause_vm()",
+                ".reopen_after_lost_guard(",
+                [
+                    ".reopen_after_failed_prepare(",
+                    ".resume(&snapshot_config.vm_id)",
+                    ".resume(&snapshot_config.vm_id)",
+                ],
+            ),
+        ] {
+            let body = body_of(source, &format!("pub async fn {name}("));
+            assert_in_order(
+                name,
+                body,
+                &[
+                    if name == "create_snapshot_core" {
+                        "SnapshotSourceDisposition::Resume => Some(match lent_guard {"
+                    } else {
+                        "SnapshotSourceDisposition::Resume => Some(super::snapshot_guard::SourceGuard::spawn("
+                    },
+                    "SnapshotSourceDisposition::LeavePaused => None,",
+                    "guard.arm().await",
+                    prepare,
+                    "guard.mark(super::snapshot_guard::PAUSE)",
+                    pause,
+                ],
+            );
+            let spawn = &body[body.find("SourceGuard::spawn(").unwrap()..];
+            let spawn = &spawn[..spawn.find("LeavePaused => None").unwrap()];
+            assert!(
+                spawn.contains("vm_lock,"),
+                "{name} hands the guard its lock"
+            );
+            assert_eq!(body.matches("guard.disarm().await").count(), 3, "{name}");
+            // A failed PAUSE mark reopens the guest and returns before the pause.
+            let marked = body
+                .find("guard.mark(super::snapshot_guard::PAUSE)")
+                .unwrap();
+            let between = &body[marked..body.find(pause).unwrap()];
+            assert!(
+                between.contains(lost_guard_reopen)
+                    && between.contains("return combine_snapshot_boundary_results("),
+                "{name} pauses the VM after its guard could not be told about the pause"
+            );
+            let mut from = 0;
+            for reopen in reopens {
+                let at = from
+                    + body[from..]
+                        .find(reopen)
+                        .unwrap_or_else(|| panic!("{name}: no {reopen} after offset {from}"));
+                let disarm = at + body[at..].find("guard.disarm().await").unwrap();
+                let result = at
+                    + body[at..]
+                        .find("combine_snapshot_boundary_results(")
+                        .unwrap();
+                assert!(
+                    disarm < result,
+                    "{name}: the guard stands down after {reopen} only once the path has returned"
+                );
+                from = disarm;
+            }
+        }
+        // The guard's undo is the create's own reopen, the one that records the gate on the
+        // VM's state and reads the boundary's token from it.
+        let guard = include_str!("snapshot_guard.rs");
+        assert!(guard.contains("super::common::reopen_source_network(vsock, vm_id, paused)"));
+        // `cmd_snapshot_create` also hands it to the disk-only creator, whose guard holds it.
+        for (file, caller, creators) in [
+            (
+                include_str!("snapshot.rs"),
+                "async fn cmd_snapshot_create(",
+                // the disk-only creator, the memory creator, and the warm path's guard
+                4,
+            ),
+            (
+                include_str!("podman/snapshot.rs"),
+                "async fn create_podman_snapshot(",
+                2,
+            ),
+        ] {
+            let body = body_of(file, caller);
+            assert_eq!(
+                body.matches("&_vm_lock,").count(),
+                creators,
+                "{caller} hands every creator the per-VM snapshot lock it holds"
+            );
+        }
+    }
+
     /// A memory snapshot's balloon record is read from the VMM inside
     /// `create_snapshot_core`: after the pause, so nothing can change the target
     /// between the read and the save, and before the save, so the record is the
@@ -13023,6 +14213,34 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             4,
             "a function other than record_snapshot_staging_in and the three creators names a \
              snapshot's staging directory: record it there and list it here"
+        );
+    }
+
+    /// A disk-only create arms its source guard before the freeze and stands it down only
+    /// after its own unfreeze, so a create killed anywhere in between has its guest thawed
+    /// by the guard (#1939). `killed_disk_only_create_thaws_its_source`
+    /// (tests/test_lifecycle_interleave.rs) kills a real one at the failpoint named here.
+    #[test]
+    fn a_disk_only_create_is_guarded_from_its_freeze_to_its_unfreeze() {
+        let source = include_str!("common.rs");
+        let body = body_of(source, "pub async fn create_disk_only_snapshot_core(");
+        assert_in_order(
+            "create_disk_only_snapshot_core",
+            body,
+            &[
+                "SourceGuard::spawn(",
+                "source_guard.mark(super::snapshot_guard::FREEZE)",
+                "let freeze_out =",
+                "failpoint::hit_async(\"snapshot.disk_only.frozen\")",
+                "let unfreeze_result =",
+                "let disarmed = source_guard.disarm().await;",
+                "captured?;",
+            ],
+        );
+        assert_eq!(
+            body.matches("source_guard.disarm().await").count(),
+            2,
+            "a way out of the freeze window that does not stand the guard down"
         );
     }
 

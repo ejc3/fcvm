@@ -795,6 +795,9 @@ def unit_command(unit_text, agent_env, name):
             value = agent_env
         props += ["-p", key + "=" + value]
     need(command, "the agent unit has no ExecStart")
+    # Last, so it replaces the unit's Restart=: an agent that crashes at its start and comes up
+    # on a restart must fail the proof, not pass it.
+    props += ["-p", "Restart=no"]
     return ["systemd-run", "--unit", name, "--collect", "--quiet", "--pipe", *props, *command]
 
 

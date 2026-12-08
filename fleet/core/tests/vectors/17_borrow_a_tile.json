@@ -335,7 +335,7 @@
         "id": "c2",
         "name": "claim_gpu",
         "outcome": "refused",
-        "summary": "1 of 1 wall tiles are already lent to visitors; try again when one returns",
+        "summary": "claim_gpu refused",
         "viewer": "v2"
       },
       {

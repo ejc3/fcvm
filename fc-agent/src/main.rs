@@ -29,6 +29,7 @@ mod payload_freeze;
 mod proxy;
 mod relay_socket;
 mod restore;
+mod restore_nudge;
 mod retired_address;
 mod snapshot_network;
 mod system;
@@ -161,6 +162,17 @@ async fn main() {
             let args: Vec<String> = std::env::args().collect();
             Some(match snapshot_network::boundary_token(&args) {
                 Err(error) => Err(error),
+                // Refused before anything changes: this guest's agent took its container
+                // over and lacks the boot's state a restore needs (#2158).
+                Ok(_)
+                    if container::taken_over(std::path::Path::new(container::TAKEN_OVER_MARK)) =>
+                {
+                    Err(anyhow::anyhow!(
+                        "this guest's agent took its container over after the agent that \
+                         launched it died, and a snapshot of it would not restore correctly; \
+                         restart the VM to snapshot it"
+                    ))
+                }
                 Ok(token) => {
                     snapshot_network::prepare_snapshot_network(token, payload_freeze::freeze)
                         .await
@@ -218,12 +230,15 @@ async fn main() {
     // They run podman (the container's GPU hook) as the container's user, whose
     // context the agent set up and recorded.
     let gpu_result = match one_shot.as_deref() {
+        // The host passes its create's token as the next argument.
         Some("--gpu-park") => Some(match container::restore_podman_cmd_prefix() {
-            Ok(()) => gpu_park::park().await.map(|_| ()),
+            Ok(()) => gpu_park::park(std::env::args().nth(2).as_deref())
+                .await
+                .map(|_| ()),
             Err(e) => Err(e),
         }),
         Some("--gpu-unpark") => Some(match container::restore_podman_cmd_prefix() {
-            Ok(()) => gpu_park::unpark_source().await,
+            Ok(()) => gpu_park::unpark_source(std::env::args().nth(2).as_deref()).await,
             Err(e) => Err(e),
         }),
         _ => None,
@@ -488,7 +503,7 @@ mod tests {
     fn the_gpu_one_shots_take_the_agents_podman_prefix_first() {
         let source = include_str!("main.rs");
         let code = source.split("#[cfg(test)]").next().unwrap();
-        for one_shot in ["gpu_park::park()", "gpu_park::unpark_source()"] {
+        for one_shot in ["gpu_park::park(", "gpu_park::unpark_source("] {
             let call = code.find(one_shot).expect(one_shot);
             let arm = code[..call].rfind("Some(\"--gpu-").unwrap();
             assert!(

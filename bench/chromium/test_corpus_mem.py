@@ -3524,6 +3524,13 @@ class StrayPreflight(unittest.TestCase):
         self.patch(lambda *_a, **_k: Completed(0, "4242 firecracker --api-sock x\n", ""))
         self.assertIn("firecracker", corpus_mem.stray_vmm_processes())
 
+    def test_the_btrfs_commit_helper_is_not_a_stray(self):
+        """`fcvm __btrfs-kick` (src/storage/cleaner.rs) waits for one btrfs commit after
+        a deletion and exits; its name matches the pattern, and it is not a VMM."""
+        self.patch(lambda *_a, **_k: Completed(
+            0, "4243 /usr/local/bin/fcvm __btrfs-kick 7 /mnt/fcvm-btrfs/snapshots\n", ""))
+        self.assertEqual(corpus_mem.stray_vmm_processes(), "")
+
     def assert_blocks(self):
         """SystemExit with a NON-ZERO code. `sys.exit(0)` is also a SystemExit,
         and a preflight that exits clean is the fail-open this refuses."""
@@ -7100,11 +7107,14 @@ os.fsync = _fsync
         child = subprocess.Popen([sys.executable, "-c", "import time;"
                                   " time.sleep(120)"])
         try:
-            for signum, expected in ((None, "S"), (signal.SIGSTOP, "T")):
+            # A stopped child reads "T", or "t" (tracing stop) when the suite runs
+            # under a tracer, as CI's bench job does (scripts/ci-trigger-paths.py).
+            for signum, states in ((None, ("S",)), (signal.SIGSTOP, ("T", "t"))):
+                expected = states[0]
                 if signum is not None:
                     os.kill(child.pid, signum)
                 deadline = time.monotonic() + 5
-                while proc_state(child.pid) != expected:
+                while proc_state(child.pid) not in states:
                     if time.monotonic() >= deadline:
                         self.fail(f"child never reached state {expected}")
                     time.sleep(0.01)

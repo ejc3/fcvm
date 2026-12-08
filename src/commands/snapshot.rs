@@ -256,6 +256,9 @@ pub async fn cmd_snapshot(args: SnapshotArgs) -> Result<()> {
         SnapshotCommands::Import(import_args) => {
             super::snapshot_import::cmd_snapshot_import(import_args).await
         }
+        SnapshotCommands::SourceGuard(guard_args) => {
+            super::snapshot_guard::cmd_snapshot_source_guard(guard_args).await
+        }
     }
 }
 
@@ -1811,6 +1814,9 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
             snapshot_config.clone(),
             &vm_disk_path,
             fc_agent_vsock(&vsock_socket_path)?,
+            &socket_path,
+            vm_state.config.hypervisor.into(),
+            &_vm_lock,
         )
         .await?;
         None
@@ -1850,7 +1856,7 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                 use crate::firecracker::FirecrackerClient;
                 let vsock_socket_path = fc_agent_vsock(&vsock_socket_path)?;
                 let client = FirecrackerClient::new(socket_path.clone())?;
-                let core = || {
+                let core = |lent_guard: Option<super::snapshot_guard::SourceGuard>| {
                     super::common::create_snapshot_core(
                         &client,
                         snapshot_config.clone(),
@@ -1866,20 +1872,83 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                             super::common::SnapshotSourceDisposition::Resume
                         },
                         args.memory_dir.as_deref(),
+                        &_vm_lock,
+                        lent_guard,
                     )
                 };
                 if args.gpu_warm {
                     let devices =
                         crate::firecracker::api::DevicePassthrough::for_gpus(&vm_state.config.gpus)
                             .unwrap_or_default();
+                    anyhow::ensure!(
+                        devices.len() <= super::snapshot_guard::MAX_GUARDED_GPUS,
+                        "--gpu-warm guards at most {} GPUs; the VM has {}",
+                        super::snapshot_guard::MAX_GUARDED_GPUS,
+                        devices.len()
+                    );
+                    // One guard for the whole create, before the park: if this process is
+                    // killed with the GPUs parked or detached, its undo gives them back
+                    // after the resume and reopen (#1939). A source left paused has
+                    // nothing to resume into, so it gets none.
+                    // Names this create's park to the guest, so the guard's unpark can
+                    // cancel a park that has yet to begin (#2330).
+                    let create_token = uuid::Uuid::new_v4().simple().to_string();
+                    let guard = if args.stop {
+                        None
+                    } else {
+                        Some(super::snapshot_guard::SourceGuard::spawn(
+                            &super::snapshot_guard::GuardTarget {
+                                hypervisor: crate::cli::Hypervisor::Firecracker,
+                                api_socket: client.socket_path(),
+                                vsock_socket: Some(vsock_socket_path),
+                                vm_id: &vm_state.vm_id,
+                                snapshot: &snapshot_config.name,
+                                resume_timeout: std::time::Duration::from_secs(
+                                    super::common::snapshot_timeout_secs(
+                                        snapshot_config.metadata.memory_mib,
+                                    ),
+                                ),
+                                create_token: Some(&create_token),
+                            },
+                            &_vm_lock,
+                        )?)
+                    };
                     let mut steps = FirecrackerWarmGpu {
                         client: &client,
                         vsock_socket: vsock_socket_path,
                         vm_id: &vm_state.vm_id,
                         core: Some(core),
+                        guard,
+                        create_token: &create_token,
                         timings: Vec::new(),
                     };
                     let warm = crate::gpu::warm_gpu_snapshot(&mut steps, &devices).await;
+                    // Every GPU step has run or been given up on: the guard stands down.
+                    // The lent guard's core only reported its reopen, so this is the one
+                    // check that the guard started: a create it did not guard fails.
+                    let guard_result = match steps.guard.take() {
+                        Some(guard) => guard.disarm().await,
+                        None => Ok(()),
+                    };
+                    let warm = match (warm, guard_result) {
+                        (warm, Ok(())) => warm,
+                        // Published and Firecracker's dirty bitmap is reset: keep the
+                        // snapshot, so it is recorded as the VM's diff parent, and report
+                        // the guard beside the recovery failure afterwards.
+                        (Ok(mut warm), Err(guard_error)) => {
+                            let guard_failure = format!(
+                                "the warm snapshot's source guard did not stand down: {guard_error:#}"
+                            );
+                            warm.recovery = Some(match warm.recovery.take() {
+                                Some(recovery) => recovery.context(guard_failure),
+                                None => anyhow::anyhow!(guard_failure),
+                            });
+                            Ok(warm)
+                        }
+                        (Err(error), Err(guard_error)) => Err(error.context(format!(
+                            "and the warm snapshot's source guard did not stand down: {guard_error:#}"
+                        ))),
+                    };
                     info!(
                         snapshot = %snapshot_name,
                         gpus = devices.len(),
@@ -1892,7 +1961,7 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                     gpu_recovery_failure = warm.recovery;
                     Some(warm.snapshot)
                 } else {
-                    Some(core().await?)
+                    Some(core(None).await?)
                 }
             }
             crate::hypervisor::Backend::CloudHypervisor => {
@@ -1909,6 +1978,7 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                     } else {
                         super::common::SnapshotSourceDisposition::Resume
                     },
+                    &_vm_lock,
                 )
                 .await?;
                 None
@@ -2326,21 +2396,61 @@ struct FirecrackerWarmGpu<'a, F> {
     vsock_socket: &'a Path,
     vm_id: &'a str,
     core: Option<F>,
+    /// The create's source guard, told each GPU step (None for a source left paused).
+    guard: Option<super::snapshot_guard::SourceGuard>,
+    /// Passed to `--gpu-park` and `--gpu-unpark`, as the guard passes it to its unpark.
+    create_token: &'a str,
     /// `step=ms` for each step taken, for the log line.
     timings: Vec<String>,
 }
 
+impl<F> FirecrackerWarmGpu<'_, F> {
+    /// Tell the create's source guard one GPU step. A guard that cannot be told is gone.
+    async fn tell_guard(&self, byte: u8) -> Result<()> {
+        match &self.guard {
+            Some(guard) => guard.mark(byte).await,
+            None => Ok(()),
+        }
+    }
+
+    /// The guard's index for a device id made by `DevicePassthrough::for_gpus`.
+    fn index_of(id: &str) -> Result<u8> {
+        id.strip_prefix("gpu")
+            .and_then(|i| i.parse::<u8>().ok())
+            .filter(|i| (*i as usize) < super::snapshot_guard::MAX_GUARDED_GPUS)
+            .with_context(|| format!("device id {id} is not one the source guard tracks"))
+    }
+}
+
 impl<F, Fut> crate::gpu::WarmGpuSteps for FirecrackerWarmGpu<'_, F>
 where
-    F: FnOnce() -> Fut,
+    F: FnOnce(Option<super::snapshot_guard::SourceGuard>) -> Fut,
     Fut: std::future::Future<Output = Result<super::common::PublishedMemoryFile>>,
 {
     type Snapshot = super::common::PublishedMemoryFile;
 
     async fn park(&mut self) -> Result<()> {
         let started = std::time::Instant::now();
-        let result =
-            super::common::run_fc_agent_one_shot(self.vsock_socket, self.vm_id, "--gpu-park").await;
+        // Before the exec, so a create killed while it runs has its guest unparked. A guard
+        // that cannot be told is gone: nothing would undo a park, so none is started.
+        self.tell_guard(super::snapshot_guard::GPU_PARKING)
+            .await
+            .context("the snapshot source guard is gone; the GPUs were not parked")?;
+        let mut result = super::common::run_fc_agent_one_shot(
+            self.vsock_socket,
+            self.vm_id,
+            &["--gpu-park", self.create_token],
+        )
+        .await;
+        if result.is_ok() {
+            if let Err(error) = self.tell_guard(super::snapshot_guard::GPU_PARKED).await {
+                // Nothing would give the GPUs back if this create died now: do not go on.
+                let unparked = crate::gpu::GpuRecoverySteps::unpark(self).await;
+                result = Err(error.context(format!(
+                    "the snapshot source guard is gone; unparked the GPUs again: {unparked:?}"
+                )));
+            }
+        }
         self.timings
             .push(format!("park_ms={}", started.elapsed().as_millis()));
         result
@@ -2348,7 +2458,18 @@ where
 
     async fn detach(&mut self, id: &str) -> Result<()> {
         let started = std::time::Instant::now();
+        let index = Self::index_of(id)?;
+        // Told before the call: the VMM carries a request out whether or not this process
+        // is still there to hear the answer.
+        self.tell_guard(super::snapshot_guard::GPU_DETACHING | index)
+            .await?;
         let result = self.client.detach_passthrough(id).await;
+        if result.is_err() {
+            // Still attached as far as this create knows: the guard has nothing to attach.
+            let _ = self
+                .tell_guard(super::snapshot_guard::GPU_ATTACHED | index)
+                .await;
+        }
         self.timings
             .push(format!("detach_{id}_ms={}", started.elapsed().as_millis()));
         result
@@ -2357,15 +2478,30 @@ where
     async fn snapshot(&mut self) -> Result<super::common::PublishedMemoryFile> {
         let core = self.core.take().context("the snapshot step runs once")?;
         let started = std::time::Instant::now();
-        let result = core().await;
+        let result = core(self.guard.as_ref().map(|guard| guard.lend())).await;
         self.timings
             .push(format!("snapshot_ms={}", started.elapsed().as_millis()));
         result
     }
+}
 
+impl<F, Fut> crate::gpu::GpuRecoverySteps for FirecrackerWarmGpu<'_, F>
+where
+    F: FnOnce(Option<super::snapshot_guard::SourceGuard>) -> Fut,
+    Fut: std::future::Future<Output = Result<super::common::PublishedMemoryFile>>,
+{
     async fn attach(&mut self, device: &crate::firecracker::api::DevicePassthrough) -> Result<()> {
         let started = std::time::Instant::now();
         let result = self.client.attach_passthrough(device).await;
+        if result.is_ok() {
+            // A guard that is gone sees this create as stopped and has its own record.
+            if let Err(error) = self
+                .tell_guard(super::snapshot_guard::GPU_ATTACHED | Self::index_of(&device.id)?)
+                .await
+            {
+                warn!(error = %format!("{error:#}"), device = %device.id, "telling the source guard of the attach");
+            }
+        }
         self.timings.push(format!(
             "attach_{}_ms={}",
             device.id,
@@ -2376,9 +2512,17 @@ where
 
     async fn unpark(&mut self) -> Result<()> {
         let started = std::time::Instant::now();
-        let result =
-            super::common::run_fc_agent_one_shot(self.vsock_socket, self.vm_id, "--gpu-unpark")
-                .await;
+        let result = super::common::run_fc_agent_one_shot(
+            self.vsock_socket,
+            self.vm_id,
+            &["--gpu-unpark", self.create_token],
+        )
+        .await;
+        if result.is_ok() {
+            if let Err(error) = self.tell_guard(super::snapshot_guard::GPU_UNPARKED).await {
+                warn!(error = %format!("{error:#}"), "telling the source guard of the unpark");
+            }
+        }
         self.timings
             .push(format!("unpark_ms={}", started.elapsed().as_millis()));
         result
@@ -2553,6 +2697,11 @@ async fn cmd_snapshot_serve(args: SnapshotServeArgs) -> Result<()> {
     .await
     .context("creating UFFD server")?;
     let socket_path = server.socket_path().to_path_buf();
+    // Registered before the bind so a signal that arrives once the socket exists is caught.
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sigint = signal(SignalKind::interrupt())?;
+    // Bind before anything names the socket: the ready record below promises it exists.
+    server.bind().context("binding the memory server socket")?;
 
     // Save serve state for tracking
     let serve_id = generate_vm_id();
@@ -2616,10 +2765,6 @@ async fn cmd_snapshot_serve(args: SnapshotServeArgs) -> Result<()> {
         // A caller that waits for this line would otherwise wait with nothing saying why.
         warn!(%error, "could not write the serve ready record to stdout");
     }
-
-    // Setup signal handlers
-    let mut sigterm = signal(SignalKind::terminate())?;
-    let mut sigint = signal(SignalKind::interrupt())?;
 
     // Run server in background task with cancellation token
     let server_cancel = tokio_util::sync::CancellationToken::new();
@@ -2815,14 +2960,14 @@ async fn cmd_snapshot_serve(args: SnapshotServeArgs) -> Result<()> {
     }
 
     // Clean up socket file
-    if let Err(e) = std::fs::remove_file(&socket_path) {
+    if let Err(e) = remove_serve_socket(&socket_path) {
         warn!(
             "failed to remove socket file {}: {}",
             socket_path.display(),
             e
         );
     } else {
-        info!("removed socket file: {}", socket_path.display());
+        info!("socket file gone: {}", socket_path.display());
     }
 
     // Delete serve state
@@ -6833,8 +6978,33 @@ fn clone_may_pool(vmm_takes_a_tap_queue: bool, confined: bool) -> bool {
     vmm_takes_a_tap_queue && !confined
 }
 
+/// Removes a stopped memory server's socket. The server's own `Drop` unlinks it when the
+/// server task ends, so on a normal stop the file is already gone and that is not an error.
+fn remove_serve_socket(socket_path: &Path) -> std::io::Result<()> {
+    crate::state::manager::remove_if_exists(socket_path)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_serve_socket_the_server_already_removed_is_not_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("uffd-gone.sock");
+        remove_serve_socket(&gone).expect("a socket the server removed first is the normal stop");
+        let present = dir.path().join("uffd-present.sock");
+        std::fs::write(&present, b"").unwrap();
+        remove_serve_socket(&present).unwrap();
+        assert!(!present.exists());
+
+        // The serve's cleanup removes its socket through this function, not a bare unlink.
+        let source = include_str!("snapshot.rs");
+        let code = &source[..source.find("#[cfg(test)]").unwrap()];
+        let serve = &code[code.find("async fn cmd_snapshot_serve(").unwrap()..];
+        let serve = &serve[..serve.find("\n}\n").unwrap()];
+        assert!(serve.contains("remove_serve_socket(&socket_path)"));
+        assert!(!serve.contains("remove_file("));
+    }
+
     #[test]
     fn a_confined_clone_builds_its_own_namespace() {
         assert!(super::clone_may_pool(true, false));
@@ -7254,6 +7424,26 @@ mod tests {
         };
         drop(early);
         assert_eq!(refills(), 1);
+    }
+
+    #[test]
+    fn the_serve_binds_its_socket_before_it_writes_the_ready_record() {
+        let code = include_str!("snapshot.rs");
+        let code = &code[..code.find("#[cfg(test)]\nmod tests {").unwrap()];
+        let bind = code
+            .find("server.bind().context(\"binding the memory server socket\")")
+            .expect("cmd_snapshot_serve never binds the socket before the record");
+        let record = code.find("&serve_ready_record(").expect("no ready record");
+        let spawn = code
+            .find("server.run(server_cancel_clone)")
+            .expect("no run spawn");
+        let state = code
+            .find(".save_state(&serve_state)")
+            .expect("no serve state save");
+        assert!(
+            bind < state && bind < record && record < spawn,
+            "the socket must be bound before the serve state and the ready record name it"
+        );
     }
 
     #[test]

@@ -396,7 +396,7 @@
         "id": "c2",
         "name": "claim_gpu",
         "outcome": "refused",
-        "summary": "the GPUs are asleep",
+        "summary": "claim_gpu refused",
         "viewer": "v4"
       }
     ],

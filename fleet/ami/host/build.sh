@@ -165,7 +165,10 @@ X
   systemctl daemon-reload
   # The agent starts once the store is restored, on a host whose boot wrote agent.env. The
   # prefetch reads the agent's launch files from the root volume first (warm-root.sh).
-  systemctl enable fcvm-fleet-vfio.service fcvm-fleet-store.service fcvm-fleet-agent.service fcvm-fleet-prefetch.service
+  systemctl enable fcvm-fleet-vfio.service fcvm-fleet-store.service fcvm-fleet-prefetch.service
+  # reenable: the agent is wanted by the store, and a builder from a base image still holds
+  # the multi-user.target symlink an older image enabled.
+  systemctl reenable fcvm-fleet-agent.service
   # Units a GPU host does not use. At the first boot each reads its files from the lazily
   # loaded root volume while the store is restored (podman's own units, apport, fwupd,
   # ModemManager, udisks2 and the rest started within 1 s of the store on a cold boot).

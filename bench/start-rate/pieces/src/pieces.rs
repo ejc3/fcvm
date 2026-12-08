@@ -559,8 +559,24 @@ async fn restore(args: &PieceArgs, held: &mut Held, stages: &mut Stages) -> Resu
     Ok(())
 }
 
+/// The first error of a series of steps that must all run.
+#[derive(Default)]
+struct FirstError(Option<anyhow::Error>);
+
+impl FirstError {
+    fn note<T>(&mut self, step: &str, result: Result<T>) {
+        if let Err(error) = result {
+            self.0
+                .get_or_insert_with(|| error.context(format!("teardown: {step}")));
+        }
+    }
+}
+
+/// Every step runs, whatever an earlier one did: a pasta or disk that fails to clean up must
+/// not leave the runtime directory and the state record behind. The first error is returned.
 async fn teardown(held: &mut Held) -> Result<Stages> {
     let mut stages = Stages::new();
+    let mut first = FirstError::default();
     if let Some(vm) = held.kvm.take() {
         let t = Instant::now();
         drop(vm);
@@ -587,7 +603,7 @@ async fn teardown(held: &mut Held) -> Result<Stages> {
     }
     if let Some(mut network) = held.network.take() {
         let t = Instant::now();
-        network.cleanup().await?;
+        first.note("pasta", network.cleanup().await);
         stages.push(("pasta", ms(t)));
     }
     if let Some((mut child, _)) = held.holder.take() {
@@ -597,15 +613,18 @@ async fn teardown(held: &mut Held) -> Result<Stages> {
     }
     if let Some(disk) = held.disk.take() {
         let t = Instant::now();
-        disk.cleanup().await?;
+        first.note("disk", disk.cleanup().await);
         stages.push(("disk", ms(t)));
     }
     if let Some(dir) = held.runtime_dir.take() {
         let t = Instant::now();
-        match tokio::fs::remove_dir_all(&dir).await {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
-        }
+        first.note(
+            "runtime-dir",
+            match tokio::fs::remove_dir_all(&dir).await {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+                _ => Ok(()),
+            },
+        );
         stages.push(("runtime-dir", ms(t)));
     }
     if let Some(dir) = held.disk_dir.take() {
@@ -618,10 +637,13 @@ async fn teardown(held: &mut Held) -> Result<Stages> {
     }
     if let Some(manager) = held.state.take() {
         let t = Instant::now();
-        manager.delete_state(&held.vm_id).await?;
+        first.note("state", manager.delete_state(&held.vm_id).await);
         stages.push(("state", ms(t)));
     }
-    Ok(stages)
+    match first.0 {
+        Some(error) => Err(error),
+        None => Ok(stages),
+    }
 }
 
 /// Answer every connection with an empty 200 and close it.
@@ -732,5 +754,43 @@ mod confine_tests {
             "{body}"
         );
         assert!(!body.contains(".expect("), "{body}");
+    }
+}
+
+#[cfg(test)]
+mod teardown_tests {
+    use super::*;
+
+    /// A step that fails does not stop the ones after it: the runtime directory step fails
+    /// here and the state record, the last step, is still deleted. The error is the first.
+    #[tokio::test]
+    async fn teardown_runs_every_step_and_reports_the_first_error() {
+        let dir = tempfile::tempdir().unwrap();
+        // The state manager's own directory, apart from the scratch files below.
+        let state_dir = tempfile::tempdir().unwrap();
+        let manager = fcvm::state::StateManager::new(state_dir.path().to_path_buf());
+        manager.init().await.unwrap();
+        let mut vm_state = fcvm::state::VmState::new("vm-teardown".into(), "t".into(), 1, 256);
+        vm_state.name = Some("vm-teardown".into());
+        manager.claim_name(&mut vm_state).await.unwrap();
+        manager.load_state("vm-teardown").await.expect("claimed");
+        let file = dir.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+        let mut held = Held {
+            vm_id: "vm-teardown".into(),
+            // Not a directory, so removing something under it fails with ENOTDIR.
+            runtime_dir: Some(file.join("sub")),
+            state: Some(manager),
+            ..Default::default()
+        };
+        let error = teardown(&mut held)
+            .await
+            .expect_err("the runtime dir step fails");
+        assert!(format!("{error:#}").contains("runtime-dir"), "{error:#}");
+        let manager = fcvm::state::StateManager::new(state_dir.path().to_path_buf());
+        assert!(
+            manager.load_state("vm-teardown").await.is_err(),
+            "the state step must still have run"
+        );
     }
 }

@@ -70,6 +70,11 @@ fn main() -> Result<()> {
     if let Some(result) = fcvm::network::netns_agent::main_if_agent() {
         return result;
     }
+    // The btrfs commit request's helper, `fcvm __btrfs-kick`, likewise: one ioctl and exit.
+    if let Some(code) = fcvm::storage::cleaner::main_if_helper() {
+        std::process::exit(code);
+    }
+    fcvm::storage::cleaner::enable();
 
     // Everything that mutates PROCESS-WIDE state runs here, on the one thread
     // that exists, before the tokio runtime is built.

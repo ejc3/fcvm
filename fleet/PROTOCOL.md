@@ -216,7 +216,7 @@ Intents:
 | `restart_now` | `{}` | starts a race now (below); refused while the global cooldown runs (`race.cooldown_until`), and when its EC2 launches (one per EC2 tile) would pass the viewers' EC2 launch budget (below) |
 | `relaunch` | `{"tile": "fcvm:3"}` (a tile id) or `{"tile": "slot-3"}` / `{"tile": "ec2-2"}` (a slot id) | bumps that slot's generation; refused for a dark tile, a draining host, a borrowed GPU, or a second relaunch from the client within 2 s; for an EC2 tile also within 90 s of that tile's last launch (anyone's relaunch, a race, or its launch at a wake) and past the viewers' EC2 launch budget (below) |
 | `nudge` | `{"target": "<viewpoint>"}` | a vote in the open vote (below), among `nudges.targets`; one vote per client, the latest counts; a pick of the hold just decided (`nudges.next`) is accepted and changes nothing; refused only for a target not offered |
-| `word` | `{"text": "hello", "text_style": "skywriting"}` | 1 to 28 characters (the renderer's limit) after collapsing whitespace, no control characters, one per client per 5 s; checked together with every word in the sky first (below). `text_style` is how the renderer draws it (#1178): `lockup` (when absent or null), `skywriting` or `landmark`; anything else is refused before the text check |
+| `word` | `{"text": "hello", "text_style": "skywriting"}` | 1 to 28 characters (the renderer's limit) after collapsing whitespace, under the same character rule as `renders_overlay`, one per client per 5 s; checked together with every word in the sky first (below). `text_style` is how the renderer draws it (#1178): `lockup` (when absent or null), `skywriting` or `landmark`; anything else is refused before the text check |
 | `light` | `{"pos": [x, y, z], "color": [r, g, b]}` | one per client per second; each client keeps its latest 3 (its oldest goes); `color` components are clamped to [0, 1], then scaled so they add up to at most 2; the scene keeps the latest 32 |
 | `claim_gpu` | `{"token": "<32 to 128 letters, digits, - or _>"}` | a GPU of your own for 60 s (below). `token`, made by the page, becomes the claim's token, so the page knows it before any `claim` message and can take the claim back after a reconnect; a claim without a well-formed token is refused unrecorded. Its args are never in `actions` |
 | `release_gpu` | `{"claim": "claim-3"}` (or `{}`) | ends your claim early; a `claim` that is not yours is refused |
@@ -1699,7 +1699,7 @@ host to the page on the host's frame socket; the coordinator carries the summary
 | `build` | what runs, by name, for the `Setup` lists (absent when empty) |
 | `report`, `report_at` | the host's last report as it sent it (below), and when the coordinator received it; absent before the first |
 | `draining` | true once the host reported a spot interruption notice; absent otherwise |
-| `frame_url`, `frame_url_v4` | the host's frame socket and its IPv4-only name: with the coordinator's subzone, the names it published for the addresses the hello gave (`renders-<host>-<token>`, below; absent until published), otherwise the report's |
+| `frame_url`, `frame_url_v4` | the host's frame socket and its IPv4-only name: with the coordinator's subzone, the names it published for the addresses the hello gave (`renders-<host>-<token>`, below; absent until published), otherwise the report's; absent while the last report says `serving: false` |
 | `overlay` | `{"text"?, "transform"?, "chromium_only", "until", "seq"}`: what viewers put on every page; absent with none |
 | `transforms` | `{"both": [...], "chromium_only": [...]}`: the names a viewer may pick from |
 | `max_overlay_chars`, `change_interval_s` | the text's limit, and the least seconds between two changes from one viewer |
@@ -1715,7 +1715,7 @@ sides render different work, and a page compares nothing across them.
 
 | intent | args | effect |
 |--------|------|--------|
-| `renders_overlay` | `{"text": "hello"}` | the text on every page: 1 to 40 characters once its ends are trimmed and each run of whitespace is one space, plain text (the host escapes it into the page). Refused with a control character (a tab or a newline is one), with a character that changes the direction of the text around it (the embeddings, overrides and isolates, U+202A to U+202E and U+2066 to U+2069), and when it shows nothing (only spaces, zero-width characters, fillers and the like). Checked alone by the text check as a `word` is, and its receipt carries the `check` |
+| `renders_overlay` | `{"text": "hello"}` | the text on every page: 1 to 40 characters once its ends are trimmed and each run of whitespace is one space, plain text (the host escapes it into the page). Refused with a control character (a tab or a newline is one), with a character that changes the direction of the text around it (the embeddings, overrides and isolates, U+202A to U+202E and U+2066 to U+2069), when it shows nothing (only whitespace, `Default_Ignorable_Code_Point` characters and the blank fillers), with a private-use or unassigned code point, and with a character that draws nothing where no script or emoji uses it (`fleet/core/src/text.rs` lists where each may stand: a joiner between emoji or after a virama, a zero-width space in Thai or Japanese, a direction mark in a text with a right-to-left letter, one variation selector after a character, the tags of a subdivision flag). Checked alone by the text check as a `word` is, and its receipt carries the `check` |
 | `renders_transform` | `{"name": "mirror"}` | one of `transforms`; any other name is refused |
 | `renders_clear` | `{}` | the text and the transform go; refused with nothing set |
 
@@ -1851,7 +1851,7 @@ A `/health` reply carrying `error` (the renderer failed) fails the relaunch at o
 
 ```json
 {"type": "renders", "at": 1795560000000, "frame_url": "wss://renders-h1-4f2a.tiles.example/frames",
- "frame_url_v4": "wss://renders-h1-4f2a-v4.tiles.example/frames",
+ "frame_url_v4": "wss://renders-h1-4f2a-v4.tiles.example/frames", "serving": true,
  "sides": {"fcvm": {"search": {"in_flight": 16, "phase": "holding", "limit": 16,
      "backed_off": {"from": 18, "cause": "render_time", "ratio": 1.3, "at": 1795559990000},
      "curve": [{"in_flight": 1, "renders_per_s": 1.9, "render_ms": 300.0}]},
@@ -1890,6 +1890,18 @@ subzone the coordinator names them as it names a host's aggregator: `renders-<ho
 AAAA the IPv6 address and `renders-<host>-<token>-v4` A the IPv4 address, a label minted once
 for those addresses and never answered before it is minted; `state.renders.frame_url` and
 `frame_url_v4` are then those names.
+
+`serving` says whether the host's frame socket is serving. The agent sets it once it runs a
+frame server; an agent without one sends none, and sends no `ipv6` or `ipv4` in its hello
+either, so nothing is named for it. While a report says `false` (the frame process exited, or
+cannot bind) the coordinator publishes none of the host's frame
+names: they leave `state.renders.frame_url`, `frame_url_v4` and the subzone, as a host's that
+leaves do, and the coordinator mints none. The first report after that without `false` names
+the socket again under a new label. A new hello does not: it says nothing of the socket and
+can come from the same agent dialing again, so a `false` stands until a report says
+otherwise. A report without the field (an agent built before it)
+counts as serving, so a rolling deploy in either order keeps a serving host's names; a
+coordinator built before the field ignores it.
 
 - `sides`, by `fcvm` and `kitesurf`. `search` is the side's search for its limit: `in_flight`
   now; `phase` `starting` (no baseline at one in flight yet), `adding` or `holding`;

@@ -301,6 +301,20 @@ class PipelineTests(unittest.TestCase):
     def no_manifest(self):
         self.assertFalse(any(name.endswith("manifest.json") for name in self.worker.objects))
 
+    def test_the_renders_track_asks_for_no_tls_identity(self):
+        env = {"FLEET_AMI_BROKER_ARN": "b", "FLEET_AMI_BUCKET": "k", "FLEET_AMI_REGION": "r",
+               "FLEET_AMI_ASSET_REGION": "r", "FLEET_AMI_SECRET_REGION": "r",
+               "FLEET_AMI_PUBLISHED_ASSET_BUCKET": "p", "FLEET_AMI_PUBLISHED_ASSET_REGION": "r",
+               "CODEBUILD_BUILD_ID": "i", "CODEBUILD_RESOLVED_SOURCE_VERSION": "c",
+               "FLEET_AMI_CAPABILITY": "x"}
+        config = pipeline.read_config({**env, "FLEET_AMI_TRACK": "renders"})
+        self.assertEqual(config["track"], "renders")
+        self.assertNotIn("tls_build_arn", config)
+        with self.assertRaises(KeyError):
+            pipeline.read_config(env)
+        tls = {"FLEET_AMI_TLS_BUILD_ARN": "a", "FLEET_AMI_TLS_TEST_ARN": "b"}
+        self.assertEqual(pipeline.read_config({**env, **tls})["tls_test_arn"], "b")
+
     def test_pair_requires_fresh_hardware_three_boots_then_cleanup(self):
         result = self.run_driver()
         self.assertEqual(result["input_sha256"], "3" * 64)
@@ -757,6 +771,32 @@ class PipelineTests(unittest.TestCase):
         settings = [line.split("=", 1)[0].strip() for line in unit.splitlines() if "=" in line and not line.lstrip().startswith("#")]
         self.assertNotIn("DefaultDependencies", settings)
         self.assertIn("DefaultDependencies=no", (HERE / "host/fcvm-fleet-store.service").read_text())
+
+    def test_multi_user_target_does_not_wait_for_the_store_through_the_agent(self):
+        # A target orders itself after every unit it wants that has default dependencies. The
+        # agent keeps them (the test above) and orders itself after the store, so an agent
+        # wanted by multi-user.target held multi-user.target, and cloud-final after it, until
+        # the store was restored: on a gpubox from the host image multi-user.target was reached
+        # within 10 ms of the store's end on a cold and a warm boot (2026-12-03, #2344). The
+        # fleet's user data runs in cloud-final and writes agent.env, so the agent started only
+        # after the user data ran behind the restore (1.7 s from store ready to agent on a
+        # staging wake) instead of at the restore's end. The store wants the agent instead, and
+        # each build re-enables it so a builder from a base image drops the old symlink.
+        for family, unit, build in (("host", "host/fcvm-fleet-agent.service", "host/build.sh"),
+                                    ("renders", "renders/fcvm-fleet-renders-agent.service", "renders/build.sh")):
+            with self.subTest(family=family):
+                text = (HERE / unit).read_text()
+                settings = [line.split("=", 1) for line in text.splitlines()
+                            if "=" in line and not line.lstrip().startswith("#")]
+                self.assertNotIn("DefaultDependencies", [k.strip() for k, _ in settings])
+                self.assertIn("fcvm-fleet-store.service",
+                              " ".join(v for k, v in settings if k.strip() == "After").split())
+                wanted_by = " ".join(v for k, v in settings if k.strip() in ("WantedBy", "RequiredBy")).split()
+                self.assertEqual(wanted_by, ["fcvm-fleet-store.service"])
+                name = unit.rsplit("/", 1)[1]
+                source = (HERE / build).read_text()
+                self.assertIn(f"systemctl reenable {name}", source)
+                self.assertNotRegex(source, rf"systemctl enable [^\n]*{re.escape(name)}")
 
     def test_build_user_can_open_only_its_private_warm_log_under_the_actual_preamble(self):
         source = (HERE / "host/build.sh").read_text()
@@ -1925,8 +1965,14 @@ class RendersTrackTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "track"):
             pipeline.Pipeline(self.broker, self.worker, {**CONFIG, "track": "everything"})
         # The pair's CodeBuild project sets nothing new: without FLEET_AMI_TRACK it builds the pair.
+        env = {"FLEET_AMI_BROKER_ARN": "b", "FLEET_AMI_BUCKET": "k", "FLEET_AMI_REGION": "r",
+               "FLEET_AMI_ASSET_REGION": "r", "FLEET_AMI_SECRET_REGION": "r",
+               "FLEET_AMI_PUBLISHED_ASSET_BUCKET": "p", "FLEET_AMI_PUBLISHED_ASSET_REGION": "r",
+               "CODEBUILD_BUILD_ID": "i", "CODEBUILD_RESOLVED_SOURCE_VERSION": "c",
+               "FLEET_AMI_CAPABILITY": "x", "FLEET_AMI_TLS_BUILD_ARN": "a", "FLEET_AMI_TLS_TEST_ARN": "b"}
+        self.assertEqual(pipeline.read_config(env)["track"], "pair")
         source = (HERE / "pipeline.py").read_text().split("\ndef main():", 1)[1]
-        self.assertIn('config["track"] = os.environ.get("FLEET_AMI_TRACK", "pair")', source)
+        self.assertIn("read_config(os.environ)", source)
 
 
 class RendersRecipeTests(unittest.TestCase):
@@ -2119,8 +2165,10 @@ class RendersRecipeTests(unittest.TestCase):
                 self.assertIn('"$HERE/../host/fcvm-fleet-store.service"', phases[phase])
         enable = [line for line in phases["prep"].splitlines() if line.strip().startswith("systemctl enable ")]
         self.assertEqual(len(enable), 1)
-        for unit in ("fcvm-fleet-hugepages.service", "fcvm-fleet-store.service", "fcvm-fleet-renders-agent.service"):
+        for unit in ("fcvm-fleet-hugepages.service", "fcvm-fleet-store.service"):
             self.assertIn(unit, enable[0])
+        # The agent is re-enabled on a line of its own (test_multi_user_target_does_not_wait_...).
+        self.assertIn("\n  systemctl reenable fcvm-fleet-renders-agent.service\n", phases["prep"] + "\n")
 
     def test_the_agents_unit_is_the_benchs_unit(self):
         unit = unit_settings(RENDERS / "fcvm-fleet-renders-agent.service")
@@ -2141,6 +2189,7 @@ class RendersRecipeTests(unittest.TestCase):
         self.assertEqual(unit["ExecStart"],
                          ["/usr/local/bin/fcvm fleet agent $FLEET_AGENT_ARGS $RENDERS_AGENT_ARGS $RENDERS_FRAME_ARGS"])
         self.assertEqual(unit["ConditionPathExists"], ["/etc/fcvm-fleet/agent.env"])
+        self.assertEqual(unit["AssertPathExists"], ["/etc/fcvm-fleet/renders.conf"])
         for key in ("Requires", "After"):
             words = " ".join(unit[key]).split()
             for name in ("cve-2026-98432-mitigation.service", "fcvm-fleet-hugepages.service", "fcvm-fleet-store.service"):
@@ -2554,13 +2603,16 @@ class RendersUnitProofTests(unittest.TestCase):
         settings = unit_settings(RENDERS / "fcvm-fleet-renders-agent.service")
         props = [argv[i + 1] for i, a in enumerate(argv) if a == "-p"]
         for key, values in settings.items():
-            if key in ("ExecStart", "Description", "Requires", "After", "Wants", "ConditionPathExists", "WantedBy"):
+            if key in ("ExecStart", "Description", "Requires", "After", "Wants", "ConditionPathExists", "AssertPathExists", "WantedBy"):
                 continue
             for value in values:
                 if value == "/etc/fcvm-fleet/agent.env":
                     value = "/tmp/validation-agent.env"
                 self.assertIn(key + "=" + value, props)
         self.assertNotIn("EnvironmentFile=/etc/fcvm-fleet/agent.env", props)
+        # the transient unit never restarts the agent, whatever the installed unit says
+        self.assertIn("Restart=on-failure", props)
+        self.assertEqual(props[-1], "Restart=no")
         self.assertEqual(argv[-6:], settings["ExecStart"][0].split())
 
     def test_the_census_is_renders_bench_shs(self):

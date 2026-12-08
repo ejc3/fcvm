@@ -426,7 +426,7 @@ impl VmDirs {
 }
 
 /// Make VM `vm_id`'s disk directory in its bucket of `vm-disks` ([`crate::store_buckets`]:
-/// the first start of a store makes all the buckets, with `vm-disks`' owner and permission
+/// a start makes its own bucket if it is missing, with `vm-disks`' owner and permission
 /// bits, so root's and a user's VMs share them when they share a data directory). One that
 /// exists already is used: a `--disk-dir` launch makes it before it stages the directory.
 pub async fn create_vm_disk_dir(vm_id: &str) -> anyhow::Result<PathBuf> {

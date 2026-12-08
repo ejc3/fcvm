@@ -514,7 +514,10 @@ def stray_vmm_processes():
     if r.returncode != 0:
         die(f"pgrep exited {r.returncode} looking for stray fcvm/firecracker "
             f"processes, so this box was never cleared: {r.stderr.strip()}")
-    return r.stdout.strip()
+    # fcvm's btrfs commit request helper (`fcvm __btrfs-kick`, src/storage/cleaner.rs) is
+    # not a VM: it waits up to one btrfs commit interval after a deletion and exits.
+    return "\n".join(line for line in r.stdout.strip().splitlines()
+                     if line.split()[2:3] != ["__btrfs-kick"])
 
 
 def quiesce(seconds=4):

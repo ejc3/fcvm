@@ -239,6 +239,22 @@ impl Clone for TestLogger {
 
 /// Polling interval for status checks (100ms)
 pub const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Resolve the same active fcvm config directory used by the test wrapper.
+/// L1 runs its nested fcvm process as root, so callers mount this directory at
+/// `/root/.config/fcvm` instead of letting L2 reopen a shared host config.
+pub fn active_fcvm_config_dir() -> std::path::PathBuf {
+    if let Some(config_dir) = std::env::var_os("FCVM_CONFIG_DIR") {
+        std::path::PathBuf::from(config_dir).join("fcvm")
+    } else if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME") {
+        std::path::PathBuf::from(config_home).join("fcvm")
+    } else if let Some(home) = std::env::var_os("HOME") {
+        std::path::PathBuf::from(home).join(".config/fcvm")
+    } else {
+        std::path::PathBuf::from("/tmp/fcvm-config")
+    }
+}
+
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Once;
@@ -382,6 +398,9 @@ fn pdeathsig_hook() -> impl FnMut() -> std::io::Result<()> + Send + Sync + 'stat
     }
 }
 
+/// One budget for a test's waits, under the test runner's own kill.
+pub mod hang_guard;
+
 /// The guard for a helper process that a test starts for itself (a `sleep`, never fcvm):
 /// `test_child::spawn_sleep`, `test_child::spawn_sleep_std`, and
 /// `test_child::die_with_the_spawning_thread` for a child that the test hands to the code
@@ -396,6 +415,11 @@ fn pdeathsig_hook() -> impl FnMut() -> std::io::Result<()> + Send + Sync + 'stat
 /// [`set_test_pdeathsig`] is not for these. It arms the fcvm processes that tests spawn.
 #[path = "../../src/test_child.rs"]
 pub mod test_child;
+
+/// The library's `cfg(test)` module `src/test_ports.rs`, shared the same way: an address
+/// that refuses for as long as the test holds it, and a port for a program that binds it.
+#[path = "../../src/test_ports.rs"]
+pub mod test_ports;
 
 /// Check if we're running inside a container.
 ///
@@ -1933,7 +1957,14 @@ pub async fn poll_serve_ready(
             );
         }
 
-        if socket_path.exists() {
+        // The serve binds the socket before it saves its state, and `snapshot run` finds the
+        // serve through the state, so a clone may start only once both exist.
+        if socket_path.exists()
+            && fcvm::state::StateManager::new(fcvm::paths::state_dir())
+                .load_state_by_pid(serve_pid)
+                .await
+                .is_ok()
+        {
             return Ok(());
         }
 
@@ -2377,52 +2408,13 @@ pub fn startup_snapshot_key(base_key: &str) -> String {
     )
 }
 
-/// Find an available TCP port starting from a given port.
-///
-/// Scans ports from start_port to start_port+range_size-1 and returns
-/// the first port that can be bound. This avoids conflicts with system
-/// services and wildcard binds.
-pub fn find_available_port(start_port: u16, range_size: u16) -> anyhow::Result<u16> {
-    use std::net::{SocketAddr, TcpListener};
-
-    for i in 0..range_size {
-        let port = start_port + i;
-        // Check 0.0.0.0 to detect wildcard binds that block all interfaces
-        let addr: SocketAddr = format!("0.0.0.0:{}", port).parse()?;
-
-        // Try to bind - if successful, no wildcard bind exists on this port
-        if TcpListener::bind(addr).is_ok() {
-            return Ok(port);
-        }
-    }
-
-    anyhow::bail!(
-        "No available port found in range {}..{}",
-        start_port,
-        start_port + range_size
-    )
-}
-
-/// Find an available port in the default high port range (10000-60000).
-///
-/// Uses a random starting point to avoid race conditions when multiple
-/// callers try to find ports in quick succession.
-pub fn find_available_high_port() -> anyhow::Result<u16> {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    // Use time-based pseudo-random offset to reduce collision likelihood
-    let seed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u16)
-        .unwrap_or(0);
-    let offset = seed % 40000; // Stay within 10000-50000 range
-    find_available_port(10000 + offset, 50000 - offset)
-}
-
 /// A loopback address for one test process to publish on by name.
 ///
-/// 127.0.0.1 is shared with every other test, so a port probed free there can be taken
-/// before fcvm binds it. All of 127/8 is local on Linux, VM loopback IPs are allocated
-/// upward from 127.0.0.2, and the process id keeps concurrent test processes apart.
+/// 127.0.0.1 is shared with every other test, so a port there can be taken before fcvm
+/// binds it. All of 127/8 is local on Linux, VM loopback IPs are allocated upward from
+/// 127.0.0.2, and the process id keeps concurrent test processes apart. The port to
+/// publish there comes from `test_ports::reserved_port_number`, which keeps every
+/// wildcard socket off it.
 pub fn private_loopback_ip() -> String {
     let pid = std::process::id();
     format!(

@@ -29,6 +29,7 @@ import json
 import os
 import re
 import sys
+import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import campaign_summary  # noqa: E402
@@ -153,9 +154,12 @@ def regime(directory, label, run, skip_s, last_s):
     if not isinstance(teardown, dict) or type(teardown.get("cgroups_left")) is not list \
             or type(teardown.get("resources_left")) is not int or type(teardown.get("run_dir_left")) is not bool:
         raise Refused(f"{run}: teardown.json does not say nothing was left: {said}")
-    # The module's sweep does not count the sockets it left yet; a record that does must count none.
+    # A record that counts the sockets its sweep could not remove must count none.
     if "sockets_left" in teardown and type(teardown["sockets_left"]) is not int:
         raise Refused(f"{run}: teardown.json does not say nothing was left: {said}")
+    # The stale-state sweep did not run: killed clones' state files may be left.
+    if "state_unswept" in teardown and teardown["state_unswept"] is not False:
+        raise Refused(f"{run}: the teardown's state sweep did not run: {said}")
     if teardown["cgroups_left"] or teardown["resources_left"] or teardown["run_dir_left"] \
             or teardown.get("sockets_left"):
         raise Refused(f"{run}: the teardown left something: {said}")
@@ -249,8 +253,19 @@ def main(argv=None):
             return 2
         text = json.dumps(summary, indent=1, sort_keys=True) + "\n"
         if opts.out:
-            with open(opts.out, "w") as handle:
-                handle.write(text)
+            # A reader of the published file sees the old document or this one, never a
+            # part of it: write beside it under a name of our own, then rename over it.
+            temporary = f"{opts.out}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+            try:
+                with open(temporary, "w") as handle:
+                    handle.write(text)
+                os.replace(temporary, opts.out)
+            except BaseException:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+                raise
         else:
             sys.stdout.write(text)
     return 0

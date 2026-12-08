@@ -777,7 +777,8 @@ pub fn scope_request(cmd: &crate::cli::Commands) -> Option<bool> {
             SnapshotCommands::Create(_)
             | SnapshotCommands::Ls
             | SnapshotCommands::Export(_)
-            | SnapshotCommands::Import(_) => None,
+            | SnapshotCommands::Import(_)
+            | SnapshotCommands::SourceGuard(_) => None,
         },
         Commands::Vm(args) => match &args.cmd {
             VmCommands::Run(_) => Some(false),
@@ -785,6 +786,16 @@ pub fn scope_request(cmd: &crate::cli::Commands) -> Option<bool> {
         },
         _ => None,
     }
+}
+
+/// `cgroup.procs` of the cgroup this process left for its VM scope, set when it enters one.
+static ORIGIN_PROCS: std::sync::OnceLock<std::ffi::CString> = std::sync::OnceLock::new();
+
+/// `cgroup.procs` of the cgroup this process came from, when it entered a VM scope
+/// ([`enter_this_process`]): a child that must not keep the scope populated after this
+/// process leaves it moves itself there (`crate::storage::cleaner`'s helper).
+pub fn origin_procs() -> Option<&'static std::ffi::CStr> {
+    ORIGIN_PROCS.get().map(|path| path.as_c_str())
 }
 
 /// The cgroup2 path of this process, from `/proc/self/cgroup` (`0::<path>`).
@@ -814,7 +825,17 @@ pub fn enter_this_process(no_swap: bool) -> Result<Option<VmScope>> {
         no_swap,
         &crate::utils::process_start_time,
     ) {
-        Ok(scope) => Ok(Some(scope)),
+        Ok(scope) => {
+            if let Some(procs) = scope.origin.as_ref().and_then(|origin| {
+                std::ffi::CString::new(std::os::unix::ffi::OsStringExt::into_vec(
+                    origin.join("cgroup.procs").into_os_string(),
+                ))
+                .ok()
+            }) {
+                let _ = ORIGIN_PROCS.set(procs);
+            }
+            Ok(Some(scope))
+        }
         Err(not) if no_swap => bail!(
             "--no-swap needs the VM's own cgroup with memory.swap.max set to 0, and none \
              could be made ({}). Run fcvm as root on a cgroup2 host, with {PARENT_ENV} unset \

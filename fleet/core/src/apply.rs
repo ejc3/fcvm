@@ -244,41 +244,64 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
             let pages_args = match &parsed {
                 Ok(Intent::RendersOverlay { text }) => Some(serde_json::json!({"text": text})),
                 Ok(Intent::RendersTransform { name }) => Some(serde_json::json!({"name": name})),
+                Ok(Intent::Word { text, text_style }) => {
+                    Some(serde_json::json!({"text": text, "text_style": text_style}))
+                }
                 _ => None,
             };
             let result =
                 parsed.and_then(|intent| intent_effect(state, &ctx, &intent, check.as_ref()));
             let (outcome, reason, summary) = match result {
                 Ok(summary) => (Outcome::Committed, None, summary),
-                // The reason reaches the public actions feed and the viewer's receipt.
+                // The full reason goes to the sender's receipt only. Some reasons name a
+                // value the client sent, so the public actions feed (every viewer's
+                // snapshot) shows a fixed summary per intent name instead.
                 Err(reason) => {
                     let reason = crate::view::hide_account_ids(&reason);
-                    (Outcome::Refused, Some(reason.clone()), reason)
+                    (Outcome::Refused, Some(reason), format!("{name} refused"))
                 }
             };
-            // A refused word's text is never shown: its args are left out and the summary is
-            // the reason only. Args that are not an object (refused, `args must be an
-            // object`) are shown as `{}` too: an intent's args are an object on the wire, and
-            // a page keeps nothing else.
-            // A claim's and a resume's args are the claim's token, which only its viewer may
+            // An action shows what was parsed and committed, never what was sent: a refused
+            // intent shows `{}` (its text may be unchecked, and its summary is the reason
+            // only), a committed one only the keys its name reads (a word and a pages intent
+            // their parsed text), and a name that is not an intent shows as `unknown`. A
+            // claim's and a resume's args are the claim's token, which only its viewer may
             // hold.
-            // A pages intent (`renders_*`) shows what was parsed and committed and nothing
-            // else: a refused one shows `{}`, whatever it was refused for, and a committed
-            // one its text as kept or its transform's name. Its args as sent can hold text
-            // nobody checked (a transform's name that is none, a key beside `text`).
-            let shown_args = if name.starts_with("renders_") {
-                match outcome {
-                    Outcome::Committed => pages_args.unwrap_or_else(|| serde_json::json!({})),
-                    _ => serde_json::json!({}),
+            let known = Intent::arg_keys(name);
+            let shown_args = match (known, outcome, args.as_object()) {
+                _ if name == "resume_claim" || name == "claim_gpu" => serde_json::json!({}),
+                (Some(_), Outcome::Committed, _) if pages_args.is_some() => {
+                    pages_args.unwrap_or_default()
                 }
-            } else if (name == "word" && outcome == Outcome::Refused)
-                || name == "resume_claim"
-                || name == "claim_gpu"
-                || !args.is_object()
-            {
-                serde_json::json!({})
+                (Some(keys), Outcome::Committed, Some(o)) => {
+                    let mut shown = serde_json::Map::new();
+                    for k in keys {
+                        match o.get(*k) {
+                            // A drag is shown as its three numbers, nothing beside them.
+                            Some(d) if *k == "drag" && d.is_object() => {
+                                let mut drag = serde_json::Map::new();
+                                for n in ["yaw_deg", "pitch_deg", "dive"] {
+                                    if let Some(v) = d.get(n) {
+                                        drag.insert(n.into(), v.clone());
+                                    }
+                                }
+                                shown.insert((*k).into(), drag.into());
+                            }
+                            Some(v) => {
+                                shown.insert((*k).into(), v.clone());
+                            }
+                            None => {}
+                        }
+                    }
+                    shown.into()
+                }
+                _ => serde_json::json!({}),
+            };
+            // A name that is not an intent is shown as `unknown`, with a fixed summary.
+            let (shown_name, summary) = if known.is_some() {
+                (name.clone(), summary)
             } else {
-                args.clone()
+                ("unknown".to_string(), "unknown intent".to_string())
             };
             push_action(
                 &mut state.fleet,
@@ -286,7 +309,7 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
                     at,
                     viewer: viewer.clone(),
                     id: id.clone(),
-                    name: name.clone(),
+                    name: shown_name,
                     args: shown_args,
                     summary,
                     outcome,
@@ -342,7 +365,8 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
                 return None;
             }
             let f = &mut state.fleet;
-            // Pages mode's host's frame socket, for the addresses its hello gave.
+            // Pages mode's host's frame socket, for the addresses its hello gave, while it
+            // serves: names minted before the host said it stopped are not published.
             if let Some(h) = f
                 .renders
                 .hosts
@@ -350,11 +374,13 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
                 .find(|(name, _)| crate::state::renders_id(name).as_deref() == Some(slot.as_str()))
                 .map(|(_, h)| h)
             {
-                if names.names(
-                    h.hello.ipv6.as_deref(),
-                    h.hello.ipv4.as_deref(),
-                    h.hello.v4_port,
-                ) {
+                if h.serving()
+                    && names.names(
+                        h.hello.ipv6.as_deref(),
+                        h.hello.ipv4.as_deref(),
+                        h.hello.v4_port,
+                    )
+                {
                     h.published = Some(names.clone());
                 }
                 return None;
@@ -1597,30 +1623,40 @@ fn resume_claim(f: &mut Fleet, c: &Ctx, token: &str) -> Result<String, String> {
     {
         return Err("this viewer already holds a GPU".into());
     }
-    // The page's address may have changed with its connection: the claim counts against the
-    // address that takes it back, which may hold no other GPU (as `claim`).
-    let elsewhere = f
+    // The claim this page takes back, picked first. Both deadlines hold at the intent's own
+    // time, not only at the next tick.
+    let target = f
         .slots
         .values()
         .filter_map(|s| s.claim.as_ref())
         .chain(f.held_claims.iter().map(|h| &h.claim))
-        .any(|k| k.token != token && k.client == c.client);
-    // Both deadlines hold at the intent's own time, not only at the next tick.
-    let claim = f
-        .slots
-        .values_mut()
-        .filter_map(|s| s.claim.as_mut())
-        .chain(f.held_claims.iter_mut().map(|h| &mut h.claim))
         .find(|k| {
             k.token == token
                 && k.viewer.is_empty()
                 && k.resume_by.is_some_and(|t| c.at < t)
                 && c.at < k.expires_at
         })
+        .map(|k| k.session.clone())
         .ok_or("no claim waits for that token: it ended, or the coordinator did not restart")?;
+    // The page's address may have changed with its connection: the claim counts against the
+    // address that takes it back, which may hold no other GPU (as `claim`). Every other
+    // session counts, whatever its token: a client can send one token with two claims.
+    let elsewhere = f
+        .slots
+        .values()
+        .filter_map(|s| s.claim.as_ref())
+        .chain(f.held_claims.iter().map(|h| &h.claim))
+        .any(|k| k.session != target && k.client == c.client);
     if elsewhere {
         return Err("one GPU per client at a time".into());
     }
+    let claim = f
+        .slots
+        .values_mut()
+        .filter_map(|s| s.claim.as_mut())
+        .chain(f.held_claims.iter_mut().map(|h| &mut h.claim))
+        .find(|k| k.session == target)
+        .ok_or("no claim waits for that token: it ended, or the coordinator did not restart")?;
     claim.viewer = c.viewer.to_string();
     claim.client = c.client.to_string();
     claim.resume_by = None;
