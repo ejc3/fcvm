@@ -2179,7 +2179,7 @@ async fn a_routed_slot_publishes_its_ipv4_path_on_443_through_the_front() {
 /// The first bytes a TLS client sends for `name`.
 fn client_hello(name: &str) -> Vec<u8> {
     let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
+        fcvm::tls_provider::provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()

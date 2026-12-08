@@ -10,11 +10,19 @@ use std::sync::Once;
 
 static INSTALL: Once = Once::new();
 
+/// ring's provider, the one every rustls config in this crate is built with. rustls
+/// 0.23.48 deprecates it because ring has no post-quantum key exchange; this is the one
+/// place that names it, so a move to another provider is a change here.
+#[allow(deprecated)]
+pub fn provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// Install ring as the process-wide default provider. Idempotent; a default another
 /// component already installed is kept.
 pub fn install() {
     INSTALL.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = provider().install_default();
     });
 }
 

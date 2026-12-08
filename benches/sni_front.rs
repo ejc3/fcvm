@@ -27,7 +27,7 @@ const NAME: &str = "slot-1-abcdefgh-v4.tiles.bench.test";
 const FRAME: usize = 64 * 1024;
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(fcvm::tls_provider::provider())
 }
 
 fn runtime(threads: usize) -> tokio::runtime::Runtime {
