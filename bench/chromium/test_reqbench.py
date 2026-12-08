@@ -5895,6 +5895,21 @@ class TeardownProbeGuards(unittest.TestCase):
             finally:
                 kill_tree(p)
 
+    def test_a_failed_directory_reap_reports_the_rep(self):
+        """RED BEFORE THE FIX (PRRT_kwDOQSXJos69JijN): reap_rep printed each of
+        reap_disk's `disk_errors` and returned False, so a VM whose disk or runtime
+        directory could not be removed left the probe exiting 0."""
+        import teardown_probe
+
+        def failing_reap(row, *_a, **_k):
+            row.setdefault("disk_errors", []).append("runtime dir: Permission denied")
+            return []
+
+        row = {"rep": 0, "gone_ms": {"firecracker:1": 12.0}}
+        with _subreaper_mock.patch.object(teardown_probe, "reap_disk", failing_reap):
+            leaked = teardown_probe.reap_rep(row, {"firecracker:1": 1}, "s", "/d/vm-disks/b/vm", "/r")
+        self.assertTrue(leaked)
+
     def test_a_clean_rep_is_still_reaped(self):
         import teardown_probe
 
