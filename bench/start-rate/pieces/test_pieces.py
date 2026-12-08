@@ -311,6 +311,44 @@ class MatrixTest(unittest.TestCase):
             self.assertNotIn("kretprobe:mutex_lock", bt, name)
             self.assertNotIn("kretprobe:rtnl_lock", bt, name)
 
+    def tracer(self, btf):
+        r = subprocess.run(["bash", str(HERE / "tracer.sh")], env={"PATH": os.environ["PATH"], "FCVM_BTF_PATH": str(btf)},
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip(), r.stderr
+
+    def test_the_tracer_without_btf_is_the_kprobe_variant(self):
+        # A kernel without /sys/kernel/btf/vmlinux cannot attach kernel.bt's fentry probes.
+        with tempfile.TemporaryDirectory() as root:
+            chosen, log = self.tracer(pathlib.Path(root) / "absent")
+            self.assertEqual(chosen, str(HERE / "kernel-kprobe.bt"))
+            self.assertIn("kernel-kprobe.bt", log)
+            present = pathlib.Path(root) / "vmlinux"
+            present.write_text("")
+            chosen, log = self.tracer(present)
+            self.assertEqual(chosen, str(HERE / "kernel.bt"))
+            self.assertIn("kernel.bt", log)
+
+    def test_the_scripts_that_trace_pick_the_tracer_through_tracer_sh(self):
+        for name in ("attribution.sh", "netpool.sh"):
+            script = (HERE / name).read_text()
+            self.assertIn('tracer.sh', script, name)
+            for line in script.splitlines():
+                if "sudo bpftrace" in line and not line.lstrip().startswith("#"):
+                    self.assertNotIn("kernel.bt", line, name)
+                    self.assertIn("tracer_bt", line, name)
+
+    def test_the_kprobe_tracer_defines_every_map_rtnl_py_reads(self):
+        # rtnl.py reads a map that is absent as zero, so a kprobe variant that lacked one would
+        # report zeros for it.
+        import re
+        names = set(re.findall(r'(?:maps|scalar)\(text, "(\w+)"\)', (HERE / "rtnl.py").read_text()))
+        self.assertIn("rtnl_hold_us_total", names)
+        bt = (HERE / "kernel-kprobe.bt").read_text()
+        for name in sorted(names):
+            self.assertRegex(bt, rf"@{name}\b", f"kernel-kprobe.bt does not define @{name}")
+        self.assertIn("@rtnl_oncpu", bt)
+
     def test_the_tracer_outlives_the_namespace_cleanup(self):
         # The kernel destroys a cell's namespaces after the driver has exited. A tracer stopped
         # at the driver's exit misses most of that hold.

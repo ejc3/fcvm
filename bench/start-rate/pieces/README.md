@@ -86,6 +86,14 @@ the kernel has destroyed the cell's namespaces, which it does after the driver h
 it traces `rtnl_mutex` as a mutex: a probe on `rtnl_lock()` misses every hold taken inside
 rtnetlink.c, where that function is inlined. `rtnl.py CELL.bt OPS` prints the hold per op by
 holder, with the `rcu_barrier()` time under it apart.
+`kernel.bt` uses fentry and fexit probes, which need the running kernel's BTF. fcvm's host kernels
+set no `CONFIG_DEBUG_INFO_BTF`, so on them `/sys/kernel/btf/vmlinux` is absent and `tracer.sh`
+(which `attribution.sh` and `netpool.sh` call, and which logs its choice) picks `kernel-kprobe.bt`
+instead. That file traces only the `rtnl_mutex` part, which is all `rtnl.py` reads; the RCU sync
+counts, namespace, KVM, fault and exec maps of `kernel.bt` are absent from its dumps. It matches an
+acquisition to its request by thread through a return probe, which the kernel can drop under
+load: `rtnl.py` refuses a dump whose requests and acquisitions differ by over 0.5%.
+`FCVM_BTF_PATH` overrides the BTF path `tracer.sh` checks.
 `attribution.sh` marks a cell done (`CELL.done`) only after the tracer exited cleanly over it. `perftop.sh` writes each cell's top frames (both reports or neither), and `table.py` prints the table in `RESULTS.md`.
 The `kernel.bt` output of the first table's attribution pass (C=128, 1000 held, one file per
 piece; start, steady and teardown in one window) is in `traces/`.
