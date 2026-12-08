@@ -41,19 +41,33 @@ test("a long press on a tile on each side of the ring shows its readout inside t
   expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
 });
 
-test("the ring stays put while the restart countdown goes from two digits to one", async ({ page }) => {
+test("the ring stays put while the action notes change, and the buttons stay apart and on screen, at 360 and 320 px", async ({ page }) => {
   await open(page);
-  const note = page.locator(".potato-action .note", { hasText: "into a round" });
-  await expect(note).toBeVisible();
-  // Both texts are set and measured in one synchronous step, so no render of the page's own clock
-  // comes between them: the measurement is of the layout each text gives.
-  const tops = await note.evaluate((el) => {
-    const stage = document.querySelector('[data-testid="potato-stage"]')!;
-    const top = (text: string) => {
-      el.textContent = text;
-      return stage.getBoundingClientRect().top;
-    };
-    return [top("possible 10 s into a round, in 10 s"), top("possible 10 s into a round, in 9 s")];
-  });
-  expect(tops[0], "the stage's top with a one-digit countdown").toBe(tops[1]);
+  const notes = page.locator(".potato-action .note");
+  await expect(page.getByTestId("potato-restart-note")).toBeVisible();
+  for (const width of [360, 320]) {
+    await page.setViewportSize({ width, height: 760 });
+    // Every text is set and measured in one synchronous step, so no render of the page's own
+    // clock comes between them: each measurement is of the layout that text gives.
+    const tops = await page.getByTestId("potato-restart-note").evaluate((el) => {
+      const stage = document.querySelector('[data-testid="potato-stage"]')!;
+      return ["possible 10 s into a round, in 10 s", "possible 10 s into a round, in 9 s", "ring of 8 again", ""].map((text) => {
+        el.textContent = text;
+        return stage.getBoundingClientRect().top;
+      });
+    });
+    expect(new Set(tops).size, `the stage's top at ${width} px for each note: ${tops.join(", ")}`).toBe(1);
+    // A long note on either action: the two buttons do not meet and stay inside the screen.
+    for (const long of [0, 1]) {
+      const boxes = await notes.evaluateAll((els, long) => {
+        els.forEach((el, i) => (el.textContent = i === long ? "works while a round is being played, again in 10 s" : "ring of 8 again"));
+        return Array.from(document.querySelectorAll(".potato-action .btn")).map((b) => b.getBoundingClientRect().toJSON() as { left: number; right: number });
+      }, long);
+      expect(boxes.length).toBe(2);
+      const [faster, restart] = boxes as [{ left: number; right: number }, { left: number; right: number }];
+      expect(faster.right, `at ${width} px with the long note on action ${long}, Faster ends before Restart starts`).toBeLessThanOrEqual(restart.left);
+      expect(restart.right, `at ${width} px with the long note on action ${long}, Restart is on screen`).toBeLessThanOrEqual(width);
+      expect(faster.left).toBeGreaterThanOrEqual(0);
+    }
+  }
 });
