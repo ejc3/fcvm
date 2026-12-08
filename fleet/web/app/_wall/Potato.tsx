@@ -55,11 +55,14 @@ function ActionButton({ b, name, onClick }: { b: PotatoButton; name: string; onC
       <button type="button" className="btn" disabled={b.disabled} onClick={onClick} data-testid={`potato-${name}`} aria-describedby={b.note ? `potato-${name}-note` : undefined}>
         {b.label}
       </button>
+      {/* Rendered without a note too: it keeps the note's lines, so a note coming or going does not move the ring. */}
       {b.note ? (
         <span className="note" id={`potato-${name}-note`} data-testid={`potato-${name}-note`}>
           {b.note}
         </span>
-      ) : null}
+      ) : (
+        <span className="note" aria-hidden="true" />
+      )}
     </div>
   );
 }
