@@ -85,6 +85,8 @@ const STORE_BUILDERS: &[(&str, &str)] = &[
     ("src/setup/kernel.rs", "download_kernel_binary"),
     ("src/setup/kernel.rs", "build_kernel_locally"),
     ("src/setup/kernel.rs", "ensure_cloud_hypervisor"),
+    ("src/setup/kernel.rs", "publish_host_kernel_package"),
+    ("src/setup/kernel.rs", "record_digest"),
     ("src/setup/libseccomp.rs", "build_and_publish"),
     ("src/setup/vmm_artifacts.rs", "install"),
     ("src/commands/podman/image.rs", "build_storage_image"),
@@ -100,9 +102,12 @@ fn every_store_builder_stages_through_the_shared_temp_primitive() {
             failures.push(format!("{file}: function `{name}` not found"));
             continue;
         };
-        if !body.contains("StoreTemp::new(") && !body.contains("store_temp_path(") {
+        if !body.contains("StoreTemp::new(")
+            && !body.contains("StoreTemp::new_in(")
+            && !body.contains("store_temp_path(")
+        {
             failures.push(format!(
-                "{file}: `{name}` does not name its temp with StoreTemp::new or store_temp_path"
+                "{file}: `{name}` does not name its temp with StoreTemp::new, StoreTemp::new_in or store_temp_path"
             ));
         }
         for fixed in FIXED_TEMP_NAMES {

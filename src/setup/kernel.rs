@@ -1729,15 +1729,40 @@ fn host_kernel_recipe(script: &str, repo_root: &Path) -> String {
 /// A host that did not publish the package has no record of it and builds.
 const HOST_KERNEL_DIGEST_DIR: &str = "/var/lib/fcvm/host-kernel-packages";
 
-/// Make `dir` if it is missing (mode 0700) and check that it is this user's and that nobody
-/// else can write it or read in it.
+/// Make `dir` if it is missing (mode 0700) and check it ([`check_private_dir`]). Its missing
+/// parents are made 0755 whatever the umask: `/var/lib/fcvm` also holds state other users
+/// read (`/var/lib/fcvm/gpu`), and a parent made 0700 here would lock them out of it.
 fn ensure_private_dir(dir: &Path) -> Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .with_context(|| format!("creating {}", dir.display()))?;
+    use std::os::unix::fs::DirBuilderExt;
+    let mut missing = Vec::new();
+    let mut parent = dir.parent();
+    while let Some(p) = parent {
+        if p.as_os_str().is_empty() || p.exists() {
+            break;
+        }
+        missing.push(p);
+        parent = p.parent();
+    }
+    for p in missing.into_iter().rev() {
+        match std::fs::DirBuilder::new().mode(0o755).create(p) {
+            // Only a directory this call made gets its mode set.
+            Ok(()) => std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755))
+                .with_context(|| format!("setting the mode of {}", p.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).with_context(|| format!("creating {}", p.display())),
+        }
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e).with_context(|| format!("creating {}", dir.display())),
+    }
+    check_private_dir(dir)
+}
+
+/// Check that `dir` is a directory of this user's that nobody else can write or read in.
+fn check_private_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
     let meta =
         std::fs::symlink_metadata(dir).with_context(|| format!("reading {}", dir.display()))?;
     let euid = nix::unistd::geteuid().as_raw();
@@ -1760,10 +1785,21 @@ fn digest_record_path(digests: &Path, stored: &Path) -> PathBuf {
     digests.join(format!("{name}.sha256"))
 }
 
-/// The SHA-256 recorded for `stored`, or None when this host has no record of it.
-fn read_recorded_digest(digests: &Path, stored: &Path) -> Result<Option<String>> {
+/// What root recorded when it stored a package: the SHA-256 of its bytes and their number.
+#[derive(Debug, PartialEq)]
+struct RecordedPackage {
+    sha256: String,
+    len: u64,
+}
+
+/// The record for `stored`, or None when this host has no record of it. A missing record
+/// directory is no record, and reading makes nothing.
+fn read_recorded_digest(digests: &Path, stored: &Path) -> Result<Option<RecordedPackage>> {
     use std::os::unix::fs::MetadataExt;
-    ensure_private_dir(digests)?;
+    match std::fs::symlink_metadata(digests) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        _ => check_private_dir(digests)?,
+    }
     let path = digest_record_path(digests, stored);
     let meta = match std::fs::symlink_metadata(&path) {
         Ok(meta) => meta,
@@ -1776,57 +1812,78 @@ fn read_recorded_digest(digests: &Path, stored: &Path) -> Result<Option<String>>
     }
     let text =
         std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let digest = text.trim();
+    let mut fields = text.split_ascii_whitespace();
+    let (Some(digest), Some(len), None) = (fields.next(), fields.next(), fields.next()) else {
+        bail!("{} does not hold a SHA-256 and a length", path.display());
+    };
     if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("{} does not hold a SHA-256", path.display());
     }
-    Ok(Some(digest.to_ascii_lowercase()))
+    let len = len
+        .parse::<u64>()
+        .with_context(|| format!("{} does not hold a length", path.display()))?;
+    Ok(Some(RecordedPackage {
+        sha256: digest.to_ascii_lowercase(),
+        len,
+    }))
 }
 
-/// Record `digest` for `stored`: a file of this call's own, synced and renamed into place.
-fn record_digest(digests: &Path, stored: &Path, digest: &str) -> Result<()> {
+/// Record `package` for `stored`: a [`super::StoreTemp`] whose record is in `owners`, synced
+/// and renamed into place, so a record write killed part way leaves a temp that a reclaim
+/// pass of `owners` removes.
+fn record_digest(
+    digests: &Path,
+    owners: &Path,
+    stored: &Path,
+    package: &RecordedPackage,
+) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     ensure_private_dir(digests)?;
     let path = digest_record_path(digests, stored);
-    let tmp = super::store_temp_path(&path);
-    let result = std::fs::OpenOptions::new()
+    let temp = super::StoreTemp::new_in(owners, &path)?;
+    std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&tmp)
+        .open(temp.path())
         .and_then(|mut f| {
-            std::io::Write::write_all(&mut f, format!("{digest}\n").as_bytes())?;
+            std::io::Write::write_all(
+                &mut f,
+                format!("{} {}\n", package.sha256, package.len).as_bytes(),
+            )?;
             f.sync_all()
         })
-        .and_then(|_| std::fs::rename(&tmp, &path))
+        .and_then(|_| temp.rename_into(&path))
         .and_then(|_| std::fs::File::open(digests).and_then(|d| d.sync_all()))
-        .with_context(|| format!("recording {}", path.display()));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
+        .with_context(|| format!("recording {}", path.display()))
 }
 
-/// Copy `from` into `to` and return the SHA-256 of the bytes read, which are the bytes
-/// written. `to` is synced.
-fn copy_hashing(from: &Path, to: &mut std::fs::File) -> Result<String> {
+/// Copy `src` into `to`, reading at most `limit` bytes, and return what was read: its
+/// SHA-256 and length. `to` is synced.
+fn copy_hashing(
+    mut src: impl std::io::Read,
+    to: &mut std::fs::File,
+    limit: u64,
+) -> Result<RecordedPackage> {
     use std::io::{Read, Write};
-    let mut src =
-        std::fs::File::open(from).with_context(|| format!("opening {}", from.display()))?;
+    let mut src = (&mut src).take(limit);
     let mut hasher = Sha256::new();
+    let mut len = 0u64;
     let mut buf = vec![0u8; 1 << 20];
     loop {
-        let n = src
-            .read(&mut buf)
-            .with_context(|| format!("reading {}", from.display()))?;
+        let n = src.read(&mut buf).context("reading")?;
         if n == 0 {
             break;
         }
         hasher.update(&buf[..n]);
+        len += n as u64;
         to.write_all(&buf[..n]).context("writing the copy")?;
     }
     to.sync_all().context("syncing the copy")?;
-    Ok(hex::encode(hasher.finalize()))
+    Ok(RecordedPackage {
+        sha256: hex::encode(hasher.finalize()),
+        len,
+    })
 }
 
 /// Publish `deb` as `final_path` and record its digest in `digests`.
@@ -1866,13 +1923,18 @@ async fn publish_host_kernel_package(
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e).with_context(|| format!("creating {}", dir.display())),
     }
-    let temp = super::StoreTemp::new_in(&crate::reclaim::owner_dir_in(data_dir)?, final_path)?;
+    let owners = crate::reclaim::owner_dir_in(data_dir)?;
+    // A publish or a record write killed part way left a temp recorded here; this install
+    // runs with a data directory of its own, so nothing else is sure to sweep this one.
+    crate::reclaim::reclaim_abandoned_in(&owners).await;
+    let temp = super::StoreTemp::new_in(&owners, final_path)?;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(temp.path())
         .with_context(|| format!("creating {}", temp.path().display()))?;
-    let digest = copy_hashing(deb, &mut file)
+    let src = std::fs::File::open(deb).with_context(|| format!("opening {}", deb.display()))?;
+    let digest = copy_hashing(src, &mut file, u64::MAX)
         .with_context(|| format!("copying {} to {}", deb.display(), temp.path().display()))?;
     drop(file);
     temp.publish(final_path, "host kernel package").await?;
@@ -1880,7 +1942,7 @@ async fn publish_host_kernel_package(
     std::fs::File::open(dir)
         .and_then(|d| d.sync_all())
         .with_context(|| format!("syncing {}", dir.display()))?;
-    record_digest(digests, final_path, &digest)
+    record_digest(digests, &owners, final_path, &digest)
 }
 
 async fn dpkg_install(deb: &Path) -> Result<()> {
@@ -1937,7 +1999,7 @@ impl CheckedPackage {
         use std::os::fd::AsRawFd;
         PathBuf::from(format!(
             "/proc/{}/fd/{}",
-            std::process::id(),
+            nix::unistd::getpid(),
             self.file.as_raw_fd()
         ))
     }
@@ -1965,10 +2027,31 @@ async fn check_stored_package(stored: &Path, digests: &Path) -> Result<CheckedPa
     }
     // SAFETY: memfd_create returned a new descriptor that nothing else owns.
     let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
-    let digest = copy_hashing(stored, &mut file).map_err(|e| unusable(format!("{e:#}")))?;
+    // The store's writer can put anything at this name: open no symlink, wait on no FIFO,
+    // and read no more than the recorded length.
+    let src = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(stored)
+            .map_err(|e| unusable(format!("opening it: {e}")))?
+    };
+    let meta = src
+        .metadata()
+        .map_err(|e| unusable(format!("reading it: {e}")))?;
+    if !meta.is_file() || meta.len() != recorded.len {
+        return Err(unusable(format!(
+            "it is not a file of the {} bytes this host recorded when it stored it",
+            recorded.len
+        )));
+    }
+    let digest = copy_hashing(src, &mut file, recorded.len.saturating_add(1))
+        .map_err(|e| unusable(format!("{e:#}")))?;
     if digest != recorded {
         return Err(unusable(format!(
-            "its SHA-256 is {digest}, and this host recorded {recorded} when it stored it"
+            "its SHA-256 is {} ({} bytes), and this host recorded {} ({} bytes) when it stored it",
+            digest.sha256, digest.len, recorded.sha256, recorded.len
         )));
     }
     let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
@@ -5268,7 +5351,9 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
 
     /// `--install-host-kernel` initialises its paths to a temporary directory, so the package
     /// store must come from the config's assets directory and not from `paths::kernel_dir()`,
-    /// or a second host sharing the configured store never sees the package.
+    /// or a later install on this host, with another temporary directory, never finds the
+    /// package. A host that did not store the package finds it and refuses it: it has no
+    /// record of its digest (`check_stored_package`).
     #[test]
     fn the_host_kernel_store_is_in_the_configured_assets_directory() {
         let mut plan = repo_plan();
@@ -5290,7 +5375,9 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
         let body = &src[start..start + src[start..].find("\nasync fn dpkg_install").unwrap()];
         let rename = body.find("temp.publish(final_path").unwrap();
         let dir_sync = rename + body[rename..].find(".sync_all()").unwrap();
-        let record = body.find("record_digest(digests, final_path").unwrap();
+        let record = body
+            .find("record_digest(digests, &owners, final_path")
+            .unwrap();
         assert!(
             rename < dir_sync && dir_sync < record,
             "the directory must be synced after the rename and before the digest is recorded"
@@ -5394,12 +5481,97 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
 
         // Another valid package in its place, written in place as its owner could.
         std::fs::write(&t.stored, std::fs::read(&theirs).unwrap()).unwrap();
-        assert_unusable(check_stored_package(&t.stored, &t.digests).await, "SHA-256");
+        assert_unusable(
+            check_stored_package(&t.stored, &t.digests).await,
+            "this host recorded",
+        );
 
         // A host with no record of the package, such as one sharing the store.
         assert_unusable(
             check_stored_package(&t.stored, &t.root.join("other-host")).await,
             "no record",
+        );
+    }
+
+    /// The store's writer can put a symlink, a FIFO or a file of any size at the stored name.
+    /// The check opens no symlink and reads no file whose length differs from the recorded
+    /// one, so it cannot be sent to a file only root may read, or into a read that never ends.
+    #[tokio::test]
+    async fn a_stored_package_is_read_only_as_the_file_of_its_recorded_length() {
+        let t = test_store();
+        let deb = build_test_deb(&t.root, "fcvm-test-link", 4096);
+        publish_host_kernel_package(&deb, &t.stored, &t.data, &t.digests)
+            .await
+            .unwrap();
+
+        // The same bytes behind a symlink: the digest would match.
+        let elsewhere = t.root.join("elsewhere.deb");
+        std::fs::copy(&t.stored, &elsewhere).unwrap();
+        std::fs::remove_file(&t.stored).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &t.stored).unwrap();
+        assert_unusable(
+            check_stored_package(&t.stored, &t.digests).await,
+            "opening it",
+        );
+
+        // A file longer than the record is refused before it is read.
+        std::fs::remove_file(&t.stored).unwrap();
+        std::fs::copy(&elsewhere, &t.stored).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&t.stored)
+            .unwrap();
+        file.set_len(1 << 40).unwrap();
+        drop(file);
+        assert_unusable(
+            check_stored_package(&t.stored, &t.digests).await,
+            "not a file of the",
+        );
+    }
+
+    /// The record directory's parents are made 0755, so making `/var/lib/fcvm/host-kernel-
+    /// packages` on a host without `/var/lib/fcvm` leaves `/var/lib/fcvm/gpu` reachable by
+    /// the users whose GPU runs read it. Looking a record up makes nothing.
+    #[test]
+    fn the_digest_directory_leaves_its_parents_open_and_a_lookup_makes_nothing() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let looked_up = dir.path().join("lookup/fcvm/host-kernel-packages");
+        assert_eq!(
+            read_recorded_digest(&looked_up, Path::new("x.deb")).unwrap(),
+            None
+        );
+        assert!(
+            !dir.path().join("lookup").exists(),
+            "looking a record up made its directory"
+        );
+
+        let digests = dir.path().join("var/lib/fcvm/host-kernel-packages");
+        ensure_private_dir(&digests).unwrap();
+        for parent in ["var", "var/lib", "var/lib/fcvm"] {
+            let mode = std::fs::metadata(dir.path().join(parent)).unwrap().mode() & 0o777;
+            assert_eq!(mode, 0o755, "{parent} was made with mode {mode:o}");
+        }
+        let mode = std::fs::metadata(&digests).unwrap().mode() & 0o777;
+        assert_eq!(
+            mode, 0o700,
+            "the record directory was made with mode {mode:o}"
+        );
+    }
+
+    /// Root's record of a digest is staged in a [`super::super::StoreTemp`] recorded in the
+    /// data directory's owner directory, as the package is, so a record write killed between
+    /// creating its temp and the rename leaves nothing that no reclaim pass removes. The write
+    /// takes microseconds and has no point a test can stop it at, so this is pinned in the
+    /// source.
+    #[test]
+    fn the_digest_record_is_staged_in_a_recorded_temp() {
+        let src = include_str!("kernel.rs");
+        let start = src.find("\nfn record_digest(").unwrap();
+        let body = &src[start..start + src[start..].find("\n}\n").unwrap()];
+        assert!(
+            body.contains("StoreTemp::new_in(owners") && body.contains("rename_into("),
+            "record_digest must stage its file in a StoreTemp recorded in the owner directory"
         );
     }
 
@@ -5689,10 +5861,11 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
 
     /// #2400, 4: a publish killed part way runs no teardown. Its temporary file is recorded
     /// before it exists (a `StoreTemp` with its record in the data directory's owner
-    /// directory), so the next reclaim pass removes it once the publisher is dead. The child
-    /// publishes from a FIFO the test keeps open, so it is killed in the middle of the copy.
+    /// directory), so the next publish, which sweeps that directory, removes it once the
+    /// publisher is dead. The child publishes from a FIFO the test keeps open, so it is
+    /// killed in the middle of the copy.
     #[tokio::test]
-    async fn a_publish_killed_part_way_leaves_a_temp_that_reclaim_removes() {
+    async fn a_publish_killed_part_way_leaves_a_temp_that_the_next_publish_removes() {
         let child_layout = |root: &Path| {
             (
                 root.join("built.deb"),
@@ -5727,7 +5900,7 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
         command
             .args([
                 "--exact",
-                "setup::kernel::tests::a_publish_killed_part_way_leaves_a_temp_that_reclaim_removes",
+                "setup::kernel::tests::a_publish_killed_part_way_leaves_a_temp_that_the_next_publish_removes",
                 "--nocapture",
                 "--test-threads=1",
             ])
@@ -5771,14 +5944,20 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
         child.wait().unwrap();
         assert!(temp.exists(), "the killed publish removed its own temp");
 
-        crate::reclaim::reclaim_abandoned_in(&crate::reclaim::owner_dir_in(&data).unwrap()).await;
+        // The next publish into the store removes it: nothing else is sure to sweep the
+        // configured data directory's owner records on an install.
+        let deb = build_test_deb(dir.path(), "fcvm-test-next", 4096);
+        publish_host_kernel_package(&deb, &stored, &data, &dir.path().join("digests"))
+            .await
+            .unwrap();
         let left: Vec<_> = std::fs::read_dir(&store)
             .unwrap()
             .map(|e| e.unwrap().file_name())
+            .filter(|name| Path::new(name) != stored.file_name().map(Path::new).unwrap())
             .collect();
         assert!(
             left.is_empty(),
-            "a killed publish left {left:?} that no reclaim pass removes"
+            "a killed publish left {left:?} that the next publish did not remove"
         );
     }
 
