@@ -765,10 +765,15 @@ class TriggerPathsTrace(unittest.TestCase):
                     self.fail(f'the command never reported its strace; record said: {stderr}')
                 pid = os.read(pid_fd, 100).split()[0].decode()
                 self.assertTrue(pid.isdigit(), f'no strace above the command: {pid}')
+                strace_fd = os.pidfd_open(int(pid))
                 # strace runs as root when record can use sudo.
                 if subprocess.run(['kill', '-KILL', pid], capture_output=True).returncode != 0:
                     subprocess.run(['sudo', '-n', 'kill', '-KILL', pid], check=True, capture_output=True)
-                # Only now may the command go on, so a command that outlived strace would write to fd 3.
+                # strace kills its tracees before it is gone, so once it is the command can run no
+                # more code. Only then may it go on, so a command that outlived strace would write to fd 3.
+                gone = select.select([strace_fd], [], [], 120)[0]
+                os.close(strace_fd)
+                self.assertTrue(gone, 'strace did not exit within 120 s of SIGKILL')
                 os.write(go_fd, b'go\n')
                 try:
                     # record ends when the wrapper does; communicate also waits for the end of its
@@ -781,7 +786,10 @@ class TriggerPathsTrace(unittest.TestCase):
                 os.close(go_fd)
                 os.close(recorder_fd)
                 # Whatever record left in its session ends with it, also when record is gone.
-                subprocess.run(['sudo', '-n', 'pkill', '-9', '-s', str(recorder.pid)], capture_output=True)
+                kill_session = ['pkill', '-9', '-s', str(recorder.pid)]
+                if os.geteuid() != 0 and shutil.which('sudo'):
+                    kill_session = ['sudo', '-n', *kill_session]
+                subprocess.run(kill_session, capture_output=True)
                 try:
                     os.killpg(recorder.pid, 9)
                 except ProcessLookupError:
