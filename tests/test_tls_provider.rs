@@ -106,9 +106,10 @@ async fn a_reqwest_client_completes_an_https_exchange_with_the_compiled_in_provi
     assert_eq!(body, "ok");
 }
 
-/// A client from `client_builder` builds on a host with no CA bundle, and trusts the public
-/// roots compiled into fcvm: the Lambda tile's image (ubuntu with no ca-certificates) and the
-/// nested test image have no bundle, and the bridged health check builds a client per check.
+/// A client from `client_builder` builds on a host with no CA bundle: the Lambda tile's image
+/// (ubuntu with no ca-certificates) and the nested test image have none, and the bridged
+/// health check builds a client per check. Which roots it trusts is `client_config`'s
+/// (webpki-roots); this asserts only that the host's store is not needed.
 ///
 /// RED BEFORE THE FIX (stand-in review of #2284): reqwest 0.13's `rustls-no-provider`
 /// verifies through the platform store, and `build()` failed with "No CA certificates were
