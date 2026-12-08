@@ -255,7 +255,7 @@ mod tests {
     }
 
     fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-        Arc::new(rustls::crypto::ring::default_provider())
+        Arc::new(crate::tls_provider::provider())
     }
 
     /// The first flight of a TLS client opening `name`.

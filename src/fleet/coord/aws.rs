@@ -60,7 +60,7 @@ impl CredentialChain {
     pub fn new() -> Result<Self> {
         Ok(CredentialChain {
             // Metadata endpoints are link-local; never send them through a proxy.
-            http: reqwest::Client::builder()
+            http: crate::tls_provider::client_builder()
                 .no_proxy()
                 .timeout(Duration::from_secs(3))
                 .build()?,
@@ -246,7 +246,7 @@ pub async fn signed_with_headers(
 /// A value from the instance metadata service (IMDSv2), e.g. `instance-id`.
 pub async fn imds(path: &str) -> Result<String> {
     const IMDS: &str = "http://169.254.169.254";
-    let http = reqwest::Client::builder()
+    let http = crate::tls_provider::client_builder()
         .no_proxy()
         .timeout(Duration::from_secs(3))
         .build()?;

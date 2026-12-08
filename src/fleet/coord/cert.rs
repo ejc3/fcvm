@@ -175,7 +175,7 @@ impl Renewal {
 
 /// Wait until the public DNS answers every value at `name`.
 async fn propagated(doh: &str, name: &str, values: &[String]) -> Result<()> {
-    let http = reqwest::Client::builder()
+    let http = crate::tls_provider::client_builder()
         .timeout(Duration::from_secs(10))
         .build()?;
     let deadline = std::time::Instant::now() + Duration::from_secs(300);

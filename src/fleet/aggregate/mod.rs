@@ -1585,7 +1585,10 @@ mod tests {
             .await
             .unwrap()
         });
-        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let http = crate::tls_provider::client_builder()
+            .no_proxy()
+            .build()
+            .unwrap();
         let layout = black(1, 1_000, 0);
         let post = |auth: Option<&str>| {
             let mut r = http.post(&url).json(&layout);

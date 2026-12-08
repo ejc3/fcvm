@@ -1421,7 +1421,7 @@ async fn check_http_health_bridged(
     // Build a reqwest client, optionally bound to the veth device
     // `no_proxy`: reqwest would otherwise take `http_proxy` from the environment and
     // send the guest's health check to it.
-    let mut builder = reqwest::Client::builder()
+    let mut builder = crate::tls_provider::client_builder()
         .no_proxy()
         .timeout(Duration::from_secs(timeout_secs));
 

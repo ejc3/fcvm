@@ -291,7 +291,7 @@ impl IvsStream {
             base: format!("https://ivs.{region}.amazonaws.com"),
             region,
             chain: CredentialChain::new()?,
-            http: reqwest::Client::builder()
+            http: crate::tls_provider::client_builder()
                 .timeout(Duration::from_secs(10))
                 .build()?,
         })

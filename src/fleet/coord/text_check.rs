@@ -279,7 +279,9 @@ pub struct Bedrock {
 impl Bedrock {
     pub fn new(region: String, model: String) -> Result<Self> {
         Ok(Bedrock {
-            http: reqwest::Client::builder().timeout(CHECK_TIMEOUT).build()?,
+            http: crate::tls_provider::client_builder()
+                .timeout(CHECK_TIMEOUT)
+                .build()?,
             creds: CredentialChain::new()?,
             region,
             model,

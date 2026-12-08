@@ -36,7 +36,7 @@ async fn test_serve_create_run_destroy() {
 
     // Wait for server to be ready
     let base_url = format!("http://localhost:{}", port);
-    let client = reqwest::Client::builder()
+    let client = fcvm::tls_provider::client_builder()
         .timeout(Duration::from_secs(10))
         .build()
         .expect("build HTTP client");

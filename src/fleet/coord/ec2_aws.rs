@@ -375,7 +375,7 @@ impl AwsEc2 {
     fn renderer_at(&self, tile: &str, ip: &str, path: &str) -> Result<(reqwest::Client, String)> {
         let addr: std::net::IpAddr = ip.parse().context("the tile's address")?;
         let name = format!("{tile}.{}", self.zone);
-        let client = reqwest::Client::builder()
+        let client = crate::tls_provider::client_builder()
             .resolve(&name, std::net::SocketAddr::new(addr, self.health_port))
             .timeout(Duration::from_secs(5))
             .build()?;
@@ -446,7 +446,7 @@ impl AwsEc2 {
             template_type_ttl: Duration::from_secs(300),
             scene_token: Default::default(),
             chain: CredentialChain::new()?,
-            http: reqwest::Client::builder()
+            http: crate::tls_provider::client_builder()
                 .timeout(Duration::from_secs(20))
                 .build()?,
         })
@@ -937,7 +937,7 @@ impl AwsEc2 {
 /// doubled each attempt, capped at [`THROTTLE_MAX_WAIT`], with the upper half jittered so
 /// the tiles throttled together do not all send again at once.
 pub fn throttle_wait(base: Duration, attempt: u32) -> Duration {
-    use rand::Rng;
+    use rand::RngExt;
     let full = base
         .saturating_mul(1 << attempt.saturating_sub(1).min(16))
         .min(THROTTLE_MAX_WAIT);

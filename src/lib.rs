@@ -25,6 +25,7 @@ mod test_child;
 mod test_env;
 #[cfg(test)]
 mod test_ports;
+pub mod tls_provider;
 pub mod uffd;
 pub mod utils;
 pub mod version_cache;
