@@ -14223,7 +14223,7 @@ mod tests {
             &image,
             &dir.path().join("config.json"),
             &dir.path().join("snapshot.lock"),
-            dir.path(),
+            SocketAt::Shared(dir.path()),
             ServeShape {
                 backing: UffdBacking::Copy,
                 prefetch: Prefetch::Off,
