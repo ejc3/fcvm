@@ -4748,10 +4748,10 @@ fn advisories_are_checked_on_a_schedule() {
         .iter()
         .any(|step| {
             step.get("working-directory").and_then(Value::as_str) == Some("fcvm/fleet/minecraft")
-                && step
-                    .get("run")
-                    .and_then(Value::as_str)
-                    .is_some_and(|run| run.lines().any(|l| l.trim().starts_with("cargo audit")))
+                && step.get("run").and_then(Value::as_str).is_some_and(|run| {
+                    run.lines()
+                        .any(|l| l.trim() == "cargo audit --ignore RUSTSEC-2023-0071")
+                })
         });
     assert!(
         minecraft,
