@@ -1224,8 +1224,11 @@ mod tests {
                 "std::fs::create_dir_all(IMAGE_STORE_RAW_PATH)",
                 // Not mount points (#2158): the container's cgroup on cgroupfs, made before
                 // podman starts (`start_in_cgroup`), and /run/fcvm for the launch record and
-                // the take-over mark, whose failures do not fail the boot.
+                // the take-over mark, whose failures do not fail the boot, and /run/fcvm
+                // for the container's exit code (`record_exit_code`, #2305), whose failure
+                // is a warning.
                 "std::fs::create_dir_all(cgroup)?;",
+                "std::fs::create_dir_all(dir).with_context(|| format!(\"creating {dir:?}\"))?;",
                 "std::fs::create_dir_all(dir).with_context(|| format!(\"creating {dir:?}\"))?;",
                 "std::fs::create_dir_all(dir).with_context(|| format!(\"creating {dir:?}\"))?;",
             ],
