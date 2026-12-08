@@ -1590,7 +1590,8 @@ fn compute_host_kernel_sha(config: &HostKernelConfig, repo_root: &Path) -> Resul
     // NOTE: We intentionally do NOT include the running kernel's config in the SHA.
     // The host kernel uses the running kernel's config as a base, but the SHA should
     // only reflect what WE control (version + patches). This makes builds reproducible
-    // across reboots and different base kernels.
+    // across reboots and different base kernels. The stored package's name carries a digest
+    // of that base config instead (`host_kernel_store_path`).
 
     // Read patches from build_inputs (with *.vm.patch filter)
     for pattern in &config.build_inputs {
@@ -1659,6 +1660,209 @@ where
         }
     }
     result
+}
+
+/// Directory in the configured assets store that holds built host kernel packages.
+/// `fcvm setup --install-host-kernel` points its build and data paths at a temporary
+/// directory, so this reads the store from the config, as the other installs do
+/// ([`paths::configured_assets_dir`]).
+fn host_kernel_store_dir(plan: &crate::setup::rootfs::Plan) -> PathBuf {
+    paths::configured_assets_dir(plan)
+        .join("kernels")
+        .join("host")
+}
+
+/// The base config a host kernel build starts from: the one the build script copies,
+/// `/boot/config-<running release>`, else the running kernel's `/proc/config.gz`.
+async fn read_host_kernel_base_config() -> Result<Vec<u8>> {
+    let release = nix::sys::utsname::uname()
+        .context("reading the running kernel release")?
+        .release()
+        .to_string_lossy()
+        .into_owned();
+    let boot_config = PathBuf::from(format!("/boot/config-{release}"));
+    if let Ok(bytes) = std::fs::read(&boot_config) {
+        return Ok(bytes);
+    }
+    let output = Command::new("zcat")
+        .arg("/proc/config.gz")
+        .output()
+        .await
+        .context("reading /proc/config.gz")?;
+    if !output.status.success() || output.stdout.is_empty() {
+        bail!(
+            "cannot find the running kernel's config ({} or /proc/config.gz)",
+            boot_config.display()
+        );
+    }
+    Ok(output.stdout)
+}
+
+/// Where a built host kernel package lives in the store. The name carries the package name
+/// (version and build-input SHA) and a digest of the base config the build started from, so a
+/// package built from one base is never installed on a host whose base differs.
+fn host_kernel_store_path(store_dir: &Path, package: &str, base_config: &[u8]) -> PathBuf {
+    store_dir.join(format!(
+        "{package}_base-{}.deb",
+        compute_sha256_short(base_config)
+    ))
+}
+
+/// A publish killed mid-copy leaves its uuid-named temporary file. Names are unique per call,
+/// so removing those of this package untouched for an hour cannot meet a live publisher.
+fn remove_stale_publish_temporaries(dir: &Path, final_path: &Path) {
+    let Some(name) = final_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+    else {
+        return;
+    };
+    let prefix = format!(".{name}.");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if !(file.starts_with(&prefix) && file.ends_with(".tmp")) {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > std::time::Duration::from_secs(3600));
+        if old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Publish `deb` as `final_path`: copy to a name of this call's own (uuid, so two installs,
+/// or two VMs sharing the store over a mapped directory, never write one file), then rename.
+/// Two installs that race each publish a complete package and the last rename wins; the
+/// builds are not byte-identical, but each is a valid build of the same inputs.
+fn publish_host_kernel_package(deb: &Path, final_path: &Path) -> Result<()> {
+    let dir = final_path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("no parent directory for {}", final_path.display()))?;
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    remove_stale_publish_temporaries(dir, final_path);
+    let tmp = dir.join(format!(
+        ".{}.{}.tmp",
+        final_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        uuid::Uuid::new_v4()
+    ));
+    let result = std::fs::copy(deb, &tmp)
+        .with_context(|| format!("copying {} to {}", deb.display(), tmp.display()))
+        .and_then(|_| {
+            std::fs::File::open(&tmp)
+                .and_then(|f| f.sync_all())
+                .with_context(|| format!("syncing {}", tmp.display()))
+        })
+        .and_then(|_| {
+            std::fs::rename(&tmp, final_path)
+                .with_context(|| format!("renaming into {}", final_path.display()))
+        })
+        .and_then(|_| {
+            // The rename is a directory entry: syncing the file does not persist it.
+            std::fs::File::open(dir)
+                .and_then(|d| d.sync_all())
+                .with_context(|| format!("syncing {}", dir.display()))
+        });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return result;
+    }
+    super::give_store_entry_to_invoker(final_path);
+    Ok(())
+}
+
+async fn dpkg_install(deb: &Path) -> Result<()> {
+    let output = Command::new("dpkg")
+        .arg("-i")
+        .arg(deb)
+        .output()
+        .await
+        .context("running dpkg -i")?;
+    if !output.status.success() {
+        bail!(
+            "dpkg -i failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(())
+}
+
+/// Where an install got its package.
+#[derive(Debug, PartialEq, Eq)]
+enum HostKernelSource {
+    Store,
+    Built,
+}
+
+/// The stored package is not a readable archive, so nothing of it was unpacked: a build
+/// can still install. Any other failure of the stored install leaves dpkg's state as it
+/// is and is returned, since a build would install into the same state.
+#[derive(Debug)]
+struct UnreadableStoredPackage(String);
+
+impl std::fmt::Display for UnreadableStoredPackage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "stored host kernel package is unreadable: {}", self.0)
+    }
+}
+
+impl std::error::Error for UnreadableStoredPackage {}
+
+/// Install the stored package. An archive `dpkg-deb --info` cannot read is
+/// [`UnreadableStoredPackage`]; anything else is dpkg's own failure.
+async fn install_stored_deb(deb: &Path) -> Result<()> {
+    let info = Command::new("dpkg-deb")
+        .arg("--info")
+        .arg(deb)
+        .output()
+        .await
+        .context("running dpkg-deb --info")?;
+    if !info.status.success() {
+        return Err(UnreadableStoredPackage(String::from_utf8_lossy(&info.stderr).into()).into());
+    }
+    dpkg_install(deb).await
+}
+
+/// Install from the stored package when there is one, else `build`. A stored package that is
+/// an unreadable archive is reported and the build runs, which publishes a new one over it.
+async fn install_stored_or_build<I, IFut, B, BFut>(
+    stored: &Path,
+    install_deb: I,
+    build: B,
+) -> Result<HostKernelSource>
+where
+    I: FnOnce(PathBuf) -> IFut,
+    IFut: std::future::Future<Output = Result<()>>,
+    B: FnOnce() -> BFut,
+    BFut: std::future::Future<Output = Result<()>>,
+{
+    if stored.is_file() {
+        println!(
+            "  → Installing from the store, no build: {}",
+            stored.display()
+        );
+        match install_deb(stored.to_path_buf()).await {
+            Ok(()) => return Ok(HostKernelSource::Store),
+            Err(e) if e.downcast_ref::<UnreadableStoredPackage>().is_some() => warn!(
+                package = %stored.display(),
+                error = %e,
+                "building instead"
+            ),
+            Err(e) => return Err(e),
+        }
+    }
+    build().await?;
+    Ok(HostKernelSource::Built)
 }
 
 /// Environment variable naming the host kernel build directory.
@@ -1749,77 +1953,74 @@ pub async fn install_host_kernel(profile: &KernelProfile, boot_args: Option<&str
         }
     }
 
-    // Generate and run build script
-    println!("Building host kernel with fcvm patches...");
-    println!("  SHA: {}", sha);
-    println!("  This takes 15-30 minutes...");
-    println!();
+    let base_config = read_host_kernel_base_config().await?;
+    let (plan, _, _) = crate::setup::rootfs::load_config(None)?;
+    let stored = host_kernel_store_path(&host_kernel_store_dir(&plan), &expected_pkg, &base_config);
+    let kernel_name = format!("{}{}", kernel_version, localversion);
 
-    let script_content = generate_host_kernel_build_script(host_config, &sha, &repo_root)?;
+    let source = install_stored_or_build(
+        &stored,
+        |deb| async move { install_stored_deb(&deb).await },
+        || async {
+            println!("Building host kernel with fcvm patches...");
+            println!("  SHA: {}", sha);
+            println!("  This takes 15-30 minutes...");
+            println!();
 
-    // Write to temp file
-    let script_path = std::env::temp_dir().join(format!("fcvm-host-kernel-build-{}.sh", sha));
-    std::fs::write(&script_path, &script_content).context("writing build script")?;
-    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
-        .context("setting script permissions")?;
+            let script_content = generate_host_kernel_build_script(host_config, &sha, &repo_root)?;
+            let script_path =
+                std::env::temp_dir().join(format!("fcvm-host-kernel-build-{}.sh", sha));
+            std::fs::write(&script_path, &script_content).context("writing build script")?;
+            std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+                .context("setting script permissions")?;
+            info!(script = %script_path.display(), "generated host kernel build script");
 
-    info!(script = %script_path.display(), "generated host kernel build script");
+            // Stays root by design: this interactive EC2 flow pairs the build with
+            // dpkg -i and update-grub, which require root anyway.
+            let tree = BuildTree::for_build_in(&build_base, None, "host", &sha)?;
+            let expected_pkg_ref = &expected_pkg;
+            let stored_ref = &stored;
+            let result = run_host_kernel_install(
+                Command::new(&script_path),
+                &tree,
+                |build_dir| async move {
+                    let expected_pkg = expected_pkg_ref;
+                    // Find the linux-image deb for THIS build (exclude dbg packages).
+                    let pattern = format!("{}/{}_*.deb", build_dir.display(), expected_pkg);
+                    let debs: Vec<_> = glob::glob(&pattern)
+                        .context("globbing for deb files")?
+                        .filter_map(|r| r.ok())
+                        .filter(|p| !p.to_string_lossy().contains("-dbg"))
+                        .collect();
+                    let Some(deb_path) = debs.first() else {
+                        bail!(
+                            "No {} deb found in {} after build",
+                            expected_pkg,
+                            build_dir.display()
+                        );
+                    };
+                    println!("  → Installing {}", deb_path.display());
+                    dpkg_install(deb_path).await?;
 
-    // Stays root by design: this interactive EC2 flow pairs the build with
-    // dpkg -i and update-grub, which require root anyway.
-    let tree = BuildTree::for_build_in(&build_base, None, "host", &sha)?;
-    let expected_pkg_ref = &expected_pkg;
-    let result =
-        run_host_kernel_install(Command::new(&script_path), &tree, |build_dir| async move {
-            let expected_pkg = expected_pkg_ref;
-            // Find the linux-image deb for THIS build (exclude dbg packages).
-            let pattern = format!("{}/{}_*.deb", build_dir.display(), expected_pkg);
-            let debs: Vec<_> = glob::glob(&pattern)
-                .context("globbing for deb files")?
-                .filter_map(|r| r.ok())
-                .filter(|p| !p.to_string_lossy().contains("-dbg"))
-                .collect();
+                    // The store is a cache: a failed publish costs the next host a build.
+                    match publish_host_kernel_package(deb_path, stored_ref) {
+                        Ok(()) => println!("  → Stored {}", stored_ref.display()),
+                        Err(e) => warn!(error = %e, "could not store the host kernel package"),
+                    }
+                    Ok(())
+                },
+            )
+            .await;
+            let _ = std::fs::remove_file(&script_path);
+            result
+        },
+    )
+    .await?;
 
-            if debs.is_empty() {
-                bail!(
-                    "No {} deb found in {} after build",
-                    expected_pkg,
-                    build_dir.display()
-                );
-            }
-
-            let deb_path = &debs[0];
-            println!("  → Installing {}", deb_path.display());
-
-            // Install deb package
-            let output = Command::new("dpkg")
-                .args(["-i"])
-                .arg(deb_path)
-                .output()
-                .await
-                .context("running dpkg -i")?;
-
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                bail!("dpkg -i failed: {}", stderr);
-            }
-
-            // Extract kernel name from deb filename for GRUB config
-            // e.g., linux-image-6.18.3-fcvm-abc123_6.18.3-1_arm64.deb -> 6.18.3-fcvm-abc123
-            let deb_name = deb_path.file_name().unwrap().to_string_lossy();
-            let kernel_name = deb_name
-                .strip_prefix("linux-image-")
-                .and_then(|s| s.split('_').next())
-                .unwrap_or("unknown");
-
-            // Update GRUB with boot args
-            update_grub_config(kernel_name, boot_args).await
-        })
-        .await;
-
-    // Clean up script
-    let _ = std::fs::remove_file(&script_path);
-    result?;
+    update_grub_config(&kernel_name, boot_args).await?;
+    if source == HostKernelSource::Store {
+        println!("  (installed from the store, not built)");
+    }
 
     println!("  ✓ Host kernel installed: {}", expected_pkg);
     println!();
@@ -4569,7 +4770,10 @@ mod tests {
     /// those in the base config a fragment naming only CFG80211_WEXT, WIRELESS_EXT and WEXT_CORE
     /// leaves WEXT_CORE=y (#2037). The check after `olddefconfig` has to stop the build on a
     /// `=n` line that is still y or m, and pass when the option is absent or "is not set". Both
-    /// host fragments are also run through it with WIRELESS_EXT and WEXT_CORE selected back on.
+    /// host fragments are also run through it with each symbol of their five `=n` lines
+    /// (CFG80211_WEXT, IPW2100, IPW2200, WIRELESS_EXT, WEXT_CORE) set back on, one at a time,
+    /// so a fragment that loses any of those lines fails here (#2034): without
+    /// `CFG80211_WEXT=n` and `WEXT_CORE=n` the build keeps WEXT_CORE=y and passes its check.
     #[test]
     fn a_fragment_line_at_n_stops_the_build_when_olddefconfig_leaves_the_option_set() {
         let dir = tempfile::tempdir().unwrap();
@@ -4605,17 +4809,25 @@ mod tests {
                        # CONFIG_IPW2100 is not set\\n# CONFIG_IPW2200 is not set";
             let out = run_fragment_block(&block, off);
             assert!(out.status.success(), "{arch}: {out:?}");
-            let selected = format!("{off}\\nCONFIG_WIRELESS_EXT=y\\nCONFIG_WEXT_CORE=y");
-            let out = run_fragment_block(&block, &selected);
-            assert!(
-                !out.status.success(),
-                "{arch}: WEXT_CORE=y passed the check"
-            );
-            assert!(
-                String::from_utf8_lossy(&out.stdout)
-                    .contains("ERROR: CONFIG_WIRELESS_EXT is set, the fragment says n"),
-                "{arch}: {out:?}"
-            );
+            for symbol in [
+                "CFG80211_WEXT",
+                "IPW2100",
+                "IPW2200",
+                "WIRELESS_EXT",
+                "WEXT_CORE",
+            ] {
+                let out = run_fragment_block(&block, &format!("{off}\\nCONFIG_{symbol}=y"));
+                assert!(
+                    !out.status.success(),
+                    "{arch}: CONFIG_{symbol}=y passed the check"
+                );
+                assert!(
+                    String::from_utf8_lossy(&out.stdout).contains(&format!(
+                        "ERROR: CONFIG_{symbol} is set, the fragment says n"
+                    )),
+                    "{arch}: {out:?}"
+                );
+            }
         }
     }
 
@@ -4881,6 +5093,221 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
             "the next install did not reclaim the tree of one killed part way"
         );
         assert!(next.path().starts_with(base.path()));
+    }
+
+    /// `--install-host-kernel` initialises its paths to a temporary directory, so the package
+    /// store must come from the config's assets directory and not from `paths::kernel_dir()`,
+    /// or a second host sharing the configured store never sees the package.
+    #[test]
+    fn the_host_kernel_store_is_in_the_configured_assets_directory() {
+        let mut plan = repo_plan();
+        plan.paths.assets_dir = "/example-assets".to_string();
+        assert_eq!(
+            host_kernel_store_dir(&plan),
+            PathBuf::from("/example-assets/kernels/host")
+        );
+    }
+
+    /// A rename is a directory entry, which syncing the renamed file does not persist: the
+    /// publish syncs the directory after the rename, before it reports success. No runtime
+    /// test can lose a directory entry on demand, so the order is pinned in the source.
+    #[test]
+    fn publishing_a_host_kernel_package_syncs_the_directory_after_the_rename() {
+        let src = include_str!("kernel.rs");
+        let start = src.find("fn publish_host_kernel_package(").unwrap();
+        let body = &src[start..start + src[start..].find("\nasync fn dpkg_install").unwrap()];
+        let rename = body.find("std::fs::rename(&tmp, final_path)").unwrap();
+        let dir_sync = rename + body[rename..].find(".sync_all()").unwrap();
+        let ok = body.find("Ok(())").unwrap();
+        assert!(
+            rename < dir_sync && dir_sync < ok,
+            "the directory must be synced after the rename and before success"
+        );
+    }
+
+    /// A stored file that `dpkg-deb --info` cannot read is [`UnreadableStoredPackage`], which
+    /// is what lets the install fall back to a build. It needs no root: the check fails before
+    /// `dpkg -i` runs.
+    #[tokio::test]
+    async fn a_stored_file_that_is_not_an_archive_is_reported_as_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let deb = dir.path().join("stored.deb");
+        std::fs::write(&deb, b"not a deb").unwrap();
+        let err = install_stored_deb(&deb).await.unwrap_err();
+        assert!(
+            err.downcast_ref::<UnreadableStoredPackage>().is_some(),
+            "{err:#}"
+        );
+    }
+
+    /// A host kernel build starts from the running kernel's config, which the build-input SHA
+    /// does not cover (#2235). The stored package's name has to, or a package built on one
+    /// base image would be installed on a host whose config differs.
+    #[test]
+    fn the_stored_host_kernel_package_is_keyed_by_the_base_config() {
+        let dir = Path::new("/store/kernels/host");
+        let pkg = "linux-image-7.3.6-fcvm-0123456789ab";
+        let a = host_kernel_store_path(dir, pkg, b"CONFIG_A=y\n");
+        assert_eq!(a, host_kernel_store_path(dir, pkg, b"CONFIG_A=y\n"));
+        assert_ne!(a, host_kernel_store_path(dir, pkg, b"CONFIG_B=y\n"));
+        assert_ne!(
+            a,
+            host_kernel_store_path(dir, "linux-image-7.3.6-fcvm-ba9876543210", b"CONFIG_A=y\n")
+        );
+        assert!(a.starts_with(dir));
+    }
+
+    /// A stored package is installed and nothing is built; with none stored, the build runs;
+    /// an unreadable stored archive falls back to the build, and a dpkg failure does not.
+    #[tokio::test]
+    async fn a_stored_host_kernel_package_is_installed_instead_of_building() {
+        let dir = tempfile::tempdir().unwrap();
+        let stored = dir.path().join("pkg.deb");
+        let built = std::sync::atomic::AtomicBool::new(false);
+        let installed = std::sync::Mutex::new(Vec::new());
+
+        let source = install_stored_or_build(
+            &stored,
+            |p| async {
+                installed.lock().unwrap().push(p);
+                Ok(())
+            },
+            || async {
+                built.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            source,
+            HostKernelSource::Built,
+            "nothing stored, so it builds"
+        );
+        assert!(built.swap(false, std::sync::atomic::Ordering::SeqCst));
+        assert!(installed.lock().unwrap().is_empty());
+
+        std::fs::write(&stored, b"deb").unwrap();
+        let source = install_stored_or_build(
+            &stored,
+            |p| async {
+                installed.lock().unwrap().push(p);
+                Ok(())
+            },
+            || async {
+                built.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(source, HostKernelSource::Store);
+        assert!(
+            !built.load(std::sync::atomic::Ordering::SeqCst),
+            "a stored package was present and the kernel was built anyway"
+        );
+        assert_eq!(*installed.lock().unwrap(), vec![stored.clone()]);
+
+        // dpkg failed on a package it unpacked: a build would meet the same state.
+        let err = install_stored_or_build(
+            &stored,
+            |_| async { bail!("dpkg -i failed") },
+            || async {
+                built.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("dpkg -i failed"), "{err}");
+        assert!(
+            !built.load(std::sync::atomic::Ordering::SeqCst),
+            "a failed dpkg install of the stored package started a build"
+        );
+
+        // An archive that cannot be read unpacked nothing, so the build installs instead.
+        let source = install_stored_or_build(
+            &stored,
+            |_| async { Err(UnreadableStoredPackage("not an archive".into()).into()) },
+            || async {
+                built.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(source, HostKernelSource::Built);
+        assert!(built.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// Publishing writes a temporary name of its own and renames it into place: racing
+    /// publishers of the same package leave one complete file and no temporary files, and a
+    /// failed copy leaves neither.
+    #[test]
+    fn publishing_a_host_kernel_package_renames_a_private_temporary_file_into_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let deb = dir.path().join("built.deb");
+        let payload = vec![7u8; 1 << 20];
+        std::fs::write(&deb, &payload).unwrap();
+        let store = dir.path().join("store/kernels/host");
+        let final_path = store.join("linux-image-x_base-abc.deb");
+
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| publish_host_kernel_package(&deb, &final_path).unwrap());
+            }
+        });
+        assert_eq!(std::fs::read(&final_path).unwrap(), payload);
+        let names: Vec<_> = std::fs::read_dir(&store)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["linux-image-x_base-abc.deb".to_string()]);
+
+        // A rename gives the name a new inode. A writer that wrote the final name in place
+        // would change the bytes of everything else linked to the old file, such as a
+        // reader that has it open.
+        let witness = dir.path().join("witness");
+        std::fs::write(&witness, b"old").unwrap();
+        std::fs::remove_file(&final_path).unwrap();
+        std::fs::hard_link(&witness, &final_path).unwrap();
+        publish_host_kernel_package(&deb, &final_path).unwrap();
+        assert_eq!(std::fs::read(&final_path).unwrap(), payload);
+        assert_eq!(
+            std::fs::read(&witness).unwrap(),
+            b"old",
+            "the package was written in place, not renamed over the old file"
+        );
+
+        // A publish killed mid-copy left a temporary file: an hour old, it goes; a recent one
+        // may be a live publisher's, and another package's is not this call's.
+        let mine = |id: &str| store.join(format!(".linux-image-x_base-abc.deb.{id}.tmp"));
+        let stale = mine("stale");
+        let fresh = mine("fresh");
+        let foreign = store.join(".unrelated.deb.stale.tmp");
+        for f in [&stale, &fresh, &foreign] {
+            std::fs::write(f, b"partial").unwrap();
+        }
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
+        for f in [&stale, &foreign] {
+            std::fs::File::options()
+                .write(true)
+                .open(f)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        publish_host_kernel_package(&deb, &final_path).unwrap();
+        assert!(
+            !stale.exists(),
+            "a stale temporary file of this package was left"
+        );
+        assert!(fresh.exists() && foreign.exists());
+
+        let other = store.join("other.deb");
+        assert!(publish_host_kernel_package(&dir.path().join("missing.deb"), &other).is_err());
+        assert!(!other.exists());
+        assert_eq!(std::fs::read_dir(&store).unwrap().count(), 3);
     }
 
     /// `install-host-kernel` on a box where the package is already installed (a host

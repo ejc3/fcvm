@@ -3,6 +3,10 @@
 // Keys: 1074025674 TUNSETIFF, 1074025688 TUNSETVNETHDRSZ, 1074025680 TUNSETOFFLOAD, 1 close.
 // sudo bpftrace bench/start-rate/pieces/tap.bt   (SIGINT prints the maps)
 
+// tap-bt.sh waits for this line before it acknowledges the driver's enable; the summary parser
+// reads only `@` lines and skips it.
+BEGIN { print("tap-bt: probes attached"); }
+
 kprobe:tun_chr_ioctl /comm == "tap-helper"/ { @call[tid] = arg1; @calls[arg1] = count(); }
 kretprobe:tun_chr_ioctl /@call[tid]/ { delete(@call[tid]); }
 kprobe:tun_chr_close /comm == "tap-helper"/ { @call[tid] = 1; @calls[1] = count(); }

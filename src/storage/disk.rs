@@ -53,8 +53,8 @@ pub fn can_own_subvolume_snapshot_of(base_dir: &Path) -> bool {
 /// subvolume and commit a transaction; a clone of such a snapshot reflinks them again, since
 /// an ordinary directory cannot be snapshotted. A reflink costs one extent reference per
 /// extent, about 12 to 25 us each (a 860,177-extent disk took 9 to 11 s), so at this limit it
-/// stays near 100 ms. A clone of a snapshot whose disks are a subvolume never reflinks them
-/// ([`DiskManager::create_cow_disk`]).
+/// stays near 100 ms. A clone of a snapshot whose disks are a subvolume reflinks disks within
+/// this limit only while a snapshot create runs on the store ([`DiskManager::create_cow_disk`]).
 pub const REFLINK_MAX_EXTENTS: u64 = 4096;
 
 /// `FCVM_REFLINK_MAX_EXTENTS` replaces [`REFLINK_MAX_EXTENTS`] when it holds a number. `0`
@@ -182,6 +182,152 @@ pub fn snapshot_subvolume_blocking(src: &Path, dest: &Path) -> std::io::Result<(
     Ok(())
 }
 
+/// `_IOR(kind, nr, size)` in the generic encoding: as [`ioc_write`], with direction 2 (read).
+const fn ioc_read(kind: u8, nr: u8, size: usize) -> libc::c_ulong {
+    const IOC_READ: libc::c_ulong = 2;
+    (IOC_READ << 30)
+        | ((size as libc::c_ulong) << 16)
+        | ((kind as libc::c_ulong) << 8)
+        | nr as libc::c_ulong
+}
+
+/// The size of `struct btrfs_ioctl_get_subvol_info_args` from linux/btrfs.h, and the offsets
+/// of its `uuid` and `parent_uuid` fields: an 8-byte tree id, the 256-byte name, four
+/// `__u64`s, then the 16-byte UUIDs (296 and 312), three more of them, four `__u64`
+/// transaction ids, four 16-byte timespecs and eight reserved `__u64`s, 504 in all.
+const SUBVOL_INFO_SIZE: usize = 504;
+const SUBVOL_INFO_UUID: usize = 296;
+const SUBVOL_INFO_PARENT_UUID: usize = 312;
+
+/// `BTRFS_IOC_GET_SUBVOL_INFO`: `_IOR(BTRFS_IOCTL_MAGIC, 60, struct btrfs_ioctl_get_subvol_info_args)`.
+const BTRFS_IOC_GET_SUBVOL_INFO: libc::c_ulong = ioc_read(BTRFS_IOCTL_MAGIC, 60, SUBVOL_INFO_SIZE);
+
+/// The identity btrfs records for a subvolume: its own UUID, and the UUID of the subvolume
+/// it was snapshotted from, all zero for one that was created empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubvolumeIds {
+    pub uuid: [u8; 16],
+    pub parent_uuid: [u8; 16],
+}
+
+/// The [`SubvolumeIds`] of the subvolume that holds `dir`, from one
+/// `BTRFS_IOC_GET_SUBVOL_INFO`, which any user who can open `dir` may call. It tells a
+/// subvolume snapshot of another subvolume (its `parent_uuid` is that one's `uuid`) from a
+/// subvolume created empty, which an inode number cannot: both are 256. On a directory that
+/// is not itself a subvolume it describes the subvolume around it.
+pub fn subvolume_ids(dir: &Path) -> std::io::Result<SubvolumeIds> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(dir)?;
+    // u64s, for the struct's 8-byte alignment
+    let mut args = [0u64; SUBVOL_INFO_SIZE / 8];
+    let request: *mut [u64; SUBVOL_INFO_SIZE / 8] = &mut args;
+    // SAFETY: the descriptor is open for the duration of the call, and `args` is a writable,
+    // 8-byte aligned buffer of the struct's size.
+    let rc = unsafe { libc::ioctl(dir.as_raw_fd(), BTRFS_IOC_GET_SUBVOL_INFO as _, request) };
+    // The kernel can return 1 here (a path search that ended past the last item) after
+    // filling the struct; only a negative return is a failure.
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let bytes: Vec<u8> = args.iter().flat_map(|word| word.to_ne_bytes()).collect();
+    let uuid_at = |offset: usize| -> [u8; 16] { bytes[offset..offset + 16].try_into().unwrap() };
+    Ok(SubvolumeIds {
+        uuid: uuid_at(SUBVOL_INFO_UUID),
+        parent_uuid: uuid_at(SUBVOL_INFO_PARENT_UUID),
+    })
+}
+
+/// `BTRFS_IOC_SUBVOL_CREATE_V2`: `_IOW(BTRFS_IOCTL_MAGIC, 24, struct btrfs_ioctl_vol_args_v2)`.
+const BTRFS_IOC_SUBVOL_CREATE_V2: libc::c_ulong = ioc_write(
+    BTRFS_IOCTL_MAGIC,
+    24,
+    std::mem::size_of::<BtrfsIoctlVolArgsV2>(),
+);
+
+/// Make `path`, which must not exist, an empty btrfs subvolume with one
+/// `BTRFS_IOC_SUBVOL_CREATE_V2` on its parent directory, in this process. A parent that is
+/// not on btrfs answers ENOTTY, an existing `path` EEXIST.
+pub fn create_subvolume_blocking(path: &Path) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let invalid = |why: &str| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} {why}", path.display()),
+        )
+    };
+    let name = path
+        .file_name()
+        .ok_or_else(|| invalid("has no file name"))?
+        .as_bytes();
+    if name.len() > BTRFS_SUBVOL_NAME_MAX || name.contains(&0) {
+        return Err(invalid("is not a name a subvolume can have"));
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(parent)?;
+    let mut args = BtrfsIoctlVolArgsV2 {
+        fd: 0,
+        transid: 0,
+        flags: 0,
+        unused: [0; 4],
+        name: [0; BTRFS_SUBVOL_NAME_MAX + 1],
+    };
+    args.name[..name.len()].copy_from_slice(name);
+    let request: *mut BtrfsIoctlVolArgsV2 = &mut args;
+    // SAFETY: the descriptor is open for the call, and `args` is a `btrfs_ioctl_vol_args_v2`
+    // with a NUL-terminated name that outlives it.
+    let rc = unsafe { libc::ioctl(parent.as_raw_fd(), BTRFS_IOC_SUBVOL_CREATE_V2 as _, request) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// A VM's disk directory for a clone of a snapshot disk subvolume whose subvolume snapshot was
+/// refused, so its root disk is reflinked: an empty subvolume made in this process, so that a
+/// later `snapshot create` of the clone takes its disks as one subvolume snapshot
+/// (`snapshot_disk_subvolume`) where a reflink of the root disk with the VM paused costs one
+/// reference per extent. A store that cannot make one (not btrfs, or btrfs behind a FUSE map)
+/// gets a plain directory.
+///
+/// A clone that reflinks because a snapshot create runs on the store does not come here: the
+/// create of an empty subvolume waits behind what the running create has dirtied, the wait the
+/// reflink exists to avoid (#2338: the disk step went from 12 to 98 ms at the median with 4
+/// wakes beside 4 sleeps in the potato burst). Its disk directory is a plain one, and a later
+/// snapshot of it reflinks the disks, which were at most `REFLINK_MAX_EXTENTS` extents when
+/// the clone started, into a new disk subvolume.
+async fn create_reflink_target_dir(dir: &Path) -> Result<()> {
+    if let Some(parent) = dir.parent() {
+        crate::paths::ensure_dir_async(parent)
+            .await
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let target = dir.to_path_buf();
+    let made = tokio::task::spawn_blocking(move || create_subvolume_blocking(&target))
+        .await
+        .context("subvolume create task panicked")?;
+    match made {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            debug!(dir = %dir.display(), %error, "not a btrfs subvolume; created as a directory");
+            crate::paths::ensure_dir_async(dir)
+                .await
+                .with_context(|| format!("creating {}", dir.display()))
+        }
+    }
+}
+
 /// [`snapshot_subvolume_blocking`] on a blocking thread: the ioctl waits out a transaction
 /// commit, 20 ms to seconds.
 pub async fn snapshot_subvolume(src: &Path, dest: &Path) -> std::io::Result<()> {
@@ -214,6 +360,30 @@ pub fn reflink_file(src: &Path, dst: &Path) -> std::io::Result<()> {
         return Err(error);
     }
     Ok(())
+}
+
+/// A reflink slot for a clone of the snapshot disk subvolume `base_dir`, taken when a
+/// snapshot create runs on the store and the subvolume's disks have at most
+/// [`REFLINK_MAX_EXTENTS`] extents in all; None otherwise, and the clone takes the subvolume
+/// snapshot. Counts the extents only when a create runs.
+fn reflink_slot_while_a_create_runs(
+    base_dir: &Path,
+) -> Option<crate::storage::creates_in_flight::ReflinkSlot> {
+    use crate::storage::creates_in_flight::{a_create_is_in_flight, take_reflink_slot};
+    let snapshots_dir = base_dir.parent()?.parent()?;
+    if !a_create_is_in_flight(snapshots_dir) {
+        return None;
+    }
+    let files: Vec<PathBuf> = std::fs::read_dir(base_dir)
+        .ok()?
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .map(|entry| entry.path())
+        .collect();
+    if !files_are_cheaper_to_reflink(&files) {
+        return None;
+    }
+    take_reflink_slot(snapshots_dir)
 }
 
 /// The extent limit in force, from the value of [`REFLINK_MAX_EXTENTS_ENV`] if any.
@@ -449,6 +619,10 @@ pub async fn remove_snapshot_dir(dir: &Path) -> std::io::Result<()> {
         let disk = dir.join(crate::storage::snapshot::SNAPSHOT_DISK_SUBDIR);
         let disk_gone = !is_btrfs_subvolume(&disk) || delete_subvolume(&disk).await;
         if disk_gone && delete_subvolume(dir).await && !dir.exists() {
+            // Dropped now, not with every generation deleted in the next 30 s (#2266).
+            if let Some(parent) = dir.parent() {
+                crate::storage::cleaner::drop_deleted_subvolumes_async(parent).await;
+            }
             return Ok(());
         }
     }
@@ -716,15 +890,35 @@ impl DiskManager {
         // snapshot's disks and nothing else) is cloned with one subvolume
         // snapshot of that directory, which becomes this VM's disk directory with
         // the base disk renamed to the rootfs name (the extra disks it carried are
-        // already in place). A reflink is never the faster way on btrfs: reflinks
-        // serialize on the root of the one subvolume tree the clones land in (230
-        // to 250 per second at any concurrency for an 871-extent disk), while
-        // subvolume snapshots batch into shared commits (13,900 per second at 512
-        // at once). A refused snapshot falls back to a reflink.
+        // already in place). With nothing else writing, a reflink is never the
+        // faster way on btrfs: reflinks serialize on the root of the one subvolume
+        // tree the clones land in (230 to 250 per second at any concurrency for an
+        // 871-extent disk), while subvolume snapshots batch into shared commits
+        // (13,900 per second at 512 at once). A refused snapshot falls back to a
+        // reflink.
+        //
+        // The exception is a snapshot create running on the store: the snapshot's
+        // commit then waits out what the create has dirtied, and a reflink of a
+        // small disk is faster (`creates_in_flight`, #2301). Such a clone reflinks
+        // while it holds one of the store's reflink slots.
         let base_dir = self
             .base_rootfs
             .parent()
             .filter(|d| is_snapshot_disk_subvolume(d));
+        let reflink_slot = match base_dir {
+            Some(dir) => {
+                let dir = dir.to_path_buf();
+                tokio::task::spawn_blocking(move || reflink_slot_while_a_create_runs(&dir))
+                    .await
+                    .context("reflink decision task panicked")?
+            }
+            None => None,
+        };
+        let base_dir = base_dir.filter(|_| reflink_slot.is_none());
+        let reflinked_from_snapshot_disks = self
+            .base_rootfs
+            .parent()
+            .is_some_and(is_snapshot_disk_subvolume);
         if let Some(base_dir) = base_dir {
             let started = std::time::Instant::now();
             let snapshotted = self.snapshot_base_subvolume(base_dir, &disk_path).await;
@@ -757,9 +951,17 @@ impl DiskManager {
 
         {
             let started = std::time::Instant::now();
-            crate::paths::ensure_dir_async(&self.vm_dir)
-                .await
-                .context("creating VM directory")?;
+            // While a create runs the directory is a plain one: an empty subvolume's create
+            // waits out what the create has dirtied, as a subvolume snapshot does (#2338).
+            if reflinked_from_snapshot_disks && reflink_slot.is_none() {
+                create_reflink_target_dir(&self.vm_dir)
+                    .await
+                    .context("creating VM directory")?;
+            } else {
+                crate::paths::ensure_dir_async(&self.vm_dir)
+                    .await
+                    .context("creating VM directory")?;
+            }
             info!(
                 base = %self.base_rootfs.display(),
                 disk = %disk_path.display(),
@@ -805,9 +1007,11 @@ impl DiskManager {
             info!(
                 disk = %disk_path.display(),
                 duration_ms = started.elapsed().as_millis() as u64,
+                while_a_create_runs = reflink_slot.is_some(),
                 "reflink copy done"
             );
         }
+        drop(reflink_slot);
 
         Ok(disk_path)
     }
@@ -1472,11 +1676,12 @@ mod snapshot_dir_tests {
 
     /// The extent limit: a counted set of files of at most REFLINK_MAX_EXTENTS extents is
     /// cheaper to reflink, a larger one or one that could not be counted is not, and the
-    /// environment replaces the limit with a number. A clone's disk does not ask: every
-    /// clone of a snapshot disk subvolume takes the subvolume snapshot, with no reflink
-    /// slot, no burst mark and no extent count on the way.
+    /// environment replaces the limit with a number. A clone's disk asks only while a
+    /// snapshot create runs (`reflink_slot_while_a_create_runs`); otherwise every clone of
+    /// a snapshot disk subvolume takes the subvolume snapshot, with no burst mark and no
+    /// extent count on the way.
     #[test]
-    fn the_extent_limit_and_a_clone_that_never_asks_it() {
+    fn the_extent_limit_and_a_clone_that_asks_it_only_while_a_create_runs() {
         let limit = REFLINK_MAX_EXTENTS;
         assert!(reflink_is_cheaper(Some(0), limit));
         assert!(reflink_is_cheaper(Some(684), limit));
@@ -1500,19 +1705,33 @@ mod snapshot_dir_tests {
                 && create.contains("self.snapshot_base_subvolume(base_dir, &disk_path).await"),
             "create_cow_disk takes the subvolume snapshot for every base in a snapshot disk subvolume"
         );
+        assert!(
+            create.contains("reflink_slot_while_a_create_runs(&dir)")
+                && create.contains("let base_dir = base_dir.filter(|_| reflink_slot.is_none());"),
+            "create_cow_disk reflinks only with a slot taken while a create runs"
+        );
         for gone in [
             "reflink_is_cheaper",
             "reflink_max_extents",
             "extents",
-            "slot",
             "mark",
             "burst",
         ] {
             assert!(
                 !create.contains(gone),
-                "create_cow_disk decides by {gone}; every clone of a snapshot disk subvolume takes the subvolume snapshot"
+                "create_cow_disk decides by {gone}; it asks reflink_slot_while_a_create_runs alone"
             );
         }
+        let ask = &source[source.find("fn reflink_slot_while_a_create_runs(").unwrap()..];
+        let ask = &ask[..ask.find("\n}\n").unwrap()];
+        let in_flight = ask
+            .find("if !a_create_is_in_flight(snapshots_dir)")
+            .unwrap();
+        let counted = ask.find("files_are_cheaper_to_reflink(&files)").unwrap();
+        assert!(
+            in_flight < counted,
+            "the extents are counted only when a create runs"
+        );
     }
 
     /// A leftover staging directory that cannot be removed fails the create: a subvolume
@@ -1797,6 +2016,9 @@ mod snapshot_dir_tests {
             nix::sys::statfs::BTRFS_SUPER_MAGIC,
             "/mnt/fcvm-btrfs is not btrfs here, so this test would not cover a subvolume"
         );
+        // The create mark and the reflink slots are per filesystem, which every test here
+        // shares: each test process keeps its own.
+        crate::storage::creates_in_flight::use_private_marks();
         dir
     }
 
@@ -1808,6 +2030,35 @@ mod snapshot_dir_tests {
             "{} was made as a plain directory",
             path.display()
         );
+    }
+
+    /// `subvolume_ids` names a snapshot's source and gives a subvolume created empty no
+    /// parent, and its request is the kernel's `BTRFS_IOC_GET_SUBVOL_INFO` (0x81f8943c, printed
+    /// from linux/btrfs.h).
+    #[tokio::test]
+    async fn subvolume_ids_tell_a_snapshot_from_a_subvolume_created_empty() {
+        assert_eq!(BTRFS_IOC_GET_SUBVOL_INFO, 0x81f8_943c);
+        let root = btrfs_tempdir();
+        let source = root.path().join("source");
+        subvolume(&source).await;
+        let copy = root.path().join("copy");
+        snapshot_subvolume(&source, &copy).await.unwrap();
+        let (source_ids, copy_ids) = (
+            subvolume_ids(&source).unwrap(),
+            subvolume_ids(&copy).unwrap(),
+        );
+        assert_eq!(
+            source_ids.parent_uuid, [0; 16],
+            "an empty subvolume has a parent"
+        );
+        assert_ne!(source_ids.uuid, [0; 16]);
+        assert_eq!(
+            copy_ids.parent_uuid, source_ids.uuid,
+            "a snapshot does not name its source"
+        );
+        assert_ne!(copy_ids.uuid, source_ids.uuid);
+        remove_snapshot_dir(&copy).await.unwrap();
+        remove_snapshot_dir(&source).await.unwrap();
     }
 
     /// A temporary directory on tmpfs, where no btrfs ioctl is answered.
@@ -1912,9 +2163,16 @@ mod snapshot_dir_tests {
         let disk = DiskManager::new("vm-test".to_string(), base.clone(), vm_dir.clone());
         let made = disk.create_cow_disk().await.unwrap();
         assert_eq!(made, vm_dir.join("rootfs.raw"));
+        // The reflink lands in a subvolume created empty (#2311), not in a snapshot of the
+        // snapshot's disk directory. Both are inode 256, so the parent UUID tells them apart.
         assert!(
-            !is_btrfs_subvolume(&vm_dir),
-            "the clone's disk directory is a subvolume although its snapshot was refused"
+            is_btrfs_subvolume(&vm_dir),
+            "the reflinked clone's disk directory is not a subvolume"
+        );
+        assert_eq!(
+            subvolume_ids(&vm_dir).unwrap().parent_uuid,
+            [0; 16],
+            "the clone's disk directory is a snapshot although its snapshot was refused"
         );
         assert!(std::fs::read(&made).unwrap() == std::fs::read(&base).unwrap());
         disk.cleanup().await.unwrap();
@@ -1951,6 +2209,53 @@ mod snapshot_dir_tests {
         assert_eq!(names_in(&vm_dir), ["disk-dir-0.raw", "rootfs.raw"]);
         assert!(std::fs::read(&made).unwrap() == std::fs::read(&base).unwrap());
         disk.cleanup().await.unwrap();
+        remove_snapshot_dir(&base_dir).await.unwrap();
+    }
+
+    /// While a snapshot create runs on the store, a clone of a small disk is reflinked into a
+    /// plain directory, since the subvolume snapshot's commit would wait out the create's
+    /// (#2301) and so would the create of an empty subvolume (#2338), and with every reflink
+    /// slot held it takes the subvolume snapshot.
+    ///
+    /// RED BEFORE #2338: the reflinked clone's disk directory was a subvolume created empty.
+    #[tokio::test]
+    async fn a_clone_reflinks_a_small_disk_while_a_snapshot_create_runs() {
+        use crate::storage::creates_in_flight::{
+            mark_create_in_flight, take_reflink_slot, REFLINK_SLOTS,
+        };
+        let root = btrfs_tempdir();
+        let base_dir = root.path().join("snap").join("disk");
+        subvolume(&base_dir).await;
+        let base = base_dir.join("disk.raw");
+        file_of_extents(&base, 8);
+        std::fs::write(base_dir.join("disk-dir-0.raw"), [0x6b; 4096]).unwrap();
+        let create = mark_create_in_flight(root.path()).unwrap();
+
+        let vm_dir = root.path().join("vm").join("disks");
+        let disk = DiskManager::new("vm-test".to_string(), base.clone(), vm_dir.clone());
+        let made = disk.create_cow_disk().await.unwrap();
+        assert!(
+            vm_dir.is_dir() && !is_btrfs_subvolume(&vm_dir),
+            "the clone reflinked while a create runs made its disk directory a subvolume, which waits behind the create (#2338)"
+        );
+        // the reflink makes the root disk; the extra disks are the restore's to copy
+        assert_eq!(names_in(&vm_dir), ["rootfs.raw"]);
+        assert!(std::fs::read(&made).unwrap() == std::fs::read(&base).unwrap());
+        disk.cleanup().await.unwrap();
+
+        let held: Vec<_> = (0..REFLINK_SLOTS)
+            .map(|_| take_reflink_slot(root.path()).expect("a free slot"))
+            .collect();
+        let disk = DiskManager::new("vm-test".to_string(), base.clone(), vm_dir.clone());
+        disk.create_cow_disk().await.unwrap();
+        assert!(
+            is_btrfs_subvolume(&vm_dir),
+            "a clone reflinked with every reflink slot held"
+        );
+        // every slot held, so the clone took the subvolume snapshot, which carries the extra disk
+        assert_eq!(names_in(&vm_dir), ["disk-dir-0.raw", "rootfs.raw"]);
+        disk.cleanup().await.unwrap();
+        drop((held, create));
         remove_snapshot_dir(&base_dir).await.unwrap();
     }
 

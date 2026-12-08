@@ -1704,6 +1704,7 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
                 args.ec2_on_demand_template.clone(),
                 tls.tile_zone.clone(),
             )?;
+            d = d.priced_by(spend::on_demand_rates(&args.spend_rates)?);
             d.fleet = args.fleet_name.clone();
             d.pool_max = args.ec2_pool;
             d.pool_template = args.ec2_pool_template.clone();
@@ -2508,6 +2509,121 @@ mod store_tests {
         );
         let c = s.claim.expect("the claim with its receipt");
         assert_eq!(c.id, "claim-1");
+    }
+
+    /// Pages mode's host whose frame socket is not serving has no published frame names: a
+    /// report with `serving: false` takes them out of `state.renders` and the subzone, a
+    /// report with `serving: true` names the socket again under a new label, and a report
+    /// without the field (an agent built before it) keeps them.
+    #[tokio::test]
+    async fn a_renders_host_not_serving_frames_has_no_published_names() {
+        let cfg = Arc::new(
+            authority::ZoneConfig::new(
+                "tiles.fcvm.example",
+                &["ns1-tiles.fcvm.example".into()],
+                authority::Acme::None,
+            )
+            .unwrap(),
+        );
+        let (zone_tx, zone) = watch::channel(Arc::new(authority::Zone::default()));
+        let out = Outputs {
+            snapshot: watch::channel(snapshot_of(&State::new(Config::default(), 0))).0,
+            ec2: watch::channel(Vec::new()).0,
+            lambda: watch::channel(Vec::new()).0,
+            ec2_layout: watch::channel(None).0,
+            broadcast_layout: watch::channel(None).0,
+            power: watch::channel(String::new()).0,
+            draining: Default::default(),
+            scene: watch::channel(None).0,
+            budget: watch::channel(None).0,
+            zone: Some(Names { cfg, zone: zone_tx }),
+            store: None,
+            owned: watch::channel(true).0,
+        };
+        let config = Config {
+            names_published: true,
+            ..Config::default()
+        };
+        let mut actor = Actor::new(State::new(config, 0), out, Box::new(|| 1_000));
+        let host = "i-0123456789abcdef0";
+        let agent = |msg: serde_json::Value| -> Event {
+            serde_json::from_value(serde_json::json!({
+                "type": "agent", "at": 0, "host": host, "msg": msg,
+            }))
+            .unwrap()
+        };
+        let send = |actor: &mut Actor, msg: serde_json::Value| {
+            actor.handle(Cmd::Apply {
+                event: agent(msg),
+                reply: None,
+            })
+        };
+        send(
+            &mut actor,
+            serde_json::json!({"type": "hello", "host": host, "arch": "aarch64",
+                "capacity": 0, "gpus": [], "renders": {"cpus": 40, "pages": [],
+                "ipv6": "2001:db8:7:7::5", "ipv4": "198.51.100.5", "v4_port": 8443}}),
+        );
+        // What a viewer is given, and what the subzone answers for the host.
+        let named = |actor: &Actor| {
+            let v = view(&actor.state).renders.expect("the renders host");
+            let records: Vec<String> = {
+                let z = zone.borrow();
+                z.aaaa.keys().chain(z.a.keys()).cloned().collect()
+            };
+            let published = actor.state.fleet.renders.hosts[host]
+                .published
+                .as_ref()
+                .map(|p| p.label.clone());
+            (v.frame_url, v.frame_url_v4, published, records)
+        };
+        let (v6, v4, label, records) = named(&actor);
+        let first = label.expect("named once the hello gives addresses");
+        assert_eq!(
+            v6.as_deref(),
+            Some(format!("wss://{first}.tiles.fcvm.example/frames").as_str())
+        );
+        assert_eq!(
+            v4.as_deref(),
+            Some(format!("wss://{first}-v4.tiles.fcvm.example:8443/frames").as_str())
+        );
+        assert_eq!(records.len(), 2, "{records:?}");
+
+        // An agent built before the field: the names stay.
+        send(&mut actor, serde_json::json!({"type": "renders", "at": 1}));
+        assert_eq!(named(&actor).2.as_deref(), Some(first.as_str()));
+        assert_eq!(named(&actor).3.len(), 2);
+
+        // The frame process stopped: no names in the state, the view or the subzone, and
+        // none minted on the next event.
+        send(
+            &mut actor,
+            serde_json::json!({"type": "renders", "at": 2, "serving": false}),
+        );
+        send(
+            &mut actor,
+            serde_json::json!({"type": "renders", "at": 3, "serving": false}),
+        );
+        assert_eq!(named(&actor), (None, None, None, Vec::new()));
+
+        // Serving again: named anew, as a host that came back is.
+        send(
+            &mut actor,
+            serde_json::json!({"type": "renders", "at": 4, "serving": true}),
+        );
+        let (v6, v4, label, records) = named(&actor);
+        let second = label.expect("named again once it serves");
+        assert_ne!(second, first, "a label is never answered for two launches");
+        assert_eq!(
+            v6.as_deref(),
+            Some(format!("wss://{second}.tiles.fcvm.example/frames").as_str())
+        );
+        assert!(v4.is_some());
+        assert_eq!(records.len(), 2, "{records:?}");
+        assert!(
+            records.iter().all(|r| r.starts_with(&second)),
+            "{records:?}"
+        );
     }
 
     /// During a store outage the answers of closed sockets do not pile up: each reconnect

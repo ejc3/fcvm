@@ -231,6 +231,22 @@ impl Clone for TestLogger {
 
 /// Polling interval for status checks (100ms)
 pub const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Resolve the same active fcvm config directory used by the test wrapper.
+/// L1 runs its nested fcvm process as root, so callers mount this directory at
+/// `/root/.config/fcvm` instead of letting L2 reopen a shared host config.
+pub fn active_fcvm_config_dir() -> std::path::PathBuf {
+    if let Some(config_dir) = std::env::var_os("FCVM_CONFIG_DIR") {
+        std::path::PathBuf::from(config_dir).join("fcvm")
+    } else if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME") {
+        std::path::PathBuf::from(config_home).join("fcvm")
+    } else if let Some(home) = std::env::var_os("HOME") {
+        std::path::PathBuf::from(home).join(".config/fcvm")
+    } else {
+        std::path::PathBuf::from("/tmp/fcvm-config")
+    }
+}
+
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Once;
@@ -373,6 +389,9 @@ fn pdeathsig_hook() -> impl FnMut() -> std::io::Result<()> + Send + Sync + 'stat
         Ok(())
     }
 }
+
+/// One budget for a test's waits, under the test runner's own kill.
+pub mod hang_guard;
 
 /// The guard for a helper process that a test starts for itself (a `sleep`, never fcvm):
 /// `test_child::spawn_sleep`, `test_child::spawn_sleep_std`, and
@@ -1930,7 +1949,14 @@ pub async fn poll_serve_ready(
             );
         }
 
-        if socket_path.exists() {
+        // The serve binds the socket before it saves its state, and `snapshot run` finds the
+        // serve through the state, so a clone may start only once both exist.
+        if socket_path.exists()
+            && fcvm::state::StateManager::new(fcvm::paths::state_dir())
+                .load_state_by_pid(serve_pid)
+                .await
+                .is_ok()
+        {
             return Ok(());
         }
 

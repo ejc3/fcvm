@@ -240,10 +240,10 @@ pub async fn shutdown_vm(exit_code: i32) -> ! {
     crate::console::end_restore_log();
     eprintln!("[fc-agent] shutting down VM (exit_code={})", exit_code);
 
-    // Settle the background jobs a restore started (journald restart, chrony
-    // makestep) before asking systemd to power the machine off. A container
-    // that exits within a few hundred milliseconds of readiness
-    // (`podman run ... true`) reaches here while they can still be in flight.
+    // Settle the background jobs a restore started (chrony makestep) before
+    // asking systemd to power the machine off. A container that exits within a
+    // few hundred milliseconds of readiness (`podman run ... true`) reaches here
+    // while they can still be in flight.
     crate::restore::settle_restore_side_jobs(RESTORE_JOB_SETTLE_TIMEOUT).await;
 
     if let Ok(mounts) = std::fs::read_to_string("/proc/mounts") {

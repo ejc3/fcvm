@@ -9,7 +9,8 @@
 //!   slots, each forwarded on its own port (`SlotReport::v4_port`), or a tile's own.
 //!
 //! Pages mode's host's frame socket is named the same way under `renders-<host>-<token>`
-//! (`fleet_core::state::renders_id`), with the addresses its hello gave.
+//! (`fleet_core::state::renders_id`), with the addresses its hello gave, while its last
+//! report does not say it is not serving.
 //!
 //! A host's aggregator is named the same way under `agg-<host>-<token>`
 //! (`fleet_core::state::aggregate_id`): AAAA its own IPv6 address (port 443) and the `-v4` A
@@ -68,8 +69,12 @@ pub fn facts(state: &State) -> Vec<Fact> {
             published: h.aggregate_published.clone(),
         })
     });
-    // Pages mode's host's frame socket, for the addresses its hello gave.
+    // Pages mode's host's frame socket, for the addresses its hello gave, while it serves.
+    // One that is not serving is no fact: it is named again once it serves.
     let renders = f.renders.hosts.iter().filter_map(|(name, h)| {
+        if !h.serving() {
+            return None;
+        }
         Some(Fact {
             id: fleet_core::state::renders_id(name)?,
             generation: 0,

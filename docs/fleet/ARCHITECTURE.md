@@ -225,8 +225,10 @@ whose type has no rate gets no CreateFleet, and the group's component (`scale`,
 `scale-renders`) is degraded with the template and the type until a rate is given. One such
 template holds its region's whole request, its priced templates included; the group's other
 regions launch. The rule holds with or without `--daily-spend-usd`. An instance of such a type
-already running is metered at the highest rate known. EC2 tiles are launched from their
-templates without reading the type, and are not checked (#2169); nothing is checked when the
+already running is metered at the highest rate known. EC2 tiles are checked the same way: the launch reads the template's
+type (`DescribeLaunchTemplateVersions`, cached 5 minutes) before its first RunInstances and
+fails with the type and the `--spend-rates` remedy when the table has no rate, so the tile
+shows `failed` with that text. Nothing is checked when the
 coordinator starts, because the types are read from the templates at the first launch.
 
 ECS is used for the coordinator only. The GPU hosts stay plain EC2: the ECS GPU AMIs bind
@@ -2409,7 +2411,8 @@ engines on workerd, each side on its own equal set of pinned CPUs. The protocol,
 coordinator's state and the `/live` view are in `fleet/PROTOCOL.md`, "Pages mode". The
 coordinator launches and terminates the host as a host group of its own ("Hosts and
 capacity" above) and names its frame socket `renders-<host>-<token>` in its subzone, from
-the addresses the host's hello gives. This section is the host's half. The fleet agent runs the
+the addresses the host's hello gives, while the host's reports do not say the socket is not
+serving (`serving: false`; the names go then, and come back under a new label). This section is the host's half. The fleet agent runs the
 module with `--renders` (below), and `fcvm fleet renders-bench` (`make fleet-renders-bench`)
 runs the same module without a coordinator or viewers, through the same function
 (`renders::session`), so the benchmark's reference figures and the live wall's come from one
@@ -2469,8 +2472,10 @@ Nothing the module starts is trusted to end itself. Before anything else it star
 (`fcvm fleet renders-reap`) that holds the read end of a pipe. When the module is gone, however
 it went, the reaper kills the three cgroups, waits until they are empty, removes them, runs
 fcvm's own sweeps for what killed clones leave (owner records, state files), removes the
-sockets of the snapshot's memory servers that are gone and the run directory, and writes what
-it found to `teardown.json`. The same sweep runs when a module starts. The module ends every
+sockets of the snapshot's memory servers that are gone (a zombie counts as gone) and the run
+directory, and writes what it found to `teardown.json`. A sweep is clean only when it left no
+cgroup, owner resource, gone server's socket it could not remove (`sockets_left`) or run
+directory and the stale-state sweep ran (`state_unswept` is false). The same sweep runs when a module starts. The module ends every
 engine start that is under way before it lets the reaper go, and the reaper writes
 `cgroup.kill` again for as long as a cgroup is populated.
 
@@ -2483,6 +2488,11 @@ short, or that could not remove an entry, is finished by the next one. A directo
 files at a path nobody claimed is refused at start and never removed, and so is a lock file that
 holds anything else. A lock file removed while its directory holds a run's files leaves a
 directory the next start refuses until a person removes it.
+The lock is named for the run directory under its resolved parent, so two spellings of one path take
+one lock, and a `--run-dir` that is a symbolic link is refused; a start refused for
+someone's files removes the empty lock file it made. `fcvm fleet renders-reap` run by hand takes the
+lock itself and is refused while a module or another reaper holds it; the module's reaper is passed
+its own (`--lock-fd`).
 
 The module runs as a systemd service unit. Its children are ended by the reaper and, with the
 reaper gone too, by systemd stopping the unit: no child arms a parent-death signal, so under a
@@ -2591,7 +2601,7 @@ marker in the campaign's directory, or in the directory of a run the summary cit
 file: the generator and its check stop there, holding the directories' shared locks as
 `campaign_summary.py` does. Nothing in `fleet/web` reads the file yet.
 
-The campaign in the tree, `renders-20261125`, has these regimes:
+The campaign in the tree, `renders-20261128`, has these regimes:
 
 | label | what ran |
 |---|---|
@@ -2604,7 +2614,19 @@ The campaign in the tree, `renders-20261125`, has these regimes:
 Beside them: `teardown-check.json` (the stage kills, taken in the same session; the file names
 no kernel or commit), `transforms.json` (the mean
 pixel difference of Kitesurf's screenshots with each transform against its plain ones: which
-transforms it draws at that commit) and `kitesurf-bundles.txt` (the two bundles' digests).
+transforms it draws at that commit; taken in the campaign of 2026-11-25 at the same Kitesurf
+commit and carried over, since it reads nothing of fcvm or the host kernel),
+`kitesurf-bundles.txt` (the two bundles' digests) and `quiet-before.txt` (for each regime, the
+host's idle share over the 60 s before it started, with the load average, the leftover
+processes and the free huge pages: a regime started only after a minute that was 99% idle or
+more).
+
+`results/renders-20261128-ab` is not part of the campaign: four runs taken on the campaign's
+boot after its last regime, both sides held at 15 and 38 for 360 s, in the order `b1`, `a1`,
+`a2`, `b2`. `a1` and `a2` are the campaign's own fcvm (6bb1c47c7); `b1` and `b2` are fcvm
+at the source of the campaign of 2026-11-25 (93e3fa093), with its own guest kernel,
+Firecracker and snapshot, on the same host kernel. Each run has its host record, and
+`renders_analyze.py RUN --skip-s 60` gives its figures.
 
 ### The renders host image
 

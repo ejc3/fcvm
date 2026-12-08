@@ -12,7 +12,9 @@ FROM docker.io/library/debian:bookworm-slim
 # the git clone below is https, and leaving the CA store to git's apt
 # recommends chain produced a CI runner where the clone died with
 # "server certificate verification failed. CAfile: none".
-RUN apt-get update && apt-get install -y \
+# image-apt-get refreshes the index and tries again when a fetch fails (#2189).
+COPY scripts/image-apt-get.sh /usr/local/bin/image-apt-get
+RUN image-apt-get install -y \
     autoconf \
     automake \
     ca-certificates \

@@ -194,6 +194,19 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
         Some(spec) => inventory::parse_gpus(spec)?,
         None => inventory::vfio_gpus(&args.sysfs_root)?,
     };
+    // Pages mode's host offers nothing of the wall's: the coordinator refuses a hello that
+    // says both (`hello_fits`), so say so here, before anything starts.
+    if args.renders {
+        if let Some(conflict) = renders_conflict(
+            gpus.len(),
+            args.phones,
+            args.windows,
+            args.minecraft,
+            args.potato_players,
+        ) {
+            anyhow::bail!("--renders runs pages mode and offers nothing of the wall's, but this agent has {conflict}");
+        }
+    }
     // Phones mode: the last --phones GPUs run phones, the rest the wall.
     anyhow::ensure!(
         args.phones <= gpus.len(),
@@ -1048,5 +1061,53 @@ fn assign(
                 task,
             },
         );
+    }
+}
+
+/// What an agent started with `--renders` also has of the wall's (the GPUs the host binds to
+/// vfio-pci, or another mode's count), as the coordinator's `hello_fits` words it.
+fn renders_conflict(
+    gpus: usize,
+    phones: usize,
+    windows: u32,
+    minecraft: u32,
+    potato_players: u32,
+) -> Option<String> {
+    let found: Vec<String> = [
+        (gpus, "GPUs bound to vfio-pci"),
+        (phones, "phones"),
+        (windows as usize, "Windows sandboxes"),
+        (minecraft as usize, "Minecraft servers"),
+        (potato_players as usize, "potato players"),
+    ]
+    .into_iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, what)| format!("{n} {what}"))
+    .collect();
+    (!found.is_empty()).then(|| found.join(", "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::renders_conflict;
+
+    #[test]
+    fn a_renders_agent_refuses_the_walls_gpus_and_other_modes_at_its_start() {
+        assert_eq!(renders_conflict(0, 0, 0, 0, 0), None);
+        assert_eq!(
+            renders_conflict(2, 0, 0, 0, 0).as_deref(),
+            Some("2 GPUs bound to vfio-pci")
+        );
+        assert_eq!(
+            renders_conflict(0, 1, 3, 0, 4).as_deref(),
+            Some("1 phones, 3 Windows sandboxes, 4 potato players")
+        );
+        let source = include_str!("mod.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap()];
+        let refuse = source
+            .find("if let Some(conflict) = renders_conflict(")
+            .unwrap();
+        let phones = source.find("let phones = gpus.split_off").unwrap();
+        assert!(refuse < phones, "refused before the GPUs are split");
     }
 }

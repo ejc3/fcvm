@@ -10,8 +10,8 @@
 //! | every process (replays, the memory server, clones, engines, workers) | `cgroup.kill` on the module's cgroups, then a wait until they are empty |
 //! | the cgroups | rmdir, children first |
 //! | a killed clone's runtime directory | fcvm's owner records (`reclaim::reclaim_abandoned`) |
-//! | a killed clone's and a killed memory server's state file | fcvm's stale-state sweep |
-//! | a killed memory server's socket | by name: the snapshot's sockets whose process is gone |
+//! | a killed clone's and a killed memory server's state file | fcvm's stale-state sweep; one that could not run is reported (`state_unswept`) |
+//! | a killed memory server's socket | by name: the snapshot's sockets whose process is gone or a zombie; the ones it could not remove are counted (`sockets_left`) |
 //! | the run directory (certificates, logs, injected files) | `remove_dir_all`, when the path was claimed (`RunLock::claim`) |
 //!
 //! Listening ports, network namespaces and 2 MiB page reservations go with the processes.
@@ -44,8 +44,15 @@ pub struct Reaped {
     pub resources: usize,
     /// Owner resources that could not be undone yet.
     pub resources_left: usize,
-    /// Memory server sockets of the snapshot whose process was gone.
+    /// Memory server sockets of the snapshot removed because their process was gone.
     pub sockets: usize,
+    /// Sockets of gone memory servers of the snapshot that the sweep could not remove.
+    #[serde(default)]
+    pub sockets_left: usize,
+    /// The stale-state sweep did not run (its lock could not be opened, or another sweep
+    /// held it for 30 s), so state files of killed clones may be left.
+    #[serde(default)]
+    pub state_unswept: bool,
     /// Whether the run directory is still there.
     pub run_dir_left: bool,
 }
@@ -53,7 +60,11 @@ pub struct Reaped {
 impl Reaped {
     /// Nothing of the module is left.
     pub fn clean(&self) -> bool {
-        self.cgroups_left.is_empty() && self.resources_left == 0 && !self.run_dir_left
+        self.cgroups_left.is_empty()
+            && self.resources_left == 0
+            && self.sockets_left == 0
+            && !self.state_unswept
+            && !self.run_dir_left
     }
 }
 
@@ -78,22 +89,63 @@ fn socket_owner(name: &str, tag: &str) -> Option<(u32, u64)> {
     Some((pid.parse().ok()?, start.parse().ok()?))
 }
 
-/// Remove the snapshot's memory server sockets in `dir` whose process is gone.
-fn remove_dead_sockets(dir: &Path, tag: &str, alive: &dyn Fn(u32, u64) -> bool) -> usize {
+/// What a socket sweep removed and what it left.
+#[derive(Debug, Default, PartialEq)]
+struct Sockets {
+    removed: usize,
+    left: usize,
+}
+
+/// Sweep the stale VM states of this boot's runtime directory, given the result of
+/// binding it (read only). Returns whether the sweep ran: a store with no runtime
+/// directory in this boot has no state to sweep, and a binding that cannot be read (its
+/// directory hidden, or another base named) is a sweep that did not run.
+async fn sweep_state(bound: anyhow::Result<bool>) -> bool {
+    match bound {
+        Ok(false) => true,
+        Ok(true) => {
+            crate::state::StateManager::new(crate::paths::state_dir())
+                .sweep_stale()
+                .await
+        }
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "stale-state sweep: cannot read the store's runtime directory");
+            false
+        }
+    }
+}
+
+/// Whether the memory server a socket names is running: the process at `pid` has the
+/// recorded start time and has not exited. A zombie (exited, not yet waited for) is gone;
+/// a /proc read that fails for another reason counts as alive, so its socket is kept.
+fn memory_server_alive(pid: u32, start: u64) -> bool {
+    crate::state::manager::process_is_live(pid, Some(start))
+}
+
+/// Remove the snapshot's memory server sockets in `dir` whose process is gone; count the
+/// ones of gone processes that could not be removed. A live server's socket is not counted:
+/// it can be another serve of the same snapshot, and one of the module's that outlived
+/// `cgroup.kill` holds its cgroup, which the sweep counts.
+fn remove_dead_sockets(dir: &Path, tag: &str, alive: &dyn Fn(u32, u64) -> bool) -> Sockets {
+    let mut out = Sockets::default();
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
+        return out;
     };
-    let mut removed = 0;
     for e in entries.flatten() {
         let name = e.file_name();
         let Some((pid, start)) = socket_owner(&name.to_string_lossy(), tag) else {
             continue;
         };
-        if !alive(pid, start) && std::fs::remove_file(e.path()).is_ok() {
-            removed += 1;
+        if alive(pid, start) {
+            continue;
+        }
+        if std::fs::remove_file(e.path()).is_ok() {
+            out.removed += 1;
+        } else {
+            out.left += 1;
         }
     }
-    removed
+    out
 }
 
 /// Remove everything a module with this target made. Idempotent.
@@ -124,14 +176,15 @@ pub async fn sweep(target: &Target) -> Reaped {
     out.owners = reclaimed.owners;
     out.resources = reclaimed.resources;
     out.resources_left = reclaimed.remaining;
-    crate::state::StateManager::new(crate::paths::state_dir())
-        .sweep_stale()
-        .await;
-    out.sockets = remove_dead_sockets(
+    let bound = crate::paths::bind_runtime_dir(crate::runtime_dir::Access::Read);
+    out.state_unswept = !sweep_state(bound).await;
+    let sockets = remove_dead_sockets(
         &crate::paths::data_dir(),
         &target.snapshot_tag,
-        &|pid, start| crate::utils::process_start_time(pid) == Some(start),
+        &memory_server_alive,
     );
+    out.sockets = sockets.removed;
+    out.sockets_left = sockets.left;
 
     out.run_dir_left = remove_run_dir(&target.run_dir);
     out
@@ -139,13 +192,32 @@ pub async fn sweep(target: &Target) -> Reaped {
 
 /// `<run dir>.lock`, beside the run directory: the lock one module holds, and the record
 /// that the path is a pages-mode run directory.
+///
+/// The directory holding the run directory is resolved, so two spellings of one path take
+/// the one lock. The run directory itself is never followed: a `--run-dir` that is a link
+/// is refused by [`RunLock::take`] (a lock named for the link and one named for its target
+/// would be two locks for one directory).
 fn lock_path(run_dir: &Path) -> anyhow::Result<PathBuf> {
-    let mut name = run_dir
+    let name = run_dir
         .file_name()
-        .ok_or_else(|| anyhow::anyhow!("--run-dir {} has no name", run_dir.display()))?
-        .to_os_string();
+        .ok_or_else(|| anyhow::anyhow!("--run-dir {} has no name", run_dir.display()))?;
+    let parent = match run_dir.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    let mut name = name.to_os_string();
     name.push(".lock");
-    Ok(run_dir.with_file_name(name))
+    Ok(parent.join(name))
+}
+
+/// Whether `file` is the file now at `path` (it was not unlinked since it was opened).
+fn holds_path(file: &std::fs::File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (file.metadata(), std::fs::metadata(path)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
 }
 
 /// What the lock file holds once the path is the module's.
@@ -172,6 +244,11 @@ pub fn run_dir_owned(run_dir: &Path) -> bool {
 fn remove_run_dir(run_dir: &Path) -> bool {
     let gone = |dir: &Path| matches!(std::fs::symlink_metadata(dir), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
     if run_dir_owned(run_dir) {
+        // A claimed path is the module's whatever has become of it: a file or a link there
+        // is removed as the directory would be, and `remove_dir_all` would refuse it.
+        if std::fs::symlink_metadata(run_dir).is_ok_and(|m| !m.is_dir()) {
+            let _ = std::fs::remove_file(run_dir);
+        }
         let _ = std::fs::remove_dir_all(run_dir);
         if gone(run_dir) {
             // A sweep ended between the two leaves a claimed path with no directory, which
@@ -199,25 +276,91 @@ pub struct RunLock {
 
 impl RunLock {
     pub fn take(run_dir: &Path) -> anyhow::Result<Self> {
+        // `link/` names the link's target to lstat, so the check is made on the name alone.
+        let bare = run_dir.file_name().map(|n| match run_dir.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.join(n),
+            _ => PathBuf::from(n),
+        });
+        anyhow::ensure!(
+            !bare.is_some_and(
+                |b| std::fs::symlink_metadata(b).is_ok_and(|m| m.file_type().is_symlink())
+            ),
+            "--run-dir {} is a symbolic link; name the directory itself",
+            run_dir.display()
+        );
         let path = lock_path(run_dir)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
-            .map_err(|e| anyhow::anyhow!("opening {}: {e}", path.display()))?;
-        // SAFETY: flock on a descriptor this function owns.
-        let taken = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+        // A holder that refused its start removes the empty file it made ([`Self::usable`]),
+        // so a file locked here may already be unlinked: it is then another file than the
+        // path's, and the lock is taken again on the path's own.
+        for _ in 0..16 {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)
+                .map_err(|e| anyhow::anyhow!("opening {}: {e}", path.display()))?;
+            // SAFETY: flock on a descriptor this function owns.
+            let taken =
+                unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+            anyhow::ensure!(
+                taken,
+                "another pages-mode module, or its reaper, holds {} ({})",
+                path.display(),
+                std::io::Error::last_os_error()
+            );
+            if holds_path(&file, &path) {
+                return Ok(RunLock { file, path });
+            }
+        }
+        anyhow::bail!("{} keeps being replaced while it is locked", path.display())
+    }
+
+    /// Hand over a lock a caller inherited (`--lock-fd`): the descriptor is the module's,
+    /// which holds the lock for as long as its reaper runs.
+    pub fn inherited(fd: std::os::fd::RawFd, run_dir: &Path) -> anyhow::Result<Self> {
+        use std::os::fd::FromRawFd;
+        anyhow::ensure!(fd >= 0, "--lock-fd {fd} is not a descriptor");
+        let path = lock_path(run_dir)?;
+        // SAFETY: the module that started the reaper passed this descriptor for the reaper to
+        // own. It is held in ManuallyDrop until it is shown to be the path's lock, so a wrong
+        // number is not closed.
+        let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+        // The lock is on the open file description the module holds, so locking again through
+        // this descriptor succeeds; it fails for a descriptor of anyone else's.
+        // SAFETY: flock on a descriptor that is open or not (an error then).
+        // The path is checked first: a lock taken on some other open file would stay taken.
+        let locked = holds_path(&file, &path)
+            && unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0;
         anyhow::ensure!(
-            taken,
-            "another pages-mode module, or its reaper, holds {} ({})",
-            path.display(),
+            locked,
+            "--lock-fd {fd} is not the lock {} that the module holds",
+            path.display()
+        );
+        // The reaper's own children (it runs `fcvm` helpers) must not keep the lock.
+        // SAFETY: F_SETFD on the descriptor just checked.
+        let cloexec = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == 0;
+        anyhow::ensure!(
+            cloexec,
+            "--lock-fd {fd}: FD_CLOEXEC: {}",
             std::io::Error::last_os_error()
         );
-        Ok(RunLock { file, path })
+        Ok(RunLock {
+            file: std::mem::ManuallyDrop::into_inner(file),
+            path,
+        })
+    }
+
+    /// Remove the lock file when it holds nothing, under the lock, for a start that is
+    /// refused: the file was made for the check, and nobody's record is in it.
+    fn discard_if_empty(&self) {
+        if holds_path(&self.file, &self.path)
+            && std::fs::read(&self.path).is_ok_and(|held| held.is_empty())
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 
     /// Whether a module may use `run_dir`, before anything is removed or made. A claimed
@@ -237,16 +380,21 @@ impl RunLock {
             "{} is not a pages-mode lock file (it holds something else); name a --run-dir whose `.lock` file is free",
             self.path.display()
         );
+        let refused = |why: anyhow::Error| {
+            self.discard_if_empty();
+            why
+        };
         let free = match std::fs::read_dir(run_dir) {
             Ok(mut entries) => entries.next().is_none(),
             Err(e) => e.kind() == std::io::ErrorKind::NotFound,
         };
-        anyhow::ensure!(
-            free,
-            "--run-dir {} holds files and {} does not record it as a pages-mode run directory. The module removes its run directory at start and at the end, so name a directory of its own; if an earlier pages-mode run left these, remove the directory by hand",
-            run_dir.display(),
-            self.path.display()
-        );
+        if !free {
+            return Err(refused(anyhow::anyhow!(
+                "--run-dir {} holds files and {} does not record it as a pages-mode run directory. The module removes its run directory at start and at the end, so name a directory of its own; if an earlier pages-mode run left these, remove the directory by hand",
+                run_dir.display(),
+                self.path.display()
+            )));
+        }
         Ok(())
     }
 
@@ -302,6 +450,7 @@ impl Reaper {
         let lock_fd = lock.file.as_raw_fd();
         let mut cmd = std::process::Command::new(exe);
         cmd.args(["fleet", "renders-reap", "--watch-fd", &read_fd.to_string()])
+            .args(["--lock-fd", &lock_fd.to_string()])
             .args(["--run-dir".as_ref(), target.run_dir.as_os_str()])
             .args(["--snapshot-tag", &target.snapshot_tag])
             .args(["--deadline-ms", &target.deadline.as_millis().to_string()]);
@@ -360,6 +509,12 @@ impl Reaper {
 
 /// `fcvm fleet renders-reap`: wait for the module to go, then sweep.
 pub async fn cmd(args: FleetRendersReapArgs) -> anyhow::Result<()> {
+    // The module's reaper owns the lock the module holds (`--lock-fd`); one started by hand
+    // takes the path's lock itself and is refused while a module or another reaper has it.
+    let _lock = match args.lock_fd {
+        Some(fd) => RunLock::inherited(fd, &args.run_dir)?,
+        None => RunLock::take(&args.run_dir)?,
+    };
     for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGPIPE] {
         // SAFETY: SIG_IGN is a valid disposition for each of these signals.
         unsafe { libc::signal(sig, libc::SIG_IGN) };
@@ -394,6 +549,9 @@ pub async fn cmd(args: FleetRendersReapArgs) -> anyhow::Result<()> {
             let _ = std::fs::rename(&tmp, report);
         }
     }
+    // A sweep that ended the claim left the lock file empty: nothing records anything in
+    // it, so it goes (a start made meanwhile locks the path's own file, see `take`).
+    _lock.discard_if_empty();
     // The module may be gone, and its end of this pipe with it.
     use std::io::Write;
     let _ = writeln!(std::io::stdout(), "{line}");
@@ -420,6 +578,79 @@ mod tests {
         assert_eq!(socket_owner("gold-42-1000.sock", "gold"), None);
     }
 
+    /// The state sweep looks in the runtime directory the store is bound to in this boot:
+    /// a binding that cannot be read (its directory hidden, or another base named by
+    /// `FCVM_RUNTIME_DIR`) is a sweep that did not run, and a store with no runtime
+    /// directory in this boot has no state to sweep (#2352).
+    #[tokio::test]
+    async fn the_state_sweep_runs_only_in_the_bound_runtime_directory() {
+        assert!(
+            !sweep_state(Err(anyhow::anyhow!(
+                "the recorded runtime directory is not here"
+            )))
+            .await
+        );
+        assert!(sweep_state(Ok(false)).await);
+        let src = include_str!("reap.rs");
+        let body = &src[src.find("pub async fn sweep(").unwrap()..];
+        let body: String = body[..body.find("\n}\n").unwrap()]
+            .split_whitespace()
+            .collect();
+        assert!(
+            body.contains("letbound=crate::paths::bind_runtime_dir(crate::runtime_dir::Access::Read);out.state_unswept=!sweep_state(bound).await;"),
+            "sweep binds the runtime directory before it sweeps the states"
+        );
+    }
+
+    /// A dead server's socket the sweep could not remove is counted as left, and a sweep
+    /// that left one is not clean (#2148). A live server's socket is not counted: it can be
+    /// another serve of the same snapshot, and a server of the module that outlived
+    /// `cgroup.kill` is counted by the cgroup it holds (#2352).
+    #[test]
+    fn a_socket_the_sweep_keeps_is_counted_and_makes_the_sweep_unclean() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["uffd-gold-42-1000.sock", "uffd-gold-43-2000.sock"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        // a dead server's entry that cannot be unlinked as a file
+        std::fs::create_dir(dir.path().join("uffd-gold-44-3000.sock")).unwrap();
+        let swept = remove_dead_sockets(dir.path(), "gold", &|pid, _| pid == 43);
+        assert_eq!(
+            swept,
+            Sockets {
+                removed: 1,
+                left: 1
+            }
+        );
+        assert!(!Reaped {
+            sockets_left: 1,
+            ..Default::default()
+        }
+        .clean());
+    }
+
+    /// A memory server that has exited and not been reaped by its parent is not alive: its
+    /// socket goes (#2148).
+    #[test]
+    fn a_zombie_memory_server_is_not_alive() {
+        let child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        let start = crate::utils::process_start_time(pid).unwrap();
+        // Wait for the exit and leave the child a zombie.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: waitid writes only into `info`.
+        let rc =
+            unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) };
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+        assert!(!memory_server_alive(pid, start));
+        let mut child = child;
+        child.wait().unwrap();
+        assert!(memory_server_alive(
+            std::process::id(),
+            crate::utils::process_start_time(std::process::id()).unwrap()
+        ));
+    }
+
     #[test]
     fn only_the_snapshots_sockets_of_dead_processes_are_removed() {
         let dir = tempfile::tempdir().unwrap();
@@ -431,8 +662,8 @@ mod tests {
         ] {
             std::fs::write(dir.path().join(name), "").unwrap();
         }
-        let removed = remove_dead_sockets(dir.path(), "gold", &|pid, _| pid == 43);
-        assert_eq!(removed, 1);
+        let swept = remove_dead_sockets(dir.path(), "gold", &|pid, _| pid == 43);
+        assert_eq!(swept.removed, 1);
         let mut left: Vec<String> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -496,6 +727,19 @@ mod tests {
         std::fs::create_dir_all(theirs.join("certs-fcvm")).unwrap();
         std::fs::write(theirs.join("certs-fcvm/ca.pem"), "x").unwrap();
         assert!(!run_dir_owned(&theirs));
+    }
+
+    /// A claimed path that has become a file is removed by the sweep, not left to fail every
+    /// later start with a message about processes.
+    #[test]
+    fn a_claimed_path_that_became_a_file_is_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let run = root.path().join("run");
+        let lock = RunLock::take(&run).unwrap();
+        lock.claim(&run).unwrap();
+        std::fs::write(&run, "not a directory").unwrap();
+        assert!(!remove_run_dir(&run));
+        assert!(!run.exists());
     }
 
     /// A sweep removes a claimed run directory with everything in it, and leaves alone a
@@ -577,6 +821,24 @@ mod tests {
         assert!(run_dir_owned(&run));
     }
 
+    /// The lock's descriptor is close-on-exec, so no child but the reaper (which clears the
+    /// flag for it alone) can hold the lock past the module.
+    #[test]
+    fn the_lock_descriptor_is_not_inherited_by_other_children() {
+        let root = tempfile::tempdir().unwrap();
+        let lock = RunLock::take(&root.path().join("run")).unwrap();
+        // SAFETY: F_GETFD on a descriptor this test owns.
+        let flags = unsafe { libc::fcntl(lock.file.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
+        let src = include_str!("reap.rs");
+        let start = &src[src.find("pub fn start(").unwrap()..];
+        let start = &start[..start.find("let child = tokio::process::Command").unwrap()];
+        assert!(
+            start.contains("for fd in [read_fd, lock_fd]"),
+            "the reaper's pre_exec keeps the lock"
+        );
+    }
+
     #[test]
     fn one_module_holds_a_run_directory_at_a_time() {
         let root = tempfile::tempdir().unwrap();
@@ -604,6 +866,121 @@ mod tests {
         }
     }
 
+    /// Two spellings of one path take one lock, and a link to a run directory is refused
+    /// (a sweep of it would remove the link and leave the directory and its record).
+    #[test]
+    fn spellings_of_one_run_directory_take_one_lock_and_a_link_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let other = root.path().join("sub");
+        std::fs::create_dir(&other).unwrap();
+        let first = RunLock::take(&real).unwrap();
+        let respelled = other.join("..").join("real");
+        let refused = RunLock::take(&respelled).err().expect("the same directory");
+        assert!(refused.to_string().contains("real.lock"), "{refused}");
+        drop(first);
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let refused = RunLock::take(&link).err().expect("a link is refused");
+        assert!(refused.to_string().contains("symbolic link"), "{refused}");
+        assert!(!root.path().join("link.lock").exists());
+        let slashed = std::path::PathBuf::from(format!("{}/", link.display()));
+        let refused = RunLock::take(&slashed).err().expect("a link with a slash");
+        assert!(refused.to_string().contains("symbolic link"), "{refused}");
+        assert!(!root.path().join("link.lock").exists());
+    }
+
+    /// The lock the reaper is handed is the path's own: a descriptor of anything else (a
+    /// standard stream, the watch pipe) is refused and not closed, and the one it keeps is
+    /// not inherited by its children.
+    #[test]
+    fn a_reaper_accepts_only_the_lock_it_was_handed() {
+        let root = tempfile::tempdir().unwrap();
+        let run = root.path().join("run");
+        let lock = RunLock::take(&run).unwrap();
+        let other = std::fs::File::create(root.path().join("other")).unwrap();
+        let refused = RunLock::inherited(other.as_raw_fd(), &run)
+            .err()
+            .expect("another file");
+        assert!(refused.to_string().contains("--lock-fd"), "{refused}");
+        // still open: the refusal did not close it, and left no lock on it
+        assert!(other.metadata().is_ok());
+        let again = std::fs::File::open(root.path().join("other")).unwrap();
+        // SAFETY: flock on a descriptor this test owns.
+        assert_eq!(
+            unsafe { libc::flock(again.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0,
+            "a refused descriptor is not left locked"
+        );
+        let refused = RunLock::inherited(-1, &run)
+            .err()
+            .expect("no such descriptor");
+        assert!(refused.to_string().contains("--lock-fd"), "{refused}");
+        // the module's descriptor, as the reaper receives it (the flag cleared before exec)
+        // SAFETY: dup of a descriptor this test owns; the copy is the one `inherited` takes.
+        let copy = unsafe { libc::dup(lock.file.as_raw_fd()) };
+        let held = RunLock::inherited(copy, &run).unwrap();
+        // SAFETY: F_GETFD on a descriptor this test owns.
+        let flags = unsafe { libc::fcntl(held.file.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags & libc::FD_CLOEXEC != 0);
+        // a descriptor of someone else's lock on the path is not the module's
+        drop(held);
+        drop(lock);
+        let theirs = RunLock::take(&run).unwrap();
+        let outsider = std::fs::OpenOptions::new()
+            .write(true)
+            .open(root.path().join("run.lock"))
+            .unwrap();
+        let refused = RunLock::inherited(outsider.as_raw_fd(), &run)
+            .err()
+            .expect("another description of the file");
+        assert!(refused.to_string().contains("--lock-fd"), "{refused}");
+        drop(theirs);
+    }
+
+    /// A start refused because the directory holds someone's files leaves no lock file
+    /// beside it, and a lock taken on the file that start removed is taken again on the
+    /// path's own.
+    #[test]
+    fn a_refused_start_leaves_no_lock_file() {
+        let root = tempfile::tempdir().unwrap();
+        let theirs = root.path().join("theirs");
+        std::fs::create_dir(&theirs).unwrap();
+        std::fs::write(theirs.join("notes.txt"), "keep").unwrap();
+        let lock = RunLock::take(&theirs).unwrap();
+        assert!(lock.usable(&theirs).is_err());
+        assert!(!root.path().join("theirs.lock").exists());
+        // the descriptor of a file that was unlinked is not the path's
+        assert!(!holds_path(&lock.file, &root.path().join("theirs.lock")));
+        // a later start locks the path's own file, not the unlinked one the refused start holds
+        let fresh = RunLock::take(&theirs).unwrap();
+        assert!(holds_path(&fresh.file, &root.path().join("theirs.lock")));
+        // and the refused start's lock does not unlink the file that start made
+        lock.discard_if_empty();
+        assert!(root.path().join("theirs.lock").exists());
+        drop(lock);
+    }
+
+    /// A reaper started by hand takes the path's lock, and the module's passes its own.
+    #[test]
+    fn the_reaper_holds_the_run_directorys_lock() {
+        let src = include_str!("reap.rs");
+        let cmd = &src[src.find("pub async fn cmd(").unwrap()..];
+        let cmd = &cmd[..cmd.find("\n}\n").unwrap()];
+        let lock = cmd
+            .find("RunLock::take(&args.run_dir)")
+            .expect("takes the lock");
+        let wait = cmd.find("spawn_blocking").unwrap();
+        assert!(
+            lock < wait,
+            "the lock is taken before the reaper waits or sweeps"
+        );
+        let start = &src[src.find("pub fn start(").unwrap()..];
+        let start = &start[..start.find("let child = tokio::process::Command").unwrap()];
+        assert!(start.contains("\"--lock-fd\""));
+    }
+
     #[test]
     fn a_sweep_is_clean_only_when_nothing_is_left() {
         assert!(Reaped::default().clean());
@@ -626,6 +1003,10 @@ mod tests {
             },
             Reaped {
                 run_dir_left: true,
+                ..Default::default()
+            },
+            Reaped {
+                state_unswept: true,
                 ..Default::default()
             },
         ] {

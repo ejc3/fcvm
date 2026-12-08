@@ -652,6 +652,26 @@ class StrayVmGuardTests(unittest.TestCase):
             commands, [["kill", "-9", "--", "100"], ["kill", "-9", "--", "300"]]
         )
 
+    def test_the_btrfs_commit_helper_is_not_a_stray_vm(self) -> None:
+        """fcvm's btrfs commit request helper (`fcvm-btrfs-kick`, src/storage/cleaner.rs)
+        waits up to one commit interval in D state after a deletion and exits by itself.
+        Its name starts with `fcvm`, so it was selected, reported and killed as a VM."""
+        before = (
+            "100 100 1 S firecracker\n"
+            "100 101 1 D fc_vcpu 0\n"
+            "400 400 1 D fcvm-btrfs-kick\n"
+        )
+        result, _log_dir, _ps_calls, sudo_calls, _elapsed = self.run_guard(
+            before,
+            ps_output_after="",
+            dry_run=False,
+            outer_timeout=20,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        commands = [shlex.split(line) for line in sudo_calls.splitlines()]
+        self.assertCountEqual(commands, [["kill", "-9", "--", "100"]])
+        self.assertIn("1 stray process group", result.stdout)
+
     def test_a_group_started_after_the_kill_that_does_not_die_is_unkillable(self) -> None:
         """A late group is killed like the others and then checked like them: one
         that is still alive after its SIGKILL is a survivor, whatever started it."""

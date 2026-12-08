@@ -592,7 +592,7 @@
         "id": "f2",
         "name": "potato_faster",
         "outcome": "refused",
-        "summary": "one faster every 2 s",
+        "summary": "potato_faster refused",
         "viewer": "v1"
       },
       {
@@ -601,7 +601,7 @@
         "id": "r1",
         "name": "potato_restart",
         "outcome": "refused",
-        "summary": "the round has only just started",
+        "summary": "potato_restart refused",
         "viewer": "v2"
       },
       {

@@ -1,5 +1,5 @@
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -410,6 +410,40 @@ pub fn serve_everything() {
     RESUME_ONLY.store(false, Ordering::Release);
 }
 
+/// The boundary resumes this server is running, from before the one-shot starts until its
+/// result has been written to the host.
+static RESUMES_RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts one boundary resume in [`RESUMES_RUNNING`] for as long as it lives.
+struct ResumeRunning;
+
+impl ResumeRunning {
+    fn start() -> Self {
+        RESUMES_RUNNING.fetch_add(1, Ordering::AcqRel);
+        ResumeRunning
+    }
+}
+
+impl Drop for ResumeRunning {
+    fn drop(&mut self) {
+        RESUMES_RUNNING.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Wait, at most `bound`, until no boundary resume is running here. The one-shot opens the
+/// gate before it finishes, and the host reads its result from the reply: an agent that
+/// powers the VM off once the gate is open must first let that reply go out.
+pub async fn wait_for_the_boundary_resumes(bound: Duration) -> bool {
+    let deadline = Instant::now() + bound;
+    while RESUMES_RUNNING.load(Ordering::Acquire) != 0 {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    true
+}
+
 /// What a client whose command is refused while the server runs the resume alone is sent.
 fn refusal_frame() -> Vec<u8> {
     exec_proto::Message::Error(
@@ -458,6 +492,7 @@ async fn handle_connection(client_fd: OwnedFd) {
         return;
     }
 
+    let _running = is_the_boundary_resume(&request).then(ResumeRunning::start);
     crate::tty::run_session(conn, session_spec(&request)).await;
 }
 
@@ -523,6 +558,7 @@ fn session_spec(request: &ExecRequest) -> crate::tty::SessionSpec {
         user: request.user.clone().filter(|_| guest),
         detach: request.detach && guest,
         kill_on_disconnect: true,
+        cgroup: None,
     }
 }
 
@@ -534,7 +570,33 @@ mod exec_fuzz_tests;
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
+
+    /// The wait for the boundary's resumes does not end while one is counted, and ends as
+    /// soon as none is; a resume is counted from before its one-shot starts until its
+    /// session has written its result (`handle_connection`). No other test may count a
+    /// resume: the count is the process's.
+    #[tokio::test]
+    async fn the_wait_for_the_boundary_resumes_lasts_while_one_runs() {
+        let running = ResumeRunning::start();
+        assert!(!wait_for_the_boundary_resumes(Duration::ZERO).await);
+        drop(running);
+        assert!(wait_for_the_boundary_resumes(Duration::from_secs(120)).await);
+
+        let source = include_str!("exec.rs");
+        let handle = &source[source.find("async fn handle_connection(").unwrap()..];
+        let handle = &handle[..handle.find("\n}\n").unwrap()];
+        let squeezed = handle.replace(char::is_whitespace, "");
+        assert!(
+            squeezed.ends_with(
+                "let_running=is_the_boundary_resume(&request).then(ResumeRunning::start);\
+                 crate::tty::run_session(conn,session_spec(&request)).await;"
+            ),
+            "handle_connection does not count the boundary's resume across its whole session, \
+             as its last two statements"
+        );
+    }
 
     fn request(command: &[&str], in_container: bool) -> ExecRequest {
         ExecRequest {

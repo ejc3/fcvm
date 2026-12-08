@@ -262,7 +262,7 @@ pub fn build(shape: &Shape) -> Result<Option<OwnedFd>> {
     rtnl.set_link(index("lo")?, &up)
         .context("bringing loopback up")?;
     let bridge = &shape.bridge;
-    rtnl.add_bridge(bridge, shape.bridge_mac)
+    rtnl.add_bridge(bridge, Some(shape.bridge_mac))
         .with_context(|| format!("creating bridge {bridge}"))?;
     let bridge_index = index(bridge)?;
     // The bridge's IPv6 address generation goes off in a request of its own, while the

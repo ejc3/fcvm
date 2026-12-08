@@ -42,4 +42,7 @@ KillMode=mixed
 TimeoutStopSec=60
 
 [Install]
-WantedBy=multi-user.target
+# The store wants the agent, not multi-user.target: a target is ordered after each unit it
+# wants that has default dependencies, so an agent wanted by multi-user.target held it, and
+# cloud-final (which runs the user data that writes agent.env), until the store was restored.
+WantedBy=fcvm-fleet-store.service

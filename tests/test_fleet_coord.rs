@@ -1529,6 +1529,97 @@ async fn an_agent_on_a_host_that_is_not_this_fleets_is_refused() {
     );
 }
 
+/// Each source a host may register from is checked on a coordinator that knows only that
+/// source: the IPv4 address, and the IPv6 prefix. With both on one coordinator, a refused
+/// source the other one covers would still show the host registered (#1968).
+#[tokio::test]
+async fn an_agent_registers_from_each_of_its_hosts_sources_on_its_own() {
+    use fcvm::fleet::coord::hosts::{FakeHosts, Host, Market};
+    for (source, via_header, refused) in [
+        ("127.0.0.1", None, "2001:db8:7:7::42"),
+        (
+            "2001:db8:7:7::/80",
+            Some("2001:db8:7:7::42"),
+            "2001:db8:7:8::1",
+        ),
+    ] {
+        let fake = Arc::new(FakeHosts::default());
+        fake.hosts.lock().unwrap().insert(
+            "us-east-1".into(),
+            vec![Host {
+                id: "i-0aaaaaaaaaaaaaaa1".into(),
+                state: "running".into(),
+                market: Market::Spot,
+                sources: vec![source.into()],
+                zone: None,
+            }],
+        );
+        let identity = agents::FleetHosts {
+            groups: vec![agents::FleetGroup {
+                class: fcvm::fleet::coord::hosts::HostClass::Gpu,
+                driver: fake.clone(),
+                regions: vec!["us-east-1".into()],
+            }],
+            fleet: "prod".into(),
+        };
+        let c = coordinator_with(Opts {
+            agent_identity: Some(Arc::new(identity)),
+            ..Opts::default()
+        })
+        .await;
+        let url = c.url.replace("/live", "/agent");
+        let dial = |from: Option<&str>| {
+            let url = url.clone();
+            let from = from.map(str::to_string);
+            async move {
+                let mut req = url.as_str().into_client_request().unwrap();
+                if let Some(ip) = from {
+                    req.headers_mut()
+                        .insert("cf-connecting-ip", ip.parse().unwrap());
+                }
+                let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+                ws.send(Message::Text(
+                    serde_json::to_string(&bare_hello("i-0aaaaaaaaaaaaaaa1"))
+                        .unwrap()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                ws
+            }
+        };
+        // A source of another family or prefix is refused: its socket closes.
+        let mut ws = dial(Some(refused)).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match ws.next().await {
+                    None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return,
+                    Some(Ok(_)) => continue,
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{refused} is refused on a coordinator that knows {source}"));
+        let _ok = dial(via_header).await;
+        let mut v = Viewer::connect(&c.url).await;
+        let s = tokio::time::timeout(
+            Duration::from_secs(10),
+            v.until(|s| {
+                s["fleet"]["agents"]["hosts"]
+                    .as_array()
+                    .is_some_and(|h| h.len() == 1)
+            }),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("the host registers from {source} alone"));
+        assert_eq!(
+            s["fleet"]["agents"]["hosts"][0]["name"], "i-0aaaaaaaaaaaaaaa1",
+            "{}",
+            s["fleet"]["agents"]
+        );
+    }
+}
+
 #[tokio::test]
 async fn pings_get_the_server_clock_and_garbage_gets_an_error() {
     let (url, _h) = coordinator(allow_all()).await;
@@ -8402,11 +8493,22 @@ async fn the_aws_tile_driver_launches_waits_and_terminates() {
         Some("wss://ec2-1.fcvm.example/frames")
     );
     {
-        let calls = api.calls.lock().unwrap();
+        // The launches; the template-type reads before each are not counted.
+        let calls: Vec<_> = api
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, p)| p["Action"] == "RunInstances")
+            .cloned()
+            .collect();
         assert_eq!(calls[0].0, "us-east-1", "the first region is tried first");
         let (region, p) = &calls[1];
         assert_eq!(region, "us-west-2");
         assert_eq!(p["LaunchTemplate.Version"], "$Default");
+        // The type the rate check passed is the type launched, not whatever the default
+        // version names by the time the launch is sent.
+        assert_eq!(p["InstanceType"], "g4dn.metal");
         assert_eq!(p["TagSpecification.1.Tag.1.Key"], "Purpose");
         assert_eq!(p["TagSpecification.1.Tag.1.Value"], "fcvm-fleet-tile");
         assert_eq!(p["TagSpecification.1.Tag.2.Value"], "ec2-1");
@@ -9166,7 +9268,7 @@ async fn pool_ec2_api(api: Arc<std::sync::Mutex<PoolEc2>>) -> String {
                     ok(format!("<DescribeInstancesResponse><reservationSet>{items}</reservationSet></DescribeInstancesResponse>"))
                 }
                 "DescribeLaunchTemplateVersions" => ok(format!(
-                    "<DescribeLaunchTemplateVersionsResponse><launchTemplateVersionSet><item><launchTemplateData><imageId>{}</imageId></launchTemplateData></item></launchTemplateVersionSet></DescribeLaunchTemplateVersionsResponse>",
+                    "<DescribeLaunchTemplateVersionsResponse><launchTemplateVersionSet><item><launchTemplateData><imageId>{}</imageId><instanceType>g4dn.metal</instanceType></launchTemplateData></item></launchTemplateVersionSet></DescribeLaunchTemplateVersionsResponse>",
                     if p["LaunchTemplateVersion.1"] == "$Default" { &a.image } else { a.candidate_image.as_ref().unwrap_or(&a.image) }
                 )),
                 "StartInstances" => {

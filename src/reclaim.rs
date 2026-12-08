@@ -8,7 +8,7 @@
 //!
 //! An owner record makes each of them reclaimable. Its files live in
 //! `<data_dir>/reclaim/<euid>/<b>/`, where `<b>` is the bucket of the owner's id
-//! (`crate::store_buckets`, 256 buckets made once per owner directory), so that owners
+//! (`crate::store_buckets`, 256 buckets, each made by the first launch that needs it), so that owners
 //! beginning and completing together share each directory's lock with one start in 256:
 //!
 //! | step | what the owner does |
@@ -107,8 +107,8 @@ pub enum Resource {
     Rule { program: String, args: Vec<String> },
     /// A bridged clone's host route to its guest address through its own veth.
     HostRoute { guest_ip: String, via: String },
-    /// The MASQUERADE rules every bridged VM shares, removed once no bridged VM's veth
-    /// remains (`portmap::cleanup_global_nat_if_unused`).
+    /// The MASQUERADE rules every bridged VM shares, removed once no running bridged VM
+    /// uses them (`portmap::cleanup_global_nat_if_unused`).
     GlobalNat,
     /// A routed VM's proxy NDP entry and, without `--ipv6-prefix`, its MASQUERADE rule,
     /// both keyed by its IPv6 address. Undone only while nobody holds the address's
@@ -413,7 +413,7 @@ impl OwnerDir {
     }
 
     /// The bucket directory that holds the files of the owner `id`. A launch looks it up;
-    /// the first launch of an owner directory that finds it missing makes all of them.
+    /// the first launch of an owner directory that finds it missing makes that one.
     fn bucket_of(&self, id: &str) -> Result<Self> {
         let name = crate::store_buckets::name(id);
         crate::store_buckets::ensure_at(&self.fd, &self.path, &name)?;
