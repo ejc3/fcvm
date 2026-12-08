@@ -2696,8 +2696,7 @@ async fn cmd_snapshot_serve(args: SnapshotServeArgs) -> Result<()> {
     .await
     .context("creating UFFD server")?;
     let socket_path = server.socket_path().to_path_buf();
-    // Nothing fallible sits between publishing the socket and spawning `run`: a connect
-    // queued in the backlog of a server that then returned early would never be pinned.
+    // Registered before the bind so a signal that arrives once the socket exists is caught.
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
     // Bind before anything names the socket: the ready record below promises it exists.

@@ -14274,10 +14274,9 @@ mod tests {
         server.bind().expect("binding twice is a no-op");
         assert!(server.socket_path().exists(), "bind makes the socket");
         // The stand-in connects now, before `run` exists: it only gets in if the socket is
-        // bound and listening. The test ends it before `run` can accept it.
+        // bound and listening. It stays alive until `run` has returned, so an accept of its
+        // connection pins a live process.
         let mut vmm = connect_stand_in_vmm(server.socket_path());
-        vmm.kill().ok();
-        vmm.wait().ok();
 
         let cancel = tokio_util::sync::CancellationToken::new();
         let server = Arc::new(server);
@@ -14291,6 +14290,8 @@ mod tests {
             .await
             .expect("the run task joins")
             .expect("run serves on the bound socket");
+        vmm.kill().ok();
+        vmm.wait().ok();
     }
 
     /// A COPY-mode server maps the holes of its memory file once `run` has bound its socket,
