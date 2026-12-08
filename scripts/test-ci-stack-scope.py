@@ -528,13 +528,42 @@ class TriggerPaths(unittest.TestCase):
     # Steps of a traced job that run with their own shell and so are not traced: installing
     # the tracer, the check, and fleet-renderer's podman steps, which ptrace cannot follow.
     UNTRACED = {
-        'bench-tests': {'Install strace', 'Every file the tests read runs this job'},
-        'fleet-minecraft': {'Install strace', 'Every file the tests read runs this job'},
-        'fleet-renderer': {'Install ffmpeg, nginx and strace', 'Every file the tests read runs this job',
+        'bench-tests': {'Install strace', 'Build the patched strace', 'Every file the tests read runs this job'},
+        'fleet-minecraft': {'Install strace', 'Build the patched strace', 'Every file the tests read runs this job'},
+        'fleet-renderer': {'Install ffmpeg, nginx and strace', 'Build the patched strace',
+                           'Every file the tests read runs this job',
                            'Load the phone app build image', 'Phone app scene tests (fleet/phone-app)',
                            'Export the phone app build image'},
-        'fleet-web-reads': {'Install strace and ffmpeg', 'Every file the tests read runs fleet-web'},
+        'fleet-web-reads': {'Install strace and ffmpeg', 'Build the patched strace',
+                            'Every file the tests read runs fleet-web'},
     }
+
+    def test_every_job_that_traces_builds_the_patched_strace_first(self):
+        """Every released strace dies when a traced process group is killed right after a
+        SIGTERM (#2410). Each job that traces with the real strace builds the patched one
+        before its first traced step, and the patch is upstream's ESRCH fix."""
+        jobs = self.jobs()
+        # The tracer jobs, and the job whose test runs record under the real strace.
+        tracing = [*self.UNTRACED, *[name for name, body in jobs.items() if 'make test-ci-scope' in body]]
+        self.assertGreaterEqual(len(tracing), 5)
+        for name in tracing:
+            with self.subTest(job=name):
+                steps = self.steps(jobs[name])
+                names = [step for step, _ in steps]
+                self.assertIn('Build the patched strace', names, f'{name} does not build the patched strace')
+                build = names.index('Build the patched strace')
+                self.assertIn('scripts/ci-install-strace.sh', steps[build][1])
+                self.assertEqual(names[build - 1], 'Restore the patched strace')
+                # Nothing that uses strace runs before it: in a tracer job every run step without
+                # a shell of its own is traced; in the other, the step that runs the test.
+                for step, text in steps[:build]:
+                    traced = (name in self.UNTRACED and re.search(r'^        run:', text, re.M)
+                              and not re.search(r'^        shell: ', text, re.M))
+                    self.assertFalse(traced or 'test-ci-scope' in text,
+                                     f'{name}: {step!r} runs before the patched strace is built')
+        patch = (ROOT / 'scripts/strace/getsiginfo-esrch.patch').read_text()
+        self.assertIn('+\t\t\t\t\t} else if (errno == ESRCH) {', patch)
+        self.assertIn('+\t\t\t\t\t} else if (errno == EINVAL) {', patch)
 
     def steps(self, body):
         """Each step of a job body as (name, text), in order. The text is indented as in
@@ -807,6 +836,32 @@ class TriggerPathsTrace(unittest.TestCase):
         self.assertEqual(runs, 1, stderr)
         self.assertNotIn('before the command reported a status', stderr)
         self.assertFalse(finished, 'the command ran on after its strace was killed')
+
+    # Every released strace (v7.3 and before) dies when PTRACE_GETSIGINFO on a signal-delivery
+    # stop fails with ESRCH, which a SIGKILL right after a SIGTERM to a process group makes
+    # happen (#2410). strace 6.8 and 7.3 died in 8 to 9 of 10 runs of 300 such kills; this
+    # runs 1500 under record, which reruns a command whose strace died and says so.
+    FORK_KILL = ("import os, signal, subprocess, time\n"
+                 "for i in range(1500):\n"
+                 "    p = subprocess.Popen(['bash', '-c', 'sleep 60 & sleep 60 & exec sleep 60'],\n"
+                 "                         start_new_session=True)\n"
+                 "    time.sleep(0.002 * (i % 5))\n"
+                 "    os.killpg(p.pid, signal.SIGTERM)\n"
+                 "    os.killpg(p.pid, signal.SIGKILL)\n"
+                 "    p.wait()\n")
+
+    def test_a_process_group_killed_right_after_a_sigterm_leaves_the_tracer_running(self):
+        # The job that runs this test builds the patched strace first (scripts/ci-install-strace.sh).
+        self.assertIsNotNone(shutil.which('strace'), 'strace is not installed: this test needs the real tracer')
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run(
+                [sys.executable, '-I', str(ROOT / 'scripts/ci-trigger-paths.py'), 'record', '--job', 'fork-kill',
+                 '--', sys.executable, '-I', '-c', self.FORK_KILL],
+                env={**os.environ, 'CI_TRIGGER_READS': tmp}, capture_output=True, text=True,
+                timeout=600, start_new_session=True)
+        self.assertNotIn('before the command reported a status', result.stderr)
+        self.assertNotIn('PTRACE_LISTEN', result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_a_wrapper_that_outlives_strace_reports_its_own_status(self):
         self.assertEqual(self.record_under_fake_strace(
