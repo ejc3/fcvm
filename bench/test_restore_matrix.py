@@ -264,10 +264,50 @@ class StateFromFcvm(unittest.TestCase):
             self.assertEqual([str(p) for p in harness.state_files(self.VM)],
                              [state, state + ".lock", state + ".tmp"])
             self.assertEqual([str(p) for p in harness.vm_dirs(self.VM)], [disk, runtime])
-            harness.remove_residue(self.VM)
+            self.assertEqual(harness.remove_residue(self.VM), [])
             self.assertEqual(state_fixture.leftover(store), [])
             self.assertFalse(os.path.exists(disk))
             self.assertFalse(os.path.exists(runtime), "the killed clone's runtime directory stayed")
+
+    def test_a_directory_the_sweep_cannot_remove_is_a_failure(self):
+        """A directory `rm` leaves is reported, and the other directory is still tried.
+
+        RED BEFORE THE FIX: the sweep ran `rm` unchecked and returned nothing, so the kill
+        cell reported clean and the next cell started with the runtime directory present.
+        """
+        import os
+        import tempfile
+
+        chromium = str(Path(__file__).resolve().parent / "chromium")
+        if chromium not in sys.path:
+            sys.path.insert(0, chromium)
+        import reqbench
+        import state_fixture
+
+        with tempfile.TemporaryDirectory() as tmp:
+            reqbench._FCVM_PATHS.clear()
+            self.addCleanup(reqbench._FCVM_PATHS.clear)
+            data_root = os.path.join(tmp, "data")
+            store = state_fixture.make_store(os.path.join(tmp, "elsewhere", "state"))
+            harness = make_harness(tmp, data_root=data_root)
+            harness.fcvm = state_fixture.write_fake_fcvm(
+                os.path.join(tmp, "fcvm"), store, data_root)
+            state = state_fixture.write_vm_state(store, self.VM, {"vm_id": self.VM, "pid": 1})
+            disk = reqbench.vm_disk_dir(data_root, self.VM)
+            os.makedirs(disk)
+            runtime = state_fixture.vm_runtime_dir_of(state)
+            os.makedirs(runtime)
+            tried = []
+
+            def refuse(argv, **_):
+                tried.append(argv[-1])
+                return types.SimpleNamespace(returncode=1, stderr="Permission denied")
+
+            with mock.patch.object(rm.subprocess, "run", refuse):
+                failures = harness.remove_residue(self.VM)
+            self.assertEqual(tried, [disk, runtime])
+            self.assertEqual(len(failures), 2, failures)
+            self.assertIn(runtime, failures[1])
 
     def test_the_kill_cell_sweeps_its_victims_state_from_the_buckets(self):
         """The sweep at the end of the kill-mid-restore cell, driven through the cell
@@ -298,7 +338,8 @@ class StateFromFcvm(unittest.TestCase):
             open(state + ".tmp", "w").close()
             disk = reqbench.vm_disk_dir(data_root, self.VM)
             os.makedirs(disk)
-            os.makedirs(state_fixture.vm_runtime_dir_of(state))
+            runtime = state_fixture.vm_runtime_dir_of(state)
+            os.makedirs(runtime)
 
             log = Path(tmp) / "victim.log"
             log.write_text("network namespace configured\n")
@@ -338,7 +379,40 @@ class StateFromFcvm(unittest.TestCase):
             self.assertEqual(
                 state_fixture.leftover(store), [],
                 "the kill cell left its victim's state in the bucket")
+            self.assertFalse(os.path.exists(runtime), "the kill cell left the runtime directory")
             self.assertFalse(os.path.exists(disk))
+
+
+class VerdictAfterTeardown(unittest.TestCase):
+    """A residue failure teardown records fails the cell.
+
+    RED BEFORE THE FIX: run_cell built its Result before the `finally` that runs
+    teardown, so a clone that left a runtime directory was reported ok."""
+
+    def test_a_failure_teardown_adds_fails_the_cell(self):
+        import tempfile
+
+        for lifecycle in ("normal", "kill-mid-restore"):
+            with self.subTest(lifecycle=lifecycle), tempfile.TemporaryDirectory() as tmp:
+                harness = make_harness(tmp)
+                clone = {"name": "c-0"}
+                cell = rm.Cell("uffd", "rootless", 1, False, lifecycle)
+
+                def teardown(clone, failures, expect_clean=True):
+                    failures.append(f"{clone['name']}: teardown left runtime directory")
+
+                with mock.patch.object(
+                    harness, "restore_clone", lambda *a, **k: clone
+                ), mock.patch.object(
+                    harness, "wait_ready", lambda *a, **k: True
+                ), mock.patch.object(
+                    harness, "validate_ready_clone", lambda *a, **k: None
+                ), mock.patch.object(
+                    harness, "kill_mid_restore", lambda *a, **k: None
+                ), mock.patch.object(harness, "teardown", teardown):
+                    result = harness.run_cell(cell, "tag", 0, 1)
+                self.assertFalse(result.ok, result)
+                self.assertEqual(result.failures, ["c-0: teardown left runtime directory"])
 
 
 if __name__ == "__main__":

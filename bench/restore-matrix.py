@@ -141,12 +141,24 @@ class Harness:
         ]
 
     def remove_residue(self, vm_id):
-        """What a SIGKILLed clone left: its state files and both of its directories."""
+        """What a SIGKILLed clone left: its state files and both of its directories.
+        Returns a failure for each directory still there afterwards; every one is tried."""
         for path in self.state_files(vm_id):
             path.unlink(missing_ok=True)
+        failures = []
         for directory in self.vm_dirs(vm_id):
+            if not directory.exists():
+                continue
+            out = subprocess.run(
+                ["rm", "-rf", str(directory)], timeout=60, check=False,
+                capture_output=True, text=True,
+            )
             if directory.exists():
-                subprocess.run(["rm", "-rf", str(directory)], timeout=60, check=False)
+                failures.append(
+                    f"{vm_id}: could not remove {directory} (rm exit {out.returncode}: "
+                    f"{out.stderr.strip()})"
+                )
+        return failures
 
     # ---- infrastructure -------------------------------------------------
 
@@ -407,7 +419,7 @@ class Harness:
         # Sweep the documented crash residue so later cells start clean.
         for _clone, vm_id in victims:
             if vm_id:
-                self.remove_residue(vm_id)
+                failures.extend(self.remove_residue(vm_id))
 
     def run_cell(self, cell, tag, serve_pid, rep) -> Result:
         failures = []
@@ -423,17 +435,15 @@ class Harness:
                 self.kill_mid_restore(
                     cell, tag, serve_pid, rep, clones, phases, ready, failures
                 )
-                return Result(cell.name(), rep, not failures, failures, phases, ready)
-
-            for clone in clones:
-                if not self.wait_ready(clone):
-                    failures.append(
-                        f"{clone['name']}: never ACKed a restore generation; "
-                        f"log tail: {clone['log'].read_text(errors='replace')[-400:]}"
-                    )
-                    continue
-                self.validate_ready_clone(clone, cell, phases, ready, failures)
-            return Result(cell.name(), rep, not failures, failures, phases, ready)
+            else:
+                for clone in clones:
+                    if not self.wait_ready(clone):
+                        failures.append(
+                            f"{clone['name']}: never ACKed a restore generation; "
+                            f"log tail: {clone['log'].read_text(errors='replace')[-400:]}"
+                        )
+                        continue
+                    self.validate_ready_clone(clone, cell, phases, ready, failures)
         finally:
             # Every launched clone is torn down on EVERY path — the ordinary
             # return, the kill-cell return, and any exception out of
@@ -446,6 +456,8 @@ class Harness:
                     failures,
                     expect_clean=(cell.lifecycle != "kill-mid-restore"),
                 )
+        # After teardown, whose residue check adds to `failures`.
+        return Result(cell.name(), rep, not failures, failures, phases, ready)
 
 
 def build_cells(selected):

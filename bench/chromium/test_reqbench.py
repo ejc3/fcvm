@@ -347,6 +347,13 @@ def write_graceful_clone_stub(path, state_path, data_dir, name, term_path):
     # The runtime directory beside the state directory (<runtime>/state/vms/<b>/<id>.json).
     runtime = state_fixture.vm_runtime_dir_of(state_path)
     quoted_runtime = shlex.quote(runtime)
+    # The state's JSON around the pid and its start time, encoded here and handed to
+    # printf quoted, so a path holding a quote, a dollar sign or a backslash stays JSON.
+    head = shlex.quote(f'{{"vm_id":{json.dumps(vm_id)},"name":{json.dumps(name)},"pid":')
+    tail = shlex.quote(
+        f',"lifecycle_ready":true,"config":{{"vm_runtime_dir":{json.dumps(runtime)},'
+        '"network":{"loopback_ip":"127.0.0.1"}}}'
+    )
     script = f"""#!/bin/bash
 python3 -c 'import ctypes,signal,time; ctypes.CDLL("libc.so.6").prctl(1, signal.SIGKILL); time.sleep(300)' &
 child=$!
@@ -364,9 +371,7 @@ read -r proc_stat < /proc/$$/stat
 proc_stat=${{proc_stat##*) }}
 read -ra proc_fields <<< "$proc_stat"
 start=${{proc_fields[19]}}
-cat > {quoted_state}.tmp <<EOF
-{{"vm_id":"{vm_id}","name":"{name}","pid":$$,"pid_start_time":$start,"lifecycle_ready":true,"config":{{"vm_runtime_dir":"{runtime}","network":{{"loopback_ip":"127.0.0.1"}}}}}}
-EOF
+printf '%s%s,"pid_start_time":%s%s\n' {head} "$$" "$start" {tail} > {quoted_state}.tmp
 mv {quoted_state}.tmp {quoted_state}
 : > {quoted_state}.lock
 wait "$child"

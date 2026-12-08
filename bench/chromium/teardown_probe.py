@@ -66,8 +66,9 @@ def poll_gone(pid_fds, deadline):
 def reap_rep(row: dict, named: dict, sp, data_dir, runtime_dir) -> bool:
     """Reap this rep's on-disk state — but ONLY if every child is confirmed gone.
 
-    Returns True if the rep LEAKED (a child outlived the kill), in which case
-    nothing is reaped and the survivors are SIGKILLed.
+    Returns True if the rep left anything behind: a child outlived the kill, in
+    which case nothing is reaped and the survivors are SIGKILLed, or the reap of
+    its disk or runtime directory failed (`disk_errors`).
 
     This is `reqbench.py`'s rule, which the probe imported `reap_disk` without:
     "reaping the state file and rmtree'ing the data dir of a VM whose Firecracker
@@ -96,7 +97,7 @@ def reap_rep(row: dict, named: dict, sp, data_dir, runtime_dir) -> bool:
         row["disk_reaped"] = reaped
     for err in row.get("disk_errors", []):
         print(f"rep {row.get('rep')}: disk reap failed: {err}", file=sys.stderr)
-    return False
+    return bool(row.get("disk_errors"))
 
 
 def summarize(rows: list) -> int:
@@ -268,7 +269,7 @@ def main():
             with open(a.out, "w") as f:
                 json.dump(rows, f, indent=2)
     # 4 matches reqbench.py's exit code for the same condition: the box now
-    # carries a microVM this harness cannot see.
+    # carries a microVM, or a VM's directories, that this harness did not reap.
     return 4 if (leaked or censored) else 0
 
 
