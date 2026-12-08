@@ -2312,8 +2312,10 @@ the aggregator and Minecraft servers in ranges of their own). The agent refuses 
 more places of a mode than its range holds, and an `--aggregate-tls-port` other than the
 declared one. A range is `published` when the security group also admits its ports from
 viewers; Minecraft's is not (1024 ports at offset 1000, after every published range), so a
-Minecraft server's IPv4 listener is reached only through the front and a host runs as many
-servers as its memory and CPUs hold (docs/fleet/minecraft.md, "What bounds N"). Over IPv6
+Minecraft server's IPv4 listener is reached only through the front. A host runs as many
+servers as its IPv6 neighbour table, store, memory and CPUs hold, and at most the range's 1024
+(docs/fleet/minecraft.md, "What bounds N"); the agent refuses a count the neighbour tables
+have no room for (about 39 servers at the kernel's default of 1024 IPv6 entries). Over IPv6
 each server has its own address in the host's prefix, on 443.
 
 #### The IPv4 front
@@ -2365,8 +2367,9 @@ Minecraft's view sockets at offsets 12 to 15 and runs at most 4 servers; those o
 `gpu_host_ipv4.retired`, which the security group keeps admitting while a host can boot such
 an image and no agent allocates. One built after it runs up to 1024, whose listeners only the
 front reaches, and its image says so (`MINECRAFT_SERVERS_MAX` in
-`/etc/fcvm-fleet/minecraft.env`, `fleet/ami/host/build.sh`): the host bootstrap gives
-`--minecraft` past 4 only to such an image. The host
+`/etc/fcvm-fleet/minecraft.env`, `fleet/ami/host/build.sh`). The host bootstrap is to give
+`--minecraft` past 4 only to such an image; that check is in the host's Terraform
+(ejc3/aws#1163), not in this repository, and until it lands every host gets at most 4. The host
 AMI's unit (`fcvm-fleet-agent.service`, `ExecStart=/usr/local/bin/fcvm fleet agent
 $FLEET_AGENT_ARGS`) takes, in `/etc/fcvm-fleet/agent.env`:
 
