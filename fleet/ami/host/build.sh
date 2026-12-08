@@ -307,6 +307,12 @@ build)
     grep -qF 'pub const LOGIN_TIMEOUT_SECS: u64' "$SRC/fleet/minecraft/src/pumpkin.rs"; then
     limits='MINECRAFT_JOIN_LIMITS=enforced\n'
   fi
+  # It also says how many servers the image's agent runs on one host, when its Minecraft range of
+  # fleet/published-ports.json is not published (each server's IPv4 path is the front on 443,
+  # #2119). The host bootstrap gives --minecraft past 4 only to an image with this line: an agent
+  # from before it published 4 Minecraft ports and refuses a fifth server.
+  servers=$(jq -r '[.gpu_host_ipv4.ranges[] | select(.mode == "minecraft" and .published == false) | .count] | first // empty' "$SRC/fleet/published-ports.json")
+  [ -z "$servers" ] || limits="${limits}MINECRAFT_SERVERS_MAX=$servers\n"
   printf "$limits" > /etc/fcvm-fleet/minecraft.env
   # Phones (docs/fleet/ARCHITECTURE.md, "Phones mode"): the phone profile, the emulator and the
   # system image built from source, and Robot Park, built with the AOSP build's tools.
