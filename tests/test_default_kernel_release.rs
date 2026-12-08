@@ -2482,13 +2482,13 @@ fn the_release_check_exits_2_whenever_it_cannot_check() {
 }
 
 /// Upstream commit 0d0eff39ceb3 ("virtio_ring: fix infinite loop in
-/// virtnet_poll_cleantx when device is broken") is not in the pinned 6.18 stable
-/// release. Without it about one guest shutdown in 200 never finishes:
+/// virtnet_poll_cleantx when device is broken") is in 7.3 (v7.3-rc1) and not in 6.18
+/// stable. Without it about one guest shutdown in 200 never finishes:
 /// device_shutdown() breaks the virtio-net TX queue while completions are still
 /// unreclaimed, virtnet_poll_cleantx() then spins in softirq holding the TX queue
-/// lock, and the guest never reaches its power-off call. Every 6.18 kernel fcvm ships
-/// as a guest has to carry the backport. 7.3 carries the commit (v7.3-rc1), so a
-/// table pinning 7.3 or later must not: the backport no longer applies.
+/// lock, and the guest never reaches its power-off call. Every shipped guest table
+/// pins 7.3 or later, so the fix comes from upstream: a table that pinned an older
+/// release would need the backport, which fcvm no longer keeps, and this fails for it.
 #[test]
 fn every_shipped_guest_kernel_applies_the_virtio_ring_shutdown_fix() {
     let config = rootfs_config();

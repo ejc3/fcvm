@@ -35,7 +35,7 @@ options cannot safely create a restorable network snapshot.
 
 The default profiles apply `kernel/patches-default-7.3`, whose one patch is a
 link into `kernel/patches-default`. That directory is for upstream fixes the
-pinned release lacks and holds none today: the 6.18 guests carried Linux commit
+pinned release lacks and holds no upstream backport today: the 6.18 guests carried Linux commit
 0d0eff39ceb3 from it, without which about one guest shutdown in 200 spins
 forever in `virtnet_poll_cleantx()` (#990), and 7.3 has that commit. The nested
 and btrfs patch directories link the shared files, so every shipped guest
