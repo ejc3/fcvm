@@ -2482,13 +2482,13 @@ fn the_release_check_exits_2_whenever_it_cannot_check() {
 }
 
 /// Upstream commit 0d0eff39ceb3 ("virtio_ring: fix infinite loop in
-/// virtnet_poll_cleantx when device is broken") is not in the pinned 6.18 stable
-/// release. Without it about one guest shutdown in 200 never finishes:
+/// virtnet_poll_cleantx when device is broken") is in 7.3 (v7.3-rc1) and not in 6.18
+/// stable. Without it about one guest shutdown in 200 never finishes:
 /// device_shutdown() breaks the virtio-net TX queue while completions are still
 /// unreclaimed, virtnet_poll_cleantx() then spins in softirq holding the TX queue
-/// lock, and the guest never reaches its power-off call. Every 6.18 kernel fcvm ships
-/// as a guest has to carry the backport. 7.3 carries the commit (v7.3-rc1), so a
-/// table pinning 7.3 or later must not: the backport no longer applies.
+/// lock, and the guest never reaches its power-off call. Every shipped guest table
+/// pins 7.3 or later, so the fix comes from upstream: a table that pinned an older
+/// release would need the backport, which fcvm no longer keeps, and this fails for it.
 #[test]
 fn every_shipped_guest_kernel_applies_the_virtio_ring_shutdown_fix() {
     let config = rootfs_config();
@@ -2530,8 +2530,8 @@ fn every_shipped_guest_kernel_applies_the_virtio_ring_shutdown_fix() {
 /// Before 6.18.59 a page fault nested in an NMI could take the reason flags of an async page fault
 /// that was delivered just before the NMI, and the guest then panicked with "Host injected async #PF in
 /// interrupt disabled region". perf sampling with user call chains triggers it in a restored guest,
-/// where reading memory the host has not yet paged in takes async page faults. fcvm carried a fix as
-/// kernel/patches-default-x86/0002-x86-kvm-leave-the-async-pf-reason-for-the-fault-it-belongs-to.patch
+/// where reading memory the host has not yet paged in takes async page faults. fcvm carried a fix,
+/// 0002-x86-kvm-leave-the-async-pf-reason-for-the-fault-it-belongs-to.patch in the x86 default set,
 /// until upstream took it as 81d99abe2bd8 ("x86/kvm: Don't consume async #PF flags on a kernel #PF in
 /// NMI context"), which 6.18.59 carries. So every x86_64 guest kernel has to pin 6.18.59 or later, and
 /// none may carry the old patch, which no longer applies. `test_async_pf_inside_nmi_does_not_panic_a_restored_guest`
