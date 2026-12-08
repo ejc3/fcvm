@@ -278,7 +278,9 @@ pub fn runtime() -> crate::runtime_dir::RuntimeDir {
         std::path::Path::new(crate::runtime_dir::RUN),
         &host,
     );
-    if located.settled() {
+    // A followed place is fixed for the process only once it is held: the store's old place
+    // can otherwise be retired and removed before this process's first bind.
+    if located.settled() && crate::runtime_dir::hold_followed(&data_dir(), &located) {
         return RUNTIME_DIR.get_or_init(|| located).clone();
     }
     *RUNTIME_CANDIDATE
@@ -327,6 +329,15 @@ pub fn bind_runtime_dir(access: crate::runtime_dir::Access) -> anyhow::Result<bo
     let Some(bound) = crate::runtime_dir::bind(&data_dir(), &runtime(), access, &host)? else {
         return Ok(false);
     };
+    if let Some(cached) = RUNTIME_DIR.get().filter(|cached| cached.dir != bound.dir) {
+        anyhow::bail!(
+            "this command went on in the runtime directory {}, and the data directory {} is \
+             bound to {} now",
+            cached.dir.display(),
+            data_dir().display(),
+            bound.dir.display()
+        );
+    }
     let _ = RUNTIME_DIR.set(bound);
     let _ = RUNTIME_BOUND.set(());
     Ok(true)

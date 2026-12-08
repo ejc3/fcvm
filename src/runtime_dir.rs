@@ -1054,8 +1054,11 @@ fn old_store_place_to_retire(data_dir: &Path, binding: &Binding, host: &Host) ->
 }
 
 /// Whether `dir` is the store's own place as an earlier build named it.
+/// Compared as canonical paths: a data directory named through a link or with `..` is the
+/// same store, and its own place is not the old one.
 fn is_old_store_place(data_dir: &Path, place: Place, dir: &Path) -> bool {
-    place == Place::Store && dir.parent() != Some(data_dir.join(STORE_PLACE).as_path())
+    place == Place::Store
+        && dir.parent().map(canonical) != Some(canonical(&data_dir.join(STORE_PLACE)))
 }
 
 /// The shared flocks this process holds on the store's old place it goes on in, kept until
@@ -1086,7 +1089,9 @@ fn lock_dir(dir: &Path, how: FlockArg) -> Result<Option<Flock<std::fs::File>>> {
 }
 
 /// When `runtime` is the store's old place, hold it shared for the rest of this process.
-/// `false` when it is gone: a writer retired it.
+/// `false` when it is gone: a writer retired it. A writer removes the place while it holds
+/// its exclusive flock, so a shared lock that waited for one is granted on a removed
+/// directory, which the second look at its path finds.
 fn hold_old_place(data_dir: &Path, runtime: &RuntimeDir) -> Result<bool> {
     if !is_old_store_place(data_dir, runtime.place, &runtime.dir) {
         return Ok(true);
@@ -1094,11 +1099,24 @@ fn hold_old_place(data_dir: &Path, runtime: &RuntimeDir) -> Result<bool> {
     let Some(held) = lock_dir(&runtime.dir, FlockArg::LockShared)? else {
         return Ok(false);
     };
+    if !runtime.dir.is_dir() {
+        return Ok(false);
+    }
     HELD_OLD_PLACES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .push(held);
     Ok(true)
+}
+
+/// Whether a process may go on in the directory [`locate`] followed, `located`, from now on:
+/// true when it is not the store's old place, or when this process now holds that place,
+/// which keeps a writer from retiring it until the process exits (`hold_old_place`). False
+/// when a writer retired it; [`bind`] then settles where the store is bound now.
+/// `paths::runtime` calls this before it fixes the process's runtime directory, which
+/// happens well before the first state is read or written, and so before [`bind`].
+pub fn hold_followed(data_dir: &Path, located: &RuntimeDir) -> bool {
+    hold_old_place(data_dir, located).unwrap_or(false)
 }
 
 /// Check, and for a writer make, the binding between `data_dir` and its runtime directory.
@@ -1283,7 +1301,8 @@ pub fn bind(
         id = %binding.id,
         "bound the data directory to its runtime directory"
     );
-    if let Some((old, _held)) = retired.filter(|(old, _)| *old != runtime.dir) {
+    if let Some((old, _held)) = retired.filter(|(old, _)| canonical(old) != canonical(&runtime.dir))
+    {
         // Nothing of it is running, no start holds it, and nothing follows it now: its
         // states are of VMs that stopped, and its directory goes.
         match std::fs::remove_dir_all(&old) {
@@ -1577,6 +1596,79 @@ mod tests {
         assert_eq!(moved.dir, fresh.dir);
         assert_eq!(fixture.binding().runtime_dir, fresh.dir);
         assert!(!old_dir.exists());
+    }
+
+    /// A start that located the store's old place holds it from then on, before it binds:
+    /// `paths::runtime` fixes the process's runtime directory to what `locate` followed long
+    /// before the first state is read or written. A writer that runs in between keeps the
+    /// binding. RED BEFORE THE FIX (stand-in review of 94594c189): the hold was taken in
+    /// `bind` only, so a writer retired and removed the place under a start that had already
+    /// fixed its runtime directory there, and that start's `bind` settled on the new place
+    /// while its paths still named the removed one.
+    #[test]
+    fn a_start_holds_the_old_place_from_when_it_locates_it() {
+        let fixture = Fixture::without_a_base();
+        let host = host("boot-1");
+        let old_dir = bind_to_the_old_place(&fixture, &host);
+        let state = old_dir.join("state/vms/a/vm-live.json");
+        write_state(&state, "live", std::process::id());
+        let located = fixture.locate(&host);
+        assert_eq!(located.dir, old_dir);
+        assert!(located.settled());
+        assert!(hold_followed(&fixture.data, &located));
+
+        write_state(&state, "gone", dead_pid());
+        let writer = fixture.locate(&host);
+        let bound = bind(&fixture.data, &writer, Access::Write, &host)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bound.dir, old_dir);
+        assert!(old_dir.join("state").exists());
+
+        // `paths::runtime` caches a settled directory only once it holds it, and
+        // `bind_runtime_dir` refuses a bind that settles elsewhere than the cached directory.
+        let paths = include_str!("paths.rs");
+        let runtime = &paths[paths.find("fn runtime() -> ").unwrap()..];
+        let runtime = &runtime[..runtime.find("\n}\n").unwrap()];
+        assert!(
+            runtime.contains("located.settled() && crate::runtime_dir::hold_followed("),
+            "paths::runtime caches a followed place without holding it"
+        );
+        let binds = &paths[paths.find("pub fn bind_runtime_dir(").unwrap()..];
+        let binds = &binds[..binds.find("\n}\n").unwrap()];
+        assert!(
+            binds.contains("bail!("),
+            "bind_runtime_dir does not refuse a bind that moves the cached runtime directory"
+        );
+    }
+
+    /// A start under a second spelling of the data directory (a link to it) is a start of the
+    /// same store: its own place is not taken for the old one, and the binding stands. RED
+    /// BEFORE THE FIX (stand-in review of fd9021fcd): the place was compared as text, so the
+    /// start retired the store's binding to `<data>/run/<boot>` and removed that directory,
+    /// which it had just bound again under the other spelling.
+    #[test]
+    fn a_second_spelling_of_the_data_directory_keeps_the_binding() {
+        let fixture = Fixture::without_a_base();
+        let host = host("boot-1");
+        let store = fixture.on_store(&host);
+        bind(&fixture.data, &store, Access::Write, &host)
+            .unwrap()
+            .unwrap();
+        let record = store.dir.join(RECORD_FILE);
+        assert!(record.exists());
+
+        let link = fixture.data.parent().unwrap().join("data-link");
+        std::os::unix::fs::symlink(&fixture.data, &link).unwrap();
+        let located = locate(None, None, &link, &fixture.run, &host);
+        bind(&link, &located, Access::Write, &host)
+            .unwrap()
+            .unwrap();
+        assert!(
+            record.exists(),
+            "the start removed the store's runtime directory"
+        );
+        assert_eq!(fixture.binding().runtime_dir, store.dir);
     }
 
     /// The same move when the destination is the store's own place (a user with no tmpfs
