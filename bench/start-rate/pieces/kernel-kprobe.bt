@@ -27,7 +27,8 @@ tracepoint:workqueue:workqueue_execute_end { delete(@wq_fn[tid]); }
 // A thread calls mutex_lock again only after the previous call returned, so a request still
 // pending when it enters on another lock means that return was dropped. It is discarded here:
 // left set, the thread's next return from any mutex_lock would be taken for the acquisition.
-// The request then stays without an acquisition, which rtnl.py refuses.
+// An entry on rtnl_mutex itself that finds a request pending overwrites it and counts it too.
+// Either way the request stays without an acquisition, which rtnl.py refuses.
 kprobe:mutex_lock, kprobe:mutex_lock_killable, kprobe:mutex_lock_interruptible {
   if (arg0 == kaddr("rtnl_mutex")) {
     if (@rtnl_req[tid]) { @rtnl_returns_dropped = count(); }

@@ -369,6 +369,8 @@ class MatrixTest(unittest.TestCase):
             start = bt.index(head)
             return bt[bt.index("{", start):bt.index("\n}\n", start)]
         self.assertRegex(body("kprobe:mutex_lock, kprobe:mutex_lock_killable"), r"else if \(@rtnl_req\[tid\]\) \{\s*delete\(@rtnl_req\[tid\]\)")
+        self.assertRegex(body("kprobe:mutex_lock, kprobe:mutex_lock_killable"),
+                         r'kaddr\("rtnl_mutex"\)\) \{\s*if \(@rtnl_req\[tid\]\) \{ @rtnl_returns_dropped = count\(\); \}')
         self.assertRegex(body("kprobe:mutex_trylock {"), r"else if \(@rtnl_try\[tid\]\) \{\s*delete\(@rtnl_try\[tid\]\)")
 
     def test_the_tracer_outlives_the_namespace_cleanup(self):
