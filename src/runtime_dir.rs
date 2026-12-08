@@ -767,15 +767,21 @@ mod give_away_hook {
 /// Make `runtime_dir`'s [`VM_DIR`] when it is missing: mode 0755, and given to the owner of
 /// `data_dir` when root makes it, as the `state` directory beside it is, so root's and the
 /// store owner's VMs both make their directories in it. One that exists is held to the
-/// runtime directory's own rule ([`check_dir`]): a directory, not a link, of the store's
-/// owner or root, that no one else can write. A root start makes each VM's directory in it.
+/// runtime directory's own rule ([`check_dir`]): a directory, not a link, that no one else
+/// can write, of the store's owner, root, or the owner of `runtime_dir` (which has passed
+/// [`check_runtime_dir`], and whose owner can already do anything in it: a user who names a
+/// base of their own for a store someone else owns). A root start makes each VM's directory
+/// in it.
 pub fn make_vm_dir(data_dir: &Path, runtime_dir: &Path) -> Result<PathBuf> {
     let dir = runtime_dir.join(VM_DIR);
     let owner = store_owner(data_dir)?;
     if std::fs::symlink_metadata(&dir).is_err() {
         make_dir(&dir, 0o755, owner, &Host::current()?)?;
     }
-    check_dir(&dir, &[owner.0, 0])?;
+    let holder = std::fs::symlink_metadata(runtime_dir)
+        .with_context(|| format!("reading {}", runtime_dir.display()))?
+        .uid();
+    check_dir(&dir, &[owner.0, 0, holder])?;
     Ok(dir)
 }
 
@@ -1409,7 +1415,6 @@ mod tests {
         .unwrap();
     }
 
-    /// A PID no process has: this test's own child, reaped.
     /// An existing `vm` directory is held to the runtime directory's rule. RED BEFORE THE FIX
     /// (CodeRabbit on #2258, src/runtime_dir.rs:780): any entry at `vm` was used as it was,
     /// so a link there sent a root start's VM directories wherever it pointed.
@@ -1442,6 +1447,28 @@ mod tests {
         );
     }
 
+    /// A user who names a runtime base of their own for a store someone else owns makes `vm/`
+    /// as theirs, and it is accepted: they own the runtime directory it is in. RED BEFORE THE
+    /// FIX (stand-in review of #2258): only the store's owner and root were accepted, so every
+    /// start of that user failed on the `vm/` it had just made. The store here is `/`, root's;
+    /// run as root the case holds trivially.
+    #[test]
+    fn a_vm_directory_of_the_runtime_directorys_owner_is_accepted() {
+        let runtime = tempfile::tempdir().unwrap();
+        let vm = runtime.path().join(VM_DIR);
+        assert_eq!(
+            make_vm_dir(Path::new("/"), runtime.path()).unwrap(),
+            vm,
+            "made"
+        );
+        assert_eq!(
+            make_vm_dir(Path::new("/"), runtime.path()).unwrap(),
+            vm,
+            "found"
+        );
+    }
+
+    /// A PID no process has: this test's own child, reaped.
     fn dead_pid() -> u32 {
         let mut child = std::process::Command::new("true").spawn().unwrap();
         let pid = child.id();

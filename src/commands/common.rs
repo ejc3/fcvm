@@ -194,18 +194,17 @@ fn holder_id_map(own: u32, extended: bool, others: &[u32]) -> Vec<IdMapLine> {
     lines
 }
 
-/// Whether the holder namespace of a run whose real uid or gid is `own`, with the sudo
-/// invoker's uid or gid `invoker`, maps the host id `id`, read from the single layout of
+/// Whether the holder namespace of a run whose real uid or gid is `own`, with the uids or
+/// gids `others` it maps beside itself ([`namespace_users`]), maps the host id `id`, read
+/// from the single layout of
 /// `holder_id_map`. The extended layout maps every id the single one does, so this holds for
 /// every holder. The pmem store asks it which entries Firecracker can open there
 /// (`storage::pmem_store::entry_owner_is_mapped`).
-pub(crate) fn holder_maps_id(own: u32, invoker: Option<u32>, id: u32) -> bool {
-    holder_id_map(own, false, invoker.as_slice())
-        .iter()
-        .any(|line| {
-            id.checked_sub(line.outside)
-                .is_some_and(|offset| offset < line.count)
-        })
+pub(crate) fn holder_maps_id(own: u32, others: &[u32], id: u32) -> bool {
+    holder_id_map(own, false, others).iter().any(|line| {
+        id.checked_sub(line.outside)
+            .is_some_and(|offset| offset < line.count)
+    })
 }
 
 /// `lines` as newuidmap and newgidmap take them after the pid.
@@ -280,8 +279,9 @@ pub(crate) fn holder_id_inputs() -> String {
 
 /// The users a process of `uid` maps beside itself in a holder's namespace
 /// ([`namespace_users`] of this process's sudo invoker and its data directory's owner).
-/// The holder's namespace and the pool key that names it both read it here.
-fn mapped_users(uid: u32) -> Vec<(u32, u32)> {
+/// The holder's namespace, the pool key that names it and the pmem store's owner rule
+/// (`storage::pmem_store::RunIds`) all read it here.
+pub(crate) fn mapped_users(uid: u32) -> Vec<(u32, u32)> {
     namespace_users(
         uid,
         crate::setup::sudo_invoker().map(|user| (user.uid.as_raw(), user.gid.as_raw())),
@@ -11660,26 +11660,35 @@ mod tests {
             })
         };
         const UNMAPPED: u32 = 3000;
-        for (own, invoker) in [
-            ((1000, 1000), None),
-            ((0, 0), None),
-            ((0, 0), Some((1000, 1001))),
-            ((0, 0), Some((100500, 100501))),
-        ] {
-            let uids = [Some(own.0), invoker.map(|(uid, _)| uid), Some(UNMAPPED)];
-            let gids = [Some(own.1), invoker.map(|(_, gid)| gid), Some(UNMAPPED)];
+        type Ids = (u32, u32);
+        let cases: [(Ids, &[Ids]); 5] = [
+            ((1000, 1000), &[]),
+            ((0, 0), &[]),
+            ((0, 0), &[(1000, 1001)]),
+            ((0, 0), &[(100500, 100501)]),
+            ((0, 0), &[(1000, 1001), (2000, 2001)]),
+        ];
+        for (own, mapped) in cases {
+            let others_uids: Vec<u32> = mapped.iter().map(|(uid, _)| *uid).collect();
+            let others_gids: Vec<u32> = mapped.iter().map(|(_, gid)| *gid).collect();
+            let uids: Vec<u32> = [own.0, UNMAPPED]
+                .into_iter()
+                .chain(others_uids.clone())
+                .collect();
+            let gids: Vec<u32> = [own.1, UNMAPPED]
+                .into_iter()
+                .chain(others_gids.clone())
+                .collect();
             for extended in [false, true] {
-                let uid_map =
-                    holder_id_map(own.0, extended, invoker.map(|(uid, _)| uid).as_slice());
-                let gid_map =
-                    holder_id_map(own.1, extended, invoker.map(|(_, gid)| gid).as_slice());
-                for uid in uids.into_iter().flatten() {
-                    for gid in gids.into_iter().flatten() {
+                let uid_map = holder_id_map(own.0, extended, &others_uids);
+                let gid_map = holder_id_map(own.1, extended, &others_gids);
+                for &uid in &uids {
+                    for &gid in &gids {
                         let in_maps = maps(&uid_map, uid) && maps(&gid_map, gid);
                         assert_eq!(
-                            entry_owner_is_mapped((uid, gid), own, invoker),
+                            entry_owner_is_mapped((uid, gid), own, mapped),
                             uid == own.0 || in_maps,
-                            "own {own:?}, invoker {invoker:?}, extended {extended}: an entry of \
+                            "own {own:?}, mapped {mapped:?}, extended {extended}: an entry of \
                              uid {uid}, gid {gid}"
                         );
                     }
