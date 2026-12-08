@@ -121,9 +121,9 @@ is seen on the first restore of an image taken from a restored VM.
 4c327e57) **and in the Firecracker fork before #2172, and in upstream Firecracker at
 2a8d0138cdf9 (main, 2026-11-25).** Read; the Firecracker side observed through KVM's debugfs
 (8750b5219068's message: `GICR_ISENABLER0` 0x080000ff saved, 0x0800ffff restored). #2172. The
-fork's chain fixed it in 9e4961dad6ab, so `main`'s default pin df341d66cfef has the fix, and
-its nested pin 8750b5219068 has the same fix as a commit of its own; `fork-before-630` keeps
-the break.
+fork's chain fixed it in 9e4961dad6ab, so `main`'s default pin 091b3d9c811b (df341d66cfef
+before it) has the fix, and its nested arm64 pin 0f9feb269154 has the same fix as a commit of
+its own (8750b5219068); `fork-before-630` keeps the break.
 
 - Both VMMs save `ICENABLER`, `ISENABLER`, `ICACTIVER`, `ISACTIVER` by reading them (a read of
   either register of a pair returns the set bits) and restore them by writing the saved value
@@ -276,7 +276,7 @@ variable: an overrun of four bytes on every read.
 
 ## 8. The fork does not save a guest hypervisor's `ICH_*_EL2` registers
 
-**Every pin of the fork `main` has (df341d66cfef, 8750b5219068).** Read, not observed. #2179.
+**Every pin of the fork `main` has (091b3d9c811b, 0f9feb269154; df341d66cfef and 8750b5219068 at da5f2bb22).** Read, not observed. #2179.
 Closed in the chain at 96d35ac08e49 (`fork-chain`, section 10). Found by the faithfulness review of this model;
 `lostNestedMask` is the part of it the model has.
 
@@ -318,8 +318,9 @@ R5 asks that these take nothing from the source. None does; the search reports t
 kind as `-- sourceKicked`.
 
 - **Firecracker's save publishes a vsock `TRANSPORT_RESET` event on the source and raises its
-  interrupt** (`prepare_save`, src/vmm/src/devices/virtio/vsock/device.rs:467-475 and 255-290
-  at 2a33289b; every pin), before KVM's state is read. An event of the device with its
+  interrupt** (`prepare_save` and `send_transport_reset_event`,
+  src/vmm/src/devices/virtio/vsock/device.rs:479-487 and 258-291 at 091b3d9c811b, 466-474 and
+  263-296 at 0f9feb269154; every pin), before KVM's state is read. An event of the device with its
   interrupt, so nothing of R1 to R6 breaks (`firecracker_save_raises_device`). What it does to
   the source is at the device: its vsock connections are reset by every snapshot. Known
   (#799), by Firecracker's design, and fcvm reconnects.

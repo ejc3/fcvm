@@ -142,14 +142,15 @@ What every pin of the fork writes to a paused source:
 * At the save, before KVM's state is read (`Vmm::save_state` saves devices first,
   src/vmm/src/lib.rs), the vsock device publishes a `TRANSPORT_RESET` event in the SOURCE's
   event queue and raises its interrupt (`prepare_save` and `send_transport_reset_event`,
-  src/vmm/src/devices/virtio/vsock/device.rs:255-290, 467-475 at 2a33289b): `.devEvent`. The
+  src/vmm/src/devices/virtio/vsock/device.rs:258-291, 479-487 at 091b3d9c811b, 263-296,
+  466-474 at 0f9feb269154): `.devEvent`. The
   source's vsock connections are reset by every snapshot, by Firecracker's design.
 * At every resume `kick_virtio_devices` runs (src/vmm/src/lib.rs `resume_vm`). At ba79650e and
   on the nested pin up to 790258178c97 the vsock device's `kick` raises the event queue's
   interrupt whether or not an event was published (vsock/device.rs:408-424 at ba79650e and
   dbea5779): `.kick`. The default pin, and the nested pin from 0f9feb269154 on (a34d51c9,
   #2180), raise it only while a reset event waits for the guest (device.rs:408-435 at
-  0f9feb269154, 436-456 at 091b3d9c811b), which in the model is the interrupt the save
+  0f9feb269154, 436-457 at 091b3d9c811b), which in the model is the interrupt the save
   already raised.
 * No `ICH_*_EL2` register is requested from the vGIC device: none is named anywhere under
   src/vmm/src/arch/aarch64 (`nestedIcc := false`). -/
@@ -159,16 +160,19 @@ def forkBefore630 : Rules :=
     advance := false, levelInfo := false, clearInverted := false,
     nestedIcc := false, onSave := [.devEvent], onResume := [.kick], restore := fcOrder false }
 
-/-- The fork as `main` (da5f2bb22) pins it for every profile but the nested arm64 one and the
-GPU and phone profiles, ejc3/firecracker df341d66cfef (rootfs-config.toml `[firecracker]`):
-upstream 2a8d0138cdf9 and the default chain. It carries no counter code: for the counter it is
-`forkBefore630`. Its guests are not hypervisors. Against `forkBefore630`:
+/-- The fork as `main` (da5f2bb22) pins it for every profile but the nested ones (arm64 at
+8750b5219068, amd64 at af888e7aec38) and the GPU and phone profiles, ejc3/firecracker
+df341d66cfef (rootfs-config.toml `[firecracker]`): upstream 2a8d0138cdf9 and the default chain.
+The default pin has been 091b3d9c811b since 615a8c691; against df341d66cfef it changes only
+`Cargo.lock`, src/vmm/Cargo.toml and src/vmm/src/devices/virtio/vhost_user.rs, so this rule
+book is that pin's too. Lines below are 091b3d9c811b's. It carries no counter code: for the
+counter it is `forkBefore630`. Its guests are not hypervisors. Against `forkBefore630`:
 
 * The clear-registers are written with the complement of the saved value (9e4961dad6ab:
   src/vmm/src/arch/aarch64/gic/regs.rs:136; `clears_on_write`, gicv3/regs/redist_regs.rs:66,
   dist_regs.rs:120): `clearInverted`.
 * The vsock device's `kick` signals the event queue only while a reset event waits for the
-  guest (src/vmm/src/devices/virtio/vsock/device.rs:436-460), which in the model is the
+  guest (src/vmm/src/devices/virtio/vsock/device.rs:436-457), which in the model is the
   interrupt the save already raised: no `.kick`. It also replays the TX queue's notification,
   which raises an interrupt only for descriptors the guest published, an event of the device
   the model's device may raise at any time once the guest runs. -/
@@ -235,9 +239,9 @@ it is the rule book of an ordinary guest and of a guest hypervisor. Lines are 96
 * No request for `KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO` anywhere under src/vmm/src: `levelInfo` is
   false, and break 3 stays.
 * The save still publishes the vsock reset in the source's event queue and raises its
-  interrupt (src/vmm/src/devices/virtio/vsock/device.rs:258-290, 479-487): `.devEvent`. A
+  interrupt (src/vmm/src/devices/virtio/vsock/device.rs:258-291, 479-487): `.devEvent`. A
   resume raises that queue's interrupt only while the event waits for the guest
-  (device.rs:436-460), as the default pin does.
+  (device.rs:436-457), as the default pin does.
 * A load: every vCPU made and the vGIC after them (`create_vcpus`,
   src/vmm/src/vstate/vm.rs:294; builder.rs:587-591), then `KVM_ARM_SET_COUNTER_OFFSET`
   (builder.rs:612-653), then for each vCPU its `KVM_ARM_VCPU_INIT`, its registers in the saved
