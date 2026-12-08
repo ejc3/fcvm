@@ -1304,13 +1304,6 @@ mod parsing {
         );
     }
 
-    /// A bind of a Unix socket to a path is read with the directory its entry lands in, whole
-    /// or split across a resume, failed or not; an abstract socket and an inet socket make no
-    /// entry. A socket bound in a VM's disk directory on the store is a finding, one in the
-    /// runtime directory (on tmpfs, or in the data directory's fallback place) is not.
-    ///
-    /// RED BEFORE THE CHANGE: strace was not asked for `bind`, so every socket a start bound
-    /// on the store went uncounted.
     /// A socket bound by a relative path lands in the caller's working directory, which the
     /// log does not name, so it is an unplaced create and the audit refuses the trace.
     ///
@@ -1327,6 +1320,13 @@ mod parsing {
         assert_eq!(trace.unplaced_creates, 2);
     }
 
+    /// A bind of a Unix socket to a path is read with the directory its entry lands in, whole
+    /// or split across a resume, failed or not; an abstract socket and an inet socket make no
+    /// entry. A socket bound in a VM's disk directory on the store is a finding, one in the
+    /// runtime directory (on tmpfs, or in the data directory's fallback place) is not.
+    ///
+    /// RED BEFORE THE CHANGE: strace was not asked for `bind`, so every socket a start bound
+    /// on the store went uncounted.
     #[test]
     fn a_unix_socket_bound_on_the_store_is_a_finding_and_one_in_the_runtime_directory_is_not() {
         let trace = parse_trace(concat!(
@@ -2894,14 +2894,20 @@ mod start {
             std::os::unix::fs::chown(&data_dir, Some(user.uid), Some(user.gid))
                 .with_context(|| format!("giving {} to {}", data_dir.display(), user.name))?;
             use std::os::unix::fs::DirBuilderExt;
-            let base = Path::new(fcvm::runtime_dir::RUN).join(format!("fcvm-{}", &id[..4]));
+            // As long as a four-digit uid's base, so the socket paths measure the same, and
+            // never a uid's name: a user's starts would otherwise bind under it, and the
+            // cleanup below would remove their runtime directory.
+            let base = Path::new(fcvm::runtime_dir::RUN).join(format!("fcvm-t{}", &id[..3]));
             std::fs::DirBuilder::new()
                 .mode(0o700)
                 .create(&base)
                 .with_context(|| format!("creating {}", base.display()))?;
+            if let Err(error) = std::os::unix::fs::chown(&base, Some(user.uid), Some(user.gid)) {
+                let _ = std::fs::remove_dir(&base);
+                return Err(error)
+                    .with_context(|| format!("giving {} to {}", base.display(), user.name));
+            }
             runtime_base = Some(base.clone());
-            std::os::unix::fs::chown(&base, Some(user.uid), Some(user.gid))
-                .with_context(|| format!("giving {} to {}", base.display(), user.name))?;
         }
         let runtime_base_str = runtime_base
             .as_ref()

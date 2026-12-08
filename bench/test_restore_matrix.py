@@ -309,6 +309,21 @@ class StateFromFcvm(unittest.TestCase):
             self.assertEqual(len(failures), 2, failures)
             self.assertIn(runtime, failures[1])
 
+            # An rm that times out on the first directory is a failure too, and the second
+            # is still tried. RED BEFORE THE FIX: TimeoutExpired left the sweep, the runtime
+            # directory was never tried, and nothing was reported.
+            tried.clear()
+
+            def hang(argv, **kwargs):
+                tried.append(argv[-1])
+                raise rm.subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
+
+            with mock.patch.object(rm.subprocess, "run", hang):
+                failures = harness.remove_residue(self.VM)
+            self.assertEqual(tried, [disk, runtime])
+            self.assertEqual(len(failures), 2, failures)
+            self.assertIn("over 60 s", failures[0])
+
     def test_the_kill_cell_sweeps_its_victims_state_from_the_buckets(self):
         """The sweep at the end of the kill-mid-restore cell, driven through the cell
         itself with the clone, the survivor and `ps` faked.

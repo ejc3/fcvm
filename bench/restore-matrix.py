@@ -149,15 +149,16 @@ class Harness:
         for directory in self.vm_dirs(vm_id):
             if not directory.exists():
                 continue
-            out = subprocess.run(
-                ["rm", "-rf", str(directory)], timeout=60, check=False,
-                capture_output=True, text=True,
-            )
-            if directory.exists():
-                failures.append(
-                    f"{vm_id}: could not remove {directory} (rm exit {out.returncode}: "
-                    f"{out.stderr.strip()})"
+            try:
+                out = subprocess.run(
+                    ["rm", "-rf", str(directory)], timeout=60, check=False,
+                    capture_output=True, text=True,
                 )
+                why = f"rm exit {out.returncode}: {out.stderr.strip()}"
+            except subprocess.TimeoutExpired:
+                why = "rm took over 60 s"
+            if directory.exists():
+                failures.append(f"{vm_id}: could not remove {directory} ({why})")
         return failures
 
     # ---- infrastructure -------------------------------------------------
