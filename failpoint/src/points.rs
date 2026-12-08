@@ -47,6 +47,7 @@ pub const GUEST_POINTS: &[&str] = &[
     "cache_ready.pre_send",
     "exec.post_accept_pre_read",
     "exec.post_ack_pre_go",
+    "finish.pre_exit_notify",
     "restore.post_epoch_read",
     "restore.pre_ack_connect",
     "restore.pre_boundary",

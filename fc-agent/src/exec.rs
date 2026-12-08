@@ -559,6 +559,8 @@ fn session_spec(request: &ExecRequest) -> crate::tty::SessionSpec {
         detach: request.detach && guest,
         kill_on_disconnect: true,
         cgroup: None,
+        record_in: (!exec_proto::outlives_its_agent(request.in_container, &request.command))
+            .then_some(crate::exec_record::DIR),
     }
 }
 
@@ -656,6 +658,20 @@ mod tests {
             .expect("argv runs podman exec");
         assert_eq!(spec.argv[exec - 1], "podman");
         spec.argv[exec + 1..].iter().map(String::as_str).collect()
+    }
+
+    /// A guest command is recorded for the agent started after this one to end, unless its
+    /// own protocol covers an agent's death (#2305).
+    #[test]
+    fn a_guest_command_is_recorded_unless_it_outlives_its_agent() {
+        let recorded = |command: &[&str]| session_spec(&request(command, false)).record_in;
+        assert_eq!(recorded(&["sleep", "6000"]), Some(crate::exec_record::DIR));
+        assert_eq!(
+            recorded(&["/usr/local/bin/fc-agent", "--resume-snapshot-network"]),
+            None
+        );
+        let thaw = format!("{}fsfreeze --unfreeze /", exec_proto::OUTLIVES_ITS_AGENT);
+        assert_eq!(recorded(&["sh", "-c", &thaw]), None);
     }
 
     #[test]
