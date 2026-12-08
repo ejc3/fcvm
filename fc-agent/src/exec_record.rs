@@ -263,27 +263,33 @@ pub fn end_recorded_sessions(dir: &Path) -> usize {
 fn end_session(pid: libc::pid_t, start: u64) -> Result<bool, String> {
     let pidfd = match pidfd_open(pid) {
         Ok(pidfd) => pidfd,
-        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Ok(false),
-        Err(e) => return Err(format!("pidfd_open: {e}")),
+        // ESRCH, and the ENOENT or EINVAL a number now used by a thread or a group gives.
+        Err(e) => {
+            return match runs(pid, start) {
+                Liveness::Gone => Ok(false),
+                _ => Err(format!("pidfd_open: {e}")),
+            }
+        }
     };
     match runs(pid, start) {
         Liveness::Runs => {}
         Liveness::Gone => return Ok(false),
         Liveness::Unknown(e) => return Err(format!("reading its /proc entry: {e}")),
     }
-    // The group first: the command may have left it, and its children not. A group with
-    // no process left in it is ESRCH.
-    match pidfd_signal(&pidfd, libc::SIGKILL, PIDFD_SIGNAL_PROCESS_GROUP) {
-        Ok(()) => {}
-        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
-        Err(e) => return Err(format!("signalling its process group: {e}")),
+    // The group, which the command may have left and its children not, and the command
+    // itself, each whatever came of the other. A group with no process left is ESRCH; a
+    // kernel older than 6.9 refuses the group's flag (EINVAL).
+    let group = pidfd_signal(&pidfd, libc::SIGKILL, PIDFD_SIGNAL_PROCESS_GROUP);
+    let own = pidfd_signal(&pidfd, libc::SIGKILL, 0);
+    let failed = |what: &str, sent: std::io::Result<()>| match sent {
+        Err(e) if e.raw_os_error() != Some(libc::ESRCH) => Some(format!("signalling {what}: {e}")),
+        _ => None,
+    };
+    match (failed("its process group", group), failed("it", own)) {
+        (None, None) => Ok(true),
+        (Some(e), None) | (None, Some(e)) => Err(e),
+        (Some(group), Some(own)) => Err(format!("{group}; {own}")),
     }
-    match pidfd_signal(&pidfd, libc::SIGKILL, 0) {
-        Ok(()) => {}
-        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
-        Err(e) => return Err(format!("signalling it: {e}")),
-    }
-    Ok(true)
 }
 
 /// `pidfd_send_signal`'s flag that signals the process group whose leader the pidfd
@@ -500,7 +506,26 @@ mod tests {
         let end = &end[..end.find("\n}\n").unwrap()];
         let opened = end.find("pidfd_open(pid)").unwrap();
         assert!(opened < end.find("runs(pid, start)").unwrap());
-        assert!(end.contains("pidfd_signal(&pidfd, libc::SIGKILL, PIDFD_SIGNAL_PROCESS_GROUP)"));
+        let group = end
+            .find("pidfd_signal(&pidfd, libc::SIGKILL, PIDFD_SIGNAL_PROCESS_GROUP)")
+            .expect("the group is not signalled through the pidfd");
+        let own = end
+            .find("pidfd_signal(&pidfd, libc::SIGKILL, 0)")
+            .expect("the command is not signalled through the pidfd");
+        let (first, second) = (group.min(own), group.max(own));
+        assert!(
+            !end[first..second].contains("return"),
+            "a failed signal stops the other from being sent"
+        );
+        // A pidfd_open that fails asks whether the process is gone, whatever the error.
+        let failed_open = &end[end.find("pidfd_open(pid)").unwrap()
+            ..end
+                .find("runs(pid, start) {\n        Liveness::Runs")
+                .unwrap_or(end.len())];
+        assert!(
+            failed_open.contains("runs(pid, start)"),
+            "a failed pidfd_open is not looked into"
+        );
     }
 
     /// The agent ends its predecessor's commands before any exec server of its own opens,

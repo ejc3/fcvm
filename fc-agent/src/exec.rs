@@ -660,6 +660,20 @@ mod tests {
         spec.argv[exec + 1..].iter().map(String::as_str).collect()
     }
 
+    /// A guest command is recorded for the agent started after this one to end, unless its
+    /// own protocol covers an agent's death (#2305).
+    #[test]
+    fn a_guest_command_is_recorded_unless_it_outlives_its_agent() {
+        let recorded = |command: &[&str]| session_spec(&request(command, false)).record_in;
+        assert_eq!(recorded(&["sleep", "6000"]), Some(crate::exec_record::DIR));
+        assert_eq!(
+            recorded(&["/usr/local/bin/fc-agent", "--resume-snapshot-network"]),
+            None
+        );
+        let thaw = format!("{}fsfreeze --unfreeze /", exec_proto::OUTLIVES_ITS_AGENT);
+        assert_eq!(recorded(&["sh", "-c", &thaw]), None);
+    }
+
     #[test]
     fn a_detached_guest_command_keeps_its_tty() {
         // fc-agent starts a guest command itself, so it allocates the terminal

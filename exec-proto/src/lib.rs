@@ -403,19 +403,26 @@ pub struct ExecRequest {
     pub detach: bool,
 }
 
+/// What the host's disk-only freeze and thaw scripts begin with (a shell no-op), so the
+/// guest can tell them from a user's script ([`outlives_its_agent`]).
+pub const OUTLIVES_ITS_AGENT: &str = ": fcvm-outlives-its-agent; ";
+
 /// Whether fc-agent leaves the command of a guest exec running when the agent that ran it
 /// dies, rather than ending it from the agent started next (#2305). Those are the commands
 /// whose own protocol covers an agent's death: fc-agent's one-shots (the snapshot
 /// boundary's), and the disk-only create's freeze and thaw scripts, which order themselves
-/// by their lock file and the cancel mark in it. A thaw ended halfway can leave the guest's
-/// filesystems frozen with nothing left to thaw them.
+/// by their lock file and the cancel mark in it and begin with [`OUTLIVES_ITS_AGENT`]. A
+/// thaw ended halfway can leave the guest's filesystems frozen with nothing left to thaw
+/// them.
 pub fn outlives_its_agent(in_container: bool, command: &[String]) -> bool {
     if in_container {
         return false;
     }
     match command {
         [program, ..] if program == "fc-agent" || program.ends_with("/fc-agent") => true,
-        [shell, flag, script] => shell == "sh" && flag == "-c" && script.contains("fsfreeze "),
+        [shell, flag, script] => {
+            shell == "sh" && flag == "-c" && script.starts_with(OUTLIVES_ITS_AGENT)
+        }
         _ => false,
     }
 }

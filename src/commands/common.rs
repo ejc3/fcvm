@@ -6597,14 +6597,21 @@ fn thaw_guest_filesystems_command_in(
         ),
         None => String::new(),
     };
+    outliving_script(format!(
+        "s=0; {ordered}fsfreeze --unfreeze / 2>/dev/null; \
+         fsfreeze --unfreeze {m} 2>/dev/null; exit $s",
+        m = GUEST_STORAGE_MOUNT
+    ))
+}
+
+/// `sh -c script` that a restarted fc-agent leaves running when the agent that ran it died
+/// (`exec_proto::outlives_its_agent`): a freeze or thaw of the guest's filesystems, whose
+/// lock and cancel mark order it against the other, and which must not be ended halfway.
+fn outliving_script(script: String) -> Vec<String> {
     vec![
         "sh".to_string(),
         "-c".to_string(),
-        format!(
-            "s=0; {ordered}fsfreeze --unfreeze / 2>/dev/null; \
-             fsfreeze --unfreeze {m} 2>/dev/null; exit $s",
-            m = GUEST_STORAGE_MOUNT
-        ),
+        format!("{}{script}", exec_proto::OUTLIVES_ITS_AGENT),
     ]
 }
 
@@ -6719,7 +6726,7 @@ fn freeze_guest_filesystems_command_in(mark_dir: &str, token: &str) -> Vec<Strin
         m = GUEST_STORAGE_MOUNT,
         wait = GUEST_FREEZE_LOCK_WAIT_SECS,
     );
-    vec!["sh".to_string(), "-c".to_string(), script]
+    outliving_script(script)
 }
 
 /// Disk-only capture: quiesce the guest, reflink only the disk (no memory dump,
@@ -6856,14 +6863,10 @@ pub async fn create_disk_only_snapshot_core(
             };
         if freeze_out.exit_code != 0 {
             // Best-effort thaw in case the storage mount froze but the rootfs didn't.
-            let thaw = vec![
-                "sh".to_string(),
-                "-c".to_string(),
-                format!(
-                    "fsfreeze --unfreeze {m} 2>/dev/null; true",
-                    m = STORAGE_MOUNT
-                ),
-            ];
+            let thaw = outliving_script(format!(
+                "fsfreeze --unfreeze {m} 2>/dev/null; true",
+                m = STORAGE_MOUNT
+            ));
             let _ =
                 run_exec_in_vm_captured(vsock_socket, &thaw, false, &snapshot_config.vm_id).await;
             let _ = crate::storage::disk::remove_snapshot_dir(&temp_snapshot_dir).await;
@@ -6904,7 +6907,7 @@ pub async fn create_disk_only_snapshot_core(
          exit $rc",
             m = STORAGE_MOUNT
         );
-        let unfreeze_cmd = vec!["sh".to_string(), "-c".to_string(), unfreeze_script];
+        let unfreeze_cmd = outliving_script(unfreeze_script);
         let unfreeze_result =
             run_exec_in_vm_captured(vsock_socket, &unfreeze_cmd, false, &snapshot_config.vm_id)
                 .await;
@@ -12397,8 +12400,51 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             );
             assert!(!exec_proto::outlives_its_agent(true, &command));
         }
-        let user = ["sh", "-c", "sleep 6000"].map(String::from);
-        assert!(!exec_proto::outlives_its_agent(false, &user));
+        for user in ["sleep 6000", "fsfreeze --freeze /data; sleep 6000"] {
+            let user = ["sh", "-c", user].map(String::from);
+            assert!(
+                !exec_proto::outlives_its_agent(false, &user),
+                "a restarted agent leaves a user's {user:?}"
+            );
+        }
+        // Every function that builds a guest fsfreeze script builds it with outliving_script.
+        let body = include_str!("common.rs");
+        let code = &body[..body.find("#[cfg(test)]\nmod tests {").unwrap()];
+        let starts = [
+            "fn ",
+            "pub fn ",
+            "pub(crate) fn ",
+            "async fn ",
+            "pub async fn ",
+            "pub(crate) async fn ",
+        ];
+        let mut functions: Vec<String> = Vec::new();
+        for line in code.lines() {
+            if starts.iter().any(|start| line.starts_with(start)) || functions.is_empty() {
+                functions.push(String::new());
+            }
+            if !line.trim_start().starts_with("//") {
+                let current = functions.last_mut().unwrap();
+                current.push_str(line);
+                current.push('\n');
+            }
+        }
+        let builders: Vec<&String> = functions
+            .iter()
+            .filter(|function| function.contains("fsfreeze --"))
+            .collect();
+        assert!(
+            builders.len() >= 3,
+            "found {} freeze/thaw builders",
+            builders.len()
+        );
+        for function in builders {
+            assert!(
+                function.contains("outliving_script("),
+                "a guest fsfreeze script is not built by outliving_script: {}",
+                function.lines().next().unwrap()
+            );
+        }
     }
 
     /// Runs the freeze and thaw scripts of one disk-only create against a fake `fsfreeze`
