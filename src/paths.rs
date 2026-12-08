@@ -142,6 +142,12 @@ pub fn configured_assets_dir(config: &crate::setup::rootfs::Plan) -> PathBuf {
     resolve_assets_dir(&config.paths.assets_dir)
 }
 
+/// The data directory `config` names (FCVM_DATA_DIR when set), as an absolute path,
+/// whatever paths this process started with.
+pub fn configured_data_dir(config: &crate::setup::rootfs::Plan) -> PathBuf {
+    resolve_data_dir(&config.paths.data_dir)
+}
+
 /// Assets directory *only if* it has already been initialised.
 ///
 /// Unlike [`assets_dir`] this never loads the config (and so never panics when
