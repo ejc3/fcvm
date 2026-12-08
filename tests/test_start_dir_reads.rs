@@ -2467,6 +2467,33 @@ mod directory_consumers {
         consumers(root.path());
     }
 
+    /// The start-rate bench makes the shared `vm/` the way a real start does
+    /// (`runtime_dir::make_vm_dir`) before its own VM directory. RED BEFORE THE FIX
+    /// (CodeRabbit on #2258, bench/start-rate/pieces/src/pieces.rs:250): a root run of the
+    /// bench made `vm/` with `create_dir_all`, root's, and the store owner's later starts could
+    /// not make their directories in it.
+    #[test]
+    fn the_start_rate_bench_makes_the_vm_directory_as_a_start_does() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let source =
+            std::fs::read_to_string(root.join("bench/start-rate/pieces/src/pieces.rs")).unwrap();
+        let body = source
+            .split("async fn runtime_dir(held: &mut Held)")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("the bench's runtime_dir");
+        let made = body
+            .find("make_vm_dir(")
+            .expect("runtime_dir calls make_vm_dir");
+        let own = body
+            .find("create_dir_all(")
+            .expect("runtime_dir makes its own directory");
+        assert!(
+            made < own,
+            "vm/ is made before the VM's own directory:\n{body}"
+        );
+    }
+
     /// Each shape is found in the line of the consumer it came from, and not in its fix.
     #[test]
     fn each_shape_is_found_where_it_was_and_not_in_its_fix() {
