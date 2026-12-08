@@ -240,6 +240,14 @@ impl Wall {
         }
     }
 
+    /// `side` runs nothing on this host: it has no level, reports none, and the other side
+    /// takes its baselines without waiting for it.
+    pub fn off(&mut self, side: usize) {
+        if let Some(s) = self.pair.sides.get_mut(side) {
+            s.set_off();
+        }
+    }
+
     /// The coordinator's order. A new overlay changes the work of every render, so both
     /// sides' searches start again and the windows are emptied; the counts go on.
     pub fn order(&mut self, order: &RendersOrder, now: u64) {
@@ -368,7 +376,7 @@ impl Wall {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::renders::{OrderOverlay, SearchPhase};
+    use crate::renders::{OrderOverlay, Search, SearchPhase};
 
     fn pages() -> Vec<RendersPage> {
         ["example", "hn"]
@@ -401,6 +409,17 @@ mod tests {
             level,
             error: None,
         }
+    }
+
+    #[test]
+    fn a_side_that_is_off_reports_no_level() {
+        let mut w = running(0);
+        w.cap(0, 4);
+        w.off(0);
+        assert_eq!(w.step(1_000, [None, None])[0], 0);
+        let r = w.report(1_000, None, None);
+        assert_eq!(r.sides[SIDE_FCVM].search, Search::default());
+        assert_eq!(r.sides[SIDE_FCVM].search.limit, None);
     }
 
     #[test]
