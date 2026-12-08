@@ -117,6 +117,9 @@ pub struct LimitSearch {
     curve: BTreeMap<u32, (f64, f64)>,
     /// The level to go back to once a baseline taken again is done.
     return_to: Option<u32>,
+    /// The side runs nothing on this host (`--max-fcvm 0`): no search, no level, and it
+    /// does not hold the other side's baseline back.
+    off: bool,
 }
 
 /// A render time for a set of renders of several pages: the mean over the pages of each
@@ -163,7 +166,13 @@ impl LimitSearch {
             backed_off: None,
             curve: BTreeMap::new(),
             return_to: None,
+            off: false,
         }
+    }
+
+    /// The side runs nothing here. A restart keeps it.
+    pub fn set_off(&mut self) {
+        self.off = true;
     }
 
     /// The most renders in flight this side may run (its workers, its engines, its memory).
@@ -187,7 +196,11 @@ impl LimitSearch {
 
     /// Renders in flight the side should run now.
     pub fn in_flight(&self) -> u32 {
-        self.level
+        if self.off {
+            0
+        } else {
+            self.level
+        }
     }
 
     /// The highest level that held, once the side has stepped back from a spike or reached
@@ -199,7 +212,7 @@ impl LimitSearch {
     /// The side found a limit (it stepped back from a spike, or reached the most it may
     /// run) and holds a level.
     pub fn settled(&self) -> bool {
-        self.limit.is_some() && self.phase == Phase::Holding
+        self.off || self.limit.is_some() && self.phase == Phase::Holding
     }
 
     pub fn taking_baseline(&self) -> bool {
@@ -319,6 +332,9 @@ impl LimitSearch {
     /// cumulative `some` time from `cpu.pressure`, when it can be read. Returns the renders
     /// in flight the side should run from now.
     pub fn step(&mut self, now_ms: u64, pressure_usec: Option<u64>) -> u32 {
+        if self.off {
+            return 0;
+        }
         if self.since_ms.is_none() {
             self.begin(now_ms, pressure_usec);
             return self.level;
@@ -392,7 +408,7 @@ impl LimitSearch {
 
     /// Take the baseline again at one in flight, then go back to the level held now.
     pub fn rebaseline(&mut self, now_ms: u64, pressure_usec: Option<u64>) {
-        if self.phase == Phase::Baseline {
+        if self.off || self.phase == Phase::Baseline {
             return;
         }
         self.return_to = Some(self.limit.unwrap_or(self.level));
@@ -404,11 +420,16 @@ impl LimitSearch {
     /// The work changed (an overlay, a transform, a new snapshot or engine build): what was
     /// measured no longer describes it. From one in flight, with nothing known.
     pub fn restart(&mut self) {
+        let off = self.off;
         *self = LimitSearch::new(self.params.clone(), self.pages);
+        self.off = off;
     }
 
     /// The search as the page shows it.
     pub fn view(&self) -> Search {
+        if self.off {
+            return Search::default();
+        }
         Search {
             in_flight: self.level,
             phase: match self.phase {
@@ -454,7 +475,7 @@ impl Pair {
     /// baseline again with the other at its limit, one side at a time.
     pub fn step(&mut self, now_ms: u64, pressure_usec: [Option<u64>; 2]) -> [u32; 2] {
         if self.sides.iter().all(|s| s.settled()) {
-            if let Some(i) = (0..2).find(|i| !self.rebased[*i]) {
+            if let Some(i) = (0..2).find(|i| !self.rebased[*i] && !self.sides[*i].off) {
                 self.sides[i].rebaseline(now_ms, pressure_usec[i]);
                 self.rebased[i] = true;
             }
@@ -950,6 +971,30 @@ mod tests {
         }
         assert_eq!(baselines, [1, 1]);
         assert_eq!([p.sides[0].limit(), p.sides[1].limit()], [Some(4), Some(9)]);
+    }
+
+    #[test]
+    fn a_side_that_is_off_runs_nothing_and_does_not_hold_the_other_back() {
+        let mut pair = Pair::new(params(), 2);
+        pair.sides[0].set_off();
+        pair.sides[1].set_max_in_flight(1);
+        assert_eq!(pair.step(0, [Some(0), Some(0)]), [0, 1]);
+        // the other side's baseline, then its one level at its cap: it has its limit
+        feed(&mut pair.sides[1], 2, 3, 1000.0);
+        assert_eq!(pair.step(6_000, [Some(0), Some(0)])[0], 0);
+        feed(&mut pair.sides[1], 2, 3, 1000.0);
+        pair.step(12_000, [Some(0), Some(0)]);
+        assert!(pair.sides[1].settled());
+        // both settled, so the other side takes its baseline again; the off side would
+        // otherwise never be settled and it would never be asked to
+        pair.step(13_000, [Some(0), Some(0)]);
+        assert!(pair.sides[1].taking_baseline());
+        assert_eq!(pair.sides[0].view(), Search::default());
+        assert_eq!(pair.sides[0].in_flight(), 0);
+        // a restart (a new overlay) keeps it off
+        pair.restart();
+        assert_eq!(pair.step(14_000, [Some(0), Some(0)])[0], 0);
+        assert_eq!(pair.sides[0].view().in_flight, 0);
     }
 
     #[test]
