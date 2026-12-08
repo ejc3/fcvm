@@ -2238,10 +2238,26 @@ mod tests {
         players: u32,
         cpus: u32,
     ) -> (Driver, Arc<Recorder>, mpsc::UnboundedReceiver<AgentMsg>) {
+        let (d, rec, out_rx, done_rx) = driver_with_channels(players, cpus);
+        std::mem::forget(done_rx);
+        (d, rec, out_rx)
+    }
+
+    /// `driver_on`, with the receiver of the driver's `Done` channel handed back: the caller
+    /// owns it and drops it with the driver. `driver_on` leaks it, which a test that makes
+    /// one driver does not mind and a search that makes hundreds of thousands does.
+    fn driver_with_channels(
+        players: u32,
+        cpus: u32,
+    ) -> (
+        Driver,
+        Arc<Recorder>,
+        mpsc::UnboundedReceiver<AgentMsg>,
+        mpsc::UnboundedReceiver<Done>,
+    ) {
         let rec = Arc::new(Recorder::default());
         let (out, out_rx) = mpsc::unbounded_channel();
-        let (done, _done_rx) = mpsc::unbounded_channel();
-        std::mem::forget(_done_rx);
+        let (done, done_rx) = mpsc::unbounded_channel();
         let d = Driver {
             epoch: Instant::now(),
             cfg: Arc::new(PotatoCfg {
@@ -2266,7 +2282,7 @@ mod tests {
             late: None,
             ended: None,
         };
-        (d, rec, out_rx)
+        (d, rec, out_rx, done_rx)
     }
 
     fn round(id: u64, ring: Vec<u32>, hold_ms: u64) -> PotatoRound {
@@ -4071,12 +4087,17 @@ mod tests {
         rounds_left: u32,
         /// An invariant an event broke as it was applied.
         broken: Option<String>,
+        /// The receivers of the driver's channels, kept so that the messages it sends have
+        /// somewhere to go and are freed with the world, not leaked (#2199).
+        _channels: (
+            mpsc::UnboundedReceiver<AgentMsg>,
+            mpsc::UnboundedReceiver<Done>,
+        ),
     }
 
     impl World {
         fn new(bound: Bound) -> World {
-            let (mut d, rec, out) = driver_on(bound.players, bound.cpus);
-            std::mem::forget(out);
+            let (mut d, rec, out, done) = driver_with_channels(bound.players, bound.cpus);
             let mut w = World {
                 bound,
                 rec,
@@ -4092,6 +4113,7 @@ mod tests {
                 stale: None,
                 rounds_left: bound.rounds + 1,
                 broken: None,
+                _channels: (out, done),
                 d: {
                     if bound.gold {
                         d.make_gold();
@@ -4112,8 +4134,7 @@ mod tests {
 
         /// A copy that goes its own way: a new driver with this one's state.
         fn fork(&self) -> World {
-            let (mut d, rec, out) = driver_on(self.bound.players, self.bound.cpus);
-            std::mem::forget(out);
+            let (mut d, rec, out, done) = driver_with_channels(self.bound.players, self.bound.cpus);
             for (to, from) in d.players.iter_mut().zip(&self.d.players) {
                 *to = Player { vm: None, ..*from };
             }
@@ -4139,6 +4160,7 @@ mod tests {
                 stale: self.stale,
                 rounds_left: self.rounds_left,
                 broken: None,
+                _channels: (out, done),
             }
         }
 
@@ -4463,31 +4485,55 @@ mod tests {
     /// one of another ring), and check the invariants after each. Returns the states seen.
     fn explore(bound: Bound) -> usize {
         let mut seen = std::collections::HashSet::new();
-        // each state with the events that led to it, for the report of a broken invariant
-        let mut queue = VecDeque::new();
         let start = World::new(bound);
         start.check().unwrap();
         seen.insert(start.key());
-        queue.push_back((start, Vec::<Ev>::new()));
-        while let Some((at, path)) = queue.pop_front() {
-            for ev in at.enabled() {
-                let mut next = at.fork();
-                next.apply(ev);
-                let mut longer = path.clone();
-                longer.push(ev);
-                if let Err(broken) = next.check() {
-                    panic!("{bound:?}: {broken}, after {longer:?}");
-                }
-                if seen.insert(next.key()) {
-                    queue.push_back((next, longer));
-                }
+        // Depth first: the stack holds the worlds along the current path, each with the
+        // events left to try from it, and the events of the path for the report of a broken
+        // invariant. A visited world is dropped; only its key stays in `seen`.
+        let mut path: Vec<Ev> = Vec::new();
+        let first = start.enabled();
+        let mut stack = vec![(start, first.into_iter())];
+        while let Some((at, todo)) = stack.last_mut() {
+            let Some(ev) = todo.next() else {
+                stack.pop();
+                path.pop();
+                continue;
+            };
+            let mut next = at.fork();
+            next.apply(ev);
+            if let Err(broken) = next.check() {
+                panic!("{bound:?}: {broken}, after {path:?} {ev:?}");
             }
-            assert!(
-                seen.len() < 4_000_000,
-                "{bound:?}: more than 4,000,000 states; the bound is too wide for a test"
-            );
+            if seen.insert(next.key()) {
+                assert!(
+                    seen.len() < 4_000_000,
+                    "{bound:?}: more than 4,000,000 states; the bound is too wide for a test"
+                );
+                path.push(ev);
+                let todo = next.enabled().into_iter();
+                stack.push((next, todo));
+            }
         }
         seen.len()
+    }
+
+    /// A world frees its driver's channels when it is dropped. They were leaked
+    /// (`mem::forget` of the receivers), so each of a search's hundreds of thousands of worlds
+    /// stayed in memory with every message its driver sent: 12 GiB for 340,000 states (#2199).
+    #[test]
+    fn a_dropped_world_closes_its_drivers_channels() {
+        let w = World::new(one_round(4, 3, 2, 200));
+        let out = w.d.out.clone();
+        let done = w.d.done.clone();
+        let forked = w.fork();
+        let forked_out = forked.d.out.clone();
+        assert!(!out.is_closed() && !done.is_closed() && !forked_out.is_closed());
+        drop(w);
+        drop(forked);
+        assert!(out.is_closed(), "the world's AgentMsg receiver outlived it");
+        assert!(done.is_closed(), "the world's Done receiver outlived it");
+        assert!(forked_out.is_closed(), "the fork's receiver outlived it");
     }
 
     /// Search `bound` and require at least `at_least` states: a search that finds few has

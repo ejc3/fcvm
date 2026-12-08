@@ -332,7 +332,7 @@ grep -qx 'DefaultDependencies=no' "$su" &&
   no "fcvm-fleet-store.service must order itself after the network only (DefaultDependencies=no)"
 # The agent is enabled in the image, so a host whose boot wrote agent.env starts it as soon
 # as the store is restored, without waiting for the user data's `systemctl start`.
-sed -n '/^prep)/,/;;/p' fleet/ami/host/build.sh | grep -qE '^  systemctl enable .*fcvm-fleet-agent\.service' ||
+sed -n '/^prep)/,/;;/p' fleet/ami/host/build.sh | grep -qE '^  systemctl reenable fcvm-fleet-agent\.service$' ||
   no "host/build.sh prep does not enable fcvm-fleet-agent.service"
 # The prefetch must start before the network and the store (it competes with nothing that
 # waits on it), and the image must enable it.

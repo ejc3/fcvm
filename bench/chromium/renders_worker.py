@@ -67,6 +67,11 @@ def fcvm_render(reqbench, args, job, rep, emit):
         rec.setdefault("error", f"{type(error).__name__}: {error}")
         if isinstance(error, (KeyboardInterrupt, SystemExit)):
             rec["fatal"] = True
+        if isinstance(error, reqbench.SurvivedTeardown):
+            # A clone is still in the measured side's cgroup. The worker ends, and the
+            # module is told so it stops and reaps the run: it would respawn the worker.
+            rec["fatal"] = True
+            rec["survived"] = True
     teardown = rec.get("teardown") or {}
     life = teardown.get("lifetime_cpu_ms_by_child") or {}
     reaped = teardown.get("reaped_children_cpu_ms_by_child") or {}
@@ -90,6 +95,7 @@ def fcvm_render(reqbench, args, job, rep, emit):
         "ok": ok, "ms": rec.get("blocking_ms"), "error": rec.get("error"),
         "stage": rec.get("failure_stage"), "sha256": render.get("image_sha256"),
         "bytes": render.get("image_bytes"), "cpu_ms": cpu, "fatal": bool(rec.get("fatal")),
+        "survived": bool(rec.get("survived")),
         "detail": {
             "stages": render.get("stages"), "viewport": render.get("viewport"),
             "width": render.get("width"), "height": render.get("height"),

@@ -1849,7 +1849,7 @@ async fn bound_launch(
         .update_health_status(vm_id, HealthStatus::Healthy, None)
         .await
         .unwrap();
-    manager.sweep_stale().await;
+    assert!(manager.sweep_stale().await);
     assert_eq!(
         manager.load_state(vm_id).await.unwrap().health_status,
         HealthStatus::Healthy
@@ -2038,4 +2038,21 @@ fn setup_makes_the_owners_base_and_the_rule_that_makes_it_at_boot() {
         ..host
     };
     assert_eq!(locate(None, None, &data, &run, &owner).place, Place::Run);
+}
+
+/// A sweep that cannot run says so: the pages-mode reaper reports it as state left
+/// (`Reaped::state_unswept`, #2148) instead of calling the sweep clean.
+#[tokio::test]
+async fn a_sweep_that_cannot_run_says_so() {
+    let dir = TempDir::new().unwrap();
+    // a path that cannot hold the sweep's lock
+    let file = dir.path().join("a-file");
+    std::fs::write(&file, "").unwrap();
+    assert!(!StateManager::new(file).sweep_stale().await);
+    // a store with no state directory yet (the first start of a boot) has nothing to sweep
+    let missing = dir.path().join("no-such-state-dir");
+    assert!(StateManager::new(missing).sweep_stale().await);
+    let manager = StateManager::new(dir.path().join("state"));
+    manager.init().await.unwrap();
+    assert!(manager.sweep_stale().await);
 }

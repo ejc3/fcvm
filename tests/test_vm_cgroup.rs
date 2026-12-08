@@ -90,7 +90,12 @@ fn assert_in_own_scope(pid: u32, role: &str) -> Result<(PathBuf, Vec<u32>)> {
         "{role} fcvm {pid} is in {actual}, not in its own scope"
     );
     let procs = scope_procs(&scope)?;
-    for child in descendants(pid) {
+    // fcvm's btrfs commit request helper leaves the scope on purpose before its exec
+    // (src/storage/cleaner.rs), so it never keeps the scope populated.
+    for child in descendants(pid)
+        .into_iter()
+        .filter(|&child| comm(child) != "fcvm-btrfs-kick")
+    {
         assert!(
             procs.contains(&child),
             "{role}: process {child} ({}) started by fcvm {pid} is in {}, not in {}",

@@ -228,7 +228,7 @@
         "id": "p3",
         "name": "claim_autopilot",
         "outcome": "refused",
-        "summary": "claim_autopilot needs a GPU of your own (claim_gpu)",
+        "summary": "claim_autopilot refused",
         "viewer": "v2"
       },
       {
@@ -237,7 +237,7 @@
         "id": "p4",
         "name": "claim_autopilot",
         "outcome": "refused",
-        "summary": "args.on must be true or false",
+        "summary": "claim_autopilot refused",
         "viewer": "v1"
       }
     ],

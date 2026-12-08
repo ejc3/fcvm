@@ -328,7 +328,7 @@
         "id": "rl",
         "name": "relaunch",
         "outcome": "refused",
-        "summary": "lam-1 launched 13 s ago; it can be relaunched in 77 s",
+        "summary": "relaunch refused",
         "viewer": "v1"
       }
     ],

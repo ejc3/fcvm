@@ -251,6 +251,259 @@ async fn a_stale_tracked_tuple_does_not_pass_a_restored_clones_closed_gate() -> 
     deleted
 }
 
+/// #2112: a restore attaches no connection tracking in the guest, so a clone's tracked
+/// connections after publication are the source's.
+///
+/// The source is a routed VM with no nat rule, which tracks nothing. The clone is
+/// restored, and once it is healthy five connections are made to its nginx, each held
+/// open while the gate's last traces would still be detaching. Its tracker must hold
+/// no entry, as the source's held none.
+///
+/// RED BEFORE THE FIX: the restored clone's UDP rule was `-m conntrack --ctdir ORIGINAL`;
+/// it attached the tracker from the restore's first steps, and each restore left 4 or 5
+/// entries.
+#[tokio::test]
+async fn a_restore_leaves_the_clones_tracked_connections_as_the_sources_were() -> Result<()> {
+    let (golden_name, clone_name, snapshot_name, _) = common::unique_names("restoreconn");
+    let (mut golden_child, golden_pid) = common::spawn_fcvm_with_logs(
+        &[
+            "podman",
+            "run",
+            "--name",
+            &golden_name,
+            "--network",
+            "routed",
+            "--no-snapshot",
+            "--health-check",
+            "http://localhost:80",
+            common::TEST_IMAGE,
+        ],
+        &golden_name,
+    )
+    .await
+    .context("spawning the source VM")?;
+    let prepared: Result<(Ipv6Addr, String)> = async {
+        common::poll_health_by_pid(golden_pid, 180).await?;
+        let address = guest_address(golden_pid).await?;
+        let before = tracked(golden_pid).await?;
+        common::create_snapshot_by_pid(golden_pid, &snapshot_name).await?;
+        Ok((address, before))
+    }
+    .await;
+    common::kill_process(golden_pid).await;
+    let _ = golden_child.wait().await;
+    let (address, before) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            let _ = common::delete_snapshot(&snapshot_name).await;
+            return Err(error);
+        }
+    };
+    anyhow::ensure!(
+        before.trim().is_empty(),
+        "the source tracks connections, so the comparison says nothing:\n{before}"
+    );
+
+    let (mut clone_child, clone_pid, _clone_log) = common::spawn_fcvm_with_env_and_log_path(
+        &[
+            "snapshot",
+            "run",
+            "--snapshot",
+            &snapshot_name,
+            "--name",
+            &clone_name,
+            "--ipv6-address",
+            &address.to_string(),
+        ],
+        &[],
+    )
+    .await
+    .context("spawning the restored clone")?;
+    let checked: Result<()> = async {
+        common::poll_health_by_pid(clone_pid, 120).await?;
+        let target: SocketAddr = (address, 80).into();
+        let mut held = Vec::new();
+        for _ in 0..5 {
+            held.push(
+                connect_from(0, target)
+                    .await
+                    .context("a connection to the published clone")?,
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let after = tracked(clone_pid).await?;
+        drop(held);
+        anyhow::ensure!(
+            after.trim().is_empty(),
+            "the restore attached connection tracking in the clone; it tracks:\n{after}"
+        );
+        let rules = common::exec_in_vm(clone_pid, &["/usr/sbin/ip6tables -w -S"]).await?;
+        anyhow::ensure!(
+            !rules.contains("FCVM_SNAPSHOT"),
+            "the published clone kept part of the gate:\n{rules}"
+        );
+        Ok(())
+    }
+    .await;
+    common::kill_process(clone_pid).await;
+    let _ = clone_child.wait().await;
+    let deleted = common::delete_snapshot(&snapshot_name).await;
+    checked?;
+    deleted
+}
+
+/// The restored clone's UDP gate, in the guest's own kernel: before publication a
+/// datagram from a peer the guest has not sent to is dropped, and the reply to a
+/// datagram the guest sent passes.
+///
+/// The clone's restore hook runs with the gate in place. It listens on a UDP port while
+/// the host sends to that port every 20 ms from a socket the guest never sent to, then
+/// sends a datagram to an echo socket on the host and keeps what comes back. After
+/// publication the same listener, run again, must receive the host's datagrams, which
+/// shows the listener and the host's sender work and that the drop was the gate's.
+///
+/// This holds on main's iptables rule too. It is the one test that runs the nf_tables
+/// gate's rules (`UDP_GATE_OUTPUT`, `UDP_GATE_INPUT`) in a real guest kernel: with a key
+/// laid out wrong, the reply is dropped, and with the drop rule wrong, the listener
+/// receives before publication.
+#[tokio::test]
+async fn a_restored_clones_udp_gate_drops_an_unknown_peer_and_passes_a_reply() -> Result<()> {
+    const GUEST_PORT: u16 = 40123;
+    let (golden_name, clone_name, snapshot_name, _) = common::unique_names("restoreudp");
+    let (mut golden_child, golden_pid) = common::spawn_fcvm_with_logs(
+        &[
+            "podman",
+            "run",
+            "--name",
+            &golden_name,
+            "--network",
+            "routed",
+            "--no-snapshot",
+            "--health-check",
+            "http://localhost:80",
+            common::TEST_IMAGE,
+        ],
+        &golden_name,
+    )
+    .await
+    .context("spawning the source VM")?;
+    let prepared: Result<(Ipv6Addr, Ipv6Addr)> = async {
+        common::poll_health_by_pid(golden_pid, 180).await?;
+        let address = guest_address(golden_pid).await?;
+        // The host's address on the way to the guest, which the guest can send back to.
+        let probe = connect_from(0, (address, 80).into())
+            .await
+            .context("a connection to the source")?;
+        let host = match probe.local_addr()?.ip() {
+            std::net::IpAddr::V6(host) => host,
+            other => anyhow::bail!("the host reached the guest from {other}"),
+        };
+        drop(probe);
+        common::create_snapshot_by_pid(golden_pid, &snapshot_name).await?;
+        Ok((address, host))
+    }
+    .await;
+    common::kill_process(golden_pid).await;
+    let _ = golden_child.wait().await;
+    let (address, host) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            let _ = common::delete_snapshot(&snapshot_name).await;
+            return Err(error);
+        }
+    };
+
+    let echo = tokio::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).await?;
+    let echo_port = echo.local_addr()?.port();
+    let echoed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let echo_task = {
+        let echoed = echoed.clone();
+        tokio::spawn(async move {
+            let mut buffer = [0u8; 512];
+            while let Ok((_, peer)) = echo.recv_from(&mut buffer).await {
+                echoed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = echo.send_to(b"pong", peer).await;
+            }
+        })
+    };
+    let stranger = tokio::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).await?;
+    let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stranger_task = {
+        let sent = sent.clone();
+        let target: SocketAddr = (address, GUEST_PORT).into();
+        tokio::spawn(async move {
+            loop {
+                if stranger.send_to(b"stranger\n", target).await.is_ok() {
+                    sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    };
+
+    let hook = format!(
+        "timeout 3 nc -u -l -p {GUEST_PORT} > /tmp/udp-unknown; \
+         printf ping | timeout 6 nc -u -w 3 {host} {echo_port} > /tmp/udp-reply; true"
+    );
+    let (mut clone_child, clone_pid, _clone_log) = common::spawn_fcvm_with_env_and_log_path(
+        &[
+            "snapshot",
+            "run",
+            "--snapshot",
+            &snapshot_name,
+            "--name",
+            &clone_name,
+            "--ipv6-address",
+            &address.to_string(),
+            "--on-restore",
+            &hook,
+        ],
+        &[],
+    )
+    .await
+    .context("spawning the restored clone")?;
+    let checked: Result<()> = async {
+        common::poll_health_by_pid(clone_pid, 120).await?;
+        let gated = common::exec_in_container(
+            clone_pid,
+            &["sh -c 'echo unknown=$(wc -c < /tmp/udp-unknown) reply=$(cat /tmp/udp-reply)'"],
+        )
+        .await?;
+        let after = common::exec_in_container(
+            clone_pid,
+            &[&format!(
+                "sh -c 'timeout 3 nc -u -l -p {GUEST_PORT} > /tmp/udp-after; wc -c < /tmp/udp-after'"
+            )],
+        )
+        .await?;
+        let sent = sent.load(std::sync::atomic::Ordering::SeqCst);
+        let echoed = echoed.load(std::sync::atomic::Ordering::SeqCst);
+        anyhow::ensure!(
+            after.trim().parse::<usize>().unwrap_or(0) > 0,
+            "the published clone's listener received none of the host's datagrams \
+             ({sent} sent), so the gated result says nothing: {after:?}"
+        );
+        anyhow::ensure!(
+            gated.split_whitespace().any(|field| field == "unknown=0"),
+            "a peer the guest had not sent to reached it before publication: {gated:?}"
+        );
+        anyhow::ensure!(
+            echoed > 0 && gated.split_whitespace().any(|field| field == "reply=pong"),
+            "the reply to the guest's own datagram did not reach it before publication \
+             (the host echoed {echoed}): {gated:?}"
+        );
+        Ok(())
+    }
+    .await;
+    stranger_task.abort();
+    echo_task.abort();
+    common::kill_process(clone_pid).await;
+    let _ = clone_child.wait().await;
+    let deleted = common::delete_snapshot(&snapshot_name).await;
+    checked?;
+    deleted
+}
+
 /// A snapshot leaves the source's connection tracking as it found it, and a connection
 /// that carries data through the snapshot is not reset.
 ///
@@ -840,20 +1093,12 @@ const GATE_CHAINS: &str =
 ///
 /// The create then fails and leaves no image. The new agent wrote into the `owed` mark
 /// that it started in a boundary, the resume reports that, and the host fails the create
-/// on the report: an agent that died before the pause is in the image, with the container
-/// systemd killed, and the host cannot tell that death from this one, after the pause.
+/// on the report: an agent that died before the pause is in the image, and the host cannot
+/// tell that death from this one, after the pause.
 ///
-/// What says the gate is open is read on the host, from two logs:
-///
-/// - the resume one-shot's own report, which the host logs when the one-shot succeeds;
-/// - the new agent fetching its boot plan after it started with the boundary owed. That
-///   fetch is a TCP connection out of the guest, which the gate's egress half refuses.
-///
-/// Nothing is asked of the guest after the restart, because it does not live: systemd
-/// killed the container with the agent, the new agent cannot start it again, and the VM
-/// powers off about a second after the plan arrives, as it does after any death of the
-/// agent with no snapshot in sight (#2158). An exec sent then is a race with the
-/// poweroff, which this test lost in 3 runs of 6 while it sent one.
+/// What says the gate is open is the resume one-shot's own report, which the host logs
+/// when the one-shot succeeds. The new agent then takes over the container the killed one
+/// launched (#2158), and the source is kept: its nginx answers.
 ///
 /// RED BEFORE THE FIX: the guest never reports its gate open (`snapshot create` fails
 /// after its one ask and the gate stays). Before the create failed on the report: it
@@ -861,23 +1106,48 @@ const GATE_CHAINS: &str =
 #[tokio::test]
 async fn a_sources_gate_is_reopened_after_its_agent_dies_between_the_prepare_and_the_resume(
 ) -> Result<()> {
-    let (golden_name, _, snapshot_name, _) = common::unique_names("agentdies");
-    let (mut golden_child, golden_pid, golden_log) = common::spawn_fcvm_with_env_and_log_path(
-        &[
-            "podman",
-            "run",
-            "--name",
-            &golden_name,
-            "--network",
-            "routed",
-            "--health-check",
-            "http://localhost:80",
-            common::TEST_IMAGE,
-        ],
-        &[("FCVM_NO_SNAPSHOT", "1")],
-    )
-    .await
-    .context("spawning the source VM")?;
+    agent_dies_between_the_prepare_and_the_resume("agentdies", None).await
+}
+
+/// As above, for a source whose container has a FUSE volume (`--map`). Its volume was
+/// served by the agent that died, so the new agent cannot take the container over and the
+/// VM ends; it serves the host's resume first, and the create gets the guest's report that
+/// the gate is open, as it did before an agent could take a container over.
+///
+/// RED BEFORE THE FIX: the new agent refused the take-over and powered the VM off before
+/// it served the resume, and the guest never reported its gate open.
+#[tokio::test]
+async fn a_source_whose_container_cannot_be_taken_over_still_gets_its_resume() -> Result<()> {
+    let shared = tempfile::tempdir()?;
+    agent_dies_between_the_prepare_and_the_resume("agentdiesmap", Some(shared.path())).await
+}
+
+/// Kill the agent of a source between its create's prepare and resume. With `map`, the
+/// source's container has that directory as a FUSE volume and cannot be taken over.
+async fn agent_dies_between_the_prepare_and_the_resume(
+    prefix: &str,
+    map: Option<&std::path::Path>,
+) -> Result<()> {
+    let (golden_name, _, snapshot_name, _) = common::unique_names(prefix);
+    let mapping = map.map(|dir| format!("{}:/shared", dir.display()));
+    let mut args = vec![
+        "podman",
+        "run",
+        "--name",
+        &golden_name,
+        "--network",
+        "routed",
+        "--health-check",
+        "http://localhost:80",
+    ];
+    if let Some(mapping) = &mapping {
+        args.extend(["--map", mapping.as_str()]);
+    }
+    args.push(common::TEST_IMAGE);
+    let (mut golden_child, golden_pid, golden_log) =
+        common::spawn_fcvm_with_env_and_log_path(&args, &[("FCVM_NO_SNAPSHOT", "1")])
+            .await
+            .context("spawning the source VM")?;
     let scratch = tempfile::tempdir()?;
     let hold = scratch.path().join("reopen");
     let create_log = scratch.path().join("create.log");
@@ -920,7 +1190,7 @@ async fn a_sources_gate_is_reopened_after_its_agent_dies_between_the_prepare_and
             "the source's gate is not closed between the prepare and the resume, so nothing \
              would be tested:\n{gated}"
         );
-        // The exec's own shell dies with the agent's cgroup, so its result says nothing.
+        // The exec's connection goes with the agent, so its result says nothing.
         let _ = common::exec_in_vm(
             golden_pid,
             &["kill -KILL $(systemctl show -p MainPID --value fc-agent)"],
@@ -955,7 +1225,7 @@ async fn a_sources_gate_is_reopened_after_its_agent_dies_between_the_prepare_and
             );
         }
         // The resume was served by an agent that started behind the closed gate, and
-        // that agent then reached MMDS: a connection out of the guest.
+        // that agent then took over the container the killed one launched (#2158).
         const OWED: &str =
             "a snapshot's boundary is owed its resume and the agent that served it is gone";
         anyhow::ensure!(
@@ -965,14 +1235,25 @@ async fn a_sources_gate_is_reopened_after_its_agent_dies_between_the_prepare_and
             "no agent started with the boundary owed, so the agent the test killed served the \
              resume itself and nothing was tested:\n{logged}"
         );
-        wait_for_log_after(
-            &golden_log,
-            golden_pid,
-            OWED,
-            "received container plan successfully",
-        )
-        .await
-        .context("the restarted agent never got its boot plan through the gate")?;
+        wait_for_log_after(&golden_log, golden_pid, OWED, "taking the container over")
+            .await
+            .context("the restarted agent never took the container over")?;
+        if map.is_some() {
+            // The container's volume went with the agent that died: the VM ends.
+            tokio::time::timeout(Duration::from_secs(60), golden_child.wait())
+                .await
+                .context("the source did not end within 60 s of its resume")??;
+            let golden = std::fs::read_to_string(&golden_log).unwrap_or_default();
+            anyhow::ensure!(
+                golden.contains("were served by the agent that died"),
+                "the source ended without the agent refusing its FUSE volume:\n{golden}"
+            );
+            return Ok(());
+        }
+        // The source is kept: its container still answers.
+        common::wait_for_nginx(golden_pid, Duration::from_secs(60))
+            .await
+            .context("the source's container does not answer after its agent's restart")?;
         Ok(())
     }
     .await;
@@ -1006,7 +1287,8 @@ async fn a_restoring_clone_refuses_a_prepare_and_stays_frozen_past_the_watchdogs
 ) -> Result<()> {
     // The request (`cgroup.freeze`) and what the kernel reports of it (`frozen` in
     // `cgroup.events`): a request alone would read 1 for a cgroup that never froze.
-    const FREEZE: &str = "cd /sys/fs/cgroup/system.slice/fc-agent.service/libpod-payload-*/ && \
+    const FREEZE: &str =
+        "cd /sys/fs/cgroup/system.slice/fc-agent.service/container/libpod-payload-*/ && \
                           cat cgroup.freeze && grep '^frozen ' cgroup.events";
     const FROZEN: &str = "1\nfrozen 1";
     const RUNNING: &str = "0\nfrozen 0";

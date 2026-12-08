@@ -52,31 +52,64 @@ pub(crate) const HOST_NETWORK_LOCK_DIR: &str = "/run/fcvm/host-network";
 ///
 /// Lock ordering: `bridged-subnet.lock` may be held while `bridged-nat.lock` is
 /// acquired (setup error paths that call cleanup()); the reverse never happens.
+/// `bridged-users.lock` may be held while `bridged-nat.lock` is acquired (a bridged
+/// start); `bridged-nat.lock` is held while `bridged-users.lock` is only ever tried
+/// without waiting (`portmap::cleanup_global_nat_if_unused`).
 pub(crate) async fn acquire_host_network_lock(
     name: &str,
 ) -> Result<nix::fcntl::Flock<std::fs::File>> {
+    acquire_host_network_lock_as(name, nix::fcntl::FlockArg::LockExclusive).await
+}
+
+/// [`acquire_host_network_lock`] held shared: any number of holders at once, none while
+/// an exclusive holder has it.
+pub(crate) async fn acquire_host_network_lock_shared(
+    name: &str,
+) -> Result<nix::fcntl::Flock<std::fs::File>> {
+    acquire_host_network_lock_as(name, nix::fcntl::FlockArg::LockShared).await
+}
+
+/// [`acquire_host_network_lock`] without waiting: None while anyone else holds it.
+pub(crate) async fn try_host_network_lock(
+    name: &str,
+) -> Result<Option<nix::fcntl::Flock<std::fs::File>>> {
+    let file = open_host_network_lock(name).await?;
+    match nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock) {
+        Ok(lock) => Ok(Some(lock)),
+        Err((_, nix::errno::Errno::EWOULDBLOCK)) => Ok(None),
+        Err((_, err)) => {
+            Err(anyhow::anyhow!("flock failed: {err}")).with_context(|| format!("trying {name}"))
+        }
+    }
+}
+
+async fn open_host_network_lock(name: &str) -> Result<std::fs::File> {
     let dir = std::path::Path::new(HOST_NETWORK_LOCK_DIR);
     crate::paths::ensure_dir_async(dir)
         .await
         .with_context(|| format!("creating the host network lock directory {}", dir.display()))?;
     let path = dir.join(name);
-
-    let file = std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .truncate(false)
         .open(&path)
-        .with_context(|| format!("opening lock file {}", path.display()))?;
+        .with_context(|| format!("opening lock file {}", path.display()))
+}
 
+async fn acquire_host_network_lock_as(
+    name: &str,
+    mode: nix::fcntl::FlockArg,
+) -> Result<nix::fcntl::Flock<std::fs::File>> {
+    let file = open_host_network_lock(name).await?;
     // Acquire in spawn_blocking: flock blocks until the lock is free, and these
     // critical sections span multiple subprocess invocations, so don't pin a
     // tokio worker thread while waiting.
     let lock_name = name.to_string();
     tokio::task::spawn_blocking(move || {
-        use nix::fcntl::{Flock, FlockArg};
-        Flock::lock(file, FlockArg::LockExclusive)
-            .map_err(|(_, err)| anyhow::anyhow!("flock failed: {}", err))
+        use nix::fcntl::Flock;
+        Flock::lock(file, mode).map_err(|(_, err)| anyhow::anyhow!("flock failed: {}", err))
     })
     .await
     .context("joining lock acquisition task")?

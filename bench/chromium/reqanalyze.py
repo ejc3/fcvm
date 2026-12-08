@@ -2142,7 +2142,7 @@ def analyze_backend(
     print("CDP ARMS: per-request stage decomposition (host -> --publish -> guest loopback)")
     print("-" * 78)
     stage_keys = ["resolve_ms", "tcp_ms", "upgrade_ms", "enable_ms", "connect_total_ms",
-                  "navigate_ms", "screenshot_ms", "total_ms"]
+                  "viewport_ms", "navigate_ms", "screenshot_ms", "total_ms"]
     for a in [x for x in arms if is_cdp_class(x)]:
         # html swaps the terminal screenshot stage for extract (no image);
         # every other stage is the same CDP handshake all cdp-class arms pay.

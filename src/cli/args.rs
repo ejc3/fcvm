@@ -1180,6 +1180,10 @@ pub struct FleetRendersBenchArgs {
 pub struct FleetRendersReapArgs {
     #[arg(long)]
     pub watch_fd: i32,
+    /// The run directory's lock, flocked by the module and inherited by this process.
+    /// Without it the reaper takes the lock itself and refuses to sweep while it is held.
+    #[arg(long)]
+    pub lock_fd: Option<i32>,
     #[arg(long = "cgroup")]
     pub cgroup: Vec<std::path::PathBuf>,
     #[arg(long)]
@@ -1260,6 +1264,11 @@ pub struct SetupArgs {
     #[arg(long)]
     pub generate_config: bool,
 
+    /// With --generate-config, write the config beside this binary (`build-config/`), which
+    /// this binary reads before the user-wide one, instead of ~/.config/fcvm
+    #[arg(long, requires = "generate_config")]
+    pub build_config: bool,
+
     /// Overwrite existing config when using --generate-config
     #[arg(long, requires = "generate_config")]
     pub force: bool,
@@ -1307,6 +1316,17 @@ pub struct SetupArgs {
     /// directory, then exit. vmm.yml publishes what this writes.
     #[arg(long, value_name = "DIR")]
     pub vmm_artifacts: Option<String>,
+
+    /// Make the default profile's runtime assets (the released kernel, pasta, the pinned
+    /// Firecracker with its confinement filters, the fc-agent initrd) and write them, with
+    /// this fcvm, its fc-agent, the config and a MANIFEST of SHA-256 sums, to this directory
+    /// as a self-contained bundle for an image that runs VMs without running setup, then
+    /// exit. No rootfs is made. The config is copied as it was read, so a consumer points its
+    /// assets_dir at DIR/assets; pasta's and Firecracker's names carry the build's libc tag,
+    /// which MANIFEST records and the consumer's libc must match. runner-bundle.yml publishes
+    /// what this writes.
+    #[arg(long, value_name = "DIR", conflicts_with = "vmm_artifacts")]
+    pub runner_bundle: Option<String>,
 
     /// Only make the tmpfs directory the data directory's owner keeps VM states in
     /// (/run/fcvm-<uid>) and install the tmpfiles.d rule that makes it at every boot
@@ -1880,6 +1900,10 @@ pub struct SnapshotSourceGuardArgs {
     /// running in the VMM, and the resume waits behind it
     #[arg(long)]
     pub resume_timeout_secs: u64,
+    /// The create's token: it names a disk-only create's freeze cancel mark, which the
+    /// guard's thaw writes, and a warm GPU create's park, which the guard's unpark cancels
+    #[arg(long)]
+    pub create_token: Option<String>,
 }
 
 #[derive(Args, Debug)]

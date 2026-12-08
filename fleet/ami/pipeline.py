@@ -753,20 +753,34 @@ class Pipeline:
                 self.cleanup(wait=False)
 
 
-def main():
-    import boto3
-    from botocore.config import Config
+# The pair's builders and validators read a TLS identity; a renders host image has none.
+TLS_NAMES = {"tls_build_arn": "FLEET_AMI_TLS_BUILD_ARN", "tls_test_arn": "FLEET_AMI_TLS_TEST_ARN"}
+
+
+def read_config(environ):
+    """The pipeline's settings from the environment. The TLS identities are asked for only by
+    the pair track."""
+    track = environ.get("FLEET_AMI_TRACK", "pair")
     names = {"broker_arn": "FLEET_AMI_BROKER_ARN",
         "bucket": "FLEET_AMI_BUCKET", "region": "FLEET_AMI_REGION", "asset_region": "FLEET_AMI_ASSET_REGION",
         "secret_region": "FLEET_AMI_SECRET_REGION",
-        "tls_build_arn": "FLEET_AMI_TLS_BUILD_ARN", "tls_test_arn": "FLEET_AMI_TLS_TEST_ARN",
         "final_store_bucket": "FLEET_AMI_PUBLISHED_ASSET_BUCKET", "final_store_region": "FLEET_AMI_PUBLISHED_ASSET_REGION",
         "build_id": "CODEBUILD_BUILD_ID", "source_commit": "CODEBUILD_RESOLVED_SOURCE_VERSION"}
+    if track != "renders":
+        names.update(TLS_NAMES)
     names["capability"] = "FLEET_AMI_CAPABILITY"
-    config = {key: os.environ[name] for key, name in names.items()}
+    config = {key: environ[name] for key, name in names.items()}
     config["document"] = "fcvm-fleet-ami-build"
-    config["track"] = os.environ.get("FLEET_AMI_TRACK", "pair")
-    require(config["tls_build_arn"] != config["tls_test_arn"], "build and validation TLS identities must differ")
+    config["track"] = track
+    if track != "renders":
+        require(config["tls_build_arn"] != config["tls_test_arn"], "build and validation TLS identities must differ")
+    return config
+
+
+def main():
+    import boto3
+    from botocore.config import Config
+    config = read_config(os.environ)
     base = boto3.Session()
     broker = base.client("lambda", config=Config(retries={"total_max_attempts": 1}, connect_timeout=10, read_timeout=60))
     driver = Pipeline(broker, None, config)

@@ -535,12 +535,16 @@ of these runs it closes, and the drift check's name moves to it.
 ## UDP (#2112)
 
 The clone's UDP rule is `-m conntrack --ctdir ORIGINAL -j REJECT`, in from the restore's
-second step (third, with cookies) until publication.
+second step (third, with cookies) until publication. That is the model's rule and fc-agent's
+until #2112; fc-agent now keeps its own set of peers in an nf_tables table
+(`UDP_GATE_INPUT`, fc-agent/src/nftables.rs). It passes a reply to a datagram the guest sent
+since the gate was installed and inherits no entry from before the snapshot, so `replyDatagram`
+below does not describe it. The runs below have not been redone against it.
 
 - **What a stale entry opens** (`replyDatagram`, run `udp`, 15 steps, every rule book and the
   design): a datagram from the address and port the guest itself sent to before the snapshot,
   to the port it sent from. The clone inherits the entry, the datagram is in its reply
-  direction, and the rule passes it. That is the rule as written (`udp_ingress_rule_args`: "the
+  direction, and the rule passes it. That is the rule as written (the doc of `udp_ingress_rule_args`, before #2112: "the
   rule cannot tell a late reply from a peer speaking again"). It opens that one reversed tuple,
   for the rest of the entry's timeout in guest run time (30 s, or 120 s once both sides have
   sent), and only in a guest that tracked the flow when it was made. Whether such a datagram

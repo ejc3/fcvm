@@ -7,6 +7,7 @@ use crate::pieces::PieceArgs;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -149,6 +150,19 @@ fn parse_ipis(text: &str) -> BTreeMap<String, u64> {
     irqs
 }
 
+/// Per-row IPI deltas, or None when a row's total went down or a row disappeared.
+fn ipi_delta(
+    a: &BTreeMap<String, u64>,
+    b: &BTreeMap<String, u64>,
+) -> Option<BTreeMap<String, u64>> {
+    if a.keys().any(|k| !b.contains_key(k)) {
+        return None;
+    }
+    b.iter()
+        .map(|(k, v)| Some((k.clone(), v.checked_sub(a.get(k).copied().unwrap_or(0))?)))
+        .collect()
+}
+
 fn ticks_per_sec() -> f64 {
     unsafe { libc::sysconf(libc::_SC_CLK_TCK) as f64 }
 }
@@ -156,11 +170,13 @@ fn ticks_per_sec() -> f64 {
 /// Deltas between two counter reads, per op (or per second when `per` is the window).
 fn delta(a: &Counters, b: &Counters, per: f64) -> Value {
     let secs = b.at.unwrap().duration_since(a.at.unwrap()).as_secs_f64();
-    let irqs: BTreeMap<&String, f64> = b
-        .irqs
-        .iter()
-        .map(|(k, v)| (k, (v - a.irqs.get(k).copied().unwrap_or(0)) as f64 / per))
-        .collect();
+    // A row total that decreased (a CPU taken offline between the samples drops its column)
+    // makes the sample invalid: null, not a wrapped count.
+    let irqs = ipi_delta(&a.irqs, &b.irqs).map(|rows| {
+        rows.into_iter()
+            .map(|(k, v)| (k, v as f64 / per))
+            .collect::<BTreeMap<String, f64>>()
+    });
     json!({
         "secs": secs,
         "cgroup_cpu_s": match (a.cgroup_usec, b.cgroup_usec) {
@@ -169,7 +185,7 @@ fn delta(a: &Counters, b: &Counters, per: f64) -> Value {
         },
         "host_busy_cpu_s": (b.busy_ticks - a.busy_ticks) as f64 / ticks_per_sec() / per,
         "ctxt": (b.ctxt - a.ctxt) as f64 / per,
-        "ipi_total": irqs.values().sum::<f64>(),
+        "ipi_total": irqs.as_ref().map(|rows| rows.values().sum::<f64>()),
         "ipi": irqs,
     })
 }
@@ -183,27 +199,27 @@ fn own_cgroup() -> Result<PathBuf> {
     Ok(PathBuf::from(format!("/sys/fs/cgroup{rel}")))
 }
 
-fn piece_argv(p: &PieceArgs) -> Vec<String> {
-    let mut v = vec![
-        "instance".to_string(),
+fn piece_argv(p: &PieceArgs) -> Vec<OsString> {
+    let mut v: Vec<OsString> = vec![
+        "instance".into(),
         "--piece".into(),
         clap::ValueEnum::to_possible_value(&p.piece)
             .unwrap()
             .get_name()
-            .to_string(),
+            .into(),
         "--work-dir".into(),
-        p.work_dir.display().to_string(),
+        p.work_dir.clone().into_os_string(),
         "--track-dirty-pages".into(),
-        p.track_dirty_pages.to_string(),
+        p.track_dirty_pages.to_string().into(),
         "--prober".into(),
         clap::ValueEnum::to_possible_value(&p.prober)
             .unwrap()
             .get_name()
-            .to_string(),
+            .into(),
         "--tap-hold-ms".into(),
-        p.tap_hold_ms.to_string(),
+        p.tap_hold_ms.to_string().into(),
         "--tap-warm-cycles".into(),
-        p.tap_warm_cycles.to_string(),
+        p.tap_warm_cycles.to_string().into(),
     ];
     if p.tap_no_pasta {
         v.push("--tap-no-pasta".into());
@@ -217,13 +233,13 @@ fn piece_argv(p: &PieceArgs) -> Vec<String> {
     ] {
         if let Some(value) = value {
             v.push(flag.into());
-            v.push(value.display().to_string());
+            v.push(value.clone().into_os_string());
         }
     }
     v
 }
 
-fn spawn(argv: &[String], log: &std::fs::File) -> Result<Inst> {
+fn spawn(argv: &[OsString], log: &std::fs::File) -> Result<Inst> {
     let mut cmd = std::process::Command::new(std::env::current_exe()?);
     cmd.args(argv).env(
         crate::pieces::DRIVER_PID_ENV,
@@ -296,7 +312,7 @@ async fn make(
     n: usize,
     conc: usize,
     run: bool,
-    argv: &Arc<Vec<String>>,
+    argv: &Arc<Vec<OsString>>,
     log: &Arc<std::fs::File>,
 ) -> Result<Vec<Inst>> {
     let (argv, log) = (argv.clone(), log.clone());
@@ -419,7 +435,7 @@ async fn phase(
 async fn cold_phase(
     n: usize,
     conc: usize,
-    argv: &Arc<Vec<String>>,
+    argv: &Arc<Vec<OsString>>,
     log: &Arc<std::fs::File>,
 ) -> Vec<OpResult> {
     let sem = Arc::new(Semaphore::new(conc));
@@ -554,7 +570,56 @@ impl Drop for Perf {
 /// A perf collector over a phase. Its stderr goes to `err`; a perf that exits on its own
 /// before it is stopped, or exits non-zero when stopped, fails the run: a collector that
 /// cannot run must say so.
-struct Perf(Option<(std::process::Child, PathBuf)>, Duration);
+struct Perf(
+    Option<(std::process::Child, PathBuf)>,
+    Duration,
+    Option<Control>,
+);
+
+/// How long a collector gets to answer one control command. A hang guard: perf answers once
+/// its events are open, which takes seconds on a large host.
+const PERF_CONTROL_GUARD: Duration = Duration::from_secs(120);
+
+/// The two FIFOs of `perf --control fifo:CTL,ACK`. Both are opened read-write and
+/// non-blocking, so neither open waits for perf and neither end sees an end of file.
+struct Control {
+    ctl: std::fs::File,
+    ack: std::fs::File,
+}
+
+impl Control {
+    fn create(dir: &Path, name: &str) -> Result<(Self, String)> {
+        let open = |path: &Path| {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            nix::unistd::mkfifo(path, nix::sys::stat::Mode::from_bits_truncate(0o600))
+                .with_context(|| format!("creating {}", path.display()))?;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)
+                .with_context(|| format!("opening {}", path.display()))
+        };
+        let (ctl_path, ack_path) = (
+            dir.join(format!("{name}.ctl")),
+            dir.join(format!("{name}.ack")),
+        );
+        // perf splits the specification at the first comma and does not escape one.
+        anyhow::ensure!(
+            !ctl_path.to_string_lossy().contains(',') && !ack_path.to_string_lossy().contains(','),
+            "the output directory {} has a comma in its path, which perf --control cannot carry",
+            dir.display()
+        );
+        let spec = format!("fifo:{},{}", ctl_path.display(), ack_path.display());
+        Ok((
+            Control {
+                ctl: open(&ctl_path)?,
+                ack: open(&ack_path)?,
+            },
+            spec,
+        ))
+    }
+}
 
 impl Perf {
     fn start(cmd: &str, args: &[String], err: &Path) -> Result<Self> {
@@ -580,7 +645,60 @@ impl Perf {
                 Ok(())
             });
         }
-        Ok(Perf(Some((c.spawn()?, err.to_path_buf())), PERF_STOP_GRACE))
+        Ok(Perf(
+            Some((c.spawn()?, err.to_path_buf())),
+            PERF_STOP_GRACE,
+            None,
+        ))
+    }
+
+    /// Send `enable` or `disable` to a collector started with a control channel and wait for
+    /// its acknowledgement. The command is read after perf has opened its events, so the
+    /// acknowledgement also says the collector is ready.
+    fn control(&mut self, word: &str) -> Result<()> {
+        use std::io::{Read as _, Write as _};
+        use std::os::fd::AsFd as _;
+        let (Some((child, err)), Some(control)) = (self.0.as_mut(), self.2.as_mut()) else {
+            return Ok(());
+        };
+        control.ctl.write_all(format!("{word}\n").as_bytes())?;
+        let deadline = Instant::now() + PERF_CONTROL_GUARD;
+        let mut said = Vec::new();
+        loop {
+            if let Some(status) = child.try_wait()? {
+                bail!(
+                    "the perf collector exited ({status}) before it answered {word}: {}",
+                    std::fs::read_to_string(&*err).unwrap_or_default().trim()
+                );
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "the perf collector did not answer {word} within {PERF_CONTROL_GUARD:?}"
+            );
+            let mut fds = [nix::poll::PollFd::new(
+                control.ack.as_fd(),
+                nix::poll::PollFlags::POLLIN,
+            )];
+            // Short slices only so a collector that died is noticed; the answer wakes the poll.
+            if nix::poll::poll(&mut fds, nix::poll::PollTimeout::from(200u16))? == 0 {
+                continue;
+            }
+            let mut buf = [0u8; 64];
+            match control.ack.read(&mut buf) {
+                Ok(n) => said.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.into()),
+            }
+            if said.contains(&b'\n') {
+                let line = String::from_utf8_lossy(&said);
+                anyhow::ensure!(
+                    line.trim_matches(|c: char| c.is_whitespace() || c == '\0') == "ack",
+                    "the perf collector answered {word} with {:?}",
+                    line.trim_matches(|c: char| c.is_whitespace() || c == '\0')
+                );
+                return Ok(());
+            }
+        }
     }
     fn stop(&mut self) -> Result<()> {
         let Some((mut child, err)) = self.0.take() else {
@@ -628,24 +746,38 @@ impl Perf {
     }
 }
 
+/// `perf stat -a` over `events`, started disabled: the caller enables it at the start of its
+/// window and disables it at the end (`Perf::control`), so the counts cover that window and
+/// not perf's own startup.
 fn perf_stat(args: &DriveArgs, out: &Path, name: &str) -> Result<Perf> {
     if args.perf_events.is_empty() {
-        return Ok(Perf(None, PERF_STOP_GRACE));
+        return Ok(Perf(None, PERF_STOP_GRACE, None));
     }
-    Perf::start(
+    let (control, spec) = Control::create(out, name)?;
+    let mut perf = Perf::start(
         &args.perf_cmd,
-        &[
-            "stat".into(),
-            "-a".into(),
-            "-x".into(),
-            ",".into(),
-            "-o".into(),
-            out.join(name).display().to_string(),
-            "-e".into(),
-            args.perf_events.clone(),
-        ],
+        &perf_stat_args(&out.join(name), &args.perf_events, &spec),
         &out.join(format!("{name}.err")),
-    )
+    )?;
+    perf.2 = Some(control);
+    Ok(perf)
+}
+
+fn perf_stat_args(output: &Path, events: &str, control: &str) -> Vec<String> {
+    vec![
+        "stat".into(),
+        "-a".into(),
+        "-x".into(),
+        ",".into(),
+        "-D".into(),
+        "-1".into(),
+        "--control".into(),
+        control.into(),
+        "-o".into(),
+        output.display().to_string(),
+        "-e".into(),
+        events.into(),
+    ]
 }
 
 /// The idle, timed, steady and teardown phases over `held` (made before) and `prepared`
@@ -656,7 +788,7 @@ fn perf_stat(args: &DriveArgs, out: &Path, name: &str) -> Result<Perf> {
 async fn measure(
     args: &DriveArgs,
     cgroup: &Option<PathBuf>,
-    argv: &Arc<Vec<String>>,
+    argv: &Arc<Vec<OsString>>,
     log: &Arc<std::fs::File>,
     mut held: Vec<Inst>,
     mut prepared: Vec<Inst>,
@@ -685,7 +817,7 @@ async fn measure(
 async fn measure_held(
     args: &DriveArgs,
     cgroup: &Option<PathBuf>,
-    argv: &Arc<Vec<String>>,
+    argv: &Arc<Vec<OsString>>,
     log: &Arc<std::fs::File>,
     held: &mut Vec<Inst>,
     prepared: &mut Vec<Inst>,
@@ -716,12 +848,17 @@ async fn measure_held(
             &args.out.join("perf-record.err"),
         )?
     } else {
-        Perf(None, PERF_STOP_GRACE)
+        Perf(None, PERF_STOP_GRACE, None)
     };
     let mut stat = perf_stat(args, &args.out, "perfstat-timed.csv")?;
-    if record.0.is_some() || stat.0.is_some() {
-        // perf needs a moment to open its events on 192 CPUs.
+    let mut perf_errors: Vec<String> = Vec::new();
+    if record.0.is_some() {
+        // perf record needs a moment to open its events on 192 CPUs.
         tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    // The stat's acknowledgement says its events are open; its counts start there.
+    if let Err(error) = stat.control("enable") {
+        perf_errors.push(format!("{error:#}"));
     }
     let a = read_counters(cgroup)?;
     let t = Instant::now();
@@ -734,7 +871,9 @@ async fn measure_held(
     // Held from here, so an error below tears them down with the rest.
     held.extend(results.iter_mut().filter_map(|r| r.inst.take()));
     let b = read_counters(cgroup)?;
-    let mut perf_errors: Vec<String> = Vec::new();
+    if let Err(error) = stat.control("disable") {
+        perf_errors.push(format!("{error:#}"));
+    }
     for collector in [&mut record, &mut stat] {
         if let Err(error) = collector.stop() {
             perf_errors.push(format!("{error:#}"));
@@ -751,9 +890,15 @@ async fn measure_held(
     std::fs::write(args.out.join("ops.jsonl"), ops)?;
 
     let mut stat = perf_stat(args, &args.out, "perfstat-steady.csv")?;
+    if let Err(error) = stat.control("enable") {
+        perf_errors.push(format!("{error:#}"));
+    }
     let s0 = read_counters(cgroup)?;
     tokio::time::sleep(Duration::from_secs(args.steady_secs)).await;
     let s1 = read_counters(cgroup)?;
+    if let Err(error) = stat.control("disable") {
+        perf_errors.push(format!("{error:#}"));
+    }
     if let Err(error) = stat.stop() {
         perf_errors.push(format!("{error:#}"));
     }
@@ -1234,8 +1379,140 @@ mod tests {
             tap_warm_cycles: 3,
             tap_no_pasta: true,
         };
-        let argv = std::iter::once("x".to_string()).chain(piece_argv(&given));
+        let argv = std::iter::once(OsString::from("x")).chain(piece_argv(&given));
         let Sub::Instance(back) = Wrap::parse_from(argv).cmd;
         assert_eq!(format!("{given:?}"), format!("{back:?}"));
+    }
+
+    fn ipi_rows(rows: &[(&str, u64)]) -> BTreeMap<String, u64> {
+        rows.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+    }
+
+    /// A row total that went down (a CPU taken offline) is not a count: the sample is invalid.
+    #[test]
+    fn an_ipi_total_that_decreases_invalidates_the_sample() {
+        let a = ipi_rows(&[("IPI0", 100), ("IPI1", 50)]);
+        assert_eq!(
+            ipi_delta(&a, &ipi_rows(&[("IPI0", 130), ("IPI1", 60)])),
+            Some(ipi_rows(&[("IPI0", 30), ("IPI1", 10)]))
+        );
+        assert_eq!(
+            ipi_delta(&a, &ipi_rows(&[("IPI0", 90), ("IPI1", 60)])),
+            None
+        );
+        assert_eq!(ipi_delta(&a, &ipi_rows(&[("IPI0", 130)])), None);
+        let at = Instant::now();
+        let before = Counters {
+            at: Some(at),
+            irqs: a,
+            ..Default::default()
+        };
+        let after = Counters {
+            at: Some(at),
+            irqs: ipi_rows(&[("IPI0", 90), ("IPI1", 60)]),
+            ..Default::default()
+        };
+        let d = delta(&before, &after, 1.0);
+        assert!(d["ipi_total"].is_null() && d["ipi"].is_null(), "{d}");
+    }
+
+    /// A path that is not UTF-8 reaches the instance byte for byte.
+    #[test]
+    fn instance_argv_keeps_a_path_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let odd = PathBuf::from(std::ffi::OsStr::from_bytes(b"/w/\xff\xfe"));
+        let args = PieceArgs {
+            piece: crate::pieces::Piece::Vmm,
+            work_dir: odd.clone(),
+            snapshot_dir: Some(odd.clone()),
+            firecracker: None,
+            uffd_socket: None,
+            netpool_socket: None,
+            disk_shard_dir: None,
+            track_dirty_pages: true,
+            prober: crate::pieces::Prober::Holder,
+            tap_hold_ms: 1,
+            tap_warm_cycles: 1,
+            tap_no_pasta: false,
+        };
+        let argv = piece_argv(&args);
+        assert_eq!(
+            argv.iter()
+                .filter(|a| a.as_os_str() == odd.as_os_str())
+                .count(),
+            2
+        );
+    }
+
+    /// perf cannot be told a control path with a comma in it: refused before a collector starts.
+    #[test]
+    fn a_control_path_with_a_comma_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let odd = dir.path().join("a,b");
+        std::fs::create_dir(&odd).unwrap();
+        let error = Control::create(&odd, "t").err().expect("refused");
+        assert!(format!("{error:#}").contains("comma"), "{error:#}");
+        assert!(Control::create(dir.path(), "t").is_ok());
+    }
+
+    /// The stat starts disabled and is driven over a control channel.
+    #[test]
+    fn perf_stat_starts_disabled_with_a_control_channel() {
+        let a = perf_stat_args(Path::new("/o.csv"), "cycles", "fifo:/c,/a");
+        let at = |flag: &str| a.iter().position(|x| x == flag).unwrap();
+        assert_eq!(a[at("-D") + 1], "-1");
+        assert_eq!(a[at("--control") + 1], "fifo:/c,/a");
+    }
+
+    const FAKE_CONTROLLED_PERF: &str = "import sys, os\n\
+        ctl, ack = sys.argv[1], sys.argv[2]\n\
+        r = os.open(ctl, os.O_RDWR)\n\
+        w = os.open(ack, os.O_RDWR)\n\
+        print('ready', file=sys.stderr, flush=True)\n\
+        buf = b''\n\
+        while True:\n\
+        \x20   buf += os.read(r, 64)\n\
+        \x20   while b'\\n' in buf:\n\
+        \x20       word, buf = buf.split(b'\\n', 1)\n\
+        \x20       print('got', word.decode(), file=sys.stderr, flush=True)\n\
+        \x20       if word == b'quit': sys.exit(0)\n\
+        \x20       os.write(w, b'ack\\n\\0')\n";
+
+    /// `enable` and `disable` reach the collector and return once it has answered; a
+    /// collector that exits instead of answering is an error, not a hang.
+    #[test]
+    fn a_control_command_waits_for_the_collectors_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (control, spec) = Control::create(dir.path(), "t").unwrap();
+        let paths = spec.strip_prefix("fifo:").unwrap().to_string();
+        let (ctl, ack) = paths.split_once(',').unwrap();
+        let err = dir.path().join("t.err");
+        let mut perf = Perf::start(
+            "python3",
+            &[
+                "-c".into(),
+                FAKE_CONTROLLED_PERF.into(),
+                ctl.into(),
+                ack.into(),
+            ],
+            &err,
+        )
+        .unwrap();
+        perf.2 = Some(control);
+        wait_for_marker(&err, "ready");
+        perf.control("enable").unwrap();
+        perf.control("disable").unwrap();
+        let log = std::fs::read_to_string(&err).unwrap();
+        assert!(
+            log.contains("got enable") && log.contains("got disable"),
+            "{log}"
+        );
+        // The collector quits on the next word without answering: an error naming it.
+        let error = perf.control("quit").expect_err("no answer");
+        assert!(
+            format!("{error:#}").contains("before it answered"),
+            "{error:#}"
+        );
+        let _ = perf.stop();
     }
 }

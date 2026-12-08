@@ -142,7 +142,7 @@
         "id": "rn1",
         "name": "restart_now",
         "outcome": "refused",
-        "summary": "restart is cooling down for another 10 s",
+        "summary": "restart_now refused",
         "viewer": "v1"
       },
       {

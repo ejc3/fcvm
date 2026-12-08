@@ -769,7 +769,8 @@ export class MockCoordinator {
     // An action shows what was parsed and committed (fleet-core apply.rs): a refused intent
     // shows `{}`, a committed one only the keys its name reads, a claim's and a resume's
     // args are the claim's token, which only its viewer holds, and a name that is not an
-    // intent shows as `unknown` with a fixed summary.
+    // intent shows as `unknown` with a fixed summary, and a refused intent's summary is
+    // `<name> refused` (its reason goes to the receipt only).
     const keys = Object.hasOwn(INTENT_ARG_KEYS, c.name) ? INTENT_ARG_KEYS[c.name] : undefined;
     const hidden = !keys || outcome !== "committed" || c.name === "claim_gpu" || c.name === "resume_claim";
     const args: Record<string, unknown> = {};
@@ -785,7 +786,7 @@ export class MockCoordinator {
       }
     }
     const name = keys ? c.name : "unknown";
-    this.actions = [...this.actions, { at: this.now(), viewer: c.viewer, id: c.id, name, args, summary: keys ? summary : "unknown intent", outcome }].slice(-50);
+    this.actions = [...this.actions, { at: this.now(), viewer: c.viewer, id: c.id, name, args, summary: !keys ? "unknown intent" : outcome === "refused" ? `${c.name} refused` : summary, outcome }].slice(-50);
   }
 
   private refuse(c: Act, reason: string): Receipt {

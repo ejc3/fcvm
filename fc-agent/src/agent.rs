@@ -37,9 +37,8 @@ async fn start_exec_server(
 /// Main agent logic — fetches plan, runs container, triggers shutdown.
 pub async fn run() -> Result<()> {
     // Route fd 1/2 through the wedge-proof console pipe (writer thread →
-    // /dev/console). Bypasses journald, which crashes after snapshot restore
-    // (journal corrupted mid-write) and would take the console output path
-    // with it — and guarantees a dead console can only LOSE log lines, never
+    // /dev/console). Bypasses journald, so the console output path does not
+    // depend on it, and guarantees a dead console can only LOSE log lines, never
     // block a thread on a full tty buffer. See fc-agent/src/console.rs.
     crate::console::init();
 
@@ -93,8 +92,15 @@ pub async fn run() -> Result<()> {
     system::raise_resource_limits();
     system::raise_cgroup_pids_limit();
     system::create_kvm_device();
-    network::configure_dns_from_cmdline();
-    network::configure_ipv6_from_cmdline();
+    // An agent that systemd started after the one that launched this boot's container died
+    // (#2158) takes that container over. It does not repeat the boot: the resolvers and the
+    // IPv6 address of the boot command line are the source's in a restored clone, whose
+    // restore replaced them (#2139).
+    let launched = container::LaunchRecord::load(std::path::Path::new(container::LAUNCH_RECORD));
+    if launched.is_none() {
+        network::configure_dns_from_cmdline();
+        network::configure_ipv6_from_cmdline();
+    }
 
     // Exec server rebind signal — shared by restore-epoch watcher.
     // After vsock transport reset, the listener's AsyncFd epoll becomes stale.
@@ -139,6 +145,18 @@ pub async fn run() -> Result<()> {
     // Select the boot-plan transport (MMDS for Firecracker, vsock for VMMs without a
     // metadata service like Cloud Hypervisor) from the kernel command line.
     let transport = bootplan::detect_transport();
+
+    if let Some(record) = launched {
+        return take_over(
+            record,
+            exec_opened_for_an_owed_boundary,
+            &exec_rebind,
+            &exec_rebind_needed,
+            &exec_rebind_done,
+            &exec_rebind_done_notify,
+        )
+        .await;
+    }
 
     // Fetch the container plan with retry. A failure is printed in full once and then
     // counted (`bootplan::RetryLog`): every byte of it is a console byte.
@@ -196,54 +214,14 @@ pub async fn run() -> Result<()> {
         network::setup_localhost_forwarding(&plan.forward_localhost);
     }
 
-    // Egress proxy watch channel — proxy increments after each successful vsock connect.
-    // Waiters use wait_for(|&v| v > captured) to detect reconnection.
-    // No Notify needed: the proxy detects transport reset natively via Interest::ERROR
-    // on the vsock fd (EPOLLERR fires instantly after snapshot restore).
-    let egress_gen_rx = if plan.egress_proxy {
-        let (gen_tx, gen_rx) = tokio::sync::watch::channel(0u64);
-        eprintln!("[fc-agent] starting vsock egress proxy");
-        tokio::spawn(proxy::run_egress_proxy(gen_tx));
-
-        // Wait for initial vsock connection — ensures egress path is operational
-        // before the container starts and health check reports "healthy".
-        proxy::wait_for_egress_gen(
-            &gen_rx,
-            0,
-            std::time::Duration::from_secs(10),
-            "vsock connected",
-        )
-        .await
-        .context("waiting for initial egress proxy readiness")?;
-        Some(gen_rx)
-    } else {
-        None
-    };
+    let egress_gen_rx = start_egress_proxy(plan.egress_proxy).await?;
 
     if let Err(e) = bootplan::sync_clock_from_host().await {
         eprintln!("[fc-agent] WARNING: clock sync failed: {:?}", e);
         eprintln!("[fc-agent] continuing anyway (will rely on chronyd)");
     }
 
-    // Create output channel — the writer task handles all vsock writes. The
-    // reset watch surfaces EPOLLERR on the output connection (vsock transport
-    // reset = snapshot restore) to the restore-epoch watcher.
-    let (output, output_writer, vsock_reset) = output::create();
-    tokio::spawn(output_writer);
-    // A restore's progress lines travel on this connection instead of the serial console
-    // (`console` module doc). A TTY VM's host has no output listener, so its lines stay
-    // on the console.
-    if !plan.tty {
-        crate::console::set_progress_sink(std::sync::Arc::new(output::ProgressOverOutput::new(
-            output.clone(),
-            &vsock_reset,
-        )));
-    }
-    // How the host's resume of a snapshotted source asks for the output to reconnect.
-    output::spawn_reconnect_listener(output.clone())
-        .context("starting the output reconnect listener")?;
-    // How the host's snapshot boundary holds the console quiet across its pause.
-    crate::console::spawn_source_gate_listener().context("starting the console gate listener")?;
+    let (output, vsock_reset) = start_output(plan.tty)?;
 
     // Pending until the cache handshake proves this is a cold start or the
     // restore watcher completes every restore phase. The state owns the only
@@ -259,25 +237,9 @@ pub async fn run() -> Result<()> {
     // The NFS shares the boot mounts, with their mount IDs, for the restore to remount.
     let nfs_mounts = mounts::NfsMountRecords::default();
 
-    // Cloud Hypervisor raises no vsock transport reset on restore, so the host connects to
-    // this port right after it resumes a clone (`restore_nudge`).
-    let restore_nudge = if transport == bootplan::Transport::Vsock {
-        match restore_nudge::spawn() {
-            Ok(rx) => Some(rx),
-            Err(e) => {
-                eprintln!("[fc-agent] WARNING: restore nudge listener not started: {e:#}");
-                None
-            }
-        }
-    } else {
-        None
-    };
-
-    // Start the restore-epoch watcher for the active transport: Firecracker polls MMDS,
-    // Cloud Hypervisor polls the host's boot-plan vsock port (#632 P2). Both call
-    // handle_clone_restore identically when a restore-epoch appears.
-    {
-        let restore_signals = crate::restore::RestoreSignals {
+    spawn_restore_watcher(
+        transport,
+        crate::restore::RestoreSignals {
             restore_status: restore_status.clone(),
             restore_flag: restore_flag.clone(),
             exec_rebind: exec_rebind.clone(),
@@ -286,14 +248,10 @@ pub async fn run() -> Result<()> {
             exec_rebind_done_notify: exec_rebind_done_notify.clone(),
             egress_gen_rx: egress_gen_rx.clone(),
             vsock_reset,
-            restore_nudge,
+            restore_nudge: restore_nudge(transport),
             nfs_mounts: nfs_mounts.clone(),
-        };
-        tokio::spawn(async move {
-            eprintln!("[fc-agent] starting restore-epoch watcher ({transport:?})");
-            mmds::watch_restore_epoch(restore_signals, transport).await;
-        });
-    }
+        },
+    );
 
     // Name the overlay driver in storage.conf before any podman process runs.
     // Podman records the driver in its database the first time it runs, and
@@ -769,15 +727,42 @@ pub async fn run() -> Result<()> {
     let start_notify =
         container::StartNotify::bind(container::podman_user_ids(plan.user.as_deref()))?;
 
+    // What the boot mounted, unmounted before the VM powers off.
+    let mounted = container::MountedPaths {
+        fuse: mounted_fuse_paths,
+        pmem: mounted_pmem_paths,
+        disks: mounted_disk_paths,
+        // A run with a user binds the store over its device and a layer list over the
+        // store's own; the binds come off first, the last one made first.
+        image_store: match (plan.image_mode.as_deref(), user_info.is_some()) {
+            (Some("overlay"), true) => vec![
+                container::image_store_layers_path(),
+                container::IMAGE_STORE_PATH.to_string(),
+                container::IMAGE_STORE_RAW_PATH.to_string(),
+            ],
+            (Some("overlay"), false) => vec![container::IMAGE_STORE_PATH.to_string()],
+            _ => Vec::new(),
+        },
+    };
+    let record = container::LaunchRecord {
+        plan: plan.clone(),
+        runtime_dir: user_ref.map(|(_, runtime_dir)| runtime_dir.to_string()),
+        session: exec_session,
+        healthcheck: image_healthcheck,
+        captured: container::captured_container_id().map(str::to_string),
+        mounted: mounted.clone(),
+    };
+
     // TTY mode: never returns
     if plan.tty {
         eprintln!("[fc-agent] TTY mode enabled, using PTY");
         container::run_tty(
             &podman_args,
             &plan,
-            &mounted_fuse_paths,
+            &mounted.fuse,
             start_notify,
             image_healthcheck,
+            record,
         )
         .await;
     }
@@ -789,13 +774,29 @@ pub async fn run() -> Result<()> {
         plan.non_blocking_output,
         start_notify,
         image_healthcheck,
+        record,
     )
     .await?;
 
-    // Notify host of exit
+    finish(exit_code, output, mounted, Some(chronyd_task)).await
+}
+
+/// Tell the host the container exited, unmount what the boot mounted, and power off.
+async fn finish(
+    exit_code: i32,
+    output: output::OutputHandle,
+    mounted: container::MountedPaths,
+    chronyd_task: Option<tokio::task::JoinHandle<()>>,
+) -> ! {
+    let container::MountedPaths {
+        fuse: mounted_fuse_paths,
+        pmem: mounted_pmem_paths,
+        disks: mounted_disk_paths,
+        image_store,
+    } = mounted;
+
     crate::vsock::notify_container_exit(exit_code);
 
-    // Cleanup
     mounts::unmount_paths(&mounted_fuse_paths, "FUSE volume");
     if !mounted_fuse_paths.is_empty() {
         sleep(Duration::from_millis(100)).await;
@@ -803,20 +804,7 @@ pub async fn run() -> Result<()> {
     // The pmem devices mounted after the extra disks, so they unmount before them.
     mounts::unmount_paths(&mounted_pmem_paths, "pmem device");
     mounts::unmount_disks(&mounted_disk_paths);
-    if let Some("overlay") = plan.image_mode.as_deref() {
-        // A run with a user binds the store over its device and a layer list over the
-        // store's own; the binds come off first, the last one made first.
-        let store_paths = if user_info.is_some() {
-            vec![
-                container::image_store_layers_path(),
-                container::IMAGE_STORE_PATH.to_string(),
-                container::IMAGE_STORE_RAW_PATH.to_string(),
-            ]
-        } else {
-            vec![container::IMAGE_STORE_PATH.to_string()]
-        };
-        mounts::unmount_paths(&store_paths, "image store");
-    }
+    mounts::unmount_paths(&image_store, "image store");
 
     // Let chronyd setup finish before the VM goes away, so it cannot be killed
     // between writing the config and starting the daemon.
@@ -827,19 +815,205 @@ pub async fn run() -> Result<()> {
     // it is nearly always finished long before the container exits — without letting
     // a wedged setup hold the VM open, which would trade a boot-path stall for a
     // shutdown-path stall and defeat the point of moving it off the critical path.
-    match tokio::time::timeout(Duration::from_secs(5), chronyd_task).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => eprintln!("[fc-agent] chronyd setup task panicked: {e}"),
-        Err(_) => eprintln!(
-            "[fc-agent] chronyd setup still running after 5s at shutdown; abandoning it. \
-             The guest may boot next time with a partially written /etc/chrony.conf."
-        ),
+    if let Some(chronyd_task) = chronyd_task {
+        match tokio::time::timeout(Duration::from_secs(5), chronyd_task).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => eprintln!("[fc-agent] chronyd setup task panicked: {e}"),
+            Err(_) => eprintln!(
+                "[fc-agent] chronyd setup still running after 5s at shutdown; abandoning it. \
+                 The guest may boot next time with a partially written /etc/chrony.conf."
+            ),
+        }
     }
 
     // Shutdown output writer
     output.shutdown().await;
 
     system::shutdown_vm(exit_code).await
+}
+
+/// Why the container `plan` describes cannot be taken over by an agent that did not launch
+/// it, if it cannot.
+fn take_over_refusal(plan: &crate::types::Plan) -> Option<String> {
+    if plan.tty {
+        return Some("the container's terminal was the agent that died, and went with it".into());
+    }
+    // The container's FUSE volumes were served by the agent that died: what the container
+    // mounted is a connection the kernel aborted, and nothing can mount it again inside the
+    // container. The VM ends as it did before an agent could take a container over.
+    if !plan.volumes.is_empty() {
+        return Some(format!(
+            "the container's FUSE volumes ({}) were served by the agent that died and cannot \
+             be served again",
+            plan.volumes
+                .iter()
+                .map(|volume| volume.guest_path.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    None
+}
+
+/// Take over the container an agent of this boot launched and then died with it running
+/// (#2158): `KillMode=process` leaves the container, its conmon and podman's client
+/// running, and everything the boot set up in the guest's kernel (addresses, routes,
+/// neighbours, firewall rules, mounts) stays. What went with the agent is its own: the exec
+/// server, the output connection, the egress proxy, the localhost forwarders, the restore
+/// watcher, and the FUSE servers of the container's volumes. This starts the rest again
+/// and waits for the container as the agent that launched it did.
+///
+/// Nothing here comes from a boot plan, which a restored clone is not served: what the
+/// launch needs is in its record, the plan included.
+async fn take_over(
+    record: container::LaunchRecord,
+    exec_opened_for_an_owed_boundary: bool,
+    exec_rebind: &std::sync::Arc<tokio::sync::Notify>,
+    exec_rebind_needed: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    exec_rebind_done: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    exec_rebind_done_notify: &std::sync::Arc<tokio::sync::Notify>,
+) -> Result<()> {
+    eprintln!(
+        "[fc-agent] WARNING: the agent that launched the container is gone; taking the \
+         container over"
+    );
+    let plan = &record.plan;
+    if let Some(refusal) = take_over_refusal(plan) {
+        if exec_opened_for_an_owed_boundary {
+            // The VM ends below, and a source's create is still asking for its resume.
+            // Served first, as a booting agent's container start waits for it, the create
+            // gets its answer at once rather than asking a VM that is gone for 150 s.
+            crate::snapshot_network::hold_the_container_start_through_a_boundary().await;
+            // The gate is open before the resume has finished, and its reply goes out
+            // after: the power-off below must not cut it off.
+            if !exec::wait_for_the_boundary_resumes(Duration::from_secs(60)).await {
+                eprintln!(
+                    "[fc-agent] WARNING: the boundary's resume did not finish within 60 s; \
+                     powering off without its reply"
+                );
+            }
+        }
+        anyhow::bail!(refusal);
+    }
+    // The restore the agent that died was running cannot be taken up again: its steps
+    // were that agent's, and the clone stays unpublished. The VM ends now rather than when
+    // the host stops waiting for the restore's acknowledgement.
+    anyhow::ensure!(
+        !crate::snapshot_network::restore_is_under_way(),
+        "the agent that died was restoring this clone, and the restore cannot be taken up again"
+    );
+    // Before exec opens: from here a snapshot's prepare refuses this guest, so it is never
+    // restored, and this agent runs no restore watcher.
+    container::mark_taken_over(std::path::Path::new(container::TAKEN_OVER_MARK))
+        .context("marking the guest taken over")?;
+    container::restore_podman_cmd_prefix().context("reading the podman command prefix")?;
+
+    if !plan.forward_localhost.is_empty() {
+        network::setup_localhost_forwarding(&plan.forward_localhost);
+    }
+    start_egress_proxy(plan.egress_proxy).await?;
+    let (output, _vsock_reset) = start_output(plan.tty)?;
+    // No restore is pending: the output may go out now.
+    crate::restore::RestoreStatus::new(output.clone())
+        .succeed()
+        .context("publishing output readiness")?;
+
+    if exec_opened_for_an_owed_boundary {
+        // Exec serves the boundary's resume alone until the boundary is over, as it holds
+        // a booting agent's container start.
+        crate::snapshot_network::hold_the_container_start_through_a_boundary().await;
+        exec::serve_everything();
+    } else {
+        start_exec_server(
+            exec_rebind,
+            exec_rebind_needed,
+            exec_rebind_done,
+            exec_rebind_done_notify,
+        )
+        .await;
+    }
+
+    let exit_code = container::take_over(&record, &output).await?;
+    finish(exit_code, output, record.mounted, None).await
+}
+
+/// Start the vsock egress proxy when the plan asks for it, and wait for its first
+/// connection, so the egress path works before the container starts and the health check
+/// reports it healthy.
+// Egress proxy watch channel — proxy increments after each successful vsock connect.
+// Waiters use wait_for(|&v| v > captured) to detect reconnection.
+// No Notify needed: the proxy detects transport reset natively via Interest::ERROR
+// on the vsock fd (EPOLLERR fires instantly after snapshot restore).
+async fn start_egress_proxy(enabled: bool) -> Result<Option<tokio::sync::watch::Receiver<u64>>> {
+    Ok(if enabled {
+        let (gen_tx, gen_rx) = tokio::sync::watch::channel(0u64);
+        eprintln!("[fc-agent] starting vsock egress proxy");
+        tokio::spawn(proxy::run_egress_proxy(gen_tx));
+
+        // Wait for initial vsock connection — ensures egress path is operational
+        // before the container starts and health check reports "healthy".
+        proxy::wait_for_egress_gen(
+            &gen_rx,
+            0,
+            std::time::Duration::from_secs(10),
+            "vsock connected",
+        )
+        .await
+        .context("waiting for initial egress proxy readiness")?;
+        Some(gen_rx)
+    } else {
+        None
+    })
+}
+
+/// The output connection to the host, with its restore progress sink and the listeners
+/// through which the host's snapshot boundary reconnects it and holds the console quiet.
+fn start_output(tty: bool) -> Result<(output::OutputHandle, output::ResetWatch)> {
+    // Create output channel — the writer task handles all vsock writes. The
+    // reset watch surfaces EPOLLERR on the output connection (vsock transport
+    // reset = snapshot restore) to the restore-epoch watcher.
+    let (output, output_writer, vsock_reset) = output::create();
+    tokio::spawn(output_writer);
+    // A restore's progress lines travel on this connection instead of the serial console
+    // (`console` module doc). A TTY VM's host has no output listener, so its lines stay
+    // on the console.
+    if !tty {
+        crate::console::set_progress_sink(std::sync::Arc::new(output::ProgressOverOutput::new(
+            output.clone(),
+            &vsock_reset,
+        )));
+    }
+    // How the host's resume of a snapshotted source asks for the output to reconnect.
+    output::spawn_reconnect_listener(output.clone())
+        .context("starting the output reconnect listener")?;
+    // How the host's snapshot boundary holds the console quiet across its pause.
+    crate::console::spawn_source_gate_listener().context("starting the console gate listener")?;
+    Ok((output, vsock_reset))
+}
+
+/// Cloud Hypervisor raises no vsock transport reset on restore, so the host connects to
+/// this port right after it resumes a clone (`restore_nudge`).
+fn restore_nudge(transport: bootplan::Transport) -> Option<tokio::sync::watch::Receiver<u64>> {
+    if transport != bootplan::Transport::Vsock {
+        return None;
+    }
+    match restore_nudge::spawn() {
+        Ok(rx) => Some(rx),
+        Err(e) => {
+            eprintln!("[fc-agent] WARNING: restore nudge listener not started: {e:#}");
+            None
+        }
+    }
+}
+
+/// Start the restore-epoch watcher for the active transport: Firecracker polls MMDS,
+/// Cloud Hypervisor polls the host's boot-plan vsock port (#632 P2). Both call
+/// handle_clone_restore identically when a restore-epoch appears.
+fn spawn_restore_watcher(transport: bootplan::Transport, signals: crate::restore::RestoreSignals) {
+    tokio::spawn(async move {
+        eprintln!("[fc-agent] starting restore-epoch watcher ({transport:?})");
+        mmds::watch_restore_epoch(signals, transport).await;
+    });
 }
 
 /// Config file fc-agent writes and hands to chronyd with an explicit `-f`.
@@ -1496,6 +1670,89 @@ async fn chronyc_sources() -> std::result::Result<usize, String> {
 
 #[cfg(test)]
 mod tests {
+    /// An agent that takes a container over (#2158) repeats nothing of the boot: it fetches
+    /// no plan, starts no container, and leaves the guest's addresses and resolvers as the
+    /// boot or a restore left them. In a restored clone the boot command line's IPv6
+    /// address is the snapshot source's, which the restore replaced (#2139).
+    #[test]
+    fn an_agent_that_takes_over_repeats_nothing_of_the_boot() {
+        let source = include_str!("agent.rs");
+        let body = &source[..source.find("\n#[cfg(test)]\nmod tests {").unwrap()];
+        let run = &body[body.find("pub async fn run() -> Result<()> {").unwrap()..];
+        let run = &run[..run.find("\n}\n").unwrap()];
+        let squeezed = run.replace(char::is_whitespace, "");
+        assert!(
+            squeezed.contains(
+                "iflaunched.is_none(){network::configure_dns_from_cmdline();\
+                 network::configure_ipv6_from_cmdline();}"
+            ),
+            "the boot command line's resolvers and address are applied whatever the record"
+        );
+        let take = squeezed
+            .find("ifletSome(record)=launched{returntake_over(")
+            .unwrap();
+        assert!(take < squeezed.find("bootplan::fetch_plan(transport,").unwrap());
+        let take_over = &body[body.find("async fn take_over(").unwrap()..];
+        let take_over = &take_over[..take_over.find("\n}\n").unwrap()];
+        for step in [
+            "configure_ipv6_from_cmdline",
+            "configure_dns_from_cmdline",
+            "fetch_plan",
+            "begin_container_launch",
+            "run_async",
+            "mount_",
+            "add_boot_host_identity",
+            "notify_cache_ready_and_wait",
+            "spawn_restore_watcher",
+            "watch_restore_epoch",
+        ] {
+            assert!(!take_over.contains(step), "the take-over calls {step}");
+        }
+        assert!(take_over.contains("container::take_over(&record, &output)"));
+        // What is not taken over is refused before the guest is marked and exec opens: a
+        // TTY and FUSE volumes were the dead agent's, and so was a restore under way.
+        let marked = take_over.find("container::mark_taken_over(").unwrap();
+        // What `take_over_refusal` refuses ends the take-over, before the mark.
+        let refused = take_over
+            .find("if let Some(refusal) = take_over_refusal(plan) {")
+            .expect("the take-over no longer asks take_over_refusal");
+        let bailed = take_over
+            .find("anyhow::bail!(refusal);")
+            .expect("a refusal no longer ends the take-over");
+        assert!(
+            refused < bailed && bailed < marked,
+            "refused={refused} bail={bailed} marked={marked}"
+        );
+        // A restore under way ends it too, before the mark.
+        let restoring = take_over
+            .find("!crate::snapshot_network::restore_is_under_way(),")
+            .expect("the take-over no longer refuses a restore under way");
+        assert!(
+            restoring < marked,
+            "a restore under way is checked after the mark"
+        );
+        assert!(take_over[..restoring]
+            .trim_end()
+            .ends_with("anyhow::ensure!("));
+    }
+
+    /// A container with a terminal or FUSE volumes was the dead agent's, and the agent
+    /// systemd started next does not take it over.
+    #[test]
+    fn a_terminal_or_a_fuse_volume_is_not_taken_over() {
+        let plan = |json: &str| serde_json::from_str::<crate::types::Plan>(json).unwrap();
+        assert_eq!(
+            super::take_over_refusal(&plan(r#"{"image": "alpine"}"#)),
+            None
+        );
+        assert!(super::take_over_refusal(&plan(r#"{"image": "alpine", "tty": true}"#)).is_some());
+        let volume = super::take_over_refusal(&plan(
+            r#"{"image": "alpine", "volumes": [{"guest_path": "/shared", "vsock_port": 5000}]}"#,
+        ))
+        .expect("a FUSE volume is taken over");
+        assert!(volume.contains("/shared"), "{volume}");
+    }
+
     /// The NVIDIA driver loads at boot, once its image is mounted and before the
     /// pre-start snapshot is offered, so every clone of that snapshot already
     /// holds it and a GPU restore only probes the device.
@@ -1521,6 +1778,37 @@ mod tests {
         );
     }
 
+    /// An agent restarted between a create's prepare and its resume, in a source whose
+    /// container it cannot take over, ends the VM. It serves the host's resume first, and
+    /// waits for the resume's reply to go out: the one-shot opens the gate before it
+    /// finishes, so the hold ends while the reply is still to come, and a power-off then
+    /// leaves the host asking a VM that is gone.
+    #[test]
+    fn a_refused_take_over_lets_an_owed_resume_finish_first() {
+        let source = include_str!("agent.rs");
+        let body = &source[..source
+            .find("\n#[cfg(test)]\nmod tests {")
+            .expect("agent.rs has no test module")];
+        let take_over = &body[body.find("async fn take_over(").unwrap()..];
+        let take_over = &take_over[..take_over.find("\n}\n").unwrap()];
+        let refused = take_over
+            .find("if let Some(refusal) = take_over_refusal(plan) {")
+            .expect("the take-over does not refuse what it cannot take over");
+        let held = take_over
+            .find("crate::snapshot_network::hold_the_container_start_through_a_boundary().await;")
+            .expect("the take-over does not wait for a boundary");
+        let waited = take_over
+            .find("exec::wait_for_the_boundary_resumes(")
+            .expect("a refused take-over does not wait for the resume's reply");
+        let bailed = take_over
+            .find("anyhow::bail!(refusal);")
+            .expect("the refusal is not where it was");
+        assert!(
+            refused < held && held < waited && waited < bailed,
+            "refused={refused} hold={held} wait={waited} bail={bailed}"
+        );
+    }
+
     /// fc-agent opens its exec server only after storage.conf names the overlay
     /// driver, storage setup has run, and the container user and podman command
     /// prefix exist.
@@ -1542,6 +1830,7 @@ mod tests {
         // Where exec opens for every command: the server's start, or, when it was opened
         // early for a snapshot boundary's resume alone, the end of that restriction.
         let run = &body[body.find("pub async fn run() -> Result<()> {").unwrap()..];
+        let run = &run[..run.find("\n}\n").expect("run has no end")];
         let early = run
             .find("exec::serve_only_the_boundary_resume();")
             .expect("no early exec for an owed boundary");
@@ -1576,6 +1865,22 @@ mod tests {
                 .unwrap()
                 < early,
             "the early exec server does not depend on an owed boundary"
+        );
+        // An agent that takes a container over opens exec for every command only once a
+        // boundary it started in is over, as a booting agent holds its container start.
+        let take_over = &body[body.find("async fn take_over(").unwrap()..];
+        let take_over = &take_over[..take_over.find("\n}\n").unwrap()];
+        let held = take_over
+            .rfind("crate::snapshot_network::hold_the_container_start_through_a_boundary().await;")
+            .expect("the take-over does not wait for a boundary");
+        let serve = take_over.find("exec::serve_everything();").unwrap();
+        assert!(held < serve, "hold={held} serve_everything={serve}");
+        assert!(
+            take_over
+                .find("container::restore_podman_cmd_prefix()")
+                .unwrap()
+                < take_over.find("start_exec_server(").unwrap(),
+            "the take-over opens exec before it has podman's command prefix"
         );
         let body = run;
         let exec_opens = open.min(usual_start);
