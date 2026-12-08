@@ -1662,9 +1662,14 @@ where
     result
 }
 
-/// Directory in the assets store that holds built host kernel packages.
-fn host_kernel_store_dir() -> PathBuf {
-    paths::kernel_dir().join("host")
+/// Directory in the configured assets store that holds built host kernel packages.
+/// `fcvm setup --install-host-kernel` points its build and data paths at a temporary
+/// directory, so this reads the store from the config, as the other installs do
+/// ([`paths::configured_assets_dir`]).
+fn host_kernel_store_dir(plan: &crate::setup::rootfs::Plan) -> PathBuf {
+    paths::configured_assets_dir(plan)
+        .join("kernels")
+        .join("host")
 }
 
 /// The base config a host kernel build starts from: the one the build script copies,
@@ -1760,6 +1765,12 @@ fn publish_host_kernel_package(deb: &Path, final_path: &Path) -> Result<()> {
         .and_then(|_| {
             std::fs::rename(&tmp, final_path)
                 .with_context(|| format!("renaming into {}", final_path.display()))
+        })
+        .and_then(|_| {
+            // The rename is a directory entry: syncing the file does not persist it.
+            std::fs::File::open(dir)
+                .and_then(|d| d.sync_all())
+                .with_context(|| format!("syncing {}", dir.display()))
         });
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -1942,7 +1953,8 @@ pub async fn install_host_kernel(profile: &KernelProfile, boot_args: Option<&str
     }
 
     let base_config = read_host_kernel_base_config().await?;
-    let stored = host_kernel_store_path(&host_kernel_store_dir(), &expected_pkg, &base_config);
+    let (plan, _, _) = crate::setup::rootfs::load_config(None)?;
+    let stored = host_kernel_store_path(&host_kernel_store_dir(&plan), &expected_pkg, &base_config);
     let kernel_name = format!("{}{}", kernel_version, localversion);
 
     let source = install_stored_or_build(
@@ -5071,6 +5083,36 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
         assert!(next.path().starts_with(base.path()));
     }
 
+    /// `--install-host-kernel` initialises its paths to a temporary directory, so the package
+    /// store must come from the config's assets directory and not from `paths::kernel_dir()`,
+    /// or a second host sharing the configured store never sees the package.
+    #[test]
+    fn the_host_kernel_store_is_in_the_configured_assets_directory() {
+        let mut plan = repo_plan();
+        plan.paths.assets_dir = "/example-assets".to_string();
+        assert_eq!(
+            host_kernel_store_dir(&plan),
+            PathBuf::from("/example-assets/kernels/host")
+        );
+    }
+
+    /// A rename is a directory entry, which syncing the renamed file does not persist: the
+    /// publish syncs the directory after the rename, before it reports success. No runtime
+    /// test can lose a directory entry on demand, so the order is pinned in the source.
+    #[test]
+    fn publishing_a_host_kernel_package_syncs_the_directory_after_the_rename() {
+        let src = include_str!("kernel.rs");
+        let start = src.find("fn publish_host_kernel_package(").unwrap();
+        let body = &src[start..start + src[start..].find("\nasync fn dpkg_install").unwrap()];
+        let rename = body.find("std::fs::rename(&tmp, final_path)").unwrap();
+        let dir_sync = rename + body[rename..].find(".sync_all()").unwrap();
+        let ok = body.find("Ok(())").unwrap();
+        assert!(
+            rename < dir_sync && dir_sync < ok,
+            "the directory must be synced after the rename and before success"
+        );
+    }
+
     /// A host kernel build starts from the running kernel's config, which the build-input SHA
     /// does not cover (#2235). The stored package's name has to, or a package built on one
     /// base image would be installed on a host whose config differs.
@@ -5215,7 +5257,7 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
         let mine = |id: &str| store.join(format!(".linux-image-x_base-abc.deb.{id}.tmp"));
         let stale = mine("stale");
         let fresh = mine("fresh");
-        let foreign = store.join(".other.deb.stale.tmp");
+        let foreign = store.join(".unrelated.deb.stale.tmp");
         for f in [&stale, &fresh, &foreign] {
             std::fs::write(f, b"partial").unwrap();
         }
