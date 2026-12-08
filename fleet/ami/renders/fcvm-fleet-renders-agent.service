@@ -17,6 +17,9 @@ Requires=cve-2026-98432-mitigation.service fcvm-fleet-hugepages.service fcvm-fle
 After=cve-2026-98432-mitigation.service fcvm-fleet-hugepages.service fcvm-fleet-store.service user@1000.service network-online.target
 Wants=network-online.target user@1000.service
 ConditionPathExists=/etc/fcvm-fleet/agent.env
+# The pool unit, skipped by its own condition, still satisfies Requires=, so a damaged
+# image would start an agent with no pool: this assert fails the agent instead.
+AssertPathExists=/etc/fcvm-fleet/renders.conf
 
 [Service]
 User=ubuntu
@@ -34,4 +37,6 @@ RestartSec=5
 TimeoutStopSec=60
 
 [Install]
-WantedBy=multi-user.target
+# Wanted by the store, not multi-user.target, so multi-user.target and cloud-final do not wait
+# for the store's restore (host/fcvm-fleet-agent.service).
+WantedBy=fcvm-fleet-store.service

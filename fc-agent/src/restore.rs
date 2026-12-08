@@ -384,10 +384,9 @@ pub(crate) fn nfs_remounts(shares: &[crate::types::NfsMount]) -> Vec<crate::type
 /// The exec rebind is REQUESTED first (it only touches vsock state, never the
 /// external link the TCP boundary is manipulating) and AWAITED after the
 /// network phases, so the rebind proceeds concurrently with the boundary work
-/// instead of serializing behind it. Chrony re-convergence and the journald
-/// restart have no bearing on the readiness contract, so both run in the
-/// background, off the host's ACK path, the fresh chronyd only after the
-/// publication (`FreshChronyd`).
+/// instead of serializing behind it. Chrony re-convergence has no bearing on the
+/// readiness contract, so it runs in the background, off the host's ACK path, the
+/// fresh chronyd only after the publication (`FreshChronyd`).
 ///
 /// FUSE volumes are NOT remounted here. The reconnectable multiplexer
 /// detects the dead vsock and auto-reconnects to the clone's VolumeServer.
@@ -653,18 +652,11 @@ pub async fn handle_clone_restore(
     let fresh_chronyd = FreshChronyd::after_the_clock_step(chronyd_retired, restore_epoch);
     phases.clock_ms = elapsed_ms(clock_started);
 
-    // Restart journald in the background without ever holding the ACK. The
-    // journal file was mid-write when the snapshot was taken, so the restored
-    // journald finds a corrupted file and gets stuck; systemd's watchdog would
-    // kill it after 3 min. Nothing in the readiness contract reads journald
-    // (container output travels over vsock), so a synchronous restart, which is
-    // a full systemd job, would only add latency. After the clock step so the
-    // fresh journal opens with correct timestamps, and registered so the
-    // shutdown path can settle it rather than race it. Not held back for the
-    // hook as the fresh chronyd is: the agent's own stderr and the guest's
-    // /dev/log go to journald, and what the hook phase writes there must not
-    // wait on a journald that is stuck.
-    spawn_restore_side_job(restart_journald());
+    // journald is left as the snapshot holds it. Its journal is not corrupted by a
+    // snapshot taken while it writes: a clone's journal passes `journalctl --verify`
+    // with journald paused, and its journald keeps taking lines past its watchdog
+    // interval (#2210, tests/test_restore_journald.rs). A restart here rotated the
+    // journal on every restore and took the guest's CPU in its first second.
 
     // Remount NFS shares: their kernel TCP connections to the host's NFS
     // server died with the snapshot transport reset, and a hard NFS mount
@@ -970,8 +962,8 @@ impl Drop for FreshChronyd {
 
 /// Background jobs a restore started that must not outlive the VM.
 ///
-/// These run off the readiness path (nothing in the readiness contract reads
-/// journald or waits for chrony to converge), but each drives a system
+/// These run off the readiness path (nothing in the readiness contract waits
+/// for chrony to converge), but each drives a system
 /// service, and one still running when the VM is torn down races the
 /// shutdown itself: the guest asks systemd to power off while systemd is
 /// mid-restart of one of its own units. Keeping the handles lets the
@@ -985,7 +977,7 @@ fn spawn_restore_side_job(job: impl std::future::Future<Output = ()> + Send + 's
     PENDING_RESTORE_JOBS.lock().unwrap().push(tokio::spawn(job));
 }
 
-/// Wait, bounded, for a background journald restart to finish.
+/// Wait, bounded, for a restore's background jobs to finish.
 ///
 /// Called on the shutdown path so a systemd job this process started cannot
 /// still be running while the guest powers the VM off. The bound is not a
@@ -1021,43 +1013,6 @@ async fn settle_pending_jobs(
                 );
                 return;
             }
-        }
-    }
-}
-
-/// Restart systemd-journald after snapshot restore.
-///
-/// The journal file is corrupted because journald was mid-write when the snapshot
-/// was taken. On restart, journald renames the corrupt file and creates a fresh one.
-///
-/// This runs in the background (measured at 32-51ms on an idle guest, more on a
-/// freshly restored one where the unit's pages fault back in) and the shutdown
-/// path settles it, so it can neither hold the ACK nor race the VM going away.
-///
-/// A snapshot taken immediately after the ACK can still capture the unit
-/// mid-restart. That is deliberate rather than unhandled: the guest's snapshot
-/// boundary runs as a separate one-shot process, so there is no task for it to
-/// join, and the condition is self-correcting because every restore of the
-/// resulting image restarts journald again. Trading a cross-process handshake
-/// for a mid-write journal that the next restore repairs anyway is not worth
-/// the coupling.
-async fn restart_journald() {
-    match tokio::process::Command::new("systemctl")
-        .args(["restart", "systemd-journald"])
-        .output()
-        .await
-    {
-        Ok(output) if output.status.success() => {
-            eprintln!("[fc-agent] journald restarted after restore");
-        }
-        Ok(output) => {
-            eprintln!(
-                "[fc-agent] WARNING: journald restart failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        Err(e) => {
-            eprintln!("[fc-agent] WARNING: failed to restart journald: {}", e);
         }
     }
 }
@@ -1789,14 +1744,13 @@ mod tests {
     /// The fresh chronyd starts once the hook has run and ingress is open, not at
     /// the clock step it is due from: on a 1 vCPU guest it took the vCPU from the
     /// hook's `crun`. Nothing between the publication and its start can leave the
-    /// function, so a failed hook starts it too. The journald restart stays where
-    /// it was, right after the clock step: until it has run, what the agent and
-    /// the guest log goes to a journald that is stuck on its journal file.
+    /// function, so a failed hook starts it too. The restore leaves journald alone
+    /// (#2210): its journal verifies in a clone and it keeps taking lines.
     ///
     /// RED BEFORE THE FIX: the chronyd was spawned right after the clock step,
     /// ahead of the NFS remount, the proxy waits and the hook.
     #[test]
-    fn the_fresh_chronyd_starts_after_the_hook_and_journald_restarts_before_it() {
+    fn the_fresh_chronyd_starts_after_the_hook_and_journald_is_not_restarted() {
         let body = handle_clone_restore_source();
         let at = |needle: &str| {
             body.find(needle)
@@ -1804,8 +1758,6 @@ mod tests {
         };
         let clock = at("crate::bootplan::sync_clock_from_host()");
         let due = at("FreshChronyd::after_the_clock_step(");
-        let journald = at("spawn_restore_side_job(restart_journald());");
-        let nfs = at("mount_nfs_shares(");
         let publish = at(".publish(restore_hook,");
         let start = at("fresh_chronyd.start();");
         assert!(
@@ -1813,9 +1765,8 @@ mod tests {
             "clock={clock} due={due} publish={publish} start={start}"
         );
         assert!(
-            clock < journald && journald < nfs,
-            "the journald restart is not right after the clock step: clock={clock} \
-             journald={journald} nfs={nfs}"
+            !body.contains("restart_journald(") && !body.contains("systemd-journald"),
+            "the restore restarts journald, which rotates the clone's journal (#2210)"
         );
         assert!(
             !body.contains("restart_chronyd_after_restore("),

@@ -346,23 +346,10 @@ pub fn clamp_color(c: [f64; 3]) -> [f64; 3] {
     }
 }
 
-/// Normalise viewer text: collapse whitespace, trim; refuse control characters, empty text
-/// and text longer than [`MAX_WORD_CHARS`].
+/// A viewer's word as it is kept: trimmed, each run of whitespace one space, 1 to
+/// [`MAX_WORD_CHARS`] characters, under the rule of [`crate::text`].
 pub fn normalise_word(text: &str) -> Result<String, String> {
-    if text.chars().any(|c| c.is_control()) {
-        return Err("text holds control characters".into());
-    }
-    let t = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let n = t.chars().count();
-    if n == 0 {
-        return Err("text is empty".into());
-    }
-    if n > MAX_WORD_CHARS {
-        return Err(format!(
-            "text is {n} characters; the limit is {MAX_WORD_CHARS}"
-        ));
-    }
-    Ok(t)
+    crate::text::normalise(text, MAX_WORD_CHARS)
 }
 
 impl Intent {

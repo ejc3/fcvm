@@ -121,8 +121,9 @@ is seen on the first restore of an image taken from a restored VM.
 4c327e57) **and in the Firecracker fork before #2172, and in upstream Firecracker at
 2a8d0138cdf9 (main, 2026-11-25).** Read; the Firecracker side observed through KVM's debugfs
 (8750b5219068's message: `GICR_ISENABLER0` 0x080000ff saved, 0x0800ffff restored). #2172. The
-fork's chain fixed it in 9e4961dad6ab, so `main`'s default pin df341d66cfef has the fix, and
-its nested pin 8750b5219068 has the same fix as a commit of its own; `fork-before-630` keeps
+fork's chain fixed it in 9e4961dad6ab, so `main`'s default pin 091b3d9c811b (df341d66cfef
+before it) has the fix; its nested arm64 pin 0f9feb269154 and its GPU arm64 pin dcc039b57484
+have the same fix as a commit of their own (8750b5219068, 51247b891); `fork-before-630` keeps
 the break.
 
 - Both VMMs save `ICENABLER`, `ISENABLER`, `ICACTIVER`, `ISACTIVER` by reading them (a read of
@@ -161,7 +162,8 @@ raise an event itself).
 Unreachable under fcvm:
 
 - Every device interrupt of the fork's device tree is `IRQ_TYPE_EDGE_RISING`
-  (src/vmm/src/arch/aarch64/fdt.rs at 2a33289b, lines 297, 309, 414-416, 435-437).
+  (src/vmm/src/arch/aarch64/fdt.rs at 091b3d9c811b, lines 306, 318, 423-425, 444-446,
+  490-492; the last is the PL061 GPIO, which 2a33289b did not have).
 - Cloud Hypervisor's one `IRQ_TYPE_LEVEL_HI` SPI is the PL031 RTC (arch/src/aarch64/fdt.rs:
   804-815), which raises no interrupt (a354afd77 vmm/src/device_manager.rs:2109; upstream
   devices/src/legacy/rtc_pl031.rs:9-10).
@@ -170,10 +172,11 @@ Unreachable under fcvm:
 
 ## 4. A pause in place moves the guest's clock
 
-Cloud Hypervisor and the default fork never issue `KVM_ARM_SET_COUNTER_OFFSET`, and KVM's
-offsets do not move while a vCPU is out of `KVM_RUN`, so the guest's counter runs through the
-pause. A source resumed in place reads a counter ahead by the whole pause, and every timer that
-came due fires at once (`dump`, R4 clockOff@4: pause, save, host time passes, resume). #2173.
+Cloud Hypervisor and the default and GPU arm64 forks never issue `KVM_ARM_SET_COUNTER_OFFSET`,
+and KVM's offsets do not move while a vCPU is out of `KVM_RUN`, so the guest's counter runs
+through the pause. A source resumed in place reads a counter ahead by the whole pause, and
+every timer that came due fires at once (`dump`, R4 clockOff@4: pause, save, host time passes,
+resume). #2173.
 
 What fcvm's users see today:
 
@@ -182,8 +185,8 @@ What fcvm's users see today:
 | Cloud Hypervisor (pinned and fix branch) | clock ahead by the pause | ahead by the gaps of 6 |
 | Cloud Hypervisor upstream, `preserve` | clock ahead by the pause | as the pause left it |
 | Cloud Hypervisor upstream, `advance` | clock ahead by the pause | ahead by the host time since the pause |
-| default fork (2a33289b55b7) | clock ahead by the pause | ahead by the gaps of 6 |
-| nested fork (dbea5779fb37) | clock as the pause left it | ahead by the gaps of 6 |
+| default fork (091b3d9c811b; also the GPU arm64 pin dcc039b57484) | clock ahead by the pause | ahead by the gaps of 6 |
+| nested fork (0f9feb269154, dbea5779fb37's counter code) | clock as the pause left it | ahead by the gaps of 6 |
 
 For an ordinary guest this is what every KVM pause does, and Linux tolerates it: the timers
 fire once and `CLOCK_MONOTONIC` includes the pause. For a guest hypervisor it was #630: the fix
@@ -276,7 +279,7 @@ variable: an overrun of four bytes on every read.
 
 ## 8. The fork does not save a guest hypervisor's `ICH_*_EL2` registers
 
-**Every pin of the fork `main` has (df341d66cfef, 8750b5219068).** Read, not observed. #2179.
+**Every arm64 pin of the fork `main` has (091b3d9c811b, 0f9feb269154, dcc039b57484; df341d66cfef, 8750b5219068 and 51247b891 at da5f2bb22); only the nested pin starts a guest at EL2, so only it reaches this.** Read, not observed. #2179.
 Closed in the chain at 96d35ac08e49 (`fork-chain`, section 10). Found by the faithfulness review of this model;
 `lostNestedMask` is the part of it the model has.
 
@@ -318,8 +321,9 @@ R5 asks that these take nothing from the source. None does; the search reports t
 kind as `-- sourceKicked`.
 
 - **Firecracker's save publishes a vsock `TRANSPORT_RESET` event on the source and raises its
-  interrupt** (`prepare_save`, src/vmm/src/devices/virtio/vsock/device.rs:467-475 and 255-290
-  at 2a33289b; every pin), before KVM's state is read. An event of the device with its
+  interrupt** (`prepare_save` and `send_transport_reset_event`,
+  src/vmm/src/devices/virtio/vsock/device.rs:479-487 and 258-291 at 091b3d9c811b, 466-474 and
+  263-296 at 0f9feb269154; every pin), before KVM's state is read. An event of the device with its
   interrupt, so nothing of R1 to R6 breaks (`firecracker_save_raises_device`). What it does to
   the source is at the device: its vsock connections are reset by every snapshot. Known
   (#799), by Firecracker's design, and fcvm reconnects.
@@ -327,15 +331,15 @@ kind as `-- sourceKicked`.
   has anything new (a354afd77 virtio-devices/src/device.rs:404-431; upstream device.rs:483-485),
   "to avoid a livelock". An interrupt with nothing behind it on every resume, in place or of a
   clone (`cloudHypervisor_kicks`). A virtio driver's handler finds nothing and returns.
-- **The fork at ba79650e and on the nested pin raises the vsock event queue's interrupt at
-  every resume** (vsock/device.rs:408-424), also on a pause and resume with no save. Read only,
-  and at the device, outside this model: the same lines set `pending_event_ack`, which gates
-  the device's receive path on an acknowledgement the guest sends only after a reset event. On
-  a pause and resume with no save there is no such event, and the default pin's own comment
-  (device.rs:411-432 at 2a33289b) says what follows: host-initiated connections hang. The
-  default pin signals and arms only when an event was published (a34d51c9, which the nested
-  pin's branch does not carry). On the nested pin a pause whose save does not happen (a
-  snapshot that fails after the pause) is the case. #2180.
+- **The fork at ba79650e and the nested pin up to 790258178c97 raise the vsock event queue's
+  interrupt at every resume** (vsock/device.rs:408-424), also on a pause and resume with no
+  save. Read only, and at the device, outside this model: the same lines set
+  `pending_event_ack`, which gates the device's receive path on an acknowledgement the guest
+  sends only after a reset event. On a pause and resume with no save there is no such event,
+  and host-initiated connections hang (#2180). The default pin, and the nested pin from
+  0f9feb269154 on, carry a34d51c9: the save arms the gate, the snapshot keeps it, and a resume
+  signals the event queue only while it is armed. `Today.forkNested` models 8750b5219068 and
+  keeps its `.kick`.
 - **The nested pin's resume issues `KVM_ARM_SET_COUNTER_OFFSET`** (the freeze, 4).
 - Nothing else on either VMM's pause, save or resume writes to KVM: the vGIC and vCPU saves
   are reads, and `KVM_DEV_ARM_VGIC_SAVE_PENDING_TABLES` and the ITS table save write guest

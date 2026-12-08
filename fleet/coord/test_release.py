@@ -2308,7 +2308,7 @@ class ResolveRetransmitTests(unittest.TestCase):
         tile = dict(frame_url="wss://a.fcvm.dev/frames", frame_url_v4="wss://b.fcvm.dev:20200/frames")
         out = io.StringIO()
         with patch.object(smoke, "PUBLIC_RESOLVERS", (resolver,)), patch.object(smoke, "RESOLVE_WITHIN", 0.6), \
-                contextlib.redirect_stdout(out):
+                patch.object(smoke, "attribute_lookup", lambda host, qtype: None), contextlib.redirect_stdout(out):
             with self.assertRaises(TimeoutError):
                 smoke.prove_resolves(tile)
         self.assertEqual(json.loads(out.getvalue())["record"], "frame_url")
@@ -2323,13 +2323,168 @@ class ResolveRetransmitTests(unittest.TestCase):
         tile = dict(frame_url="wss://a.fcvm.dev/frames", frame_url_v4="wss://b.fcvm.dev:20200/frames")
         out = io.StringIO()
         with patch.object(smoke, "PUBLIC_RESOLVERS", (resolver,)), patch.object(smoke, "RESOLVE_WITHIN", 0.6), \
+                patch.object(smoke, "attribute_lookup", lambda host, qtype: [12]), \
                 contextlib.redirect_stdout(out), self.assertRaises(TimeoutError) as caught:
             smoke.prove_resolves(tile)
         self.assertIsNotNone(smoke.describe(caught.exception), "the failure line would print no error text")
         lines = [json.loads(line) for line in out.getvalue().splitlines()]
         self.assertEqual(lines, [{"resolve": "no answer", "record": "frame_url", "type": "AAAA",
-                                  "resolver": resolver, "sends": len(received), "within_s": 0.6}])
+                                  "resolver": resolver, "sends": len(received), "within_s": 0.6,
+                                  "nameserversMs": [12]}])
         self.assertNotIn("fcvm.dev", out.getvalue() + str(caught.exception))
+
+
+class ResolveFlowTests(unittest.TestCase):
+    """A viewer path that stops passing one UDP flow (ejc3/fcvm#2377): each retransmit goes
+    from a socket of its own, so the lookup does not die with the flow."""
+
+    def test_a_silent_flow_does_not_fail_the_lookup(self):
+        # A resolver on loopback that never answers the first source port it hears from and
+        # answers any other: what the GitHub-hosted runners showed, a flow whose datagrams
+        # were all lost while a new flow to the same resolver was answered.
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.settimeout(0.2)
+        ports, stop = [], threading.Event()
+
+        def loop():
+            while not stop.is_set():
+                try:
+                    query, peer = sock.recvfrom(4096)
+                except socket.timeout:
+                    continue
+                ports.append(peer[1])
+                if peer[1] == ports[0]:
+                    continue
+                question = query[12:len(query) - 11]
+                reply = query[:2] + b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00" + question
+                reply += b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4) + bytes([192, 0, 2, 9])
+                sock.sendto(reply, peer)
+
+        thread = threading.Thread(target=loop)
+        thread.start()
+        self.addCleanup(lambda: (stop.set(), thread.join(), sock.close()))
+        found, sends = smoke.resolve("127.0.0.1:%d" % sock.getsockname()[1], "tile.example", 1, 2.0)
+        self.assertEqual([str(a) for a in found], ["192.0.2.9"])
+        self.assertGreaterEqual(sends, 2)
+        self.assertEqual(len(set(ports)), len(ports), "each send leaves from a port of its own")
+
+    def test_a_descriptor_past_1023_still_waits(self):
+        # select() refuses a descriptor numbered 1024 or more; the probes run one lookup per
+        # tile in threads that each also hold a TLS socket.
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        want = 1100 if hard == resource.RLIM_INFINITY else min(hard, 1100)
+        self.assertGreaterEqual(want, 1100, "this test needs 1100 descriptors")
+        if soft < want:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+            self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+        held = []
+        self.addCleanup(lambda: [os.close(fd) for fd in held])
+        while not held or held[-1] < 1030:
+            held.append(os.open(os.devnull, os.O_RDONLY))
+        resolver, _ = ResolveRetransmitTests.serve(self, drop=0)
+        found, _ = smoke.resolve(resolver, "tile.example", 1, 2.0)
+        self.assertEqual([str(a) for a in found], ["192.0.2.7"])
+
+    def test_a_send_that_fails_raises_its_error_at_once(self):
+        real = socket.socket
+
+        class Unreachable(real):
+            def send(self, data):
+                raise OSError(errno.ENETUNREACH, "Network is unreachable")
+
+        start = time.monotonic()
+        with patch.object(smoke.socket, "socket", Unreachable), self.assertRaises(OSError) as caught:
+            smoke.resolve("127.0.0.1:53", "tile.example", 1, 2.0)
+        self.assertEqual(caught.exception.errno, errno.ENETUNREACH)
+        self.assertLess(time.monotonic() - start, 1.0)
+
+
+class NameserverAttributionTests(unittest.TestCase):
+    """A public resolver's timeout says how fast the zone's own nameservers answer the viewer."""
+
+    def serve(self, answer):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.settimeout(0.2)
+        stop = threading.Event()
+
+        def loop():
+            while not stop.is_set():
+                try:
+                    query, peer = sock.recvfrom(4096)
+                except socket.timeout:
+                    continue
+                reply = answer(query)
+                if reply is not None:
+                    sock.sendto(reply, peer)
+
+        thread = threading.Thread(target=loop)
+        thread.start()
+        self.addCleanup(lambda: (stop.set(), thread.join(), sock.close()))
+        return sock.getsockname()[1]
+
+    @staticmethod
+    def reply(query, records):
+        question = query[12:len(query) - 11]
+        out = query[:2] + struct.pack(">HHHHH", 0x8580, 1, len(records), 0, 0) + question
+        for kind, rdata in records:
+            out += b"\xc0\x0c" + struct.pack(">HHIH", kind, 1, 60, len(rdata)) + rdata
+        return out
+
+    def test_the_timeout_line_carries_the_nameservers_answers_and_no_name(self):
+        # One loopback server plays the public resolver (silent for the tile, answering the
+        # zone's NS and the nameserver's A) and the zone's nameserver (answering the tile).
+        def answer(query):
+            name, i = smoke.read_name(query, 12)
+            kind = struct.unpack(">H", query[i:i + 2])[0]
+            if name == "tiles.example.test" and kind == 2:
+                # Slower than the patched RESOLVE_WITHIN: the attribution has a bound of its own.
+                time.sleep(0.7)
+                target = b"\x03ns1\xc0\x0c"
+                return self.reply(query, [(2, target)])
+            if name == "ns1.tiles.example.test" and kind == 1:
+                return self.reply(query, [(1, bytes([127, 0, 0, 1]))])
+            if name.startswith("slot-1") and query[2] & 0x01 == 0:
+                rdata = bytes([192, 0, 2, 3]) if kind == 1 else socket.inet_pton(socket.AF_INET6, "2001:db8::3")
+                return self.reply(query, [(kind, rdata)])
+            return None
+        port = self.serve(answer)
+        tile = {"frame_url": "wss://slot-1-abcdefgh.tiles.example.test/frames",
+                "frame_url_v4": "wss://slot-1-abcdefgh-v4.tiles.example.test/frames"}
+        out = io.StringIO()
+        with patch.object(smoke, "DNS_PORT", port), patch.object(smoke, "PUBLIC_RESOLVERS", ("127.0.0.1",)), \
+                patch.object(smoke, "RESOLVE_WITHIN", 0.6), patch.object(smoke, "frame_host",
+                                                                         lambda url: url[6:].split("/")[0]), \
+                contextlib.redirect_stdout(out), self.assertRaises(TimeoutError):
+            smoke.prove_resolves(tile)
+        line = json.loads(out.getvalue())
+        self.assertEqual(line["resolver"], "127.0.0.1")
+        self.assertEqual(len(line["nameserversMs"]), 1)
+        self.assertIsInstance(line["nameserversMs"][0], int)
+        self.assertNotIn("example.test", out.getvalue())
+
+    def test_a_short_reply_to_the_ns_query_leaves_the_timeout_line(self):
+        # A reply of 6 bytes with the query's id: struct.unpack on it used to escape the
+        # attribution and replace the fixed-text timeout with an exception of its own.
+        port = self.serve(lambda query: query[:6] if query[-15:-13] == b"\x00\x02" else None)
+        tile = {"frame_url": "wss://slot-1-abcdefgh.tiles.example.test/frames",
+                "frame_url_v4": "wss://slot-1-abcdefgh-v4.tiles.example.test/frames"}
+        out = io.StringIO()
+        with patch.object(smoke, "DNS_PORT", port), patch.object(smoke, "PUBLIC_RESOLVERS", ("127.0.0.1",)), \
+                patch.object(smoke, "RESOLVE_WITHIN", 0.6), patch.object(smoke, "frame_host",
+                                                                         lambda url: url[6:].split("/")[0]), \
+                contextlib.redirect_stdout(out), self.assertRaises(TimeoutError) as caught:
+            smoke.prove_resolves(tile)
+        self.assertIsNotNone(smoke.describe(caught.exception))
+        self.assertIsNone(json.loads(out.getvalue())["nameserversMs"])
+
+    def test_a_compressed_name_is_read_and_a_pointer_loop_is_refused(self):
+        m = b"\x00" * 12 + b"\x05tiles\x07example\x00" + b"\x03ns1\xc0\x0c"
+        self.assertEqual(smoke.read_name(m, 27), ("ns1.tiles.example", 33))
+        with self.assertRaises(ValueError):
+            smoke.read_name(b"\x00" * 12 + b"\xc0\x0c", 12)
 
 
 class SettleBoundTests(unittest.TestCase):
@@ -3520,6 +3675,31 @@ class ProdWorkflowTests(unittest.TestCase):
         patterns = re.findall(r"^      - '([^']+)'", self.text("fleet-coordinator-deploy.yml"), re.M)
         for test in tests:
             self.assertTrue(any(fnmatch.fnmatchcase(f"tests/{test}.rs", p) for p in patterns), test)
+
+
+class NoBroadcastAnswerTest(unittest.TestCase):
+    """A playback request that brings no broadcast URL names what /live answered (#1988: a prod
+    promotion failed on "no broadcast to play" with nothing to say why)."""
+
+    def test_each_answer_is_told_apart(self):
+        self.assertEqual(smoke.no_broadcast_answer(None, ["a fresh playback token at most every 2 s"]), "error")
+        self.assertEqual(smoke.no_broadcast_answer({"type": "admission", "broadcast": None}, ["x"]), "error")
+        self.assertEqual(smoke.no_broadcast_answer(None, []), "silent")
+        self.assertEqual(smoke.no_broadcast_answer({"type": "admission", "broadcast": None}, []), "no token")
+        self.assertEqual(smoke.no_broadcast_answer({"type": "admission"}, []), "no token")
+        self.assertEqual(smoke.no_broadcast_answer({"type": "admission", "broadcast": {"value": ""}}, []), "empty")
+
+    def test_each_answer_has_its_own_printed_message_and_errors_are_recorded(self):
+        source = (HERE / "stage-smoke.py").read_text()
+        step = source.split('step("broadcast: a fresh playback token")', 1)[1].split("prove_broadcast(", 1)[0]
+        self.assertIn("why = no_broadcast_answer(answered, errors[errors_before:])", step)
+        messages = [m for m in smoke.own_messages() if m.startswith("no broadcast to play: ")]
+        self.assertEqual(len(messages), 4)
+        for m in messages:
+            self.assertIn(f'raise AssertionError("{m}")', step)
+            self.assertEqual(smoke.describe(AssertionError(m)), m)
+        take = source.split("        def take(message):", 1)[1].split("        def reopen(", 1)[0]
+        self.assertIn('elif message.get("type") == "error":\n                errors.append(message.get("reason"))', take)
 
 
 if __name__ == "__main__":

@@ -57,9 +57,11 @@ async fn test_vsock_integrity_nested() -> Result<()> {
 
     println!("3. Starting L1 VM with localhost/vsock-integrity...");
 
-    // Home dir for config mount (so L1 can find rootfs-config.toml)
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
-    let config_mount = format!("{0}/.config/fcvm:/root/.config/fcvm:ro", home);
+    // The active config directory (so L1 can find rootfs-config.toml)
+    let config_mount = format!(
+        "{}:/root/.config/fcvm:ro",
+        common::active_fcvm_config_dir().display()
+    );
 
     // Start L1 - the container's entrypoint (run-test.sh) handles everything
     let (mut child, fcvm_pid, log_path) = common::spawn_fcvm_with_env_and_log_path(

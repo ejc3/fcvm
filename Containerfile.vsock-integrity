@@ -17,10 +17,12 @@ FROM docker.io/library/rust:1.83-slim AS builder
 
 # Install the native musl target for static linking (L2 runs alpine).
 # Derived from the build arch — a hardcoded aarch64 target broke the
-# x86_64 CI runners the moment the test was re-enabled.
+# x86_64 CI runners the moment the test was re-enabled. image-apt-get refreshes the
+# index and tries again when a fetch fails (#2189).
+COPY scripts/image-apt-get.sh /usr/local/bin/image-apt-get
 RUN MUSL_TARGET="$(uname -m)-unknown-linux-musl" && \
     rustup target add "$MUSL_TARGET" && \
-    apt-get update && apt-get install -y musl-tools && rm -rf /var/lib/apt/lists/*
+    image-apt-get install -y musl-tools && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
 COPY tests/vsock-integrity/ .

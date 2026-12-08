@@ -172,14 +172,28 @@ tcp-reset` in both chains and both families (`TCP_NEW_FLOW_REJECT`).
    TCP that packet is a SYN without ACK, with one exception the rule passes:
    the ACK that completes a handshake the listener answered with a SYN cookie
    (#2123). The restore covers it, below.
-3. **The restored clone's UDP rule is the exception, and only on the restore
-   side** (`udp_ingress_rule_args`): UDP has no packet that begins a flow. Its
-   doc says what it promises and what it does not.
+3. **UDP has no packet that begins a flow, so the restored clone's UDP gate keeps
+   its own record instead of asking the tracker** (#2112). It is an nf_tables
+   table of its own (`fcvm_snapshot_udp`, both families, `crate::nftables`
+   `UDP_GATE_*`), added over nfnetlink on the restore side only and deleted with
+   the ingress half. A rule on the output hook adds `(peer address, peer port,
+   local port)` of each datagram the guest sends, other than on `lo`, to a set
+   (120 s, 8192 entries), and the input hook drops a UDP datagram whose peer is
+   not in it. Replies pass, and loopback passes. Any send admits its peer, a
+   restored server's own send to a client it had before the snapshot included. The rule it replaced,
+   `-m conntrack --ctdir ORIGINAL`, attached the tracker for the whole restore
+   and left entries. The doc of `IptablesGate::install_udp_gate` says what the
+   gate promises and what it does not: a reply to a datagram the guest sent
+   before the snapshot is dropped, and a refused datagram is dropped without an
+   ICMP unreachable (the guest kernel has no nf_tables reject expression).
 
 **Enforcement:** `a_syn_is_refused_whatever_the_tracker_holds_for_its_tuple`,
-`a_segment_of_an_open_connection_passes_untracked` and
-`no_rule_the_snapshot_side_installs_uses_connection_tracking` run a packet model
+`a_segment_of_an_open_connection_passes_untracked` run a packet model
 over the chains `gate_chain_rules` builds.
+`no_rule_the_snapshot_side_or_the_restore_installs_uses_connection_tracking`
+covers the chains `close()` installs and the restore's UDP gate, and
+`the_udp_gate_refuses_a_peer_the_guest_has_not_sent_to_and_passes_replies` runs
+the UDP gate's rules over a peer set.
 `a_stale_tracked_tuple_does_not_pass_a_restored_clones_closed_gate` and
 `a_snapshot_leaves_the_sources_tracked_connections_as_it_found_them`
 (`tests/test_snapshot_gate_tcp.rs`) hold both in a routed VM.
@@ -311,8 +325,8 @@ in the image:
   ask usually lands; the bound also covers systemd's 90 s stop timeout. A guest that
   refuses with exit 3 is not asked again.
 - **A source still gated then is left running and reported failed.** The host does not
-  end it: the connections it has go on working behind the gate. (A source whose agent
-  died is another matter today: see #2158 below.) The create fails with
+  end it: the connections it has go on working behind the gate, and a source whose agent
+  died is kept the same way (#2158, below). The create fails with
   `source VM <id> is LEFT WITH ITS NETWORK GATE CLOSED`. The VM's state records
   `network_gate_closed` before the first ask, so a create interrupted while it asks, in
   its first try as in any later one, leaves the record, and the try that opens the gate
@@ -326,21 +340,45 @@ in the image:
   does not hold: it can outlive its gate. On Cloud Hypervisor the plan comes over vsock,
   outside the gate, and the restarted agent used to go on to its container start while
   the prepare believed the guest frozen.
-- **The agent's death still ends the VM** (#2158). systemd kills the container with the
-  agent, the next agent's `podman start` of it fails with 125, and the VM powers off
-  about a second after its boot plan arrives, with or without a snapshot in sight. On
-  Cloud Hypervisor the plan comes at once, so the same happens when the hold on the
-  container's start ends. For a death in the middle of a boundary this section buys a
-  gate that is reopened and no source left running behind a closed gate. It does not
-  keep the source; #2158 is to change that.
+- **An agent that dies is restarted and takes its container over** (#2158). The unit has
+  `KillMode=process`, so the agent's death ends the agent alone: the container, its conmon
+  and podman's client run on, and so do the agent's one-shots and chronyd. The agent runs in
+  the unit's `agent/` cgroup (`DelegateSubgroup=agent`) and starts podman in `container/`
+  beside it (`container::CONTAINER_CGROUP`, where the freeze looks): podman with
+  `--cgroups=split` moves every process of the cgroup it starts in under `runtime/` and
+  enables controllers there, and systemd cannot start a process in such a cgroup
+  (219/CGROUP). A container user's podman (rootless, cgroupfs, no `cgroupsPath`) runs in
+  `container/` too, and crun makes the container a cgroup beside it, the unit's child named
+  by the container's id, as the root of podman's user namespace: a subordinate uid owns it.
+  podman's exec sessions run in that namespace and can enter it; the restore hook's crun
+  runs as the user outside it, so the agent hands that cgroup to the user before the hook
+  (`hand_the_container_cgroup_to_its_user`; the unit's cgroup, the common ancestor, is the
+  user's from `create_vm_user`). Without it every restore of a user's container failed
+  closed, which is why the first landing was reverted (#2313). Once podman reports the container running, the agent writes
+  `/run/fcvm/container-launch.json` (`container::LaunchRecord`: the plan, what the boot
+  mounted, how the container was launched). An agent that finds it takes the container over
+  (`agent::take_over`) and repeats nothing of the boot: no boot plan (a restored clone is
+  served none), no resolvers or IPv6 address from the boot command line (a restored
+  clone's are its restore's, #2139), no mounts, no start. It starts again what was the dead
+  agent's own: exec, the output connection, the egress proxy and the localhost forwarders.
+  It attaches to the container's output with `podman attach` and takes the exit code from
+  `podman wait`; what the container wrote while no agent was attached is lost
+  (`--log-driver=none`). One that starts in a boundary serves the resume alone until the
+  boundary is over, as the hold below holds a booting agent's start. Such an agent did not
+  run the boot, so it lacks what the boot left in the agent's memory for a restore (the
+  boot's THP mode, the host identity address, the gate template): it writes
+  `/run/fcvm/agent-took-over` before exec opens, a snapshot's prepare refuses that guest
+  before it changes anything, and the agent runs no restore watcher. A container whose
+  FUSE volumes or TTY were the dead agent's is not taken over and the VM powers off, as it
+  does for an agent that died inside a clone's restore (the restore cannot be taken up
+  again) and for a death before the record is written: the next agent repeats the boot and
+  its start fails.
 - **A create whose source's agent died in the boundary fails and discards its image.**
   The agent that starts with the boundary owed writes that into the `owed` mark
   (`note_the_agent_restarted_in_a_boundary`), the resume reports it on its stderr, and
   the host fails the create on the report once the gate is open
   (`resume_paused_source`). An agent that died between the prepare's reply and the pause
-  is in the image, dead or starting, with the container systemd killed; on Firecracker a
-  clone of that image would wait for a boot plan behind its closed gate until the host
-  ended it, and the image can be a cached startup snapshot. The host cannot tell that
+  is in the image, dead or starting, and the image can be a cached startup snapshot. The host cannot tell that
   death from one after the pause, so both fail.
 - **The hold gives up after 300 looks, one a second, that find the gate closed and
   nobody at work on the boundary, and the agent then goes on to its container start
@@ -395,7 +433,7 @@ in the image:
   either fails. The restarted agent's note is a read and a write of the mark, so it takes
   the boundary lock (`note_agent_restart_under_the_lock`) and looks at the mark again
   under it; with the default kill mode no one-shot of the dead agent is alive to hold
-  that lock, and with `KillMode=process` (#2158) one can be, for which the note waits up
+  that lock, and with the unit's `KillMode=process` (#2158) one can be, for which the note waits up
   to ten seconds. A resume that opens the gate
   and cannot remove the manifest or the mark after three tries exits 4, which the host
   reads as an open gate (`reopen_try_of`), and still does what follows an open gate (the
@@ -432,9 +470,66 @@ in the image:
   `a_prepare_its_creates_resume_overtook_changes_nothing` pins the guest's half;
   `test_lifecycle_interleave_killed_snapshot_create_resumes_its_source` and its Cloud
   Hypervisor twin SIGKILL a create held paused at `snapshot.post_save_pre_resume`.
+- **A `--disk-only` create is guarded across its freeze.** It spawns the guard before
+  `fsfreeze --freeze` and tells it `FREEZE`; a create that stops before its own unfreeze
+  has the guest's filesystems thawed by the guard over exec
+  (`thaw_guest_filesystems_command`), and nothing else is undone: a disk-only create
+  pauses no VMM and closes no gate.
+  `test_lifecycle_interleave_killed_disk_only_create_thaws_its_source` SIGKILLs one held
+  frozen at `snapshot.disk_only.frozen`.
+  The freeze exec can still be running in the guest when the guard's thaw lands, which
+  would leave the guest frozen: both scripts share a per-create lock file in guest tmpfs
+  (`/run/fcvm/freeze-lock.<token>`, the token passed as `--create-token`). The freeze writes
+  an `f` into it before it locks it and freezes nothing if it cannot, and the thaw's cancel
+  mark is a `c` appended to it, so a thaw after the freeze opened it needs no new inode or
+  block in `/run`
+  (`a_thaw_that_can_make_no_file_still_cancels_a_freeze_that_opened_its_lock`,
+  `a_lock_file_that_takes_no_byte_fails_the_thaw_and_the_freeze_freezes_nothing`, #2351). The
+  thaw writes the mark first, then unfreezes; the freeze script looks for the `c` before
+  freezing and after its last freeze, and unfreezes itself if it is there
+  (`a_thaw_that_runs_during_the_freeze_leaves_the_guest_thawed`, #2323). A freeze killed
+  inside `FIFREEZE` can still land after the thaw (its `fsfreeze` child outlives the exec's
+  kill until the ioctl returns), so the freeze holds that lock on a descriptor its children
+  inherit, and the thaw waits up to 60 s for it after writing its mark and before it
+  unfreezes (`a_freeze_killed_inside_fifreeze_is_thawed_by_the_thaw_that_ran_meanwhile`,
+  #2330). A thaw that could not write its mark exits 3; one whose wait ran out exits 4, and
+  `thaw_guest_filesystems` runs it again while the caller's bound (the guard's 180 s guest
+  bound) leaves room for a whole try, so an ioctl that returns after one wait is undone by
+  the next (`a_freeze_that_lands_after_one_thaws_wait_is_thawed_by_the_next_try`, #2351).
+  The guard reports a thaw that still failed.
+  Neither script runs `mkdir -p`: on a frozen rootfs a mkdir of `/run` blocks even though it
+  exists (`the_thaw_makes_no_directory_on_the_frozen_rootfs`, #2346).
+- **A `--gpu-warm` create is guarded across its park, detach and attach.** One guard is
+  spawned before `fc-agent --gpu-park` and lent to `create_snapshot_core`, which reports its
+  own reopen as `REOPENED` and leaves the stand-down (`DONE`) to the warm path, after its
+  recovery; two guards on the one per-VM lock would have nothing to order them. The create
+  tells the guard the park (`GPU_PARKED`), each detach before the call
+  (`GPU_DETACHING | i`, sent first because the VMM carries a request out whether or not its
+  client is alive; a detach that fails is reported attached), each attach and the unpark.
+  A create that stops without `DONE` has the guard resume and reopen as above, then attach
+  each device still marked detached (indexes into the VM state's `gpus`,
+  `DevicePassthrough::for_gpus`) and unpark only if every attach succeeded
+  (`gpu::recover_gpus`, which `warm_gpu_snapshot` runs too). The create sends `GPU_PARKING`
+  before the park exec. The exec's process group is SIGKILLed with the create
+  (`kill_on_disconnect`), so the park runs no undo of its own and has written no record
+  (`Parked` is written last); it therefore journals each step it is about to take to
+  `/run/fcvm-gpu/parking.json` and holds `/run/fcvm-gpu/park.lock`. `--gpu-unpark` waits for
+  that lock, then unparks from the record if there is one, else undoes the journal, else
+  refuses as before. A journal names steps the park meant to take, so the undo first waits
+  for a release hook the killed park started (found by its command line; one still running
+  at the hook's timeout fails the unpark with nothing undone), then skips each
+  step the guest shows was not taken (a process not locked or not checkpointed), stops a
+  nvidia-persistenced the park may have signalled before the undo starts it again, and an
+  undo that fails keeps the journal for the next unpark (#2330). Park and unpark carry the
+  create's token (`--gpu-park <token>`, `--gpu-unpark <token>`): an unpark that finds
+  nothing parked writes `/run/fcvm-gpu/park-cancel.<token>`, and a park that finds its
+  token's mark refuses, so a park exec that lands after the guard's recovery parks nothing.
+  A park that fails is followed by an unpark in `warm_gpu_snapshot`. A create killed with `--stop` is not guarded, by design: its source
+  stays paused. The guard's order is tested over a
+  fake VMM and guest (`a_killed_warm_create_has_its_gpus_attached_and_unparked_after_the_resume`);
+  a SIGKILL of a real warm create needs a GPU host and has not been run.
 - Not covered: a stray one-shot on a clone before its restore is dispatched, which only the
-  host can refuse (#2138's host half), and `--disk-only` and `--gpu-warm` creates killed
-  in their own steps (#1939).
+  host can refuse (#2138's host half).
 
 `a_sources_gate_is_reopened_after_its_agent_dies_between_the_prepare_and_the_resume` and
 `a_restoring_clone_refuses_a_prepare_and_stays_frozen_past_the_watchdogs_deadline`
@@ -491,7 +586,7 @@ already runs with the address in its environment, which a restore cannot change,
 (`two_host_identities_share_the_pre_start_snapshot_and_not_the_startup_one`).
 `the_host_identity_is_replaced_before_egress_opens_and_before_the_hook` pins the order.
 
-A restored clone's published UDP ports are closed by the host. The guest adds its UDP rule only
+A restored clone's published UDP ports are closed by the host. The guest adds its UDP gate only
 once it runs, while pasta `-u` and the bridged UDP DNAT rules are live before the resume, and a
 client sending from before the resume had 13 and 18 datagrams delivered before the restore hook
 ran. From before the clone's TAP can carry a frame until the guest acknowledges its restore
@@ -524,15 +619,15 @@ for its length, because a normal grace period behind the arm64 guest's 100 Hz
 tick was the largest step of a restore: `tcp_barrier_ms` median 30 to 41, 37 to
 46 and 57 to 66 ms at 2, 4 and 8 vCPUs on m8g.metal-24xl, and 0.1 to 0.2 ms
 expedited.
-A restored clone also verifies its gate and adds its UDP rule over that socket,
-not with iptables. At boot fc-agent learns what iptables-nft writes for the gate
-(`GateTemplate`): in a network namespace of its own it runs the same
-iptables-restore input `close()` uses, reads the rules back, and keeps them only
-if a UDP rule inserted over nfnetlink then reads back in `iptables -S` exactly as
-iptables writes it. With the template, verification (`tcp_verify_ms`) went from
-5.6 to 7.6 ms to 0.3 to 0.8 ms and the UDP rule from 1.8 to 4.0 ms to 0.2 to
-0.5 ms at 2, 4 and 8 vCPUs on m8g.metal-24xl; without one, both use iptables as
-before (`tcp_gate_netlink` in the ACK says which).
+A restored clone also verifies its gate over that socket, not with iptables. At
+boot fc-agent learns what iptables-nft writes for the gate (`GateTemplate`): in a
+network namespace of its own it runs the same iptables-restore input `close()`
+uses and reads the rules back. With the template, verification (`tcp_verify_ms`)
+went from 5.6 to 7.6 ms to 0.3 to 0.8 ms at 2, 4 and 8 vCPUs on m8g.metal-24xl;
+without one it uses iptables as before (`tcp_gate_netlink` in the ACK says
+which). The UDP gate (above) is added over the same socket with no template and
+no process: one commit for both families, in `udp_ipv4_ms` (the iptables UDP
+rule it replaced took 0.2 to 0.5 ms with the template and 1.8 to 4.0 ms without).
 `the_gate_socket_is_kept_and_never_released`,
 `frames_are_sent_through_the_socket_that_is_never_released`,
 `a_verified_restore_gates_udp_without_starting_a_process`,
@@ -1397,7 +1492,7 @@ sudo sysctl -w vm.unprivileged_userfaultfd=1
 #    check-disk moves it there), recreate the target first: mkdir -p /mnt/fcvm-btrfs/cargo
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 
-# 6. Sources on the DURABLE disk. Cargo.lock pins the FUSE forks; sibling
+# 6. Sources on the DURABLE disk. Cargo.toml pins the FUSE forks by commit; sibling
 #    checkouts are for local dependency development and container mounts.
 mkdir -p ~/src && cd ~/src
 git clone https://github.com/ejc3/fcvm.git
@@ -2895,7 +2990,7 @@ rate (#2077, #2126, #2178, #2202). `src/sweep.rs` is the one mechanism they shar
 
 **Symlinks for sudo access**: The Containerfile creates symlinks in `/usr/local/bin/` so that `sudo cargo` works (sudo uses secure_path which includes `/usr/local/bin`). This matches how the host is configured.
 
-Cargo.lock pins the Git revision of `fuse-backend-rs` for normal builds and CI.
+Cargo.toml pins `fuse-backend-rs` and `fuser` to a Git commit (`rev`) for normal builds and CI.
 Host builds do not need a sibling checkout. Container recipes retain the
 `FUSE_BACKEND_RS` and `FUSER` source mounts, so those directories must exist;
 an explicit backend override replaces that mount's source directory.
@@ -3431,7 +3526,15 @@ fcvm runs two microVM backends behind a pluggable `Hypervisor` trait (`src/hyper
   btrfs, or btrfs behind a FUSE map in a nested guest) `disk/` is an ordinary directory and the clone reflinks the
   disk as before, and so does an unprivileged clone of a snapshot another user made (a snapshot keeps every inode's
   owner, so it would get a disk it cannot write or remove). Every other clone takes the subvolume snapshot, a small
-  disk included, and falls back to a reflink only when the snapshot is refused. On fcvm's host kernel (7.3.3-fcvm, one local NVMe device, a standalone microbenchmark of 2000
+  disk included, and falls back to a reflink only when the snapshot is refused, with one exception: while a snapshot
+  create runs on the store, a clone of disks of at most `REFLINK_MAX_EXTENTS` extents reflinks, holding one of the
+  store's 8 reflink slots (`src/storage/creates_in_flight.rs`, #2301), into a plain directory, since creating an empty
+  subvolume waits on the same commit (#2338). The snapshot ends in a transaction commit, and
+  that commit waits out what the create has dirtied: in `potatobench burst` at 8 wakes beside 8 sleeps (7.3.6-fcvm,
+  three local NVMe disks in btrfs RAID0) the clone's disk step took 17 to 21 ms at the median and 55 to 62 ms at
+  p90 as a subvolume snapshot, 19 and 28 to 30 ms as a reflink, and wakes took p50 140 to 152 ms, p90 233 ms against
+  124 to 125 ms and 163 ms. A create also holds its paused source 70 to 130 ms on that commit when the source's disk
+  directory is a subvolume, against 10 ms for the reflink of a reflinked clone's disk. On fcvm's host kernel (7.3.3-fcvm, one local NVMe device, a standalone microbenchmark of 2000
   operations, 2026-11-28) reflinks of an 871-extent file ran one after another at 230 to 250 per second at every
   concurrency from 1 to 512, from one file, 16 reflinked copies or 16 byte copies alike: they serialize on the root of
   the one subvolume tree the clones land in (`btrfs_lock_root_node < btrfs_insert_replace_extent < btrfs_clone`), and
@@ -3452,6 +3555,31 @@ fcvm runs two microVM backends behind a pluggable `Hypervisor` trait (`src/hyper
   make one) is reflinked as before. An unprivileged user may delete a subvolume only on a filesystem mounted with
   `user_subvol_rm_allowed`; fcvm's own loopback store is mounted with it, and on a btrfs store mounted without it a
   rootless delete falls back to removing the files one by one.
+- **A deleted subvolume is dropped when fcvm deletes it, not at the next 30 s tick** (#2266,
+  `src/storage/cleaner.rs`). The cleaner thread runs when the transaction kthread wakes it, once a commit interval,
+  so every generation a host's snapshot creates deleted in 30 s was dropped in one pass. A dead generation costs the
+  cleaner one data reference drop per extent of its memory file (the diff written into the next generation copied
+  every leaf): 6,008 at the median in `potatobench burst` at 8 wakes and 8 sleeps, about 4 million in 70 trials.
+  The pass held btrfs's metadata reservations at their ceiling for 2 to 4 s, and every restore's `mkdir`, xattr and
+  reflink waited on a reservation ticket behind it, 0.6 to 1.3 s, together. `remove_snapshot_dir` and a VM's teardown
+  (a generation mapped by the VMM is queued only when the VMM exits) count the queued dead subvolumes
+  (`BTRFS_IOC_SUBVOL_SYNC_WAIT`) and, when there are some, ask for a commit (`BTRFS_IOC_START_SYNC`), on whose pass the
+  transaction kthread wakes the cleaner. The request is made by a helper, `fcvm __btrfs-kick` (comm
+  `fcvm-btrfs-kick`), never by the deleting process: the request waits for its transaction to start committing, and
+  one made while the kthread is in a commit of its own waits the kthread's whole 30 s interval. The helper is exec'd
+  (none of the caller's mappings), moves itself to the cgroup its caller left for its VM scope before the exec (the
+  scope's `rmdir` does not meet it), keeps none of the caller's descriptors but the lock, and is reaped by a thread
+  of the caller. At most one is in flight per filesystem and data directory: it holds an exclusive `flock` on
+  `<data_dir>/btrfs-kick-<filesystem uuid>.lock` (0600; the uuid from `BTRFS_IOC_FS_INFO`, which every subvolume
+  shares; a symlink, a non-file or a file of two links at that path is refused, since root hands the file to the
+  store's owner), and a caller that finds it held asks nothing. Only the fcvm binary starts it (`cleaner::enable`),
+  not a library caller, and not with `FCVM_CGROUP_PARENT=none`: a harness that placed fcvm removes its cgroup once
+  fcvm exits, and the helper would still be in it. It holds two descriptors on the store until it exits, so an `umount` of the store within one
+  commit interval of a deletion can fail with EBUSY. The stray-VM checks (`scripts/lib/vm-evidence.sh`,
+  `bench/chromium/corpus_mem.py`) leave it out. Made in the deleting process (#2277), teardowns waited 30.0 s in
+  `btrfs_commit_transaction_async < btrfs_ioctl_start_sync`, and a bulk `snapshots prune --all` of 447 snapshots ran
+  over 86 minutes on CI (#2307). Remounting the store with `commit=1` (a commit and a cleaner pass every
+  second) measured worse: p50 142 ms and p99 354 ms, against 130 and 172 on the default in the same session.
 - Each write into an in-place diff's memory file costs about the same whatever its length (0.2 to 0.4 ms on a
   file shared with its parent), so the save time follows the number of writes, and a diff of a 128 GiB guest is
   millions of runs of one or two pages. The Firecracker fork therefore writes clean gaps of up to 4 pages with the

@@ -33,6 +33,7 @@ import ipaddress
 import json
 import os
 import re
+import selectors
 import shutil
 import socket
 import ssl
@@ -113,6 +114,20 @@ def public(host, port, family):
     if last is not None:
         raise last
     raise RuntimeError("no reachable public endpoint in this family")
+
+
+def no_broadcast_answer(answered, errors):
+    """What /live said to a playback request that brought no broadcast URL: "error" (it
+    answered with an error, whose text is the coordinator's and is not printed), "silent" (no
+    admission came back), "no token" (an admission without a broadcast token) or "empty" (a
+    token without a value)."""
+    if errors:
+        return "error"
+    if answered is None:
+        return "silent"
+    if not answered.get("broadcast"):
+        return "no token"
+    return "empty"
 
 
 class WebSocketClosed(RuntimeError):
@@ -365,13 +380,17 @@ def fresh(old, new):
 # itself and publishes one only once it answers.
 PUBLIC_RESOLVERS = ("1.1.1.1", "8.8.8.8", "9.9.9.9")
 RESOLVE_WITHIN = 2.0
+# How long each query of a failure's attribution (attribute_lookup) may take; its own bound, so
+# a shorter RESOLVE_WITHIN does not shorten it.
+ATTRIBUTE_WITHIN = 2.0
 DNS_PORT = 53
 
 
-def dns_query(name, qtype):
-    """A recursive query for name (RD set, EDNS0 with a 1232-byte payload); returns (id, packet)."""
+def dns_query(name, qtype, recursive=True):
+    """A query for name (RD set unless `recursive` is false, EDNS0 with a 1232-byte payload);
+    returns (id, packet)."""
     ident = os.urandom(2)
-    packet = ident + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x01"
+    packet = ident + (b"\x01" if recursive else b"\x00") + b"\x00\x00\x01\x00\x00\x00\x00\x00\x01"
     for label in name.rstrip(".").split("."):
         if not 0 < len(label) < 64:
             raise ValueError("invalid DNS name")
@@ -440,35 +459,148 @@ class ResolveTimeout(TimeoutError):
     """A resolver that did not answer in time; `sends` is how many datagrams it was sent."""
 
 
-def resolve(resolver, name, qtype, timeout):
-    """One lookup at a resolver: (addresses, datagrams sent). The identical query (same id) is
-    resent every RETRANSMIT_EVERY seconds until the answer or timeout, as a stub resolver does,
-    because UDP does not promise delivery. An empty or NXDOMAIN answer still ends the lookup."""
-    ident, query = dns_query(name, qtype)
+def exchange(resolver, query, timeout):
+    """Send a DNS query to a resolver and return (its reply, datagrams sent). The identical
+    query (same id) is resent every RETRANSMIT_EVERY seconds until a reply or the timeout, as
+    a stub resolver does, because UDP does not promise delivery. Each send goes from a socket
+    of its own, so from a source port of its own, and a reply on any of them is taken: a stub
+    that picks a random port per attempt (systemd-resolved, Chromium's resolver) does the same.
+    On GitHub-hosted runners a UDP flow can go silent as a whole, every retransmit and reply of
+    it lost, while a new flow to the same server is answered at once (ejc3/fcvm#2377:
+    Cloudflare, Google, Quad9 and the subzone's own nameservers alike), so retransmitting from
+    one socket only repeats the loss. A send that fails raises its error at once; a timeout
+    raises ResolveTimeout, whose `sends` is the datagram count."""
+    ident = query[:2]
     start = time.monotonic()
     deadline = start + timeout
     family, ip, port = resolver_address(resolver)
-    sends = 0
-    with socket.socket(family, socket.SOCK_DGRAM) as s:
-        s.connect((ip, port))
-        while True:
-            now = time.monotonic()
-            if now >= deadline:
-                lost = ResolveTimeout(
-                    f"resolver {resolver} did not answer a {'AAAA' if qtype == 28 else 'A'} query "
-                    f"within {timeout:g}s after {sends} datagrams")
-                lost.sends = sends
-                raise lost
-            if now >= start + sends * RETRANSMIT_EVERY:
-                s.send(query)
-                sends += 1
-            s.settimeout(max(min(deadline, start + sends * RETRANSMIT_EVERY) - time.monotonic(), 0.001))
+    socks = []
+    with selectors.DefaultSelector() as waiting:
+        try:
+            while True:
+                now = time.monotonic()
+                if now >= deadline:
+                    lost = ResolveTimeout(
+                        f"resolver {resolver} did not answer a query within {timeout:g}s after {len(socks)} datagrams")
+                    lost.sends = len(socks)
+                    raise lost
+                if now >= start + len(socks) * RETRANSMIT_EVERY:
+                    s = socket.socket(family, socket.SOCK_DGRAM)
+                    socks.append(s)
+                    s.setblocking(False)
+                    s.connect((ip, port))
+                    s.send(query)
+                    waiting.register(s, selectors.EVENT_READ)
+                wait = max(min(deadline, start + len(socks) * RETRANSMIT_EVERY) - time.monotonic(), 0.001)
+                for key, _ in waiting.select(wait):
+                    try:
+                        reply = key.fileobj.recv(4096)
+                    except OSError:
+                        # An ICMP refusal for this flow; the next send tries another.
+                        waiting.unregister(key.fileobj)
+                        continue
+                    if reply[:2] == ident:
+                        return reply, len(socks)
+        finally:
+            for s in socks:
+                s.close()
+
+
+def resolve(resolver, name, qtype, timeout, recursive=True):
+    """One lookup at a resolver (`exchange`): (addresses, datagrams sent). An empty or
+    NXDOMAIN answer still ends the lookup."""
+    ident, query = dns_query(name, qtype, recursive)
+    try:
+        reply, sends = exchange(resolver, query, timeout)
+    except ResolveTimeout as lost:
+        named = ResolveTimeout(str(lost).replace(" a query ", f" a {'AAAA' if qtype == 28 else 'A'} query ", 1))
+        named.sends = lost.sends
+        raise named from None
+    return addresses(reply, ident, query, qtype), sends
+
+
+def read_name(m, i):
+    """A name in a DNS message from offset i, following compression pointers (at most 16):
+    the name and the offset after it where it is written."""
+    labels, end, hops = [], None, 0
+    while True:
+        if i >= len(m):
+            raise ValueError("short DNS reply")
+        n = m[i]
+        if n & 0xC0 == 0xC0:
+            if i + 1 >= len(m) or hops == 16:
+                raise ValueError("invalid DNS name")
+            end = i + 2 if end is None else end
+            i, hops = ((n & 0x3F) << 8) | m[i + 1], hops + 1
+            continue
+        if n > 63:
+            raise ValueError("invalid DNS name")
+        if n == 0:
+            return ".".join(labels), (i + 1 if end is None else end)
+        labels.append(m[i + 1:i + 1 + n].decode("ascii", "replace"))
+        i += 1 + n
+
+
+def ns_names(reply):
+    """The NS targets in the answer section of a reply to an NS query."""
+    if len(reply) < 12 or not reply[2] & 0x80 or reply[2] & 0x02 or reply[3] & 0x0F:
+        raise ValueError("not an answer to the NS query")
+    qd, an = struct.unpack(">HH", reply[4:8])
+    i = 12
+    for _ in range(qd):
+        i = skip_name(reply, i) + 4
+    names = []
+    for _ in range(an):
+        i = skip_name(reply, i)
+        if i + 10 > len(reply):
+            raise ValueError("short DNS reply")
+        kind, _, _, n = struct.unpack(">HHIH", reply[i:i + 10])
+        if kind == 2:
+            names.append(read_name(reply, i + 10)[0])
+        i += 10 + n
+    return names
+
+
+def zone_nameservers(host):
+    """The IPv4 addresses of the nameservers of the zone that holds a launch name (its parent),
+    read through the public resolvers; None when none says."""
+    zone = host.split(".", 1)[-1]
+    for resolver in PUBLIC_RESOLVERS:
+        try:
+            _, query = dns_query(zone, 2)
+            reply, _ = exchange(resolver, query, ATTRIBUTE_WITHIN)
+            servers = []
+            for name in ns_names(reply):
+                found, _ = resolve(resolver, name, 1, ATTRIBUTE_WITHIN)
+                servers += [str(a) for a in found]
+            if servers:
+                return sorted(set(servers))
+        except (OSError, ValueError, AssertionError, struct.error):
+            continue
+    return None
+
+
+def attribute_lookup(host, qtype):
+    """How fast each of the zone's own nameservers, asked directly over IPv4 from this viewer,
+    answers a fresh name with an address: ms (retransmits included, every RETRANSMIT_EVERY),
+    or None when it does not within ATTRIBUTE_WITHIN. None for the whole list when the
+    nameservers cannot be found or the attribution itself fails: it only explains a failure
+    already decided, so it never replaces it. Never the nameservers' addresses or the name."""
+    try:
+        servers = zone_nameservers(host)
+        if servers is None:
+            return None
+        found = []
+        for server in servers:
+            start = time.monotonic()
             try:
-                reply = s.recv(4096)
-            except (socket.timeout, ConnectionRefusedError):
-                continue
-            if reply[:2] == ident:
-                return addresses(reply, ident, query, qtype), sends
+                got, _ = resolve(server, host, qtype, ATTRIBUTE_WITHIN, recursive=False)
+                found.append(round((time.monotonic() - start) * 1000) if got else None)
+            except (OSError, ValueError, AssertionError, struct.error):
+                found.append(None)
+        return found
+    except Exception:
+        return None
 
 
 def prove_resolves(tile):
@@ -482,9 +614,11 @@ def prove_resolves(tile):
             try:
                 found, sends = resolve(resolver, host, qtype, RESOLVE_WITHIN)
             except ResolveTimeout as error:
-                # Which resolver, record and datagram count; never the tile's host name.
+                # Which resolver, record and datagram count, and how fast the zone's own
+                # nameservers answer this viewer; never the tile's host name.
                 print(json.dumps({"resolve": "no answer", "record": key, "type": "AAAA" if qtype == 28 else "A",
-                                  "resolver": resolver, "sends": error.sends, "within_s": RESOLVE_WITHIN}), flush=True)
+                                  "resolver": resolver, "sends": error.sends, "within_s": RESOLVE_WITHIN,
+                                  "nameserversMs": attribute_lookup(host, qtype)}), flush=True)
                 raise TimeoutError("a public resolver did not answer a fresh launch name in time") from None
             took = time.monotonic() - start
             if not found or took > RESOLVE_WITHIN:
@@ -1289,6 +1423,8 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
         cooldown = ec2_relaunch_cooldown_seconds()
         state, admission = {}, {}
         seat, reconnects, viewer = None, 0, None
+        # Each `error` /live sent this connection, oldest first: what a refused request was told.
+        errors = []
         def take(message):
             nonlocal state, admission, seat, viewer
             if message.get("type") == "snapshot":
@@ -1298,6 +1434,8 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
                 seat = message.get("seat")
             elif message.get("type") == "hello":
                 viewer = message.get("viewer")
+            elif message.get("type") == "error":
+                errors.append(message.get("reason"))
         def reopen(limit):
             """Replace a /live connection that closed or dropped with a new one that sends the
             seat ticket first, at most three times in the run and only before `limit`; False
@@ -1406,13 +1544,22 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
                                         lambda: (state, admission, viewer), settle_seconds)
         if broadcast:
             step("broadcast: a fresh playback token")
-            before = admission
+            before, errors_before = admission, len(errors)
             connection.send({"type": "playback"})
             until(lambda s: admission is not before and (admission.get("broadcast") or {}).get("value"),
                   by=time.monotonic() + 30)
-            url = (admission.get("broadcast") or {}).get("value") if admission is not before else None
+            answered = admission if admission is not before else None
+            url = ((answered or {}).get("broadcast") or {}).get("value")
             if not url:
-                raise AssertionError("the coordinator gave this viewer no broadcast to play")
+                # One literal message per answer: only literal messages reach the log.
+                why = no_broadcast_answer(answered, errors[errors_before:])
+                if why == "error":
+                    raise AssertionError("no broadcast to play: /live answered the playback request with an error")
+                if why == "silent":
+                    raise AssertionError("no broadcast to play: /live sent no admission within 30 s of the playback request")
+                if why == "no token":
+                    raise AssertionError("no broadcast to play: the coordinator's admission carried no broadcast token")
+                raise AssertionError("no broadcast to play: the coordinator's broadcast token had no value")
             prove_broadcast(url, family)
             print(json.dumps({"broadcast": True, "family": family}), flush=True)
         if not relaunch:

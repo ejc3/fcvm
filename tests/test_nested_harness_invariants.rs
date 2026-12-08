@@ -11,6 +11,19 @@ fn nested_test_source() -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
 }
 
+/// The body of `active_fcvm_config_dir` in the shared test helpers.
+fn active_config_dir_helper() -> String {
+    let source = shared_test_helpers_source();
+    let start = source
+        .find("pub fn active_fcvm_config_dir()")
+        .expect("the shared active_fcvm_config_dir helper is missing");
+    let end = source[start..]
+        .find("\n}\n")
+        .map(|offset| start + offset)
+        .expect("active_fcvm_config_dir has no closing brace");
+    source[start..end].to_string()
+}
+
 fn nested_smoke_test_source() -> String {
     let source = nested_test_source();
     let start = source
@@ -197,7 +210,7 @@ fn isolated_config_wraps_the_fc_mock_recipe() {
 
 #[test]
 fn isolated_config_mounts_the_active_xdg_config_into_nested_guests() {
-    let source = nested_test_source();
+    let source = active_config_dir_helper();
 
     assert!(
         source.contains("var_os(\"FCVM_CONFIG_DIR\")"),
@@ -208,19 +221,29 @@ fn isolated_config_mounts_the_active_xdg_config_into_nested_guests() {
         "the mounted host path must be XDG_CONFIG_HOME/fcvm"
     );
     assert_eq!(
-        source.matches("active_fcvm_config_dir()").count(),
-        3,
-        "the helper definition and both nested launch paths must share the active config resolver"
+        nested_test_source()
+            .matches("common::active_fcvm_config_dir()")
+            .count(),
+        2,
+        "both nested launch paths must share the active config resolver"
+    );
+    let vsock = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/test_vsock_integrity.rs"),
+    )
+    .unwrap();
+    assert!(
+        vsock.contains("common::active_fcvm_config_dir()"),
+        "test_vsock_integrity must mount the active config directory too"
     );
     assert!(
-        source.contains("config_dir.display()"),
+        nested_test_source().contains("config_dir.display()"),
         "the resolved XDG fcvm directory must feed the /root/.config/fcvm mount"
     );
 }
 
 #[test]
 fn nested_config_fallback_matches_config_generation_path() {
-    let source = nested_test_source();
+    let source = active_config_dir_helper();
 
     assert!(
         source.contains("/tmp/fcvm-config"),
@@ -334,5 +357,39 @@ fn the_host_counter_check_reaches_python_on_stdin_not_through_a_shared_directory
     assert!(
         body.contains(r#".args(["-", "0"])"#) && body.contains("Stdio::piped()"),
         "the nested counter test no longer pipes counter_check.py to `python3 - 0`"
+    );
+}
+
+/// A nested test mounts the config directory the harness isolates (`active_fcvm_config_dir`),
+/// never `$HOME/.config/fcvm`, which `make build` does not write (#2331).
+#[test]
+fn no_test_mounts_a_hardcoded_home_config_directory_into_a_guest() {
+    let needle = format!("{}/fcvm:/root", ".config");
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut scanned = 0;
+    let mut offenders = Vec::new();
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        scanned += 1;
+        let text = std::fs::read_to_string(&path).unwrap();
+        for (index, line) in text.lines().enumerate() {
+            if line.contains(&needle) {
+                offenders.push(format!(
+                    "{}:{}: {}",
+                    path.file_name().unwrap().to_string_lossy(),
+                    index + 1,
+                    line.trim()
+                ));
+            }
+        }
+    }
+    assert!(scanned > 20, "the scan saw {scanned} test files");
+    assert!(
+        offenders.is_empty(),
+        "mount common::active_fcvm_config_dir() instead of a path under $HOME:\n  {}",
+        offenders.join("\n  ")
     );
 }

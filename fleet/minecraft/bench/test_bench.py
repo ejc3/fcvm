@@ -14,8 +14,23 @@ def alive(pid):
     try:
         with open(f"/proc/{pid}/stat") as f:
             return f.read().split(")")[-1].split()[0] != "Z"
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
         return False
+
+
+class Alive(unittest.TestCase):
+    def test_a_process_reaped_between_open_and_read_is_not_alive(self):
+        # A child whose stat file is open when it is reaped reads ESRCH, not EOF. The harness
+        # test below polls a child that init reaps at an unknown moment, so alive() meets this.
+        child = subprocess.Popen(["true"])
+        stat = open(f"/proc/{child.pid}/stat")
+        child.wait()
+        globals()["open"] = lambda *a, **k: stat
+        try:
+            self.assertFalse(alive(child.pid))
+        finally:
+            del globals()["open"]
+            stat.close()
 
 
 class ChildrenDieWithTheHarness(unittest.TestCase):

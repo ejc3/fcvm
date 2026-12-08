@@ -181,7 +181,7 @@
         "id": "r2",
         "name": "relaunch",
         "outcome": "refused",
-        "summary": "one relaunch per 2 s per client",
+        "summary": "relaunch refused",
         "viewer": "v2"
       },
       {
@@ -201,7 +201,7 @@
         "id": "r4",
         "name": "relaunch",
         "outcome": "refused",
-        "summary": "one relaunch per 2 s per client",
+        "summary": "relaunch refused",
         "viewer": "v4"
       },
       {
@@ -221,7 +221,7 @@
         "id": "r6",
         "name": "relaunch",
         "outcome": "refused",
-        "summary": "no GPU behind fcvm:9",
+        "summary": "relaunch refused",
         "viewer": "v5"
       },
       {

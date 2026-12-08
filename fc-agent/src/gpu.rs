@@ -1243,7 +1243,7 @@ mod tests {
         assert!(source.contains("let gpus_host_scrubbed = metadata.gpus_host_scrubbed;"));
         let park = include_str!("gpu_park.rs");
         assert!(
-            park.contains("unpark(&parked, &parked.addresses, false)"),
+            park.contains("unpark(parked, &parked.addresses, false)"),
             "the source must scrub"
         );
     }
