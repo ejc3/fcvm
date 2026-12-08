@@ -1089,9 +1089,9 @@ fn lock_dir(dir: &Path, how: FlockArg) -> Result<Option<Flock<std::fs::File>>> {
 }
 
 /// When `runtime` is the store's old place, hold it shared for the rest of this process.
-/// `false` when it is gone: a writer retired it. A writer removes the place while it holds
-/// its exclusive flock, so a shared lock that waited for one is granted on a removed
-/// directory, which the second look at its path finds.
+/// `false` when it is gone: a writer retired it. A shared lock that waited for a retiring
+/// writer is granted on a removed directory; `bind` reads the binding again after the hold,
+/// and `paths::bind_runtime_dir` refuses a bind that settles elsewhere than the cached place.
 fn hold_old_place(data_dir: &Path, runtime: &RuntimeDir) -> Result<bool> {
     if !is_old_store_place(data_dir, runtime.place, &runtime.dir) {
         return Ok(true);
@@ -1099,9 +1099,6 @@ fn hold_old_place(data_dir: &Path, runtime: &RuntimeDir) -> Result<bool> {
     let Some(held) = lock_dir(&runtime.dir, FlockArg::LockShared)? else {
         return Ok(false);
     };
-    if !runtime.dir.is_dir() {
-        return Ok(false);
-    }
     HELD_OLD_PLACES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1116,7 +1113,11 @@ fn hold_old_place(data_dir: &Path, runtime: &RuntimeDir) -> Result<bool> {
 /// `paths::runtime` calls this before it fixes the process's runtime directory, which
 /// happens well before the first state is read or written, and so before [`bind`].
 pub fn hold_followed(data_dir: &Path, located: &RuntimeDir) -> bool {
-    hold_old_place(data_dir, located).unwrap_or(false)
+    // An error is not cached either: `bind` takes the hold again and refuses with it.
+    hold_old_place(data_dir, located).unwrap_or_else(|error| {
+        tracing::debug!(dir = %located.dir.display(), error = %format!("{error:#}"), "cannot hold the store's old runtime directory");
+        false
+    })
 }
 
 /// Check, and for a writer make, the binding between `data_dir` and its runtime directory.
