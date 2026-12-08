@@ -1,6 +1,7 @@
 # reqwest is built with `rustls-no-provider` (Cargo.toml), so building a client in a
-# process that installed no rustls provider panics. fcvm::tls_provider::client_builder
-# installs ring first; every client goes through it.
+# process that installed no rustls provider panics, and a client left to reqwest's own TLS
+# setup needs a CA bundle on the host. fcvm::tls_provider::client_builder installs ring
+# and trusts the compiled-in public roots; every client goes through it.
 disallowed-methods = [
     { path = "reqwest::Client::new", reason = "build it with fcvm::tls_provider::client_builder(), which installs the rustls provider first" },
     { path = "reqwest::Client::builder", reason = "use fcvm::tls_provider::client_builder(), which installs the rustls provider first" },

@@ -90,6 +90,7 @@ async fn the_agents_wss_dial_builds_its_tls_config_without_a_default_provider() 
 async fn a_reqwest_client_completes_an_https_exchange_with_the_compiled_in_provider() {
     let server = tls_server(true).await;
     let client = fcvm::tls_provider::client_builder()
+        .tls_backend_rustls()
         .tls_certs_only([reqwest::Certificate::from_der(server.cert.as_ref()).unwrap()])
         .resolve("localhost", ([127, 0, 0, 1], server.port).into())
         .build()
@@ -103,4 +104,26 @@ async fn a_reqwest_client_completes_an_https_exchange_with_the_compiled_in_provi
         .await
         .unwrap();
     assert_eq!(body, "ok");
+}
+
+/// A client from `client_builder` builds on a host with no CA bundle, and trusts the public
+/// roots compiled into fcvm: the Lambda tile's image (ubuntu with no ca-certificates) and the
+/// nested test image have no bundle, and the bridged health check builds a client per check.
+///
+/// RED BEFORE THE FIX (stand-in review of #2284): reqwest 0.13's `rustls-no-provider`
+/// verifies through the platform store, and `build()` failed with "No CA certificates were
+/// loaded from the system" when the store was empty. rustls-native-certs reads only
+/// SSL_CERT_FILE and SSL_CERT_DIR when either is set, so both point at nothing here.
+#[test]
+fn a_client_builds_on_a_host_with_no_ca_bundle() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty = dir.path().join("empty.pem");
+    std::fs::write(&empty, "").unwrap();
+    // nextest runs each test in a process of its own, and this one has started no other
+    // thread that reads the environment.
+    std::env::set_var("SSL_CERT_FILE", &empty);
+    std::env::set_var("SSL_CERT_DIR", dir.path());
+    fcvm::tls_provider::client_builder()
+        .build()
+        .expect("a client builds with no CA bundle on the host");
 }
