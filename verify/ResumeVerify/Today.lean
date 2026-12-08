@@ -145,9 +145,10 @@ What every pin of the fork writes to a paused source:
   src/vmm/src/devices/virtio/vsock/device.rs:255-290, 467-475 at 2a33289b): `.devEvent`. The
   source's vsock connections are reset by every snapshot, by Firecracker's design.
 * At every resume `kick_virtio_devices` runs (src/vmm/src/lib.rs `resume_vm`). At ba79650e and
-  on the nested pin the vsock device's `kick` raises the event queue's interrupt whether or not
-  an event was published (vsock/device.rs:408-424 at ba79650e and dbea5779): `.kick`. The
-  default pin raises it only while a reset event waits for the guest (device.rs:411-432 at
+  on the nested pin up to 790258178c97 the vsock device's `kick` raises the event queue's
+  interrupt whether or not an event was published (vsock/device.rs:408-424 at ba79650e and
+  dbea5779): `.kick`. The default pin, and the nested pin from 0f9feb269154 on (a34d51c9,
+  #2180), raise it only while a reset event waits for the guest (device.rs:411-432 at
   2a33289b), which in the model is the interrupt the save already raised.
 * No `ICH_*_EL2` register is requested from the vGIC device: none is named anywhere under
   src/vmm/src/arch/aarch64 (`nestedIcc := false`). -/
@@ -183,7 +184,11 @@ moved by the time since `pause_vm` (src/vmm/src/lib.rs:478-524). A restored VM s
 `paused_at_counter: None`, so the time between its load and its resume is not taken out.
 This is the path on which the ioctl succeeds. A failed ioctl at a restore, or an image with no
 `CNTPCT_EL0`, is logged and leaves the restore as `forkBefore630` does it (builder.rs:520-548);
-a failed ioctl at a resume is an error and the VM stays paused. -/
+a failed ioctl at a resume is an error and the VM stays paused.
+
+This models 8750b5219068 and its `.kick`. The nested pin moved to 0f9feb269154 (#2180), which
+adds a34d51c9: its `kick` signals the event queue only while a reset event waits, as
+`forkDefault`'s does, so on that commit the `.kick` is the interrupt the save already raised. -/
 def forkNested : Rules :=
   { name := "fork-nested",
     slotsFromRestore := false, cntAtPause := false, freeze := true, freezeLoaded := false,

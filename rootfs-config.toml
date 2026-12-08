@@ -260,20 +260,6 @@ arch = "x86_64"
 libc = "libc-2.39"
 sha256 = "fa0383038131ab113bc029720cf0580624fed5663fbd3800443d4140d0a549eb"
 
-[[vmm_artifacts.files]]
-name = "firecracker-nested-e0ee5c93d407.bin"
-commit = "790258178c9702f3eb7efe876f683a5f236103a1"
-arch = "aarch64"
-libc = "libc-2.36"
-sha256 = "c1e7e8304f0e940cb25c6cf57b3e7d7ac4ffe5266a16e06a1cf6882985483f63"
-
-[[vmm_artifacts.files]]
-name = "firecracker-nested-f13bc701d348.bin"
-commit = "790258178c9702f3eb7efe876f683a5f236103a1"
-arch = "aarch64"
-libc = "libc-2.39"
-sha256 = "128bb90f73513113b4f22c61773b249d7decf1c81651b10fdfccc953efd688d4"
-
 # Rootfs Modification Plan
 #
 # The SHA256 of the generated setup script determines the image name: layer2-{sha}.raw
@@ -678,10 +664,11 @@ base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecra
 # guest started with --enable-nv2. Without it a guest kernel at EL2 keeps time on the EL2
 # physical timer and the physical counter while its vDSO reads the virtual counter (#2246,
 # .claude/CLAUDE.md "The value is 1, and 2 is a different feature").
-# The pin carries the fork's a34d51c9, as the default build does: a resume arms the vsock
-# device's wait for the guest's TRANSPORT_RESET acknowledgment only when a snapshot's save
-# published the event. Armed on every resume, a pause and resume with no save left every
-# host-initiated vsock connection waiting for good (#2180).
+# The pin carries the fork's a34d51c9, as the default build does: the save arms the vsock
+# device's wait for the guest's TRANSPORT_RESET acknowledgment and the snapshot keeps it; a
+# resume signals the event queue only while it is armed. Armed on every resume, as before, a
+# pause and resume with no save left every host-initiated vsock connection waiting for good
+# (#2180).
 firecracker_repo = "ejc3/firecracker"
 firecracker_branch = "fix/vsock-restore-tx-kick-nv2-gic-clear-restore"
 firecracker_commit = "0f9feb269154f48689156f4bbe21a7b7508f01bc"
