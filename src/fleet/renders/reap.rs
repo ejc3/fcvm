@@ -44,7 +44,8 @@ pub struct Reaped {
     pub resources: usize,
     /// Owner resources that could not be undone yet.
     pub resources_left: usize,
-    /// Memory server sockets of the snapshot removed because their process was gone.
+    /// Memory server sockets of the snapshot removed because their process was gone (one the
+    /// server's own exit removed first counts too).
     pub sockets: usize,
     /// Sockets of gone memory servers of the snapshot that the sweep could not remove, and
     /// what it could not look at: a socket whose owner's /proc entry could not be read, a
@@ -181,7 +182,8 @@ fn remove_dead_sockets(
                 continue;
             }
         }
-        if unlinked(std::fs::remove_file(e.path()), &e.path()) {
+        let path = e.path();
+        if unlinked(std::fs::remove_file(&path), &path) {
             out.removed += 1;
         } else {
             out.left += 1;
@@ -669,6 +671,25 @@ mod tests {
             ..Default::default()
         }
         .clean());
+    }
+
+    #[test]
+    fn a_socket_the_server_removed_while_the_sweep_ran_is_not_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("uffd-gold-7-8.sock");
+        std::fs::write(&socket, "").unwrap();
+        // the server's own exit removes its socket between the listing and the sweep's unlink
+        let swept = remove_dead_sockets(dir.path(), "gold", &|_, _| {
+            std::fs::remove_file(&socket).unwrap();
+            Ok(false)
+        });
+        assert_eq!(
+            swept,
+            Sockets {
+                removed: 1,
+                left: 0
+            }
+        );
     }
 
     #[test]

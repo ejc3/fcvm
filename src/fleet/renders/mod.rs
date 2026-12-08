@@ -3198,8 +3198,18 @@ mod tests {
             "a started-again worker appends to its log, on the pace"
         );
         assert!(
-            due.contains("Ok(w) => {\n                    s.respawns += 1;"),
+            due.contains("Ok(w) => {\n                    s.respawns += 1;")
+                && source[..source.find("#[cfg(test)]").unwrap()]
+                    .matches("s.respawns += 1")
+                    .count()
+                    == 1,
             "respawns counts started workers, not attempts"
+        );
+        assert!(
+            due.contains(
+                "if !respawn_is_due(s.workers[index].respawn_at, Instant::now()) {\n                continue;"
+            ),
+            "a slot is filled only when it is due"
         );
         let first = &source[source.find("workers.push(spawn_worker(").unwrap()..];
         assert!(
