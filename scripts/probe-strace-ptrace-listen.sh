@@ -20,11 +20,11 @@ loop='echo run >> "$PROBE_RUNS"; end=$(( $(date +%s) + 20 )); while [ $(date +%s
   sleep 30 >/dev/null 2>&1 & p=$!; kill -STOP $p; kill -CONT $p; kill -STOP $p; kill -KILL $p; done'
 for i in $(seq "$tries"); do
   dir=$(mktemp -d)
-  start=$(date +%s.%N)
+  start=$EPOCHREALTIME
   PROBE_RUNS="$dir/runs" CI_TRIGGER_READS="$dir" python3 -I "$here/ci-trigger-paths.py" record --job probe -- sh -c "$loop" 2>"$dir/err"
   rc=$?
-  end=$(date +%s.%N)
+  end=$EPOCHREALTIME
   printf 'try %d: exit %d, %d runs, %.1f s, PTRACE_LISTEN in stderr: %s\n' "$i" "$rc" "$(wc -w < "$dir/runs")" \
-    "$(echo "$end - $start" | bc)" "$(grep -c PTRACE_LISTEN "$dir/err")"
+    "$(awk -v a="$start" -v b="$end" 'BEGIN{print b-a}')" "$(grep -c PTRACE_LISTEN "$dir/err")"
   rm -rf "$dir"
 done
