@@ -490,7 +490,19 @@ impl CloneFixture {
             if start.elapsed() > Duration::from_secs(30) {
                 panic!("Serve socket never appeared: {}", socket_path);
             }
-            if std::path::Path::new(&socket_path).exists() {
+            // The serve binds its socket before it saves its state, and `snapshot run`
+            // finds the serve through the state, so both must exist.
+            if std::path::Path::new(&socket_path).exists()
+                && tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("a runtime for the state lookup")
+                    .block_on(
+                        fcvm::state::StateManager::new(fcvm::paths::state_dir())
+                            .load_state_by_pid(serve_pid),
+                    )
+                    .is_ok()
+            {
                 eprintln!("  Serve ready (PID: {})", serve_pid);
                 break;
             }

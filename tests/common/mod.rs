@@ -1949,7 +1949,14 @@ pub async fn poll_serve_ready(
             );
         }
 
-        if socket_path.exists() {
+        // The serve binds the socket before it saves its state, and `snapshot run` finds the
+        // serve through the state, so a clone may start only once both exist.
+        if socket_path.exists()
+            && fcvm::state::StateManager::new(fcvm::paths::state_dir())
+                .load_state_by_pid(serve_pid)
+                .await
+                .is_ok()
+        {
             return Ok(());
         }
 
