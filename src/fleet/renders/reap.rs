@@ -44,9 +44,12 @@ pub struct Reaped {
     pub resources: usize,
     /// Owner resources that could not be undone yet.
     pub resources_left: usize,
-    /// Memory server sockets of the snapshot removed because their process was gone.
+    /// Memory server sockets of the snapshot removed because their process was gone (one the
+    /// server's own exit removed first counts too).
     pub sockets: usize,
-    /// Sockets of gone memory servers of the snapshot that the sweep could not remove.
+    /// Sockets of gone memory servers of the snapshot that the sweep could not remove, and
+    /// what it could not look at: a socket whose owner's /proc entry could not be read, a
+    /// data directory or entry it could not list (each logged with its error).
     #[serde(default)]
     pub sockets_left: usize,
     /// The stale-state sweep did not run (its lock could not be opened, or another sweep
@@ -116,30 +119,71 @@ async fn sweep_state(bound: anyhow::Result<bool>) -> bool {
 }
 
 /// Whether the memory server a socket names is running: the process at `pid` has the
-/// recorded start time and has not exited. A zombie (exited, not yet waited for) is gone;
-/// a /proc read that fails for another reason counts as alive, so its socket is kept.
-fn memory_server_alive(pid: u32, start: u64) -> bool {
-    crate::state::manager::process_is_live(pid, Some(start))
+/// recorded start time and has not exited. A zombie (exited, not yet waited for) is gone.
+/// A /proc read that fails for another reason (out of descriptors, no permission) is an
+/// error: the process may be running, and the socket is neither removed nor taken for a
+/// live server's.
+fn memory_server_alive(pid: u32, start: u64) -> std::io::Result<bool> {
+    crate::state::manager::process_liveness(pid, Some(start))
+}
+
+/// Whether a socket's removal left it gone: a socket the server's own exit removed first is
+/// gone too. Any other failure is logged and counts as left.
+fn unlinked(result: std::io::Result<()>, path: &Path) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "cannot remove a memory server socket");
+            false
+        }
+    }
 }
 
 /// Remove the snapshot's memory server sockets in `dir` whose process is gone; count the
-/// ones of gone processes that could not be removed. A live server's socket is not counted:
-/// it can be another serve of the same snapshot, and one of the module's that outlived
-/// `cgroup.kill` holds its cgroup, which the sweep counts.
-fn remove_dead_sockets(dir: &Path, tag: &str, alive: &dyn Fn(u32, u64) -> bool) -> Sockets {
+/// ones of gone processes that could not be removed, the ones whose process could not be
+/// looked up, and the directory entries that could not be read. A live server's socket is
+/// not counted: it can be another serve of the same snapshot, and one of the module's that
+/// outlived `cgroup.kill` holds its cgroup, which the sweep counts.
+fn remove_dead_sockets(
+    dir: &Path,
+    tag: &str,
+    alive: &dyn Fn(u32, u64) -> std::io::Result<bool>,
+) -> Sockets {
     let mut out = Sockets::default();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return out;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return out,
+        Err(error) => {
+            tracing::warn!(dir = %dir.display(), %error, "cannot list the data directory for memory server sockets");
+            out.left += 1;
+            return out;
+        }
     };
-    for e in entries.flatten() {
+    for e in entries {
+        let e = match e {
+            Ok(e) => e,
+            Err(error) => {
+                tracing::warn!(dir = %dir.display(), %error, "cannot read an entry of the data directory");
+                out.left += 1;
+                continue;
+            }
+        };
         let name = e.file_name();
         let Some((pid, start)) = socket_owner(&name.to_string_lossy(), tag) else {
             continue;
         };
-        if alive(pid, start) {
-            continue;
+        match alive(pid, start) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(pid, %error, "cannot tell whether a memory server is running; its socket is left");
+                out.left += 1;
+                continue;
+            }
         }
-        if std::fs::remove_file(e.path()).is_ok() {
+        let path = e.path();
+        if unlinked(std::fs::remove_file(&path), &path) {
             out.removed += 1;
         } else {
             out.left += 1;
@@ -614,7 +658,7 @@ mod tests {
         }
         // a dead server's entry that cannot be unlinked as a file
         std::fs::create_dir(dir.path().join("uffd-gold-44-3000.sock")).unwrap();
-        let swept = remove_dead_sockets(dir.path(), "gold", &|pid, _| pid == 43);
+        let swept = remove_dead_sockets(dir.path(), "gold", &|pid, _| Ok(pid == 43));
         assert_eq!(
             swept,
             Sockets {
@@ -627,6 +671,76 @@ mod tests {
             ..Default::default()
         }
         .clean());
+    }
+
+    #[test]
+    fn a_socket_the_server_removed_while_the_sweep_ran_is_not_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("uffd-gold-7-8.sock");
+        std::fs::write(&socket, "").unwrap();
+        // the server's own exit removes its socket between the listing and the sweep's unlink
+        let swept = remove_dead_sockets(dir.path(), "gold", &|_, _| {
+            std::fs::remove_file(&socket).unwrap();
+            Ok(false)
+        });
+        assert_eq!(
+            swept,
+            Sockets {
+                removed: 1,
+                left: 0
+            }
+        );
+    }
+
+    #[test]
+    fn a_socket_that_is_already_gone_is_not_left() {
+        let path = Path::new("uffd-gold-1-2.sock");
+        assert!(unlinked(Ok(()), path));
+        assert!(unlinked(Err(std::io::ErrorKind::NotFound.into()), path));
+        assert!(!unlinked(
+            Err(std::io::ErrorKind::PermissionDenied.into()),
+            path
+        ));
+    }
+
+    /// A socket whose owner cannot be looked up (a /proc read that fails) is left alone and
+    /// counted, and so is a directory that cannot be read: neither is a clean sweep.
+    #[test]
+    fn a_socket_whose_owner_cannot_be_looked_up_is_counted_not_taken_for_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["uffd-gold-42-1000.sock", "uffd-gold-43-2000.sock"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        let swept = remove_dead_sockets(dir.path(), "gold", &|pid, _| {
+            if pid == 42 {
+                Err(std::io::Error::from_raw_os_error(libc::EMFILE))
+            } else {
+                Ok(false)
+            }
+        });
+        assert_eq!(
+            swept,
+            Sockets {
+                removed: 1,
+                left: 1
+            }
+        );
+        assert!(dir.path().join("uffd-gold-42-1000.sock").exists());
+        // a "directory" that is a file cannot be listed; an absent one holds nothing
+        let file = dir.path().join("not-a-directory");
+        std::fs::write(&file, "").unwrap();
+        let alive = |_: u32, _: u64| Ok(false);
+        assert_eq!(
+            remove_dead_sockets(&file, "gold", &alive),
+            Sockets {
+                removed: 0,
+                left: 1
+            }
+        );
+        assert_eq!(
+            remove_dead_sockets(&dir.path().join("absent"), "gold", &alive),
+            Sockets::default()
+        );
     }
 
     /// A memory server that has exited and not been reaped by its parent is not alive: its
@@ -642,13 +756,14 @@ mod tests {
         let rc =
             unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) };
         assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
-        assert!(!memory_server_alive(pid, start));
+        assert!(!memory_server_alive(pid, start).unwrap());
         let mut child = child;
         child.wait().unwrap();
         assert!(memory_server_alive(
             std::process::id(),
             crate::utils::process_start_time(std::process::id()).unwrap()
-        ));
+        )
+        .unwrap());
     }
 
     #[test]
@@ -662,7 +777,7 @@ mod tests {
         ] {
             std::fs::write(dir.path().join(name), "").unwrap();
         }
-        let swept = remove_dead_sockets(dir.path(), "gold", &|pid, _| pid == 43);
+        let swept = remove_dead_sockets(dir.path(), "gold", &|pid, _| Ok(pid == 43));
         assert_eq!(swept.removed, 1);
         let mut left: Vec<String> = std::fs::read_dir(dir.path())
             .unwrap()

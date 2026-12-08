@@ -562,7 +562,7 @@ fn read_proc_stat(pid: u32) -> std::io::Result<String> {
 /// /proc is this process's own, so the answer holds for processes of its PID namespace. A
 /// state directory is used from one PID namespace: each nesting level has a data directory
 /// of its own (`paths.data_dir`), and what levels share is the content-addressed assets.
-fn process_liveness(pid: u32, start_time: Option<u64>) -> std::io::Result<bool> {
+pub(crate) fn process_liveness(pid: u32, start_time: Option<u64>) -> std::io::Result<bool> {
     let stat = match read_proc_stat(pid) {
         Ok(stat) => stat,
         Err(error)

@@ -130,6 +130,16 @@ jobs:
       - name: Install strace
         shell: bash
         run: command -v strace > /dev/null || { sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends strace; }
+      - name: Restore the patched strace
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/fcvm-strace
+          key: strace-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci-install-strace.sh', 'scripts/strace/*.patch') }}
+      # Every released strace dies when a traced process group is killed right after a
+      # SIGTERM (#2410); this one carries upstream's fix and comes first on PATH.
+      - name: Build the patched strace
+        shell: bash
+        run: bash "$GITHUB_WORKSPACE/scripts/ci-install-strace.sh"
       # A raw record kept in ejc3/fcvm-bench-records is read from the fcvm
       # commit that last held it (bench/chromium/records.py), which the
       # shallow checkout lacks: one depth-1 commit, 153 MiB, 18 s.
@@ -295,6 +305,16 @@ jobs:
       - name: Install strace and ffmpeg
         shell: bash
         run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends strace ffmpeg
+      - name: Restore the patched strace
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/fcvm-strace
+          key: strace-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci-install-strace.sh', 'scripts/strace/*.patch') }}
+      # Every released strace dies when a traced process group is killed right after a
+      # SIGTERM (#2410); this one carries upstream's fix and comes first on PATH.
+      - name: Build the patched strace
+        shell: bash
+        run: bash "$GITHUB_WORKSPACE/scripts/ci-install-strace.sh"
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
       - name: Lint and typecheck
@@ -350,6 +370,16 @@ jobs:
       # runs; the test fails when strace is missing.
       - name: Install strace
         run: command -v strace > /dev/null || { sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends strace; }
+      - name: Restore the patched strace
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/fcvm-strace
+          key: strace-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci-install-strace.sh', 'scripts/strace/*.patch') }}
+      # Every released strace dies when a traced process group is killed right after a
+      # SIGTERM (#2410); this one carries upstream's fix and comes first on PATH.
+      - name: Build the patched strace
+        shell: bash
+        run: bash "$GITHUB_WORKSPACE/scripts/ci-install-strace.sh"
       - name: Test the pull request scope and stack coverage
         run: make test-ci-scope
       - name: Test the pool tool
@@ -397,6 +427,16 @@ jobs:
       - name: Install strace
         shell: bash
         run: command -v strace > /dev/null || { sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends strace; }
+      - name: Restore the patched strace
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/fcvm-strace
+          key: strace-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci-install-strace.sh', 'scripts/strace/*.patch') }}
+      # Every released strace dies when a traced process group is killed right after a
+      # SIGTERM (#2410); this one carries upstream's fix and comes first on PATH.
+      - name: Build the patched strace
+        shell: bash
+        run: bash "$GITHUB_WORKSPACE/scripts/ci-install-strace.sh"
       - name: mctile and density harness tests
         run: make test-minecraft MINECRAFT_TARGET="$RUNNER_TEMP/mctile-target"
       - name: Every file the tests read runs this job
@@ -421,6 +461,16 @@ jobs:
       - name: Install ffmpeg, nginx and strace
         shell: bash
         run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends ffmpeg nginx strace
+      - name: Restore the patched strace
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/fcvm-strace
+          key: strace-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci-install-strace.sh', 'scripts/strace/*.patch') }}
+      # Every released strace dies when a traced process group is killed right after a
+      # SIGTERM (#2410); this one carries upstream's fix and comes first on PATH.
+      - name: Build the patched strace
+        shell: bash
+        run: bash "$GITHUB_WORKSPACE/scripts/ci-install-strace.sh"
       - name: Coordinator release and viewer-path smoke tests
         run: python3 -B fleet/coord/test_release.py
       - name: Lambda lane image selection tests

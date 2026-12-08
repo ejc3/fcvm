@@ -77,6 +77,10 @@ pub struct SessionSpec {
     /// The cgroup the command starts in (`container::start_in_cgroup`); None for the
     /// agent's own.
     pub cgroup: Option<&'static str>,
+    /// Where the command records itself before it runs (`crate::exec_record`), so an agent
+    /// started after this one dies ends it as this one would have when the host went away.
+    /// None leaves it unrecorded: the console, the agent's own one-shots.
+    pub record_in: Option<&'static str>,
 }
 
 /// Connect to the host's TTY listener and run `command` on that connection.
@@ -114,6 +118,7 @@ pub async fn run_with_pty(
         detach: false,
         kill_on_disconnect: false,
         cgroup,
+        record_in: None,
     };
     run_session(conn, spec).await
 }
@@ -160,6 +165,9 @@ pub async fn run_session(conn: OwnedFd, spec: SessionSpec) -> i32 {
     } = match spawn(&spec) {
         Ok(spawned) => spawned,
         Err(e) => {
+            if let Some(dir) = spec.record_in {
+                crate::exec_record::remove_stale(std::path::Path::new(dir));
+            }
             let code = if e.kind() == std::io::ErrorKind::NotFound {
                 EXIT_NOT_FOUND
             } else {
@@ -178,6 +186,24 @@ pub async fn run_session(conn: OwnedFd, spec: SessionSpec) -> i32 {
         }
     };
     debug_assert_eq!(stdin.is_some(), spec.interactive);
+    // Read while the command cannot have been reaped, so its PID is still its own.
+    let record = spec.record_in.and_then(|dir| {
+        child
+            .id()
+            .and_then(|pid| crate::exec_record::record_of(std::path::Path::new(dir), pid))
+    });
+    // Once the command is reaped: from then on its PID can name another process.
+    let remove_record = |record: Option<std::path::PathBuf>| {
+        if let Some(record) = record {
+            match std::fs::remove_file(&record) {
+                // A failed spawn's sweep can have removed it first.
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    eprintln!("[fc-agent] exec: removing {record:?} failed: {e}")
+                }
+                _ => {}
+            }
+        }
+    };
 
     let (exited_tx, exited_rx) = watch::channel(false);
     let pumps: Vec<_> = outputs
@@ -237,6 +263,7 @@ pub async fn run_session(conn: OwnedFd, spec: SessionSpec) -> i32 {
                 }
                 let _ = child.start_kill();
                 let _ = child.wait().await;
+                remove_record(record);
                 for pump in pumps {
                     pump.abort();
                     let _ = pump.await;
@@ -252,6 +279,7 @@ pub async fn run_session(conn: OwnedFd, spec: SessionSpec) -> i32 {
             child.wait().await
         }
     };
+    remove_record(record);
 
     // The command has exited, so everything it wrote is already in the pipe or
     // PTY. The pumps forward that and stop; they do not wait for a background
@@ -597,6 +625,10 @@ fn spawn(spec: &SessionSpec) -> std::io::Result<Spawned> {
     let (mut cmd, identity) = base_command(spec)?;
     if let Some(cgroup) = spec.cgroup {
         crate::container::start_in_cgroup(&mut cmd, cgroup)?;
+    }
+    // Before `run_as`: the record is written as root.
+    if let Some(dir) = spec.record_in {
+        crate::exec_record::record_in_child(&mut cmd, std::path::Path::new(dir))?;
     }
 
     if spec.tty {

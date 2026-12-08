@@ -92,6 +92,10 @@ pub async fn run() -> Result<()> {
     system::raise_resource_limits();
     system::raise_cgroup_pids_limit();
     system::create_kvm_device();
+    // The exec commands of an agent that died: their sessions' connections closed with it
+    // and the host took them for ended, but nothing killed them (#2305). Before any exec
+    // opens, so every record is the dead agent's.
+    crate::exec_record::end_recorded_sessions(std::path::Path::new(crate::exec_record::DIR));
     // An agent that systemd started after the one that launched this boot's container died
     // (#2158) takes that container over. It does not repeat the boot: the resolvers and the
     // IPv6 address of the boot command line are the source's in a restored clone, whose
@@ -795,6 +799,9 @@ async fn finish(
         image_store,
     } = mounted;
 
+    // Test-only: the container is gone and the VM still runs; an agent killed here leaves
+    // its successor nothing to wait for but the recorded exit code.
+    failpoint::hit_async("finish.pre_exit_notify").await;
     crate::vsock::notify_container_exit(exit_code);
 
     mounts::unmount_paths(&mounted_fuse_paths, "FUSE volume");

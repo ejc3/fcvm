@@ -638,6 +638,40 @@ fn engine_needs_a_start(
 /// How long after a failed start an engine is tried again.
 const ENGINE_RETRY: Duration = Duration::from_secs(5);
 
+/// The least time between one worker's start and the next start of its slot: a worker that
+/// exits at once (a missing module, a bad viewport) would otherwise be started again as fast
+/// as it exits.
+const WORKER_RESPAWN_PACE: Duration = Duration::from_secs(5);
+
+/// What a worker log may hold before a started-again worker begins a new one.
+const WORKER_LOG_LIMIT: u64 = 8 * 1024 * 1024;
+
+/// How much longer a slot waits before its worker is started again, given how long the last
+/// one lived.
+fn respawn_wait(lived: Duration) -> Duration {
+    WORKER_RESPAWN_PACE.saturating_sub(lived)
+}
+
+/// Whether a slot waiting to be filled is due at `now`.
+fn respawn_is_due(at: Option<Instant>, now: Instant) -> bool {
+    at.is_some_and(|t| t <= now)
+}
+
+/// A worker's log. The first worker of a slot in a run (`keep` none) begins a new one; a
+/// worker started again keeps the one before it wrote (what shows why it exited), until the
+/// file passes `keep` bytes.
+fn worker_log(dir: &Path, name: &str, keep: Option<u64>) -> Result<std::fs::File> {
+    let path = dir.join(name);
+    let big = keep.is_none_or(|limit| std::fs::metadata(&path).is_ok_and(|m| m.len() > limit));
+    std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(!big)
+        .truncate(big)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))
+}
+
 /// A job a worker carries.
 struct Job {
     seq: u64,
@@ -657,6 +691,11 @@ impl Job {
     }
 }
 
+/// Whether a worker's output line is its ready line, `{"ready": true, ...}`.
+fn is_ready_line(line: &str) -> bool {
+    serde_json::from_str::<Value>(line).is_ok_and(|row| row["ready"] == json!(true))
+}
+
 /// Why a worker's row says a clone outlived its teardown, if it does.
 fn survivor_of(row: &Value) -> Option<String> {
     (row["survived"] == json!(true)).then(|| row["error"].as_str().unwrap_or("unknown").to_string())
@@ -667,6 +706,11 @@ struct Worker {
     stdin: Option<ChildStdin>,
     ready: bool,
     job: Option<Job>,
+    /// When it was started.
+    started: Instant,
+    /// A slot with no worker: when a new one is started (a worker that exited soon after its
+    /// start, or a start that failed).
+    respawn_at: Option<Instant>,
 }
 
 enum Event {
@@ -707,9 +751,14 @@ fn spawn_worker(
     index: usize,
     join: &Join,
     tx: &mpsc::UnboundedSender<Event>,
+    again: bool,
 ) -> Result<Worker> {
     let name = SIDES[side];
-    let (_, log) = log_file(&spec.logs, &format!("worker-{name}-{index}.log"))?;
+    let log = worker_log(
+        &spec.logs,
+        &format!("worker-{name}-{index}.log"),
+        again.then_some(WORKER_LOG_LIMIT),
+    )?;
     let mut cmd = std::process::Command::new("python3");
     cmd.arg(spec.bench.join("renders_worker.py"))
         .args(["--side", name, "--index", &index.to_string()])
@@ -753,6 +802,8 @@ fn spawn_worker(
         stdin,
         ready: false,
         job: None,
+        started: Instant::now(),
+        respawn_at: None,
     })
 }
 
@@ -1044,13 +1095,33 @@ impl Module {
         let s = &mut self.sides[side];
         let status = s.workers[index].child.try_wait().ok().flatten();
         tracing::warn!(target: "renders", side = SIDES[side], index, ?status, "a worker exited");
-        s.respawns += 1;
-        match spawn_worker(&s.spec, side, index, &s.drivers, &self.tx) {
-            Ok(w) => s.workers[index] = w,
-            Err(e) => {
-                tracing::error!(target: "renders", side = SIDES[side], index, "no new worker: {e:#}");
-                s.workers[index].ready = false;
-                s.workers[index].stdin = None;
+        // The old worker's handle stays until the slot has a new one.
+        s.workers[index].ready = false;
+        s.workers[index].stdin = None;
+        let wait = respawn_wait(s.workers[index].started.elapsed());
+        s.workers[index].respawn_at = Some(Instant::now() + wait);
+        if wait.is_zero() {
+            self.respawn_due(side);
+        }
+    }
+
+    /// Start a worker in each slot of `side` whose wait is over. A start that fails is tried
+    /// again after the pace, so the slot is not left without a worker for the run.
+    fn respawn_due(&mut self, side: usize) {
+        let s = &mut self.sides[side];
+        for index in 0..s.workers.len() {
+            if !respawn_is_due(s.workers[index].respawn_at, Instant::now()) {
+                continue;
+            }
+            match spawn_worker(&s.spec, side, index, &s.drivers, &self.tx, true) {
+                Ok(w) => {
+                    s.respawns += 1;
+                    s.workers[index] = w;
+                }
+                Err(e) => {
+                    tracing::error!(target: "renders", side = SIDES[side], index, "no new worker: {e:#}");
+                    s.workers[index].respawn_at = Some(Instant::now() + WORKER_RESPAWN_PACE);
+                }
             }
         }
     }
@@ -1111,6 +1182,9 @@ impl Module {
                 "busy_workers": s.workers.iter().filter(|w| w.job.is_some()).count(),
                 "pool_waits": s.pool_waits, "respawns": s.respawns,
             });
+        }
+        for side in 0..2 {
+            self.respawn_due(side);
         }
         // An engine that died, or whose renders keep failing, is started again.
         for index in 0..self.engines.len() {
@@ -2190,7 +2264,7 @@ async fn start(
         });
         let mut workers = Vec::new();
         for index in 0..counts[side] as usize {
-            workers.push(spawn_worker(&spec, side, index, &drivers, &tx)?);
+            workers.push(spawn_worker(&spec, side, index, &drivers, &tx, false)?);
         }
         sides.push(Side {
             group,
@@ -2217,10 +2291,7 @@ async fn start(
             .await
             .map_err(|_| anyhow::anyhow!("{waiting} workers were not ready within 120 s"))?;
         match event {
-            Some(Event::Line { side, index, line })
-                if serde_json::from_str::<Value>(&line)
-                    .is_ok_and(|row| row["ready"] == json!(true)) =>
-            {
+            Some(Event::Line { side, index, line }) if is_ready_line(&line) => {
                 sides[side].workers[index].ready = true;
                 waiting -= 1;
             }
@@ -2248,6 +2319,13 @@ async fn start(
     }
     wall.cap(FCVM, max_fcvm.max(1));
     wall.cap(KITE, args.max_engines.max(1));
+    // A side left out (`--max-fcvm 0`, `--max-engines 0`) has no level to report.
+    if !want_fcvm {
+        wall.off(FCVM);
+    }
+    if args.max_engines == 0 {
+        wall.off(KITE);
+    }
     let viewport = ("viewport".to_string(), args.viewport.clone());
     fcvm_setup.insert(viewport.0.clone(), viewport.1.clone());
     kite_setup.insert(viewport.0, viewport.1);
@@ -3085,6 +3163,104 @@ mod tests {
         let none = run.find("        None\n    };").unwrap();
         assert!(guard < term && term < none);
         assert_eq!(source.matches("SignalKind::terminate()").count(), 1);
+    }
+
+    /// A worker that exits at once is not started again at once, a failed start is tried again,
+    /// and the log of the worker before it is kept.
+    #[test]
+    fn a_worker_that_exits_at_once_is_started_again_after_the_pace() {
+        assert_eq!(respawn_wait(Duration::ZERO), WORKER_RESPAWN_PACE);
+        assert_eq!(
+            respawn_wait(Duration::from_secs(2)),
+            WORKER_RESPAWN_PACE - Duration::from_secs(2)
+        );
+        assert_eq!(respawn_wait(WORKER_RESPAWN_PACE * 3), Duration::ZERO);
+        let now = Instant::now();
+        assert!(!respawn_is_due(None, now));
+        assert!(!respawn_is_due(Some(now + Duration::from_secs(1)), now));
+        assert!(respawn_is_due(Some(now), now));
+        let source = include_str!("mod.rs");
+        let gone = &source[source.find("    async fn gone(&mut self").unwrap()..];
+        let gone = &gone[..gone.find("    fn respawn_due").unwrap()];
+        assert!(gone.contains("respawn_wait("), "gone() waits out the pace");
+        assert!(
+            !gone.contains("spawn_worker("),
+            "gone() starts nothing itself"
+        );
+        let due = &source[source.find("    fn respawn_due").unwrap()..];
+        let due = &due[..due.find("    async fn engine(").unwrap()];
+        assert!(
+            due.contains("respawn_at = Some(Instant::now() + WORKER_RESPAWN_PACE)"),
+            "a failed start is tried again"
+        );
+        assert!(
+            due.contains("respawn_is_due(") && due.contains("&self.tx, true)"),
+            "a started-again worker appends to its log, on the pace"
+        );
+        assert!(
+            due.contains("Ok(w) => {\n                    s.respawns += 1;")
+                && source[..source.find("#[cfg(test)]").unwrap()]
+                    .matches("s.respawns += 1")
+                    .count()
+                    == 1,
+            "respawns counts started workers, not attempts"
+        );
+        assert!(
+            due.contains(
+                "if !respawn_is_due(s.workers[index].respawn_at, Instant::now()) {\n                continue;"
+            ),
+            "a slot is filled only when it is due"
+        );
+        let first = &source[source.find("workers.push(spawn_worker(").unwrap()..];
+        assert!(
+            first.starts_with(
+                "workers.push(spawn_worker(&spec, side, index, &drivers, &tx, false)?)"
+            ),
+            "a run's first worker begins a new log"
+        );
+        let tick = &source[source.find("    async fn tick(&mut self").unwrap()..];
+        assert!(tick[..tick.find("self.wall.step(").unwrap()].contains("respawn_due("));
+    }
+
+    #[test]
+    fn a_started_again_workers_log_keeps_what_the_one_before_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-fcvm-0.log");
+        for line in ["first death\n", "second death\n"] {
+            let mut f = worker_log(dir.path(), "worker-fcvm-0.log", Some(1024)).unwrap();
+            f.write_all(line.as_bytes()).unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "first death\nsecond death\n"
+        );
+        // past its limit the next worker begins a new one
+        let mut f = worker_log(dir.path(), "worker-fcvm-0.log", Some(5)).unwrap();
+        f.write_all(b"third\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "third\n");
+        // the first worker of a slot in a later run does not meet the last run's log
+        f.write_all(b"more\n").unwrap();
+        let mut f = worker_log(dir.path(), "worker-fcvm-0.log", None).unwrap();
+        f.write_all(b"fresh\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "fresh\n");
+    }
+
+    #[test]
+    fn only_a_ready_true_line_is_a_workers_ready_line() {
+        assert!(is_ready_line(r#"{"ready": true, "pid": 4242}"#));
+        assert!(!is_ready_line(r#"{"ready": false}"#));
+        assert!(!is_ready_line(r#"{"ready": "true"}"#));
+        assert!(!is_ready_line(r#"{"seq": 1, "ok": true}"#));
+        assert!(!is_ready_line("ready"));
+        assert!(!is_ready_line(""));
+    }
+
+    #[test]
+    fn a_side_left_out_is_off_in_the_wall() {
+        let source = include_str!("mod.rs");
+        let start = &source[source.find("\nasync fn start(\n").unwrap()..];
+        assert!(start.contains("if !want_fcvm {\n        wall.off(FCVM);"));
+        assert!(start.contains("if args.max_engines == 0 {\n        wall.off(KITE);"));
     }
 
     /// A rotation whose new file cannot be made leaves no handle on the renamed file: the

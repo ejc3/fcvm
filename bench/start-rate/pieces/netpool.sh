@@ -4,7 +4,7 @@
 # then stops the pool and waits for the kernel to finish destroying its namespaces.
 # Usage: netpool.sh OUT_ROOT   (env: RUNGS, C:COUNT pairs; ALIVE, default 1000; SLOTS,
 #        default ALIVE + the largest COUNT; FCVM, the fcvm binary; TRACE=1 to also run each
-#        cell under kernel.bt and summarize it with rtnl.py)
+#        cell under kernel.bt (kernel-kprobe.bt without BTF) and summarize it with rtnl.py)
 set -uo pipefail
 out_root=$1
 RUNGS=${RUNGS:-"1:200 32:1000 128:1000 512:1000"}
@@ -60,12 +60,13 @@ for rung in $RUNGS; do
   c=${rung%%:*}; n=${rung##*:}
   cell "$out_root/plain" "$c" "$n"
   if [ -n "${TRACE:-}" ]; then
+    [ -n "${tracer_bt:-}" ] || tracer_bt=$("$here/tracer.sh") || exit 1
     traced=$out_root/traced/netpool-c$c-n$n-a$ALIVE
     mkdir -p "$out_root/traced"
     if ! ARGS="--netpool-socket $socket --steady-secs 5" cell_done "$traced"; then
       quiet "traced netpool C=$c" || continue
       rm -f "$traced.bt" "$traced.bt.err"
-      sudo bpftrace "$here/kernel.bt" > "$traced.bt" 2> "$traced.bt.err" &
+      sudo bpftrace "$tracer_bt" > "$traced.bt" 2> "$traced.bt.err" &
       bt=$!
       sleep 8
       cell "$out_root/traced" "$c" "$n"
