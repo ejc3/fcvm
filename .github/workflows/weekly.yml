@@ -46,6 +46,9 @@ jobs:
       # with Account::offline and hold no RSA private key.
       - name: Audit fleet/minecraft
         working-directory: fcvm/fleet/minecraft
+        # Not the workspace's pinned nightly: cargo-audit reads only the lock.
+        env:
+          RUSTUP_TOOLCHAIN: 1.93.0
         run: cargo audit --ignore RUSTSEC-2023-0071
 
   benchmarks:
