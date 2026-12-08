@@ -46,7 +46,9 @@ pub struct Reaped {
     pub resources_left: usize,
     /// Memory server sockets of the snapshot removed because their process was gone.
     pub sockets: usize,
-    /// Sockets of gone memory servers of the snapshot that the sweep could not remove.
+    /// Sockets of gone memory servers of the snapshot that the sweep could not remove, and
+    /// what it could not look at: a socket whose owner's /proc entry could not be read, a
+    /// data directory or entry it could not list (each logged with its error).
     #[serde(default)]
     pub sockets_left: usize,
     /// The stale-state sweep did not run (its lock could not be opened, or another sweep
@@ -138,15 +140,20 @@ fn remove_dead_sockets(
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return out,
-        Err(_) => {
+        Err(error) => {
+            tracing::warn!(dir = %dir.display(), %error, "cannot list the data directory for memory server sockets");
             out.left += 1;
             return out;
         }
     };
     for e in entries {
-        let Ok(e) = e else {
-            out.left += 1;
-            continue;
+        let e = match e {
+            Ok(e) => e,
+            Err(error) => {
+                tracing::warn!(dir = %dir.display(), %error, "cannot read an entry of the data directory");
+                out.left += 1;
+                continue;
+            }
         };
         let name = e.file_name();
         let Some((pid, start)) = socket_owner(&name.to_string_lossy(), tag) else {
@@ -155,7 +162,8 @@ fn remove_dead_sockets(
         match alive(pid, start) {
             Ok(true) => continue,
             Ok(false) => {}
-            Err(_) => {
+            Err(error) => {
+                tracing::warn!(pid, %error, "cannot tell whether a memory server is running; its socket is left");
                 out.left += 1;
                 continue;
             }

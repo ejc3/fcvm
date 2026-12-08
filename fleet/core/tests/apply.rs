@@ -2376,6 +2376,44 @@ fn a_gpu_host_that_becomes_a_renders_host_leaves_the_wake_and_the_failure_list()
     );
     assert!(!s.fleet.reclaimed.contains_key("r1"));
     assert!(s.fleet.hosts.is_empty());
+    // the GPU host that is a GPU host renders, and the record closes
+    s = apply(s, &hello(113000, "h1", 1));
+    s = apply(s, &running(120000, "h1", "slot-1"));
+    s = apply(s, &Event::Tick { at: 121000 });
+    assert!(
+        !fleet_core::apply::wake_open(&s.fleet.power),
+        "the wake's record stays open: {:?}",
+        s.fleet.power.hosts
+    );
+}
+
+/// A name that had already rendered in the wake keeps its closed record: dropping the only
+/// entry would open it again.
+#[test]
+fn a_renders_hello_does_not_reopen_a_closed_wake_record() {
+    let config = config_with(serde_json::json!({
+        "power_managed": true, "idle_scale_down_secs": 60, "ec2_max": 0
+    }));
+    let mut s = State::new(config, 0);
+    for e in events(serde_json::json!([
+        {"type": "viewer_joined", "at": 1000, "viewer": "v1", "client": "192.0.2.70"},
+        {"type": "visibility", "at": 1100, "viewer": "v1", "visible": false},
+        {"type": "tick", "at": 62000},
+        {"type": "visibility", "at": 100000, "viewer": "v1", "visible": true},
+        {"type": "tick", "at": 100500},
+    ])) {
+        s = apply(s, &e);
+    }
+    s = apply(s, &hello(111000, "h1", 1));
+    s = apply(s, &running(120000, "h1", "slot-1"));
+    s = apply(s, &Event::Tick { at: 121000 });
+    assert!(!fleet_core::apply::wake_open(&s.fleet.power));
+    s = apply(s, &renders_hello(122000, "h1"));
+    assert!(
+        !fleet_core::apply::wake_open(&s.fleet.power),
+        "{:?}",
+        s.fleet.power.hosts
+    );
 }
 
 /// Pages mode's host's frame socket is named like a host's aggregator: `renders-<host>`

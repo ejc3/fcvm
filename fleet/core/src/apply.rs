@@ -1946,7 +1946,15 @@ fn leave_wall(state: &mut State, host: &str, at: u64) {
     let f = &mut state.fleet;
     // The wake's record would otherwise wait for a host that renders no tile, and the
     // failure list would name it.
-    f.power.hosts.remove(host);
+    // A record of a host that already rendered stays: removing the only entry of a closed
+    // record would open it again.
+    if f.power
+        .hosts
+        .get(host)
+        .is_some_and(|w| w.rendering_at.is_none())
+    {
+        f.power.hosts.remove(host);
+    }
     f.reclaimed.remove(host);
     if f.hosts.remove(host).is_none() {
         return;

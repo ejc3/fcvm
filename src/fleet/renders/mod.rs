@@ -652,11 +652,17 @@ fn respawn_wait(lived: Duration) -> Duration {
     WORKER_RESPAWN_PACE.saturating_sub(lived)
 }
 
-/// A worker's log: the one the worker before it wrote is kept (what shows why it exited),
-/// until it passes [`WORKER_LOG_LIMIT`].
-fn worker_log(dir: &Path, name: &str, limit: u64) -> Result<std::fs::File> {
+/// Whether a slot waiting to be filled is due at `now`.
+fn respawn_is_due(at: Option<Instant>, now: Instant) -> bool {
+    at.is_some_and(|t| t <= now)
+}
+
+/// A worker's log. The first worker of a slot in a run (`keep` none) begins a new one; a
+/// worker started again keeps the one before it wrote (what shows why it exited), until the
+/// file passes `keep` bytes.
+fn worker_log(dir: &Path, name: &str, keep: Option<u64>) -> Result<std::fs::File> {
     let path = dir.join(name);
-    let big = std::fs::metadata(&path).is_ok_and(|m| m.len() > limit);
+    let big = keep.is_none_or(|limit| std::fs::metadata(&path).is_ok_and(|m| m.len() > limit));
     std::fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -745,12 +751,13 @@ fn spawn_worker(
     index: usize,
     join: &Join,
     tx: &mpsc::UnboundedSender<Event>,
+    again: bool,
 ) -> Result<Worker> {
     let name = SIDES[side];
     let log = worker_log(
         &spec.logs,
         &format!("worker-{name}-{index}.log"),
-        WORKER_LOG_LIMIT,
+        again.then_some(WORKER_LOG_LIMIT),
     )?;
     let mut cmd = std::process::Command::new("python3");
     cmd.arg(spec.bench.join("renders_worker.py"))
@@ -1103,15 +1110,14 @@ impl Module {
     fn respawn_due(&mut self, side: usize) {
         let s = &mut self.sides[side];
         for index in 0..s.workers.len() {
-            if s.workers[index]
-                .respawn_at
-                .is_none_or(|t| t > Instant::now())
-            {
+            if !respawn_is_due(s.workers[index].respawn_at, Instant::now()) {
                 continue;
             }
-            s.respawns += 1;
-            match spawn_worker(&s.spec, side, index, &s.drivers, &self.tx) {
-                Ok(w) => s.workers[index] = w,
+            match spawn_worker(&s.spec, side, index, &s.drivers, &self.tx, true) {
+                Ok(w) => {
+                    s.respawns += 1;
+                    s.workers[index] = w;
+                }
                 Err(e) => {
                     tracing::error!(target: "renders", side = SIDES[side], index, "no new worker: {e:#}");
                     s.workers[index].respawn_at = Some(Instant::now() + WORKER_RESPAWN_PACE);
@@ -2258,7 +2264,7 @@ async fn start(
         });
         let mut workers = Vec::new();
         for index in 0..counts[side] as usize {
-            workers.push(spawn_worker(&spec, side, index, &drivers, &tx)?);
+            workers.push(spawn_worker(&spec, side, index, &drivers, &tx, false)?);
         }
         sides.push(Side {
             group,
@@ -3169,6 +3175,10 @@ mod tests {
             WORKER_RESPAWN_PACE - Duration::from_secs(2)
         );
         assert_eq!(respawn_wait(WORKER_RESPAWN_PACE * 3), Duration::ZERO);
+        let now = Instant::now();
+        assert!(!respawn_is_due(None, now));
+        assert!(!respawn_is_due(Some(now + Duration::from_secs(1)), now));
+        assert!(respawn_is_due(Some(now), now));
         let source = include_str!("mod.rs");
         let gone = &source[source.find("    async fn gone(&mut self").unwrap()..];
         let gone = &gone[..gone.find("    fn respawn_due").unwrap()];
@@ -3192,7 +3202,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("worker-fcvm-0.log");
         for line in ["first death\n", "second death\n"] {
-            let mut f = worker_log(dir.path(), "worker-fcvm-0.log", 1024).unwrap();
+            let mut f = worker_log(dir.path(), "worker-fcvm-0.log", Some(1024)).unwrap();
             f.write_all(line.as_bytes()).unwrap();
         }
         assert_eq!(
@@ -3200,9 +3210,14 @@ mod tests {
             "first death\nsecond death\n"
         );
         // past its limit the next worker begins a new one
-        let mut f = worker_log(dir.path(), "worker-fcvm-0.log", 5).unwrap();
+        let mut f = worker_log(dir.path(), "worker-fcvm-0.log", Some(5)).unwrap();
         f.write_all(b"third\n").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "third\n");
+        // the first worker of a slot in a later run does not meet the last run's log
+        f.write_all(b"more\n").unwrap();
+        let mut f = worker_log(dir.path(), "worker-fcvm-0.log", None).unwrap();
+        f.write_all(b"fresh\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "fresh\n");
     }
 
     #[test]
