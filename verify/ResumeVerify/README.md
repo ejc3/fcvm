@@ -84,7 +84,7 @@ guest-step lemmas (`Guest0.lean`, `Guest1.lean`) are most of the library's build
 |---|---|
 | `Spec.lean` | The state, the guest's steps, KVM's rules with file and line, the save, the restore one request at a time (`Op`, `apply`), what a VMM writes to a paused source (`SrcOp`, `srcApply`), `step`, `Reachable`. `Rules` is the rule books' type, `Cfg` what exists around the guest |
 | `Labels.lean` | The list of steps the search expands, and `labels_complete`: none is left out |
-| `Today.lean` | `cloudHypervisor` (a354afd77), `cloudHypervisorRepin` (the fork's fix branch, 4c327e57), `cloudHypervisorUpstream` (upstream main at 4969a51a3d3f, `clock_restore_mode` preserve or advance), `forkBefore630` (ba79650e), `forkDefault` (df341d66cfef, `main`'s default pin), `forkNested` (8750b5219068, `main`'s nested arm64 pin), `forkChain` (96d35ac08e49, the chain #2211 moves to) |
+| `Today.lean` | `cloudHypervisor` (a354afd77), `cloudHypervisorRepin` (the fork's fix branch, 4c327e57), `cloudHypervisorUpstream` (upstream main at 4969a51a3d3f, `clock_restore_mode` preserve or advance), `forkBefore630` (ba79650e), `forkDefault` (df341d66cfef, `main`'s default pin), `forkNested` (8750b5219068, the nested arm64 pin at da5f2bb22), `forkChain` (96d35ac08e49, the chain #2211 moves to) |
 | `Design.lean` | `Design.cloudHypervisor`, `Design.firecracker`: each VMM with the five repairs |
 | `Mutants.lean` | 27 mutants of the designs: each repair put back, and things a VMM must not do |
 | `Properties.lean` | R1 to R6 as tests on a state |
@@ -140,7 +140,7 @@ books; `fork-chain` runs in all eight.
 | `cloud-hypervisor-upstream-advance` | lostDeviceIrq@5 (level device only) | holds | holds | source: clockOff@3. Clone: clockOffClone@5, ahead by the host time since the pause | proved | holds |
 | `fork-default` (df341d66cfef, `main`'s default pin) | lostDeviceIrq@4 (level device only) | holds | holds | clockOff@3 | proved [b] | holds |
 | `fork-before-630` (NV2) [a] | timerCannotFire@6 (`CNTVOFF_EL2` not zero) | lostNestedMask@5 | holds | clockOff@3 (gaps), @4 (pause in place), @5 (`CNTVOFF_EL2` not zero) | proved [b] | holds |
-| `fork-nested` (8750b5219068, `main`'s nested pin; NV2) [a] | holds | lostNestedMask@5 | holds | clockOff@5, only by the two gaps of `BREAKS.md`, 6 | proved [b] | holds |
+| `fork-nested` (8750b5219068, the nested pin at da5f2bb22; NV2) [a] | holds | lostNestedMask@5 | holds | clockOff@5, only by the two gaps of `BREAKS.md`, 6 | proved [b] | holds |
 | `fork-chain` (96d35ac08e49, the target of #2211, not yet pinned; also NV2 [a]) | lostDeviceIrq@4 (level device only) | holds | holds | holds | proved [b] | holds |
 | `design-cloud-hypervisor` | proved | proved | proved | proved | proved | proved |
 | `design-firecracker` (also NV2 [a]) | proved | proved | proved | proved | proved [b] | proved |

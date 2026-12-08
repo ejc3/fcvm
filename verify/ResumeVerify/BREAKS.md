@@ -327,15 +327,15 @@ kind as `-- sourceKicked`.
   has anything new (a354afd77 virtio-devices/src/device.rs:404-431; upstream device.rs:483-485),
   "to avoid a livelock". An interrupt with nothing behind it on every resume, in place or of a
   clone (`cloudHypervisor_kicks`). A virtio driver's handler finds nothing and returns.
-- **The fork at ba79650e and on the nested pin raises the vsock event queue's interrupt at
-  every resume** (vsock/device.rs:408-424), also on a pause and resume with no save. Read only,
-  and at the device, outside this model: the same lines set `pending_event_ack`, which gates
-  the device's receive path on an acknowledgement the guest sends only after a reset event. On
-  a pause and resume with no save there is no such event, and the default pin's own comment
-  (device.rs:411-432 at 2a33289b) says what follows: host-initiated connections hang. The
-  default pin signals and arms only when an event was published (a34d51c9, which the nested
-  pin's branch does not carry). On the nested pin a pause whose save does not happen (a
-  snapshot that fails after the pause) is the case. #2180.
+- **The fork at ba79650e and the nested pin up to 790258178c97 raise the vsock event queue's
+  interrupt at every resume** (vsock/device.rs:408-424), also on a pause and resume with no
+  save. Read only, and at the device, outside this model: the same lines set
+  `pending_event_ack`, which gates the device's receive path on an acknowledgement the guest
+  sends only after a reset event. On a pause and resume with no save there is no such event,
+  and host-initiated connections hang (#2180). The default pin, and the nested pin from
+  0f9feb269154 on, carry a34d51c9: the save arms the gate, the snapshot keeps it, and a resume
+  signals the event queue only while it is armed. `Today.forkNested` models 8750b5219068 and
+  keeps its `.kick`.
 - **The nested pin's resume issues `KVM_ARM_SET_COUNTER_OFFSET`** (the freeze, 4).
 - Nothing else on either VMM's pause, save or resume writes to KVM: the vGIC and vCPU saves
   are reads, and `KVM_DEV_ARM_VGIC_SAVE_PENDING_TABLES` and the ITS table save write guest
