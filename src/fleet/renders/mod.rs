@@ -157,6 +157,16 @@ fn pool_has_room(total: u64, room: u64, clone_pages: u64, busy: u64) -> bool {
     (busy + 2) * clone_pages <= total && room >= clone_pages
 }
 
+/// Run an engine start so that a panic in it is an `Err` the module handles like a failed
+/// start (the engine is tried again after `ENGINE_RETRY`), not a start that sends nothing.
+async fn guarded_start<T>(start: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    use futures_util::FutureExt;
+    match std::panic::AssertUnwindSafe(start).catch_unwind().await {
+        Ok(result) => result,
+        Err(_) => Err(anyhow::anyhow!("the engine start panicked")),
+    }
+}
+
 /// Workers of the fcvm side for `most` renders in flight: half as many again, and two more,
 /// because a clone's teardown outlasts its answer and the next clone starts meanwhile.
 fn fcvm_workers(most: u32) -> u32 {
@@ -178,6 +188,13 @@ fn pool_cap(total: u64, clone_pages: u64) -> u32 {
     most
 }
 
+/// The pages the module may plan its side on at its start. Nothing of the module's own holds
+/// any then, so the pages the kernel reports free and unreserved are all it can have; pages
+/// another process holds are not counted in them, though `HugePages_Total` counts them.
+fn startup_pool(total: u64, room: u64) -> u64 {
+    total.min(room)
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::Digest;
     hex::encode(sha2::Sha256::digest(bytes))
@@ -194,54 +211,97 @@ pub struct Bounds {
     pub failed_clone_logs: usize,
 }
 
+/// What makes a records file.
+type Opener = Box<dyn FnMut(&Path) -> std::io::Result<std::fs::File> + Send>;
+
 /// A records file of JSON lines. With a limit, a line that would take it past the limit
 /// first renames it to `<name>.1` (replacing the one before) and starts a new one, so the file
 /// and its previous one hold at most twice the limit and a reader sees whole lines.
 struct Records {
     path: PathBuf,
-    out: std::io::BufWriter<std::fs::File>,
+    /// `None` after a rotation whose new file could not be made: lines are dropped, not
+    /// written to the renamed file, until a later line's rotation makes one.
+    out: Option<std::io::BufWriter<std::fs::File>>,
     written: u64,
     limit: Option<u64>,
+    /// Makes the file at `path` (a failure to is a test's).
+    open: Opener,
+    /// Lines dropped while no file is open, reported when a file is made again.
+    dropped: u64,
+    /// A rotation has failed and none has worked since: the warning is given once.
+    failing: bool,
+    /// Warnings given for failed rotations (one a streak).
+    warned: u64,
 }
 
 impl Records {
     fn create(path: PathBuf, limit: Option<u64>) -> std::io::Result<Self> {
-        let out = std::io::BufWriter::new(std::fs::File::create(&path)?);
+        let out = Some(std::io::BufWriter::new(std::fs::File::create(&path)?));
         Ok(Records {
             path,
             out,
             written: 0,
             limit,
+            open: Box::new(|path| std::fs::File::create(path)),
+            dropped: 0,
+            failing: false,
+            warned: 0,
         })
     }
 
     fn line(&mut self, line: &str) {
         let size = line.len() as u64 + 1;
-        if self
-            .limit
-            .is_some_and(|limit| self.written > 0 && self.written + size > limit)
+        if self.out.is_none()
+            || self
+                .limit
+                .is_some_and(|limit| self.written > 0 && self.written + size > limit)
         {
-            if let Err(e) = self.rotate() {
-                tracing::warn!(target: "renders", "rotating {}: {e}", self.path.display());
+            match self.rotate() {
+                Ok(()) if self.dropped > 0 => {
+                    self.failing = false;
+                    tracing::warn!(target: "renders", "{} records again; {} lines were dropped", self.path.display(), self.dropped);
+                    self.dropped = 0;
+                }
+                Ok(()) => self.failing = false,
+                // One warning for a failure that goes on (a full disk would otherwise log
+                // one for every line), and the count when it ends.
+                Err(e) if !self.failing => {
+                    self.failing = true;
+                    self.warned += 1;
+                    tracing::warn!(target: "renders", "rotating {}: {e}", self.path.display());
+                }
+                Err(_) => {}
             }
         }
-        if writeln!(self.out, "{line}").is_ok() {
-            self.written += size;
+        if let Some(out) = self.out.as_mut() {
+            if writeln!(out, "{line}").is_ok() {
+                self.written += size;
+            }
+        } else {
+            self.dropped += 1;
         }
     }
 
+    /// Rename the file to `<name>.1` and open a new one with `open`. When the new file
+    /// cannot be made the old handle is dropped, so nothing more is written to the renamed
+    /// file (which would grow past the limit), and the next line tries again.
     fn rotate(&mut self) -> std::io::Result<()> {
-        self.out.flush()?;
-        let mut previous = self.path.clone().into_os_string();
-        previous.push(".1");
-        std::fs::rename(&self.path, previous)?;
-        self.out = std::io::BufWriter::new(std::fs::File::create(&self.path)?);
+        if let Some(out) = self.out.as_mut() {
+            out.flush()?;
+            let mut previous = self.path.clone().into_os_string();
+            previous.push(".1");
+            std::fs::rename(&self.path, previous)?;
+            self.out = None;
+        }
         self.written = 0;
+        self.out = Some(std::io::BufWriter::new((self.open)(&self.path)?));
         Ok(())
     }
 
     fn flush(&mut self) {
-        let _ = self.out.flush();
+        if let Some(out) = self.out.as_mut() {
+            let _ = out.flush();
+        }
     }
 }
 
@@ -825,7 +885,7 @@ impl Module {
         // Kept, so the module can end every start that is under way before it lets its
         // reaper go: a start that ran on would put a process into a cgroup being removed.
         self.starting.spawn(async move {
-            let result = spec.recycle(index, join, old).await;
+            let result = guarded_start(spec.recycle(index, join, old)).await;
             let _ = tx.send(Event::Engine { index, result });
         });
     }
@@ -1956,7 +2016,9 @@ async fn start(
             if clone_pages > 0 { "2 MiB" } else { "4 KiB" }.into(),
         );
         fcvm_setup.insert("kernel".into(), release.to_string());
-        let (pool, _) = hugepages(&std::fs::read_to_string("/proc/meminfo").unwrap_or_default());
+        let (total, room) =
+            hugepages(&std::fs::read_to_string("/proc/meminfo").unwrap_or_default());
+        let pool = startup_pool(total, room);
         let carries = pool_cap(pool, clone_pages);
         anyhow::ensure!(
             carries >= 1,
@@ -2580,6 +2642,9 @@ mod tests {
         let claimed = at("lock.claim(&args.run_dir)?;");
         let reaper = at("reap::Reaper::start(");
         assert!(usable < swept && swept < claimed && claimed < reaper);
+        // and before anything is made in the records' directory, which may sit in the path
+        let made = at("std::fs::create_dir_all(&args.out)?;");
+        assert!(claimed < made && made < reaper);
     }
 
     fn two_pages() -> Vec<RendersPage> {
@@ -3020,6 +3085,87 @@ mod tests {
         let none = run.find("        None\n    };").unwrap();
         assert!(guard < term && term < none);
         assert_eq!(source.matches("SignalKind::terminate()").count(), 1);
+    }
+
+    /// A rotation whose new file cannot be made leaves no handle on the renamed file: the
+    /// lines after it are dropped, not appended past the limit, and a later line makes the
+    /// file again.
+    #[test]
+    fn a_failed_rotation_does_not_keep_writing_to_the_renamed_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("renders.jsonl");
+        let mut r = Records::create(path.clone(), Some(100)).unwrap();
+        r.line("first");
+        r.open = Box::new(|_| Err(std::io::Error::other("no space")));
+        assert!(r.rotate().is_err());
+        for _ in 0..50 {
+            r.line("written after the failed rotation, to nowhere");
+        }
+        r.flush();
+        assert_eq!(
+            r.dropped, 50,
+            "every line the failed rotation left no file for"
+        );
+        let renamed = std::fs::read_to_string(dir.path().join("renders.jsonl.1")).unwrap();
+        assert_eq!(renamed, "first\n");
+        // once a file can be made again, the next line's own rotation makes it
+        r.open = Box::new(|path| std::fs::File::create(path));
+        r.line("again");
+        assert_eq!(r.dropped, 0);
+        r.flush();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "again\n");
+    }
+
+    /// A rotation that fails at the rename (the file stays open) is one failure streak, and a
+    /// later success ends it, so the warning is given once per streak and not for every line.
+    #[test]
+    fn a_failing_rename_is_one_streak() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("renders.jsonl");
+        let mut r = Records::create(path.clone(), Some(20)).unwrap();
+        r.line("0123456789");
+        // a non-empty directory at the target makes the rename fail
+        let previous = dir.path().join("renders.jsonl.1");
+        std::fs::create_dir(&previous).unwrap();
+        std::fs::write(previous.join("x"), "x").unwrap();
+        for _ in 0..5 {
+            r.line("0123456789");
+            assert!(r.failing, "the streak goes on");
+        }
+        assert_eq!(r.warned, 1, "one warning for the whole streak");
+        std::fs::remove_dir_all(&previous).unwrap();
+        r.line("0123456789");
+        assert!(!r.failing, "a rotation that works ends the streak");
+    }
+
+    /// An engine start that panics is an error result the module retries, so its engine does
+    /// not stay down for the run.
+    #[tokio::test]
+    async fn an_engine_start_that_panics_is_a_failed_start() {
+        let panicked: Result<u32> = guarded_start(async { panic!("start") }).await;
+        assert!(panicked.unwrap_err().to_string().contains("panicked"));
+        let fine: Result<u32> = guarded_start(async { Ok(7) }).await;
+        assert_eq!(fine.unwrap(), 7);
+        let source = include_str!("mod.rs");
+        let recycle = &source[source.find("    fn recycle(&mut self").unwrap()..];
+        let recycle = &recycle[..recycle.find("\n    }\n").unwrap()];
+        assert!(recycle.contains("guarded_start(spec.recycle("));
+    }
+
+    /// The side is planned on the pages the kernel can still give, not on `HugePages_Total`,
+    /// which counts pages another process holds.
+    #[test]
+    fn the_start_plans_on_the_pages_that_are_free_not_the_total() {
+        assert_eq!(startup_pool(34_000, 34_000), 34_000);
+        assert_eq!(startup_pool(34_000, 10_000), 10_000);
+        assert_eq!(
+            pool_cap(startup_pool(34_000, 10_000), 512),
+            pool_cap(10_000, 512)
+        );
+        let source = include_str!("mod.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap()];
+        assert!(source.contains("pool_cap(pool, clone_pages)"));
+        assert!(source.contains("startup_pool(total, room)"));
     }
 
     /// A bounded records file is renamed to `.1` before a line would take it past its limit,

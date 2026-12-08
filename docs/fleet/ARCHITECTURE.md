@@ -2488,6 +2488,11 @@ short, or that could not remove an entry, is finished by the next one. A directo
 files at a path nobody claimed is refused at start and never removed, and so is a lock file that
 holds anything else. A lock file removed while its directory holds a run's files leaves a
 directory the next start refuses until a person removes it.
+The lock is named for the run directory under its resolved parent, so two spellings of one path take
+one lock, and a `--run-dir` that is a symbolic link is refused; a start refused for
+someone's files removes the empty lock file it made. `fcvm fleet renders-reap` run by hand takes the
+lock itself and is refused while a module or another reaper holds it; the module's reaper is passed
+its own (`--lock-fd`).
 
 The module runs as a systemd service unit. Its children are ended by the reaper and, with the
 reaper gone too, by systemd stopping the unit: no child arms a parent-death signal, so under a

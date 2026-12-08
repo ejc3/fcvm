@@ -1180,6 +1180,10 @@ pub struct FleetRendersBenchArgs {
 pub struct FleetRendersReapArgs {
     #[arg(long)]
     pub watch_fd: i32,
+    /// The run directory's lock, flocked by the module and inherited by this process.
+    /// Without it the reaper takes the lock itself and refuses to sweep while it is held.
+    #[arg(long)]
+    pub lock_fd: Option<i32>,
     #[arg(long = "cgroup")]
     pub cgroup: Vec<std::path::PathBuf>,
     #[arg(long)]
