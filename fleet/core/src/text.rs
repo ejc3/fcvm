@@ -19,9 +19,9 @@ use icu_properties::props::{
 use icu_properties::script::ScriptWithExtensions;
 use icu_properties::{CodePointMapData, CodePointSetData};
 
-/// The Unicode version of the data `icu_properties` compiles in (its 2.1 releases).
-/// `the_character_data_is_unicode_17` fails when the locked data changes.
-pub const UNICODE_VERSION: &str = "17.0";
+/// The Unicode version of the data `icu_properties` compiles in (its 2.4 releases).
+/// `the_character_data_is_unicode_18` fails when the locked data changes.
+pub const UNICODE_VERSION: &str = "18.0";
 
 /// Characters that draw nothing on their own and are neither whitespace nor
 /// `Default_Ignorable_Code_Point`: the blank braille pattern, the musical null notehead,
@@ -243,25 +243,26 @@ mod tests {
     use crate::event::normalise_word;
     use crate::renders::normalise_overlay;
 
-    /// The rule reads the character data `icu_properties_data` 2.1 compiles in, which is
-    /// Unicode 17.0: U+20C1 SAUDI RIYAL SIGN, new in 17.0, is assigned, and U+20C2 is not.
+    /// The rule reads the character data `icu_properties_data` 2.4 compiles in, which is
+    /// Unicode 18.0: U+20C2, a currency sign new in 18.0, is assigned, and U+20C5 is not.
     /// A newer data crate can move what is unassigned; review the rule and this module's
     /// tests, and [`UNICODE_VERSION`], when this fails.
     #[test]
-    fn the_character_data_is_unicode_17() {
+    fn the_character_data_is_unicode_18() {
         use icu_properties::props::GeneralCategory;
         use icu_properties::CodePointMapData;
-        assert_eq!(super::UNICODE_VERSION, "17.0");
+        assert_eq!(super::UNICODE_VERSION, "18.0");
         let lock = include_str!("../../../Cargo.lock");
         let data = lock
             .split("\n[[package]]\n")
             .find(|p| p.starts_with("name = \"icu_properties_data\"\n"))
             .expect("icu_properties_data is locked");
-        assert!(data.contains("\nversion = \"2.1."), "{data}");
+        assert!(data.contains("\nversion = \"2.4."), "{data}");
         let gc = CodePointMapData::<GeneralCategory>::new();
-        assert_eq!(gc.get('\u{20C1}'), GeneralCategory::CurrencySymbol);
-        assert_eq!(gc.get('\u{20C2}'), GeneralCategory::Unassigned);
-        assert_eq!(super::normalise("\u{20C1}5", 9).as_deref(), Ok("\u{20C1}5"));
+        assert_eq!(gc.get('\u{20C2}'), GeneralCategory::CurrencySymbol);
+        assert_eq!(gc.get('\u{20C5}'), GeneralCategory::Unassigned);
+        assert_eq!(super::normalise("\u{20C2}5", 9).as_deref(), Ok("\u{20C2}5"));
+        assert!(super::normalise("\u{20C5}5", 9).is_err());
     }
 
     fn both(text: &str) -> [Result<String, String>; 2] {
