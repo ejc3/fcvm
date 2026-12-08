@@ -3193,6 +3193,21 @@ mod tests {
             due.contains("respawn_at = Some(Instant::now() + WORKER_RESPAWN_PACE)"),
             "a failed start is tried again"
         );
+        assert!(
+            due.contains("respawn_is_due(") && due.contains("&self.tx, true)"),
+            "a started-again worker appends to its log, on the pace"
+        );
+        assert!(
+            due.contains("Ok(w) => {\n                    s.respawns += 1;"),
+            "respawns counts started workers, not attempts"
+        );
+        let first = &source[source.find("workers.push(spawn_worker(").unwrap()..];
+        assert!(
+            first.starts_with(
+                "workers.push(spawn_worker(&spec, side, index, &drivers, &tx, false)?)"
+            ),
+            "a run's first worker begins a new log"
+        );
         let tick = &source[source.find("    async fn tick(&mut self").unwrap()..];
         assert!(tick[..tick.find("self.wall.step(").unwrap()].contains("respawn_due("));
     }

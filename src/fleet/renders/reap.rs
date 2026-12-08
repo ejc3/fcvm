@@ -126,6 +126,19 @@ fn memory_server_alive(pid: u32, start: u64) -> std::io::Result<bool> {
     crate::state::manager::process_liveness(pid, Some(start))
 }
 
+/// Whether a socket's removal left it gone: a socket the server's own exit removed first is
+/// gone too. Any other failure is logged and counts as left.
+fn unlinked(result: std::io::Result<()>, path: &Path) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "cannot remove a memory server socket");
+            false
+        }
+    }
+}
+
 /// Remove the snapshot's memory server sockets in `dir` whose process is gone; count the
 /// ones of gone processes that could not be removed, the ones whose process could not be
 /// looked up, and the directory entries that could not be read. A live server's socket is
@@ -168,7 +181,7 @@ fn remove_dead_sockets(
                 continue;
             }
         }
-        if std::fs::remove_file(e.path()).is_ok() {
+        if unlinked(std::fs::remove_file(e.path()), &e.path()) {
             out.removed += 1;
         } else {
             out.left += 1;
@@ -656,6 +669,17 @@ mod tests {
             ..Default::default()
         }
         .clean());
+    }
+
+    #[test]
+    fn a_socket_that_is_already_gone_is_not_left() {
+        let path = Path::new("uffd-gold-1-2.sock");
+        assert!(unlinked(Ok(()), path));
+        assert!(unlinked(Err(std::io::ErrorKind::NotFound.into()), path));
+        assert!(!unlinked(
+            Err(std::io::ErrorKind::PermissionDenied.into()),
+            path
+        ));
     }
 
     /// A socket whose owner cannot be looked up (a /proc read that fails) is left alone and

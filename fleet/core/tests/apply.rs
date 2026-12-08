@@ -2376,7 +2376,7 @@ fn a_gpu_host_that_becomes_a_renders_host_leaves_the_wake_and_the_failure_list()
     );
     assert!(!s.fleet.reclaimed.contains_key("r1"));
     assert!(s.fleet.hosts.is_empty());
-    // the GPU host that is a GPU host renders, and the record closes
+    // a GPU host (h1) renders, and the record closes
     s = apply(s, &hello(113000, "h1", 1));
     s = apply(s, &running(120000, "h1", "slot-1"));
     s = apply(s, &Event::Tick { at: 121000 });
