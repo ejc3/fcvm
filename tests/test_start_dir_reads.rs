@@ -110,8 +110,9 @@ enum Pending {
     Exec(String),
     /// A call that may create a directory entry: where it lands, if it creates one.
     Create(Option<Placed>, String),
-    /// A bind of a Unix socket to a path: the directory its entry lands in, and the label.
-    Bind(Option<String>, String),
+    /// A bind of a Unix socket to a path: the directory its entry lands in, or that the log
+    /// does not say, and the label.
+    Bind(Option<Placed>, String),
 }
 
 /// The directory an entry-creating call puts its entry in, or that the log does not say, or
@@ -437,9 +438,11 @@ fn finish_create(placed: Option<Placed>, label: &str, result: &str, trace: &mut 
 
 /// The directory a `bind` call's Unix socket lands in and the call's label, from the call's
 /// arguments as strace printed them (`3<UNIX:[1]>, {sa_family=AF_UNIX, sun_path="/a/b"}, 110`);
-/// `None` for a socket that is not a Unix socket with a path (an abstract one, `sun_path=@...`,
-/// or another family).
-fn bind_target(args: &str) -> Option<(String, String)> {
+/// [`Placed::Unplaced`] for a relative path, which strace prints as given and which lands in
+/// the caller's working directory, a directory the log does not name; `None` for a socket
+/// that is not a Unix socket with a path (an abstract one, `sun_path=@...`, or another
+/// family).
+fn bind_target(args: &str) -> Option<(Placed, String)> {
     let start = args.find("sun_path=\"")? + "sun_path=\"".len();
     let bytes = args.as_bytes();
     let mut end = start;
@@ -449,24 +452,33 @@ fn bind_target(args: &str) -> Option<(String, String)> {
     // strace escapes the bytes of a path (`\"`, `\303\251`), and the directory is matched
     // against the roots as the filesystem names it.
     let path = unescape(args.get(start..end)?);
+    if !path.starts_with('/') {
+        return Some((Placed::Unplaced, format!("bind {path}")));
+    }
     let (dir, name) = path.rsplit_once('/')?;
     let dir = if dir.is_empty() { "/" } else { dir };
-    Some((dir.to_string(), format!("bind {name}")))
+    Some((Placed::In(dir.to_string()), format!("bind {name}")))
 }
 
 /// Record a finished `bind` of a Unix socket to a path. A bind that failed (`-1 EADDRINUSE`)
-/// still looked its name up in the directory, so it counts like one that made its entry.
-fn finish_bind(target: Option<String>, label: &str, result: &str, trace: &mut Trace) {
+/// still looked its name up in the directory, so it counts like one that made its entry. One
+/// whose directory the log does not name counts as an unplaced create, which the audit
+/// refuses.
+fn finish_bind(target: Option<Placed>, label: &str, result: &str, trace: &mut Trace) {
     if result.starts_with('?') {
         return;
     }
-    if let Some(dir) = target {
-        let result = result.split(" (").next().unwrap_or(result);
-        trace
-            .binds
-            .entry(dir)
-            .or_default()
-            .insert(format!("{label} = {result}"));
+    match target {
+        Some(Placed::In(dir)) => {
+            let result = result.split(" (").next().unwrap_or(result);
+            trace
+                .binds
+                .entry(dir)
+                .or_default()
+                .insert(format!("{label} = {result}"));
+        }
+        Some(Placed::Unplaced) => trace.unplaced_creates += 1,
+        Some(Placed::Bucket) | None => {}
     }
 }
 
@@ -604,7 +616,7 @@ fn parse_line(line: &str, trace: &mut Trace, processes: &mut Processes) -> Resul
     if let Some(args) = rest.strip_prefix("bind(") {
         let (_, after) = call_args(args);
         let (dir, label) = match bind_target(args) {
-            Some((dir, label)) => (Some(dir), label),
+            Some((placed, label)) => (Some(placed), label),
             None => (None, String::new()),
         };
         match result_of(after)? {
@@ -1299,6 +1311,22 @@ mod parsing {
     ///
     /// RED BEFORE THE CHANGE: strace was not asked for `bind`, so every socket a start bound
     /// on the store went uncounted.
+    /// A socket bound by a relative path lands in the caller's working directory, which the
+    /// log does not name, so it is an unplaced create and the audit refuses the trace.
+    ///
+    /// RED BEFORE THE FIX (PRRT_kwDOQSXJos69Jijl): a `sun_path` with no slash was read as no
+    /// socket at all, and a store bind made that way passed the audit.
+    #[test]
+    fn a_unix_socket_bound_by_a_relative_path_is_unplaced() {
+        let trace = parse_trace(concat!(
+            "5111<fcvm> bind(7<UNIX:[1]>, {sa_family=AF_UNIX, sun_path=\"firecracker.sock\"}, 110) = 0\n",
+            "5111<fcvm> bind(8<UNIX:[2]>, {sa_family=AF_UNIX, sun_path=\"vm/api.sock\"}, 110) = 0\n",
+        ))
+        .unwrap();
+        assert!(trace.binds.is_empty(), "{trace:?}");
+        assert_eq!(trace.unplaced_creates, 2);
+    }
+
     #[test]
     fn a_unix_socket_bound_on_the_store_is_a_finding_and_one_in_the_runtime_directory_is_not() {
         let trace = parse_trace(concat!(
@@ -2236,13 +2264,16 @@ mod directory_consumers {
             .collect();
         while let Some(dir) = stack.pop() {
             for entry in std::fs::read_dir(&dir).unwrap() {
-                let path = entry.unwrap().path();
+                let entry = entry.unwrap();
+                let path = entry.path();
                 let relative = path
                     .strip_prefix(root)
                     .unwrap()
                     .to_string_lossy()
                     .into_owned();
-                if path.is_dir() {
+                // The entry's own type: a link to a directory elsewhere (another checkout
+                // linked under bench/) is not this tree's, and is not followed.
+                if entry.file_type().unwrap().is_dir() {
                     let skipped = [
                         "target",
                         "corpus",
@@ -2339,12 +2370,13 @@ mod directory_consumers {
             .map(|caps| caps[1].to_string())
             .filter(|name| !files.contains(&name.as_str()))
             .collect();
+        // Each imported item's first word is the name reqbench exports; a word after `as`
+        // is this file's own alias for it.
         for caps in from.captures_iter(text) {
             let body = comment.replace_all(&caps[1], "");
             used.extend(
-                word.find_iter(&body)
-                    .map(|m| m.as_str().to_string())
-                    .filter(|name| name != "as"),
+                body.split(',')
+                    .filter_map(|item| word.find(item).map(|m| m.as_str().to_string())),
             );
         }
         used.sort();
@@ -2370,6 +2402,36 @@ mod directory_consumers {
         let fine = "x = reqbench.vm_disk_dir(r, v); reqbench.os.kill; reqbench.STATE_LOCK_WAIT_S\n\
                     from reqbench import (a, b)  # reqbench.py";
         assert!(undefined_reqbench_names("bench/restore-matrix.py", fine, &defined).is_empty());
+        // An alias names nothing in reqbench. RED BEFORE THE FIX (PRRT_kwDOQSXJos69Jijo): the
+        // alias was read as a reqbench name and reported undefined.
+        let aliased = "from reqbench import vm_disk_dir as disk_path\n\
+                       from reqbench import (\n    a as first,  # why\n    b,\n)\n";
+        assert!(undefined_reqbench_names("bench/restore-matrix.py", aliased, &defined).is_empty());
+        let wrong = "from reqbench import vm_runtime_dir as disk_path\n";
+        assert_eq!(
+            undefined_reqbench_names("bench/restore-matrix.py", wrong, &defined),
+            ["bench/restore-matrix.py: uses reqbench.vm_runtime_dir, which reqbench.py does not define"]
+        );
+    }
+
+    /// The scan reads this tree only: a link under bench/ to a directory elsewhere is not
+    /// followed. RED BEFORE THE FIX (PRRT_kwDOQSXJos69Jijn): `Path::is_dir` follows links, and
+    /// the scan read the linked directory's files as this checkout's.
+    #[test]
+    fn the_consumer_scan_does_not_follow_a_linked_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        for dir in ["src", "tests", "bench", "scripts"] {
+            std::fs::create_dir(root.path().join(dir)).unwrap();
+        }
+        std::fs::write(root.path().join("bench/own.py"), "x = 1\n").unwrap();
+        std::fs::write(elsewhere.path().join("theirs.py"), "x = 2\n").unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), root.path().join("bench/linked")).unwrap();
+        let read: Vec<String> = consumers(root.path())
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        assert_eq!(read, ["bench/own.py"]);
     }
 
     /// Each shape is found in the line of the consumer it came from, and not in its fix.
@@ -2819,24 +2881,36 @@ mod start {
             "dl",
         );
         let data_dir_str = data_dir.to_str().context("data dir path")?.to_string();
+        // The user's runtime base: a tmpfs directory of this test's, the user's and closed
+        // to others, named to the starts with FCVM_RUNTIME_DIR, so the user's starts keep
+        // their states and sockets on tmpfs as root's do and the store rule covers both. Not
+        // /run/fcvm-<uid>, which would outlive the test and move that user's later starts
+        // off the store fallback (PRRT_kwDOQSXJos69Jijp). As long as `fcvm-<uid>` for a
+        // four-digit uid, so a VM's socket paths are as long as they are under that base.
+        let mut runtime_base = None;
         if let Some(user) = &runner.user {
             std::fs::create_dir(&data_dir)
                 .with_context(|| format!("creating {}", data_dir.display()))?;
             std::os::unix::fs::chown(&data_dir, Some(user.uid), Some(user.gid))
                 .with_context(|| format!("giving {} to {}", data_dir.display(), user.name))?;
-            // What `sudo fcvm setup --runtime-dir` does for a store's owner: the tmpfs base
-            // /run/fcvm-<uid>, so the user's starts keep their states and sockets on tmpfs as
-            // root's do, and the store rule covers both. The tmpfiles.d rule goes to a
-            // directory of the test's, not the host's.
-            let rules = tempfile::tempdir().context("a directory for the tmpfiles.d rule")?;
-            fcvm::runtime_dir::install_base(
-                &data_dir,
-                Path::new(fcvm::runtime_dir::RUN),
-                rules.path(),
-                &fcvm::runtime_dir::Host::current()?,
-            )
-            .with_context(|| format!("making {}'s tmpfs base", user.name))?;
+            use std::os::unix::fs::DirBuilderExt;
+            let base = Path::new(fcvm::runtime_dir::RUN).join(format!("fcvm-{}", &id[..4]));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&base)
+                .with_context(|| format!("creating {}", base.display()))?;
+            runtime_base = Some(base.clone());
+            std::os::unix::fs::chown(&base, Some(user.uid), Some(user.gid))
+                .with_context(|| format!("giving {} to {}", base.display(), user.name))?;
         }
+        let runtime_base_str = runtime_base
+            .as_ref()
+            .map(|base| {
+                base.to_str()
+                    .context("runtime base path")
+                    .map(str::to_string)
+            })
+            .transpose()?;
         // The starts' cgroup scopes go under a parent of the test's own, so the entries of
         // that directory follow this test's VMs and no other test's.
         let scopes = format!("fcvm-dl-{id}.slice");
@@ -2856,6 +2930,9 @@ mod start {
             (fcvm::cgroup::PARENT_ENV, scopes.as_str()),
             (fcvm::sweep::EVERY_ENV, SWEEPS_HELD_OFF),
         ];
+        if let Some(base) = &runtime_base_str {
+            env.push(("FCVM_RUNTIME_DIR", base.as_str()));
+        }
         env.extend(runner.env());
         let untraced = runner.untraced();
         let untraced: Vec<&str> = untraced.iter().map(String::as_str).collect();
@@ -3071,6 +3148,9 @@ mod start {
             let _ = child.wait().await;
         }
         let _ = tokio::fs::remove_dir_all(&data_dir).await;
+        if let Some(base) = &runtime_base {
+            let _ = tokio::fs::remove_dir_all(base).await;
+        }
         let removed = remove_scopes_parent(&scopes_dir).await;
         if let (Err(_), Err(left)) = (&result, &removed) {
             eprintln!("{left:#}");

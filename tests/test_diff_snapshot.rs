@@ -441,7 +441,7 @@ async fn user_snapshot_from_clone_uses_parent(prefix: &str) -> Result<()> {
         // A clone whose disk directory is a subvolume (it took the subvolume snapshot) has it
         // taken whole by the second snapshot; one that reflinked while the create ran has a
         // plain directory, whose disks the second snapshot reflinks.
-        let clone_disks = fcvm::paths::vm_runtime_dir(&clone_state.vm_id).join("disks");
+        let clone_disks = fcvm::paths::vm_disk_dir(&clone_state.vm_id).join("disks");
         assert_eq!(
             stderr.contains("snapshotted the VM's disk subvolume"),
             fcvm::storage::disk::is_btrfs_subvolume(&clone_disks),
