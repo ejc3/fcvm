@@ -2512,6 +2512,9 @@ pub async fn run_async(
     cmd.stderr(Stdio::piped());
     start_in_cgroup(&mut cmd, CONTAINER_CGROUP)
         .with_context(|| format!("placing podman in {CONTAINER_CGROUP}"))?;
+    // A code an earlier agent recorded is not this container's: an agent that took this
+    // one over would report it.
+    forget_exit_code(Path::new(EXIT_RECORD))?;
 
     let mut child = cmd.spawn().context("spawning Podman container")?;
     // The socket is already bound, so a READY=1 sent before this task first reads it
@@ -2654,6 +2657,15 @@ pub fn record_exit_code(path: &Path, code: i32) {
             "[fc-agent] WARNING: recording the container's exit code failed: {e:#}; an agent \
              restarted before the VM powers off cannot report it"
         );
+    }
+}
+
+/// Remove what [`record_exit_code`] wrote at `path`, before a container is launched.
+pub fn forget_exit_code(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("removing an earlier agent's {path:?}")),
     }
 }
 
@@ -3017,6 +3029,10 @@ mod tests {
         );
         std::fs::write(&path, b"").unwrap();
         assert_eq!(recorded_exit_code(&path), None);
+        record_exit_code(&path, 3);
+        forget_exit_code(&path).unwrap();
+        assert_eq!(recorded_exit_code(&path), None);
+        forget_exit_code(&path).unwrap();
 
         let body = include_str!("container.rs");
         let function = |name: &str| {
@@ -3031,6 +3047,13 @@ mod tests {
             let removed = f.find("remove_container();").unwrap();
             assert!(recorded < removed, "{name} removes the container first");
         }
+        // A launch forgets a code an earlier agent recorded before its container starts: a
+        // take-over of this container must not report it.
+        let launch = function("pub async fn run_async(");
+        let forgot = launch
+            .find("forget_exit_code(Path::new(EXIT_RECORD))?;")
+            .expect("a launch keeps an earlier agent's exit code");
+        assert!(forgot < launch.find("cmd.spawn()").unwrap());
         let take_over = function("pub async fn take_over(");
         let looked = take_over
             .find("if let Some(exit_code) = recorded_exit_code(Path::new(EXIT_RECORD)) {")

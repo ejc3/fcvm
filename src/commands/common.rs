@@ -12381,6 +12381,26 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         }
     }
 
+    /// The disk-only create's freeze and thaw scripts are left running by an agent started
+    /// after the one that ran them died: a thaw ended halfway can leave the guest frozen with
+    /// nothing left to thaw it (#2305). A user's command is not.
+    #[test]
+    fn the_freeze_and_thaw_scripts_outlive_a_restarted_agent() {
+        for command in [
+            freeze_guest_filesystems_command("tok"),
+            thaw_guest_filesystems_command(Some("tok")),
+            thaw_guest_filesystems_command(None),
+        ] {
+            assert!(
+                exec_proto::outlives_its_agent(false, &command),
+                "a restarted agent ends {command:?}"
+            );
+            assert!(!exec_proto::outlives_its_agent(true, &command));
+        }
+        let user = ["sh", "-c", "sleep 6000"].map(String::from);
+        assert!(!exec_proto::outlives_its_agent(false, &user));
+    }
+
     /// Runs the freeze and thaw scripts of one disk-only create against a fake `fsfreeze`
     /// that blocks the rootfs freeze until released, so each ordering is driven by events
     /// and not by timing. The fake records a filesystem as frozen from its freeze until an

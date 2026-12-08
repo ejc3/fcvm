@@ -12,11 +12,12 @@
 //! The record is written by the child before it execs, so no command runs unrecorded: an
 //! agent that dies between the fork and the exec leaves a record or a child that never
 //! runs the command. The start time tells a recorded process from a later one that got its
-//! PID, and the pidfd the ending holds pins the PID, so the process group it signals is the
-//! command's.
+//! PID. The ending signals through a pidfd it opened before that check, and the group by
+//! the pidfd too (`PIDFD_SIGNAL_PROCESS_GROUP`), never by number: a number can be taken by
+//! another process once the last one using it is reaped, and a pidfd cannot.
 //!
-//! Detached commands are not recorded (they are meant to outlive the session), nor the
-//! agent's own one-shots, which the snapshot boundary's protocol leaves to finish.
+//! Detached commands are not recorded (they are meant to outlive the session), nor those
+//! whose own protocol covers an agent's death (`exec_proto::outlives_its_agent`).
 
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -159,12 +160,37 @@ fn parse_name(name: &std::ffi::OsStr) -> Option<(libc::pid_t, u64)> {
     Some((pid, start.parse::<u64>().ok()?))
 }
 
+/// What a look at a recorded process found.
+#[derive(Debug, PartialEq, Eq)]
+enum Liveness {
+    /// The process that started at the recorded time runs (or is a zombie).
+    Runs,
+    /// No process has the PID, or another one does.
+    Gone,
+    /// The look failed for another reason (out of descriptors or memory): the process
+    /// may run, so its record is kept.
+    Unknown(String),
+}
+
 /// Whether the process `pid` is the one that started at `start`.
-fn runs(pid: libc::pid_t, start: u64) -> bool {
-    std::fs::read(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|stat| start_time(&stat))
-        == Some(start)
+fn runs(pid: libc::pid_t, start: u64) -> Liveness {
+    liveness(std::fs::read(format!("/proc/{pid}/stat")), start)
+}
+
+/// [`runs`] on what reading its `/proc/<pid>/stat` returned. Only "no such process" or
+/// another start time means gone.
+fn liveness(stat: std::io::Result<Vec<u8>>, start: u64) -> Liveness {
+    match stat {
+        Ok(stat) if start_time(&stat) == Some(start) => Liveness::Runs,
+        Ok(_) => Liveness::Gone,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(libc::ESRCH) =>
+        {
+            Liveness::Gone
+        }
+        Err(e) => Liveness::Unknown(e.to_string()),
+    }
 }
 
 /// Remove the records in `dir` whose process is gone. A child that recorded itself and
@@ -175,8 +201,9 @@ pub fn remove_stale(dir: &Path) {
         return;
     };
     for entry in entries.flatten() {
-        let alive = parse_name(&entry.file_name()).is_some_and(|(pid, start)| runs(pid, start));
-        if !alive {
+        let gone = parse_name(&entry.file_name())
+            .is_none_or(|(pid, start)| runs(pid, start) == Liveness::Gone);
+        if gone {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -184,8 +211,9 @@ pub fn remove_stale(dir: &Path) {
 
 /// End every command a record in `dir` names that still runs: its process group gets
 /// SIGKILL, as a session gives it when the host's connection goes away, and so does the
-/// command itself if it left its group. Every record is removed. Returns how many commands
-/// were ended.
+/// command itself if it left its group. Every record is removed but one whose process could
+/// not be looked at, which is kept for the next agent with a warning. Returns how many
+/// commands were ended.
 ///
 /// Run by an agent before it opens exec: every record is then a dead agent's, since this
 /// agent's own sessions have not started.
@@ -201,11 +229,21 @@ pub fn end_recorded_sessions(dir: &Path) -> usize {
     let mut ended = 0;
     for entry in entries.flatten() {
         if let Some((pid, start)) = parse_name(&entry.file_name()) {
-            if end_session(pid, start) {
-                ended += 1;
-                eprintln!(
-                    "[fc-agent] ended exec command {pid}: the agent that ran its session is gone"
-                );
+            match end_session(pid, start) {
+                Ok(true) => {
+                    ended += 1;
+                    eprintln!(
+                        "[fc-agent] ended exec command {pid}: the agent that ran its session is gone"
+                    );
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    eprintln!(
+                        "[fc-agent] WARNING: exec command {pid} of an agent that died may still \
+                         run, and is left: {e}"
+                    );
+                    continue;
+                }
             }
         }
         if let Err(e) = std::fs::remove_file(entry.path()) {
@@ -219,33 +257,73 @@ pub fn end_recorded_sessions(dir: &Path) -> usize {
 }
 
 /// SIGKILL the process group of `pid`, and `pid` itself, if `pid` is still the process
-/// that started at `start`. The pidfd pins the PID from the check to the signals, so no
-/// other process can take it, nor form a group with its number.
-fn end_session(pid: libc::pid_t, start: u64) -> bool {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+/// that started at `start`: `Ok(true)` when it was, `Ok(false)` when it is gone. Both
+/// signals go through a pidfd opened before the check, so neither can reach a process that
+/// took the number after the command was reaped.
+fn end_session(pid: libc::pid_t, start: u64) -> Result<bool, String> {
+    let pidfd = match pidfd_open(pid) {
+        Ok(pidfd) => pidfd,
+        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Ok(false),
+        Err(e) => return Err(format!("pidfd_open: {e}")),
+    };
+    match runs(pid, start) {
+        Liveness::Runs => {}
+        Liveness::Gone => return Ok(false),
+        Liveness::Unknown(e) => return Err(format!("reading its /proc entry: {e}")),
+    }
+    // The group first: the command may have left it, and its children not. A group with
+    // no process left in it is ESRCH.
+    match pidfd_signal(&pidfd, libc::SIGKILL, PIDFD_SIGNAL_PROCESS_GROUP) {
+        Ok(()) => {}
+        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
+        Err(e) => return Err(format!("signalling its process group: {e}")),
+    }
+    match pidfd_signal(&pidfd, libc::SIGKILL, 0) {
+        Ok(()) => {}
+        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
+        Err(e) => return Err(format!("signalling it: {e}")),
+    }
+    Ok(true)
+}
+
+/// `pidfd_send_signal`'s flag that signals the process group whose leader the pidfd
+/// names (Linux 6.9). Not in the libc crate for every target.
+const PIDFD_SIGNAL_PROCESS_GROUP: libc::c_uint = 1 << 2;
+
+/// A pidfd of `pid`.
+fn pidfd_open(pid: libc::pid_t) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
     // SAFETY: pidfd_open takes a pid and flags and returns a new fd or -1.
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
     if fd < 0 {
-        return false;
+        return Err(std::io::Error::last_os_error());
     }
     // SAFETY: pidfd_open returned a fresh, owned fd.
-    let pidfd = unsafe { OwnedFd::from_raw_fd(fd as std::os::fd::RawFd) };
-    if !runs(pid, start) {
-        return false;
-    }
-    // SAFETY: kill and pidfd_send_signal on a pinned process and its group; a null siginfo
-    // makes the second behave like kill().
-    unsafe {
-        libc::kill(-pid, libc::SIGKILL);
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as std::os::fd::RawFd) })
+}
+
+/// `pidfd_send_signal(pidfd, signal, NULL, flags)`.
+fn pidfd_signal(
+    pidfd: &std::os::fd::OwnedFd,
+    signal: libc::c_int,
+    flags: libc::c_uint,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: a pidfd we own, a signal, a null siginfo (which makes it behave like kill),
+    // and flags.
+    let rc = unsafe {
         libc::syscall(
             libc::SYS_pidfd_send_signal,
             pidfd.as_raw_fd(),
-            libc::SIGKILL,
+            signal,
             std::ptr::null::<libc::siginfo_t>(),
-            0,
-        );
+            flags,
+        )
+    };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
     }
-    true
+    Ok(())
 }
 
 #[cfg(test)]
@@ -331,14 +409,14 @@ mod tests {
         record_in_child(&mut cmd, dir.path()).unwrap();
         let mut command = cmd.spawn().unwrap();
         // The background child too, when an assertion fails first.
-        struct KillGroup(libc::pid_t);
+        // Through a pidfd, so the group's number cannot have been taken by then.
+        struct KillGroup(std::os::fd::OwnedFd);
         impl Drop for KillGroup {
             fn drop(&mut self) {
-                // SAFETY: kill takes a process group and a signal.
-                unsafe { libc::kill(-self.0, libc::SIGKILL) };
+                let _ = pidfd_signal(&self.0, libc::SIGKILL, PIDFD_SIGNAL_PROCESS_GROUP);
             }
         }
-        let _group = KillGroup(command.id().unwrap() as libc::pid_t);
+        let _group = KillGroup(pidfd_open(command.id().unwrap() as libc::pid_t).unwrap());
         let mut line = String::new();
         {
             use tokio::io::AsyncBufReadExt;
@@ -393,6 +471,36 @@ mod tests {
         );
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
         other.kill().await.unwrap();
+    }
+
+    /// A record is given up only when its process is known to be gone: a look that fails
+    /// for another reason, as `/proc` reads do when the agent is out of descriptors (which
+    /// is when a spawn fails and [`remove_stale`] runs), keeps it.
+    #[test]
+    fn a_process_that_cannot_be_looked_at_is_not_taken_for_gone() {
+        let own = std::fs::read("/proc/self/stat").unwrap();
+        let start = start_time(&own).unwrap();
+        assert_eq!(liveness(Ok(own.clone()), start), Liveness::Runs);
+        assert_eq!(liveness(Ok(own), start + 1), Liveness::Gone);
+        let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert_eq!(liveness(Err(missing), start), Liveness::Gone);
+        let emfile = std::io::Error::from_raw_os_error(libc::EMFILE);
+        assert!(matches!(liveness(Err(emfile), start), Liveness::Unknown(_)));
+    }
+
+    /// The ending signals the command and its group through a pidfd it opened before the
+    /// start-time check, never by number: a number is free for another process once the
+    /// last one using it is reaped, a pidfd is not.
+    #[test]
+    fn a_command_is_signalled_through_its_pidfd_never_by_its_number() {
+        let body = include_str!("exec_record.rs");
+        let code = &body[..body.find("#[cfg(test)]\nmod tests {").unwrap()];
+        assert!(!code.contains("libc::kill("), "a signal is sent by number");
+        let end = &code[code.find("fn end_session(").unwrap()..];
+        let end = &end[..end.find("\n}\n").unwrap()];
+        let opened = end.find("pidfd_open(pid)").unwrap();
+        assert!(opened < end.find("runs(pid, start)").unwrap());
+        assert!(end.contains("pidfd_signal(&pidfd, libc::SIGKILL, PIDFD_SIGNAL_PROCESS_GROUP)"));
     }
 
     /// The agent ends its predecessor's commands before any exec server of its own opens,
