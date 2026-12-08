@@ -559,7 +559,19 @@ fn session_spec(request: &ExecRequest) -> crate::tty::SessionSpec {
         detach: request.detach && guest,
         kill_on_disconnect: true,
         cgroup: None,
+        // The agent's own one-shots are left to finish: the snapshot boundary's protocol
+        // covers one that outlives its agent.
+        record_in: (!is_an_agent_one_shot(request)).then_some(crate::exec_record::DIR),
     }
+}
+
+/// Whether `request` runs fc-agent itself in the guest (a snapshot boundary's one-shot).
+fn is_an_agent_one_shot(request: &ExecRequest) -> bool {
+    !request.in_container
+        && request
+            .command
+            .first()
+            .is_some_and(|program| program == "fc-agent" || program.ends_with("/fc-agent"))
 }
 
 // TIER 0 protocol-interleaving fuzz: systematic peer-death enumeration for the
