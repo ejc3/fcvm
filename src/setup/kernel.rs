@@ -1740,7 +1740,8 @@ fn remove_stale_publish_temporaries(dir: &Path, final_path: &Path) {
 
 /// Publish `deb` as `final_path`: copy to a name of this call's own (uuid, so two installs,
 /// or two VMs sharing the store over a mapped directory, never write one file), then rename.
-/// Identical bytes make the rename idempotent when two installs race.
+/// Two installs that race each publish a complete package and the last rename wins; the
+/// builds are not byte-identical, but each is a valid build of the same inputs.
 fn publish_host_kernel_package(deb: &Path, final_path: &Path) -> Result<()> {
     let dir = final_path
         .parent()
@@ -5110,6 +5111,21 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
         assert!(
             rename < dir_sync && dir_sync < ok,
             "the directory must be synced after the rename and before success"
+        );
+    }
+
+    /// A stored file that `dpkg-deb --info` cannot read is [`UnreadableStoredPackage`], which
+    /// is what lets the install fall back to a build. It needs no root: the check fails before
+    /// `dpkg -i` runs.
+    #[tokio::test]
+    async fn a_stored_file_that_is_not_an_archive_is_reported_as_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let deb = dir.path().join("stored.deb");
+        std::fs::write(&deb, b"not a deb").unwrap();
+        let err = install_stored_deb(&deb).await.unwrap_err();
+        assert!(
+            err.downcast_ref::<UnreadableStoredPackage>().is_some(),
+            "{err:#}"
         );
     }
 
