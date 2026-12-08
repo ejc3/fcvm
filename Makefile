@@ -45,8 +45,10 @@ test-runner-acceptance:
 
 # Offline CI trust and AWS argument regressions. No credentials or builds.
 .PHONY: test-ci-scope
+# The tests run record under the real strace, so they get the patched one
+# (scripts/ci-install-strace.sh, #2410) first on PATH, built once into ~/.cache.
 test-ci-scope:
-	python3 scripts/test-ci-stack-scope.py
+	bin=$$(bash scripts/ci-install-strace.sh) && PATH="$$bin:$$PATH" python3 scripts/test-ci-stack-scope.py
 
 # scripts/ci-pool/ci_pool.py (pooled CI, docs/ci-pool.md) against a fake gh and temporary
 # git repositories. Needs git, jq and Python 3.9 or later; no network.

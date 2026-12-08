@@ -217,7 +217,8 @@ class PrScope(Harness):
 
     def test_what_decides_or_checks_routing_runs_every_path_gated_job(self):
         for changed in ('scripts/ci-pr-scope.sh', 'scripts/test-ci-stack-scope.py',
-                        'scripts/ci-trigger-paths.py', '.github/workflows/ci.yml'):
+                        'scripts/ci-trigger-paths.py', 'scripts/ci-install-strace.sh',
+                        'scripts/strace/getsiginfo-esrch.patch', '.github/workflows/ci.yml'):
             fixture = {f'repos/{REPO}/pulls?state=open&base=feature-b&per_page=100': [],
                        f'repos/{REPO}/pulls/12/files': files(changed)}
             outputs, _, _ = self.scope(fixture)
@@ -851,17 +852,35 @@ class TriggerPathsTrace(unittest.TestCase):
                  "    p.wait()\n")
 
     def test_a_process_group_killed_right_after_a_sigterm_leaves_the_tracer_running(self):
-        # The job that runs this test builds the patched strace first (scripts/ci-install-strace.sh).
-        self.assertIsNotNone(shutil.which('strace'), 'strace is not installed: this test needs the real tracer')
+        # `make test-ci-scope` and the CI jobs put the patched strace first on PATH
+        # (scripts/ci-install-strace.sh); a released one fails this test by design.
+        tracer = shutil.which('strace')
+        self.assertIsNotNone(tracer, 'strace is not installed: this test needs the real tracer')
+        self.assertIn('/.cache/fcvm-strace/', tracer,
+                      f'{tracer} is not the patched strace: run this through make test-ci-scope')
         with tempfile.TemporaryDirectory() as tmp:
-            result = subprocess.run(
+            recorder = subprocess.Popen(
                 [sys.executable, '-I', str(ROOT / 'scripts/ci-trigger-paths.py'), 'record', '--job', 'fork-kill',
                  '--', sys.executable, '-I', '-c', self.FORK_KILL],
-                env={**os.environ, 'CI_TRIGGER_READS': tmp}, capture_output=True, text=True,
-                timeout=600, start_new_session=True)
-        self.assertNotIn('before the command reported a status', result.stderr)
-        self.assertNotIn('PTRACE_LISTEN', result.stderr)
-        self.assertEqual(result.returncode, 0, result.stderr)
+                env={**os.environ, 'CI_TRIGGER_READS': tmp}, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, start_new_session=True)
+            try:
+                _, stderr = recorder.communicate(timeout=120)
+            except subprocess.TimeoutExpired:
+                stderr = 'record did not end within 120 s'
+            finally:
+                # Whatever record left in its session ends with it; strace runs as root under sudo.
+                kill_session = ['pkill', '-9', '-s', str(recorder.pid)]
+                if os.geteuid() != 0 and shutil.which('sudo'):
+                    kill_session = ['sudo', '-n', *kill_session]
+                subprocess.run(kill_session, capture_output=True)
+                try:
+                    recorder.communicate(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
+        self.assertNotIn('before the command reported a status', stderr)
+        self.assertNotIn('PTRACE_LISTEN', stderr)
+        self.assertEqual(recorder.returncode, 0, stderr)
 
     def test_a_wrapper_that_outlives_strace_reports_its_own_status(self):
         self.assertEqual(self.record_under_fake_strace(

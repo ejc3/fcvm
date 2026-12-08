@@ -12,7 +12,8 @@
 #
 # Usage: scripts/ci-install-strace.sh [PREFIX]. PREFIX defaults to
 # ~/.cache/fcvm-strace/<version>-<patch digest>; a PREFIX that already holds the binary is
-# not rebuilt, which is what the workflow's cache restores.
+# not rebuilt, which is what the workflow's cache restores. Prints the directory that holds
+# the binary on stdout and nothing else there; the build's output goes to stderr.
 set -euo pipefail
 
 VERSION=7.3
@@ -23,6 +24,7 @@ digest=$(sha256sum "$PATCH" | cut -c1-12)
 PREFIX=${1:-$HOME/.cache/fcvm-strace/$VERSION-$digest}
 
 if [ ! -x "$PREFIX/bin/strace" ]; then
+    exec 3>&1 1>&2
     work=$(mktemp -d)
     trap 'rm -rf "$work"' EXIT
     curl -fsSL --retry 3 -o "$work/strace.tar.xz" \
@@ -34,9 +36,11 @@ if [ ! -x "$PREFIX/bin/strace" ]; then
     ./configure --quiet --prefix="$PREFIX" --enable-mpers=no
     make -s -j"$(nproc)"
     make -s install
+    exec 1>&3 3>&-
 fi
 
-"$PREFIX/bin/strace" -V | head -n1
+"$PREFIX/bin/strace" -V | head -n1 >&2
+echo "$PREFIX/bin"
 if [ -n "${GITHUB_PATH:-}" ]; then
     echo "$PREFIX/bin" >> "$GITHUB_PATH"
 fi
