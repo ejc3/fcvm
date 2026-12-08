@@ -40,6 +40,13 @@ jobs:
       - name: Deny advisories
         working-directory: fcvm
         run: cargo deny check advisories
+      # fleet/minecraft is its own Cargo workspace, so the audit above does not read its
+      # lock. RUSTSEC-2023-0071 (rsa, no fixed release) is reached only through
+      # azalea-auth's chat-signing certificates of a Microsoft account; the bots log in
+      # with Account::offline and hold no RSA private key.
+      - name: Audit fleet/minecraft
+        working-directory: fcvm/fleet/minecraft
+        run: cargo audit --ignore RUSTSEC-2023-0071
 
   benchmarks:
     name: Benchmarks
