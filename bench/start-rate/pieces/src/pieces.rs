@@ -246,8 +246,12 @@ async fn isolated_network(held: &mut Held) -> Result<u32> {
 
 /// The clone's runtime directory (`<runtime>/vm/<v>`: its sockets and pasta's PID file),
 /// where `cmd_snapshot_run_inner` makes it, in the runtime directory the store is bound to.
+/// The shared `vm/` comes from `make_vm_dir`, as for a real start, so a root run leaves it
+/// the store owner's and a later start of that user can make its directory in it.
 async fn runtime_dir(held: &mut Held) -> Result<PathBuf> {
     let dir = fcvm::paths::VmDirs::for_start(&held.vm_id)?.runtime;
+    let (data, runtime) = (fcvm::paths::data_dir(), fcvm::paths::runtime_dir());
+    tokio::task::spawn_blocking(move || fcvm::runtime_dir::make_vm_dir(&data, &runtime)).await??;
     tokio::fs::create_dir_all(&dir).await?;
     held.runtime_dir = Some(dir.clone());
     Ok(dir)

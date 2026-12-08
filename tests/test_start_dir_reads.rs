@@ -939,13 +939,15 @@ static STORE_BINDS: std::sync::Mutex<BTreeMap<String, BTreeSet<String>>> =
 /// what it bound. A bind makes the socket's entry, and on the store that joins a btrfs
 /// transaction, which waits out whatever commit another start's subvolume snapshot forced: 7
 /// sockets a start, 108 ms a clone at C=512. A VM's sockets belong in its runtime directory on
-/// tmpfs. The runtime directory's fallback place in the data directory (`<data>/run`, where
-/// there is no tmpfs) is not the store's disk path and is left out.
+/// tmpfs. A VM's runtime directory in the runtime directory's fallback place in the data
+/// directory (`<data>/run/boot-<id>/vm/<vm>`, where there is no tmpfs) is not the store's
+/// disk path and is left out; any other directory there is not.
 fn binds_on_the_store(binds: &BTreeMap<String, BTreeSet<String>>) -> Vec<(String, Vec<String>)> {
     binds
         .iter()
         .filter(|(dir, _)| {
-            (dir.starts_with("<data>/") && !dir.starts_with("<data>/run/")) || *dir == "<data>"
+            (dir.starts_with("<data>/") && !dir.starts_with("<data>/run/boot-<id>/vm/"))
+                || *dir == "<data>"
         })
         .map(|(dir, bound)| (dir.clone(), bound.iter().cloned().collect()))
         .collect()
@@ -1368,16 +1370,26 @@ mod parsing {
                 BTreeSet::from(["bind firecracker.sock = 0".to_string()]),
             ),
             (
+                "<data>/run/boot-<id>/state".to_string(),
+                BTreeSet::from(["bind firecracker.sock = 0".to_string()]),
+            ),
+            (
                 "/run/fcvm-0/<k>/boot-<id>/vm/<vm>".to_string(),
                 BTreeSet::from(["bind vsock.sock = 0".to_string()]),
             ),
         ]);
         assert_eq!(
             binds_on_the_store(&keyed),
-            vec![(
-                "<data>/vm-disks/<b256>/<vm>".to_string(),
-                vec!["bind vsock.sock_4999 = 0".to_string()]
-            )]
+            vec![
+                (
+                    "<data>/run/boot-<id>/state".to_string(),
+                    vec!["bind firecracker.sock = 0".to_string()]
+                ),
+                (
+                    "<data>/vm-disks/<b256>/<vm>".to_string(),
+                    vec!["bind vsock.sock_4999 = 0".to_string()]
+                )
+            ]
         );
     }
 
@@ -2297,9 +2309,11 @@ mod directory_consumers {
                 if !script || relative == "tests/test_start_dir_reads.rs" {
                     continue;
                 }
-                let Ok(text) = std::fs::read_to_string(&path) else {
-                    continue;
-                };
+                // A selected script that cannot be read fails the audit: skipping it would let
+                // the others satisfy the count without it.
+                let text = std::fs::read(&path)
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                    .unwrap_or_else(|error| panic!("reading {relative}: {error}"));
                 let code = if relative.starts_with("src/") {
                     text.split(concat!("#[cfg", "(test)]\nmod "))
                         .next()
@@ -2432,6 +2446,25 @@ mod directory_consumers {
             .map(|(path, _)| path)
             .collect();
         assert_eq!(read, ["bench/own.py"]);
+    }
+
+    /// A selected script the scan cannot read fails it. RED BEFORE THE FIX (CodeRabbit on
+    /// #2258, tests/test_start_dir_reads.rs:2302): a read error skipped the file, and the
+    /// scan went on without it.
+    #[test]
+    #[should_panic(expected = "reading bench/gone.py")]
+    fn the_consumer_scan_fails_on_a_script_it_cannot_read() {
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["src", "tests", "bench", "scripts"] {
+            std::fs::create_dir(root.path().join(dir)).unwrap();
+        }
+        // A link to nothing: reading it fails as root too.
+        std::os::unix::fs::symlink(
+            root.path().join("nothing"),
+            root.path().join("bench/gone.py"),
+        )
+        .unwrap();
+        consumers(root.path());
     }
 
     /// Each shape is found in the line of the consumer it came from, and not in its fix.

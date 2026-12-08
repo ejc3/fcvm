@@ -766,13 +766,16 @@ mod give_away_hook {
 
 /// Make `runtime_dir`'s [`VM_DIR`] when it is missing: mode 0755, and given to the owner of
 /// `data_dir` when root makes it, as the `state` directory beside it is, so root's and the
-/// store owner's VMs both make their directories in it. One that exists is used as it is.
+/// store owner's VMs both make their directories in it. One that exists is held to the
+/// runtime directory's own rule ([`check_dir`]): a directory, not a link, of the store's
+/// owner or root, that no one else can write. A root start makes each VM's directory in it.
 pub fn make_vm_dir(data_dir: &Path, runtime_dir: &Path) -> Result<PathBuf> {
     let dir = runtime_dir.join(VM_DIR);
-    if std::fs::symlink_metadata(&dir).is_ok_and(|metadata| metadata.is_dir()) {
-        return Ok(dir);
+    let owner = store_owner(data_dir)?;
+    if std::fs::symlink_metadata(&dir).is_err() {
+        make_dir(&dir, 0o755, owner, &Host::current()?)?;
     }
-    make_dir(&dir, 0o755, store_owner(data_dir)?, &Host::current()?)?;
+    check_dir(&dir, &[owner.0, 0])?;
     Ok(dir)
 }
 
@@ -1407,6 +1410,38 @@ mod tests {
     }
 
     /// A PID no process has: this test's own child, reaped.
+    /// An existing `vm` directory is held to the runtime directory's rule. RED BEFORE THE FIX
+    /// (CodeRabbit on #2258, src/runtime_dir.rs:780): any entry at `vm` was used as it was,
+    /// so a link there sent a root start's VM directories wherever it pointed.
+    #[test]
+    fn an_existing_vm_directory_must_be_a_real_one_no_one_else_can_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let data = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let vm = runtime.path().join(VM_DIR);
+        std::os::unix::fs::symlink(elsewhere.path(), &vm).unwrap();
+        assert!(
+            make_vm_dir(data.path(), runtime.path()).is_err(),
+            "a link at vm"
+        );
+        std::fs::remove_file(&vm).unwrap();
+        std::fs::create_dir(&vm).unwrap();
+        std::fs::set_permissions(&vm, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(
+            make_vm_dir(data.path(), runtime.path()).is_err(),
+            "a vm others can write"
+        );
+        std::fs::set_permissions(&vm, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(make_vm_dir(data.path(), runtime.path()).unwrap(), vm);
+        std::fs::remove_dir(&vm).unwrap();
+        assert_eq!(
+            make_vm_dir(data.path(), runtime.path()).unwrap(),
+            vm,
+            "made when missing"
+        );
+    }
+
     fn dead_pid() -> u32 {
         let mut child = std::process::Command::new("true").spawn().unwrap();
         let pid = child.id();

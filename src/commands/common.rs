@@ -144,8 +144,9 @@ pub const HOLDER_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from
 const SUBORDINATE_HOST_FIRST: u32 = 100000;
 /// Number of namespace ids, from 1, the extended mapping gives the subordinate range.
 const SUBORDINATE_COUNT: u32 = 65535;
-/// Namespace id of the sudo invoker in a root run's holder namespace: past both layouts
-/// (0 alone, or 0 and 1-65535), so it collides with neither.
+/// Namespace id of the first user a root run maps beside itself (the sudo invoker, else the
+/// store's owner), the next one above it: past both layouts (0 alone, or 0 and 1-65535), so
+/// they collide with neither.
 const INVOKER_NAMESPACE_ID: u32 = 65536;
 
 /// One line of a uid_map or gid_map: namespace id, host id, count.
@@ -157,15 +158,15 @@ struct IdMapLine {
 }
 
 /// The lines of one id map of a holder namespace: `own` (the caller's uid or gid) at 0,
-/// the subordinate range at 1-65535 when `extended`, and `invoker` at 65536 unless a line
-/// already maps it.
+/// the subordinate range at 1-65535 when `extended`, and each of `others` at 65536 and up,
+/// unless a line already maps it.
 ///
-/// `invoker` is the sudo invoker's uid or gid in a root run. The pmem store hands its
+/// `others` are the uids or gids a root run maps beside itself ([`namespace_users`]). The pmem store hands its
 /// entries to that user with mode 0400, and Firecracker runs inside this namespace,
 /// where the capability that overrides file permissions applies only to a file whose
 /// owner and group are both mapped. Without the line Firecracker gets EACCES opening an
 /// entry, and so does a root run opening one a rootless run of the same user published.
-fn holder_id_map(own: u32, extended: bool, invoker: Option<u32>) -> Vec<IdMapLine> {
+fn holder_id_map(own: u32, extended: bool, others: &[u32]) -> Vec<IdMapLine> {
     let mut lines = vec![IdMapLine {
         inside: 0,
         outside: own,
@@ -178,14 +179,14 @@ fn holder_id_map(own: u32, extended: bool, invoker: Option<u32>) -> Vec<IdMapLin
             count: SUBORDINATE_COUNT,
         });
     }
-    if let Some(invoker) = invoker {
+    for (inside, &other) in (INVOKER_NAMESPACE_ID..).zip(others) {
         let mapped = lines
             .iter()
-            .any(|line| (line.outside..line.outside + line.count).contains(&invoker));
+            .any(|line| (line.outside..line.outside + line.count).contains(&other));
         if !mapped {
             lines.push(IdMapLine {
-                inside: INVOKER_NAMESPACE_ID,
-                outside: invoker,
+                inside,
+                outside: other,
                 count: 1,
             });
         }
@@ -199,10 +200,12 @@ fn holder_id_map(own: u32, extended: bool, invoker: Option<u32>) -> Vec<IdMapLin
 /// every holder. The pmem store asks it which entries Firecracker can open there
 /// (`storage::pmem_store::entry_owner_is_mapped`).
 pub(crate) fn holder_maps_id(own: u32, invoker: Option<u32>, id: u32) -> bool {
-    holder_id_map(own, false, invoker).iter().any(|line| {
-        id.checked_sub(line.outside)
-            .is_some_and(|offset| offset < line.count)
-    })
+    holder_id_map(own, false, invoker.as_slice())
+        .iter()
+        .any(|line| {
+            id.checked_sub(line.outside)
+                .is_some_and(|offset| offset < line.count)
+        })
 }
 
 /// `lines` as newuidmap and newgidmap take them after the pid.
@@ -257,7 +260,7 @@ fn subordinate_range_granted_to_root(text: &str) -> bool {
 }
 
 /// What decides the id maps of a holder this process would start, as text: its own uid and
-/// gid, the user a root run maps beside itself (`namespace_invoker`: the sudo invoker, else
+/// gid, the users a root run maps beside itself (`namespace_users`: the sudo invoker, and
 /// the data directory's owner), and the subordinate id files, which
 /// decide between the extended and the single layout (`setup_namespace_mappings`: a root
 /// run reads them itself, any other run through newuidmap and newgidmap). Two processes
@@ -269,17 +272,17 @@ pub(crate) fn holder_id_inputs() -> String {
     holder_id_inputs_of(
         uid,
         nix::unistd::getgid().as_raw(),
-        mapped_invoker(uid),
+        &mapped_users(uid),
         std::fs::read("/etc/subuid").as_deref().ok(),
         std::fs::read("/etc/subgid").as_deref().ok(),
     )
 }
 
-/// The user a process of `uid` maps beside itself in a holder's namespace
-/// ([`namespace_invoker`] of this process's sudo invoker and its data directory's owner).
+/// The users a process of `uid` maps beside itself in a holder's namespace
+/// ([`namespace_users`] of this process's sudo invoker and its data directory's owner).
 /// The holder's namespace and the pool key that names it both read it here.
-fn mapped_invoker(uid: u32) -> Option<(u32, u32)> {
-    namespace_invoker(
+fn mapped_users(uid: u32) -> Vec<(u32, u32)> {
+    namespace_users(
         uid,
         crate::setup::sudo_invoker().map(|user| (user.uid.as_raw(), user.gid.as_raw())),
         crate::runtime_dir::store_owner(&crate::paths::data_dir()).ok(),
@@ -291,14 +294,20 @@ fn mapped_invoker(uid: u32) -> Option<(u32, u32)> {
 fn holder_id_inputs_of(
     uid: u32,
     gid: u32,
-    invoker: Option<(u32, u32)>,
+    users: &[(u32, u32)],
     subuid: Option<&[u8]>,
     subgid: Option<&[u8]>,
 ) -> String {
     use sha2::Digest;
-    let invoker = invoker
-        .map(|(uid, gid)| format!("{uid}:{gid}"))
-        .unwrap_or_else(|| "none".to_string());
+    let invoker = if users.is_empty() {
+        "none".to_string()
+    } else {
+        users
+            .iter()
+            .map(|(uid, gid)| format!("{uid}:{gid}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
     let digest = |file: Option<&[u8]>| match file {
         Some(text) => hex::encode(&sha2::Sha256::digest(text)[..8]),
         None => "unreadable".to_string(),
@@ -351,16 +360,16 @@ impl InvokerIdMap {
 /// so the second write is allowed.
 fn write_id_map_with_invoker(
     own: u32,
-    invoker: u32,
+    others: &[u32],
     subordinate_file: Option<&str>,
     mut write: impl FnMut(&str) -> std::io::Result<()>,
 ) -> std::io::Result<InvokerIdMap> {
-    let single = id_map_text(&holder_id_map(own, false, Some(invoker)));
+    let single = id_map_text(&holder_id_map(own, false, others));
     if !subordinate_file.is_some_and(subordinate_range_granted_to_root) {
         write(&single)?;
         return Ok(InvokerIdMap::NotGranted);
     }
-    match write(&id_map_text(&holder_id_map(own, true, Some(invoker)))) {
+    match write(&id_map_text(&holder_id_map(own, true, others))) {
         Ok(()) => Ok(InvokerIdMap::Extended),
         Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
             write(&single)?;
@@ -370,24 +379,32 @@ fn write_id_map_with_invoker(
     }
 }
 
-/// The user a root run maps at 65536 beside itself: the sudo invoker, else the data
-/// directory's owner when that is not root. A non-root caller maps nobody beside itself.
+/// The users a root run maps beside itself, from 65536: the sudo invoker, and the data
+/// directory's owner when that is not root and not the invoker. A non-root caller maps
+/// nobody beside itself.
 ///
 /// The owner's VM runtime directories are under its tmpfs base, `/run/fcvm-<uid>`, mode 0700
 /// (`crate::runtime_dir`), and the VMM binds its sockets there from inside this namespace,
 /// where root's capability to override file permissions applies only to a file whose owner
 /// and group are mapped. Root launching a VM of another user's store without sudo (a service,
 /// `su -`) mapped only itself and its subordinate range, and the VMM's bind failed with
-/// EACCES.
-fn namespace_invoker(
+/// EACCES. So did one started with sudo by a user other than the owner, which mapped only
+/// the invoker.
+fn namespace_users(
     uid: u32,
     sudo_invoker: Option<(u32, u32)>,
     store_owner: Option<(u32, u32)>,
-) -> Option<(u32, u32)> {
+) -> Vec<(u32, u32)> {
     if uid != 0 {
-        return None;
+        return Vec::new();
     }
-    sudo_invoker.or(store_owner.filter(|(owner, _)| *owner != 0))
+    let mut users: Vec<(u32, u32)> = sudo_invoker.into_iter().collect();
+    if let Some(owner) = store_owner.filter(|(owner, _)| *owner != 0) {
+        if !users.contains(&owner) {
+            users.push(owner);
+        }
+    }
+    users
 }
 
 /// Set up UID/GID mappings for a process in a new user namespace.
@@ -410,11 +427,12 @@ async fn setup_namespace_mappings(pid: u32) -> anyhow::Result<()> {
     let gid = nix::unistd::getgid().as_raw();
     let pid_s = pid.to_string();
 
-    // Only a root run has a sudo invoker (`sudo_invoker` is None otherwise). Without one,
-    // root maps the data directory's owner in its place (`namespace_invoker`). The pool key
-    // reads the same choice (`holder_id_inputs`).
-    let invoker = mapped_invoker(uid);
-    if let (0, Some((invoker_uid, invoker_gid))) = (uid, invoker) {
+    // Only a root run maps users beside itself: the sudo invoker and the data directory's
+    // owner (`namespace_users`). The pool key reads the same list (`holder_id_inputs`).
+    let users = mapped_users(uid);
+    if uid == 0 && !users.is_empty() {
+        let uids: Vec<u32> = users.iter().map(|(uid, _)| *uid).collect();
+        let gids: Vec<u32> = users.iter().map(|(_, gid)| *gid).collect();
         let read = |path: &str| match std::fs::read_to_string(path) {
             Ok(text) => Some(text),
             Err(error) => {
@@ -423,19 +441,19 @@ async fn setup_namespace_mappings(pid: u32) -> anyhow::Result<()> {
             }
         };
         let uid_map =
-            write_id_map_with_invoker(uid, invoker_uid, read("/etc/subuid").as_deref(), |text| {
+            write_id_map_with_invoker(uid, &uids, read("/etc/subuid").as_deref(), |text| {
                 std::fs::write(format!("/proc/{pid}/uid_map"), text)
             })
             .context("writing uid_map")?;
         let gid_map =
-            write_id_map_with_invoker(gid, invoker_gid, read("/etc/subgid").as_deref(), |text| {
+            write_id_map_with_invoker(gid, &gids, read("/etc/subgid").as_deref(), |text| {
                 std::fs::write(format!("/proc/{pid}/gid_map"), text)
             })
             .context("writing gid_map")?;
         info!(
             pid,
-            ?invoker,
-            "UID/GID mappings written by root with the sudo invoker, or the store's owner, at \
+            ?users,
+            "UID/GID mappings written by root with the sudo invoker and the store's owner from \
              65536: uid_map {}, gid_map {}",
             uid_map.describe("/etc/subuid"),
             gid_map.describe("/etc/subgid"),
@@ -447,7 +465,7 @@ async fn setup_namespace_mappings(pid: u32) -> anyhow::Result<()> {
     // These read /etc/subuid and /etc/subgid to authorize the mapping range.
     let uid_ok = tokio::process::Command::new("newuidmap")
         .arg(&pid_s)
-        .args(id_map_args(&holder_id_map(uid, true, None)))
+        .args(id_map_args(&holder_id_map(uid, true, &[])))
         .output()
         .await
         .map(|o| o.status.success())
@@ -455,7 +473,7 @@ async fn setup_namespace_mappings(pid: u32) -> anyhow::Result<()> {
     let gid_ok = uid_ok
         && tokio::process::Command::new("newgidmap")
             .arg(&pid_s)
-            .args(id_map_args(&holder_id_map(gid, true, None)))
+            .args(id_map_args(&holder_id_map(gid, true, &[])))
             .output()
             .await
             .map(|o| o.status.success())
@@ -475,13 +493,13 @@ async fn setup_namespace_mappings(pid: u32) -> anyhow::Result<()> {
     if !uid_ok {
         std::fs::write(
             format!("/proc/{pid}/uid_map"),
-            id_map_text(&holder_id_map(uid, false, None)),
+            id_map_text(&holder_id_map(uid, false, &[])),
         )
         .context("writing uid_map")?;
     }
     std::fs::write(
         format!("/proc/{pid}/gid_map"),
-        id_map_text(&holder_id_map(gid, false, None)),
+        id_map_text(&holder_id_map(gid, false, &[])),
     )
     .context("writing gid_map")?;
     info!(pid, "single UID/GID mapping (fallback)");
@@ -11477,18 +11495,18 @@ mod tests {
     fn the_holders_id_inputs_follow_the_subordinate_id_files() {
         let grants = b"root:100000:65536\n";
         let other = b"someone:100000:65536\n";
-        let base = holder_id_inputs_of(0, 0, Some((1000, 1000)), Some(grants), Some(grants));
+        let base = holder_id_inputs_of(0, 0, &[(1000, 1000)], Some(grants), Some(grants));
         assert_eq!(
             base,
-            holder_id_inputs_of(0, 0, Some((1000, 1000)), Some(grants), Some(grants))
+            holder_id_inputs_of(0, 0, &[(1000, 1000)], Some(grants), Some(grants))
         );
         for changed in [
-            holder_id_inputs_of(0, 0, Some((1000, 1000)), Some(other), Some(grants)),
-            holder_id_inputs_of(0, 0, Some((1000, 1000)), Some(grants), Some(other)),
-            holder_id_inputs_of(0, 0, Some((1000, 1000)), None, Some(grants)),
-            holder_id_inputs_of(0, 0, Some((1001, 1000)), Some(grants), Some(grants)),
-            holder_id_inputs_of(0, 0, None, Some(grants), Some(grants)),
-            holder_id_inputs_of(1000, 1000, None, Some(grants), Some(grants)),
+            holder_id_inputs_of(0, 0, &[(1000, 1000)], Some(other), Some(grants)),
+            holder_id_inputs_of(0, 0, &[(1000, 1000)], Some(grants), Some(other)),
+            holder_id_inputs_of(0, 0, &[(1000, 1000)], None, Some(grants)),
+            holder_id_inputs_of(0, 0, &[(1001, 1000)], Some(grants), Some(grants)),
+            holder_id_inputs_of(0, 0, &[], Some(grants), Some(grants)),
+            holder_id_inputs_of(1000, 1000, &[], Some(grants), Some(grants)),
         ] {
             assert_ne!(base, changed);
         }
@@ -11501,24 +11519,29 @@ mod tests {
     #[test]
     fn the_holders_id_inputs_follow_the_store_owner_a_root_run_maps() {
         let grants = b"root:100000:65536\n";
-        let key = |owner| {
+        let key = |invoker, owner| {
             holder_id_inputs_of(
                 0,
                 0,
-                namespace_invoker(0, None, Some(owner)),
+                &namespace_users(0, invoker, Some(owner)),
                 Some(grants),
                 Some(grants),
             )
         };
-        assert_ne!(key((1000, 1000)), key((1001, 1001)));
-        assert_eq!(key((1000, 1000)), key((1000, 1000)));
+        assert_ne!(key(None, (1000, 1000)), key(None, (1001, 1001)));
+        assert_eq!(key(None, (1000, 1000)), key(None, (1000, 1000)));
+        // With a sudo invoker the owner is mapped too, so the key follows it as well.
+        assert_ne!(
+            key(Some((1002, 1002)), (1000, 1000)),
+            key(Some((1002, 1002)), (1001, 1001))
+        );
         let source = include_str!("common.rs");
         let body = &source[source
             .find("pub(crate) fn holder_id_inputs() -> String {")
             .unwrap()..];
         let body = &body[..body.find("\n}\n").unwrap()];
         assert!(
-            body.contains("mapped_invoker(uid)"),
+            body.contains("mapped_users(uid)"),
             "the pool key must read the user the holder maps: {body}"
         );
     }
@@ -11550,22 +11573,39 @@ mod tests {
         );
     }
 
-    /// Root maps the sudo invoker beside itself, else the data directory's owner when that is
-    /// not root; anyone else maps nobody beside itself.
+    /// Root maps the sudo invoker and the data directory's owner beside itself, the owner only
+    /// when it is not root and not the invoker; anyone else maps nobody beside itself. RED
+    /// BEFORE THE FIX (CodeRabbit on #2258, src/commands/common.rs:390): a sudo run by one user
+    /// for a store another user owns mapped only the invoker, and the VMM could not enter the
+    /// owner's 0700 runtime base.
     #[test]
-    fn root_maps_the_sudo_invoker_else_the_stores_owner() {
+    fn root_maps_the_sudo_invoker_and_the_stores_owner() {
         assert_eq!(
-            namespace_invoker(0, Some((1000, 1000)), Some((1001, 1001))),
-            Some((1000, 1000))
+            namespace_users(0, Some((1000, 1000)), Some((1001, 1001))),
+            [(1000, 1000), (1001, 1001)]
         );
         assert_eq!(
-            namespace_invoker(0, None, Some((1001, 1002))),
-            Some((1001, 1002))
+            namespace_users(0, Some((1000, 1000)), Some((1000, 1000))),
+            [(1000, 1000)]
         );
-        assert_eq!(namespace_invoker(0, None, Some((0, 0))), None);
-        assert_eq!(namespace_invoker(0, None, None), None);
-        assert_eq!(namespace_invoker(1000, None, Some((1000, 1000))), None);
-        assert_eq!(namespace_invoker(1000, Some((1001, 1001)), None), None);
+        assert_eq!(namespace_users(0, None, Some((1001, 1002))), [(1001, 1002)]);
+        assert_eq!(
+            namespace_users(0, Some((1000, 1000)), Some((0, 0))),
+            [(1000, 1000)]
+        );
+        assert_eq!(namespace_users(0, None, None), []);
+        assert!(namespace_users(1000, None, Some((1000, 1000))).is_empty());
+        assert!(namespace_users(1000, Some((1001, 1001)), None).is_empty());
+        // Both get a line of the map, the invoker at 65536 and the owner at 65537.
+        let line = |inside, outside| IdMapLine {
+            inside,
+            outside,
+            count: 1,
+        };
+        assert_eq!(
+            holder_id_map(0, false, &[1000, 1001]),
+            [line(0, 0), line(65536, 1000), line(65537, 1001)]
+        );
     }
 
     /// The holder namespace's id maps: unchanged without a sudo invoker, and with one, the
@@ -11579,28 +11619,28 @@ mod tests {
         };
         // A rootless run: no invoker.
         assert_eq!(
-            holder_id_map(1000, true, None),
+            holder_id_map(1000, true, &[]),
             [line(0, 1000, 1), line(1, 100000, 65535)]
         );
-        assert_eq!(holder_id_map(1000, false, None), [line(0, 1000, 1)]);
+        assert_eq!(holder_id_map(1000, false, &[]), [line(0, 1000, 1)]);
         // A root run started with sudo by uid 2000.
         assert_eq!(
-            holder_id_map(0, true, Some(2000)),
+            holder_id_map(0, true, &[2000]),
             [line(0, 0, 1), line(1, 100000, 65535), line(65536, 2000, 1)]
         );
-        let single = holder_id_map(0, false, Some(2000));
+        let single = holder_id_map(0, false, &[2000]);
         assert_eq!(single, [line(0, 0, 1), line(65536, 2000, 1)]);
         assert_eq!(id_map_text(&single), "0 0 1\n65536 2000 1\n");
         assert_eq!(id_map_args(&single), ["0", "0", "1", "65536", "2000", "1"]);
         // An invoker a line already maps gets no second line: the kernel refuses a map
         // whose host ranges overlap.
-        assert_eq!(holder_id_map(0, false, Some(0)), [line(0, 0, 1)]);
+        assert_eq!(holder_id_map(0, false, &[0]), [line(0, 0, 1)]);
         assert_eq!(
-            holder_id_map(0, true, Some(100500)),
+            holder_id_map(0, true, &[100500]),
             [line(0, 0, 1), line(1, 100000, 65535)]
         );
         assert_eq!(
-            holder_id_map(0, false, Some(100500)),
+            holder_id_map(0, false, &[100500]),
             [line(0, 0, 1), line(65536, 100500, 1)]
         );
     }
@@ -11629,8 +11669,10 @@ mod tests {
             let uids = [Some(own.0), invoker.map(|(uid, _)| uid), Some(UNMAPPED)];
             let gids = [Some(own.1), invoker.map(|(_, gid)| gid), Some(UNMAPPED)];
             for extended in [false, true] {
-                let uid_map = holder_id_map(own.0, extended, invoker.map(|(uid, _)| uid));
-                let gid_map = holder_id_map(own.1, extended, invoker.map(|(_, gid)| gid));
+                let uid_map =
+                    holder_id_map(own.0, extended, invoker.map(|(uid, _)| uid).as_slice());
+                let gid_map =
+                    holder_id_map(own.1, extended, invoker.map(|(_, gid)| gid).as_slice());
                 for uid in uids.into_iter().flatten() {
                     for gid in gids.into_iter().flatten() {
                         let in_maps = maps(&uid_map, uid) && maps(&gid_map, gid);
@@ -11660,7 +11702,7 @@ mod tests {
         refuse: Option<i32>,
     ) -> (Result<InvokerIdMap, Option<i32>>, Vec<String>) {
         let mut writes = Vec::new();
-        let result = write_id_map_with_invoker(0, 2000, subordinate_file, |text| {
+        let result = write_id_map_with_invoker(0, &[2000], subordinate_file, |text| {
             writes.push(text.to_string());
             match refuse {
                 Some(errno) if writes.len() == 1 => Err(std::io::Error::from_raw_os_error(errno)),
