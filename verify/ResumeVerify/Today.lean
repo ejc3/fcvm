@@ -143,8 +143,8 @@ What every pin of the fork writes to a paused source:
   src/vmm/src/lib.rs), the vsock device publishes a `TRANSPORT_RESET` event in the SOURCE's
   event queue and raises its interrupt (`prepare_save` and `send_transport_reset_event`,
   src/vmm/src/devices/virtio/vsock/device.rs:479-487 and 258-291 at 091b3d9c811b, 466-474
-  and 263-296 at 0f9feb269154): `.devEvent`. The
-  source's vsock connections are reset by every snapshot, by Firecracker's design.
+  and 263-296 at 0f9feb269154): `.devEvent`. The source's vsock connections are reset by
+  every snapshot, by Firecracker's design.
 * At every resume `kick_virtio_devices` runs (src/vmm/src/lib.rs `resume_vm`). At ba79650e and
   on the nested pin up to 790258178c97 the vsock device's `kick` raises the event queue's
   interrupt whether or not an event was published (vsock/device.rs:408-424 at ba79650e and

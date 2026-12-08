@@ -172,10 +172,11 @@ Unreachable under fcvm:
 
 ## 4. A pause in place moves the guest's clock
 
-Cloud Hypervisor and the default fork never issue `KVM_ARM_SET_COUNTER_OFFSET`, and KVM's
-offsets do not move while a vCPU is out of `KVM_RUN`, so the guest's counter runs through the
-pause. A source resumed in place reads a counter ahead by the whole pause, and every timer that
-came due fires at once (`dump`, R4 clockOff@4: pause, save, host time passes, resume). #2173.
+Cloud Hypervisor and the default and GPU arm64 forks never issue `KVM_ARM_SET_COUNTER_OFFSET`,
+and KVM's offsets do not move while a vCPU is out of `KVM_RUN`, so the guest's counter runs
+through the pause. A source resumed in place reads a counter ahead by the whole pause, and
+every timer that came due fires at once (`dump`, R4 clockOff@4: pause, save, host time passes,
+resume). #2173.
 
 What fcvm's users see today:
 
@@ -184,7 +185,7 @@ What fcvm's users see today:
 | Cloud Hypervisor (pinned and fix branch) | clock ahead by the pause | ahead by the gaps of 6 |
 | Cloud Hypervisor upstream, `preserve` | clock ahead by the pause | as the pause left it |
 | Cloud Hypervisor upstream, `advance` | clock ahead by the pause | ahead by the host time since the pause |
-| default fork (091b3d9c811b) | clock ahead by the pause | ahead by the gaps of 6 |
+| default fork (091b3d9c811b; also the GPU arm64 pin dcc039b57484) | clock ahead by the pause | ahead by the gaps of 6 |
 | nested fork (0f9feb269154, dbea5779fb37's counter code) | clock as the pause left it | ahead by the gaps of 6 |
 
 For an ordinary guest this is what every KVM pause does, and Linux tolerates it: the timers
@@ -278,7 +279,7 @@ variable: an overrun of four bytes on every read.
 
 ## 8. The fork does not save a guest hypervisor's `ICH_*_EL2` registers
 
-**Every arm64 pin of the fork `main` has (091b3d9c811b, 0f9feb269154, dcc039b57484; df341d66cfef and 8750b5219068 at da5f2bb22).** Read, not observed. #2179.
+**Every arm64 pin of the fork `main` has (091b3d9c811b, 0f9feb269154, dcc039b57484; df341d66cfef, 8750b5219068 and 51247b891 at da5f2bb22); only the nested pin starts a guest at EL2, so only it reaches this.** Read, not observed. #2179.
 Closed in the chain at 96d35ac08e49 (`fork-chain`, section 10). Found by the faithfulness review of this model;
 `lostNestedMask` is the part of it the model has.
 
