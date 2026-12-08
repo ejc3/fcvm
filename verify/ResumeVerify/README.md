@@ -140,7 +140,7 @@ books; `fork-chain` runs in all eight.
 | `cloud-hypervisor-upstream-advance` | lostDeviceIrq@5 (level device only) | holds | holds | source: clockOff@3. Clone: clockOffClone@5, ahead by the host time since the pause | proved | holds |
 | `fork-default` (df341d66cfef, `main`'s default pin) | lostDeviceIrq@4 (level device only) | holds | holds | clockOff@3 | proved [b] | holds |
 | `fork-before-630` (NV2) [a] | timerCannotFire@6 (`CNTVOFF_EL2` not zero) | lostNestedMask@5 | holds | clockOff@3 (gaps), @4 (pause in place), @5 (`CNTVOFF_EL2` not zero) | proved [b] | holds |
-| `fork-nested` (8750b5219068, `main`'s nested pin; NV2) [a] | holds | lostNestedMask@5 | holds | clockOff@5, only by the two gaps of `BREAKS.md`, 6 | proved [b] | holds |
+| `fork-nested` (8750b5219068, the nested pin at da5f2bb22; NV2) [a] | holds | lostNestedMask@5 | holds | clockOff@5, only by the two gaps of `BREAKS.md`, 6 | proved [b] | holds |
 | `fork-chain` (96d35ac08e49, the target of #2211, not yet pinned; also NV2 [a]) | lostDeviceIrq@4 (level device only) | holds | holds | holds | proved [b] | holds |
 | `design-cloud-hypervisor` | proved | proved | proved | proved | proved | proved |
 | `design-firecracker` (also NV2 [a]) | proved | proved | proved | proved | proved [b] | proved |

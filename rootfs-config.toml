@@ -666,9 +666,9 @@ base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecra
 # .claude/CLAUDE.md "The value is 1, and 2 is a different feature").
 # The pin carries the fork's a34d51c9, as the default build does: the save arms the vsock
 # device's wait for the guest's TRANSPORT_RESET acknowledgment and the snapshot keeps it; a
-# resume signals the event queue only while it is armed. Armed on every resume, as before, a
-# pause and resume with no save left every host-initiated vsock connection waiting for good
-# (#2180).
+# resume signals the event queue only while it is armed. The previous pin, 790258178c97, armed
+# it on every resume, and a pause and resume with no save left every host-initiated vsock
+# connection waiting for good (#2180).
 firecracker_repo = "ejc3/firecracker"
 firecracker_branch = "fix/vsock-restore-tx-kick-nv2-gic-clear-restore"
 firecracker_commit = "0f9feb269154f48689156f4bbe21a7b7508f01bc"

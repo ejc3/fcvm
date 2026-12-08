@@ -148,8 +148,9 @@ What every pin of the fork writes to a paused source:
   on the nested pin up to 790258178c97 the vsock device's `kick` raises the event queue's
   interrupt whether or not an event was published (vsock/device.rs:408-424 at ba79650e and
   dbea5779): `.kick`. The default pin, and the nested pin from 0f9feb269154 on (a34d51c9,
-  #2180), raise it only while a reset event waits for the guest (device.rs:411-432 at
-  2a33289b), which in the model is the interrupt the save already raised.
+  #2180), raise it only while a reset event waits for the guest (device.rs:408-435 at
+  0f9feb269154, 436-456 at 091b3d9c811b), which in the model is the interrupt the save
+  already raised.
 * No `ICH_*_EL2` register is requested from the vGIC device: none is named anywhere under
   src/vmm/src/arch/aarch64 (`nestedIcc := false`). -/
 def forkBefore630 : Rules :=
@@ -186,8 +187,9 @@ This is the path on which the ioctl succeeds. A failed ioctl at a restore, or an
 `CNTPCT_EL0`, is logged and leaves the restore as `forkBefore630` does it (builder.rs:520-548);
 a failed ioctl at a resume is an error and the VM stays paused.
 
-This models 8750b5219068 and its `.kick`. The nested pin moved to 0f9feb269154 (#2180), which
-adds a34d51c9: its `kick` signals the event queue only while a reset event waits, as
+This models 8750b5219068 and its `.kick`. The nested pin then moved to 790258178c97 (the EL2
+virtual timer interrupt in the device tree, #2246, not modelled here) and to 0f9feb269154
+(#2180), which adds a34d51c9: its `kick` signals the event queue only while a reset event waits, as
 `forkDefault`'s does, so on that commit the `.kick` is the interrupt the save already raised. -/
 def forkNested : Rules :=
   { name := "fork-nested",
