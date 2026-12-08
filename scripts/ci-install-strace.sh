@@ -25,7 +25,10 @@ PREFIX=${1:-$HOME/.cache/fcvm-strace/$VERSION-$digest}
 
 if [ ! -x "$PREFIX/bin/strace" ]; then
     exec 3>&1 1>&2
-    work=$(mktemp -d)
+    # Built and installed in a directory beside PREFIX and renamed onto it, so a run that
+    # finds PREFIX finds it whole: two first runs never write the same binary.
+    mkdir -p "$(dirname "$PREFIX")"
+    work=$(mktemp -d "$(dirname "$PREFIX")/.build.XXXXXX")
     trap 'rm -rf "$work"' EXIT
     curl -fsSL --retry 3 -o "$work/strace.tar.xz" \
         "https://github.com/strace/strace/releases/download/v$VERSION/strace-$VERSION.tar.xz"
@@ -35,7 +38,9 @@ if [ ! -x "$PREFIX/bin/strace" ]; then
     patch -p1 --forward < "$PATCH"
     ./configure --quiet --prefix="$PREFIX" --enable-mpers=no
     make -s -j"$(nproc)"
-    make -s install
+    make -s install DESTDIR="$work/stage"
+    # rename(2) refuses a PREFIX that another run has installed meanwhile; that one is whole.
+    mv -T "$work/stage$PREFIX" "$PREFIX" 2>/dev/null || [ -x "$PREFIX/bin/strace" ]
     exec 1>&3 3>&-
 fi
 

@@ -225,6 +225,10 @@ class PrScope(Harness):
             with self.subTest(changed=changed):
                 self.assertEqual({k: outputs[k] for k in ('bench', 'fleet', 'web')},
                                  dict(bench='true', fleet='true', web='true'))
+        # The Rust workflow tests read the install script (it downloads with curl -f).
+        fixture = {f'repos/{REPO}/pulls?state=open&base=feature-b&per_page=100': [],
+                   f'repos/{REPO}/pulls/12/files': files('scripts/ci-install-strace.sh')}
+        self.assertEqual(self.scope(fixture)[0]['code'], 'true')
 
     def test_what_fleet_web_reads_outside_fleet_web_runs_fleet_web(self):
         # mock/test/potato.test.ts compares the mock with fleet/core/tests/vectors and fleet/PROTOCOL.md.
@@ -872,8 +876,13 @@ class TriggerPathsTrace(unittest.TestCase):
                 # Whatever record left in its session ends with it; strace runs as root under sudo.
                 kill_session = ['pkill', '-9', '-s', str(recorder.pid)]
                 if os.geteuid() != 0 and shutil.which('sudo'):
-                    kill_session = ['sudo', '-n', *kill_session]
+                    subprocess.run(['sudo', '-n', *kill_session], capture_output=True)
+                # Where sudo wants a password, strace ran as this user, and this reaches it.
                 subprocess.run(kill_session, capture_output=True)
+                try:
+                    os.killpg(recorder.pid, 9)
+                except (ProcessLookupError, PermissionError):
+                    pass
                 try:
                     recorder.communicate(timeout=10)
                 except subprocess.TimeoutExpired:

@@ -164,7 +164,9 @@ while IFS= read -r f; do
     # read runs it. A change to any of them, or to ci.yml, runs every path-gated job, so a
     # route it drops is caught by the job it drops it from. Rust tests read this script, so
     # it also runs the matrix.
-    scripts/ci-trigger-paths.py|scripts/ci-install-strace.sh|scripts/strace/*) bench=true; fleet=true; web=true; echo "traces every path-gated job: $f" ;;
+    scripts/ci-trigger-paths.py|scripts/strace/*) bench=true; fleet=true; web=true; echo "traces every path-gated job: $f" ;;
+    # The strace those jobs trace with; tests/test_ci_workflow_coverage.rs also reads it.
+    scripts/ci-install-strace.sh) code=true; bench=true; fleet=true; web=true; echo "traces every path-gated job: $f" ;;
     scripts/ci-pr-scope.sh|scripts/test-ci-stack-scope.py) code=true; bench=true; fleet=true; web=true; echo "decides which jobs run: $f" ;;
     # Docs that TESTS READ are code, whatever their extension.
     # tests/test_documented_make_targets.rs reads README.md and
