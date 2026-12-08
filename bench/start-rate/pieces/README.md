@@ -92,8 +92,8 @@ set no `CONFIG_DEBUG_INFO_BTF`, so on them `/sys/kernel/btf/vmlinux` is absent a
 instead. That file traces only the `rtnl_mutex` part, which is all `rtnl.py` reads; the RCU sync
 counts, namespace, KVM, fault and exec maps of `kernel.bt` are absent from its dumps. It matches an
 acquisition to its request by thread through a return probe, which the kernel can drop under
-load: `rtnl.py` refuses a dump whose requests and acquisitions differ by over 0.5%.
-`FCVM_BTF_PATH` overrides the BTF path `tracer.sh` checks.
+load; the dropped return is left visible and `rtnl.py` refuses a dump whose requests and acquisitions differ by over 0.5%.
+`FCVM_BTF_PATH` overrides the BTF path `tracer.sh` checks. `attribution.sh` records the tracer in a cell's `.done` file and reruns a cell traced by the other one.
 `attribution.sh` marks a cell done (`CELL.done`) only after the tracer exited cleanly over it. `perftop.sh` writes each cell's top frames (both reports or neither), and `table.py` prints the table in `RESULTS.md`.
 The `kernel.bt` output of the first table's attribution pass (C=128, 1000 held, one file per
 piece; start, steady and teardown in one window) is in `traces/`.

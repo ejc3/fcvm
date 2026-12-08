@@ -19,7 +19,7 @@ for piece in ${pieces//,/ }; do
   cell="$out_root/$piece-c$C-n$N-a$ALIVE"
   # A cell is done when the tracer ran and exited cleanly over it, not when summary.json
   # exists: a bpftrace that failed to attach leaves a summary and no trace.
-  [ -f "$cell.done" ] && continue
+  [ "$(cat "$cell.done" 2> /dev/null)" = "$(basename "$tracer_bt")" ] && continue
   rm -rf "$cell" "$cell.bt" "$cell.done"
   sudo bpftrace "$tracer_bt" > "$cell.bt" 2>&1 &
   bt=$!
@@ -44,7 +44,7 @@ for piece in ${pieces//,/ }; do
   tracer=$?
   sudo chown "$(id -u):$(id -g)" "$cell.bt" 2>/dev/null
   if [ "$tracer" -eq 0 ] && [ -s "$cell.bt" ] && [ -f "$cell/summary.json" ]; then
-    touch "$cell.done"
+    basename "$tracer_bt" > "$cell.done"
   else
     echo "FAIL: $piece: tracer status $tracer, summary.json $([ -f "$cell/summary.json" ] && echo present || echo missing); not marked done"
     failed=1

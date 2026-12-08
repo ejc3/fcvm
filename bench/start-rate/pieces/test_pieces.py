@@ -344,10 +344,18 @@ class MatrixTest(unittest.TestCase):
         import re
         names = set(re.findall(r'(?:maps|scalar)\(text, "(\w+)"\)', (HERE / "rtnl.py").read_text()))
         self.assertIn("rtnl_hold_us_total", names)
-        bt = (HERE / "kernel-kprobe.bt").read_text()
+        bt = "\n".join(l for l in (HERE / "kernel-kprobe.bt").read_text().splitlines() if not l.lstrip().startswith("//"))
         for name in sorted(names):
-            self.assertRegex(bt, rf"@{name}\b", f"kernel-kprobe.bt does not define @{name}")
+            self.assertRegex(bt, rf"@{name}(\[.*\])?\s*=", f"kernel-kprobe.bt does not assign @{name}")
         self.assertIn("@rtnl_oncpu", bt)
+
+    def test_the_kprobe_tracer_drops_a_request_whose_return_was_dropped(self):
+        # A kretprobe cannot read the lock, so a thread's next return from any mutex_lock would be
+        # counted as taking rtnl_mutex after a dropped return, and requests and acquisitions would
+        # balance again. A lock entry on another mutex must discard the pending request.
+        bt = (HERE / "kernel-kprobe.bt").read_text()
+        self.assertIn("else if (@rtnl_req[tid]) {\n    delete(@rtnl_req[tid]);", bt)
+        self.assertIn("else { delete(@rtnl_try[tid]); }", bt)
 
     def test_the_tracer_outlives_the_namespace_cleanup(self):
         # The kernel destroys a cell's namespaces after the driver has exited. A tracer stopped
