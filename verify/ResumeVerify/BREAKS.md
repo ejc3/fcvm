@@ -122,8 +122,9 @@ is seen on the first restore of an image taken from a restored VM.
 2a8d0138cdf9 (main, 2026-11-25).** Read; the Firecracker side observed through KVM's debugfs
 (8750b5219068's message: `GICR_ISENABLER0` 0x080000ff saved, 0x0800ffff restored). #2172. The
 fork's chain fixed it in 9e4961dad6ab, so `main`'s default pin 091b3d9c811b (df341d66cfef
-before it) has the fix, and its nested arm64 pin 0f9feb269154 has the same fix as a commit of
-its own (8750b5219068); `fork-before-630` keeps the break.
+before it) has the fix; its nested arm64 pin 0f9feb269154 and its GPU arm64 pin dcc039b57484
+have the same fix as a commit of their own (8750b5219068, 51247b891); `fork-before-630` keeps
+the break.
 
 - Both VMMs save `ICENABLER`, `ISENABLER`, `ICACTIVER`, `ISACTIVER` by reading them (a read of
   either register of a pair returns the set bits) and restore them by writing the saved value
@@ -161,7 +162,8 @@ raise an event itself).
 Unreachable under fcvm:
 
 - Every device interrupt of the fork's device tree is `IRQ_TYPE_EDGE_RISING`
-  (src/vmm/src/arch/aarch64/fdt.rs at 2a33289b, lines 297, 309, 414-416, 435-437).
+  (src/vmm/src/arch/aarch64/fdt.rs at 091b3d9c811b, lines 306, 318, 423-425, 444-446,
+  490-492; the last is the PL061 GPIO, which 2a33289b did not have).
 - Cloud Hypervisor's one `IRQ_TYPE_LEVEL_HI` SPI is the PL031 RTC (arch/src/aarch64/fdt.rs:
   804-815), which raises no interrupt (a354afd77 vmm/src/device_manager.rs:2109; upstream
   devices/src/legacy/rtc_pl031.rs:9-10).
@@ -182,8 +184,8 @@ What fcvm's users see today:
 | Cloud Hypervisor (pinned and fix branch) | clock ahead by the pause | ahead by the gaps of 6 |
 | Cloud Hypervisor upstream, `preserve` | clock ahead by the pause | as the pause left it |
 | Cloud Hypervisor upstream, `advance` | clock ahead by the pause | ahead by the host time since the pause |
-| default fork (2a33289b55b7) | clock ahead by the pause | ahead by the gaps of 6 |
-| nested fork (dbea5779fb37) | clock as the pause left it | ahead by the gaps of 6 |
+| default fork (091b3d9c811b) | clock ahead by the pause | ahead by the gaps of 6 |
+| nested fork (0f9feb269154, dbea5779fb37's counter code) | clock as the pause left it | ahead by the gaps of 6 |
 
 For an ordinary guest this is what every KVM pause does, and Linux tolerates it: the timers
 fire once and `CLOCK_MONOTONIC` includes the pause. For a guest hypervisor it was #630: the fix
@@ -276,7 +278,7 @@ variable: an overrun of four bytes on every read.
 
 ## 8. The fork does not save a guest hypervisor's `ICH_*_EL2` registers
 
-**Every pin of the fork `main` has (091b3d9c811b, 0f9feb269154; df341d66cfef and 8750b5219068 at da5f2bb22).** Read, not observed. #2179.
+**Every arm64 pin of the fork `main` has (091b3d9c811b, 0f9feb269154, dcc039b57484; df341d66cfef and 8750b5219068 at da5f2bb22).** Read, not observed. #2179.
 Closed in the chain at 96d35ac08e49 (`fork-chain`, section 10). Found by the faithfulness review of this model;
 `lostNestedMask` is the part of it the model has.
 

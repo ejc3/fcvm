@@ -142,8 +142,8 @@ What every pin of the fork writes to a paused source:
 * At the save, before KVM's state is read (`Vmm::save_state` saves devices first,
   src/vmm/src/lib.rs), the vsock device publishes a `TRANSPORT_RESET` event in the SOURCE's
   event queue and raises its interrupt (`prepare_save` and `send_transport_reset_event`,
-  src/vmm/src/devices/virtio/vsock/device.rs:258-291, 479-487 at 091b3d9c811b, 263-296,
-  466-474 at 0f9feb269154): `.devEvent`. The
+  src/vmm/src/devices/virtio/vsock/device.rs:479-487 and 258-291 at 091b3d9c811b, 466-474
+  and 263-296 at 0f9feb269154): `.devEvent`. The
   source's vsock connections are reset by every snapshot, by Firecracker's design.
 * At every resume `kick_virtio_devices` runs (src/vmm/src/lib.rs `resume_vm`). At ba79650e and
   on the nested pin up to 790258178c97 the vsock device's `kick` raises the event queue's

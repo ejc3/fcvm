@@ -152,9 +152,9 @@ books: no NV2 configuration has an offline CPU.
 
 [a] For a guest hypervisor every cell is about the model's guest hypervisor, which is an
 ordinary guest with its tick on the physical counter and one mask of its nested guest: see
-"What `nv` covers". R1 to R3 say nothing of its other interrupt state. That is the L1 kernel
-under 8750b5219068, whose device tree has no EL2 virtual timer interrupt, so it ticks on the
-EL2 physical timer (`hyp-phys`). From 790258178c97 on (#2246; today's nested pin 0f9feb269154
+"What `nv` covers". R1 to R3 say nothing of its other interrupt state. The model's guest hypervisor is the L1
+kernel under 8750b5219068 (and under ba79650e and 96d35ac08e49), whose device tree has no EL2
+virtual timer interrupt, so it ticks on the EL2 physical timer (`hyp-phys`). From 790258178c97 on (#2246; today's nested pin 0f9feb269154
 has it) the device tree lists PPI 12 for a guest with EL2 and the L1 kernel ticks on the EL2
 virtual timer (`hyp-virt`), which the model does not have: `fork-nested`'s R1 and R4 cells are
 about the 8750b5219068 guest.
