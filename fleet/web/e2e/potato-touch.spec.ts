@@ -40,3 +40,20 @@ test("a long press on a tile on each side of the ring shows its readout inside t
   }
   expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
 });
+
+test("the ring stays put while the restart countdown goes from two digits to one", async ({ page }) => {
+  await open(page);
+  const note = page.locator(".potato-action .note", { hasText: "into a round" });
+  await expect(note).toBeVisible();
+  // Both texts are set and measured in one synchronous step, so no render of the page's own clock
+  // comes between them: the measurement is of the layout each text gives.
+  const tops = await note.evaluate((el) => {
+    const stage = document.querySelector('[data-testid="potato-stage"]')!;
+    const top = (text: string) => {
+      el.textContent = text;
+      return stage.getBoundingClientRect().top;
+    };
+    return [top("possible 10 s into a round, in 10 s"), top("possible 10 s into a round, in 9 s")];
+  });
+  expect(tops[0], "the stage's top with a one-digit countdown").toBe(tops[1]);
+});

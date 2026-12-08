@@ -175,7 +175,10 @@
 @media (max-width: 700px) {
   .potato-page { padding: 0 16px 24px; }
   .potato-page .brand h1 { font-size: 20px; }
-  .potato-action { max-width: none; }
+  /* One row with two lines kept for each note, so a countdown losing a digit does not move the ring. */
+  .potato-actions { flex-wrap: nowrap; }
+  .potato-action { max-width: none; min-width: 0; }
+  .potato-action .note { min-height: 2lh; }
 }
 @media (prefers-reduced-motion: reduce) {
   .potato-tile { transition: none; }
