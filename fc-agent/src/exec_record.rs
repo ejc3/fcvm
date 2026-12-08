@@ -267,7 +267,10 @@ fn end_session(pid: libc::pid_t, start: u64) -> Result<bool, String> {
         Err(e) => {
             return match runs(pid, start) {
                 Liveness::Gone => Ok(false),
-                _ => Err(format!("pidfd_open: {e}")),
+                Liveness::Runs => Err(format!("pidfd_open: {e}")),
+                Liveness::Unknown(look) => {
+                    Err(format!("pidfd_open: {e}; reading its /proc entry: {look}"))
+                }
             }
         }
     };
@@ -514,14 +517,14 @@ mod tests {
             .expect("the command is not signalled through the pidfd");
         let (first, second) = (group.min(own), group.max(own));
         assert!(
-            !end[first..second].contains("return"),
+            !end[first..second].contains("return") && !end[first..second].contains('?'),
             "a failed signal stops the other from being sent"
         );
         // A pidfd_open that fails asks whether the process is gone, whatever the error.
         let failed_open = &end[end.find("pidfd_open(pid)").unwrap()
             ..end
                 .find("runs(pid, start) {\n        Liveness::Runs")
-                .unwrap_or(end.len())];
+                .expect("no check of the process after its pidfd is open")];
         assert!(
             failed_open.contains("runs(pid, start)"),
             "a failed pidfd_open is not looked into"

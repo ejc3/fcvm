@@ -12407,44 +12407,19 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
                 "a restarted agent leaves a user's {user:?}"
             );
         }
-        // Every function that builds a guest fsfreeze script builds it with outliving_script.
+        // Every `sh -c` the host sends, the freeze and thaw scripts among them, is built by
+        // outliving_script: the only `"-c"` outside the tests is in it.
         let body = include_str!("common.rs");
         let code = &body[..body.find("#[cfg(test)]\nmod tests {").unwrap()];
-        let starts = [
-            "fn ",
-            "pub fn ",
-            "pub(crate) fn ",
-            "async fn ",
-            "pub async fn ",
-            "pub(crate) async fn ",
-        ];
-        let mut functions: Vec<String> = Vec::new();
-        for line in code.lines() {
-            if starts.iter().any(|start| line.starts_with(start)) || functions.is_empty() {
-                functions.push(String::new());
-            }
-            if !line.trim_start().starts_with("//") {
-                let current = functions.last_mut().unwrap();
-                current.push_str(line);
-                current.push('\n');
-            }
-        }
-        let builders: Vec<&String> = functions
-            .iter()
-            .filter(|function| function.contains("fsfreeze --"))
-            .collect();
-        assert!(
-            builders.len() >= 3,
-            "found {} freeze/thaw builders",
-            builders.len()
+        let shell = "\"-c\"";
+        assert_eq!(
+            code.matches(shell).count(),
+            1,
+            "a script is built without outliving_script"
         );
-        for function in builders {
-            assert!(
-                function.contains("outliving_script("),
-                "a guest fsfreeze script is not built by outliving_script: {}",
-                function.lines().next().unwrap()
-            );
-        }
+        let builder = code.find("fn outliving_script(").unwrap();
+        let built = code.find(shell).unwrap();
+        assert!(builder < built && !code[builder..built].contains("\n}\n"));
     }
 
     /// Runs the freeze and thaw scripts of one disk-only create against a fake `fsfreeze`
