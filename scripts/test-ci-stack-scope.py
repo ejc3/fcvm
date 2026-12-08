@@ -718,18 +718,21 @@ class TriggerPathsTrace(unittest.TestCase):
     # when it did, and in 2 of 8 actionlint jobs (#2396) it did not die in 20 s. No way to make
     # the real strace exit 1 on demand was found: -o /dev/full, a pipe with no reader and
     # RLIMIT_FSIZE only print an error and go on, and RLIMIT_AS changes nothing until strace
-    # cannot load. SIGHUP, SIGTERM and SIGPIPE end it, but with 128 plus the signal, never 1.
+    # cannot load. SIGINT, SIGHUP, SIGTERM and SIGPIPE end it, but with 128 plus the signal, never 1.
     # So the rerun logic (die, rerun up to ATTEMPTS, then fail) is held by the fake-strace tests
     # above, and the real race is reproduced by scripts/probe-strace-ptrace-listen.sh, which is
     # not a gate. What the real strace can be made to do on demand is the test below.
     #
     # The command walks up to the strace above it (none is found only if strace is not the
-    # tracer: it reports "none"), reports its pid, and waits for the test to say go.
+    # tracer: it reports "none"), reports its pid, and waits for the test to say go. It then
+    # writes to a descriptor opened before, because under --seccomp-bpf an untraced survivor can
+    # no longer open a file: only a write to an open descriptor shows that it outlived strace.
     KILL_STRACE = ('echo run >> "$REAL_STRACE_RUNS"; p=$$; '
+                   'exec 3> "$REAL_STRACE_DONE"; '
                    'while [ -n "$p" ] && [ "$p" != 1 ] && [ "$(cat /proc/$p/comm)" != strace ]; do '
                    "p=$(awk '{print $4}' /proc/$p/stat); done; "
                    '[ -n "$p" ] && [ "$p" != 1 ] || p=none; '
-                   'echo $p > "$REAL_STRACE_PID"; read go < "$REAL_STRACE_GO"; touch "$REAL_STRACE_DONE"')
+                   'echo $p > "$REAL_STRACE_PID"; read go < "$REAL_STRACE_GO"; echo ran >&3')
 
     def test_a_real_strace_killed_with_the_command_running_fails_the_step_without_a_rerun(self):
         # strace is installed by the job that runs this test; a missing one is a failure.
@@ -754,14 +757,18 @@ class TriggerPathsTrace(unittest.TestCase):
                 # Waits for the command's report or for record to end first; one hang guard.
                 ready = select.select([pid_fd, recorder_fd], [], [], 120)[0]
                 if pid_fd not in ready:
-                    _, stderr = recorder.communicate(timeout=10) if recorder_fd in ready else ('', '')
+                    if recorder_fd in ready:
+                        try:
+                            _, stderr = recorder.communicate(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            stderr = 'record ended but its output did not'
                     self.fail(f'the command never reported its strace; record said: {stderr}')
                 pid = os.read(pid_fd, 100).split()[0].decode()
                 self.assertTrue(pid.isdigit(), f'no strace above the command: {pid}')
                 # strace runs as root when record can use sudo.
                 if subprocess.run(['kill', '-KILL', pid], capture_output=True).returncode != 0:
                     subprocess.run(['sudo', '-n', 'kill', '-KILL', pid], check=True, capture_output=True)
-                # Only now may the command go on, so a command that outlived strace would finish.
+                # Only now may the command go on, so a command that outlived strace would write to fd 3.
                 os.write(go_fd, b'go\n')
                 try:
                     # record ends when the wrapper does; communicate also waits for the end of its
@@ -773,25 +780,25 @@ class TriggerPathsTrace(unittest.TestCase):
                 os.close(pid_fd)
                 os.close(go_fd)
                 os.close(recorder_fd)
-                if recorder.poll() is None:
-                    subprocess.run(['sudo', '-n', 'pkill', '-9', '-s', str(recorder.pid)], capture_output=True)
-                    try:
-                        os.killpg(recorder.pid, 9)
-                    except ProcessLookupError:
-                        pass
-                    try:
-                        recorder.communicate(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        pass
+                # Whatever record left in its session ends with it, also when record is gone.
+                subprocess.run(['sudo', '-n', 'pkill', '-9', '-s', str(recorder.pid)], capture_output=True)
+                try:
+                    os.killpg(recorder.pid, 9)
+                except ProcessLookupError:
+                    pass
+                try:
+                    recorder.communicate(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
             runs = len(Path(tmp, 'runs').read_text().split())
-            finished = Path(tmp, 'done').exists()
+            finished = Path(tmp, 'done').read_text() != ''
         # strace was killed by signal 9, which record reports as 137, and no status was reported:
         # the step fails and the command is not run again, because the tracer was killed and did
         # not die of its own error.
         self.assertEqual(recorder.returncode, 137, stderr)
         self.assertEqual(runs, 1, stderr)
         self.assertNotIn('before the command reported a status', stderr)
-        self.assertFalse(finished, 'the command ran on untraced after its strace was killed')
+        self.assertFalse(finished, 'the command ran on after its strace was killed')
 
     def test_a_wrapper_that_outlives_strace_reports_its_own_status(self):
         self.assertEqual(self.record_under_fake_strace(

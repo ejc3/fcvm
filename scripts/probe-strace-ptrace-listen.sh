@@ -1,6 +1,6 @@
 #!/bin/bash
 # Reproduces #2380 with the real strace: a traced child that is group-stopped, continued,
-# stopped and killed in a loop makes strace 6.8's PTRACE_LISTEN fail with EIO, and strace exits
+# stopped and killed in a loop can make strace 6.8's PTRACE_LISTEN fail with EIO, and strace exits
 # 1 with the command killed and no status. `ci-trigger-paths.py record` then runs the command
 # again, up to ATTEMPTS runs.
 #
