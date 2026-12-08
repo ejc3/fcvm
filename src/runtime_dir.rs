@@ -1048,10 +1048,57 @@ fn retirable_old_store_place(data_dir: &Path, scan: &StoreScan, host: &Host) -> 
 /// running. [`locate`] does not follow such a binding, so a start locates the place this build
 /// names, and [`bind`] does not keep it, so that start binds there.
 fn old_store_place_to_retire(data_dir: &Path, binding: &Binding, host: &Host) -> bool {
-    binding.place == Place::Store
-        && binding.boot_id == host.boot_id
-        && binding.runtime_dir.parent() != Some(data_dir.join(STORE_PLACE).as_path())
+    binding.boot_id == host.boot_id
+        && is_old_store_place(data_dir, binding.place, &binding.runtime_dir)
         && running(bucketed_states(&binding.runtime_dir.join("state")).into_iter()).is_empty()
+}
+
+/// Whether `dir` is the store's own place as an earlier build named it.
+fn is_old_store_place(data_dir: &Path, place: Place, dir: &Path) -> bool {
+    place == Place::Store && dir.parent() != Some(data_dir.join(STORE_PLACE).as_path())
+}
+
+/// The shared flocks this process holds on the store's old place it goes on in, kept until
+/// it exits. A writer retires that place only with an exclusive flock on it, taken without
+/// waiting, so a start that followed the place keeps it from its bind to its exit, the
+/// window before its first state names a live process included.
+static HELD_OLD_PLACES: std::sync::Mutex<Vec<Flock<std::fs::File>>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// A flock on the directory `dir`: `None` when it is gone, or, for a non-blocking lock,
+/// when another open file holds a conflicting one.
+fn lock_dir(dir: &Path, how: FlockArg) -> Result<Option<Flock<std::fs::File>>> {
+    use nix::fcntl::OFlag;
+    let fd = match nix::fcntl::open(
+        dir,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(nix::errno::Errno::ENOENT) => return Ok(None),
+        Err(errno) => return Err(errno).with_context(|| format!("opening {}", dir.display())),
+    };
+    match Flock::lock(std::fs::File::from(fd), how) {
+        Ok(held) => Ok(Some(held)),
+        Err((_, nix::errno::Errno::EWOULDBLOCK)) => Ok(None),
+        Err((_, errno)) => Err(errno).with_context(|| format!("locking {}", dir.display())),
+    }
+}
+
+/// When `runtime` is the store's old place, hold it shared for the rest of this process.
+/// `false` when it is gone: a writer retired it.
+fn hold_old_place(data_dir: &Path, runtime: &RuntimeDir) -> Result<bool> {
+    if !is_old_store_place(data_dir, runtime.place, &runtime.dir) {
+        return Ok(true);
+    }
+    let Some(held) = lock_dir(&runtime.dir, FlockArg::LockShared)? else {
+        return Ok(false);
+    };
+    HELD_OLD_PLACES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(held);
+    Ok(true)
 }
 
 /// Check, and for a writer make, the binding between `data_dir` and its runtime directory.
@@ -1104,7 +1151,13 @@ pub fn bind(
         refuse_running_old_vms(&store, scan)
     };
 
-    if already_bound(&store, &located.dir, &served, host) {
+    // On the store's old place the hold comes first and the binding is read again after
+    // it: a writer that retired the place before the hold has bound the store elsewhere,
+    // and the full check below settles there.
+    if already_bound(&store, &located.dir, &served, host)
+        && hold_old_place(data_dir, located)?
+        && already_bound(&store, &located.dir, &served, host)
+    {
         check_runtime_dir(located, store_owner(data_dir)?.0, host)?;
         return Ok(Some(found(located.clone())));
     }
@@ -1154,12 +1207,23 @@ pub fn bind(
         .with_context(|| format!("locking {}", lock_path.display()))?;
 
     // What another writer did while this one waited for the lock: it may have bound the
-    // store, and to another place than this command located.
-    let (scan, retired) = forget_old_place(scan_store(&store)?);
+    // store, and to another place than this command located. The old place is retired only
+    // with an exclusive flock on it, held until it is removed: a start that holds it
+    // (`hold_old_place`) keeps the binding, as a running VM does.
+    let mut scan = scan_store(&store)?;
+    let retired = match retirable_old_store_place(data_dir, &scan, host) {
+        Some(old) => lock_dir(&old, FlockArg::LockExclusiveNonblock)?.map(|held| (old, held)),
+        None => None,
+    };
+    if retired.is_some() {
+        scan.binding = None;
+    }
     let runtime = settle(&scan);
     let record = read_record(&runtime.dir)?;
     if bound(&scan, record.as_ref(), host) {
         check_runtime_dir(&runtime, owner.0, host)?;
+        // Under the binding lock no writer is retiring the place, so it is there to hold.
+        hold_old_place(data_dir, &runtime)?;
         return Ok(Some(found(runtime)));
     }
     check(&scan, record.as_ref(), &runtime)?;
@@ -1219,9 +1283,9 @@ pub fn bind(
         id = %binding.id,
         "bound the data directory to its runtime directory"
     );
-    if let Some(old) = retired.filter(|old| *old != runtime.dir) {
-        // Nothing of it is running, and nothing follows it now: its states are of VMs that
-        // stopped, and its directory goes.
+    if let Some((old, _held)) = retired.filter(|(old, _)| *old != runtime.dir) {
+        // Nothing of it is running, no start holds it, and nothing follows it now: its
+        // states are of VMs that stopped, and its directory goes.
         match std::fs::remove_dir_all(&old) {
             Ok(()) => tracing::info!(
                 old = %old.display(),
@@ -1235,6 +1299,7 @@ pub fn bind(
     if runtime.place == Place::Store {
         tracing::warn!("{}", store_fallback_warning(data_dir, owner.0));
     }
+    hold_old_place(data_dir, &runtime)?;
     Ok(Some(found(runtime)))
 }
 
@@ -1491,13 +1556,22 @@ mod tests {
                 .unwrap()
         };
 
-        // A VM of the old place is running: it is followed.
+        // A VM of the old place is running: it is followed, and this process holds it.
         let state = old_dir.join("state/vms/a/vm-live.json");
         write_state(&state, "live", std::process::id());
         assert_eq!(start().dir, old_dir);
 
-        // None is: the store is bound again where a start locates and the old place goes.
+        // That VM stops while the start that followed the place is still under way, before
+        // any state of its own names a live process. The start holds the place, so a writer
+        // keeps the binding. RED BEFORE THE FIX (PRRT_kwDOQSXJos69Jijc): the writer saw no
+        // running VM and removed the directory the start was using.
         write_state(&state, "gone", dead_pid());
+        assert_eq!(start().dir, old_dir);
+        assert!(old_dir.join("state").exists());
+
+        // Every start that held it is over: the store is bound again where a start locates
+        // and the old place goes.
+        HELD_OLD_PLACES.lock().unwrap().clear();
         let moved = start();
         assert_ne!(moved.dir, old_dir);
         assert_eq!(moved.dir, fresh.dir);
