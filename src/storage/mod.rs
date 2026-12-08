@@ -1,7 +1,10 @@
+pub mod cleaner;
 pub mod compact;
+pub mod creates_in_flight;
 pub mod disk;
 pub mod disk_dir;
 pub mod extents;
+pub mod fs_handle;
 pub mod hugepage_spares;
 pub mod inherit;
 pub mod inode_flags;
@@ -94,6 +97,27 @@ mod helper_spawn_tests {
             "src/commands/common.rs reflink_copy".into(),
             body_of(common, "pub(crate) async fn reflink_copy(").to_string(),
         ));
+        // `cleaner.rs` holds one spawn, the btrfs commit request's helper (`fcvm
+        // __btrfs-kick`), which is meant to outlive the call and fcvm itself: it changes no
+        // object by a name another VM can come to hold (one `BTRFS_IOC_START_SYNC`, which
+        // only starts a commit), and a teardown's request made just before fcvm exits must
+        // still be made. It runs in a session of its own and is reaped by a thread of fcvm.
+        let cleaner_path = dir.join("cleaner.rs");
+        let cleaner = checked
+            .iter_mut()
+            .find(|(path, _)| *path == cleaner_path)
+            .expect("no src/storage/cleaner.rs");
+        let kick = body_of(&cleaner.1, "pub fn drop_deleted_subvolumes(").to_string();
+        assert!(
+            kick.contains("std::process::Command::new(\"/proc/self/exe\")")
+                && kick.matches("Command::new(").count() == 1,
+            "drop_deleted_subvolumes spawns something besides its helper: {kick}"
+        );
+        assert!(
+            body_of(&cleaner.1, "fn spawn_helper(").contains("libc::setsid()"),
+            "the btrfs commit request's helper starts no session of its own"
+        );
+        cleaner.1 = cleaner.1.replacen(&kick, "", 1);
         let mut bare = Vec::new();
         for (path, source) in &checked {
             let code = without_test_modules(source);

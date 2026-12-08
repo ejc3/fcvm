@@ -60,21 +60,6 @@ impl ImageCacheMount {
     }
 }
 
-/// Resolve the same active fcvm config directory used by the test wrapper.
-/// L1 runs its nested fcvm process as root, so callers mount this directory at
-/// `/root/.config/fcvm` instead of letting L2 reopen a shared host config.
-fn active_fcvm_config_dir() -> std::path::PathBuf {
-    if let Some(config_dir) = std::env::var_os("FCVM_CONFIG_DIR") {
-        std::path::PathBuf::from(config_dir).join("fcvm")
-    } else if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME") {
-        std::path::PathBuf::from(config_home).join("fcvm")
-    } else if let Some(home) = std::env::var_os("HOME") {
-        std::path::PathBuf::from(home).join(".config/fcvm")
-    } else {
-        std::path::PathBuf::from("/tmp/fcvm-config")
-    }
-}
-
 #[tokio::test]
 async fn test_kvm_available_in_vm() -> Result<()> {
     println!("\nNested KVM test");
@@ -358,6 +343,98 @@ async fn test_a_guest_with_el2_gets_the_hypervisor_virtual_timer_interrupt() -> 
     checks
 }
 
+/// A pause and a resume with no snapshot between them must leave the guest reachable
+/// over vsock.
+///
+/// Firecracker's vsock device holds back host-to-guest delivery while a
+/// `TRANSPORT_RESET` event it published waits for the guest's acknowledgment. Only a
+/// snapshot's save publishes one. The nested profile's Firecracker armed that wait on
+/// every resume, so after a resume with no save the guest had nothing to acknowledge
+/// and every host-initiated vsock connection, `fcvm exec` included, hung for good
+/// (#2180). fcvm resumes a VM without a save when a snapshot create fails between its
+/// pause and its save.
+///
+/// The name avoids "nested" so the CI root lane's filter keeps the test: it boots one
+/// guest and starts nothing inside it.
+#[cfg(target_arch = "aarch64")]
+#[tokio::test]
+async fn test_exec_answers_after_a_pause_and_resume_with_no_snapshot() -> Result<()> {
+    // `fcvm exec` answers in milliseconds; a gated vsock device never answers.
+    const EXEC_HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(90);
+
+    let (vm_name, _, _, _) = common::unique_names("bare-resume");
+    let (mut child, fcvm_pid) = common::spawn_fcvm(&[
+        "podman",
+        "run",
+        "--name",
+        &vm_name,
+        "--network",
+        "bridged",
+        "--kernel-profile",
+        "nested",
+        "--privileged",
+        common::TEST_IMAGE,
+    ])
+    .await
+    .context("spawning fcvm podman run with the nested profile")?;
+    if let Err(e) = common::poll_health(&mut child, 180).await {
+        let _ = child.kill().await;
+        return Err(e.context("VM failed to become healthy"));
+    }
+
+    let checks = async {
+        let before = tokio::time::timeout(
+            EXEC_HANG_GUARD,
+            common::exec_in_vm(fcvm_pid, &["/usr/bin/echo", "before"]),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("fcvm exec did not answer within {EXEC_HANG_GUARD:?} before the pause")
+        })?
+        .context("fcvm exec before the pause")?;
+        anyhow::ensure!(
+            before.trim() == "before",
+            "exec before the pause printed {before:?}"
+        );
+
+        let client = common::firecracker_client_by_pid(fcvm_pid).await?;
+        client
+            .patch_vm_state(fcvm::firecracker::api::VmState {
+                state: "Paused".to_string(),
+            })
+            .await
+            .context("pausing the VM through the Firecracker API")?;
+        client
+            .patch_vm_state(fcvm::firecracker::api::VmState {
+                state: "Resumed".to_string(),
+            })
+            .await
+            .context("resuming the VM through the Firecracker API")?;
+
+        let after = tokio::time::timeout(
+            EXEC_HANG_GUARD,
+            common::exec_in_vm(fcvm_pid, &["/usr/bin/echo", "after"]),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "fcvm exec did not answer within {EXEC_HANG_GUARD:?} after a pause and a resume \
+                 with no snapshot between: the vsock device holds host-to-guest delivery for a \
+                 TRANSPORT_RESET acknowledgment the guest was never asked for (#2180)"
+            )
+        })?
+        .context("fcvm exec after the pause and resume")?;
+        anyhow::ensure!(
+            after.trim() == "after",
+            "exec after the resume printed {after:?}"
+        );
+        Ok(())
+    }
+    .await;
+    common::kill_process(fcvm_pid).await;
+    checks
+}
+
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn the_timer_interrupt_parsers_read_what_a_guest_prints() {
@@ -479,7 +556,7 @@ async fn test_nested_run_fcvm_inside_vm() -> Result<()> {
 
     let fcvm_volume = format!("{}:/opt/fcvm", fcvm_dir.display());
     // Mount the active isolated config so inner fcvm uses this exact worktree.
-    let config_dir = active_fcvm_config_dir();
+    let config_dir = common::active_fcvm_config_dir();
     let config_mount = format!("{}:/root/.config/fcvm:ro", config_dir.display());
     // Use nginx so health check works (bridged networking does HTTP health check to port 80)
     // Note: firecracker is in /mnt/fcvm-btrfs/bin which is mounted via the btrfs mount
@@ -859,7 +936,7 @@ async fn run_nested_chain(total_levels: usize) -> Result<()> {
     let fcvm_path = common::find_fcvm_binary()?;
 
     // Mount the active isolated config into the first nested level.
-    let config_dir = active_fcvm_config_dir();
+    let config_dir = common::active_fcvm_config_dir();
     let config_mount = format!("{}:/root/.config/fcvm:ro", config_dir.display());
 
     // Track PIDs for cleanup

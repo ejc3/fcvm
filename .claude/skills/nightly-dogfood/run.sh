@@ -49,6 +49,11 @@ cd "$wt" || fail "cd"
 export DOGFOOD_RUN_DIR=$out
 # gpuboxes stay off the staging fleet's region and quota (us-east-1), whatever the caller's environment says.
 export GPUBOX_REGION=us-west-2
+# One pbox owner for the session and the cleanup below. pbox's default owner is the host plus the Claude session id,
+# and `pbox down` refuses a box another owner tagged, so the cleanup (outside the session) was refused on every box.
+export PBOX_OWNER="$(hostname)/dogfood-$(basename "$(dirname "$out")")-$(basename "$out")"
+# claude -p stops background agents 10 minutes after the session's last turn; the 6 h timeout bounds the wait instead.
+export CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0
 : >"$out/machines"
 zsh_env() { zsh -c "print -r -- \${$1-}" 2>/dev/null; }
 server=${TCLAUDE_INFERENCE_SERVER:-$(zsh_env TCLAUDE_INFERENCE_SERVER)}

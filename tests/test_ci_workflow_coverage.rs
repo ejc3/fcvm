@@ -14,6 +14,11 @@
 //! base *was* main. "No failing checks" and "the checks ran" are different
 //! claims, and a base-branch filter is what pries them apart.
 
+/// The shared hang guard, for its budget (`the_hang_guard_budget_is_under_the_runners_kill`).
+#[allow(dead_code)]
+#[path = "common/hang_guard.rs"]
+mod hang_guard;
+
 use serde_norway::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt;
@@ -389,7 +394,9 @@ fn fleet_web_changes_run_the_fleet_web_job() {
     );
     // A change to ci.yml can break the fleet-web job itself, so it runs it.
     assert!(
-        text.contains(".github/workflows/ci.yml) code=true; web=true"),
+        text.lines()
+            .find(|l| l.trim_start().starts_with(".github/workflows/ci.yml)"))
+            .is_some_and(|l| l.contains("web=true")),
         "a ci.yml-only change does not run `fleet-web`, so a broken fleet-web job merges green"
     );
     // Every fail-open branch opens the web gate too: each `emit true` that is not
@@ -2731,7 +2738,8 @@ fn path_classification_holds_on_both_sides_of_the_bench_arm() {
         ("scripts/claude-assistant/index.ts", false, false),
         ("src/main.rs", true, false),
         ("scripts/scan-test-log.sh", true, false),
-        (".github/workflows/ci.yml", true, false),
+        // ci.yml holds bench-tests and its traced check, so it runs the bench job too.
+        (".github/workflows/ci.yml", true, true),
         // fcvm builds fleet/core; the rest of fleet/ is outside the matrix.
         ("fleet/core/src/protocol.rs", true, false),
         ("fleet/core/Cargo.toml", true, false),
@@ -2904,10 +2912,12 @@ fn a_renderer_change_runs_the_fleet_renderer_job_and_not_the_matrix() {
         "a PR touching fleet/core and fleet/renderer must run the matrix and fleet-renderer: \
          {outputs:?}"
     );
+    // fleet-renderer's tests read fleet/core (the job's traced check found 85 of its
+    // files among their reads), so fleet/core alone runs the job too.
     let outputs = run_changes_step_with_files("pull_request", Some(&["fleet/core/Cargo.toml"]));
     assert!(
-        outputs.lines().any(|l| l == "fleet=false"),
-        "fleet/core alone does not touch the renderer: {outputs:?}"
+        outputs.lines().any(|l| l == "fleet=true"),
+        "a fleet/core change does not run fleet-renderer, whose tests read it: {outputs:?}"
     );
     // This file holds the job, so a change to it runs the job.
     let outputs = run_changes_step_with_files("pull_request", Some(&[".github/workflows/ci.yml"]));
@@ -3208,13 +3218,14 @@ fn self_hosted_apt_calls_wait_for_apt_locks() {
     );
 }
 
-/// `scripts/ci-apt-get.sh` retries a held apt lock until its deadline, and nothing else.
+/// `scripts/ci-apt-get.sh` retries a held apt lock until its deadline, and not a failure that
+/// is neither a held lock nor a mirror's 5xx refusal (that one has its own test below).
 ///
 /// Driven with a fake apt-get that records its arguments and plays one outcome per call:
 /// `lock` prints apt's held-lock error, `other` prints a different error (both exit 100),
 /// and anything else exits 0.
 #[test]
-fn ci_apt_get_retries_a_held_lock_and_nothing_else() {
+fn ci_apt_get_retries_a_held_lock_and_not_other_failures() {
     use std::os::unix::fs::PermissionsExt;
 
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-apt-get.sh");
@@ -3245,6 +3256,7 @@ esac
             .arg("update")
             .env("APT_GET", &fake)
             .env("SUDO", "")
+            .env("RUNNER_TEMP", &dir)
             .env("APT_LOCK_RETRY_S", "0")
             .env("APT_LOCK_WAIT", wait_s)
             .output()
@@ -3294,6 +3306,7 @@ esac
         .arg("update")
         .env("APT_GET", &fake)
         .env("SUDO", "")
+        .env("RUNNER_TEMP", &dir)
         .env("APT_LOCK_RETRY_S", "2")
         .env("APT_LOCK_WAIT", "1")
         .output()
@@ -3312,6 +3325,421 @@ esac
         calls.len(),
         1,
         "no apt-get attempt may start after the sleep crossed the deadline: {calls:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `scripts/ci-apt-get.sh` retries a fetch the mirror refused with a 5xx status, and after
+/// its bounded tries moves the rest of the job to the primary Ubuntu archive without changing
+/// the runner's sources (#2184: the regional EC2 mirror answered 503 for hours at a time).
+///
+/// The fake apt-get records its arguments and plays one outcome per call: `refused` prints
+/// apt's 503 lines and exits 100, anything else exits 0.
+#[test]
+fn ci_apt_get_moves_to_the_primary_archive_when_the_regional_mirror_refuses() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-apt-get.sh");
+    let dir = std::env::temp_dir().join(format!("fcvm-ci-apt-get-5xx-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let fake = dir.join("apt-get");
+    std::fs::write(
+        &fake,
+        r#"#!/bin/bash
+d=$(dirname "$0")
+echo "$*" >> "$d/calls"
+step=$(sed -n "$(wc -l < "$d/calls")p" "$d/plan")
+case "$step" in
+  refused)
+    echo 'Err:1 http://us-east-2.ec2.archive.ubuntu.com/ubuntu noble/universe amd64 musl-tools amd64 1.2.4-2'
+    echo '  503  Service Unavailable [IP: 192.0.2.1 80]'
+    echo 'E: Failed to fetch http://us-east-2.ec2.archive.ubuntu.com/ubuntu/pool/universe/m/musl/musl-tools_1.2.4-2_amd64.deb  503  Service Unavailable [IP: 192.0.2.1 80]'
+    exit 100 ;;
+  warned)
+    echo 'Err:2 http://archive.ubuntu.com/ubuntu noble InRelease'
+    echo '  503  Service Unavailable [IP: 192.0.2.1 80]'
+    echo 'W: Failed to fetch http://archive.ubuntu.com/ubuntu/dists/noble/InRelease  503  Service Unavailable [IP: 192.0.2.1 80]'
+    echo 'W: Some index files failed to download. They have been ignored, or old ones used instead.'
+    exit 0 ;;
+  *) exit 0 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // The runner's sources as an EC2 amd64 Ubuntu 24.04 image has them.
+    let regional = "Types: deb\nURIs: http://us-east-2.ec2.archive.ubuntu.com/ubuntu/\n\
+                    Suites: noble noble-updates\nComponents: main universe\n\n\
+                    Types: deb\nURIs: http://security.ubuntu.com/ubuntu/\nSuites: noble-security\n";
+    let etc = dir.join("etc-apt");
+    std::fs::create_dir_all(etc.join("sources.list.d")).unwrap();
+    std::fs::write(etc.join("sources.list"), "# moved to sources.list.d\n").unwrap();
+    std::fs::write(etc.join("sources.list.d/ubuntu.sources"), regional).unwrap();
+    let primary_etc = dir.join("etc-apt-primary");
+    std::fs::create_dir_all(primary_etc.join("sources.list.d")).unwrap();
+    std::fs::write(
+        primary_etc.join("sources.list.d/ubuntu.sources"),
+        regional.replace("us-east-2.ec2.archive.", "archive."),
+    )
+    .unwrap();
+
+    let job = dir.join("runner-temp");
+    let fallback = job.join("ci-apt-get-primary-archive");
+    let run = |plan: &[&str], etc: &std::path::Path, args: &[&str]| -> (i32, Vec<String>, String) {
+        let _ = std::fs::remove_file(dir.join("calls"));
+        std::fs::write(dir.join("plan"), plan.join("\n") + "\n").unwrap();
+        let out = std::process::Command::new("bash")
+            .arg(&script)
+            .args(args)
+            .env("APT_GET", &fake)
+            .env("SUDO", "")
+            .env("APT_ETC", etc)
+            .env("RUNNER_TEMP", &job)
+            .env("APT_LOCK_RETRY_S", "0")
+            .env("APT_FETCH_RETRY_S", "0")
+            .output()
+            .expect("bash must be runnable");
+        let calls = std::fs::read_to_string(dir.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        (
+            out.status.code().unwrap_or(-1),
+            calls,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let fresh_job = || {
+        let _ = std::fs::remove_dir_all(&job);
+        std::fs::create_dir_all(&job).unwrap();
+    };
+    let on_primary =
+        |c: &String| c.contains("Dir::Etc::sourcelist=") && c.contains("Dir::Etc::sourceparts=");
+    let install = ["install", "-y", "musl-tools"];
+
+    // A refusal that clears within the tries stays on the regional mirror.
+    fresh_job();
+    let (code, calls, err) = run(&["refused", "ok"], &etc, &install);
+    assert_eq!(
+        code, 0,
+        "a refusal followed by a fetch must end in success: {calls:?} {err}"
+    );
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(!calls.iter().any(on_primary), "{calls:?}");
+    assert!(
+        !fallback.exists(),
+        "no move to the primary archive was needed"
+    );
+
+    // A refusal on every try moves to the primary archive: update against it, then the command.
+    fresh_job();
+    let (code, calls, err) = run(
+        &["refused", "refused", "refused", "ok", "ok"],
+        &etc,
+        &install,
+    );
+    assert_eq!(
+        code, 0,
+        "the primary archive must take over: {calls:?} {err}"
+    );
+    assert_eq!(
+        calls.len(),
+        5,
+        "three tries on the regional mirror, then update and install: {calls:?}"
+    );
+    assert!(!calls[..3].iter().any(on_primary), "{calls:?}");
+    assert!(
+        calls[3].ends_with(" update") && on_primary(&calls[3]),
+        "{calls:?}"
+    );
+    assert!(
+        calls[4].ends_with(" install -y musl-tools") && on_primary(&calls[4]),
+        "{calls:?}"
+    );
+    assert!(
+        calls[4].contains(&format!(
+            "Dir::Etc::sourcelist={}/sources.list",
+            fallback.display()
+        )),
+        "{calls:?}"
+    );
+    // The primary archive's package lists are its own: an update against it must not remove
+    // the regional mirror's lists from the system directory, and a system update must not
+    // remove its lists (Codex CLI review of #2354).
+    assert!(
+        calls[3..]
+            .iter()
+            .all(|c| c.contains(&format!("Dir::State::lists={}/lists", fallback.display()))),
+        "{calls:?}"
+    );
+    assert!(fallback.join("lists/partial").is_dir());
+    let copied = std::fs::read_to_string(fallback.join("sources.list.d/ubuntu.sources")).unwrap();
+    assert!(
+        copied.contains("URIs: http://archive.ubuntu.com/ubuntu/")
+            && copied.contains("URIs: http://security.ubuntu.com/ubuntu/")
+            && !copied.contains(".ec2."),
+        "the copy must name the primary archive and keep the other sources: {copied}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(etc.join("sources.list.d/ubuntu.sources")).unwrap(),
+        regional,
+        "the runner's own sources must not change"
+    );
+
+    // A later call in the same job stays on the primary archive, with no second update.
+    let (code, calls, err) = run(&["ok"], &etc, &install);
+    assert_eq!(code, 0, "{calls:?} {err}");
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(on_primary(&calls[0]), "{calls:?}");
+
+    // apt-get update exits 0 when an index fetch was refused, with W: lines. Such an update
+    // of the primary archive is retried, not recorded as done, so the install does not run
+    // on lists that update did not fetch (Codex CLI review of #2354).
+    fresh_job();
+    let (code, calls, err) = run(
+        &["refused", "refused", "refused", "warned", "ok", "ok"],
+        &etc,
+        &install,
+    );
+    assert_eq!(code, 0, "{calls:?} {err}");
+    assert_eq!(
+        calls.len(),
+        6,
+        "an update that warned of a 5xx is tried again before the install: {calls:?}"
+    );
+    assert!(
+        calls[3].ends_with(" update") && calls[4].ends_with(" update"),
+        "{calls:?}"
+    );
+    assert!(calls[5].ends_with(" install -y musl-tools"), "{calls:?}");
+
+    // An update of the primary archive that warns on every try leaves the install unrun and
+    // fails.
+    fresh_job();
+    let mut plan = vec!["refused"; 3];
+    plan.extend(["warned"; 10]);
+    let (code, calls, err) = run(&plan, &etc, &install);
+    assert_ne!(code, 0, "the install never ran: {calls:?} {err}");
+    assert_eq!(calls.len(), 6, "{calls:?}");
+    assert!(
+        calls[3..].iter().all(|c| c.ends_with(" update")),
+        "{calls:?}"
+    );
+    assert!(!fallback.join("updated").exists());
+
+    // `update` refused everywhere: the primary archive gets its own bounded tries, then the
+    // status is apt-get's.
+    fresh_job();
+    let refused = vec!["refused"; 20];
+    let (code, calls, err) = run(&refused, &etc, &["update"]);
+    assert_eq!(code, 100, "{calls:?} {err}");
+    assert_eq!(
+        calls.len(),
+        6,
+        "three tries on each mirror and no more: {calls:?}"
+    );
+    assert!(
+        calls[3..]
+            .iter()
+            .all(|c| on_primary(c) && c.ends_with(" update")),
+        "{calls:?}"
+    );
+
+    // Sources with no regional mirror have nothing to fall back to.
+    fresh_job();
+    let (code, calls, err) = run(&refused, &primary_etc, &install);
+    assert_eq!(code, 100, "{calls:?} {err}");
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert!(!calls.iter().any(on_primary), "{calls:?}");
+    assert!(!fallback.exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The Containerfiles a test builds: the string literals in `tests/` that name one.
+fn containerfiles_tests_build() -> BTreeSet<String> {
+    fn walk(dir: &std::path::Path, found: &mut BTreeSet<String>) {
+        for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, found);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for (at, _) in text.match_indices("\"Containerfile.") {
+                let name: String = text[at + 1..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
+                    .collect();
+                // This function's own pattern names no file.
+                if name.len() > "Containerfile.".len() {
+                    found.insert(name);
+                }
+            }
+        }
+    }
+    let mut found = BTreeSet::new();
+    walk(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests"),
+        &mut found,
+    );
+    found
+}
+
+/// Every package fetch in an image a test builds goes through `scripts/image-apt-get.sh`,
+/// which refreshes the index and tries again when a fetch fails. A test builds its image
+/// when the runner has none, so a mirror error during the build failed the test before any
+/// VM started: on 2026-11-19 both arm64 Host-Root lanes of one run on main failed
+/// test_nested_l2_nfs with `nginx-common_1.24.0-2ubuntu7.20_all.deb  404  Not Found`
+/// from the ports mirror (#2189). The helper is copied into each stage that uses it, before
+/// its first use.
+#[test]
+fn images_the_tests_build_fetch_packages_through_image_apt_get() {
+    const COPY: &str = "COPY scripts/image-apt-get.sh /usr/local/bin/image-apt-get";
+    let files = containerfiles_tests_build();
+    for expected in [
+        "Containerfile.nested",
+        "Containerfile.pjdfstest",
+        "Containerfile.vsock-integrity",
+    ] {
+        assert!(
+            files.contains(expected),
+            "no test names {expected}: the scan of tests/ is broken ({files:?})"
+        );
+    }
+    let mut fetches = 0usize;
+    let mut findings = Vec::new();
+    for name in &files {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(name);
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{} is named by a test: {e}", path.display()));
+        // Instructions, with continuation lines joined and comment lines dropped.
+        let mut instructions = Vec::new();
+        let mut current = String::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') || (trimmed.is_empty() && current.is_empty()) {
+                continue;
+            }
+            match trimmed.strip_suffix('\\') {
+                Some(head) => {
+                    current.push_str(head);
+                    current.push(' ');
+                }
+                None => {
+                    current.push_str(trimmed);
+                    instructions.push(std::mem::take(&mut current));
+                }
+            }
+        }
+        let mut copied = false;
+        for instruction in &instructions {
+            if instruction.starts_with("FROM ") {
+                copied = false;
+            } else if instruction == COPY {
+                copied = true;
+            } else if instruction.starts_with("RUN ") && instruction.contains("apt-get") {
+                fetches += 1;
+                if instruction.replace("image-apt-get", "").contains("apt-get") {
+                    findings.push(format!(
+                        "{name}: apt-get outside image-apt-get: `{instruction}`"
+                    ));
+                } else if !copied {
+                    findings.push(format!(
+                        "{name}: image-apt-get used in a stage without `{COPY}` before it"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        fetches > 0,
+        "found no package fetch in {files:?}: a check that inspects nothing must not pass"
+    );
+    assert!(findings.is_empty(), "{}", findings.join("\n"));
+}
+
+/// `scripts/image-apt-get.sh` runs `apt-get update` and then the caller's command, and runs
+/// both again when either fails, a bounded number of times, returning apt-get's last status.
+/// Driven with a fake apt-get that records its arguments and plays one outcome per call:
+/// `404` prints apt's not-found error and exits 100, anything else exits 0.
+#[test]
+fn image_apt_get_refreshes_the_index_and_tries_again_when_a_fetch_fails() {
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/image-apt-get.sh");
+    let dir = std::env::temp_dir().join(format!("fcvm-image-apt-get-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fake = dir.join("apt-get");
+    std::fs::write(
+        &fake,
+        r#"#!/bin/sh
+d=$(dirname "$0")
+echo "$*" >> "$d/calls"
+step=$(sed -n "$(wc -l < "$d/calls")p" "$d/plan")
+case "$step" in
+  404) echo 'E: Failed to fetch http://ports.ubuntu.com/ubuntu-ports/pool/main/n/nginx/nginx-common_1.24.0-2ubuntu7.20_all.deb  404  Not Found'; exit 100 ;;
+  *) exit 0 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |plan: &[&str]| -> (Option<i32>, Vec<String>) {
+        let _ = std::fs::remove_file(dir.join("calls"));
+        std::fs::write(dir.join("plan"), plan.join("\n") + "\n").unwrap();
+        let out = std::process::Command::new("sh")
+            .arg(&script)
+            .args(["install", "-y", "nginx"])
+            .env("APT_GET", &fake)
+            .env("IMAGE_APT_RETRY_S", "0")
+            .output()
+            .expect("sh must be runnable");
+        let calls = std::fs::read_to_string(dir.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        (out.status.code(), calls)
+    };
+    let update = "-o Acquire::Retries=3 update";
+    let install = "-o Acquire::Retries=3 install -y nginx";
+
+    let (code, calls) = run(&["ok", "404", "ok", "ok"]);
+    assert_eq!(
+        code,
+        Some(0),
+        "a fetch that succeeds on the second try: {calls:?}"
+    );
+    assert_eq!(
+        calls,
+        [update, install, update, install],
+        "the index is refreshed before each try"
+    );
+
+    let (code, calls) = run(&["404", "ok", "ok"]);
+    assert_eq!(
+        code,
+        Some(0),
+        "a refused index fetch is tried again: {calls:?}"
+    );
+    assert_eq!(calls, [update, update, install]);
+
+    let (code, calls) = run(&["ok", "404", "ok", "404", "ok", "404", "ok", "ok"]);
+    assert_eq!(
+        code,
+        Some(100),
+        "after the last try, apt-get's status: {calls:?}"
+    );
+    assert_eq!(
+        calls.len(),
+        6,
+        "three tries of update and install, no fourth: {calls:?}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -4312,6 +4740,23 @@ fn advisories_are_checked_on_a_schedule() {
             "the scheduled advisories job does not run `{check}`"
         );
     }
+    // fleet/minecraft is its own Cargo workspace: the audit above does not read its lock.
+    let minecraft = job
+        .get("steps")
+        .and_then(Value::as_sequence)
+        .expect("the advisories job has steps")
+        .iter()
+        .any(|step| {
+            step.get("working-directory").and_then(Value::as_str) == Some("fcvm/fleet/minecraft")
+                && step.get("run").and_then(Value::as_str).is_some_and(|run| {
+                    run.lines()
+                        .any(|l| l.trim() == "cargo audit --ignore RUSTSEC-2023-0071")
+                })
+        });
+    assert!(
+        minecraft,
+        "the scheduled advisories job does not audit fleet/minecraft's Cargo.lock"
+    );
 }
 
 /// The x64 runners boot a stock image, so `Install dependencies` downloaded about 228 MB
@@ -4340,9 +4785,10 @@ fn host_jobs_install_from_cached_apt_archives_and_save_on_a_miss() {
             "{job}: Install dependencies must install from the cached archives directory"
         );
         // apt takes a file already in its archives directory on size alone, so the step
-        // checks every restored file's SHA256 itself, before the install.
-        let check = run.find("sha256sum <").unwrap_or_else(|| {
-            panic!("{job}: restored archives must be checked against the package lists' SHA256")
+        // checks every restored file against the package lists' hash itself, before the
+        // install (`ci_apt_verify_archives_accepts_the_hash_algorithm_apt_prints`).
+        let check = run.find("ci-apt-verify-archives.sh").unwrap_or_else(|| {
+            panic!("{job}: restored archives must be checked with ci-apt-verify-archives.sh")
         });
         let installs = run.find("ci-apt-get.sh install").unwrap();
         assert!(
@@ -4375,6 +4821,95 @@ fn host_jobs_install_from_cached_apt_archives_and_save_on_a_miss() {
             );
         }
     }
+}
+
+/// `apt-get install --print-uris` names the hash algorithm apt chose per package, and on
+/// Ubuntu 24.04 that is MD5Sum for archive packages. The check that only knew SHA256 removed
+/// every restored file, so the Host jobs logged `from_cache=0` with a cache hit (#2356).
+#[test]
+fn ci_apt_verify_archives_accepts_the_hash_algorithm_apt_prints() {
+    use std::process::Command;
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-apt-verify-archives.sh");
+    let tmp = tempfile::tempdir().expect("fixture dir");
+    let dir = tmp.path().join("archives");
+    std::fs::create_dir(&dir).unwrap();
+    let hash = |tool: &str, data: &str| -> String {
+        let f = tmp.path().join("data");
+        std::fs::write(&f, data).unwrap();
+        let out = Command::new(tool).arg(&f).output().expect("hash tool");
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .split(' ')
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    let mut uris = String::new();
+    for (name, tool, label, data) in [
+        ("a_1_all.deb", "md5sum", "MD5Sum", "a"),
+        ("b_1%3a2_all.deb", "sha256sum", "SHA256", "b"),
+        ("c_1_all.deb", "sha512sum", "SHA512", "c"),
+        ("d_1_all.deb", "sha1sum", "SHA1", "d"),
+    ] {
+        std::fs::write(dir.join(name), data).unwrap();
+        uris += &format!("'http://x/{name}' {name} 1 {label}:{}\n", hash(tool, data));
+    }
+    // Wrong content, an algorithm the script does not know, and a file that was not restored.
+    std::fs::write(dir.join("e_1_all.deb"), "changed").unwrap();
+    uris += &format!(
+        "'http://x/e' e_1_all.deb 1 MD5Sum:{}\n",
+        hash("md5sum", "e")
+    );
+    std::fs::write(dir.join("f_1_all.deb"), "f").unwrap();
+    uris += "'http://x/f' f_1_all.deb 1 BLAKE:00\n";
+    uris += "'http://x/g' g_1_all.deb 1 MD5Sum:00\n";
+    let list = tmp.path().join("uris");
+    std::fs::write(&list, uris).unwrap();
+    let out = Command::new("bash")
+        .arg(&script)
+        .arg(&dir)
+        .arg(&list)
+        .env("SUDO", "")
+        .output()
+        .expect("bash must be runnable");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "4", "{out:?}");
+    for kept in [
+        "a_1_all.deb",
+        "b_1%3a2_all.deb",
+        "c_1_all.deb",
+        "d_1_all.deb",
+    ] {
+        assert!(
+            dir.join(kept).exists(),
+            "{kept} matched its hash and must stay"
+        );
+    }
+    for gone in ["e_1_all.deb", "f_1_all.deb"] {
+        assert!(!dir.join(gone).exists(), "{gone} must be removed");
+    }
+}
+
+/// A mismatched archive that cannot be removed must fail the step, not be installed.
+#[test]
+fn ci_apt_verify_archives_fails_when_a_mismatched_file_cannot_be_removed() {
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-apt-verify-archives.sh");
+    let tmp = tempfile::tempdir().expect("fixture dir");
+    std::fs::write(tmp.path().join("a_1_all.deb"), "changed").unwrap();
+    let list = tmp.path().join("uris");
+    std::fs::write(&list, "'http://x/a' a_1_all.deb 1 MD5Sum:00\n").unwrap();
+    let out = std::process::Command::new("bash")
+        .arg(&script)
+        .arg(tmp.path())
+        .arg(&list)
+        .env("SUDO", "false")
+        .output()
+        .expect("bash must be runnable");
+    assert!(
+        !out.status.success(),
+        "a failed removal must fail the script: {out:?}"
+    );
 }
 
 /// The Lean model of the vCPU wake-up path (`verify/`) is checked by a workflow of its own,
@@ -4937,6 +5472,109 @@ fn makefile_rules(makefile: &str) -> BTreeMap<String, (Vec<String>, Vec<String>)
     rules
 }
 
+/// `make test-agent-unit` runs fc-agent's unit tests, which read no fcvm config and start no
+/// VM. Its recipe went through scripts/with-test-config.sh, which refuses to run without
+/// `./target/release/fcvm` ("BLOCKED: ./target/release/fcvm is missing"), so in a tree where
+/// fcvm had not been built the lane needed a whole release build of fcvm to run tests that
+/// never read what the wrapper makes. The lane must reach neither the wrapper nor `build`.
+#[test]
+fn the_agent_unit_lane_needs_no_fcvm_binary() {
+    let makefile = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Makefile"))
+        .expect("read Makefile");
+    let rules = makefile_rules(&makefile);
+    let mut reached = BTreeSet::new();
+    let mut todo = vec!["test-agent-unit".to_string()];
+    while let Some(target) = todo.pop() {
+        let Some((prerequisites, _)) = rules.get(&target) else {
+            continue;
+        };
+        if reached.insert(target) {
+            todo.extend(prerequisites.iter().cloned());
+        }
+    }
+    assert!(
+        reached.contains("_test-agent-unit"),
+        "test-agent-unit no longer reaches _test-agent-unit: {reached:?}"
+    );
+    for built in ["build", "setup-fcvm", "_setup-fcvm"] {
+        assert!(
+            !reached.contains(built),
+            "test-agent-unit depends on `{built}`, which builds or needs the fcvm binary"
+        );
+    }
+    let recipe = rules["_test-agent-unit"].1.join("\n");
+    assert!(
+        recipe.contains("-p fc-agent"),
+        "_test-agent-unit does not run fc-agent's tests: {recipe}"
+    );
+    for needs_fcvm in [
+        "TEST_CONFIG_WRAPPER",
+        "with-test-config",
+        "target/release/fcvm",
+    ] {
+        assert!(
+            !recipe.contains(needs_fcvm),
+            "_test-agent-unit runs through `{needs_fcvm}`, which needs ./target/release/fcvm: \
+             {recipe}"
+        );
+    }
+}
+
+/// A test's hang guard has to fire before the runner kills the test, or a wait that never
+/// ends is reported as a timeout that names nothing. The shared guard's budget
+/// (tests/common/hang_guard.rs), plus its margin for what a test does outside its waits,
+/// fits under the kill time of every slow-timeout the default and ci profiles set, their
+/// overrides included: the period times `terminate-after`. The quick profile is a
+/// developer's own choice and is not a lane.
+#[test]
+fn the_hang_guard_budget_is_under_the_runners_kill() {
+    let text =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/.config/nextest.toml"))
+            .expect("read .config/nextest.toml");
+    let config: toml::Table = text.parse().expect("parse .config/nextest.toml");
+    let kill = |at: &str, slow: &toml::Value| -> std::time::Duration {
+        let period = slow["period"]
+            .as_str()
+            .and_then(|period| period.strip_suffix('s'))
+            .and_then(|seconds| seconds.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("{at}: slow-timeout period is not whole seconds: {slow:?}"));
+        let terminate_after = slow["terminate-after"]
+            .as_integer()
+            .unwrap_or_else(|| panic!("{at}: slow-timeout has no terminate-after: {slow:?}"));
+        std::time::Duration::from_secs(period * terminate_after as u64)
+    };
+    let needed = hang_guard::BUDGET + hang_guard::MARGIN;
+    let mut checked = 0;
+    for profile in ["default", "ci"] {
+        let table = &config["profile"][profile];
+        let base = table
+            .get("slow-timeout")
+            .unwrap_or_else(|| panic!("profile.{profile} sets no slow-timeout"));
+        let mut limits = vec![(format!("profile.{profile}"), kill(profile, base))];
+        for (index, entry) in table
+            .get("overrides")
+            .and_then(|overrides| overrides.as_array())
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            if let Some(slow) = entry.get("slow-timeout") {
+                let at = format!("profile.{profile}.overrides[{index}]");
+                limits.push((at.clone(), kill(&at, slow)));
+            }
+        }
+        for (at, limit) in limits {
+            checked += 1;
+            assert!(
+                needed <= limit,
+                "{at} kills a test after {limit:?}, and the hang guard's budget and margin \
+                 need {needed:?}: a guarded wait that hangs there ends as the runner's timeout"
+            );
+        }
+    }
+    assert!(checked >= 2, "no slow-timeout was checked");
+}
+
 /// The run-only test targets (`_test-*`) that `target` reaches, through its prerequisites
 /// and the targets its recipe names, transitively.
 fn run_only_test_targets(
@@ -5492,5 +6130,64 @@ fn clean_test_data_links_target_without_a_build() {
         prerequisites.first().map(String::as_str) == Some("cargo-target-link"),
         "clean-test-data's prerequisites must start with cargo-target-link, unconditionally: \
          {prerequisites:?}"
+    );
+}
+
+/// runner-bundle.yml's publish job reads the artifact the build job uploaded. upload-artifact
+/// keeps each file's path relative to the uploaded paths' common ancestor, so every file the
+/// publish step names must be one of those relative paths. A name that is not (`MANIFEST` for
+/// an upload of `/out/bundle/MANIFEST` beside `/out/*.tar.gz`) fails the first publish of
+/// each release under `set -e`, after the build has passed.
+#[test]
+fn runner_bundle_publish_reads_the_paths_the_artifact_keeps() {
+    let workflow = parse_workflow("runner-bundle.yml");
+    let upload = workflow_job(&workflow, "build")["steps"]
+        .as_sequence()
+        .expect("build steps")
+        .iter()
+        .find(|s| {
+            s["uses"]
+                .as_str()
+                .is_some_and(|u| u.starts_with("actions/upload-artifact"))
+        })
+        .expect("build uploads an artifact");
+    let paths: Vec<&str> = upload["with"]["path"]
+        .as_str()
+        .expect("upload path list")
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let first: Vec<&str> = paths[0].split('/').collect();
+    let common = (0..first.len())
+        .take_while(|&i| paths.iter().all(|p| p.split('/').nth(i) == Some(first[i])))
+        .count()
+        .min(first.len() - 1);
+    let prefix = first[..common].join("/") + "/";
+    let kept: BTreeSet<String> = paths
+        .iter()
+        .map(|p| p.strip_prefix(prefix.as_str()).unwrap().to_string())
+        .collect();
+    let publish = workflow_job(&workflow, "publish")["steps"]
+        .as_sequence()
+        .expect("publish steps")
+        .iter()
+        .filter_map(|s| s["run"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut named = 0;
+    for word in publish.split_whitespace() {
+        let word = word.trim_matches(|c| c == '"' || c == '\'' || c == ';' || c == ')');
+        if word.ends_with("MANIFEST") || word.starts_with("fcvm-runner-bundle-") {
+            named += 1;
+            assert!(
+                kept.contains(word),
+                "the publish step reads `{word}`, which the artifact does not hold; it holds {kept:?}"
+            );
+        }
+    }
+    assert!(
+        named >= 3,
+        "found only {named} artifact files named in the publish step"
     );
 }

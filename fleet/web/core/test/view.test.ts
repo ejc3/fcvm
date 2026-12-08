@@ -1313,6 +1313,17 @@ describe("streaming modes", () => {
     expect(v.plan.mode).toBe("direct");
     expect(v.play!.streams).toMatchObject({ on: true, disabled: true });
   });
+  it("says switching only until the worker draws the planned mode, whatever the saved choice", () => {
+    // No aggregates: the saved "aggregated" plans direct, so once direct is drawn nothing is switching.
+    const s = stateWith(fleet(2, 2));
+    expect(s.ui.mode).toBe("aggregated");
+    const drawn = reduce(s, { type: "ui", patch: { shownMode: "direct" } });
+    expect(view(drawn, EPOCH).play!.streams.note).toMatch(/^8 streams straight from the VMs/);
+    // Aggregates and the saved "aggregated": switching while direct is still drawn, not once it is drawn.
+    const a = stateWith(fleet(2, 2, { aggregates: aggs }));
+    expect(view(reduce(a, { type: "ui", patch: { shownMode: "direct" } }), EPOCH).play!.streams.note).toMatch(/^switching\. /);
+    expect(view(reduce(a, { type: "ui", patch: { shownMode: "aggregated" } }), EPOCH).play!.streams.note).not.toMatch(/switching/);
+  });
   it("suggests aggregated when the link reports less than direct needs, or direct streams run late", () => {
     expect(suggestMode({ aggregators: 2, downlinkMbps: 4, directBps: 30e6, lateShare: null }).mode).toBe("aggregated");
     expect(suggestMode({ aggregators: 2, downlinkMbps: 10, directBps: 30e6, lateShare: null }).mode).toBe("direct");

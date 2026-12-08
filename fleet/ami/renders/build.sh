@@ -145,7 +145,10 @@ X
   systemctl daemon-reload
   # The pool at the next boot's start, the store after it, and the agent where a host's boot wrote
   # agent.env.
-  systemctl enable fcvm-fleet-hugepages.service fcvm-fleet-store.service fcvm-fleet-renders-agent.service
+  systemctl enable fcvm-fleet-hugepages.service fcvm-fleet-store.service
+  # reenable: the store wants the agent, and a builder from a base image still holds the
+  # multi-user.target symlink an older image enabled.
+  systemctl reenable fcvm-fleet-renders-agent.service
   # Units a host does not use (host/build.sh prep's list).
   unused=(podman.service podman.socket podman-auto-update.timer podman-auto-update.service \
     podman-restart.service podman-clean-transient.service udisks2.service ModemManager.service \

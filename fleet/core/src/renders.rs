@@ -224,6 +224,12 @@ pub struct RendersReport {
     pub frame_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_url_v4: Option<String>,
+    /// Whether the host's frame socket is serving: false while its frame process is not
+    /// (it exited, or it cannot bind), and the coordinator then publishes none of the host's
+    /// frame names. Absent from an agent that says nothing of it (one built before the
+    /// field), which the coordinator takes as serving.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serving: Option<bool>,
     /// By side: `fcvm`, `kitesurf`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sides: BTreeMap<String, SideReport>,
@@ -296,6 +302,15 @@ pub struct HostState {
     /// The host reported a spot interruption notice: it renders until EC2 takes it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub draining: bool,
+}
+
+impl HostState {
+    /// Whether the host's frame socket is serving, as its last report says. No report yet,
+    /// and a report without `serving`, count as serving: an agent built before the field
+    /// keeps its names. A `false` stands across a new hello until a report says otherwise.
+    pub fn serving(&self) -> bool {
+        self.report.as_ref().and_then(|r| r.serving) != Some(false)
+    }
 }
 
 /// The mode's part of the fleet state.
@@ -386,54 +401,11 @@ pub fn chromium_only(name: &str) -> Option<bool> {
     }
 }
 
-/// Whether `c` changes the direction of the text around it: the embeddings, the overrides
-/// and the isolates. The direction marks (U+200E, U+200F, U+061C) do not: keyboards insert
-/// them in ordinary Hebrew and Arabic text.
-fn direction_control(c: char) -> bool {
-    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
-}
-
-/// Whether `c` draws nothing on its own: a space, a zero-width or other format character,
-/// a filler, the blank braille pattern, a variation selector, a tag. A text needs one
-/// character that is none of these; it may hold these beside it (a word-break hint in
-/// Thai, a joiner or a tag in an emoji).
-fn draws_nothing(c: char) -> bool {
-    c.is_whitespace()
-        || matches!(c,
-            '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}'
-            | '\u{17B4}' | '\u{17B5}' | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}'
-            | '\u{2060}'..='\u{2065}' | '\u{206A}'..='\u{206F}' | '\u{2800}' | '\u{3164}'
-            | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFFB}'
-            | '\u{16FE4}' | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D159}' | '\u{1D173}'..='\u{1D17A}'
-            | '\u{E0000}'..='\u{E0FFF}')
-}
-
-/// An overlay's text as it is kept: trimmed, each run of whitespace one space, 1 to [`MAX_OVERLAY_CHARS`]
-/// characters. Refused: a control character (a tab or a newline is one), a character that
-/// changes the direction of the text around it, and a text that shows nothing. Plain text:
-/// the host escapes it into the page.
+/// An overlay's text as it is kept: trimmed, each run of whitespace one space, 1 to
+/// [`MAX_OVERLAY_CHARS`] characters, under the rule of [`crate::text`]. Plain text: the host
+/// escapes it into the page.
 pub fn normalise_overlay(text: &str) -> Result<String, String> {
-    if text.chars().any(|c| c.is_control()) {
-        return Err("text holds control characters".into());
-    }
-    if text.chars().any(direction_control) {
-        return Err("text holds direction controls".into());
-    }
-    if text.chars().all(draws_nothing) {
-        return Err(if text.trim().is_empty() {
-            "text is empty".into()
-        } else {
-            "text shows nothing".into()
-        });
-    }
-    let t = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let n = t.chars().count();
-    if n > MAX_OVERLAY_CHARS {
-        return Err(format!(
-            "text is {n} characters; the limit is {MAX_OVERLAY_CHARS}"
-        ));
-    }
-    Ok(t)
+    crate::text::normalise(text, MAX_OVERLAY_CHARS)
 }
 
 /// A change a viewer asks of the overlay.
@@ -452,7 +424,9 @@ impl Renders {
             Some(h) => {
                 let state = self.hosts.entry(host.to_string()).or_default();
                 state.hello = h.clone();
-                // A new agent: no notice of its own yet.
+                // A new agent: no notice of its own yet. What the last report said of the
+                // frame socket stands: the hello says nothing of it, and it can be the same
+                // agent dialing again.
                 state.draining = false;
             }
             None => {
@@ -465,11 +439,16 @@ impl Renders {
         self.hosts.remove(host);
     }
 
-    /// A host's report. One from a host that never said it runs the mode is dropped.
+    /// A host's report. One from a host that never said it runs the mode is dropped. A host
+    /// whose frame socket is not serving loses its frame names, as a host that leaves does;
+    /// once it serves again it is named anew.
     pub fn report(&mut self, host: &str, report: &RendersReport, at: u64) {
         if let Some(h) = self.hosts.get_mut(host) {
             h.report = Some(report.clone());
             h.report_at = at;
+            if !h.serving() {
+                h.published = None;
+            }
         }
     }
 
@@ -924,6 +903,38 @@ mod tests {
         );
         assert_eq!(r.hosts.len(), 1);
         assert_eq!(r.hosts["h1"].report_at, 5);
+    }
+
+    /// A hello does not say whether the frame socket serves, and the hello on a connection
+    /// can be the same agent dialing again (`fleet/agent/dial.rs` replays its hello and not
+    /// its report). A host whose last report said `serving: false` stays unnamed across it
+    /// until a report says otherwise; its last report is still shown.
+    #[test]
+    fn a_hello_after_serving_false_keeps_the_host_unnamed() {
+        let mut r = with_host();
+        r.report(
+            "h1",
+            &RendersReport {
+                at: 1,
+                serving: Some(false),
+                ..Default::default()
+            },
+            2,
+        );
+        assert!(!r.hosts["h1"].serving());
+        r.agent_hello("h1", Some(&host()));
+        assert!(!r.hosts["h1"].serving());
+        assert_eq!(r.hosts["h1"].report_at, 2);
+        r.report(
+            "h1",
+            &RendersReport {
+                at: 3,
+                serving: Some(true),
+                ..Default::default()
+            },
+            4,
+        );
+        assert!(r.hosts["h1"].serving());
     }
 
     #[test]

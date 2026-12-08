@@ -821,7 +821,7 @@ fn setup_iptables_redirect_v4() -> bool {
     ];
 
     for rule in v4_rules {
-        let output = std::process::Command::new("iptables").args(*rule).output();
+        let output = append_rule("iptables", rule);
         match output {
             Ok(o) if o.status.success() => {}
             Ok(o) => {
@@ -896,7 +896,7 @@ fn setup_ip6tables_redirect() -> bool {
     ];
 
     for rule in v6_rules {
-        let output = std::process::Command::new("ip6tables").args(*rule).output();
+        let output = append_rule("ip6tables", rule);
         match output {
             Ok(o) if o.status.success() => {}
             Ok(o) => {
@@ -919,6 +919,21 @@ fn setup_ip6tables_redirect() -> bool {
     eprintln!("[fc-agent] ip6tables REDIRECT rules configured for egress proxy");
 
     true
+}
+
+/// Append `rule` (an `-A` rule) with `binary` unless the chain already holds it. An agent
+/// restarted in the same boot (#2158) starts the proxy again, and the rules the agent before
+/// it appended are still in the kernel.
+fn append_rule(binary: &str, rule: &[&str]) -> std::io::Result<std::process::Output> {
+    let check: Vec<&str> = rule
+        .iter()
+        .map(|arg| if *arg == "-A" { "-C" } else { *arg })
+        .collect();
+    let checked = std::process::Command::new(binary).args(&check).output()?;
+    if checked.status.success() {
+        return Ok(checked);
+    }
+    std::process::Command::new(binary).args(rule).output()
 }
 
 /// Get the original IPv4 destination address from a REDIRECT'd socket via SO_ORIGINAL_DST.

@@ -1182,7 +1182,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--reuse-port", action="store_true",
                     help="bind the HTTP and TLS listeners with SO_REUSEPORT, so several "
                          "replay processes share one address and the kernel spreads "
-                         "connections over them; give them one --tls-cert-dir")
+                         "connections over them; give them one --tls-cert-dir. The DNS "
+                         "socket is one per address: give --dns-port 0 to all but one "
+                         "process. /--misses answers for the process that took the "
+                         "connection")
     ap.add_argument("--tls-cert-dir", default=None, metavar="DIR",
                     help="serve the CA-signed leaf kept in DIR, making it (with DIR/ca.pem, "
                          "the CA to trust) if DIR has none (see shared_certificate)")

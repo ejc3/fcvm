@@ -21,7 +21,8 @@ to --out; the exit status is 1 when any fails.
                    names the order's `seq`, the fcvm side's injected file holds the text and the
                    transform's style, the kitesurf side's the text and not the style
   stop             `run: false` while rendering: nothing is left (the census, with the
-                   module's cgroups), the agent is up and answers a further order, and
+                   module's cgroups), the agent is up and keeps reporting after a further order (no field of a report
+                   names the order it answers), and
                    `run: true` renders again
   stop:STAGE       `run: false` while the module is held at STAGE (--hold-stages): nothing is
                    left and the agent is up
@@ -189,6 +190,7 @@ class Check:
         self.opts = opts
         self.sides = ["fcvm"] + (["kitesurf"] if opts.engines else [])
         self.log = open(opts.log, "a") if opts.log else subprocess.DEVNULL
+        self.stop_problems = []
 
     def fresh(self):
         for path in (self.opts.status, self.opts.teardown):
@@ -199,7 +201,12 @@ class Check:
         self.fresh()
         extra = [f"--renders-arg=--hold-at={hold}"] if hold else []
         agent = Agent(self.opts.command + extra, self.log)
-        hello = agent.next(lambda m: True, 120, "the hello")
+        try:
+            hello = agent.next(lambda m: True, 120, "the hello")
+        except BaseException:
+            # No hello: the agent is still up, and every later case would fail on its name.
+            self.stop_agent(agent)
+            raise
         return agent, hello
 
     def stage(self, stage):
@@ -224,7 +231,10 @@ class Check:
             return json.load(handle)
 
     def unit_cgroup(self):
-        return census_of.out(["systemctl", "show", "-p", "ControlGroup", "--value", self.opts.unit]).strip()
+        group = census_of.out(["systemctl", "show", "-p", "ControlGroup", "--value", self.opts.unit]).strip()
+        if not group:
+            raise RuntimeError(f"{self.opts.unit} has no ControlGroup: its cgroups cannot be checked")
+        return group
 
     def left(self, before, reaped, cgroups):
         time.sleep(0.5)
@@ -232,22 +242,34 @@ class Check:
         return {k: v for k, v in census_of.leftovers(self.opts, before, after, reaped, cgroups).items() if v}
 
     def stop_agent(self, agent):
-        """End the agent; a module held outside its start's race is ended by stopping the unit."""
-        if not agent.close(120):
-            subprocess.run(["sudo", "systemctl", "stop", self.opts.unit], check=False)
-            agent.proc.wait(timeout=180)
-        census_of.wait_for(
-            "the unit's end",
-            lambda: census_of.unit_state(self.opts.unit) not in ("active", "deactivating", "activating"),
-            180,
-        )
+        """End the agent; a module held outside its start's race is ended by stopping the unit.
+        It runs in `finally` blocks, so it raises nothing: a failure is kept and fails the case
+        that was running (`run_case`), and the agent's process is killed so no later case meets it."""
+        try:
+            if not agent.close(120):
+                subprocess.run(["sudo", "systemctl", "stop", self.opts.unit], check=False)
+                agent.proc.wait(timeout=180)
+            census_of.wait_for(
+                "the unit's end",
+                lambda: census_of.unit_state(self.opts.unit) not in ("active", "deactivating", "activating"),
+                180,
+            )
+        except Exception as error:
+            self.stop_problems.append(f"stopping the agent: {type(error).__name__}: {error}")
+            try:
+                agent.proc.kill()
+            except OSError:
+                pass
 
     def run_case(self, name, body):
         started = time.monotonic()
+        self.stop_problems = []
         try:
             row = body()
         except Exception as error:  # a case that cannot finish is a failed case
             row = {"ok": False, "error": f"{type(error).__name__}: {error}"}
+        if self.stop_problems:
+            row = {**row, "ok": False, "problems": [*row.get("problems", []), *self.stop_problems]}
         row = {"case": name, **row, "s": round(time.monotonic() - started, 1)}
         print(json.dumps(row), flush=True)
         return row
@@ -303,7 +325,7 @@ class Check:
                 agent.drain()
                 sent = time.monotonic()
                 agent.send(order(False))
-                agent.next(is_report, 30, "a report after a further order")
+                agent.next(is_report, 30, "a report after a further order (the agent keeps reporting)")
                 answered_s = round(time.monotonic() - sent, 1)
                 self.fresh()
                 agent.drain()
@@ -318,7 +340,13 @@ class Check:
                         "answered_s": answered_s}
             rows.append(self.run_case("stop", stop))
         finally:
+            self.stop_problems = []
             self.stop_agent(agent)
+        if self.stop_problems:
+            # no case is left to carry them
+            row = {"case": "stop-agent", "ok": False, "problems": self.stop_problems}
+            print(json.dumps(row), flush=True)
+            rows.append(row)
         return rows
 
     def held_stop(self, stage):
@@ -355,7 +383,7 @@ class Check:
             census_of.wait_for("the reaper's report", lambda: os.path.exists(self.opts.teardown), 180)
             with open(self.opts.teardown) as handle:
                 reaped = json.load(handle)
-            left = self.left(before, reaped, [unit_cg] if unit_cg else [])
+            left = self.left(before, reaped, [unit_cg])
             return {"ok": not left, "left": left}
         finally:
             if agent.alive():
@@ -410,7 +438,7 @@ def main(argv=None):
             stage, _, signame = entry.partition(":")
             signame = signame or "KILL"
             rows.append(check.run_case(f"kill:{stage}:{signame}", lambda s=stage, g=signame: check.kill(s, g)))
-    failed = [r["case"] for r in rows if not r.get("ok")]
+    failed = [r["case"] for r in rows if not r.get("ok")] or (["no case ran"] if not rows else [])
     verdict = {"cases": len(rows), "failed": failed}
     print(json.dumps(verdict), flush=True)
     if opts.out:

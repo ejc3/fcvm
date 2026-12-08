@@ -48,30 +48,10 @@ pub trait AgentIdentity: Send + Sync {
 /// it runs the mode and offers nothing of the wall's, and a GPU host does not say it runs the
 /// mode. `Err` names the class and what the hello said.
 pub fn hello_fits(class: HostClass, hello: &AgentMsg) -> std::result::Result<(), String> {
-    let AgentMsg::Hello {
-        host,
-        gpus,
-        phones,
-        potato_players,
-        windows,
-        minecraft,
-        renders,
-        ..
-    } = hello
-    else {
+    let AgentMsg::Hello { host, renders, .. } = hello else {
         return Err("not a hello".into());
     };
-    let wall: Vec<String> = [
-        (gpus.len(), "GPU", "GPUs"),
-        (phones.len(), "phone", "phones"),
-        (*windows as usize, "Windows sandbox", "Windows sandboxes"),
-        (*minecraft as usize, "Minecraft server", "Minecraft servers"),
-        (*potato_players as usize, "potato player", "potato players"),
-    ]
-    .into_iter()
-    .filter(|(n, _, _)| *n > 0)
-    .map(|(n, one, many)| format!("{n} {}", if n == 1 { one } else { many }))
-    .collect();
+    let wall = wall_offers(hello);
     let said = match (class, renders.is_some()) {
         (HostClass::Renders, false) => Some("no renders".to_string()),
         (HostClass::Renders, true) if !wall.is_empty() => {
@@ -88,6 +68,47 @@ pub fn hello_fits(class: HostClass, hello: &AgentMsg) -> std::result::Result<(),
             class.purpose()
         )),
     }
+}
+
+/// What a hello offers of the wall's (GPUs, phones, sandboxes, servers, potato players), as
+/// counts in words; empty for a hello that offers none, or that is not a hello.
+fn wall_offers(hello: &AgentMsg) -> Vec<String> {
+    let AgentMsg::Hello {
+        gpus,
+        phones,
+        potato_players,
+        windows,
+        minecraft,
+        ..
+    } = hello
+    else {
+        return Vec::new();
+    };
+    [
+        (gpus.len(), "GPU", "GPUs"),
+        (phones.len(), "phone", "phones"),
+        (*windows as usize, "Windows sandbox", "Windows sandboxes"),
+        (*minecraft as usize, "Minecraft server", "Minecraft servers"),
+        (*potato_players as usize, "potato player", "potato players"),
+    ]
+    .into_iter()
+    .filter(|(n, _, _)| *n > 0)
+    .map(|(n, one, many)| format!("{n} {}", if n == 1 { one } else { many }))
+    .collect()
+}
+
+/// What a pages-mode hello offers of the wall's, which the coordinator ignores for a host
+/// that says it runs pages mode; `None` for any other hello. Said in the log when no host
+/// class is checked (no launch templates), where `hello_fits` does not refuse it.
+fn ignored_wall_offers(hello: &AgentMsg) -> Option<String> {
+    let AgentMsg::Hello {
+        renders: Some(_), ..
+    } = hello
+    else {
+        return None;
+    };
+    let wall = wall_offers(hello);
+    (!wall.is_empty()).then(|| wall.join(", "))
 }
 
 /// One host group an agent's host may belong to: its class, driver and regions.
@@ -217,6 +238,13 @@ where
             );
             bail!("refused the agent for {host}: {why}");
         }
+    } else if let (AgentMsg::Hello { host, .. }, Some(ignored)) =
+        (&hello, ignored_wall_offers(&hello))
+    {
+        tracing::warn!(
+            host = %host,
+            "the hello says pages mode and also offers {ignored}: the wall's are ignored, and no host class is checked here"
+        );
     }
     let (host_name, minecraft_servers) = match &hello {
         AgentMsg::Hello {
@@ -335,6 +363,52 @@ fn arm_pdeathsig(command: &mut std::process::Command) {
 mod tests {
     use super::*;
 
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    /// `owns` over IPv4, IPv6, IPv4-mapped sources and prefix lengths 0, 64, 80 and 128
+    /// (#1968): a host's source is its address or a prefix it was given, and nothing else.
+    #[test]
+    fn owns_matches_an_address_or_its_prefix_and_nothing_else() {
+        // exact addresses
+        assert!(owns("203.0.113.5", ip("203.0.113.5")));
+        assert!(!owns("203.0.113.5", ip("203.0.113.6")));
+        assert!(owns("2001:db8:7:7::1", ip("2001:db8:7:7::1")));
+        assert!(!owns("2001:db8:7:7::1", ip("2001:db8:7:7::2")));
+        // an IPv4-mapped IPv6 source is the IPv4 address, in either direction
+        assert!(owns("203.0.113.5", ip("::ffff:203.0.113.5")));
+        assert!(owns("::ffff:203.0.113.5", ip("203.0.113.5")));
+        assert!(!owns("203.0.113.5", ip("::ffff:203.0.113.6")));
+        // an IPv4 prefix
+        assert!(owns("203.0.113.0/24", ip("203.0.113.200")));
+        assert!(owns("203.0.113.0/24", ip("::ffff:203.0.113.200")));
+        assert!(!owns("203.0.113.0/24", ip("203.0.114.1")));
+        assert!(owns("203.0.113.5/32", ip("203.0.113.5")));
+        assert!(!owns("203.0.113.5/32", ip("203.0.113.4")));
+        // IPv6 prefixes: 0 matches every IPv6 source, 64 and 80 the bits they name, 128 one
+        assert!(owns("2001:db8:7:7::/0", ip("fd00::1")));
+        assert!(!owns("2001:db8:7:7::/0", ip("203.0.113.5")));
+        assert!(owns(
+            "2001:db8:7:7::/64",
+            ip("2001:db8:7:7:ffff:ffff:ffff:ffff")
+        ));
+        assert!(!owns("2001:db8:7:7::/64", ip("2001:db8:7:8::1")));
+        assert!(owns("2001:db8:7:7::/80", ip("2001:db8:7:7:0:ffff:1:2")));
+        assert!(!owns("2001:db8:7:7::/80", ip("2001:db8:7:7:1::1")));
+        assert!(owns("2001:db8:7:7::1/128", ip("2001:db8:7:7::1")));
+        assert!(!owns("2001:db8:7:7::1/128", ip("2001:db8:7:7::2")));
+        // a prefix of one family never matches a source of the other
+        assert!(!owns("2001:db8:7:7::/64", ip("203.0.113.5")));
+        assert!(!owns("203.0.113.0/24", ip("2001:db8:7:7::1")));
+        // refused input: a length past the family's width, no length, no address
+        assert!(!owns("2001:db8:7:7::/129", ip("2001:db8:7:7::1")));
+        assert!(!owns("203.0.113.0/33", ip("203.0.113.1")));
+        assert!(!owns("203.0.113.0/x", ip("203.0.113.1")));
+        assert!(!owns("not-an-address/24", ip("203.0.113.1")));
+        assert!(!owns("", ip("203.0.113.1")));
+    }
+
     fn hello(v: serde_json::Value) -> AgentMsg {
         let mut base = serde_json::json!({"type": "hello", "host": "i-0123456789abcdef0",
             "arch": "aarch64", "capacity": 0, "gpus": []});
@@ -342,6 +416,29 @@ mod tests {
             base[k] = x.clone();
         }
         serde_json::from_value(base).unwrap()
+    }
+
+    /// With no host class to check (no launch templates), a pages-mode hello that also offers
+    /// the wall's GPUs has them ignored by the state, and the log says so.
+    #[test]
+    fn a_pages_hello_with_gpus_is_named_when_no_class_refuses_it() {
+        let pages = serde_json::json!({"cpus": 40, "pages": []});
+        let t4 = serde_json::json!([{"sbdf": "0000:01:00.0", "name": "Tesla T4"}]);
+        assert_eq!(
+            ignored_wall_offers(&hello(serde_json::json!({"renders": pages, "gpus": t4}))),
+            Some("1 GPU".to_string())
+        );
+        assert_eq!(
+            ignored_wall_offers(&hello(serde_json::json!({"renders": pages}))),
+            None
+        );
+        assert_eq!(
+            ignored_wall_offers(&hello(serde_json::json!({"gpus": t4}))),
+            None
+        );
+        let source = include_str!("agents.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap()];
+        assert!(source.contains("ignored_wall_offers(&hello)"));
     }
 
     /// The class of the instance an agent runs on decides what its hello may say. Pages

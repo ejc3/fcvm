@@ -23,6 +23,162 @@ def summary(failed=0, torn_failed=0, perf_errors=None, rate=100.0):
     }
 
 
+def fake_bin(root, **scripts):
+    """A directory of stub commands (name -> shell body) to put first on PATH."""
+    bin_dir = pathlib.Path(root) / "bin"
+    bin_dir.mkdir()
+    for name, body in scripts.items():
+        path = bin_dir / name
+        path.write_text("#!/bin/bash\n" + body)
+        path.chmod(0o755)
+    return bin_dir
+
+
+class ScriptTest(unittest.TestCase):
+    def run_script(self, script, args, bin_dir, **env):
+        e = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "QUIET_TRIES": "1", **env}
+        return subprocess.run(["bash", str(HERE / script), *map(str, args)], env=e,
+                              capture_output=True, text=True, timeout=120)
+
+    def test_attribution_marks_a_cell_done_only_after_the_tracer_succeeded(self):
+        with tempfile.TemporaryDirectory() as root:
+            calls = pathlib.Path(root) / "makes"
+            bin_dir = fake_bin(
+                root,
+                sudo='exec "$@"',
+                # Stands for a bpftrace that cannot attach (FAKE_BT=fail) or one that traces
+                # until it is interrupted.
+                bpftrace='[ "$FAKE_BT" = fail ] && { echo "cannot attach" >&2; exit 1; }\n'
+                         'exec python3 -c "import signal, sys, time\n'
+                         'signal.signal(signal.SIGINT, lambda *a: (print(1), sys.exit(0)))\n'
+                         'time.sleep(60)"',
+                make='for a in "$@"; do case $a in OUT=*) mkdir -p "${a#OUT=}"; '
+                     'echo {} > "${a#OUT=}/summary.json";; esac; done\n'
+                     f'echo run >> {calls}',
+            )
+            out = pathlib.Path(root) / "out"
+            first = self.run_script("attribution.sh", [out, "noop"], bin_dir, C="1", N="1", ALIVE="0",
+                                    FAKE_BT="fail")
+            self.assertNotEqual(first.returncode, 0, first.stdout)
+            self.assertFalse(list(out.glob("*.done")), "a failed tracer must not complete the cell")
+            second = self.run_script("attribution.sh", [out, "noop"], bin_dir, C="1", N="1", ALIVE="0")
+            self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+            self.assertEqual(len(list(out.glob("*.done"))), 1)
+            runs = calls.read_text().count("run") if calls.exists() else 0
+            third = self.run_script("attribution.sh", [out, "noop"], bin_dir, C="1", N="1", ALIVE="0")
+            self.assertEqual(third.returncode, 0)
+            self.assertEqual(calls.read_text().count("run") if calls.exists() else 0, runs,
+                             "a done cell is skipped")
+
+    def test_tap_bt_answers_the_control_channel_and_stops_on_sigint(self):
+        import signal
+        with tempfile.TemporaryDirectory() as root:
+            bin_dir = fake_bin(
+                root,
+                sudo='shift; exec "$@"',  # sudo -n
+                bpftrace='exec python3 -c "import signal, sys, time\n'
+                         'out = sys.argv[2]\n'
+                         'def stop(*a):\n open(out, \'a\').write(\'maps\'); sys.exit(0)\n'
+                         'signal.signal(signal.SIGINT, stop)\n'
+                         'open(out, \'w\').write(\'tap-bt: probes attached\\n\')\n'
+                         'time.sleep(60)" x "$2"',
+            )
+            ctl, ack = pathlib.Path(root) / "ctl", pathlib.Path(root) / "ack"
+            os.mkfifo(ctl)
+            os.mkfifo(ack)
+            fd_c = os.open(ctl, os.O_RDWR)
+            fd_a = os.open(ack, os.O_RDWR)
+            env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+            proc = subprocess.Popen(
+                ["bash", str(HERE / "tap-bt.sh"), "stat", "-D", "-1", "--control", f"fifo:{ctl},{ack}",
+                 "-o", str(pathlib.Path(root) / "t.csv")], env=env,
+                preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))  # as the driver starts it
+            try:
+                for word in (b"enable\n", b"disable\n"):
+                    os.write(fd_c, word)
+                    import select
+                    self.assertTrue(select.select([fd_a], [], [], 60)[0], "no acknowledgement")
+                    self.assertEqual(os.read(fd_a, 16), b"ack\n")
+                proc.send_signal(signal.SIGINT)
+                self.assertEqual(proc.wait(timeout=60), 0)
+                self.assertEqual((pathlib.Path(root) / "t.bt").read_text(), "tap-bt: probes attached\nmaps")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
+    def test_tap_bt_acknowledges_enable_only_once_the_probes_are_attached(self):
+        import select
+        import signal
+        with tempfile.TemporaryDirectory() as root:
+            # bpftrace opens its output file at once and attaches its probes (the BEGIN
+            # marker) a second and a half later.
+            bin_dir = fake_bin(
+                root,
+                sudo='shift; exec "$@"',
+                bpftrace='exec python3 -c "import signal, sys, time\n'
+                         'out = sys.argv[2]\n'
+                         'f = open(out, \'w\')\n'
+                         'signal.signal(signal.SIGINT, lambda *a: sys.exit(0))\n'
+                         'time.sleep(1.5)\n'
+                         'f.write(\'tap-bt: probes attached\\n\'); f.flush()\n'
+                         'time.sleep(60)" x "$2"',
+            )
+            out = pathlib.Path(root) / "t.bt"
+            ctl, ack = pathlib.Path(root) / "ctl", pathlib.Path(root) / "ack"
+            os.mkfifo(ctl)
+            os.mkfifo(ack)
+            fd_c = os.open(ctl, os.O_RDWR)
+            fd_a = os.open(ack, os.O_RDWR)
+            env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+            proc = subprocess.Popen(
+                ["bash", str(HERE / "tap-bt.sh"), "stat", "-D", "-1", "--control", f"fifo:{ctl},{ack}",
+                 "-o", str(pathlib.Path(root) / "t.csv")], env=env,
+                preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+            try:
+                os.write(fd_c, b"enable\n")
+                self.assertTrue(select.select([fd_a], [], [], 60)[0], "no acknowledgement")
+                self.assertEqual(os.read(fd_a, 16), b"ack\n")
+                self.assertIn("probes attached", out.read_text(),
+                              "enable was acknowledged before bpftrace had attached its probes")
+            finally:
+                proc.send_signal(signal.SIGINT)
+                try:
+                    proc.wait(timeout=60)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+
+    def test_the_attached_marker_is_written_with_a_flushing_bpftrace_call(self):
+        # bpftrace 0.20.2 buffers printf output written with -o until exit; print() flushes.
+        # Measured: with printf the file held only "Attaching 2 probes..." while it ran.
+        text = (HERE / "tap.bt").read_text()
+        self.assertIn('print("tap-bt: probes attached")', text)
+        self.assertNotIn('printf("tap-bt', text)
+
+    def test_perftop_publishes_both_reports_or_neither(self):
+        with tempfile.TemporaryDirectory() as root:
+            bin_dir = fake_bin(
+                root,
+                sudo='exec "$@"',
+                perf='case "$*" in *comm,sym*) echo "10.00% fcvm [k] work";; '
+                     '*) [ -n "$FAKE_COMM_FAILS" ] && exit 1; echo "10.00% fcvm";; esac',
+            )
+            cell = pathlib.Path(root) / "cells" / "a"
+            cell.mkdir(parents=True)
+            (cell / "perf.data").write_text("x")
+            # A report longer than the limit must not fail on a closed pipe.
+            many = "".join(f"echo '1.00% fcvm [k] {'long' * 200}{i}'; " for i in range(300))
+            (bin_dir / "perf").write_text((bin_dir / "perf").read_text().replace(
+                'echo "10.00% fcvm [k] work"', many + 'echo "10.00% fcvm [k] work"'))
+            failed = self.run_script("perftop.sh", [cell.parent], bin_dir, FAKE_COMM_FAILS="1")
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertFalse((cell / "perf-top.txt").exists(), "a half-published cell would be skipped for ever")
+            self.assertFalse((cell / "perf-comm.txt").exists())
+            ok = self.run_script("perftop.sh", [cell.parent], bin_dir)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertEqual(len((cell / "perf-top.txt").read_text().splitlines()), 25)
+            self.assertTrue((cell / "perf-comm.txt").read_text().strip())
+
+
 class TableTest(unittest.TestCase):
     def test_a_cell_with_a_failure_does_not_reach_the_table(self):
         self.assertFalse(table.failed(summary()))

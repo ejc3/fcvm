@@ -623,6 +623,8 @@ dep-provenance:
 # embedded at compile time and only needs pushing to the user config dir), so
 # `test -x` is what states that the binary must exist; `|| true` on the sync
 # would otherwise let `make build` report success with no target/release/fcvm.
+# The config goes in target/release/build-config, beside this checkout's binary, which reads
+# it before the user-wide file: that file is shared by every checkout (#2288).
 build: private SHELL := $(TARGET_LEASE_SHELL)
 build: cargo-target-link dep-provenance
 	@echo "==> Building..."
@@ -638,7 +640,7 @@ build: cargo-target-link dep-provenance
 		exit 1; \
 	fi; \
 	test -x target/release/fcvm; \
-	./target/release/fcvm setup --generate-config --force 2>/dev/null || true
+	./target/release/fcvm setup --generate-config --build-config --force 2>/dev/null || true
 
 # Host-native tools used by the kernel-builder AMI/workflow. Unlike `build`,
 # this does not require a musl Rust target for the guest agent.
@@ -779,8 +781,11 @@ clean:
 _test-unit: cargo-target-link
 	$(TEST_CONFIG_WRAPPER) $(NEXTEST) --no-default-features $(FILTER)
 
+# fc-agent's unit tests read no fcvm config, so they run without the test config wrapper,
+# which needs ./target/release/fcvm to make one: the lane works in a tree where fcvm was
+# never built.
 _test-agent-unit: cargo-target-link
-	$(TEST_CONFIG_WRAPPER) $(NEXTEST) -p fc-agent $(FILTER)
+	$(NEXTEST) -p fc-agent $(FILTER)
 
 _test-fast: cargo-target-link
 	RUST_LOG="$(TEST_LOG)" \

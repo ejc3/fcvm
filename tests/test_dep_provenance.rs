@@ -427,7 +427,8 @@ fn write_executable(path: &Path, body: &str) {
 
 /// Exercise the Makefile's Cargo command with a local Git remote, without
 /// network access or a sibling checkout. The dependency declaration comes
-/// from fuse-pipe's real manifest; only its remote URL changes for the fixture.
+/// from fuse-pipe's real manifest; only its remote URL and pinned commit change
+/// for the fixture.
 #[test]
 fn fuse_backend_dependency_resolves_without_a_sibling_checkout() {
     let scratch = tempfile::tempdir().unwrap();
@@ -453,8 +454,16 @@ fn fuse_backend_dependency_resolves_without_a_sibling_checkout() {
     let dependency = manifest
         .lines()
         .find(|line| line.starts_with("fuse-backend-rs = "))
-        .unwrap()
-        .replace("https://github.com/ejc3/fuse-backend-rs.git", &url);
+        .unwrap();
+    // The real manifest pins a commit of the fork; the fixture remote has its own.
+    let pinned = dependency
+        .split("rev = \"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("fuse-pipe/Cargo.toml pins fuse-backend-rs by rev");
+    let dependency = dependency
+        .replace("https://github.com/ejc3/fuse-backend-rs.git", &url)
+        .replace(pinned, &git(&remote, &["rev-parse", "HEAD"]));
     fs::write(
         checkout.join("Cargo.toml"),
         format!(

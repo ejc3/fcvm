@@ -159,6 +159,13 @@ while IFS= read -r f; do
   # matcher — which is why this was easy to miss.
   case "$f" in
     scripts/claude-assistant/*|.github/workflows/claude*.yml|.claude/*) ;;
+    # Each path-gated job runs its steps through this tracer and ends with a check that asks
+    # this script, through test-ci-stack-scope.py's fake gh, whether each file its tests
+    # read runs it. A change to any of them, or to ci.yml, runs every path-gated job, so a
+    # route it drops is caught by the job it drops it from. Rust tests read this script, so
+    # it also runs the matrix.
+    scripts/ci-trigger-paths.py) bench=true; fleet=true; web=true; echo "traces every path-gated job: $f" ;;
+    scripts/ci-pr-scope.sh|scripts/test-ci-stack-scope.py) code=true; bench=true; fleet=true; web=true; echo "decides which jobs run: $f" ;;
     # Docs that TESTS READ are code, whatever their extension.
     # tests/test_documented_make_targets.rs reads README.md and
     # PERFORMANCE.md and fails when they name make targets that do not
@@ -175,6 +182,9 @@ while IFS= read -r f; do
     Makefile) code=true; bench=true; echo "makefile: $f" ;;
     # bench/start-rate/pieces is a workspace member: lint builds and formats it.
     bench/start-rate/pieces/*) code=true; bench=true; echo "code path (workspace member): $f" ;;
+    # The recorded renders campaign: fleet/ami/test_pipeline.py (test_the_flavor_runs_the_recorded_campaigns_configuration,
+    # in fleet-renderer) reads its summary and host records, and fleet/web's reference file is generated from the summary.
+    bench/chromium/results/renders-*) bench=true; fleet=true; web=true; echo "recorded renders campaign: $f" ;;
     bench/*) bench=true; echo "bench path: $f" ;;
     # fleet/core is a workspace member that fcvm builds, so it is code.
     # The rest of fleet/ (renderer, media, shots, tools, PROTOCOL.md)
@@ -195,7 +205,7 @@ while IFS= read -r f; do
     fleet/PROTOCOL.md) web=true; fleet=true; echo "fleet web reads it: $f" ;;
     fleet/*|.github/workflows/fleet-coordinator-deploy.yml) fleet=true; echo "fleet path, no matrix: $f" ;;
     # This file holds the fleet-renderer and fleet-web jobs, so a change here runs them too.
-    .github/workflows/ci.yml) code=true; web=true; fleet=true; echo "ci workflow: $f" ;;
+    .github/workflows/ci.yml) code=true; bench=true; web=true; fleet=true; echo "ci workflow: $f" ;;
     docs/*|*.md) ;;
     *) code=true; echo "code path: $f" ;;
   esac
@@ -211,6 +221,32 @@ while IFS= read -r f; do
   case "$f" in
     resources/seccomp/*|src/confine.rs|src/firecracker/vm.rs|src/hypervisor/firecracker.rs|src/utils.rs|src/commands/common.rs|src/commands/snapshot.rs|src/commands/podman/mod.rs|src/setup/kernel.rs|src/setup/rootfs.rs|rootfs-config.toml|scripts/confine-*|tests/test_confine*.rs|tests/common/mod.rs|Makefile)
       confine=true; echo "confinement path: $f" ;;
+  esac
+  # A third question about the same path: whether the fleet-renderer job's tests read it.
+  # They hash the sources the images are built from (the workspace's crates, Cargo.toml,
+  # .cargo, the Makefile and the cargo-target scripts), read the kernel tables in
+  # rootfs-config.toml, the recorded renders campaign and the scripts that ran it, and
+  # every workflow, and fleet/core and fleet/potato, which the arms above send elsewhere. A
+  # change to one of these can fail them, so it runs the job. A pull request that moved the
+  # host kernel in rootfs-config.toml ran without the job and left the default branch
+  # failing in it. The job's last step (scripts/ci-trigger-paths.py check) fails when a
+  # tracked file its tests opened is not sent here.
+  case "$f" in
+    src/*|fuse-pipe/*|failpoint/*|exec-proto/*|Cargo.toml|.cargo/*|Makefile|rootfs-config.toml|.github/workflows/*|scripts/cargo-target-*.sh|scripts/ci-pr-scope.sh|scripts/test-ci-stack-scope.py|scripts/cached-download.sh|scripts/phone/*|scripts/podman-build-proxy-args.sh|docs/fleet/minecraft.md|fleet/core/*|fleet/potato/*|fleet/web/core/layout.ts|fleet/web/scripts/*|.claude/skills/nightly-dogfood/*|bench/chromium/results/renders-*|bench/chromium/renders_*|bench/chromium/kitesurf_*|bench/chromium/corpus_campaign.sh)
+      fleet=true; echo "the fleet renderer's tests read it: $f" ;;
+  esac
+  # A fourth: whether the bench harness's tests read it. They pin constants, texts and
+  # build inputs in these files. The bench job's last step (scripts/ci-trigger-paths.py
+  # check) fails when a tracked file its tests opened is not sent to it.
+  case "$f" in
+    src/uffd/*|src/commands/common.rs|src/commands/snapshot.rs|src/setup/kernel.rs|src/setup/libseccomp.rs|rootfs-config.toml|Containerfile.chromium-bench|Containerfile.webkit-bench|.github/workflows/pages.yml|docs/index.html|docs/boot-race.html|fleet/web/app/boot-race/summary.json|.gitignore|fleet/web/core/renders-reference.gen.ts|scripts/check-host-kernel-build.sh|scripts/test-packaging.sh)
+      bench=true; echo "the bench harness's tests read it: $f" ;;
+  esac
+  # A fifth: whether fleet web's tests read it outside the paths the arms above send to it.
+  # The fleet-web-reads job's last step fails when a tracked file they opened is not sent here.
+  case "$f" in
+    .gitignore|fleet/minecraft/src/*|src/fleet/coord/*)
+      web=true; echo "the fleet web tests read it: $f" ;;
   esac
 done <<< "$files"
 emit true "$scope" "$code" "$bench" "$fleet" "$web" "$confine"
