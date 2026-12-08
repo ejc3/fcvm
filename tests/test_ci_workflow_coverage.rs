@@ -4740,6 +4740,23 @@ fn advisories_are_checked_on_a_schedule() {
             "the scheduled advisories job does not run `{check}`"
         );
     }
+    // fleet/minecraft is its own Cargo workspace: the audit above does not read its lock.
+    let minecraft = job
+        .get("steps")
+        .and_then(Value::as_sequence)
+        .expect("the advisories job has steps")
+        .iter()
+        .any(|step| {
+            step.get("working-directory").and_then(Value::as_str) == Some("fcvm/fleet/minecraft")
+                && step.get("run").and_then(Value::as_str).is_some_and(|run| {
+                    run.lines()
+                        .any(|l| l.trim() == "cargo audit --ignore RUSTSEC-2023-0071")
+                })
+        });
+    assert!(
+        minecraft,
+        "the scheduled advisories job does not audit fleet/minecraft's Cargo.lock"
+    );
 }
 
 /// The x64 runners boot a stock image, so `Install dependencies` downloaded about 228 MB
