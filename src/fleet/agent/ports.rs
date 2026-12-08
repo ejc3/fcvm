@@ -78,7 +78,12 @@ impl Declared {
     }
 }
 
-/// The host port of place `index` of `mode`, with `--tls-publish-base` `base`.
+/// The first port of the kernel's default ephemeral range: an outgoing connection can hold a
+/// port from here up, so no place listens here.
+const EPHEMERAL_FIRST: u16 = 32768;
+
+/// The host port of place `index` of `mode`, with `--tls-publish-base` `base`. A port in the
+/// ephemeral range is refused: a restore could find it held by an outgoing connection.
 pub fn port(base: u16, mode: Mode, index: usize) -> Result<u16> {
     let r = declared().range(mode);
     if index >= r.count as usize {
@@ -90,7 +95,12 @@ pub fn port(base: u16, mode: Mode, index: usize) -> Result<u16> {
     }
     base.checked_add(r.offset)
         .and_then(|p| p.checked_add(index as u16))
-        .with_context(|| format!("--tls-publish-base {base} leaves no port for {mode:?} {index}"))
+        .filter(|p| *p < EPHEMERAL_FIRST)
+        .with_context(|| {
+            format!(
+                "--tls-publish-base {base} leaves no port below the ephemeral range                  ({EPHEMERAL_FIRST}) for {mode:?} {index}"
+            )
+        })
 }
 
 /// Every place's TLS host port on one host, by index; all `None` without a base.
@@ -221,7 +231,21 @@ mod tests {
         }
         // Every listener is below the kernel's default ephemeral ports (32768), so an outgoing
         // connection never holds a port a place is about to listen on.
-        assert!(d.gpu_host_ipv4.base as u32 + next <= 32768);
+        assert!(d.gpu_host_ipv4.base as u32 + next <= EPHEMERAL_FIRST as u32);
+    }
+
+    /// A base that would put a place in the ephemeral range is refused for that place, not
+    /// only at the declared base. RED BEFORE THE FIX: `port` checked only for u16 overflow,
+    /// and base 31000 gave Minecraft server 1023 port 33023.
+    #[test]
+    fn no_base_puts_a_place_in_the_ephemeral_range() {
+        let r = declared().range(Mode::Minecraft);
+        let base = EPHEMERAL_FIRST - r.offset - r.count + 1;
+        assert!(port(base, Mode::Minecraft, 0).is_ok());
+        let last = port(base, Mode::Minecraft, r.count as usize - 1);
+        assert!(last.is_err(), "{last:?}");
+        assert!(allocate(Some(base), 0, 0, r.count as usize).is_err());
+        assert!(allocate(Some(base - 1), 0, 0, r.count as usize).is_ok());
     }
 
     /// Every place a host can run gets a port inside its own mode's declared range, whatever

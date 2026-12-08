@@ -71,7 +71,9 @@ agent+=" --frame-zone $SUB --tls-publish-base $BASE --public-ipv4-from-imds"
 case ",$MODES," in *,phones,*) agent+=" --phones 2 $PHONE_AGENT_ARGS" ;; esac
 case ",$MODES," in *,windows,*) agent+=" --windows 4 $WINDOWS_AGENT_ARGS" ;; esac
 # More Minecraft servers than the four the range held while it was published (#2119), so the
-# fifth and sixth are proved through the front.
+# run proves the agent allocates and routes a fifth and sixth through the front. The viewer
+# here is the host itself, so it proves nothing about which listeners the security group
+# admits: that is the aws test's and the staging smoke's.
 case ",$MODES," in *,minecraft,*) agent+=" --minecraft ${MINECRAFT:-6}" ;; esac
 case ",$MODES," in *,potato,*) agent+=" --potato-players 4" ;; esac
 
