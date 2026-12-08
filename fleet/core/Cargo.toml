@@ -9,6 +9,6 @@ publish = false
 
 [dependencies]
 fleet-potato = { path = "../potato" }
-icu_properties = "~2.1"  # the character data viewer text is checked against (src/text.rs)
+icu_properties = "~2.4"  # the character data viewer text is checked against (src/text.rs)
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
