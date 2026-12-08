@@ -2027,8 +2027,9 @@ async fn check_stored_package(stored: &Path, digests: &Path) -> Result<CheckedPa
     }
     // SAFETY: memfd_create returned a new descriptor that nothing else owns.
     let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
-    // The store's writer can put anything at this name: open no symlink, wait on no FIFO,
-    // and read no more than the recorded length.
+    // The store's writer can put anything at this name: open no symlink as its last
+    // component, wait on no FIFO, and read no more than the recorded length. A directory
+    // above it that the writer replaced is followed; the length and digest checks still hold.
     let src = {
         use std::os::unix::fs::OpenOptionsExt;
         std::fs::OpenOptions::new()
@@ -2174,6 +2175,17 @@ pub async fn install_host_kernel(profile: &KernelProfile, boot_args: Option<&str
     std::fs::create_dir_all(&build_base)
         .with_context(|| format!("creating {}", build_base.display()))?;
     reclaim_abandoned_build_trees(&build_base);
+    // A publish killed part way runs after its package was installed, so the next install
+    // usually returns below without publishing: sweep the temps it recorded here. Nothing is
+    // made when the configured data directory has no records (it may be unmounted).
+    if let Ok((plan, _, _)) = crate::setup::rootfs::load_config(None) {
+        let configured_data = paths::configured_data_dir(&plan);
+        if configured_data.join("reclaim").is_dir() {
+            if let Ok(owners) = crate::reclaim::owner_dir_in(&configured_data) {
+                crate::reclaim::reclaim_abandoned_in(&owners).await;
+            }
+        }
+    }
 
     // Compute SHA from build inputs
     let sha = compute_host_kernel_sha(host_config, &repo_root)?;
@@ -5479,6 +5491,13 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
             .is_err());
         drop(checked);
 
+        // Its bytes changed in place, its length kept: only the digest tells.
+        let mut bytes = std::fs::read(&t.stored).unwrap();
+        let at = bytes.len() - 100;
+        bytes[at] ^= 0xff;
+        std::fs::write(&t.stored, &bytes).unwrap();
+        assert_unusable(check_stored_package(&t.stored, &t.digests).await, "SHA-256");
+
         // Another valid package in its place, written in place as its owner could.
         std::fs::write(&t.stored, std::fs::read(&theirs).unwrap()).unwrap();
         assert_unusable(
@@ -5494,8 +5513,9 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
     }
 
     /// The store's writer can put a symlink, a FIFO or a file of any size at the stored name.
-    /// The check opens no symlink and reads no file whose length differs from the recorded
-    /// one, so it cannot be sent to a file only root may read, or into a read that never ends.
+    /// The check follows no symlink at that name, does not wait on a FIFO, and reads no file
+    /// whose length differs from the recorded one, so it is not sent into a read that never
+    /// ends or a file the name links to.
     #[tokio::test]
     async fn a_stored_package_is_read_only_as_the_file_of_its_recorded_length() {
         let t = test_store();
@@ -5527,6 +5547,30 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
             check_stored_package(&t.stored, &t.digests).await,
             "not a file of the",
         );
+
+        // A FIFO with no writer: a blocking open would wait for ever.
+        std::fs::remove_file(&t.stored).unwrap();
+        nix::unistd::mkfifo(&t.stored, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (stored, digests) = (t.stored.clone(), t.digests.clone());
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let result = rt.block_on(check_stored_package(&stored, &digests));
+            let _ = tx.send(result.map(|_| ()).map_err(|e| {
+                (
+                    e.downcast_ref::<UnusableStoredPackage>().is_some(),
+                    e.to_string(),
+                )
+            }));
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(120)) {
+            Ok(Err((true, msg))) if msg.contains("not a file of the") => {}
+            Ok(other) => panic!("a FIFO at the stored name gave {other:?}"),
+            Err(_) => panic!("the check of a FIFO at the stored name did not return in 120 s"),
+        }
     }
 
     /// The record directory's parents are made 0755, so making `/var/lib/fcvm/host-kernel-
