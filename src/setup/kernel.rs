@@ -4770,8 +4770,9 @@ mod tests {
     /// those in the base config a fragment naming only CFG80211_WEXT, WIRELESS_EXT and WEXT_CORE
     /// leaves WEXT_CORE=y (#2037). The check after `olddefconfig` has to stop the build on a
     /// `=n` line that is still y or m, and pass when the option is absent or "is not set". Both
-    /// host fragments are also run through it with each wireless-extension symbol set back on,
-    /// one at a time, so a fragment that loses any of its lines fails here (#2034): without
+    /// host fragments are also run through it with each symbol of their five `=n` lines
+    /// (CFG80211_WEXT, IPW2100, IPW2200, WIRELESS_EXT, WEXT_CORE) set back on, one at a time,
+    /// so a fragment that loses any of those lines fails here (#2034): without
     /// `CFG80211_WEXT=n` and `WEXT_CORE=n` the build keeps WEXT_CORE=y and passes its check.
     #[test]
     fn a_fragment_line_at_n_stops_the_build_when_olddefconfig_leaves_the_option_set() {
