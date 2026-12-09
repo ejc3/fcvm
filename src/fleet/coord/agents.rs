@@ -12,7 +12,7 @@
 //! its instance id, which snapshots show. A refusal is logged at warn with
 //! `marker=fleet-agent-refused`.
 
-use super::hosts::{HostClass, HostDriver, ListingFailure};
+use super::hosts::{HelloListingFailures, HostClass, HostDriver};
 use super::{Cmd, Handle};
 use crate::fleet::lines::{spawn_writer, LineReader};
 use anyhow::{bail, Context, Result};
@@ -119,7 +119,7 @@ pub struct FleetGroup {
     /// Where a failed listing of one of the group's regions is reported, without waiting: the
     /// group's launcher then spares that region's hosts whose hello it may have refused
     /// (`hosts::HelloListingFailures`).
-    pub failures: Option<tokio::sync::mpsc::Sender<ListingFailure>>,
+    pub failures: Option<HelloListingFailures>,
 }
 
 /// An agent's host must be one of this fleet's hosts: an EC2 instance, pending or running,
@@ -160,8 +160,8 @@ impl AgentIdentity for FleetHosts {
             let hosts = match listed {
                 Ok(hosts) => hosts,
                 Err(e) => {
-                    if let Some(tx) = &g.failures {
-                        let _ = tx.try_send((region.clone(), tokio::time::Instant::now()));
+                    if let Some(f) = &g.failures {
+                        f.report(region.clone(), tokio::time::Instant::now());
                     }
                     failed.push((
                         i,
@@ -568,9 +568,7 @@ mod tests {
 
     /// Two GPU regions, `a` and `c`, whose listings take a 20 s request timeout and fail
     /// (each reported to `failures`), listed before a pages-mode region `b` holding `i-b`.
-    fn two_hanging_regions(
-        failures: Option<tokio::sync::mpsc::Sender<ListingFailure>>,
-    ) -> FleetHosts {
+    fn two_hanging_regions(failures: Option<HelloListingFailures>) -> FleetHosts {
         use crate::fleet::coord::hosts::{FakeHosts, Host, Market};
         let gpu = Arc::new(FakeHosts::default());
         for r in ["a", "c"] {
@@ -626,8 +624,8 @@ mod tests {
     /// failure is reported to its group's launcher.
     #[tokio::test(start_paused = true)]
     async fn a_host_found_nowhere_is_refused_after_one_timeout() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-        let fleet = two_hanging_regions(Some(tx));
+        let failures = HelloListingFailures::default();
+        let fleet = two_hanging_regions(Some(failures.reporter()));
         let start = tokio::time::Instant::now();
         let nowhere = fleet
             .check("i-x", Some(ip("203.0.113.7")))
@@ -639,8 +637,10 @@ mod tests {
             nowhere.find("in c:").expect(&nowhere),
         );
         assert!(a < c, "{nowhere}");
+        let mut failed = std::collections::HashMap::new();
+        failures.drain_into(&mut failed);
         let mut reported = Vec::new();
-        while let Ok((region, at)) = rx.try_recv() {
+        for (region, at) in failed {
             assert_eq!(at, start + Duration::from_secs(20));
             reported.push(region);
         }

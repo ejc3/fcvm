@@ -263,32 +263,33 @@ pub struct HostConfig {
     pub hello_failures: HelloListingFailures,
 }
 
-/// A failed listing of a region in an agent's hello check (`agents::FleetHosts::check`), and
-/// when it failed: a hello refused for it spares its host as a failed listing of [`run`]'s own
-/// does. The check reports through [`HelloListingFailures::reporter`] without waiting; a
-/// report that finds the queue full is dropped, which only lets a deadline act sooner.
-pub type ListingFailure = (String, Instant);
-
-/// The channel from a group's hello checks to its [`run`].
+/// The failed listings of a group's regions in its agents' hello checks
+/// (`agents::FleetHosts::check`): a hello refused for one spares its host as a failed listing
+/// of [`run`]'s own does. Each region keeps only its latest failure, so a check reports
+/// without waiting and no report is lost, however many arrive before [`run`] reads them.
+#[derive(Clone, Default)]
 pub struct HelloListingFailures {
-    tx: tokio::sync::mpsc::Sender<ListingFailure>,
-    rx: Mutex<Option<tokio::sync::mpsc::Receiver<ListingFailure>>>,
-}
-
-impl Default for HelloListingFailures {
-    fn default() -> Self {
-        let (tx, rx) = tokio::sync::mpsc::channel(64);
-        HelloListingFailures {
-            tx,
-            rx: Mutex::new(Some(rx)),
-        }
-    }
+    latest: Arc<Mutex<HashMap<String, Instant>>>,
+    wake: Arc<tokio::sync::Notify>,
 }
 
 impl HelloListingFailures {
     /// What a hello check reports its failed listings of this group's regions to.
-    pub fn reporter(&self) -> tokio::sync::mpsc::Sender<ListingFailure> {
-        self.tx.clone()
+    pub fn reporter(&self) -> HelloListingFailures {
+        self.clone()
+    }
+
+    /// Records that `region`'s listing failed at `at`, and wakes [`run`].
+    pub fn report(&self, region: String, at: Instant) {
+        note_failure(&mut self.latest.lock().unwrap(), region, at);
+        self.wake.notify_one();
+    }
+
+    /// Moves every failure reported since the last call into `failed`.
+    pub(super) fn drain_into(&self, failed: &mut HashMap<String, Instant>) {
+        for (region, at) in self.latest.lock().unwrap().drain() {
+            note_failure(failed, region, at);
+        }
     }
 }
 
@@ -565,13 +566,7 @@ pub async fn run(
     // When each region's listing last failed: the end of a pass of this loop that could not
     // list it, or a failed listing of a hello check.
     let mut failed: HashMap<String, Instant> = HashMap::new();
-    let mut hello_failures = cfg
-        .hello_failures
-        .rx
-        .lock()
-        .unwrap()
-        .take()
-        .unwrap_or_else(|| tokio::sync::mpsc::channel(1).1);
+    let hello_failures = cfg.hello_failures.clone();
     let hello_memory = cfg.agent_deadline.unwrap_or(LIST_GRACE);
     loop {
         let state = power.borrow_and_update().clone();
@@ -581,9 +576,7 @@ pub async fn run(
         while let Ok(id) = hellos.try_recv() {
             heard.insert(id, Instant::now());
         }
-        while let Ok((region, at)) = hello_failures.try_recv() {
-            note_failure(&mut failed, region, at);
-        }
+        hello_failures.drain_into(&mut failed);
         let want = if state == "asleep" {
             0
         } else {
@@ -778,9 +771,7 @@ pub async fn run(
                 while let Ok(id) = hellos.try_recv() {
                     heard.insert(id, Instant::now());
                 }
-                while let Ok((region, at)) = hello_failures.try_recv() {
-                    note_failure(&mut failed, region, at);
-                }
+                hello_failures.drain_into(&mut failed);
                 let late = late_agents(
                     hosts,
                     &unheard,
@@ -904,7 +895,7 @@ pub async fn run(
                 &mut heard,
                 &mut hellos,
                 &mut failed,
-                &mut hello_failures,
+                &hello_failures,
                 deadline,
                 &mut errors,
             )
@@ -986,7 +977,7 @@ pub async fn run(
                     Some(id) => { heard.insert(id, Instant::now()); }
                     None => return,
                 },
-                Some((region, at)) = hello_failures.recv() => note_failure(&mut failed, region, at),
+                _ = hello_failures.wake.notified() => hello_failures.drain_into(&mut failed),
                 _ = tokio::time::sleep_until(until) => break,
             }
         }
@@ -1016,7 +1007,7 @@ async fn terminate_late(
     heard: &mut HashMap<String, Instant>,
     hellos: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
     failed: &mut HashMap<String, Instant>,
-    hello_failures: &mut tokio::sync::mpsc::Receiver<ListingFailure>,
+    hello_failures: &HelloListingFailures,
     deadline: Duration,
     errors: &mut Vec<String>,
 ) {
@@ -1040,9 +1031,7 @@ async fn terminate_late(
         while let Ok(id) = hellos.try_recv() {
             heard.insert(id, Instant::now());
         }
-        while let Ok((region, at)) = hello_failures.try_recv() {
-            note_failure(failed, region, at);
-        }
+        hello_failures.drain_into(failed);
         let now = Instant::now();
         let failed_at = failed.get(&region).copied();
         let (hosts, deferred): (Vec<_>, Vec<_>) = hosts.into_iter().partition(|(id, _)| {
@@ -3024,7 +3013,7 @@ mod tests {
         draining: tokio::sync::mpsc::UnboundedSender<String>,
         hellos: tokio::sync::mpsc::UnboundedSender<String>,
         /// Reports a failed listing of a hello check, as `agents::FleetHosts::check` does.
-        hello_failures: tokio::sync::mpsc::Sender<ListingFailure>,
+        hello_failures: HelloListingFailures,
         logs: Logs,
         _guard: tracing::subscriber::DefaultGuard,
         start: Instant,
@@ -3436,13 +3425,9 @@ mod tests {
         r.until(10).await;
         let a = r.first_host();
         r.until(257).await;
-        r.hello_failures
-            .try_send(("r".into(), Instant::now()))
-            .unwrap();
+        r.hello_failures.report("r".into(), Instant::now());
         r.until(301).await;
-        r.hello_failures
-            .try_send(("r".into(), Instant::now()))
-            .unwrap();
+        r.hello_failures.report("r".into(), Instant::now());
         r.until(350).await;
         assert!(r.terminates().is_empty(), "{:?}", r.fake.calls());
         r.until(366).await;
@@ -3483,9 +3468,7 @@ mod tests {
         let a = r.first_host();
         r.until(306).await;
         assert!(r.fake.calls().contains(&format!("console r {a}")));
-        r.hello_failures
-            .try_send(("r".into(), Instant::now()))
-            .unwrap();
+        r.hello_failures.report("r".into(), Instant::now());
         r.until(345).await;
         assert!(r.terminates().is_empty(), "{:?}", r.fake.calls());
         r.until(367).await;
@@ -3508,13 +3491,36 @@ mod tests {
         r.until(10).await;
         let a = r.first_host();
         r.until(290).await;
-        r.hello_failures
-            .try_send(("r".into(), Instant::now()))
-            .unwrap();
+        r.hello_failures.report("r".into(), Instant::now());
         r.until(335).await;
         assert!(r.terminates().is_empty(), "{:?}", r.fake.calls());
         r.until(345).await;
         assert_eq!(r.terminates(), vec![format!("terminate r {a}")]);
+    }
+
+    /// A burst of failed hello-check listings for one region does not hide another region's:
+    /// 64 reports for region a, then one for b, all before `run` drains them, spare b's host.
+    #[tokio::test(start_paused = true)]
+    async fn agent_deadline_keeps_every_regions_hello_check_failure_through_a_burst() {
+        let fake = Arc::new(FakeHosts::default());
+        for (region, id) in [("a", "i-a"), ("b", "i-b")] {
+            fake.hosts
+                .lock()
+                .unwrap()
+                .insert(region.into(), vec![host(id, "running", Market::Spot)]);
+        }
+        let r = DeadlineRun::start_with(fake, "awake", &["a", "b"], true);
+        r.until(290).await;
+        for _ in 0..64 {
+            r.hello_failures.report("a".into(), Instant::now());
+        }
+        r.hello_failures.report("b".into(), Instant::now());
+        r.until(335).await;
+        assert!(
+            !r.terminates().contains(&"terminate b i-b".to_string()),
+            "{:?}",
+            r.fake.calls()
+        );
     }
 
     /// The consoles of every region's late hosts are read at the same time: with two regions
