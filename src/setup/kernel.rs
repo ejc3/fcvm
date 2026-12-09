@@ -1716,11 +1716,30 @@ fn host_kernel_store_path(
     ))
 }
 
-/// The build script as the store's key sees it: with the checkout's path taken out, so two
-/// checkouts of one tree name the same package. The patches and the config fragment are in
-/// it by content (the build-input SHA and the fragment's lines).
+/// The build script as the store's key sees it: with the checkout's path taken out of the
+/// line that names the patches directory, so two checkouts of one tree name the same
+/// package. Only that value is replaced: the same text elsewhere in the script (a short
+/// checkout path is a prefix of other paths) is part of the recipe. The patches and the
+/// config fragment are in it by content (the build-input SHA and the fragment's lines).
 fn host_kernel_recipe(script: &str, repo_root: &Path) -> String {
-    script.replace(&repo_root.display().to_string(), "<repo>")
+    let root = repo_root.display().to_string();
+    let mut recipe = String::with_capacity(script.len());
+    for line in script.split_inclusive('\n') {
+        match line.strip_prefix("PATCHES_DIR=\"") {
+            Some(value) => {
+                recipe.push_str("PATCHES_DIR=\"");
+                match value.strip_prefix(&root) {
+                    Some(rest) => {
+                        recipe.push_str("<repo>");
+                        recipe.push_str(rest);
+                    }
+                    None => recipe.push_str(value),
+                }
+            }
+            None => recipe.push_str(line),
+        }
+    }
+    recipe
 }
 
 /// Root's record of the packages this host published to the store: the SHA-256 of each,
@@ -1922,6 +1941,16 @@ async fn publish_host_kernel_package(
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e).with_context(|| format!("creating {}", dir.display())),
+    }
+    // The temp's record goes in the data directory. An existing data directory with nothing
+    // in it is a mount point whose volume is not mounted: a record made there would sit
+    // under the mount and be hidden by it.
+    if std::fs::read_dir(data_dir).is_ok_and(|mut entries| entries.next().is_none()) {
+        bail!(
+            "{} is empty, so the data directory is not set up or not mounted; mount it or \
+             run `fcvm setup`, then install again to store the package",
+            data_dir.display()
+        );
     }
     let owners = crate::reclaim::owner_dir_in(data_dir)?;
     // A publish or a record write killed part way left a temp recorded here; this install
@@ -2142,6 +2171,38 @@ fn host_kernel_build_dir() -> PathBuf {
     host_kernel_build_dir_from(std::env::var_os(HOST_KERNEL_BUILD_DIR_ENV))
 }
 
+/// Remove the temps of host kernel publishes that were killed part way. A publish records
+/// its temp in the configured data directory's owner records, and a publish that dies runs
+/// no teardown. It runs after its package was installed, so the next install usually
+/// returns at "already installed" without publishing: every install sweeps here first.
+/// Nothing is swept when that data directory has no `reclaim/` (it may be an unmounted
+/// mount point); a `reclaim/` that only holds other users' records gets this user's own
+/// empty directory. A failure is logged, never fatal: the install does not depend on it.
+async fn sweep_killed_publishes() {
+    let plan = match crate::setup::rootfs::load_config(None) {
+        Ok((plan, _, _)) => plan,
+        Err(e) => {
+            warn!(error = %e, "not sweeping killed publishes: reading the setup config failed");
+            return;
+        }
+    };
+    sweep_killed_publishes_in(&paths::configured_data_dir(&plan)).await;
+}
+
+async fn sweep_killed_publishes_in(data_dir: &Path) {
+    if !data_dir.join("reclaim").is_dir() {
+        return;
+    }
+    match crate::reclaim::owner_dir_in(data_dir) {
+        Ok(owners) => {
+            crate::reclaim::reclaim_abandoned_in(&owners).await;
+        }
+        Err(e) => {
+            warn!(error = %e, data_dir = %data_dir.display(), "not sweeping killed publishes");
+        }
+    }
+}
+
 /// Build and install host kernel with fcvm patches.
 ///
 /// Uses the running kernel's config as base (includes EC2/AWS modules),
@@ -2176,16 +2237,8 @@ pub async fn install_host_kernel(profile: &KernelProfile, boot_args: Option<&str
         .with_context(|| format!("creating {}", build_base.display()))?;
     reclaim_abandoned_build_trees(&build_base);
     // A publish killed part way runs after its package was installed, so the next install
-    // usually returns below without publishing: sweep the temps it recorded here. Nothing is
-    // made when the configured data directory has no records (it may be unmounted).
-    if let Ok((plan, _, _)) = crate::setup::rootfs::load_config(None) {
-        let configured_data = paths::configured_data_dir(&plan);
-        if configured_data.join("reclaim").is_dir() {
-            if let Ok(owners) = crate::reclaim::owner_dir_in(&configured_data) {
-                crate::reclaim::reclaim_abandoned_in(&owners).await;
-            }
-        }
-    }
+    // usually returns below without publishing: sweep the temps it recorded first.
+    sweep_killed_publishes().await;
 
     // Compute SHA from build inputs
     let sha = compute_host_kernel_sha(host_config, &repo_root)?;
@@ -5703,6 +5756,18 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
     /// step, a packaging option) left the old package in the store under the same name.
     /// The name carries a digest of the script, taken without the checkout's path so two
     /// checkouts of one tree share the package.
+    /// #2409, 2: a checkout path that also appears elsewhere in the script (here as the
+    /// prefix of another path) is part of the recipe; only the patches directory's value
+    /// loses it.
+    #[test]
+    fn the_recipe_replaces_the_checkout_path_only_in_the_patches_directory_line() {
+        let script = "PATCHES_DIR=\"/a/kernel/patches\"\nmkdir /a-work /a/b\n";
+        assert_eq!(
+            host_kernel_recipe(script, Path::new("/a")),
+            "PATCHES_DIR=\"<repo>/kernel/patches\"\nmkdir /a-work /a/b\n"
+        );
+    }
+
     #[test]
     fn the_stored_host_kernel_package_is_keyed_by_the_build_recipe() {
         let host = amd64_host_kernel();
@@ -5912,6 +5977,26 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
         );
     }
 
+    /// #2409, 3: a data directory that exists and is empty is an unmounted mount point. The
+    /// publish refuses and makes no `reclaim/` in it.
+    #[tokio::test]
+    async fn a_publish_makes_no_records_in_an_unmounted_data_directory() {
+        let t = test_store();
+        let deb = t.root.join("built.deb");
+        std::fs::write(&deb, b"deb").unwrap();
+        std::fs::create_dir_all(t.stored.parent().unwrap().parent().unwrap()).unwrap();
+        std::fs::create_dir(&t.data).unwrap();
+        let err = publish_host_kernel_package(&deb, &t.stored, &t.data, &t.digests)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not mounted"), "{err:#}");
+        assert_eq!(
+            std::fs::read_dir(&t.data).unwrap().count(),
+            0,
+            "the publish wrote records into an unmounted data directory"
+        );
+    }
+
     const PUBLISH_CHILD_DIR: &str = "FCVM_HOST_KERNEL_PUBLISH_CHILD_DIR";
 
     /// #2400, 4: a publish killed part way runs no teardown. Its temporary file is recorded
@@ -5919,8 +6004,9 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
     /// directory), so the next publish, which sweeps that directory, removes it once the
     /// publisher is dead. The child publishes from a FIFO the test keeps open, so it is
     /// killed in the middle of the copy.
-    #[tokio::test]
-    async fn a_publish_killed_part_way_leaves_a_temp_that_the_next_publish_removes() {
+    async fn kill_a_publish_part_way(
+        test_name: &str,
+    ) -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
         let child_layout = |root: &Path| {
             (
                 root.join("built.deb"),
@@ -5955,7 +6041,7 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
         command
             .args([
                 "--exact",
-                "setup::kernel::tests::a_publish_killed_part_way_leaves_a_temp_that_the_next_publish_removes",
+                &format!("setup::kernel::tests::{test_name}"),
                 "--nocapture",
                 "--test-threads=1",
             ])
@@ -5999,8 +6085,17 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
         child.wait().unwrap();
         assert!(temp.exists(), "the killed publish removed its own temp");
 
-        // The next publish into the store removes it: nothing else is sure to sweep the
-        // configured data directory's owner records on an install.
+        (dir, temp, stored, data)
+    }
+
+    /// The publish sweeps the owner records of its own data directory first.
+    #[tokio::test]
+    async fn a_publish_killed_part_way_leaves_a_temp_that_the_next_publish_removes() {
+        let (dir, _temp, stored, data) = kill_a_publish_part_way(
+            "a_publish_killed_part_way_leaves_a_temp_that_the_next_publish_removes",
+        )
+        .await;
+        let store = stored.parent().unwrap().to_path_buf();
         let deb = build_test_deb(dir.path(), "fcvm-test-next", 4096);
         publish_host_kernel_package(&deb, &stored, &data, &dir.path().join("digests"))
             .await
@@ -6013,6 +6108,45 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
         assert!(
             left.is_empty(),
             "a killed publish left {left:?} that the next publish did not remove"
+        );
+    }
+
+    /// #2400, 4: every install sweeps the configured data directory's records, so a publish
+    /// killed after its package was installed is cleaned by an install that returns at
+    /// "already installed" without publishing.
+    #[tokio::test]
+    async fn the_install_sweep_removes_the_temp_of_a_killed_publish() {
+        let (_dir, temp, _stored, data) =
+            kill_a_publish_part_way("the_install_sweep_removes_the_temp_of_a_killed_publish").await;
+        sweep_killed_publishes_in(&data).await;
+        assert!(
+            !temp.exists(),
+            "the sweep an install runs left the killed publish's temp {}",
+            temp.display()
+        );
+    }
+
+    /// The sweep makes nothing in a data directory with no records (an unmounted mount point).
+    #[tokio::test]
+    async fn the_install_sweep_makes_nothing_without_records() {
+        let dir = tempfile::tempdir().unwrap();
+        sweep_killed_publishes_in(dir.path()).await;
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    /// The sweep runs before `install_host_kernel` can return at "already installed".
+    #[test]
+    fn the_install_sweeps_before_it_can_return_installed() {
+        let source = include_str!("kernel.rs");
+        let f = source.find("pub async fn install_host_kernel").unwrap();
+        let body = &source[f..];
+        let sweep = body
+            .find("sweep_killed_publishes().await")
+            .expect("no sweep");
+        let installed = body.find("Host kernel already installed").unwrap();
+        assert!(
+            sweep < installed,
+            "the sweep runs after the installed return"
         );
     }
 
