@@ -323,6 +323,20 @@ const LABEL_MAX_LINES = 3;
 /** A label moved on past tiles further than this from its tile reads as another tile's: that candidate is tried only when none fits nearer. */
 const LABEL_MAX_PUSH = 40;
 
+/** The lines `text` takes in a box `width` px wide, breaking at spaces, at the page's mono advance. */
+function wrappedLines(text: string, width: number): number {
+  let lines = 1;
+  let used = 0;
+  for (const word of text.split(" ")) {
+    const len = word.length * LABEL_CHAR_W;
+    if (used > 0 && used + LABEL_CHAR_W + len > width) {
+      lines++;
+      used = len;
+    } else used += (used > 0 ? LABEL_CHAR_W : 0) + len;
+  }
+  return lines;
+}
+
 /**
  * Put the text under each tile (its late cause, else its state line) where it stays inside `area` and off
  * every other tile. A tile in the top or bottom of the ring takes it below or above itself, a tile at
@@ -344,11 +358,17 @@ export function placeLabels(tiles: RingTile[], centre: Point, area: Box, fixed: 
     const others = [...tiles.filter((o) => o !== t).map((o) => o.box), ...fixed, ...placed];
     const hits = (x0: number, y0: number, x1: number, y1: number) => others.filter((o) => o.x < x1 && x0 < o.x + o.w && o.y < y1 && y0 < o.y + o.h);
     const inside = (x0: number, y0: number, x1: number, y1: number) => x0 >= area.x && y0 >= area.y && x1 <= area.x + area.w && y1 <= area.y + area.h;
+    // the text on one line, then wrapped into narrower boxes: each width with the lines the words need at that width
+    const widths: [number, number][] = [];
+    for (let n = 1; n <= LABEL_MAX_LINES; n++) {
+      const w = Math.min(Math.ceil(n === 1 ? full : Math.max(word, (full / n) * 1.15)), area.w);
+      const lines = wrappedLines(text, w);
+      if (lines <= LABEL_MAX_LINES && !widths.some(([x]) => x === w)) widths.push([w, lines]);
+    }
     // the way the tile faces first, then the other, each toward the centre and then away from it: beside the tile, or over or under it
     const sideFirst = Math.abs(cx - centre.x) > Math.abs(cy - centre.y);
     let best: LabelPlace | null = null;
-    search: for (const limit of [LABEL_MAX_PUSH, Infinity]) for (let lines = 1; lines <= LABEL_MAX_LINES; lines++) {
-      const w = Math.min(Math.ceil(lines === 1 ? full : Math.max(word, (full / lines) * 1.15)), area.w);
+    search: for (const limit of [LABEL_MAX_PUSH, Infinity]) for (const [w, lines] of widths) {
       const h = lines * LABEL_LINE_H;
       for (const [side, out] of [[sideFirst, false], [!sideFirst, false], [sideFirst, true], [!sideFirst, true]] as const) {
         let place: LabelPlace;
