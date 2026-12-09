@@ -23,9 +23,10 @@ import argparse, asyncio, json, os, re, signal, socket, statistics, sys, time, u
 
 FCVM = os.environ.get("FCVM", "/usr/local/bin/fcvm")
 IMAGE = os.environ.get("POTATO_IMAGE", "localhost/fcvm-potato:dev")
-REPORT_PORT = 7071
-SINK_PORT = 7072
+REPORT_PORT = int(os.environ.get("POTATO_REPORT_PORT", "7071"))
+SINK_PORT = int(os.environ.get("POTATO_SINK_PORT", "7072"))
 BALL_PORT = 7070
+IPV6_FORWARDING = os.environ.get("POTATO_IPV6_FORWARDING_PATH", "/proc/sys/net/ipv6/conf/all/forwarding")
 COLOURS = 12
 MEM = int(os.environ.get("POTATO_MEM", "256"))
 CPU = os.environ.get("POTATO_CPU", "1")
@@ -151,6 +152,18 @@ def imds(path):
     return urllib.request.urlopen(urllib.request.Request(
         "http://169.254.169.254/latest/meta-data/" + path,
         headers={"X-aws-ec2-metadata-token": tok}), timeout=2).read().decode().strip()
+
+
+def require_ipv6_forwarding():
+    """Every player runs with --network routed, which needs the host to forward IPv6; fcvm's
+    preflight refuses each player otherwise. Say so once, before any player starts."""
+    try:
+        value = open(IPV6_FORWARDING).read().strip()
+    except OSError as e:
+        sys.exit(f"cannot read {IPV6_FORWARDING}: {e}")
+    if value != "1":
+        sys.exit(f"{IPV6_FORWARDING} is {value}, and every player runs with --network routed, which needs "
+                 f"the host to forward IPv6. Run: sysctl -w net.ipv6.conf.all.forwarding=1")
 
 
 def host_prefix():
@@ -357,6 +370,19 @@ async def probe_until_open(addr, port, timeout):
     raise TimeoutError(f"[{addr}]:{port} never answered a probe")
 
 
+STARTED = []  # every player of this run, for kill_players
+
+
+def kill_players():
+    """SIGTERM the process group of every player whose fcvm still runs (each is its own session)."""
+    for p in STARTED:
+        if p.proc is not None and p.proc.returncode is None:
+            try:
+                os.killpg(p.proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
+
+
 class Host:
     """The report server, the throw sink, and the players."""
 
@@ -364,6 +390,7 @@ class Host:
         self.out = out
         os.makedirs(os.path.join(out, "logs"), exist_ok=True)
         self.players = [Player(k, prefix, out) for k in range(n)]
+        STARTED.extend(self.players)
         self.sink = asyncio.Queue()
 
     async def start(self):
@@ -918,8 +945,20 @@ def main():
     b.add_argument("--arm", action="append", default=[], help="NAME=VAR=VALUE,... : environment of an arm, interleaved with the base arm")
     b.add_argument("out")
     a = ap.parse_args()
+    require_ipv6_forwarding()
     os.makedirs(a.out, exist_ok=True)
-    asyncio.run({"cycles": cmd_cycles, "memory": cmd_memory, "ladder": cmd_ladder, "burst": cmd_burst}[a.cmd](a))
+    # Not asyncio.run: on a failure it cancels every other task, and a boot cancelled while its
+    # fcvm is being spawned waits for ever in the subprocess transport's _wait(), so the process
+    # printed nothing and never exited. On a failure, say why, stop the players and exit.
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete({"cycles": cmd_cycles, "memory": cmd_memory, "ladder": cmd_ladder,
+                                 "burst": cmd_burst}[a.cmd](a))
+    except BaseException as e:
+        kill_players()
+        print(f"potatobench {a.cmd}: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+        os._exit(130 if isinstance(e, KeyboardInterrupt) else 1)
+    loop.close()
 
 
 if __name__ == "__main__":

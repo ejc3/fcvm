@@ -198,5 +198,50 @@ class LadderExit(unittest.TestCase):
         self.assertIn("status 1", str(e.exception.code))
         self.assertEqual(calls, ["start", "play 2", "quiesce"])
 
+
+class FailedStart(unittest.TestCase):
+    """Every player's fcvm exits at once (a refused routed preflight): the bench must say so and exit."""
+
+    BOUND = 60  # a hang guard, not a timing assumption: the fixed bench exits in well under a second
+
+    def run_burst(self, forwarding):
+        with tempfile.TemporaryDirectory() as d:
+            fake = os.path.join(d, "fcvm")
+            started = os.path.join(d, "started")
+            with open(fake, "w") as f:
+                f.write(f"#!/bin/sh\n: > {started}\n"
+                        "echo '2026-12-09T00:00:00.000000Z ERROR fcvm: routed mode preflight check failed' >&2\n"
+                        "exit 1\n")
+            os.chmod(fake, 0o755)
+            fwd = os.path.join(d, "forwarding")
+            with open(fwd, "w") as f:
+                f.write(forwarding)
+            env = dict(os.environ, FCVM=fake, POTATO_PREFIX="fd99::/80", POTATO_REPORT_PORT="0",
+                       POTATO_SINK_PORT="0", POTATO_IPV6_FORWARDING_PATH=fwd)
+            try:
+                p = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                                 "potatobench.py"),
+                                    "burst", "--concurrency", "64", "--trials", "2", os.path.join(d, "out")],
+                                   env=env, capture_output=True, text=True, timeout=self.BOUND)
+            except subprocess.TimeoutExpired:
+                self.fail(f"burst still running {self.BOUND} s after every player's fcvm exited")
+            return p, os.path.exists(started)
+
+    def test_burst_exits_with_the_first_players_error_when_every_fcvm_fails(self):
+        # The old hang needs boots mid-spawn when the first one fails: many players, and twice.
+        for attempt in range(2):
+            p, _ = self.run_burst("1\n")
+            self.assertNotEqual(p.returncode, 0, f"attempt {attempt}")
+            self.assertIn("fcvm exited with status 1 before it said hello", p.stderr)
+            self.assertIn("routed mode preflight check failed", p.stderr)
+
+    def test_burst_refuses_before_any_player_starts_when_ipv6_forwarding_is_off(self):
+        p, started = self.run_burst("0\n")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("sysctl -w net.ipv6.conf.all.forwarding=1", p.stderr)
+        self.assertIn("forwarding", p.stderr)
+        self.assertFalse(started, "a player's fcvm was started")
+
+
 if __name__ == "__main__":
     unittest.main()
