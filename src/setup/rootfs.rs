@@ -1478,12 +1478,29 @@ pub fn embedded_profile_firecracker_commit(name: &str) -> Option<String> {
     embedded_commit_in(EMBEDDED_CONFIG, name, config_arch())
 }
 
+/// The Firecracker commit the active config pins for kernel profile `name` on this
+/// architecture, resolved as `embedded_profile_firecracker_commit` resolves this build's.
+pub fn configured_profile_firecracker_commit(name: &str) -> Result<Option<String>> {
+    let (plan, _, _) = load_plan()?;
+    Ok(profile_commit_in(&plan, name, config_arch()))
+}
+
 fn embedded_commit_in(config: &str, name: &str, arch: &str) -> Option<String> {
     // Parsed as a loaded config is, so a default profile inherits the global Firecracker.
     let mut plan: Plan = toml::from_str(config).ok()?;
     apply_default_firecracker_config(&mut plan);
+    profile_commit_in(&plan, name, arch)
+}
+
+/// A profile's own Firecracker commit, or, for a profile that names no Firecracker
+/// repository of its own, the default profile's: the build it runs.
+fn profile_commit_in(plan: &Plan, name: &str, arch: &str) -> Option<String> {
+    let profile = plan.kernel_profiles.get(name)?.get(arch)?;
+    if profile.firecracker_repo.is_some() {
+        return profile.firecracker_commit.clone();
+    }
     plan.kernel_profiles
-        .get(name)?
+        .get("default")?
         .get(arch)?
         .firecracker_commit
         .clone()
@@ -3179,14 +3196,13 @@ async fn boot_vm_for_setup(
     client
         .add_drive(
             "rootfs",
-            crate::firecracker::api::Drive {
-                drive_id: "rootfs".to_string(),
-                path_on_host: disk_path.display().to_string(),
-                is_root_device: true,
-                is_read_only: false,
-                partuuid: None,
-                rate_limiter: None,
-            },
+            crate::firecracker::api::Drive::new(
+                "rootfs".to_string(),
+                disk_path.display().to_string(),
+                true,
+                false,
+                crate::commands::common::firecracker_drive_queue(&firecracker_bin),
+            ),
         )
         .await?;
 
@@ -3424,6 +3440,23 @@ mod tests {
     /// architecture, as a loaded config resolves it: a default profile inherits the global
     /// `[firecracker]` commit (review of #1871).
     #[test]
+    fn a_profile_with_its_own_firecracker_repository_never_reports_the_default_commit() {
+        let mut plan: Plan = toml::from_str(EMBEDDED_CONFIG).unwrap();
+        apply_default_firecracker_config(&mut plan);
+        let nested = plan
+            .kernel_profiles
+            .get_mut("nested")
+            .and_then(|by_arch| by_arch.get_mut("arm64"))
+            .unwrap();
+        nested.firecracker_repo = Some("example/firecracker".into());
+        nested.firecracker_commit = None;
+        // A repository and a branch without a commit run that branch's head, not the
+        // default build.
+        assert_eq!(profile_commit_in(&plan, "nested", "arm64"), None);
+        assert!(profile_commit_in(&plan, "default", "arm64").is_some());
+    }
+
+    #[test]
     fn the_embedded_config_names_each_profiles_firecracker_commit() {
         let mut plan: Plan = toml::from_str(EMBEDDED_CONFIG).unwrap();
         apply_default_firecracker_config(&mut plan);
@@ -3432,9 +3465,16 @@ mod tests {
                 let Some(profile) = by_arch.get(arch) else {
                     continue;
                 };
+                let default = plan.kernel_profiles["default"][arch]
+                    .firecracker_commit
+                    .clone();
+                let expected = match profile.firecracker_repo {
+                    Some(_) => profile.firecracker_commit.clone(),
+                    None => default,
+                };
                 assert_eq!(
                     embedded_commit_in(EMBEDDED_CONFIG, name, arch),
-                    profile.firecracker_commit,
+                    expected,
                     "{name}.{arch}"
                 );
             }
@@ -3445,6 +3485,12 @@ mod tests {
             Some(global)
         );
         assert!(embedded_commit_in(EMBEDDED_CONFIG, "phone", "amd64").is_some());
+        // nested pins no Firecracker of its own and runs the default build.
+        assert_eq!(
+            embedded_commit_in(EMBEDDED_CONFIG, "nested", "arm64"),
+            embedded_commit_in(EMBEDDED_CONFIG, "default", "arm64")
+        );
+        assert!(embedded_commit_in(EMBEDDED_CONFIG, "nested", "arm64").is_some());
         assert_eq!(
             embedded_commit_in(EMBEDDED_CONFIG, "no-such-profile", "amd64"),
             None
@@ -4107,13 +4153,11 @@ branch = "agent/nv2"
     /// x86_64 profile builds. KVM holds a spinlock kick that is pending for a runnable vCPU
     /// in a flag no ioctl reads, so a snapshot does not hold it, and a clone restored
     /// without the kick can halt a vCPU with interrupts off for good (#2131).
-    const RESTORE_KICK_COMMITS: [&str; 3] = [
-        // [firecracker]: the default, btrfs and mountinfo profiles.
-        "091b3d9c811b1dab9cabafdea0119e9388c3c474",
+    const RESTORE_KICK_COMMITS: [&str; 2] = [
+        // [firecracker]: the default, btrfs, mountinfo and nested profiles.
+        "b13ec9cfe23bec73c84c1b9848e714d3611e92a0",
         // gpu.amd64 and phone.amd64.
         "525f7f5543efd2bb25cc61f430f025af61da0a4d",
-        // nested.amd64.
-        "af888e7aec38fe4727fd75878aaed017a3113028",
     ];
 
     /// The fork commits whose arm64 snapshot load writes the complement of the saved bits to
@@ -4121,15 +4165,13 @@ branch = "agent/nv2"
     /// for each branch an arm64 profile builds. A load that writes the saved bits themselves
     /// leaves every interrupt enabled that the new VM starts with and the guest had
     /// disabled: all sixteen SGIs of each vCPU (#2172).
-    const RESTORE_CLEARS_GIC_STATE_COMMITS: [&str; 3] = [
-        // [firecracker]: the default and btrfs profiles. The chain on upstream main carries the
-        // fix as its own commit (9e4961dad, firecracker#6486), not as a descendant of the
-        // v1.17.0-based branches' commit.
-        "091b3d9c811b1dab9cabafdea0119e9388c3c474",
+    const RESTORE_CLEARS_GIC_STATE_COMMITS: [&str; 2] = [
+        // [firecracker]: the default, btrfs and nested profiles. The chain on upstream main
+        // carries the fix as its own commit (9e4961dad, firecracker#6486), not as a descendant
+        // of the v1.17.0-based branches' commit.
+        "b13ec9cfe23bec73c84c1b9848e714d3611e92a0",
         // gpu.arm64.
         "dcc039b57484f3d80ff980e61654b6f856db54e5",
-        // nested.arm64: two commits on 8750b5219068, which carries the fix.
-        "0f9feb269154f48689156f4bbe21a7b7508f01bc",
     ];
 
     /// A pin that moves to a commit without that fix brings #2172 back, and only a test that

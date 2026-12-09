@@ -554,18 +554,20 @@ async fn test_balloon_inflate_on_a_hugepage_minor_clone_copies_no_huge_pages() -
 
         // 64 MiB the guest must still hold after the balloon has come and gone.
         let sum = |when: &'static str| async move {
-            common::exec_in_vm(clone_pid, &["sh", "-c", "sha256sum /dev/shm/kept | cut -d' ' -f1"])
+            common::exec_in_vm(clone_pid, &["sha256sum /dev/shm/kept | cut -d' ' -f1"])
                 .await
                 .with_context(|| format!("checksum {when}"))
         };
         common::exec_in_vm(
             clone_pid,
-            &["sh", "-c", "dd if=/dev/urandom of=/dev/shm/kept bs=1M count=64 2>/dev/null"],
+            &["dd if=/dev/urandom of=/dev/shm/kept bs=1M count=64 2>/dev/null"],
         )
         .await?;
         let kept = sum("before the inflate").await?;
 
-        let inflate_mib = HP_TEST_MEM_MIB * 5 / 8;
+        // Half the guest: with the 64 MiB file held in tmpfs, a 512 MiB guest gives the balloon
+        // 311 to 313 MiB at most, so 5/8 (320 MiB) never arrived.
+        let inflate_mib = HP_TEST_MEM_MIB / 2;
         let before = private_hugetlb_mib(vmm)?;
         balloon_to(clone_pid, inflate_mib).await?;
         let after = private_hugetlb_mib(vmm)?;
@@ -587,13 +589,12 @@ async fn test_balloon_inflate_on_a_hugepage_minor_clone_copies_no_huge_pages() -
             "the guest's file changed across the inflate and deflate"
         );
         // Memory the guest takes back from the balloon and gives to a new file reads as the
-        // file's bytes, zeros here, whatever the huge pages held meanwhile.
+        // file's bytes, zeros here, whatever the huge pages held meanwhile. /dev/shm holds half
+        // the guest's memory, so the checked file goes first to make room for 192 MiB.
         let nonzero = common::exec_in_vm(
             clone_pid,
             &[
-                "sh",
-                "-c",
-                "dd if=/dev/zero of=/dev/shm/zeros bs=1M count=192 2>/dev/null && \
+                "rm /dev/shm/kept && dd if=/dev/zero of=/dev/shm/zeros bs=1M count=192 status=none && \
                  tr -d '\\000' < /dev/shm/zeros | wc -c",
             ],
         )

@@ -1683,11 +1683,44 @@ pub async fn poll_serve_state_by_pid(pid: u32, timeout_secs: u64) -> anyhow::Res
 /// 120s is well under that ceiling but generous for any legitimately slow command.
 const EXEC_HELPER_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// The script the exec helpers hand to the guest's `sh -c`: `cmd` joined with spaces, so a
+/// caller writes a shell command line, as one element or as several.
+///
+/// A command that starts with a shell's `-c` must quote the inner script as one word, unless
+/// that script is the command's last word. Otherwise it is refused, whether it arrives as one
+/// element or several: joined, `["sh", "-c", "dd if=/dev/zero of=f"]` and
+/// `["sh -c dd if=/dev/zero of=f"]` both run `sh -c dd if=/dev/zero of=f`, whose inner shell
+/// runs `dd` with no operands (the other words become its `$0` and `$1`), and `dd` copies an
+/// empty stdin and exits 0. A test written that way checked nothing. The rule does not parse
+/// shell: `sh -c true; echo done` is correct and still refused; quote it as
+/// `sh -c 'true'; echo done`. Only a shell that is the command's first word is checked:
+/// `timeout 5 sh -c ...` or `sh -ec ...` are not.
+pub fn exec_script(cmd: &[&str]) -> anyhow::Result<String> {
+    let script = cmd.join(" ");
+    let mut words = script.split_whitespace();
+    let (Some(shell), Some("-c"), Some(inner), Some(_)) =
+        (words.next(), words.next(), words.next(), words.next())
+    else {
+        return Ok(script);
+    };
+    let is_shell = matches!(
+        shell.rsplit('/').next(),
+        Some("sh" | "bash" | "ash" | "dash")
+    );
+    anyhow::ensure!(
+        !is_shell || inner.starts_with(['\'', '"']),
+        "the exec helpers already run the command through sh -c, and after a leading shell -c \
+         an unquoted inner script must be the command's last word: quote it as one word, or \
+         pass the script as the command, not {cmd:?}"
+    );
+    Ok(script)
+}
+
 /// Run `fcvm exec` with a host-side timeout, returning stdout on success.
 /// `vm == true` execs at VM level (`--vm`); otherwise inside the container.
 async fn exec_with_timeout(pid: u32, cmd: &[&str], vm: bool) -> anyhow::Result<String> {
     let fcvm_path = find_fcvm_binary()?;
-    let script = cmd.join(" ");
+    let script = exec_script(cmd)?;
 
     let mut command = tokio::process::Command::new(&fcvm_path);
     command.arg("exec").arg("--pid").arg(pid.to_string());
@@ -2087,8 +2120,18 @@ pub async fn ensure_nested_container(image_name: &str, containerfile: &str) -> a
         let profile = fcvm::setup::get_kernel_profile("nested")?
             .ok_or_else(|| anyhow::anyhow!("nested kernel profile not found"))?;
 
-        // Get firecracker path from profile (custom or system fallback)
-        let src_firecracker = fcvm::setup::get_firecracker_for_profile(&profile, "nested").await?;
+        // The Firecracker a `--kernel-profile nested` launch runs, resolved as the launch
+        // resolves it: the profile's own pin when it has one, otherwise the default
+        // profile's, which is the `[firecracker]` build.
+        let src_firecracker =
+            match fcvm::setup::get_configured_firecracker_for_profile(&profile, "nested").await? {
+                Some(path) => path,
+                None => {
+                    let default = fcvm::setup::get_kernel_profile("default")?
+                        .ok_or_else(|| anyhow::anyhow!("default kernel profile not found"))?;
+                    fcvm::setup::get_firecracker_for_profile(&default, "default").await?
+                }
+            };
 
         tokio::fs::create_dir_all("artifacts").await.ok();
         std::fs::copy(fcvm_dir.join("fcvm"), "artifacts/fcvm")

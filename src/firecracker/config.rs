@@ -553,12 +553,14 @@ impl FirecrackerConfig {
     /// block mappings to 4K).
     ///
     /// `pci_transport`: Firecracker was started with its PCI transport on.
+    /// `drive_queue`: where the started binary serves a drive's queue.
     pub async fn apply(
         &self,
         client: &super::api::FirecrackerClient,
         runtime_boot_args: &str,
         track_dirty_pages: bool,
         pci_transport: bool,
+        drive_queue: super::api::DriveQueue,
     ) -> Result<()> {
         let full_boot_args = launch_boot_args(
             &self.boot_source.boot_args,
@@ -595,14 +597,13 @@ impl FirecrackerConfig {
             client
                 .add_drive(
                     &drive.drive_id,
-                    super::api::Drive {
-                        drive_id: drive.drive_id.clone(),
-                        path_on_host: drive.path_on_host.display().to_string(),
-                        is_root_device: drive.is_root_device,
-                        is_read_only: drive.is_read_only,
-                        partuuid: None,
-                        rate_limiter: None,
-                    },
+                    super::api::Drive::new(
+                        drive.drive_id.clone(),
+                        drive.path_on_host.display().to_string(),
+                        drive.is_root_device,
+                        drive.is_read_only,
+                        drive_queue,
+                    ),
                 )
                 .await?;
         }

@@ -445,8 +445,9 @@ pub use nvidia::{
 };
 pub use pasta::{ensure_pasta, get_pasta_for_config};
 pub use rootfs::{
-    embedded_profile_firecracker_commit, ensure_fc_agent_initrd, ensure_rootfs,
-    firecracker_args_enable_nv2, get_kernel_profile, resolve_rootfs_type, KernelProfile,
+    configured_profile_firecracker_commit, embedded_profile_firecracker_commit,
+    ensure_fc_agent_initrd, ensure_rootfs, firecracker_args_enable_nv2, get_kernel_profile,
+    resolve_rootfs_type, KernelProfile,
 };
 pub use storage::ensure_storage;
 

@@ -9111,11 +9111,7 @@ async fn test_routed_clone_ipv6_ingress_is_clear_at_the_ack() -> Result<()> {
     );
     let rules = common::exec_in_vm(
         clone_pid,
-        &[
-            "sh",
-            "-c",
-            "/usr/sbin/iptables -w -S; /usr/sbin/ip6tables -w -S",
-        ],
+        &["/usr/sbin/iptables -w -S; /usr/sbin/ip6tables -w -S"],
     )
     .await?;
     anyhow::ensure!(

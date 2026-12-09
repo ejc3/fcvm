@@ -385,3 +385,47 @@ fn paths_prints_the_directories_the_path_functions_resolve() {
         );
     }
 }
+
+/// The exec helpers join their command and run it through the guest's `sh -c`, so a command
+/// that is itself `sh -c SCRIPT` would give the inner shell only SCRIPT's first word: a
+/// `dd` with no operands that copies nothing and exits 0. The helpers refuse that form.
+#[test]
+fn the_exec_helpers_refuse_a_command_that_is_itself_a_shell_dash_c() {
+    for shell in ["sh", "/bin/sh", "bash", "/usr/bin/bash", "ash", "/bin/dash"] {
+        for refused in [
+            format!("{shell} -c dd if=/dev/zero of=f"),
+            format!("{shell} -c dd >/dev/null of=/tmp/example-output bs=1 count=1"),
+            format!("{shell} -c dd >& /tmp/out of=f"),
+            format!("{shell} -c true; echo done"),
+        ] {
+            let r = common::exec_script(&[refused.as_str()]);
+            assert!(r.is_err(), "{refused} was accepted: {r:?}");
+        }
+        let split = common::exec_script(&[shell, "-c", "dd if=/dev/zero of=f"]);
+        assert!(split.is_err(), "{shell} -c split was accepted: {split:?}");
+        for ok in [
+            format!("{shell} -c 'dd if=/dev/zero of=f'"),
+            format!("{shell} -c 'sleep 600' >/dev/null 2>&1 &"),
+            format!("{shell} -c 'true' 2>&1; echo status=$?"),
+            format!("{shell} -c 'true'; echo status=$?"),
+            format!("{shell} -c 'x'|grep y"),
+            format!("{shell} -c 'echo \"$1\"' sh arg"),
+            format!("{shell} -c \"echo hi\" > \"/tmp/my file\""),
+            format!("{shell} -c true"),
+        ] {
+            assert_eq!(common::exec_script(&[ok.as_str()]).unwrap(), ok);
+        }
+    }
+    assert_eq!(
+        common::exec_script(&["dd if=/dev/zero of=f 2>&1 && echo done"]).unwrap(),
+        "dd if=/dev/zero of=f 2>&1 && echo done"
+    );
+    assert_eq!(
+        common::exec_script(&["head -c 1 /tmp/f"]).unwrap(),
+        "head -c 1 /tmp/f"
+    );
+    assert_eq!(
+        common::exec_script(&["ping", "-6", "-c", "1", "fd00::2"]).unwrap(),
+        "ping -6 -c 1 fd00::2"
+    );
+}

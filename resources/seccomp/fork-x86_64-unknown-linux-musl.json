@@ -272,6 +272,10 @@
                 ]
             },
             {
+                "syscall": "fstatfs",
+                "comment": "The type of a drive's backing file's filesystem when it is opened: a file on FUSE or NFS keeps the host's readahead"
+            },
+            {
                 "syscall": "fadvise64",
                 "comment": "POSIX_FADV_RANDOM on a drive's backing file when it is opened, so the host reads only what the guest asked for",
                 "args": [
@@ -1794,6 +1798,19 @@
             },
             {
                 "syscall": "ioctl",
+                "comment": "Saving a vCPU's nested virtualization state in a snapshot, on the vCPU thread",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 3229658814,
+                        "comment": "KVM_GET_NESTED_STATE"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
                 "args": [
                     {
                         "index": 1,
@@ -2056,6 +2073,23 @@
             {
                 "syscall": "stat",
                 "comment": "Used to canonicalize VMDK descriptor paths during drive patch"
+            },
+            {
+                "syscall": "fstatfs",
+                "comment": "The type of a drive's backing file's filesystem when it is opened: a file on FUSE or NFS keeps the host's readahead"
+            },
+            {
+                "syscall": "fadvise64",
+                "comment": "POSIX_FADV_RANDOM on a drive's backing file when it is opened, so the host reads only what the guest asked for",
+                "args": [
+                    {
+                        "index": 3,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1,
+                        "comment": "advice, the fourth argument of fadvise64(fd, offset, len, advice) on x86_64: POSIX_FADV_RANDOM"
+                    }
+                ]
             },
             {
                 "syscall": "openat",

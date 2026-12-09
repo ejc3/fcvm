@@ -697,10 +697,9 @@ fn restore_vmm_accepts_prefilled(
         // Loud: the restore still works, seconds slower for a GPU guest, and nothing else
         // says why.
         let profile = kernel_profile.unwrap_or("default");
-        let configured = crate::setup::get_kernel_profile(profile)
+        let configured = crate::setup::configured_profile_firecracker_commit(profile)
             .ok()
-            .flatten()
-            .and_then(|p| p.firecracker_commit);
+            .flatten();
         let built = crate::setup::embedded_profile_firecracker_commit(profile);
         let (backend, transport) = fallback_transport(fallback);
         warn!(

@@ -335,6 +335,23 @@
                 "syscall": "stat"
             },
             {
+                "comment": "The type of a drive's backing file's filesystem when it is opened: a file on FUSE or NFS keeps the host's readahead",
+                "syscall": "fstatfs"
+            },
+            {
+                "args": [
+                    {
+                        "comment": "advice, the fourth argument of fadvise64(fd, offset, len, advice) on x86_64: POSIX_FADV_RANDOM",
+                        "index": 3,
+                        "op": "eq",
+                        "type": "dword",
+                        "val": 1
+                    }
+                ],
+                "comment": "POSIX_FADV_RANDOM on a drive's backing file when it is opened, so the host reads only what the guest asked for",
+                "syscall": "fadvise64"
+            },
+            {
                 "comment": "Used to open VMDK descriptor directories and extents during drive patch",
                 "syscall": "openat"
             },
@@ -811,6 +828,19 @@
                     }
                 ],
                 "comment": "Needed to relocate notify ioeventfds when the guest reprograms a BAR",
+                "syscall": "ioctl"
+            },
+            {
+                "args": [
+                    {
+                        "comment": "KVM_GET_NESTED_STATE",
+                        "index": 1,
+                        "op": "eq",
+                        "type": "dword",
+                        "val": 3229658814
+                    }
+                ],
+                "comment": "Saving a vCPU's nested virtualization state in a snapshot, on the vCPU thread",
                 "syscall": "ioctl"
             },
             {
@@ -1326,6 +1356,10 @@
                 ],
                 "comment": "Returns guest memory to the default NUMA policy when its window out of NUMA balancing ends (vstate::memory::defer_numa_balancing)",
                 "syscall": "mbind"
+            },
+            {
+                "comment": "The type of a drive's backing file's filesystem when it is opened: a file on FUSE or NFS keeps the host's readahead",
+                "syscall": "fstatfs"
             },
             {
                 "args": [
@@ -1972,10 +2006,6 @@
             {
                 "comment": "glibc's epoll_wait on x86_64 (musl uses epoll_pwait, which the fork's filter lists)",
                 "syscall": "epoll_wait"
-            },
-            {
-                "comment": "vstate::memory::BackingFileSystem::of: the filesystem of a guest memory backing file (hugetlbfs, shmem or another), read on a File-backed restore; the fork's musl filter does not list it",
-                "syscall": "fstatfs"
             }
         ],
         "filter_action": "allow"
