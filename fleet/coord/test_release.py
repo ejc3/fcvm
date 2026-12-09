@@ -976,6 +976,20 @@ class ViewerPathTests(unittest.TestCase):
         self.assertTrue(smoke.settled({**state, "tiles": state["tiles"][:1]}, ("wall", "windows", "minecraft")))
         self.assertFalse(smoke.settled(state, ("potato",)))
 
+    def test_a_stopped_tile_line_says_its_phase_and_failure_kind_but_no_message(self):
+        state = {"tiles": [{"id": "fcvm:2", "half": "fcvm", "phase": "failed",
+                            "error": "host gpu-host-7 at 10.1.2.3 refused",
+                            "failure": {"kind": "start_failed", "message": "on gpu-host-7", "retry_at": 5}}]}
+        _, failed = smoke.sweep_jobs(state, ("wall",), "v4", None, "v-1", [])
+        line = failed[0].line()
+        self.assertEqual(line["seen"], {"phase": "failed", "failure": "start_failed", "error": True})
+        text = json.dumps(line)
+        for secret in ("gpu-host-7", "10.1.2.3"):
+            self.assertNotIn(secret, text)
+        # A word that is not a fixed word is dropped, not printed.
+        odd = smoke.tile_not_running({"phase": "Failed on host-1", "failure": {"kind": None}})
+        self.assertEqual(odd, {"phase": None, "failure": None, "error": False})
+
     def test_the_viewer_must_have_its_family_and_with_single_family_only_it(self):
         with patch.object(smoke, "reaches", lambda f: f == "v4"):
             smoke.prove_viewer("v4", single=True)
