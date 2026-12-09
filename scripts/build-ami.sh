@@ -425,6 +425,20 @@ else
   echo "WARNING: No NVMe found, using EBS for builds"
 fi
 
+# Apply the security pocket (unattended-upgrade's default origins) before anything is
+# built on the base image. No reboot: the image boots the host kernel installed below, and
+# the upgraded userspace takes effect at its first boot. The apt timers are stopped, and the
+# run is retried for 5 minutes because a run the boot already started, or Ubuntu Pro's
+# esm-cache, can still hold a lock (unattended-upgrade exits at once when it finds one).
+systemctl stop apt-daily.timer apt-daily-upgrade.timer
+apt_get install -y unattended-upgrades
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+  unattended-upgrade -v && break
+  [ "$attempt" = 10 ] && tag_failed "${LINENO}" "unattended-upgrade"
+  echo "unattended-upgrade failed (attempt $attempt of 10)"
+  sleep 30
+done
+
 # Install deps (xz-utils needed for kernel kheaders tarball)
 apt_get install -y build-essential bc bison flex libssl-dev \
   libelf-dev libncurses-dev libdw-dev debhelper-compat rsync kmod cpio curl jq wget git \
