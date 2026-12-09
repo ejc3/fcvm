@@ -691,6 +691,10 @@ pub async fn run() -> Result<()> {
         container::regenerate_identity();
     }
 
+    // Test-only hold before the launch, where a restored clone of a snapshot taken before
+    // the launch has no launch record yet (#2305).
+    failpoint::hit_async("launch.pre_container_start").await;
+
     // Nothing of the workload starts in the middle of a snapshot boundary.
     crate::snapshot_network::hold_the_container_start_through_a_boundary().await;
 

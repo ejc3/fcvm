@@ -47,7 +47,18 @@ async fn kill_agent(vm: u32) -> Result<()> {
 /// Wait for `log` to hold `marker` `times` times. A VM that is gone logs nothing more: fail
 /// two seconds after it went, with what it logged last.
 async fn wait_for_vm_log(log: &std::path::Path, vm: u32, marker: &str, times: usize) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(120);
+    wait_for_vm_log_within(log, vm, marker, times, Duration::from_secs(120)).await
+}
+
+/// [`wait_for_vm_log`], failing after `limit`.
+async fn wait_for_vm_log_within(
+    log: &std::path::Path,
+    vm: u32,
+    marker: &str,
+    times: usize,
+    limit: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + limit;
     let mut gone_since: Option<Instant> = None;
     loop {
         let logged = std::fs::read_to_string(log).unwrap_or_default();
@@ -555,6 +566,178 @@ async fn an_agent_killed_after_its_containers_exit_leaves_the_exit_code() -> Res
                 && logged.contains("the container taken over had already exited with code 0"),
             "the VM ended {status} after its container stopped with 0 and its agent was killed \
              before the power-off"
+        );
+        Ok(())
+    }
+    .await;
+    common::kill_process(vm).await;
+    let _ = child.wait().await;
+    checked
+}
+
+/// An address outside the guest's local ranges (127.0.0.0/8, 10.0.2.0/24), so the guest's
+/// REDIRECT rule sends a connection to it through the egress proxy. The test adds it to the
+/// host's loopback, where the proxy's host relay connects to it. RFC 5737 TEST-NET-2, used
+/// by no other test.
+const PROXIED_ADDRESS: &str = "198.51.100.23";
+
+/// Removes [`PROXIED_ADDRESS`] from the host's loopback when the test ends.
+struct ProxiedAddress;
+
+impl ProxiedAddress {
+    fn add() -> Result<Self> {
+        let _ = std::process::Command::new("ip")
+            .args(["addr", "del", &format!("{PROXIED_ADDRESS}/32"), "dev", "lo"])
+            .output();
+        let added = std::process::Command::new("ip")
+            .args(["addr", "add", &format!("{PROXIED_ADDRESS}/32"), "dev", "lo"])
+            .output()
+            .context("running ip addr add")?;
+        anyhow::ensure!(
+            added.status.success(),
+            "adding {PROXIED_ADDRESS} to the host's loopback: {}",
+            String::from_utf8_lossy(&added.stderr)
+        );
+        Ok(Self)
+    }
+}
+
+impl Drop for ProxiedAddress {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("ip")
+            .args(["addr", "del", &format!("{PROXIED_ADDRESS}/32"), "dev", "lo"])
+            .output();
+    }
+}
+
+/// A connection the guest opens while no agent runs, after one died and before systemd's
+/// next one starts, goes out through the next agent's egress proxy (#2305, case 3). The
+/// REDIRECT rules stay in the kernel across the restart, and the proxy's listener used to
+/// go with the dead agent, so the kernel reset that connection.
+#[tokio::test]
+async fn a_connection_made_while_no_agent_runs_goes_out_through_the_next_one() -> Result<()> {
+    const PROBE: &str = "/run/agent-restart-egress-probe";
+    let _address = ProxiedAddress::add()?;
+    let server = common::LocalTestServer::start_on_available_port(PROXIED_ADDRESS)
+        .await
+        .context("starting the host's test server")?;
+    let url = format!("http://{PROXIED_ADDRESS}:{}/", server.port);
+    // Double quotes: the probe below runs it inside a single-quoted `sh -c`.
+    let curl = format!("curl -s --noproxy \"*\" --max-time 30 {url}");
+    let (mut child, vm, log) = spawn_nginx_vm("agent-death-egress", &[]).await?;
+    let checked: Result<()> = async {
+        common::poll_health_by_pid(vm, 180).await?;
+        // The path works with an agent running, so a failure below is the gap's.
+        let before = common::exec_in_vm(vm, &[&guest(&curl)])
+            .await
+            .context("connecting out through the egress proxy before the agent dies")?;
+        anyhow::ensure!(
+            before.contains("TEST_SUCCESS"),
+            "the egress proxy did not carry a connection before the agent died: {before}"
+        );
+
+        // In a session of its own, so the next agent's end of the dead one's exec commands
+        // does not reach it: kill the agent, wait until it is gone, read that systemd has no
+        // agent running (its main PID is 0 until the restart a second later), connect.
+        let killed = agent_pid(vm).await?;
+        let probe = guest(&format!(
+            "nohup setsid sh -c 'export PATH=/usr/sbin:/usr/bin:/sbin:/bin; \
+             p=$(systemctl show -p MainPID --value fc-agent); sleep 1; kill -KILL $p; \
+             while [ -d /proc/$p ]; do :; done; \
+             n=$(systemctl show -p MainPID --value fc-agent); \
+             {curl} > {PROBE}.tmp 2>&1; echo \" rc=$? agent_at_connect=$n\" >> {PROBE}.tmp; \
+             mv {PROBE}.tmp {PROBE}' >/dev/null 2>&1 &"
+        ));
+        common::exec_in_vm(vm, &[&probe])
+            .await
+            .context("starting the probe in the guest")?;
+        wait_for_new_agent(vm, &killed).await?;
+        wait_for_vm_log(&log, vm, TAKE_OVER, 1)
+            .await
+            .context("no agent took the container over after the agent was killed")?;
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let result = loop {
+            if let Ok(result) = common::exec_in_vm(vm, &[&format!("cat {PROBE}")]).await {
+                break result;
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "the probe wrote no result within 60 s of the new agent"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        // The probe connected while no agent ran, or it tested nothing.
+        anyhow::ensure!(
+            result.contains("agent_at_connect=0"),
+            "the probe connected while an agent ran, so it did not test the gap: {result}"
+        );
+        anyhow::ensure!(
+            result.contains("TEST_SUCCESS") && result.contains(" rc=0 "),
+            "a connection made while no agent ran did not go out: {result}"
+        );
+        Ok(())
+    }
+    .await;
+    common::kill_process(vm).await;
+    let _ = child.wait().await;
+    server.stop().await;
+    checked
+}
+
+/// A clone restored from a snapshot taken before the container's launch, whose agent dies
+/// after the restore and before the launch, ends at once (#2305, case 5). The next agent
+/// finds no launch record and used to repeat the boot: it put the source's IPv6 address
+/// from the boot command line back and waited for a boot plan, which a restored clone is
+/// not served, for as long as the VM ran.
+#[tokio::test]
+async fn a_restored_clones_agent_that_dies_before_the_launch_ends_the_vm() -> Result<()> {
+    const HELD: &str = "FAILPOINT launch.pre_container_start reached";
+    const WARM: &str = "warm start (snapshot restore detected)";
+    const REFUSED: &str = "a restored clone cannot repeat the boot";
+    // No FCVM_NO_SNAPSHOT: the run makes (or finds) the pre-start snapshot, keyed by the
+    // failpoint, and the VM that reaches the launch is a restore of it.
+    let (name, _, _, _) = common::unique_names("agent-death-prestart");
+    let (mut child, vm, log) = common::spawn_fcvm_with_env_and_log_path(
+        &[
+            "podman",
+            "run",
+            "--name",
+            &name,
+            "--network",
+            "rootless",
+            "--health-check",
+            "http://localhost:80",
+            common::TEST_IMAGE,
+        ],
+        &[(
+            "FCVM_GUEST_FAILPOINT",
+            "launch.pre_container_start:sleep:30000",
+        )],
+    )
+    .await
+    .context("spawning the VM")?;
+    let checked: Result<()> = async {
+        // A cache miss boots, snapshots and restores before the launch.
+        wait_for_vm_log_within(&log, vm, HELD, 1, Duration::from_secs(300))
+            .await
+            .context("the agent did not reach the container's launch")?;
+        let logged = std::fs::read_to_string(&log).unwrap_or_default();
+        anyhow::ensure!(
+            logged.contains(WARM),
+            "the VM that reached the launch was not restored from the pre-start snapshot, so \
+             the test tested nothing"
+        );
+        kill_agent(vm).await?;
+        let status = tokio::time::timeout(Duration::from_secs(90), child.wait())
+            .await
+            .context(
+                "the restored clone still runs 90 s after its agent died before the launch",
+            )??;
+        let logged = std::fs::read_to_string(&log).unwrap_or_default();
+        anyhow::ensure!(
+            !status.success() && logged.contains(REFUSED),
+            "the VM ended {status} without the next agent refusing to repeat the boot"
         );
         Ok(())
     }
