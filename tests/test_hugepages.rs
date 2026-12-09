@@ -589,11 +589,12 @@ async fn test_balloon_inflate_on_a_hugepage_minor_clone_copies_no_huge_pages() -
             "the guest's file changed across the inflate and deflate"
         );
         // Memory the guest takes back from the balloon and gives to a new file reads as the
-        // file's bytes, zeros here, whatever the huge pages held meanwhile.
+        // file's bytes, zeros here, whatever the huge pages held meanwhile. /dev/shm holds half
+        // the guest's memory, so the checked file goes first to make room for 192 MiB.
         let nonzero = common::exec_in_vm(
             clone_pid,
             &[
-                "dd if=/dev/zero of=/dev/shm/zeros bs=1M count=192 2>/dev/null && \
+                "rm /dev/shm/kept && dd if=/dev/zero of=/dev/shm/zeros bs=1M count=192 status=none && \
                  tr -d '\\000' < /dev/shm/zeros | wc -c",
             ],
         )
