@@ -370,9 +370,60 @@ impl Status {
 
 fn log_file(dir: &Path, name: &str) -> Result<(PathBuf, std::fs::File)> {
     let path = dir.join(name);
-    let file =
-        std::fs::File::create(&path).with_context(|| format!("creating {}", path.display()))?;
+    let file = log_options(true)
+        .open(&path)
+        .with_context(|| format!("creating {}", path.display()))?;
     Ok((path, file))
+}
+
+/// How a log is opened: every write lands at the end of the file, so a log cut down while its
+/// process runs ([`bound_log`]) is not followed by a hole of zeros where the process's
+/// offset used to be. `begin` empties the file first.
+fn log_options(begin: bool) -> std::fs::OpenOptions {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .create(true)
+        .write(true)
+        .truncate(begin)
+        .custom_flags(libc::O_APPEND);
+    options
+}
+
+/// What a log may hold while a process writes it, and what it is cut down to.
+const LOG_LIMIT: u64 = 64 * 1024 * 1024;
+const LOG_KEPT: u64 = 8 * 1024 * 1024;
+
+/// Cut a log that passed `limit` down to about its last `kept` bytes, from the start of a line
+/// (of a character, when the tail holds no line start). The process writing it (the log is
+/// opened by [`log_options`]) goes on at the new end. What it writes between the read of the
+/// tail and the cut is lost, and what it writes between the cut and the tail's write comes
+/// before the tail. Returns whether a cut was made.
+fn bound_log(path: &Path, limit: u64, kept: u64) -> std::io::Result<bool> {
+    use std::io::Write;
+    use std::os::unix::fs::FileExt;
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() || meta.len() <= limit {
+        return Ok(false);
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let len = file.metadata()?.len();
+    let kept = kept.min(len);
+    let mut tail = vec![0u8; kept as usize];
+    file.read_exact_at(&mut tail, len - kept)?;
+    // A line start, unless the line is the whole tail; then past the bytes of a split character.
+    let from = match tail.iter().position(|b| *b == b'\n') {
+        Some(n) if n + 1 < tail.len() => n + 1,
+        _ => tail.iter().take_while(|b| **b & 0xC0 == 0x80).count(),
+    };
+    let tail = &tail[from..];
+    file.set_len(0)?;
+    // Appended, so what the process wrote since the cut is not written over.
+    log_options(false).open(path)?.write_all(tail)?;
+    Ok(true)
 }
 
 /// Start `cmd` in the cgroup at `join`, its output in `log`. It is killed when its handle
@@ -390,7 +441,7 @@ fn spawn_in(join: &Join, mut cmd: std::process::Command, log: std::fs::File) -> 
 }
 
 fn tail(path: &Path) -> String {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let text = String::from_utf8_lossy(&std::fs::read(path).unwrap_or_default()).into_owned();
     let lines: Vec<&str> = text.lines().rev().take(6).collect();
     lines.into_iter().rev().collect::<Vec<_>>().join(" | ")
 }
@@ -406,7 +457,7 @@ async fn wait_for_line(
 ) -> Result<()> {
     let until = Instant::now() + deadline;
     loop {
-        if std::fs::read_to_string(log).is_ok_and(|t| t.contains(needle)) {
+        if std::fs::read(log).is_ok_and(|t| String::from_utf8_lossy(&t).contains(needle)) {
             return Ok(());
         }
         if let Some(status) = child.try_wait()? {
@@ -663,11 +714,7 @@ fn respawn_is_due(at: Option<Instant>, now: Instant) -> bool {
 fn worker_log(dir: &Path, name: &str, keep: Option<u64>) -> Result<std::fs::File> {
     let path = dir.join(name);
     let big = keep.is_none_or(|limit| std::fs::metadata(&path).is_ok_and(|m| m.len() > limit));
-    std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .append(!big)
-        .truncate(big)
+    log_options(big)
         .open(&path)
         .with_context(|| format!("opening {}", path.display()))
 }
@@ -677,6 +724,7 @@ struct Job {
     seq: u64,
     page: usize,
     level: u32,
+    epoch: u64,
     /// Whether the wall was told its answer (an fcvm worker says so before its teardown).
     answered: bool,
     /// When the wall was told (ms), which is what the job's record is stamped with.
@@ -815,6 +863,8 @@ struct Side {
     /// Renders whose answer is not in hand.
     in_flight: u32,
     level: u32,
+    /// The wall's search epoch for the side, read with the level.
+    epoch: u64,
     cursor: usize,
     seq: u64,
     /// Times a clone was not started because the 2 MiB pool had no room for it.
@@ -833,6 +883,8 @@ struct Module {
     sides: Vec<Side>,
     engines: Vec<Engine>,
     engine_spec: Option<EngineSpec>,
+    /// A pass over the logs ([`Module::bound_logs`]) is running.
+    bounding: std::sync::Arc<std::sync::atomic::AtomicBool>,
     recycle_bytes: u64,
     recycles: u64,
     recycle_ms: Vec<f64>,
@@ -966,6 +1018,7 @@ impl Module {
                 seq: s.seq,
                 page,
                 level: s.level,
+                epoch: s.epoch,
                 answered: false,
                 answered_at: None,
                 inject,
@@ -1020,6 +1073,7 @@ impl Module {
             at,
             ms,
             level: job.level,
+            epoch: job.epoch,
             error: (!ok).then(|| error.unwrap_or_else(|| "failed".to_string())),
         });
     }
@@ -1160,10 +1214,50 @@ impl Module {
         self.dispatch(KITE).await;
     }
 
+    /// Cut down the module's own logs (`logs/*.log`) that a running process has grown past
+    /// [`LOG_LIMIT`], on a blocking thread and one pass at a time. A directory of the logs is
+    /// read, not one that grows with the clones: their logs are in `clones/`.
+    fn bound_logs(&self) {
+        if self
+            .bounding
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        let dir = self.sides[0].spec.logs.clone();
+        let flag = self.bounding.clone();
+        tokio::task::spawn_blocking(move || {
+            // cleared on a panic too, or the logs would never be bounded again
+            struct Pass(std::sync::Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for Pass {
+                fn drop(&mut self) {
+                    self.0.store(false, std::sync::atomic::Ordering::Release);
+                }
+            }
+            let _pass = Pass(flag);
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.extension().is_none_or(|e| e != "log") {
+                    continue;
+                }
+                match bound_log(&path, LOG_LIMIT, LOG_KEPT) {
+                    Ok(true) => {
+                        tracing::warn!(target: "renders", log = %path.display(), "cut a log down to its last {LOG_KEPT} bytes")
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::warn!(target: "renders", log = %path.display(), "cannot bound a log: {e}")
+                    }
+                }
+            }
+        });
+    }
+
     /// Once a second: read each side's counters, let the wall decide the levels, and write
     /// a sample.
     async fn tick(&mut self) {
         let now = now_ms();
+        self.bound_logs();
         let mut pressure = [None; 2];
         let mut sample = json!({"at": now});
         for side in 0..2 {
@@ -1211,6 +1305,10 @@ impl Module {
         };
         for (side, level) in levels.iter().enumerate() {
             self.sides[side].level = (*level).min(self.sides[side].workers.len() as u32);
+        }
+        let epochs = self.wall.epochs();
+        for (side, epoch) in epochs.iter().enumerate() {
+            self.sides[side].epoch = *epoch;
         }
         let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
         let (pool, room) = hugepages(&meminfo);
@@ -2273,6 +2371,7 @@ async fn start(
             workers,
             in_flight: 0,
             level: 0,
+            epoch: 0,
             cursor: 0,
             seq: 0,
             pool_waits: 0,
@@ -2344,6 +2443,7 @@ async fn start(
         sides,
         engines,
         engine_spec,
+        bounding: Default::default(),
         recycle_bytes: args.recycle_mib * 1024 * 1024,
         recycles: 0,
         recycle_ms: Vec::new(),
@@ -2769,6 +2869,7 @@ mod tests {
                 at,
                 ms: 300.0,
                 level: 1,
+                epoch: 0,
                 error: None,
             });
         }
@@ -2875,6 +2976,7 @@ mod tests {
             seq: 1,
             page: 0,
             level: 1,
+            epoch: 0,
             answered: false,
             answered_at: None,
             inject: None,
@@ -3243,6 +3345,41 @@ mod tests {
         let mut f = worker_log(dir.path(), "worker-fcvm-0.log", None).unwrap();
         f.write_all(b"fresh\n").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "fresh\n");
+    }
+
+    #[test]
+    fn a_log_a_process_keeps_writing_is_cut_down_and_its_writes_follow_the_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut log) = log_file(dir.path(), "engine-0.log").unwrap();
+        log.write_all(&[b'a'; 4096]).unwrap();
+        log.write_all(b"\nthe last line\n").unwrap();
+        assert!(!bound_log(&path, 1 << 20, 1024).unwrap(), "under its limit");
+        assert!(bound_log(&path, 1024, 100).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"the last line\n");
+        log.write_all(b"after the cut\n").unwrap();
+        let text = std::fs::read(&path).unwrap();
+        assert!(!text.contains(&0), "a hole where the writer's offset was");
+        assert_eq!(text, b"the last line\nafter the cut\n");
+    }
+
+    #[test]
+    fn a_cut_log_still_reads_as_text_when_the_cut_falls_inside_a_character() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut log) = log_file(dir.path(), "worker.log").unwrap();
+        log.write_all("é".repeat(600).as_bytes()).unwrap();
+        log.write_all("\nthe end\n".as_bytes()).unwrap();
+        // 1200 bytes of two-byte characters: a cut at an odd offset is inside one
+        assert!(bound_log(&path, 100, 52).unwrap());
+        assert!(std::fs::read_to_string(&path).is_ok(), "not UTF-8");
+        assert_eq!(tail(&path), "the end");
+        // a tail with no line start in it begins past a split character, and a reader that
+        // meets a log that is not UTF-8 still sees its lines
+        let (path, mut log) = log_file(dir.path(), "worker-2.log").unwrap();
+        log.write_all("é".repeat(600).as_bytes()).unwrap();
+        assert!(bound_log(&path, 100, 51).unwrap());
+        assert!(std::fs::read_to_string(&path).is_ok(), "not UTF-8");
+        std::fs::write(&path, b"a\xffb\nlast\n").unwrap();
+        assert_eq!(tail(&path), "a\u{fffd}b | last");
     }
 
     #[test]

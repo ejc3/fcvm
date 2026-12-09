@@ -77,6 +77,10 @@ pub struct Render {
     /// started. A side kept below its level by something else (an engine being started
     /// again) still tags its renders with the level.
     pub level: u32,
+    /// The side's dwell epoch ([`LimitSearch::epoch`]) when this one started. A render that
+    /// ends in a later dwell says nothing about that dwell, even at the same level (a 5, 6,
+    /// 5 probe), so it counts toward the rate only.
+    pub epoch: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +104,8 @@ pub struct LimitSearch {
     params: SearchParams,
     pages: usize,
     level: u32,
+    /// Moves every time a dwell begins and never goes back, a restart included.
+    epoch: u64,
     phase: Phase,
     baseline: Vec<Option<f64>>,
     /// Render times of the renders that started at the current level, by page.
@@ -154,6 +160,7 @@ impl LimitSearch {
             params,
             pages,
             level: 1,
+            epoch: 0,
             phase: Phase::Baseline,
             baseline: vec![None; pages],
             at_level: vec![Vec::new(); pages],
@@ -191,7 +198,13 @@ impl LimitSearch {
             }
             self.failed_at_level = 0;
             self.completed = 0;
+            self.epoch += 1;
         }
+    }
+
+    /// The dwell the side is in; a render is tagged with it when it starts.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     /// Renders in flight the side should run now.
@@ -220,8 +233,8 @@ impl LimitSearch {
     }
 
     /// A render completed. It counts toward the rate of the level the side runs now. Its
-    /// time and its failure say something about the level it started at only, so one that
-    /// started at another level is not kept beyond that.
+    /// time and its failure say something about the dwell it started in only, so one that
+    /// started at another level or in an earlier dwell is not kept beyond that.
     pub fn render(&mut self, r: Render) {
         if r.page >= self.pages {
             return;
@@ -229,7 +242,7 @@ impl LimitSearch {
         if r.ok {
             self.completed += 1;
         }
-        if r.level != self.level {
+        if r.level != self.level || r.epoch != self.epoch {
             return;
         }
         if !r.ok {
@@ -240,6 +253,7 @@ impl LimitSearch {
     }
 
     fn begin(&mut self, now_ms: u64, pressure_usec: Option<u64>) {
+        self.epoch += 1;
         for v in &mut self.at_level {
             v.clear();
         }
@@ -420,9 +434,10 @@ impl LimitSearch {
     /// The work changed (an overlay, a transform, a new snapshot or engine build): what was
     /// measured no longer describes it. From one in flight, with nothing known.
     pub fn restart(&mut self) {
-        let off = self.off;
+        let (off, epoch) = (self.off, self.epoch);
         *self = LimitSearch::new(self.params.clone(), self.pages);
         self.off = off;
+        self.epoch = epoch + 1;
     }
 
     /// The search as the page shows it.
@@ -535,6 +550,7 @@ mod tests {
                             ms: 100.0,
                             ok: true,
                             level,
+                            epoch: pair.sides[side].epoch(),
                         });
                     }
                 }
@@ -567,6 +583,7 @@ mod tests {
                     ms,
                     ok: true,
                     level,
+                    epoch: s.epoch(),
                 });
             }
         }
@@ -595,6 +612,40 @@ mod tests {
         panic!("no back-off in 200 steps");
     }
 
+    /// A render counts for the dwell it started in. One started at level 5 in the first
+    /// dwell at 5 and ending after a 5, 6, 5 probe is the earlier dwell's: its failure is not
+    /// the new dwell's, and does not back the side off again.
+    #[test]
+    fn a_render_that_started_in_an_earlier_dwell_at_the_same_level_is_not_this_dwells() {
+        let mut s = LimitSearch::new(params(), 2);
+        let (mut now, mut psi) = (0u64, 0u64);
+        s.step(now, Some(psi));
+        let mut old = None;
+        while s.view().backed_off.is_none() {
+            let level = s.in_flight();
+            if level == 5 {
+                old = Some((level, s.epoch()));
+            }
+            feed(&mut s, 2, 3, if level <= 5 { 100.0 } else { 1000.0 });
+            now += 1000;
+            s.step(now, Some(psi));
+            assert!(now < 200_000, "no back-off");
+        }
+        assert_eq!(s.in_flight(), 5, "back at 5 after the probe of 6");
+        let (level, epoch) = old.unwrap();
+        assert_ne!(epoch, s.epoch());
+        s.render(Render {
+            page: 0,
+            ms: 5.0,
+            ok: false,
+            level,
+            epoch,
+        });
+        psi += 1;
+        assert_eq!(s.step(now + 1, Some(psi)), 5);
+        assert_eq!(s.view().backed_off.unwrap().cause, SpikeCause::RenderTime);
+    }
+
     /// A level's rate is every render the side completed while it ran the level. Renders
     /// that were in flight when the level began complete in its first second or so; left
     /// out, a short dwell reads low by the mean render time over the dwell (on a host, a
@@ -615,6 +666,7 @@ mod tests {
                 ms: 1000.0,
                 ok: true,
                 level: 1,
+                epoch: s.epoch(),
             });
         }
         assert_eq!(s.step(7_000, Some(0)), 2, "no render of this level yet");
@@ -673,6 +725,7 @@ mod tests {
                 ms: 100.0,
                 ok: true,
                 level: 1,
+                epoch: s.epoch(),
             });
         }
         for _ in 0..2 {
@@ -681,6 +734,7 @@ mod tests {
                 ms: 900.0,
                 ok: true,
                 level: 1,
+                epoch: s.epoch(),
             });
         }
         assert_eq!(s.step(1000, Some(0)), 1);
@@ -690,6 +744,7 @@ mod tests {
             ms: 900.0,
             ok: true,
             level: 1,
+            epoch: s.epoch(),
         });
         assert_eq!(s.step(2000, Some(0)), 2);
         assert_eq!(s.view().phase, SearchPhase::Adding);
@@ -753,6 +808,7 @@ mod tests {
                         ms: *ms,
                         ok: true,
                         level,
+                        epoch: s.epoch(),
                     });
                 }
             }
@@ -777,6 +833,7 @@ mod tests {
             ms: 5.0,
             ok: false,
             level: 8,
+            epoch: s.epoch(),
         });
         psi += 1;
         assert_eq!(s.step(now + 1, Some(psi)), 4);
@@ -790,6 +847,7 @@ mod tests {
             ms: 1.0,
             ok: false,
             level: 1,
+            epoch: one.epoch(),
         });
         assert_eq!(one.step(1000, None), 1);
     }

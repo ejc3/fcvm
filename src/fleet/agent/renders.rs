@@ -582,6 +582,7 @@ mod tests {
                 at: 2_000,
                 ms: 300.0,
                 level: 1,
+                epoch: 0,
                 error: None,
             });
         }
