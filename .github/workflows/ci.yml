@@ -480,6 +480,8 @@ jobs:
         run: python3 -B fleet/ami/test_ip_options.py
       - name: EC2 tile nginx site tests
         run: python3 -B fleet/ami/test_tile_nginx.py
+      - name: Fleet host log shipper tests
+        run: python3 -B fleet/ami/test_log_ship.py
       - name: Bounded image factory and request-priority tests
         run: |
           python3 -B fleet/ami/test_pipeline.py
