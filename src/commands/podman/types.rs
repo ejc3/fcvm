@@ -1220,6 +1220,31 @@ mod tests {
             mount_overlay_image.contains("let mount_path = IMAGE_STORE_PATH;"),
             "fc-agent does not mount the image store at IMAGE_STORE_PATH"
         );
+        // The three `create_dir_all(dir)` below make /run/fcvm, each for a file of its
+        // own. Each is held inside its function, so moving one elsewhere (to a mount
+        // point) fails here even though the count below stays the same.
+        const MAKES_RUN_FCVM: &str =
+            "std::fs::create_dir_all(dir).with_context(|| format!(\"creating {dir:?}\"))?;";
+        for function in [
+            "pub fn record_exit_code(",
+            "pub fn mark_taken_over(",
+            "    pub fn store(&self, path: &Path) -> Result<()> {",
+        ] {
+            let body = &container[container
+                .find(function)
+                .unwrap_or_else(|| panic!("{function} is not in container.rs"))..];
+            let end = if function.starts_with("    ") {
+                "\n    }\n"
+            } else {
+                "\n}\n"
+            };
+            let body = &body[..body.find(end).unwrap()];
+            assert_eq!(
+                body.matches(MAKES_RUN_FCVM).count(),
+                1,
+                "{function} no longer makes the directory of the file it writes"
+            );
+        }
         assert_eq!(
             fatal_creations("container.rs"),
             [
