@@ -2104,9 +2104,9 @@ mod tests {
     /// Whether something holds `path` in use: a release pass's exclusive lock is refused.
     fn marked(path: &Path) -> bool {
         let pass = std::fs::File::open(path).expect("open as a release pass does");
-        match fs2::FileExt::try_lock_exclusive(&pass) {
+        match pass.try_lock().map_err(std::io::Error::from) {
             Ok(()) => {
-                fs2::FileExt::unlock(&pass).expect("unlock");
+                pass.unlock().expect("unlock");
                 false
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => true,

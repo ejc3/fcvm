@@ -2265,10 +2265,10 @@ mod tests {
             .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
-            match fs2::FileExt::try_lock_exclusive(&generation_probe) {
+            match generation_probe.try_lock().map_err(std::io::Error::from) {
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
                 Ok(()) => {
-                    fs2::FileExt::unlock(&generation_probe).unwrap();
+                    generation_probe.unlock().unwrap();
                     assert!(
                         std::time::Instant::now() < deadline,
                         "merge never acquired its shared snapshot-generation lease"
@@ -2285,9 +2285,11 @@ mod tests {
             outcome.persisted,
             "the parked merge must publish after release"
         );
-        fs2::FileExt::try_lock_exclusive(&generation_probe)
+        generation_probe
+            .try_lock()
+            .map_err(std::io::Error::from)
             .expect("creator's exclusive lease must become available after publication");
-        fs2::FileExt::unlock(&generation_probe).unwrap();
+        generation_probe.unlock().unwrap();
     }
 
     /// Direct callers can still wait synchronously on another process's `flock`, while clone
@@ -2326,10 +2328,10 @@ mod tests {
             .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
-            match fs2::FileExt::try_lock_exclusive(&generation_probe) {
+            match generation_probe.try_lock().map_err(std::io::Error::from) {
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
                 Ok(()) => {
-                    fs2::FileExt::unlock(&generation_probe).unwrap();
+                    generation_probe.unlock().unwrap();
                     assert!(
                         std::time::Instant::now() < deadline,
                         "merge never reached the sidecar-lock boundary"
@@ -2380,9 +2382,11 @@ mod tests {
             .truncate(false)
             .open(&store.generation_lock_path)
             .unwrap();
-        fs2::FileExt::try_lock_exclusive(&generation_probe)
+        generation_probe
+            .try_lock()
+            .map_err(std::io::Error::from)
             .expect("skipping a busy sidecar must release the snapshot-generation lease");
-        fs2::FileExt::unlock(&generation_probe).unwrap();
+        generation_probe.unlock().unwrap();
         assert_eq!(
             store.to_prefetch().len(),
             2,

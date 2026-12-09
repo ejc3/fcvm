@@ -1,7 +1,6 @@
 // Common test utilities for fcvm integration tests
 #![allow(dead_code)]
 
-use fs2::FileExt;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -288,7 +287,7 @@ fn ensure_config_exists() {
 
         // Acquire exclusive lock (blocks until available)
         lock_file
-            .lock_exclusive()
+            .lock()
             .expect("failed to acquire config generation lock");
 
         // Check if config already exists and is valid
@@ -2113,7 +2112,7 @@ pub async fn ensure_nested_container(image_name: &str, containerfile: &str) -> a
         .truncate(false)
         .open(lock_path)
         .context("creating build lock file")?;
-    lock_file.lock_exclusive().context("acquiring build lock")?;
+    lock_file.lock().context("acquiring build lock")?;
 
     // Copy binaries to build context (needed for nested-test base)
     if image_name == "localhost/nested-test" {

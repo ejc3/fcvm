@@ -1158,7 +1158,6 @@ mod tests {
     /// is not clean, so a scrub that dies or cannot record leaves it refused.
     #[test]
     fn the_scrub_marks_the_gpu_and_holds_its_lock_until_the_outcome_is_recorded() {
-        use fs2::FileExt as _;
         let fake = Fake::new();
         let state = fake.root.path().join("gpu-state");
         let sbdf = "0000:18:00.0";
@@ -1176,7 +1175,7 @@ mod tests {
                     .truncate(false)
                     .write(true)
                     .open(state.join(format!("{sbdf}.lock")))?;
-                let held = lock.try_lock_exclusive().is_err();
+                let held = lock.try_lock().is_err();
                 let marked = read_record(&state, sbdf)?.map(|r| r.quarantined);
                 *during.borrow_mut() = Some((held, marked));
                 std::fs::write(device.join("reset"), "1")?;

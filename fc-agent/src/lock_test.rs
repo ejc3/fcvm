@@ -1,5 +1,4 @@
 use anyhow::{Context, Result};
-use fs2::FileExt;
 use std::io::{Read, Seek, SeekFrom, Write};
 use tokio::time::{sleep, Duration};
 
@@ -65,8 +64,7 @@ fn increment_counter_with_lock(path: &str) -> Result<()> {
         .open(path)
         .context("opening counter file")?;
 
-    file.lock_exclusive()
-        .context("acquiring exclusive lock on counter")?;
+    file.lock().context("acquiring exclusive lock on counter")?;
 
     let mut content = String::new();
     file.read_to_string(&mut content)
@@ -89,7 +87,7 @@ fn append_with_lock(path: &str, clone_id: &str, iteration: usize) -> Result<()> 
         .open(path)
         .context("opening append file")?;
 
-    file.lock_exclusive()
+    file.lock()
         .context("acquiring exclusive lock on append file")?;
 
     let timestamp = std::time::SystemTime::now()

@@ -3125,7 +3125,7 @@ mod tests {
             .to_string();
         let lock_path = fake.image_cache().join(format!("{digest}.lock"));
         let build = File::create(&lock_path).unwrap();
-        fs2::FileExt::lock_exclusive(&build).unwrap();
+        build.lock().unwrap();
 
         let host = host_of(&fake);
         let import =

@@ -418,7 +418,6 @@ mod tests {
     /// it to the caller: while the caller holds it, a scrub cannot lock the GPU.
     #[test]
     fn the_check_returns_the_vms_lease_on_the_gpu() {
-        use fs2::FileExt as _;
         let root = fixture(Some("vfio-pci"), Some("7"));
         let lock_file = root.path().join("gpu-state/0000:01:00.0.lock");
         let scrub_lock = || {
@@ -426,7 +425,7 @@ mod tests {
                 .write(true)
                 .open(&lock_file)
                 .unwrap();
-            file.try_lock_exclusive().map(|()| file)
+            file.try_lock().map_err(std::io::Error::from).map(|()| file)
         };
         let checked = check(&root).unwrap();
         assert!(

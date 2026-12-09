@@ -1153,7 +1153,7 @@ fn undo_linked_memory_with(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return remove(),
         Err(error) => return Undo::Kept(format!("opening {}: {error}", lock_path.display())),
     };
-    if let Err(error) = fs2::FileExt::try_lock_exclusive(&lock) {
+    if let Err(error) = lock.try_lock().map_err(std::io::Error::from) {
         return Undo::Kept(format!("{} is held: {error}", lock_path.display()));
     }
     match read_link(link) {
@@ -1206,7 +1206,7 @@ async fn undo_snapshot_staging(path: &Path, lock: &Path) -> Undo {
         Ok(file) => file,
         Err(error) => return Undo::Kept(format!("cannot open {}: {error}", lock.display())),
     };
-    match fs2::FileExt::try_lock_exclusive(&held) {
+    match held.try_lock().map_err(std::io::Error::from) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
             return Undo::InUse(format!(
@@ -1625,7 +1625,7 @@ mod tests {
         );
         std::fs::remove_file(&link).unwrap();
         let held = std::fs::File::create(dir.path().join("snap.lock")).unwrap();
-        fs2::FileExt::lock_exclusive(&held).unwrap();
+        held.lock().unwrap();
         assert!(matches!(undo_linked_memory(&file, &link), Undo::Kept(_)));
         assert!(file.exists(), "removed while a create held the snapshot");
         drop(held);
@@ -1729,7 +1729,7 @@ mod tests {
         // A snapshot create: it holds the tag's lock and has staged the memory image.
         let (_, staging, lock) = snapshot_paths(root);
         let tag_lock = std::fs::File::create(&lock).unwrap();
-        fs2::FileExt::lock_exclusive(&tag_lock).unwrap();
+        tag_lock.lock().unwrap();
         let _staging = record_snapshot_staging_in(&dir, &staging, &lock).unwrap();
         std::fs::create_dir(&staging).unwrap();
         std::fs::write(staging.join("memory.bin"), b"partial memory").unwrap();

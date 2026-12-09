@@ -555,7 +555,7 @@ mod tests {
                         .write(true)
                         .open(&lock)
                     {
-                        if fs2::FileExt::try_lock_exclusive(&file).is_err() {
+                        if file.try_lock().is_err() {
                             self.asked_under_the_lock.set(true);
                         }
                     }

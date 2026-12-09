@@ -791,7 +791,6 @@ dependencies = [
  "dashmap",
  "exec-proto",
  "failpoint",
- "fs2",
  "fuse-pipe",
  "http-body-util",
  "hyper",
@@ -841,7 +840,6 @@ dependencies = [
  "failpoint",
  "fleet-core",
  "fleet-potato",
- "fs2",
  "fuse-pipe",
  "futures-util",
  "glob",
@@ -938,16 +936,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
-]
-
-[[package]]
-name = "fs2"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9564fc758e15025b46aa6643b1b77d047d1a56a1aea6e01002ac0c7026876213"
-dependencies = [
- "libc",
- "winapi",
 ]
 
 [[package]]

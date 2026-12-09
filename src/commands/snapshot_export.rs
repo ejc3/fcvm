@@ -1865,7 +1865,7 @@ pub(crate) mod tests {
     /// the exclusive lock a pass takes.
     fn in_use(path: &Path) -> bool {
         let file = File::open(path).unwrap();
-        match fs2::FileExt::try_lock_exclusive(&file) {
+        match file.try_lock().map_err(std::io::Error::from) {
             Ok(()) => false,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => true,
             Err(error) => panic!("locking {}: {error}", path.display()),

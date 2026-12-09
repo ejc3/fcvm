@@ -211,7 +211,7 @@ fn a_release_pass_holding_a_memory_file_is_not_a_mark() -> Result<()> {
     assert!(!marked_in_use(&path)?, "an unlocked file is not marked");
 
     let pass = std::fs::File::open(&path)?;
-    fs2::FileExt::lock_exclusive(&pass)?;
+    pass.lock()?;
     assert!(
         !marked_in_use(&path)?,
         "a release pass holding the file exclusively was read as a reader's mark"
@@ -219,7 +219,7 @@ fn a_release_pass_holding_a_memory_file_is_not_a_mark() -> Result<()> {
     drop(pass);
 
     let reader = std::fs::File::open(&path)?;
-    fs2::FileExt::lock_shared(&reader)?;
+    reader.lock_shared()?;
     assert!(marked_in_use(&path)?, "a reader's shared mark was not seen");
     drop(reader);
     assert!(!marked_in_use(&path)?, "a dropped mark was still seen");
@@ -264,7 +264,7 @@ fn a_mark_is_found_on_its_own_file_only() -> Result<()> {
              no longer exercises the collision"
         );
         let reader = std::fs::File::open(&b)?;
-        fs2::FileExt::lock_shared(&reader)?;
+        reader.lock_shared()?;
         anyhow::ensure!(
             !marked_in_use(&a)?,
             "a mark on the child snapshot's memory file read as a mark on the parent's"

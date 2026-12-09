@@ -194,7 +194,6 @@ struct FileManifestStore {
 }
 
 fn acquire_boundary_lock_at(path: &Path) -> Result<std::fs::File> {
-    use fs2::FileExt;
     use std::os::unix::fs::OpenOptionsExt;
 
     let parent = path
@@ -214,7 +213,7 @@ fn acquire_boundary_lock_at(path: &Path) -> Result<std::fs::File> {
         .mode(0o600)
         .open(path)
         .with_context(|| format!("opening snapshot network lock {}", path.display()))?;
-    FileExt::lock_exclusive(&file)
+    file.lock()
         .with_context(|| format!("locking snapshot network transaction {}", path.display()))?;
     Ok(file)
 }
@@ -235,7 +234,6 @@ enum BoundaryLock {
 }
 
 fn try_boundary_lock_at(path: &Path) -> BoundaryLock {
-    use fs2::FileExt;
     use std::os::unix::fs::OpenOptionsExt;
 
     let opened = path
@@ -253,9 +251,9 @@ fn try_boundary_lock_at(path: &Path) -> BoundaryLock {
     let Ok(file) = opened else {
         return BoundaryLock::Unknown;
     };
-    match FileExt::try_lock_exclusive(&file) {
+    match file.try_lock().map_err(std::io::Error::from) {
         Ok(()) => BoundaryLock::Free(file),
-        Err(error) if error.kind() == fs2::lock_contended_error().kind() => BoundaryLock::Held,
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => BoundaryLock::Held,
         Err(_) => BoundaryLock::Unknown,
     }
 }
