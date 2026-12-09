@@ -802,7 +802,16 @@ async fn kept_listener(
     if unused > 0 {
         eprintln!("[fc-agent] removing {name} from systemd's store: {unused} not used");
         if let Err(e) = store.forget(name, adopted.as_ref()).await {
-            eprintln!("[fc-agent] WARNING: {name} stays in systemd's store: {e:#}");
+            eprintln!("[fc-agent] WARNING: removing {name} from systemd's store failed: {e:#}");
+            // The removal may have been sent without the listener after it: store the
+            // listener on its own. systemd ignores a descriptor it already holds.
+            if let Some(listener) = &adopted {
+                if let Err(e) = store.keep(name, listener) {
+                    eprintln!(
+                        "[fc-agent] WARNING: {name} may not be kept for the next agent: {e:#}"
+                    );
+                }
+            }
         }
     }
     if let Some(listener) = adopted {
@@ -1134,6 +1143,8 @@ mod tests {
         passed: std::sync::Mutex<Vec<std::os::fd::OwnedFd>>,
         systemd_copies: std::sync::Mutex<Vec<std::os::fd::OwnedFd>>,
         calls: std::sync::Mutex<Vec<String>>,
+        /// The removal reaches systemd and the request then fails before the replacement.
+        removal_then_failure: bool,
     }
 
     impl RecordingStore {
@@ -1143,6 +1154,7 @@ mod tests {
                 passed: std::sync::Mutex::new(passed),
                 systemd_copies: std::sync::Mutex::new(copies),
                 calls: std::sync::Mutex::new(Vec::new()),
+                removal_then_failure: false,
             }
         }
         fn calls(&self) -> Vec<String> {
@@ -1162,6 +1174,13 @@ mod tests {
         ) -> anyhow::Result<()> {
             let mut copies = self.systemd_copies.lock().unwrap();
             copies.clear();
+            if self.removal_then_failure {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(format!("forget {name}, failed"));
+                anyhow::bail!("the replacement was not sent");
+            }
             match replacement {
                 Some(listener) => {
                     use std::os::fd::AsFd;
@@ -1513,6 +1532,30 @@ mod tests {
             receivers.push(rx);
         }
         (state, receivers)
+    }
+
+    /// A request that removed the name and failed before storing the adopted listener is
+    /// followed by a keep of the listener alone, so the store does not end up empty.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_adopted_listener_is_kept_when_its_replacement_request_fails() {
+        let good = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = good.local_addr().unwrap().port();
+        let stale: std::os::fd::OwnedFd =
+            std::net::TcpListener::bind("127.0.0.1:0").unwrap().into();
+        let mut store = RecordingStore::passing(vec![good.into(), stale]);
+        store.removal_then_failure = true;
+        let listener = super::kept_listener(&store, "egress-proxy-v4", "127.0.0.1", port, false)
+            .await
+            .unwrap();
+        assert_eq!(listener.local_addr().unwrap().port(), port);
+        assert_eq!(
+            store.calls(),
+            [
+                "take egress-proxy-v4",
+                "forget egress-proxy-v4, failed",
+                "keep egress-proxy-v4"
+            ]
+        );
     }
 
     /// systemd's removal waits up to `fdstore`'s bound for systemd to read it, so it runs on
