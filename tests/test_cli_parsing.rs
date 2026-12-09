@@ -391,7 +391,7 @@ fn paths_prints_the_directories_the_path_functions_resolve() {
 /// `dd` with no operands that copies nothing and exits 0. The helpers refuse that form.
 #[test]
 fn the_exec_helpers_refuse_a_command_that_is_itself_a_shell_dash_c() {
-    for shell in ["sh", "/bin/sh", "bash", "/usr/bin/bash"] {
+    for shell in ["sh", "/bin/sh", "bash", "/usr/bin/bash", "ash", "/bin/dash"] {
         for refused in [
             format!("{shell} -c dd if=/dev/zero of=f"),
             format!("{shell} -c dd >/dev/null of=/tmp/example-output bs=1 count=1"),
@@ -419,6 +419,10 @@ fn the_exec_helpers_refuse_a_command_that_is_itself_a_shell_dash_c() {
     assert_eq!(
         common::exec_script(&["dd if=/dev/zero of=f 2>&1 && echo done"]).unwrap(),
         "dd if=/dev/zero of=f 2>&1 && echo done"
+    );
+    assert_eq!(
+        common::exec_script(&["head -c 1 /tmp/f"]).unwrap(),
+        "head -c 1 /tmp/f"
     );
     assert_eq!(
         common::exec_script(&["ping", "-6", "-c", "1", "fd00::2"]).unwrap(),

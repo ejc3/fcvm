@@ -1701,9 +1701,9 @@ pub fn exec_script(cmd: &[&str]) -> anyhow::Result<String> {
     );
     anyhow::ensure!(
         !is_shell || inner.starts_with(['\'', '"']),
-        "the exec helpers already run the command through sh -c: pass the script as the \
-         command, or quote the inner script as one word, not {cmd:?} (the inner shell would \
-         run {inner:?} alone)"
+        "the exec helpers already run the command through sh -c, and after a leading shell -c \
+         an unquoted inner script must be the command's last word: quote it as one word, or \
+         pass the script as the command, not {cmd:?}"
     );
     Ok(script)
 }
