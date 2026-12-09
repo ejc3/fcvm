@@ -828,6 +828,13 @@ describe("the text under a tile stays inside the stage and off the other tiles",
     const text = "aaaaaaaaaa bbbbbbbbbbbb cccccccc ddddd e";
     expect(text.length).toBe(40);
     expect(wrappedLines(text, Math.ceil(text.length * 8.6))).toBe(1);
+    expect(wrappedLines(text, 343), "one px short of fitting is two lines").toBe(2);
+  });
+  it("wraps at spaces, counted by hand at 8.6 px a character", () => {
+    // 100 px is 11 characters: "waited 284" (10), then "ms for a" (8; with " CPU" it would be 12), then "CPU"
+    expect(wrappedLines("waited 284 ms for a CPU", 100)).toBe(3);
+    expect(wrappedLines("waited 284 ms for a CPU", 150)).toBe(2);
+    expect(wrappedLines("waited 284 ms for a CPU", 198)).toBe(1);
   });
   it("a tile with no text has no place", () => {
     const area = { x: 0, y: 0, w: 328, h: 328 };
