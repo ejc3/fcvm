@@ -82,6 +82,15 @@ export function ringGeometry(area: Box, n: number): RingGeometry {
   return { centre, radius, tile, places };
 }
 
+export interface LabelPlace {
+  /** The text box, CSS px; the text wraps inside the width, and the height is the lines it is estimated to need. */
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  align: "left" | "center" | "right";
+}
+
 export type TilePhase = "awake" | "sleeping" | "asleep" | "waking" | "failed" | "absent";
 
 export interface RingTile {
@@ -99,6 +108,8 @@ export interface RingTile {
   holder: boolean;
   /** On a drop, the catcher that was not ready: "84 ms late", "waited 131 ms for a CPU", "still saving", "proof failed". */
   late: string | null;
+  /** Where the text under the tile (`late`, else `line`) is drawn: its box. Null when the tile has none. */
+  label: LabelPlace | null;
   /** What hovering, focusing or long-pressing the tile shows; the aria label is these two joined. */
   readout: { head: string; detail: string };
   ariaLabel: string;
@@ -181,6 +192,7 @@ function tileOf(p: Potato, n: number, box: Box, now: number, holder: boolean): R
     wake,
     holder,
     late: null,
+    label: null,
     readout,
     ariaLabel: readout.detail === "" ? readout.head : `${readout.head}. ${readout.detail}`,
   };
@@ -303,6 +315,100 @@ export function ballOf(r: PotatoRound, g: RingGeometry, now: number, reducedMoti
   return { at: ballAnchor(g, i), size, flying: false, dropped: false };
 }
 
+/** The advance of the text's widest face (14 px mono), CSS px, rounded up; the sans lines are narrower, so it is a bound. */
+const LABEL_CHAR_W = 8.6;
+const LABEL_LINE_H = 20;
+const LABEL_GAP = 4;
+const LABEL_MAX_LINES = 3;
+/** A label moved on past tiles further than this from its tile reads as another tile's: that candidate is tried only when none fits nearer. */
+const LABEL_MAX_PUSH = 40;
+
+/** The lines `text` takes in a box `width` px wide, breaking at spaces, at the page's mono advance. */
+export function wrappedLines(text: string, width: number): number {
+  let lines = 1;
+  let used = 0;
+  for (const word of text.split(" ")) {
+    const len = word.length * LABEL_CHAR_W;
+    if (used > 0 && used + LABEL_CHAR_W + len > width + 1e-6) {
+      lines++;
+      used = len;
+    } else used += (used > 0 ? LABEL_CHAR_W : 0) + len;
+  }
+  return lines;
+}
+
+/**
+ * Put the text under each tile (its late cause, else its state line) where it stays inside `area` and off
+ * every other tile. A tile in the top or bottom of the ring takes it below or above itself, a tile at
+ * the sides takes it beside itself on the side toward the ring's centre; the text is then moved on,
+ * further in, past any tile it would still cover. The text is tried on one line, then wrapped to two
+ * and three, and the first that fits is used; its width is estimated from its length.
+ */
+export function placeLabels(tiles: RingTile[], centre: Point, area: Box, fixed: Box[] = []): void {
+  const placed: Box[] = [];
+  // the late text first, so a state line moves off it and not the other way round
+  for (const t of [...tiles.filter((x) => x.late !== null), ...tiles.filter((x) => x.late === null)]) {
+    const text = t.late ?? t.line;
+    if (text === null) continue;
+    const full = text.length * LABEL_CHAR_W;
+    const word = Math.max(...text.split(" ").map((x) => x.length)) * LABEL_CHAR_W;
+    const b = t.box;
+    const cx = b.x + b.w / 2;
+    const cy = b.y + b.h / 2;
+    const others = [...tiles.filter((o) => o !== t).map((o) => o.box), ...fixed, ...placed];
+    const hits = (x0: number, y0: number, x1: number, y1: number) => others.filter((o) => o.x < x1 && x0 < o.x + o.w && o.y < y1 && y0 < o.y + o.h);
+    const inside = (x0: number, y0: number, x1: number, y1: number) => x0 >= area.x && y0 >= area.y && x1 <= area.x + area.w && y1 <= area.y + area.h;
+    // the text on one line, then wrapped into narrower boxes: each width with the lines the words need at that width
+    const widths: [number, number][] = [];
+    for (let n = 1; n <= LABEL_MAX_LINES; n++) {
+      const w = Math.min(Math.ceil(n === 1 ? full : Math.max(word, (full / n) * 1.15)), area.w);
+      const lines = wrappedLines(text, w);
+      if (lines <= LABEL_MAX_LINES && !widths.some(([x]) => x === w)) widths.push([w, lines]);
+    }
+    // the way the tile faces first, then the other, each toward the centre and then away from it: beside the tile, or over or under it
+    const sideFirst = Math.abs(cx - centre.x) > Math.abs(cy - centre.y);
+    let best: LabelPlace | null = null;
+    search: for (const limit of [LABEL_MAX_PUSH, Infinity]) for (const [w, lines] of widths) {
+      const h = lines * LABEL_LINE_H;
+      for (const [side, out] of [[sideFirst, false], [!sideFirst, false], [sideFirst, true], [!sideFirst, true]] as const) {
+        let place: LabelPlace;
+        let box: [number, number, number, number];
+        let pushed: number;
+        if (side) {
+          // centred on the tile's height; moved inward past the tiles it would cover
+          const dir = (cx < centre.x ? 1 : -1) * (out ? -1 : 1);
+          let x = dir > 0 ? b.x + b.w + LABEL_GAP : b.x - LABEL_GAP;
+          for (let i = 0; i < tiles.length; i++) {
+            const h0 = hits(dir > 0 ? x : x - w, cy - h / 2, dir > 0 ? x + w : x, cy + h / 2);
+            if (h0.length === 0) break;
+            x = dir > 0 ? Math.max(...h0.map((o) => o.x + o.w)) + LABEL_GAP : Math.min(...h0.map((o) => o.x)) - LABEL_GAP;
+          }
+          box = [dir > 0 ? x : x - w, cy - h / 2, dir > 0 ? x + w : x, cy + h / 2];
+          pushed = Math.abs(x - (dir > 0 ? b.x + b.w + LABEL_GAP : b.x - LABEL_GAP));
+          place = { left: box[0], top: box[1], width: w, height: h, align: dir > 0 ? "left" : "right" };
+        } else {
+          // centred on the tile's width but kept inside the area; moved inward past the tiles it would cover
+          const dir = (cy < centre.y ? 1 : -1) * (out ? -1 : 1);
+          const left = Math.min(Math.max(cx - w / 2, area.x), area.x + area.w - w);
+          let y = dir > 0 ? b.y + b.h + LABEL_GAP : b.y - LABEL_GAP;
+          for (let i = 0; i < tiles.length; i++) {
+            const h0 = hits(left, dir > 0 ? y : y - h, left + w, dir > 0 ? y + h : y);
+            if (h0.length === 0) break;
+            y = dir > 0 ? Math.max(...h0.map((o) => o.y + o.h)) + LABEL_GAP : Math.min(...h0.map((o) => o.y)) - LABEL_GAP;
+          }
+          box = [left, dir > 0 ? y : y - h, left + w, dir > 0 ? y + h : y];
+          pushed = Math.abs(y - (dir > 0 ? b.y + b.h + LABEL_GAP : b.y - LABEL_GAP));
+          place = { left, top: box[1], width: w, height: h, align: "center" };
+        }
+        best = place;
+        if (pushed <= limit && inside(...box) && hits(...box).length === 0) break search;
+      }
+    }
+    t.label = best;
+    if (best) placed.push({ x: best.left, y: best.top, w: best.width, h: best.height });
+  }
+}
+
 function ringOf(p: Potato, area: Box | null, now: number, reducedMotion: boolean): RingView | null {
   const r = p.round;
   const drop = r === null && p.next_round_at !== null ? p.last_drop : null;
@@ -353,6 +459,14 @@ function ringOf(p: Potato, area: Box | null, now: number, reducedMotion: boolean
     : drop
       ? `Ring of ${drop.size}: the ball dropped`
       : `Next: a ring of ${players.length}`;
+  const fixed: Box[] = [];
+  if (ball && !ball.flying) fixed.push({ x: ball.at.x - ball.size / 2, y: ball.at.y - ball.size / 2, w: ball.size, h: ball.size });
+  if (arc) fixed.push({ x: arc.labelAt.x - LABEL_HALF_W, y: arc.labelAt.y - LABEL_HALF_H, w: 2 * LABEL_HALF_W, h: 2 * LABEL_HALF_H });
+  if (r && p.cpus !== null && p.cpus > 0) {
+    const slots = slotsLayout(g, p.cpus);
+    if (slots.form !== "below") fixed.push({ x: g.centre.x - slots.w / 2, y: g.centre.y - slots.h / 2, w: slots.w, h: slots.h });
+  }
+  placeLabels(tiles, g.centre, area, fixed);
   return { geometry: g, tiles, ball, arc, flash, caption, ariaLabel: `${caption}. ${plural(players.length, "player", "players")} on a circle.` };
 }
 

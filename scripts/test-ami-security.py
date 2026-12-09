@@ -328,6 +328,18 @@ ip-192-0-2-42 login: [   26.214015] cloud-init[1469]: Fetched 38.5 MB in 5s (823
                     self.assertEqual(len(args), attempts)
                     self.assertEqual(set(args), {"-o DPkg::Lock::Timeout=120 -o Acquire::Retries=5 install -y unzip curl"})
 
+    def test_security_updates_are_applied_before_the_runner_dependencies(self):
+        script = Path(__file__).with_name("build-ami.sh").read_text()
+        update = script.index("apt_get -o APT::Update::Error-Mode=any update")
+        upgrade = script.index("apt_get install -y unattended-upgrades")
+        run = script.index("unattended-upgrade -v", upgrade)
+        deps = script.index("apt_get install -y build-essential")
+        self.assertLess(update, upgrade)
+        self.assertLess(run, deps)
+        self.assertIn('tag_failed "${LINENO}" "unattended-upgrade"', script[upgrade:deps])
+        self.assertNotIn("|| true", script[upgrade:deps])
+        self.assertNotRegex(script[upgrade:deps], r"(?m)^\s*(reboot|shutdown|systemctl reboot)\b")
+
     def test_cache_never_returns_pending_or_failed_images(self):
         script = Path(__file__).with_name("build-ami.sh").read_text()
         function = script[script.index("check_existing_ami() {"):].split("\n}", 1)[0] + "\n}"

@@ -272,13 +272,14 @@ export function Potato({ coordUrl, directUrl }: { coordUrl: string; directUrl: s
               : null}
             {ring
               ? ring.tiles.map((t) =>
-                  t.line !== null || t.late !== null ? (
+                  t.label !== null ? (
                     <span
                       key={`l${t.player}`}
                       className={`potato-line${t.late !== null ? " late" : ""}`}
                       data-phase={t.phase}
                       data-testid={t.late !== null ? "potato-late" : undefined}
-                      style={{ left: t.box.x + t.box.w / 2, top: t.box.y + t.box.h + 4 }}
+                      data-player={t.player}
+                      style={{ left: t.label.left, top: t.label.top, width: t.label.width, textAlign: t.label.align }}
                       aria-hidden="true"
                     >
                       {t.late ?? t.line}
