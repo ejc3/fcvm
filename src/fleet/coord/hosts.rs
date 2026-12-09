@@ -55,10 +55,11 @@
 //! draining host or an asleep fleet is left to the rules above. The clock starts when the
 //! region's list returns. A listing of its region that fails, in a pass or in an agent's hello
 //! check (`HelloListingFailures`), keeps a host's clock, but spares the host until
-//! `HELLO_RETRY` after the failure (an unbroken run of failed passes counting from its last),
-//! when that reaches past its deadline: a hello refused meanwhile is dialed again and checked
-//! within it. That extension is given once per host, so a region that keeps failing delays a
-//! late host by one `HELLO_RETRY` at most. Just before the terminates of a pass, every late
+//! `HELLO_RETRY` after the region's latest failed listing: a hello refused meanwhile is dialed
+//! again and checked within it. The extension is capped at `HELLO_RETRY` past the deadline, so
+//! a region that keeps failing delays a late host by that much at most, and a host whose
+//! region lists again after a longer outage is terminated at once. Just before the terminates
+//! of a pass, every late
 //! host's console (EC2 GetConsoleOutput) is read once, all at the same time, and its last
 //! `CONSOLE_LINES` lines are logged at warn, each cut to `CONSOLE_LINE_CHARS` characters, as
 //! GPU hosts ship no logs; a read that fails or gets no answer within `REQUEST_TIMEOUT` is
@@ -299,10 +300,6 @@ struct Unheard {
     terminated: bool,
     /// Its console was read before its terminate: not read again for a retried terminate.
     console_read: bool,
-    /// Not due before this: [`HELLO_RETRY`] after the first listing failure of its region
-    /// since its clock started whose spared time reaches past its deadline. Set once, so a
-    /// region that keeps failing extends the deadline once.
-    floor: Option<Instant>,
 }
 
 /// How long the AWS driver waits for each EC2 request, and for a console read.
@@ -322,39 +319,28 @@ const CONSOLE_LINES: usize = 40;
 /// How many characters of one console line are logged.
 const CONSOLE_LINE_CHARS: usize = 1000;
 
-/// When a host is late: `deadline` after its clock started, or its floor if later.
-fn due(u: &Unheard, deadline: Duration) -> Instant {
+/// When a host is late: `deadline` after its clock started, or [`HELLO_RETRY`] after its
+/// region's latest failed listing since then (`failed`) if that is later, but no more than
+/// `HELLO_RETRY` past the deadline.
+fn due(u: &Unheard, failed: Option<Instant>, deadline: Duration) -> Instant {
     let due = u.since + deadline;
-    u.floor.map_or(due, |f| due.max(f))
-}
-
-/// Give each unheard host of `region` that has no floor yet the floor of a listing failure at
-/// `failed` (see [`Unheard::floor`]).
-fn settle(
-    unheard: &mut HashMap<String, Unheard>,
-    region: &str,
-    failed: Instant,
-    deadline: Duration,
-) {
-    let spared = failed + HELLO_RETRY;
-    for u in unheard
-        .values_mut()
-        .filter(|u| u.region == region && u.floor.is_none())
-    {
-        if failed > u.since && spared > u.since + deadline {
-            u.floor = Some(spared);
-        }
+    match failed {
+        Some(f) if f > u.since => due.max((f + HELLO_RETRY).min(due + HELLO_RETRY)),
+        _ => due,
     }
 }
 
 /// The running hosts of `hosts` that are [`due`] at `now`, each with how long it has run
 /// unheard: not draining, never heard from, not already terminated for it, and not in `ids`
-/// (terminated by this pass for another reason).
+/// (terminated by this pass for another reason). `failed` holds each region's latest failed
+/// listing.
+#[allow(clippy::too_many_arguments)]
 fn late_agents(
     hosts: &[Host],
     unheard: &HashMap<String, Unheard>,
     heard: &HashMap<String, Instant>,
     drained: &BTreeSet<String>,
+    failed: &HashMap<String, Instant>,
     ids: &[String],
     deadline: Duration,
     now: Instant,
@@ -369,7 +355,7 @@ fn late_agents(
         })
         .filter_map(|h| {
             let u = unheard.get(&h.id).filter(|u| !u.terminated)?;
-            (now >= due(u, deadline))
+            (now >= due(u, failed.get(&u.region).copied(), deadline))
                 .then(|| (h.id.clone(), now.saturating_duration_since(u.since)))
         })
         .collect()
@@ -711,7 +697,7 @@ pub async fn run(
             let Some(hosts) = &listed[i] else {
                 busy = true;
                 // Its hosts' hellos may be refused while it cannot be listed: their clocks
-                // run on, and the next pass that lists it spares them (`settle`), so one
+                // run on, and none is due until a redial and a check after it (`due`), so one
                 // failed listing costs a redial, not a whole deadline.
                 continue;
             };
@@ -751,7 +737,6 @@ pub async fn run(
                     since: listed_at[i],
                     terminated: false,
                     console_read: false,
-                    floor: None,
                 });
             }
             // Stopped or stopping hosts serve nothing: terminate them, as everything when
@@ -794,14 +779,12 @@ pub async fn run(
                 while let Ok((region, at)) = hello_failures.try_recv() {
                     note_failure(&mut failed, region, at);
                 }
-                if let Some(at) = failed.get(region) {
-                    settle(&mut unheard, region, *at, deadline);
-                }
                 let late = late_agents(
                     hosts,
                     &unheard,
                     &heard,
                     &drained,
+                    &failed,
                     &ids,
                     deadline,
                     Instant::now(),
@@ -918,6 +901,8 @@ pub async fn run(
                 &mut unheard,
                 &mut heard,
                 &mut hellos,
+                &mut failed,
+                &mut hello_failures,
                 deadline,
                 &mut errors,
             )
@@ -979,7 +964,7 @@ pub async fn run(
                 .filter(|(id, u)| {
                     !u.terminated && !heard.contains_key(*id) && !drained.contains(*id)
                 })
-                .map(|(_, u)| due(u, deadline))
+                .map(|(_, u)| due(u, failed.get(&u.region).copied(), deadline))
                 .filter(|t| *t > now)
                 .min();
             if let Some(t) = next {
@@ -1014,16 +999,21 @@ fn note_failure(failed: &mut HashMap<String, Instant>, region: String, at: Insta
 
 /// Terminate the hosts of `late` (by region) whose agent never said hello. First every one's
 /// console is read and logged, once per host and all at the same time ([`log_consoles`]), so
-/// a pass waits one request timeout for them however many regions it covers. Then a hello
-/// accepted during the reads spares its host: drained again just before the requests. What
-/// remains is the window of a request's own setup (credentials, signing, the round trip), and
-/// a hello lost in it costs one replacement boot, for a host silent for the whole deadline.
+/// a pass waits one request timeout for them however many regions it covers. Then, just
+/// before each region's request, the hellos and the hello checks' failed listings that
+/// arrived meanwhile are taken in: a host heard from is kept, and so is one whose region's
+/// listing failed so that it is no longer [`due`]. What remains is the window of a request's
+/// own setup (credentials, signing, the round trip), and a hello lost in it costs one
+/// replacement boot, for a host silent for the whole deadline.
+#[allow(clippy::too_many_arguments)]
 async fn terminate_late(
     cfg: &HostConfig,
     late: Vec<(String, Vec<(String, Duration)>)>,
     unheard: &mut HashMap<String, Unheard>,
     heard: &mut HashMap<String, Instant>,
     hellos: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+    failed: &mut HashMap<String, Instant>,
+    hello_failures: &mut tokio::sync::mpsc::Receiver<ListingFailure>,
     deadline: Duration,
     errors: &mut Vec<String>,
 ) {
@@ -1043,10 +1033,24 @@ async fn terminate_late(
             u.console_read = true;
         }
     }
-    while let Ok(id) = hellos.try_recv() {
-        heard.insert(id, Instant::now());
-    }
     for (region, hosts) in late {
+        while let Ok(id) = hellos.try_recv() {
+            heard.insert(id, Instant::now());
+        }
+        while let Ok((region, at)) = hello_failures.try_recv() {
+            note_failure(failed, region, at);
+        }
+        let now = Instant::now();
+        let failed_at = failed.get(&region).copied();
+        let (hosts, deferred): (Vec<_>, Vec<_>) = hosts.into_iter().partition(|(id, _)| {
+            unheard
+                .get(id)
+                .is_none_or(|u| now >= due(u, failed_at, deadline))
+        });
+        for (id, _) in &deferred {
+            tracing::info!(%region, instance = %id,
+                "a listing of its region failed while a {noun}'s deadline terminate was prepared; keeping it until its agent can dial again");
+        }
         let (hosts, spared): (Vec<_>, Vec<_>) = hosts
             .into_iter()
             .partition(|(id, _)| !heard.contains_key(id));
@@ -2138,6 +2142,9 @@ pub struct FakeHosts {
     pub fail_launch: Mutex<Option<String>>,
     /// That many next terminates fail and change nothing.
     pub fail_terminate: Mutex<u32>,
+    /// Every terminate waits for this lock after recording its call: a test that holds it
+    /// keeps the launcher inside a terminate request.
+    pub hold_terminates: Arc<tokio::sync::Mutex<()>>,
     /// Every region's lists wait this long after recording their call, as a slow request.
     pub list_delay: Mutex<HashMap<String, Duration>>,
     /// Per region (n, count): every nth list of the region fails, counted from when set.
@@ -2401,6 +2408,7 @@ impl HostDriver for FakeHosts {
             .lock()
             .unwrap()
             .push(format!("terminate {region} {}", ids.join(",")));
+        drop(self.hold_terminates.lock().await);
         {
             let mut fail = self.fail_terminate.lock().unwrap();
             if *fail > 0 {
@@ -3230,10 +3238,11 @@ mod tests {
         assert_eq!(r.terminates(), vec!["terminate b i-b".to_string()]);
     }
 
-    /// A region that cannot be listed keeps its hosts' clocks, but spares them for a redial
-    /// and a check after its last failed pass: their hellos may have been refused meanwhile.
+    /// A region that cannot be listed keeps its hosts' clocks, and the extension its failures
+    /// give is capped at `HELLO_RETRY` past the deadline: a host due at 300 s whose region
+    /// cannot be listed from 100 s to 700 s is terminated by the first pass that lists it.
     #[tokio::test(start_paused = true)]
-    async fn agent_deadline_spares_a_region_that_could_not_be_listed_for_one_redial() {
+    async fn agent_deadline_terminates_once_a_long_failing_region_lists_again() {
         let fake = Arc::new(FakeHosts::default());
         fake.hosts
             .lock()
@@ -3249,10 +3258,8 @@ mod tests {
         r.until(700).await;
         assert!(r.terminates().is_empty(), "{:?}", r.fake.calls());
         r.fake.fail_lists.lock().unwrap().insert("a".into(), 0);
-        // The last failed pass was at 699 s (passes every 2 s from 105 s): due at 749 s.
-        r.until(745).await;
-        assert!(r.terminates().is_empty(), "{:?}", r.fake.calls());
-        r.until(760).await;
+        // Passes every 2 s from 105 s: 699 s fails, 701 s lists, past the 350 s cap.
+        r.until(705).await;
         assert_eq!(r.terminates(), vec!["terminate a i-a".to_string()]);
     }
 
@@ -3396,17 +3403,83 @@ mod tests {
         assert!(r.logs.text().contains("keeping it"), "{}", r.logs.text());
     }
 
-    /// A region that keeps failing extends a late host's deadline once: one listing in three
-    /// fails (a failure every 32 s or so), so a floor that moved with every failure would
-    /// never let the deadline act; the host goes within the deadline, one `HELLO_RETRY` and
-    /// one poll.
+    /// A region that keeps failing extends a late host's deadline by `HELLO_RETRY` at most:
+    /// one listing in three fails (a failure every 32 s or so), so an extension from every
+    /// failure would never let the deadline act. Each failure spares the host past the next
+    /// pass, so it goes at the cap: the deadline and one `HELLO_RETRY`, within one poll.
     #[tokio::test(start_paused = true)]
     async fn agent_deadline_extends_once_for_a_region_that_keeps_failing() {
         let r = DeadlineRun::awake();
         r.until(10).await;
         let a = r.first_host();
         r.fake.fail_every.lock().unwrap().insert("r".into(), (3, 0));
-        // Listed running at 2 s: due at 302 s, plus 50 s, plus a 15 s poll.
+        // Listed running at 2 s: due at 302 s, capped at 352 s, plus a 15 s poll.
+        r.until(350).await;
+        assert!(r.terminates().is_empty(), "{:?}", r.fake.calls());
+        r.until(367).await;
+        assert_eq!(r.terminates(), vec![format!("terminate r {a}")]);
+    }
+
+    /// The latest failure counts, not the first: listed at 2 s, failures at 257 s and 301 s
+    /// (the deadline less 45 s and less 1 s) spare the host until 351 s, not 307 s.
+    #[tokio::test(start_paused = true)]
+    async fn agent_deadline_counts_from_the_latest_failed_listing() {
+        let r = DeadlineRun::awake();
+        r.until(10).await;
+        let a = r.first_host();
+        r.until(257).await;
+        r.hello_failures
+            .try_send(("r".into(), Instant::now()))
+            .unwrap();
+        r.until(301).await;
+        r.hello_failures
+            .try_send(("r".into(), Instant::now()))
+            .unwrap();
+        r.until(350).await;
+        assert!(r.terminates().is_empty(), "{:?}", r.fake.calls());
+        r.until(366).await;
+        assert_eq!(r.terminates(), vec![format!("terminate r {a}")]);
+    }
+
+    /// Hellos are drained before each region's terminate request: a hello for region b's
+    /// host that arrives while region a's terminate is under way keeps b's host.
+    #[tokio::test(start_paused = true)]
+    async fn agent_deadline_spares_a_host_heard_from_during_another_regions_terminate() {
+        let fake = Arc::new(FakeHosts::default());
+        for (region, id) in [("a", "i-a"), ("b", "i-b")] {
+            fake.hosts
+                .lock()
+                .unwrap()
+                .insert(region.into(), vec![host(id, "running", Market::Spot)]);
+        }
+        let held = fake.hold_terminates.clone().lock_owned().await;
+        let r = DeadlineRun::start_with(fake, "awake", &["a", "b"], true);
+        // Both due at 300 s.
+        r.until(305).await;
+        assert_eq!(r.terminates(), vec!["terminate a i-a".to_string()]);
+        r.hellos.send("i-b".into()).unwrap();
+        drop(held);
+        r.until(700).await;
+        assert_eq!(r.terminates(), vec!["terminate a i-a".to_string()]);
+        assert!(r.logs.text().contains("keeping it"), "{}", r.logs.text());
+    }
+
+    /// A failed listing a hello check reports while a late host's console is read spares the
+    /// host in that pass: reported at 306 s, during a read from 302 s to 312 s, it moves the
+    /// host's due time to the 352 s cap.
+    #[tokio::test(start_paused = true)]
+    async fn agent_deadline_spares_a_host_for_a_failed_listing_during_the_console_read() {
+        let r = DeadlineRun::awake();
+        *r.fake.console_delay.lock().unwrap() = Some(Duration::from_secs(10));
+        r.until(10).await;
+        let a = r.first_host();
+        r.until(306).await;
+        assert!(r.fake.calls().contains(&format!("console r {a}")));
+        r.hello_failures
+            .try_send(("r".into(), Instant::now()))
+            .unwrap();
+        r.until(345).await;
+        assert!(r.terminates().is_empty(), "{:?}", r.fake.calls());
         r.until(367).await;
         assert_eq!(r.terminates(), vec![format!("terminate r {a}")]);
     }
