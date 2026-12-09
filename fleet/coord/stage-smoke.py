@@ -1096,6 +1096,16 @@ def fleet_cause(state, half=None):
     return None
 
 
+def tile_not_running(tile):
+    """What /live says of a tile that is not running, in fixed words only: its phase and its
+    failure's kind (`TileFailure.kind`). The failure's message and the tile's error can name a
+    host, so they are not printed."""
+    failure = tile.get("failure") if isinstance(tile.get("failure"), dict) else {}
+    word = lambda v: v if isinstance(v, str) and re.fullmatch(r"[a-z_-]{1,40}", v) else None
+    return {"phase": word(tile.get("phase")), "failure": word(failure.get("kind")),
+            "error": tile.get("error") is not None}
+
+
 def sweep_jobs(state, modes, family, admit, viewer, resolvers):
     """A probe per tile of every mode (and per serving aggregate), and a Probe failed already
     for each tile the coordinator has no running stream of and each mode it reports nothing of."""
@@ -1124,6 +1134,7 @@ def sweep_jobs(state, modes, family, admit, viewer, resolvers):
                 p = Probe(mode, t.get("id"), family, tile_attribution(t))
                 p.step, p.error = "coordinator state", ("AssertionError", "the tile is not running")
                 p.cause = fleet_cause(state, t.get("half"))
+                p.seen = tile_not_running(t)
                 failed.append(p)
                 continue
             jobs.append((mode, half, t, family, admit, viewer, resolvers))
