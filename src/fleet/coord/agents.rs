@@ -121,7 +121,9 @@ pub struct FleetGroup {
 /// An agent's host must be one of this fleet's hosts: an EC2 instance, pending or running,
 /// that a group's driver lists in one of the group's regions (`Purpose=fcvm-fleet-host` for
 /// the GPU hosts, `Purpose=fcvm-fleet-renders` for pages mode's host, and
-/// `Fleet=<fleet>`). When a listing fails the agent is refused, and it dials again.
+/// `Fleet=<fleet>`). A region whose listing fails is passed over: a host found in another
+/// region is checked there, and one found nowhere is refused, naming the failed listings,
+/// and dials again. So a listing failure refuses only hosts that may be in that region.
 pub struct FleetHosts {
     pub groups: Vec<FleetGroup>,
     /// For the refusal's text.
@@ -136,14 +138,19 @@ impl AgentIdentity for FleetHosts {
         source: Option<IpAddr>,
     ) -> std::result::Result<HostClass, String> {
         let source = source.ok_or("the connection's source address is unknown")?;
+        let mut failed: Vec<String> = Vec::new();
         for g in &self.groups {
             for region in &g.regions {
-                let hosts = g.driver.hosts(region).await.map_err(|e| {
-                    format!(
-                        "listing this fleet's {}s in {region}: {e:#}",
-                        g.class.noun()
-                    )
-                })?;
+                let hosts = match g.driver.hosts(region).await {
+                    Ok(hosts) => hosts,
+                    Err(e) => {
+                        failed.push(format!(
+                            "listing this fleet's {}s in {region}: {e:#}",
+                            g.class.noun()
+                        ));
+                        continue;
+                    }
+                };
                 if let Some(h) = hosts.iter().find(|h| h.id == host) {
                     if !h.live() {
                         return Err(format!("instance {host} is {}", h.state));
@@ -157,6 +164,9 @@ impl AgentIdentity for FleetHosts {
                     };
                 }
             }
+        }
+        if !failed.is_empty() {
+            return Err(failed.join("; "));
         }
         let tags: Vec<String> = self
             .groups
@@ -487,5 +497,47 @@ mod tests {
             assert!(e.contains(class.purpose()), "{e}");
             assert!(e.contains(said), "{said}: {e}");
         }
+    }
+
+    /// A region whose listing fails refuses only hosts that may be in it: a host found in
+    /// another region is checked there, and one found nowhere is refused for the listing.
+    #[tokio::test]
+    async fn a_failed_listing_refuses_only_a_host_found_nowhere() {
+        use crate::fleet::coord::hosts::{FakeHosts, Host, Market};
+        let gpu = Arc::new(FakeHosts::default());
+        gpu.fail_lists.lock().unwrap().insert("a".into(), u32::MAX);
+        let renders = Arc::new(FakeHosts::default());
+        renders.hosts.lock().unwrap().insert(
+            "b".into(),
+            vec![Host {
+                id: "i-b".into(),
+                state: "running".into(),
+                market: Market::OnDemand,
+                sources: vec!["203.0.113.7".into()],
+                zone: None,
+            }],
+        );
+        let fleet = FleetHosts {
+            groups: vec![
+                FleetGroup {
+                    class: HostClass::Gpu,
+                    driver: gpu,
+                    regions: vec!["a".into()],
+                },
+                FleetGroup {
+                    class: HostClass::Renders,
+                    driver: renders,
+                    regions: vec!["b".into()],
+                },
+            ],
+            fleet: "test".into(),
+        };
+        let found = fleet.check("i-b", Some(ip("203.0.113.7"))).await;
+        assert_eq!(found, Ok(HostClass::Renders));
+        let nowhere = fleet
+            .check("i-x", Some(ip("203.0.113.7")))
+            .await
+            .unwrap_err();
+        assert!(nowhere.contains("listing this fleet's"), "{nowhere}");
     }
 }

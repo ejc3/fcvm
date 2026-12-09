@@ -539,11 +539,11 @@ pub async fn run(
                 }
             }
         }
-        // The agent deadline's clocks run only while this coordinator owns the state object
-        // (agents may be connected to another one) and every region was listed (a hello is
-        // refused while any listing fails, `agents::FleetHosts::check`). Otherwise every
-        // clock starts again, which only delays a termination.
-        let clocks = *owned.borrow() && listed.iter().all(Option::is_some);
+        // The agent deadline's clocks run only once this coordinator owns the state object:
+        // before that, agents may be connected to another coordinator. Until then every
+        // clock starts again, which only delays a termination. A region whose list fails is
+        // skipped below, so its hosts' clocks are neither started nor acted on.
+        let clocks = *owned.borrow();
         if !clocks {
             unheard.clear();
         }
@@ -598,6 +598,9 @@ pub async fn run(
         for (i, region) in cfg.regions.iter().enumerate() {
             let Some(hosts) = &listed[i] else {
                 busy = true;
+                // Its hosts' hellos may be refused while it cannot be listed: their clocks
+                // start again once it is.
+                unheard.retain(|_, u| u.region != *region);
                 continue;
             };
             report.extend(hosts.iter().filter(|h| h.present()).map(|h| ScaleInstance {
@@ -2875,10 +2878,11 @@ mod tests {
         assert_eq!(r.terminates(), vec!["terminate r i-a".to_string()]);
     }
 
-    /// A hello is refused while any region cannot be listed, so no deadline runs then: a
-    /// host in a listed region is not blamed for a refusal of the coordinator's own.
+    /// A region that cannot be listed does not stop the deadline in another: its host's
+    /// hello is not refused for that listing (`agents::FleetHosts::check`), so a host there
+    /// that never says hello is still replaced.
     #[tokio::test(start_paused = true)]
-    async fn agent_deadline_waits_while_a_region_cannot_be_listed() {
+    async fn agent_deadline_runs_in_a_region_beside_one_that_cannot_be_listed() {
         let fake = Arc::new(FakeHosts::default());
         fake.hosts
             .lock()
@@ -2891,7 +2895,33 @@ mod tests {
         fake.fail_lists.lock().unwrap().insert("a".into(), u32::MAX);
         let r = DeadlineRun::start_with(fake, "awake", &["a", "b"], true);
         r.until(700).await;
+        assert_eq!(r.terminates(), vec!["terminate b i-b".to_string()]);
+    }
+
+    /// A region that cannot be listed restarts its own hosts' clocks: their hellos may be
+    /// refused meanwhile, so the time it was unlisted does not count against them.
+    #[tokio::test(start_paused = true)]
+    async fn agent_deadline_restarts_in_a_region_that_could_not_be_listed() {
+        let fake = Arc::new(FakeHosts::default());
+        fake.hosts
+            .lock()
+            .unwrap()
+            .insert("a".into(), vec![host("i-a", "running", Market::Spot)]);
+        let r = DeadlineRun::start_with(fake, "awake", &["a"], true);
+        r.until(100).await;
+        r.fake
+            .fail_lists
+            .lock()
+            .unwrap()
+            .insert("a".into(), u32::MAX);
+        r.until(700).await;
         assert!(r.terminates().is_empty(), "{:?}", r.fake.calls());
+        r.fake.fail_lists.lock().unwrap().insert("a".into(), 0);
+        // Listed again within a 2 s poll of 700 s: the clock starts there.
+        r.until(990).await;
+        assert!(r.terminates().is_empty(), "{:?}", r.fake.calls());
+        r.until(1040).await;
+        assert_eq!(r.terminates(), vec!["terminate a i-a".to_string()]);
     }
 
     /// A hello accepted while a pass is under way spares its host in that pass.
