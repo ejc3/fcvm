@@ -281,9 +281,9 @@ pub fn run_dir_owned(run_dir: &Path) -> bool {
 }
 
 /// Remove a run directory with everything in it, when the path was claimed; a path nobody
-/// claimed stays as it is. Once the directory is gone the claim ends with it, so what
-/// someone else later puts at the path is theirs. Returns whether the directory is still
-/// there. The caller holds the path's lock ([`RunLock`]): a module at its start, or its
+/// claimed stays as it is, an empty directory included. Returns whether anything is left:
+/// an empty unclaimed directory is not. Once the directory is gone the claim ends with it, so what
+/// someone else later puts at the path is theirs. The caller holds the path's lock ([`RunLock`]): a module at its start, or its
 /// reaper.
 fn remove_run_dir(run_dir: &Path) -> bool {
     let gone = |dir: &Path| matches!(std::fs::symlink_metadata(dir), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
@@ -303,8 +303,12 @@ fn remove_run_dir(run_dir: &Path) -> bool {
         }
     } else {
         // An empty directory at a path nobody claimed (a person's `mkdir`) is nothing
-        // left; `remove_dir` removes nothing that holds anything.
-        let _ = std::fs::remove_dir(run_dir);
+        // left, and it stays as it is: removing it and making it again would lose its mode
+        // and owner. Anything else there is somebody's.
+        return match std::fs::read_dir(run_dir) {
+            Ok(mut entries) => entries.next().is_some(),
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        };
     }
     !gone(run_dir)
 }
@@ -916,6 +920,22 @@ mod tests {
     /// The start's own order (usable, sweep, claim) on a directory that is there, empty
     /// and nobody's: a person's `mkdir`. The sweep must not report it as left.
     #[test]
+    fn an_empty_directory_nobody_claimed_keeps_its_mode_through_a_sweep() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = tempfile::tempdir().unwrap();
+        let run = root.path().join("run");
+        std::fs::create_dir(&run).unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let inode = std::fs::metadata(&run).unwrap().ino();
+        assert!(!remove_run_dir(&run));
+        let after = std::fs::metadata(&run).expect("the person's directory is still there");
+        assert_eq!(
+            (after.ino(), after.permissions().mode() & 0o777),
+            (inode, 0o750)
+        );
+    }
+
+    #[test]
     fn an_empty_directory_nobody_claimed_is_taken_at_a_start() {
         let root = tempfile::tempdir().unwrap();
         let run = root.path().join("run");
@@ -928,8 +948,8 @@ mod tests {
         );
         lock.claim(&run).unwrap();
         assert!(run_dir_owned(&run));
-        // a second claim after a sweep emptied the record writes the whole record again
-        std::fs::create_dir(&run).unwrap();
+        // a second claim after a sweep emptied the record writes the whole record again (the
+        // first sweep left the directory, so this one removes the claimed one)
         assert!(!remove_run_dir(&run));
         assert!(!run_dir_owned(&run));
         lock.claim(&run).unwrap();
