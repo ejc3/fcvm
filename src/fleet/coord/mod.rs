@@ -1373,6 +1373,7 @@ pub fn start_with_groups(
             }
         }
     });
+    let hosts_owned = owned_rx.clone();
     if let Some(driver) = lambda {
         let mut owned = owned_rx.clone();
         let handle = handle.clone();
@@ -1403,6 +1404,7 @@ pub fn start_with_groups(
             power_rx.clone(),
             draining,
             hellos,
+            hosts_owned.clone(),
             handle.clone(),
         ));
     }

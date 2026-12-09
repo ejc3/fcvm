@@ -455,12 +455,14 @@ fn unix_ms() -> u64 {
 /// Follow the fleet's power state: launch each region's shortfall (spot, then on demand in
 /// the same pass), terminate what is over, report the instances while a wake's hosts come
 /// up, and terminate every host while the fleet sleeps. `draining` carries the host of each
-/// spot interruption notice an agent reported, and `hellos` the host of each agent hello.
+/// spot interruption notice an agent reported, `hellos` the host of each agent hello, and
+/// `owned` whether this coordinator owns the state object (the agent deadline runs only then).
 pub async fn run(
     cfg: HostConfig,
     mut power: watch::Receiver<String>,
     mut draining: tokio::sync::mpsc::UnboundedReceiver<String>,
     mut hellos: tokio::sync::mpsc::UnboundedReceiver<String>,
+    owned: watch::Receiver<bool>,
     handle: Handle,
 ) {
     let mut watch: Vec<Watch> = cfg.regions.iter().map(|_| Watch::default()).collect();
@@ -536,6 +538,14 @@ pub async fn run(
                     listed.push(None);
                 }
             }
+        }
+        // The agent deadline's clocks run only while this coordinator owns the state object
+        // (agents may be connected to another one) and every region was listed (a hello is
+        // refused while any listing fails, `agents::FleetHosts::check`). Otherwise every
+        // clock starts again, which only delays a termination.
+        let clocks = *owned.borrow() && listed.iter().all(Option::is_some);
+        if !clocks {
+            unheard.clear();
         }
         if listed.iter().all(Option::is_some) {
             drained.retain(|id| {
@@ -620,7 +630,7 @@ pub async fn run(
             unheard.retain(|id, u| {
                 u.region != *region || hosts.iter().any(|h| h.id == *id && h.state == "running")
             });
-            for h in hosts.iter().filter(|h| h.state == "running") {
+            for h in hosts.iter().filter(|h| clocks && h.state == "running") {
                 unheard.entry(h.id.clone()).or_insert_with(|| Unheard {
                     region: region.clone(),
                     since: now,
@@ -657,7 +667,12 @@ pub async fn run(
             // A running host whose agent never said hello serves no tile: on 2026-12-09 one
             // such host kept every GPU tile of a wake from running for 90 minutes. Terminated
             // here, it is replaced by the shortfall launch of the next pass.
-            if let (true, Some(deadline)) = (want > 0, cfg.agent_deadline) {
+            // Asleep, every present host is already in `ids`, which `late_agents` leaves out.
+            if let Some(deadline) = cfg.agent_deadline {
+                // A hello accepted since the pass began spares its host.
+                while let Ok(id) = hellos.try_recv() {
+                    heard.insert(id, Instant::now());
+                }
                 let late = late_agents(hosts, &unheard, &heard, &drained, &ids, deadline, now);
                 if !late.is_empty() {
                     busy = true;
@@ -838,17 +853,21 @@ pub async fn run(
                 wait = wait.min(t.saturating_duration_since(Instant::now()));
             }
         }
-        tokio::select! {
-            r = power.changed() => if r.is_err() { return },
-            id = draining.recv() => match id {
-                Some(id) => { drained.insert(id); }
-                None => return,
-            },
-            id = hellos.recv() => match id {
-                Some(id) => { heard.insert(id, Instant::now()); }
-                None => return,
-            },
-            _ = tokio::time::sleep(wait) => {}
+        // A hello only spares a host, so it is recorded without starting a pass.
+        let until = Instant::now() + wait;
+        loop {
+            tokio::select! {
+                r = power.changed() => { if r.is_err() { return } break }
+                id = draining.recv() => match id {
+                    Some(id) => { drained.insert(id); break }
+                    None => return,
+                },
+                id = hellos.recv() => match id {
+                    Some(id) => { heard.insert(id, Instant::now()); }
+                    None => return,
+                },
+                _ = tokio::time::sleep_until(until) => break,
+            }
         }
     }
 }
@@ -2649,12 +2668,13 @@ mod tests {
         }
     }
 
-    /// One GPU host group in region `r` with one awake host and a 300 s agent deadline, run
+    /// One GPU host group with one awake host per region and a 300 s agent deadline, run
     /// by [`run`] on paused time: its fake, the power state, the draining and hello senders,
-    /// and its log.
+    /// whether it owns the state object, and its log.
     struct DeadlineRun {
         fake: Arc<FakeHosts>,
         _power: watch::Sender<String>,
+        owned: watch::Sender<bool>,
         draining: tokio::sync::mpsc::UnboundedSender<String>,
         hellos: tokio::sync::mpsc::UnboundedSender<String>,
         logs: Logs,
@@ -2665,8 +2685,14 @@ mod tests {
     const DEADLINE: Duration = Duration::from_secs(300);
 
     impl DeadlineRun {
-        /// Starts the group over `fake` with the fleet in `power`.
+        /// Starts the group over `fake` in region `r`, owning the state, with the fleet in
+        /// `power`.
         fn start(fake: Arc<FakeHosts>, power: &str) -> Self {
+            Self::start_with(fake, power, &["r"], true)
+        }
+
+        /// Starts the group over `fake` in `regions` with the fleet in `power`.
+        fn start_with(fake: Arc<FakeHosts>, power: &str, regions: &[&str], owned: bool) -> Self {
             let logs = Logs::default();
             let w = logs.clone();
             let sub = tracing_subscriber::fmt()
@@ -2691,7 +2717,7 @@ mod tests {
             let cfg = HostConfig {
                 class: HostClass::Gpu,
                 driver: fake.clone(),
-                regions: vec!["r".into()],
+                regions: regions.iter().map(|r| r.to_string()).collect(),
                 awake_hosts: 1,
                 spread: HostSpread::None,
                 on_demand_max: 8,
@@ -2704,11 +2730,13 @@ mod tests {
             let (power_tx, power_rx) = watch::channel(power.to_string());
             let (draining, draining_rx) = tokio::sync::mpsc::unbounded_channel();
             let (hellos, hellos_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (owned, owned_rx) = watch::channel(owned);
             let start = Instant::now();
-            tokio::spawn(run(cfg, power_rx, draining_rx, hellos_rx, handle));
+            tokio::spawn(run(cfg, power_rx, draining_rx, hellos_rx, owned_rx, handle));
             DeadlineRun {
                 fake,
                 _power: power_tx,
+                owned,
                 draining,
                 hellos,
                 logs,
@@ -2810,7 +2838,8 @@ mod tests {
     }
 
     /// An asleep fleet terminates every host by its own rule: a host still running past the
-    /// deadline (its terminates fail) is not terminated for its agent.
+    /// deadline (its terminates fail) is not terminated for its agent. Asleep, every present
+    /// host is in the pass's own terminate list, which `late_agents` leaves out.
     #[tokio::test(start_paused = true)]
     async fn agent_deadline_leaves_an_asleep_fleet_alone() {
         let fake = Arc::new(FakeHosts::default());
@@ -2824,6 +2853,85 @@ mod tests {
         assert!(!r.terminates().is_empty(), "the asleep rule ran");
         let logs = r.logs.text();
         assert!(!logs.contains("never said hello"), "{logs}");
+    }
+
+    /// A coordinator that does not own the state object may not hold the agents'
+    /// connections, so no deadline runs until it does, and then each starts in full.
+    #[tokio::test(start_paused = true)]
+    async fn agent_deadline_waits_until_the_state_is_owned() {
+        let fake = Arc::new(FakeHosts::default());
+        fake.hosts
+            .lock()
+            .unwrap()
+            .insert("r".into(), vec![host("i-a", "running", Market::Spot)]);
+        let r = DeadlineRun::start_with(fake, "awake", &["r"], false);
+        r.until(700).await;
+        assert!(r.terminates().is_empty(), "{:?}", r.fake.calls());
+        r.owned.send(true).unwrap();
+        // The clock starts at the first owned pass, at most a 15 s poll after 700 s.
+        r.until(990).await;
+        assert!(r.terminates().is_empty(), "{:?}", r.fake.calls());
+        r.until(1040).await;
+        assert_eq!(r.terminates(), vec!["terminate r i-a".to_string()]);
+    }
+
+    /// A hello is refused while any region cannot be listed, so no deadline runs then: a
+    /// host in a listed region is not blamed for a refusal of the coordinator's own.
+    #[tokio::test(start_paused = true)]
+    async fn agent_deadline_waits_while_a_region_cannot_be_listed() {
+        let fake = Arc::new(FakeHosts::default());
+        fake.hosts
+            .lock()
+            .unwrap()
+            .insert("a".into(), vec![host("i-a", "running", Market::Spot)]);
+        fake.hosts
+            .lock()
+            .unwrap()
+            .insert("b".into(), vec![host("i-b", "running", Market::Spot)]);
+        fake.fail_lists.lock().unwrap().insert("a".into(), u32::MAX);
+        let r = DeadlineRun::start_with(fake, "awake", &["a", "b"], true);
+        r.until(700).await;
+        assert!(r.terminates().is_empty(), "{:?}", r.fake.calls());
+    }
+
+    /// A hello accepted while a pass is under way spares its host in that pass.
+    #[tokio::test(start_paused = true)]
+    async fn agent_deadline_spares_a_host_heard_from_during_the_pass() {
+        let r = DeadlineRun::awake();
+        r.until(10).await;
+        let a = r.first_host();
+        // The pass at the 302 s deadline waits inside its list until the hello is sent.
+        r.until(295).await;
+        let held = r.fake.hold_lists.clone().lock_owned().await;
+        r.until(305).await;
+        r.hellos.send(a).unwrap();
+        r.until(306).await;
+        drop(held);
+        r.until(700).await;
+        assert!(r.terminates().is_empty(), "{:?}", r.fake.calls());
+    }
+
+    /// A hello only spares a host: hellos arriving do not start passes of their own.
+    #[tokio::test(start_paused = true)]
+    async fn agent_hellos_do_not_start_passes() {
+        let r = DeadlineRun::awake();
+        r.until(60).await;
+        r.hellos.send(r.first_host()).unwrap();
+        r.until(100).await;
+        let lists = |r: &DeadlineRun| {
+            r.fake
+                .calls()
+                .iter()
+                .filter(|c| c.starts_with("list"))
+                .count()
+        };
+        let before = lists(&r);
+        for i in 0..30 {
+            r.hellos.send(format!("i-other-{i}")).unwrap();
+            r.until(101 + 2 * i).await;
+        }
+        let passes = lists(&r) - before;
+        assert!(passes <= 5, "{passes} passes in 60 s of hellos");
     }
 
     /// A terminate that fails is asked again on a later pass, and then the host is replaced.

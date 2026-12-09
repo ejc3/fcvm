@@ -5385,6 +5385,7 @@ async fn a_renders_group_reports_no_gpu_hosts() {
         power_rx,
         drain_rx,
         hello_rx,
+        tokio::sync::watch::channel(true).1,
         handle,
     ));
     until_hosts(&renders, "the renders host", |f| {
