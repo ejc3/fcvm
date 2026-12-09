@@ -299,6 +299,7 @@ struct Unheard {
     /// Terminated for its deadline: not asked again while lists still show it running.
     terminated: bool,
     /// Its console was read before its terminate: not read again for a retried terminate.
+    /// Cleared when the host is deferred, so its console is read again when it is due.
     console_read: bool,
 }
 
@@ -999,7 +1000,8 @@ fn note_failure(failed: &mut HashMap<String, Instant>, region: String, at: Insta
 }
 
 /// Terminate the hosts of `late` (by region) whose agent never said hello. First every one's
-/// console is read and logged, once per host and all at the same time ([`log_consoles`]), so
+/// console is read and logged, once per terminate it is due for (again after a deferral) and
+/// all at the same time ([`log_consoles`]), so
 /// a pass waits one request timeout for them however many regions it covers. Then, just
 /// before each region's request, the hellos and the hello checks' failed listings that
 /// arrived meanwhile are taken in: a host heard from is kept, and so is one whose region's
