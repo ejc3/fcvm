@@ -411,9 +411,23 @@ fn the_exec_helpers_refuse_a_command_that_is_itself_a_shell_dash_c() {
             format!("{shell} -c 'x'|grep y"),
             format!("{shell} -c 'echo \"$1\"' sh arg"),
             format!("{shell} -c true; echo done"),
+            format!("{shell} -c true > /tmp/out 2>&1 && echo done"),
+            format!("{shell} -c true >/dev/null 2>&1 &"),
         ] {
             assert_eq!(common::exec_script(&[ok.as_str()]).unwrap(), ok);
         }
+        for refused in [
+            format!("{shell} -c dd >/dev/null of=/tmp/example-output bs=1 count=1"),
+            format!("{shell} -c dd > /tmp/out of=/tmp/example-output"),
+        ] {
+            let r = common::exec_script(&[refused.as_str()]);
+            assert!(r.is_err(), "{refused} was accepted: {r:?}");
+        }
+        let split = common::exec_script(&[shell, "-c", "dd >/dev/null of=/tmp/example-output"]);
+        assert!(
+            split.is_err(),
+            "{shell} -c split with a redirection was accepted: {split:?}"
+        );
     }
     assert_eq!(
         common::exec_script(&["dd if=/dev/zero of=f 2>&1 && echo done"]).unwrap(),
