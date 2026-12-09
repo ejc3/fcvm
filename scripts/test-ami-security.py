@@ -336,6 +336,8 @@ ip-192-0-2-42 login: [   26.214015] cloud-init[1469]: Fetched 38.5 MB in 5s (823
         deps = script.index("apt_get install -y build-essential")
         self.assertLess(update, upgrade)
         self.assertLess(run, deps)
+        self.assertIn('tag_failed "${LINENO}" "unattended-upgrade"', script[upgrade:deps])
+        self.assertNotIn("|| true", script[upgrade:deps])
         self.assertNotRegex(script[upgrade:deps], r"(?m)^\s*(reboot|shutdown|systemctl reboot)\b")
 
     def test_cache_never_returns_pending_or_failed_images(self):
