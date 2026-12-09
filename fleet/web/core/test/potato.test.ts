@@ -32,6 +32,7 @@ import {
   type PotatoInput,
   type RingTile,
   placeLabels,
+  wrappedLines,
   placeReadout,
   tileReadout,
 } from "../potato.ts";
@@ -782,19 +783,6 @@ describe("the readout card stays inside the stage", () => {
 
 describe("the text under a tile stays inside the stage and off the other tiles", () => {
   const LATE = "waited 284 ms for a CPU";
-  /** Greedy word wrap at the page's mono advance. */
-  const wrappedLines = (text: string, width: number) => {
-    let lines = 1;
-    let used = 0;
-    for (const word of text.split(" ")) {
-      const len = word.length * 8.6;
-      if (used > 0 && used + 8.6 + len > width) {
-        lines++;
-        used = len;
-      } else used += (used > 0 ? 8.6 : 0) + len;
-    }
-    return lines;
-  };
   const apart = (a: Box, b: Box) => a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y;
   for (const [name, w, h] of [["320 px", 288, 288], ["360 px", 328, 328], ["a desktop", 880, 710]] as const) {
     for (const n of [16, 32, 64, 96]) {
@@ -835,6 +823,12 @@ describe("the text under a tile stays inside the stage and off the other tiles",
       });
     }
   }
+  it("a text that fits its width exactly is one line, whatever its words", () => {
+    // 40 characters: 40 * 8.6 is a whole number of px, and the running sum of its words' widths can come out a hair over it
+    const text = "aaaaaaaaaa bbbbbbbbbbbb cccccccc ddddd e";
+    expect(text.length).toBe(40);
+    expect(wrappedLines(text, Math.ceil(text.length * 8.6))).toBe(1);
+  });
   it("a tile with no text has no place", () => {
     const area = { x: 0, y: 0, w: 328, h: 328 };
     const g = ringGeometry(area, 8);

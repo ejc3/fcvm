@@ -324,12 +324,12 @@ const LABEL_MAX_LINES = 3;
 const LABEL_MAX_PUSH = 40;
 
 /** The lines `text` takes in a box `width` px wide, breaking at spaces, at the page's mono advance. */
-function wrappedLines(text: string, width: number): number {
+export function wrappedLines(text: string, width: number): number {
   let lines = 1;
   let used = 0;
   for (const word of text.split(" ")) {
     const len = word.length * LABEL_CHAR_W;
-    if (used > 0 && used + LABEL_CHAR_W + len > width) {
+    if (used > 0 && used + LABEL_CHAR_W + len > width + 1e-6) {
       lines++;
       used = len;
     } else used += (used > 0 ? LABEL_CHAR_W : 0) + len;
