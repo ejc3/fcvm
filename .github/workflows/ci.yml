@@ -150,6 +150,7 @@ jobs:
           python3 -m unittest discover -s bench/chromium -p 'test_*.py' -v
           python3 -m unittest discover -s bench/gpu-restore -p 'test_*.py' -v
           python3 -m unittest discover -s bench/boot-race -p 'test_*.py' -v
+          python3 -m unittest discover -s fleet/potato/bench -p 'test_*.py' -v
       - name: Every file the tests read runs this job
         shell: bash
         run: python3 -B scripts/ci-trigger-paths.py check --job bench-tests --output bench

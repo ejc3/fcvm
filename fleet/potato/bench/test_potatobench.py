@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -197,6 +198,162 @@ class LadderExit(unittest.TestCase):
                     asyncio.run(pb.cmd_ladder(a))
         self.assertIn("status 1", str(e.exception.code))
         self.assertEqual(calls, ["start", "play 2", "quiesce"])
+
+
+def kill_quietly(pid):
+    try:
+        os.kill(pid, 9)
+    except ProcessLookupError:
+        pass
+
+
+BOUND_POLLS = 1200  # 60 s hang guard at 50 ms
+
+
+class FailedStart(unittest.TestCase):
+    """Every player's fcvm exits at once (a refused routed preflight): the bench must say so and exit."""
+
+    BOUND = 60  # a hang guard, not a timing assumption: the fixed bench exits in well under a second
+
+    def run_burst(self, forwarding):
+        with tempfile.TemporaryDirectory() as d:
+            fake = os.path.join(d, "fcvm")
+            started = os.path.join(d, "started")
+            with open(fake, "w") as f:
+                f.write(f"#!/bin/sh\n: > {started}\n"
+                        "echo '2026-12-09T00:00:00.000000Z ERROR fcvm: routed mode preflight check failed' >&2\n"
+                        "exit 1\n")
+            os.chmod(fake, 0o755)
+            fwd = os.path.join(d, "forwarding")
+            with open(fwd, "w") as f:
+                f.write(forwarding)
+            env = dict(os.environ, FCVM=fake, POTATO_PREFIX="fd99::/80", POTATO_REPORT_PORT="0",
+                       POTATO_SINK_PORT="0", POTATO_IPV6_FORWARDING_PATH=fwd)
+            try:
+                p = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                                 "potatobench.py"),
+                                    "burst", "--concurrency", "64", "--trials", "2", os.path.join(d, "out")],
+                                   env=env, capture_output=True, text=True, timeout=self.BOUND)
+            except subprocess.TimeoutExpired:
+                self.fail(f"burst still running {self.BOUND} s after every player's fcvm exited")
+            return p, os.path.exists(started)
+
+    def test_burst_exits_with_the_first_players_error_when_every_fcvm_fails(self):
+        # The old hang needs boots mid-spawn when the first one fails: many players, and twice.
+        for attempt in range(2):
+            p, _ = self.run_burst("1\n")
+            self.assertNotEqual(p.returncode, 0, f"attempt {attempt}")
+            self.assertIn("fcvm exited with status 1 before it said hello", p.stderr)
+            self.assertIn("routed mode preflight check failed", p.stderr)
+
+    def test_burst_refuses_before_any_player_starts_when_ipv6_forwarding_is_off(self):
+        p, started = self.run_burst("0\n")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("sysctl -w net.ipv6.conf.all.forwarding=1", p.stderr)
+        self.assertIn("forwarding", p.stderr)
+        self.assertFalse(started, "a player's fcvm was started")
+
+    def test_a_failure_stops_the_players_that_are_still_running(self):
+        with tempfile.TemporaryDirectory() as d:
+            fake = os.path.join(d, "fcvm")
+            with open(fake, "w") as f:
+                f.write(f"#!/bin/sh\n"
+                        f"if [ \"$(echo $@ | grep -c 'POTATO_PLAYER=0 ')\" = 1 ]; then\n"
+                        f"  n=0; while [ $(ls {d}/pid.* 2>/dev/null | wc -l) -lt 3 ] && [ $n -lt 300 ]; do n=$((n+1)); sleep 0.05; done\n"
+                        "  echo '2026-12-09T00:00:00.000000Z ERROR fcvm: boom' >&2; exit 1\n"
+                        "fi\n"
+                        f"echo $$ > {d}/pid.$$\nexec sleep 300\n")
+            os.chmod(fake, 0o755)
+            fwd = os.path.join(d, "forwarding")
+            with open(fwd, "w") as f:
+                f.write("1\n")
+            env = dict(os.environ, FCVM=fake, POTATO_PREFIX="fd99::/80", POTATO_REPORT_PORT="0",
+                       POTATO_SINK_PORT="0", POTATO_IPV6_FORWARDING_PATH=fwd)
+            p = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                             "potatobench.py"),
+                                "burst", "--concurrency", "2", "--trials", "2", os.path.join(d, "out")],
+                               env=env, capture_output=True, text=True, timeout=self.BOUND)
+            pids = [int(n.split(".")[1]) for n in os.listdir(d) if n.startswith("pid.")]
+
+            for pid in pids:
+                self.addCleanup(kill_quietly, pid)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertGreaterEqual(len(pids), 3)
+            alive = []
+            for pid in pids:
+                # SIGTERM was sent; wait for the exit itself (a hang guard, not a timing assumption)
+                for _ in range(BOUND_POLLS):
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        break
+                    time.sleep(0.05)
+                else:
+                    alive.append(pid)
+            self.assertEqual(alive, [], "player processes still running after the bench exited")
+
+    def test_a_successful_run_exits_even_when_a_leftover_task_ignores_its_cancel(self):
+        code = ("import asyncio, sys; sys.argv = ['x', 'burst', sys.argv[1]]; import potatobench as pb\n"
+                "async def stubborn():\n"
+                "    while True:\n"
+                "        try:\n            await asyncio.sleep(3600)\n"
+                "        except asyncio.CancelledError:\n            pass\n"
+                "async def broken_teardown():\n"
+                "    try:\n        await asyncio.sleep(3600)\n"
+                "    finally:\n        raise RuntimeError('teardown failed')\n"
+                "class P:\n    pass\n"
+                "async def ok(a):\n"
+                "    asyncio.create_task(stubborn()); asyncio.create_task(broken_teardown())\n"
+                "    p = P(); p.proc = await asyncio.create_subprocess_exec('sh', '-c', 'echo $$ > ' + a.out + '.pid; exec sleep 300', start_new_session=True, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)\n"
+                "    pb.STARTED.append(p)\n"
+                "    import os\n"
+                "    while not (os.path.exists(a.out + '.pid') and open(a.out + '.pid').read().strip()):\n"
+                "        await asyncio.sleep(0.01)\n"
+                "pb.require_ipv6_forwarding = lambda: None\n"
+                "pb.cmd_burst = ok\n"
+                "pb.main()\n")
+        with tempfile.TemporaryDirectory() as d:
+            p = subprocess.run([sys.executable, "-c", code, os.path.join(d, "out")], cwd=os.path.dirname(
+                os.path.abspath(__file__)), env=dict(os.environ, POTATO_EXIT_GRACE="0.5"),
+                capture_output=True, text=True, timeout=self.BOUND)
+            pid = int(open(os.path.join(d, "out.pid")).read())
+            self.addCleanup(kill_quietly, pid)
+            self.assertEqual((p.returncode, p.stderr), (0, ""))
+            for _ in range(BOUND_POLLS):
+                try:
+                    if open(f"/proc/{pid}/stat").read().split(")")[-1].split()[0] == "Z":
+                        break
+                except FileNotFoundError:
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail("the player's process outlived the bench")
+
+    def test_a_successful_run_leaves_stderr_empty_and_a_failure_prints_its_traceback(self):
+        code = ("import asyncio, sys; out = sys.argv[1]; sys.argv = ['x', 'burst', out]; import potatobench as pb\n"
+                "async def broken_teardown():\n"
+                "    try:\n        await asyncio.sleep(3600)\n"
+                "    finally:\n        raise RuntimeError('teardown failed')\n"
+                "async def ok(a):\n    asyncio.create_task(asyncio.Event().wait())\n"
+                "    if out.endswith('broken'):\n        asyncio.create_task(broken_teardown()); await asyncio.sleep(0)\n"
+                "async def bad(a):\n    raise KeyError('missing')\n"
+                "pb.require_ipv6_forwarding = lambda: None\n"
+                "pb.cmd_burst = bad if out.endswith('bad') else ok\n"
+                "pb.main()\n")
+        here = os.path.dirname(os.path.abspath(__file__))
+        with tempfile.TemporaryDirectory() as d:
+            ok = subprocess.run([sys.executable, "-c", code, os.path.join(d, "ok")], cwd=here,
+                                capture_output=True, text=True, timeout=self.BOUND)
+            broken = subprocess.run([sys.executable, "-c", code, os.path.join(d, "broken")], cwd=here,
+                                    capture_output=True, text=True, timeout=self.BOUND)
+            bad = subprocess.run([sys.executable, "-c", code, os.path.join(d, "bad")], cwd=here,
+                                 capture_output=True, text=True, timeout=self.BOUND)
+        self.assertEqual((ok.returncode, ok.stderr), (0, ""))
+        self.assertEqual((broken.returncode, broken.stderr), (0, ""), "a cancelled leftover's teardown error")
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn("Traceback", bad.stderr)
+        self.assertIn("KeyError", bad.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -198,6 +198,8 @@ while IFS= read -r f; do
     # them, and the mock's shape test compares against it), so a change there runs fleet-web.
     fleet/core/*) code=true; web=true; echo "code path (fleet web reads it): $f" ;;
     # fleet/potato is a workspace member too (the potato player); lint formats it.
+    # fleet/potato/bench holds python tests (test_potatobench.py) that bench-tests runs.
+    fleet/potato/bench/*) code=true; bench=true; echo "code path, and a bench test: $f" ;;
     fleet/potato/*) code=true; echo "code path: $f" ;;
     # The fleet web page is TypeScript with its own suite (fleet-web);
     # the VM matrix does not build or run it. Like bench/, it precedes
