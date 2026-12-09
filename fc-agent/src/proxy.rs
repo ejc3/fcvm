@@ -302,6 +302,7 @@ pub async fn run_egress_proxy(gen_tx: watch::Sender<u64>) {
     // so a connection made while no agent runs waits for the next one instead of meeting
     // a REDIRECT to a port nothing listens on (#2305).
     let listener_v4 = match kept_listener(
+        &SystemdStore,
         crate::fdstore::EGRESS_PROXY_V4,
         "127.0.0.1",
         PROXY_LISTEN_PORT,
@@ -333,6 +334,7 @@ pub async fn run_egress_proxy(gen_tx: watch::Sender<u64>) {
     }
 
     let listener_v6 = match kept_listener(
+        &SystemdStore,
         crate::fdstore::EGRESS_PROXY_V6,
         "::1",
         PROXY_LISTEN_PORT,
@@ -729,32 +731,60 @@ async fn relay_connection(
 /// the default backlog of 128 causes accept queue overflow under load.
 const LISTEN_BACKLOG: u32 = 8192;
 
-/// Bind a TCP listener with a large backlog.
-/// Uses TcpSocket to control the listen() backlog parameter, which
-/// TcpListener::bind() hardcodes to 128.
-/// The listener on `addr`:`port` systemd kept under `name` for this agent, or a new one,
-/// which goes into systemd's store. A stored descriptor that is not a socket listening on
-/// that address is closed, and a new listener bound.
+/// Where the egress listeners are kept between agents: systemd's descriptor store, or a
+/// test's stand-in.
+trait ListenerStore {
+    fn take(&self, name: &str) -> Option<std::os::fd::OwnedFd>;
+    fn forget(&self, name: &str) -> anyhow::Result<()>;
+    fn keep(&self, name: &str, listener: &TcpListener) -> anyhow::Result<()>;
+}
+
+/// systemd's descriptor store (`crate::fdstore`).
+struct SystemdStore;
+
+impl ListenerStore for SystemdStore {
+    fn take(&self, name: &str) -> Option<std::os::fd::OwnedFd> {
+        crate::fdstore::take(name)
+    }
+    fn forget(&self, name: &str) -> anyhow::Result<()> {
+        crate::fdstore::forget(name)
+    }
+    fn keep(&self, name: &str, listener: &TcpListener) -> anyhow::Result<()> {
+        crate::fdstore::keep(name, listener)
+    }
+}
+
+/// The listener on `addr`:`port` the store kept under `name` for this agent, or a new one,
+/// which goes into the store. A kept descriptor that is not a socket listening on that
+/// address is closed and removed from the store before a new listener is bound: systemd
+/// still holds its own copy, which would keep the port from the bind, take a slot of the
+/// store, and be passed to the next agent again beside the new one.
 async fn kept_listener(
+    store: &impl ListenerStore,
     name: &str,
     addr: &str,
     port: u16,
     ipv6: bool,
 ) -> Result<TcpListener, std::io::Error> {
-    if let Some(fd) = crate::fdstore::take(name) {
+    if let Some(fd) = store.take(name) {
         match adopt_listener(fd, addr, port) {
             Ok(listener) => {
                 eprintln!("[fc-agent] egress proxy took {name} over from the agent before it");
                 return Ok(listener);
             }
-            Err(e) => eprintln!(
-                "[fc-agent] WARNING: the stored {name} is not the egress listener ({e}); \
-                 binding a new one"
-            ),
+            Err(e) => {
+                eprintln!(
+                    "[fc-agent] WARNING: the stored {name} is not the egress listener ({e}); \
+                     binding a new one"
+                );
+                if let Err(e) = store.forget(name) {
+                    eprintln!("[fc-agent] WARNING: {name} stays in systemd's store: {e:#}");
+                }
+            }
         }
     }
     let listener = bind_with_backlog(addr, port, ipv6).await?;
-    if let Err(e) = crate::fdstore::keep(name, &listener) {
+    if let Err(e) = store.keep(name, &listener) {
         eprintln!(
             "[fc-agent] WARNING: {name} is not kept for the next agent: {e:#}; connections \
              made while no agent runs are refused"
@@ -794,6 +824,9 @@ fn adopt_listener(fd: std::os::fd::OwnedFd, addr: &str, port: u16) -> std::io::R
     TcpListener::from_std(listener)
 }
 
+/// Bind a TCP listener with a large backlog.
+/// Uses TcpSocket to control the listen() backlog parameter, which
+/// TcpListener::bind() hardcodes to 128.
 async fn bind_with_backlog(
     addr: &str,
     port: u16,
@@ -1069,6 +1102,52 @@ fn get_original_dst_v6(fd: std::os::fd::RawFd) -> anyhow::Result<(Ipv6Addr, u16)
 
 #[cfg(test)]
 mod tests {
+    /// A store that records what the agent asked of it, holding one descriptor to hand over.
+    struct RecordingStore {
+        kept: std::sync::Mutex<Option<std::os::fd::OwnedFd>>,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl super::ListenerStore for RecordingStore {
+        fn take(&self, name: &str) -> Option<std::os::fd::OwnedFd> {
+            self.calls.lock().unwrap().push(format!("take {name}"));
+            self.kept.lock().unwrap().take()
+        }
+        fn forget(&self, name: &str) -> anyhow::Result<()> {
+            self.calls.lock().unwrap().push(format!("forget {name}"));
+            Ok(())
+        }
+        fn keep(&self, name: &str, _: &tokio::net::TcpListener) -> anyhow::Result<()> {
+            self.calls.lock().unwrap().push(format!("keep {name}"));
+            Ok(())
+        }
+    }
+
+    /// A kept descriptor the agent cannot use is removed from the store before the new
+    /// listener is bound and kept: systemd's copy would otherwise go on holding what it is
+    /// bound to, and be passed to every later agent beside the new one.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_kept_descriptor_that_is_not_the_listener_is_removed_from_the_store() {
+        // Listening, but not on the address asked for (port 0 binds a port of its own).
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let store = RecordingStore {
+            kept: std::sync::Mutex::new(Some(other.into())),
+            calls: std::sync::Mutex::new(Vec::new()),
+        };
+        let listener = super::kept_listener(&store, "egress-proxy-v4", "127.0.0.1", 0, false)
+            .await
+            .unwrap();
+        assert!(listener.local_addr().unwrap().port() != 0);
+        assert_eq!(
+            *store.calls.lock().unwrap(),
+            [
+                "take egress-proxy-v4",
+                "forget egress-proxy-v4",
+                "keep egress-proxy-v4"
+            ]
+        );
+    }
+
     /// Both families return a connection to a guest-local address before the catch-all
     /// REDIRECT, so the guest's own listeners stay reachable at every address it holds.
     #[test]

@@ -67,7 +67,12 @@ pub fn init() {
             unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
             if let Some(name) = name {
                 eprintln!("[fc-agent] systemd passed {name:?} from its descriptor store");
-                taken.insert(name, owned);
+                if taken.insert(name.clone(), owned).is_some() {
+                    eprintln!(
+                        "[fc-agent] WARNING: systemd passed more than one {name:?}; the \
+                         earlier one is closed"
+                    );
+                }
             }
         }
         Store {
@@ -120,17 +125,83 @@ pub fn keep(name: &str, fd: &impl AsRawFd) -> anyhow::Result<()> {
     send_fdstore(socket, name, fd.as_raw_fd())
 }
 
+/// How long `forget` waits for systemd to have read its request.
+const FORGET_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Ask systemd to close and drop every descriptor it stores under `name`, and wait until it
+/// has read the request. A descriptor the agent was passed and does not use stays in the
+/// store otherwise: it holds what it is bound to (a stored listener holds its port against
+/// the agent's own bind) and a slot of `FileDescriptorStoreMax=`, and the next agent is
+/// passed it again beside whatever replaced it.
+pub fn forget(name: &str) -> anyhow::Result<()> {
+    let socket = STORE
+        .get()
+        .and_then(|store| store.notify_socket.as_deref())
+        .ok_or_else(|| anyhow::anyhow!("systemd gave this agent no NOTIFY_SOCKET"))?;
+    forget_at(socket, name, FORGET_WAIT)
+}
+
+/// `forget` with systemd at `socket`. systemd reads its notifications in order, so once it
+/// has closed the pipe end sent with `BARRIER=1` (sd_notify_barrier) it has acted on the
+/// removal before it.
+fn forget_at(socket: &str, name: &str, wait: std::time::Duration) -> anyhow::Result<()> {
+    use anyhow::Context;
+    check_name(name)?;
+    notify(socket, &format!("FDSTOREREMOVE=1\nFDNAME={name}\n"), None)
+        .with_context(|| format!("removing {name:?} from systemd's store at {socket:?}"))?;
+    let (read_end, write_end) =
+        nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).context("making the barrier's pipe")?;
+    notify(socket, "BARRIER=1\n", Some(write_end.as_raw_fd()))
+        .with_context(|| format!("sending systemd at {socket:?} a barrier"))?;
+    drop(write_end);
+    let mut fds = [libc::pollfd {
+        fd: read_end.as_raw_fd(),
+        events: 0,
+        revents: 0,
+    }];
+    let timeout = libc::c_int::try_from(wait.as_millis()).unwrap_or(libc::c_int::MAX);
+    loop {
+        // SAFETY: `fds` holds one open descriptor and outlives the call.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 1, timeout) };
+        if rc < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        anyhow::ensure!(
+            rc >= 0,
+            "waiting for systemd: {}",
+            std::io::Error::last_os_error()
+        );
+        anyhow::ensure!(
+            rc > 0,
+            "systemd at {socket:?} did not read the removal of {name:?} within {wait:?}"
+        );
+        return Ok(());
+    }
+}
+
 /// Send systemd at `socket` the notification that stores `fd` under `name`.
 fn send_fdstore(socket: &str, name: &str, fd: RawFd) -> anyhow::Result<()> {
+    use anyhow::Context;
+    check_name(name)?;
+    notify(socket, &format!("FDSTORE=1\nFDNAME={name}\n"), Some(fd))
+        .with_context(|| format!("storing {name:?} with systemd at {socket:?}"))
+}
+
+fn check_name(name: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !name.is_empty() && !name.contains(':') && name.len() <= 255,
+        "{name:?} is not a descriptor store name"
+    );
+    Ok(())
+}
+
+/// Send systemd at `socket` one notification, with `fd` attached when there is one.
+fn notify(socket: &str, message: &str, fd: Option<RawFd>) -> anyhow::Result<()> {
     use anyhow::Context;
     use nix::sys::socket::{
         sendmsg, socket as make_socket, AddressFamily, ControlMessage, MsgFlags, SockFlag,
         SockType, UnixAddr,
     };
-    anyhow::ensure!(
-        !name.is_empty() && !name.contains(':') && name.len() <= 255,
-        "{name:?} is not a descriptor store name"
-    );
     let address = match socket.strip_prefix('@') {
         Some(abstract_name) => UnixAddr::new_abstract(abstract_name.as_bytes()),
         None => UnixAddr::new(socket),
@@ -143,18 +214,18 @@ fn send_fdstore(socket: &str, name: &str, fd: RawFd) -> anyhow::Result<()> {
         None,
     )
     .context("making a socket to notify systemd")?;
-    let message = format!("FDSTORE=1\nFDNAME={name}\n");
     let iov = [std::io::IoSlice::new(message.as_bytes())];
-    let fds = [fd];
+    let fds: Vec<RawFd> = fd.into_iter().collect();
     let rights = [ControlMessage::ScmRights(&fds)];
+    let cmsgs: &[ControlMessage] = if fds.is_empty() { &[] } else { &rights };
     sendmsg(
         sender.as_raw_fd(),
         &iov,
-        &rights,
+        cmsgs,
         MsgFlags::empty(),
         Some(&address),
     )
-    .with_context(|| format!("storing {name:?} with systemd at {socket:?}"))?;
+    .context("sending the notification")?;
     Ok(())
 }
 
@@ -240,6 +311,84 @@ mod tests {
             received.local_addr().unwrap(),
             listener.local_addr().unwrap(),
             "the stored descriptor is not the listener"
+        );
+    }
+
+    /// One datagram from the agent at the fake systemd: its text and the descriptors it
+    /// carried.
+    fn receive(systemd: &std::os::unix::net::UnixDatagram) -> (String, Vec<OwnedFd>) {
+        use nix::sys::socket::{recvmsg, ControlMessageOwned, MsgFlags, UnixAddr};
+        let mut buf = [0u8; 256];
+        let mut iov = [std::io::IoSliceMut::new(&mut buf)];
+        let mut space = nix::cmsg_space!([RawFd; 1]);
+        let msg = recvmsg::<UnixAddr>(
+            systemd.as_raw_fd(),
+            &mut iov,
+            Some(&mut space),
+            MsgFlags::empty(),
+        )
+        .unwrap();
+        let fds = msg
+            .cmsgs()
+            .unwrap()
+            .flat_map(|cmsg| match cmsg {
+                ControlMessageOwned::ScmRights(fds) => fds,
+                _ => Vec::new(),
+            })
+            // SAFETY: each descriptor arrived with the message and is this test's.
+            .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
+            .collect();
+        let len = msg.bytes;
+        (std::str::from_utf8(&buf[..len]).unwrap().to_string(), fds)
+    }
+
+    /// Forgetting a name asks systemd to remove it, then sends a barrier and returns only
+    /// once systemd has closed the barrier's descriptor, which it does after it has acted on
+    /// every notification before it.
+    #[test]
+    fn a_forgotten_name_is_removed_and_waits_for_systemd_to_read_it() {
+        use std::os::unix::net::UnixDatagram;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notify");
+        let systemd = UnixDatagram::bind(&path).unwrap();
+        let socket = path.to_str().unwrap().to_string();
+        let systemd_side = std::thread::spawn(move || {
+            let (removal, fds) = receive(&systemd);
+            assert!(fds.is_empty(), "the removal carried a descriptor");
+            let (barrier, fds) = receive(&systemd);
+            assert_eq!(fds.len(), 1, "the barrier carried no descriptor");
+            // systemd closes the barrier's descriptor once it has read it.
+            drop(fds);
+            (removal, barrier)
+        });
+        forget_at(
+            &socket,
+            EGRESS_PROXY_V4,
+            std::time::Duration::from_secs(120),
+        )
+        .unwrap();
+        let (removal, barrier) = systemd_side.join().unwrap();
+        assert_eq!(removal, "FDSTOREREMOVE=1\nFDNAME=egress-proxy-v4\n");
+        assert_eq!(barrier, "BARRIER=1\n");
+    }
+
+    /// A systemd that never reads the request fails the forget at its bound rather than
+    /// holding the agent.
+    #[test]
+    fn a_forget_that_systemd_never_reads_fails_at_its_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notify");
+        let _systemd = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+        let error = forget_at(
+            path.to_str().unwrap(),
+            EGRESS_PROXY_V4,
+            std::time::Duration::from_millis(50),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("did not read the removal"),
+            "{error:#}"
         );
     }
 }
