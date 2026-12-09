@@ -697,13 +697,14 @@ async fn a_restored_clones_agent_that_dies_before_the_launch_ends_the_vm() -> Re
     const HIT: &str = "Pre-start snapshot hit! Restoring from cached snapshot";
     const WARM: &str = "warm start (snapshot restore detected)";
     const REFUSED: &str = "a restored clone cannot repeat the boot";
-    // No FCVM_NO_SNAPSHOT: the pre-start snapshot is keyed by the failpoint. A run that
+    // Snapshots on whatever the lane (the SnapshotDisabled lane sets FCVM_NO_SNAPSHOT, which
+    // the spawn removes): the pre-start snapshot is keyed by the failpoint. A run that
     // misses makes it and goes on in the VM it snapshotted, which is a source and not a
     // restore, so that run only makes the snapshot; the run after it restores it. The
     // host logs which of the two a run is before the VM starts.
     let spawn = || async {
         let (name, _, _, _) = common::unique_names("agent-death-prestart");
-        common::spawn_fcvm_with_env_and_log_path(
+        common::spawn_fcvm_snapshots_enabled_with_env_and_log_path(
             &[
                 "podman",
                 "run",
