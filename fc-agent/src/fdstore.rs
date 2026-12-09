@@ -128,29 +128,39 @@ pub fn keep(name: &str, fd: &impl AsRawFd) -> anyhow::Result<()> {
 /// How long `forget` waits for systemd to read its request.
 const FORGET_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Ask systemd to close and drop every descriptor it stores under `name`, and wait until it
-/// has read the request. It blocks for up to `FORGET_WAIT`: call it off the async runtime. A descriptor the agent was passed and does not use stays in the
-/// store otherwise: it holds what it is bound to (a stored listener holds its port against
-/// the agent's own bind) and a slot of `FileDescriptorStoreMax=`, and the next agent is
-/// passed it again beside whatever replaced it.
-pub fn forget(name: &str) -> anyhow::Result<()> {
+/// Ask systemd to close and drop every descriptor it stores under `name`, store `fd` under
+/// `name` in their place when there is one, and wait until systemd has read both requests.
+/// It blocks for up to `FORGET_WAIT`: call it off the async runtime. A descriptor the agent
+/// was passed and does not use stays in the store otherwise: it holds what it is bound to (a
+/// stored listener holds its port against the agent's own bind) and a slot of
+/// `FileDescriptorStoreMax=`, and the next agent is passed it again beside whatever replaced
+/// it. Storing the replacement before the wait leaves no moment in which the store lacks it.
+pub fn forget(name: &str, fd: Option<RawFd>) -> anyhow::Result<()> {
     let socket = STORE
         .get()
         .and_then(|store| store.notify_socket.as_deref())
         .ok_or_else(|| anyhow::anyhow!("systemd gave this agent no NOTIFY_SOCKET"))?;
-    forget_at(socket, name, FORGET_WAIT)
+    forget_at(socket, name, fd, FORGET_WAIT)
 }
 
 /// `forget` with systemd at `socket`. systemd reads its notifications in order, so once it
 /// has closed the pipe end sent with `BARRIER=1` (sd_notify_barrier) it has read the
-/// removal before it. It acts on a removal only from the unit's main process
+/// requests before it. It acts on them only from the unit's main process
 /// (`NotifyAccess=main`), which the agent is in `FC_AGENT_SERVICE`; the strace unit takes no
 /// notifications, so the agent there is given no `NOTIFY_SOCKET` and stores nothing.
-fn forget_at(socket: &str, name: &str, wait: std::time::Duration) -> anyhow::Result<()> {
+fn forget_at(
+    socket: &str,
+    name: &str,
+    fd: Option<RawFd>,
+    wait: std::time::Duration,
+) -> anyhow::Result<()> {
     use anyhow::Context;
     check_name(name)?;
     notify(socket, &format!("FDSTOREREMOVE=1\nFDNAME={name}\n"), None)
         .with_context(|| format!("removing {name:?} from systemd's store at {socket:?}"))?;
+    if let Some(fd) = fd {
+        send_fdstore(socket, name, fd)?;
+    }
     let (read_end, write_end) =
         nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).context("making the barrier's pipe")?;
     notify(socket, "BARRIER=1\n", Some(write_end.as_raw_fd()))
@@ -369,6 +379,7 @@ mod tests {
         forget_at(
             &socket,
             EGRESS_PROXY_V4,
+            None,
             std::time::Duration::from_secs(120),
         )
         .unwrap();
@@ -387,6 +398,7 @@ mod tests {
         let error = forget_at(
             path.to_str().unwrap(),
             EGRESS_PROXY_V4,
+            None,
             std::time::Duration::from_millis(50),
         )
         .unwrap_err();
@@ -394,5 +406,39 @@ mod tests {
             format!("{error:#}").contains("did not read the removal"),
             "{error:#}"
         );
+    }
+
+    /// A replacement is removal, then the new descriptor under the same name, then the
+    /// barrier: systemd holds the replacement from the moment it reads the removal.
+    #[test]
+    fn a_replacement_is_stored_before_the_wait() {
+        use std::os::unix::net::UnixDatagram;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notify");
+        let systemd = UnixDatagram::bind(&path).unwrap();
+        let socket = path.to_str().unwrap().to_string();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let expected = listener.local_addr().unwrap();
+        let systemd_side = std::thread::spawn(move || {
+            let (removal, _) = receive(&systemd);
+            let (store, stored) = receive(&systemd);
+            let (barrier, _) = receive(&systemd);
+            (removal, store, stored, barrier)
+        });
+        forget_at(
+            &socket,
+            EGRESS_PROXY_V4,
+            Some(listener.as_raw_fd()),
+            std::time::Duration::from_secs(120),
+        )
+        .unwrap();
+        let (removal, store, mut stored, barrier) = systemd_side.join().unwrap();
+        assert_eq!(removal, "FDSTOREREMOVE=1\nFDNAME=egress-proxy-v4\n");
+        assert_eq!(store, "FDSTORE=1\nFDNAME=egress-proxy-v4\n");
+        assert_eq!(barrier, "BARRIER=1\n");
+        assert_eq!(stored.len(), 1);
+        let stored = std::net::TcpListener::from(stored.remove(0));
+        assert_eq!(stored.local_addr().unwrap(), expected);
     }
 }

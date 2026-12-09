@@ -735,7 +735,9 @@ const LISTEN_BACKLOG: u32 = 8192;
 /// test's stand-in.
 trait ListenerStore {
     fn take(&self, name: &str) -> Vec<std::os::fd::OwnedFd>;
-    async fn forget(&self, name: &str) -> anyhow::Result<()>;
+    /// Remove `name`, store `replacement` under it in its place when there is one, and
+    /// wait until the store has read both.
+    async fn forget(&self, name: &str, replacement: Option<&TcpListener>) -> anyhow::Result<()>;
     fn keep(&self, name: &str, listener: &TcpListener) -> anyhow::Result<()>;
 }
 
@@ -746,12 +748,22 @@ impl ListenerStore for SystemdStore {
     fn take(&self, name: &str) -> Vec<std::os::fd::OwnedFd> {
         crate::fdstore::take(name)
     }
-    async fn forget(&self, name: &str) -> anyhow::Result<()> {
-        // It waits for systemd: off the runtime's workers.
+    async fn forget(&self, name: &str, replacement: Option<&TcpListener>) -> anyhow::Result<()> {
+        // It waits for systemd: off the runtime's workers, with a copy of the replacement
+        // the blocking thread owns.
         let name = name.to_string();
-        tokio::task::spawn_blocking(move || crate::fdstore::forget(&name))
-            .await
-            .map_err(|e| anyhow::anyhow!("the removal's thread: {e}"))?
+        let replacement = replacement
+            .map(|listener| {
+                use std::os::fd::AsFd;
+                listener.as_fd().try_clone_to_owned()
+            })
+            .transpose()?;
+        tokio::task::spawn_blocking(move || {
+            use std::os::fd::AsRawFd;
+            crate::fdstore::forget(&name, replacement.as_ref().map(|fd| fd.as_raw_fd()))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("the removal's thread: {e}"))?
     }
     fn keep(&self, name: &str, listener: &TcpListener) -> anyhow::Result<()> {
         crate::fdstore::keep(name, listener)
@@ -761,9 +773,10 @@ impl ListenerStore for SystemdStore {
 /// The listener on `addr`:`port` the store kept under `name` for this agent, or a new one,
 /// which goes into the store. The first descriptor passed under `name` that is a socket
 /// listening on that address is the listener. When anything passed under `name` is not
-/// used, the name is removed from the store before a listener is bound or kept again:
-/// systemd still holds its own copy of each, which would keep the port from the bind, take
-/// a slot of the store, and be passed to the next agent again beside the listener.
+/// used, the name is removed from the store: systemd still holds its own copy of each, which
+/// would keep the port from the bind, take a slot of the store, and be passed to the next
+/// agent again beside the listener. An adopted listener is stored again in the same request,
+/// so the store never lacks it; with none adopted, the removal is read before the bind.
 async fn kept_listener(
     store: &impl ListenerStore,
     name: &str,
@@ -788,20 +801,15 @@ async fn kept_listener(
     let unused = passed_count - usize::from(adopted.is_some());
     if unused > 0 {
         eprintln!("[fc-agent] removing {name} from systemd's store: {unused} not used");
-        if let Err(e) = store.forget(name).await {
+        if let Err(e) = store.forget(name, adopted.as_ref()).await {
             eprintln!("[fc-agent] WARNING: {name} stays in systemd's store: {e:#}");
         }
     }
-    let listener = match adopted {
-        Some(listener) => {
-            eprintln!("[fc-agent] egress proxy took {name} over from the agent before it");
-            if unused == 0 {
-                return Ok(listener);
-            }
-            listener
-        }
-        None => bind_with_backlog(addr, port, ipv6).await?,
-    };
+    if let Some(listener) = adopted {
+        eprintln!("[fc-agent] egress proxy took {name} over from the agent before it");
+        return Ok(listener);
+    }
+    let listener = bind_with_backlog(addr, port, ipv6).await?;
     if let Err(e) = store.keep(name, &listener) {
         eprintln!(
             "[fc-agent] WARNING: {name} is not kept for the next agent: {e:#}; connections \
@@ -1147,9 +1155,24 @@ mod tests {
             self.calls.lock().unwrap().push(format!("take {name}"));
             std::mem::take(&mut *self.passed.lock().unwrap())
         }
-        async fn forget(&self, name: &str) -> anyhow::Result<()> {
-            self.calls.lock().unwrap().push(format!("forget {name}"));
-            self.systemd_copies.lock().unwrap().clear();
+        async fn forget(
+            &self,
+            name: &str,
+            replacement: Option<&tokio::net::TcpListener>,
+        ) -> anyhow::Result<()> {
+            let mut copies = self.systemd_copies.lock().unwrap();
+            copies.clear();
+            match replacement {
+                Some(listener) => {
+                    use std::os::fd::AsFd;
+                    copies.push(listener.as_fd().try_clone_to_owned().unwrap());
+                    self.calls
+                        .lock()
+                        .unwrap()
+                        .push(format!("forget {name}, storing the listener"));
+                }
+                None => self.calls.lock().unwrap().push(format!("forget {name}")),
+            }
             Ok(())
         }
         fn keep(&self, name: &str, _: &tokio::net::TcpListener) -> anyhow::Result<()> {
@@ -1222,14 +1245,13 @@ mod tests {
                 super::kept_listener(&store, "egress-proxy-v4", "127.0.0.1", port, false)
                     .await
                     .unwrap();
-            // `connect` returned, so the handshake is done and the connection is in the
-            // accept queue of the socket it reached: a non-blocking accept finds it there or
-            // the listener is another socket.
-            let (accepted, _) = listener
-                .into_std()
-                .unwrap()
-                .accept()
-                .expect("the queued connection was not on the adopted listener");
+            // A listener bound anew never receives the queued connection, which reached
+            // the socket that was passed.
+            let (accepted, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(60), listener.accept())
+                    .await
+                    .expect("the queued connection was not on the adopted listener")
+                    .unwrap();
             assert_eq!(
                 accepted.peer_addr().unwrap(),
                 queued.local_addr().unwrap(),
@@ -1239,8 +1261,7 @@ mod tests {
                 store.calls(),
                 [
                     "take egress-proxy-v4",
-                    "forget egress-proxy-v4",
-                    "keep egress-proxy-v4"
+                    "forget egress-proxy-v4, storing the listener"
                 ],
                 "listener_first={listener_first}"
             );
@@ -1492,6 +1513,24 @@ mod tests {
             receivers.push(rx);
         }
         (state, receivers)
+    }
+
+    /// systemd's removal waits up to `fdstore`'s bound for systemd to read it, so it runs on
+    /// a blocking thread and never holds a runtime worker (a guest of one vCPU has one).
+    #[test]
+    fn the_store_removal_waits_off_the_runtime() {
+        let source = include_str!("proxy.rs");
+        let code = source.split("#[cfg(test)]").next().unwrap();
+        let store = &code[code
+            .find("impl ListenerStore for SystemdStore {")
+            .expect("no ListenerStore for SystemdStore")..];
+        let forget = &store[store.find("async fn forget(").expect("no forget")..];
+        let forget = &forget[..forget.find("\n    }\n").unwrap()];
+        assert!(
+            forget.contains("tokio::task::spawn_blocking(move || {")
+                && forget.contains("crate::fdstore::forget(&name,"),
+            "SystemdStore::forget waits for systemd on the runtime:\n{forget}"
+        );
     }
 
     /// A restore waits for the reconnect, so nothing between the end of a session and the

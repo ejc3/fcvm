@@ -1699,12 +1699,24 @@ mod tests {
         let body = &source[..source.find("\n#[cfg(test)]\nmod tests {").unwrap()];
         let run = &body[body.find("pub async fn run() -> Result<()> {").unwrap()..];
         let run = &run[..run.find("\n}\n").unwrap()];
-        let squeezed = run.replace(char::is_whitespace, "");
+        let squeezed: String = run
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<String>()
+            .replace(char::is_whitespace, "");
+        // Without a launch record, a restored clone is refused before the boot command
+        // line's resolvers and address are applied (#2305).
+        let without_record = squeezed
+            .find("iflaunched.is_none(){anyhow::ensure!(!container::restored(")
+            .expect("no restored-clone refusal at the head of the no-record branch");
+        let applied = squeezed[without_record..]
+            .find(
+                ");network::configure_dns_from_cmdline();\
+                 network::configure_ipv6_from_cmdline();}",
+            )
+            .map(|at| without_record + at);
         assert!(
-            squeezed.contains(
-                "iflaunched.is_none(){network::configure_dns_from_cmdline();\
-                 network::configure_ipv6_from_cmdline();}"
-            ),
+            applied.is_some_and(|at| !squeezed[without_record..at].contains('}')),
             "the boot command line's resolvers and address are applied whatever the record"
         );
         let take = squeezed
