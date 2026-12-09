@@ -159,10 +159,12 @@ X
   update-initramfs -u
   update-grub
   install -d /usr/local/lib/fcvm-fleet /var/lib/fcvm-fleet /etc/fcvm-fleet
-  install -m 0755 "$HERE/bind-vfio.sh" "$HERE/store.sh" "$HERE/s3-cat.py" "$HERE/prefetch.sh" "$HERE/warm-root.sh" "$HERE/warm-phone.sh" /usr/local/lib/fcvm-fleet/
+  install -m 0755 "$HERE/bind-vfio.sh" "$HERE/store.sh" "$HERE/s3-cat.py" "$HERE/prefetch.sh" "$HERE/warm-root.sh" "$HERE/warm-phone.sh" "$HERE/log-ship.py" /usr/local/lib/fcvm-fleet/
   install -m 0644 "$HERE/fcvm-fleet-vfio.service" "$HERE/fcvm-fleet-store.service" "$HERE/fcvm-fleet-agent.service" \
-    "$HERE/fcvm-fleet-prefetch.service" /etc/systemd/system/
+    "$HERE/fcvm-fleet-prefetch.service" "$HERE/fcvm-fleet-log-ship.service" /etc/systemd/system/
   systemctl daemon-reload
+  # Conditional on the log.env a launch's user data writes; the builder has none.
+  systemctl enable fcvm-fleet-log-ship.service
   # The agent starts once the store is restored, on a host whose boot wrote agent.env. The
   # prefetch reads the agent's launch files from the root volume first (warm-root.sh).
   systemctl enable fcvm-fleet-vfio.service fcvm-fleet-store.service fcvm-fleet-prefetch.service
@@ -363,10 +365,10 @@ build)
 bake)
   bash "$HERE/../common/install-ip-options.sh"
   pkill -TERM -x fcvm || true; sleep 2
-  install -m 0755 "$HERE/warm.sh" "$HERE/store.sh" "$HERE/s3-cat.py" "$HERE/prefetch.sh" "$HERE/warm-root.sh" "$HERE/warm-phone.sh" /usr/local/lib/fcvm-fleet/
-  install -m 0644 "$HERE/fcvm-fleet-prefetch.service" "$HERE/fcvm-fleet-agent.service" /etc/systemd/system/
+  install -m 0755 "$HERE/warm.sh" "$HERE/store.sh" "$HERE/s3-cat.py" "$HERE/prefetch.sh" "$HERE/warm-root.sh" "$HERE/warm-phone.sh" "$HERE/log-ship.py" /usr/local/lib/fcvm-fleet/
+  install -m 0644 "$HERE/fcvm-fleet-prefetch.service" "$HERE/fcvm-fleet-agent.service" "$HERE/fcvm-fleet-log-ship.service" /etc/systemd/system/
   systemctl daemon-reload
-  systemctl enable fcvm-fleet-prefetch.service
+  systemctl enable fcvm-fleet-prefetch.service fcvm-fleet-log-ship.service
   [ -s /etc/fcvm-fleet/prefetch.list ] || { echo "no /etc/fcvm-fleet/prefetch.list: run the build phase (warm-root.sh)"; exit 1; }
   [ -s /etc/fcvm-fleet/phone.env ] || { echo "no /etc/fcvm-fleet/phone.env: run the build phase (warm-phone.sh)"; exit 1; }
   [ -s /etc/fcvm-fleet/windows.env ] || { echo "no /etc/fcvm-fleet/windows.env: run the build phase (the Windows image)"; exit 1; }
@@ -421,6 +423,7 @@ bake)
   rm -f "$SRC/target"
   $APT clean
   cloud-init clean --logs --seed
+  rm -f /var/lib/fcvm-fleet/log-ship.json
   truncate -s 0 /etc/machine-id
   rm -f /var/lib/fleet-ami/env
   # Every boot empties /tmp (systemd-tmpfiles-setup, `D /tmp`), and the store waits for it
