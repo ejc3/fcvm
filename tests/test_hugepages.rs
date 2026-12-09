@@ -565,7 +565,9 @@ async fn test_balloon_inflate_on_a_hugepage_minor_clone_copies_no_huge_pages() -
         .await?;
         let kept = sum("before the inflate").await?;
 
-        let inflate_mib = HP_TEST_MEM_MIB * 5 / 8;
+        // Half the guest: with the 64 MiB file held in tmpfs, a 512 MiB guest gives the balloon
+        // 311 to 313 MiB at most, so 5/8 (320 MiB) never arrived.
+        let inflate_mib = HP_TEST_MEM_MIB / 2;
         let before = private_hugetlb_mib(vmm)?;
         balloon_to(clone_pid, inflate_mib).await?;
         let after = private_hugetlb_mib(vmm)?;
