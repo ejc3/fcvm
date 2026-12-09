@@ -28,6 +28,11 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
+/// The longest the agent waits between two attempts to reach the coordinator
+/// ([`DialCfg::new`]'s `backoff_max`). A lost connection, a refused hello included, is dialed
+/// again at once; only a failed attempt waits, doubling from `backoff_min` to this.
+pub const BACKOFF_MAX: Duration = Duration::from_secs(30);
+
 pub struct DialCfg {
     pub url: String,
     /// Sent with every connection, e.g. Cloudflare Access's service token
@@ -52,7 +57,7 @@ impl DialCfg {
             url,
             headers,
             backoff_min: Duration::from_secs(1),
-            backoff_max: Duration::from_secs(30),
+            backoff_max: BACKOFF_MAX,
             connect_timeout: Duration::from_secs(3),
             handshake_timeout: Duration::from_secs(10),
             silence: Duration::from_secs(15),

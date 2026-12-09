@@ -121,9 +121,10 @@ pub struct FleetGroup {
 /// An agent's host must be one of this fleet's hosts: an EC2 instance, pending or running,
 /// that a group's driver lists in one of the group's regions (`Purpose=fcvm-fleet-host` for
 /// the GPU hosts, `Purpose=fcvm-fleet-renders` for pages mode's host, and
-/// `Fleet=<fleet>`). A region whose listing fails is passed over: a host found in another
-/// region is checked there, and one found nowhere is refused, naming the failed listings,
-/// and dials again. So a listing failure refuses only hosts that may be in that region.
+/// `Fleet=<fleet>`). Every group's regions are listed concurrently. A region whose listing
+/// fails is passed over: a host found in another region is checked there, and one found
+/// nowhere is refused, naming the failed listings, and dials again. So a listing failure
+/// refuses only hosts that may be in that region.
 pub struct FleetHosts {
     pub groups: Vec<FleetGroup>,
     /// For the refusal's text.
@@ -139,30 +140,38 @@ impl AgentIdentity for FleetHosts {
     ) -> std::result::Result<HostClass, String> {
         let source = source.ok_or("the connection's source address is unknown")?;
         let mut failed: Vec<String> = Vec::new();
-        for g in &self.groups {
-            for region in &g.regions {
-                let hosts = match g.driver.hosts(region).await {
-                    Ok(hosts) => hosts,
-                    Err(e) => {
-                        failed.push(format!(
-                            "listing this fleet's {}s in {region}: {e:#}",
-                            g.class.noun()
-                        ));
-                        continue;
-                    }
-                };
-                if let Some(h) = hosts.iter().find(|h| h.id == host) {
-                    if !h.live() {
-                        return Err(format!("instance {host} is {}", h.state));
-                    }
-                    return if h.sources.iter().any(|s| owns(s, source)) {
-                        Ok(g.class)
-                    } else {
-                        Err(format!(
-                            "the connection comes from {source}, not from instance {host}"
-                        ))
-                    };
+        // Every (group, region) pair is listed at once, so a region whose listing times out
+        // delays a hello by one request timeout, not one per pair ahead of the host's own;
+        // the answers are then read in the pairs' order.
+        let pairs: Vec<(&FleetGroup, &String)> = self
+            .groups
+            .iter()
+            .flat_map(|g| g.regions.iter().map(move |r| (g, r)))
+            .collect();
+        let lists =
+            futures_util::future::join_all(pairs.iter().map(|(g, r)| g.driver.hosts(r))).await;
+        for ((g, region), listed) in pairs.into_iter().zip(lists) {
+            let hosts = match listed {
+                Ok(hosts) => hosts,
+                Err(e) => {
+                    failed.push(format!(
+                        "listing this fleet's {}s in {region}: {e:#}",
+                        g.class.noun()
+                    ));
+                    continue;
                 }
+            };
+            if let Some(h) = hosts.iter().find(|h| h.id == host) {
+                if !h.live() {
+                    return Err(format!("instance {host} is {}", h.state));
+                }
+                return if h.sources.iter().any(|s| owns(s, source)) {
+                    Ok(g.class)
+                } else {
+                    Err(format!(
+                        "the connection comes from {source}, not from instance {host}"
+                    ))
+                };
             }
         }
         if !failed.is_empty() {
@@ -539,5 +548,59 @@ mod tests {
             .await
             .unwrap_err();
         assert!(nowhere.contains("listing this fleet's"), "{nowhere}");
+    }
+
+    /// A hello check lists every region at once: two regions whose listings each take a
+    /// 20 s request timeout and fail delay a host of a third by 20 s, not 40 s, and the
+    /// answers keep their meaning (#2419).
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_listing_delays_a_hello_check_by_one_timeout() {
+        use crate::fleet::coord::hosts::{FakeHosts, Host, Market};
+        let gpu = Arc::new(FakeHosts::default());
+        for r in ["a", "c"] {
+            gpu.fail_lists.lock().unwrap().insert(r.into(), u32::MAX);
+            gpu.list_delay
+                .lock()
+                .unwrap()
+                .insert(r.into(), Duration::from_secs(20));
+        }
+        let renders = Arc::new(FakeHosts::default());
+        renders.hosts.lock().unwrap().insert(
+            "b".into(),
+            vec![Host {
+                id: "i-b".into(),
+                state: "running".into(),
+                market: Market::OnDemand,
+                sources: vec!["203.0.113.7".into()],
+                zone: None,
+            }],
+        );
+        let fleet = FleetHosts {
+            groups: vec![
+                FleetGroup {
+                    class: HostClass::Gpu,
+                    driver: gpu,
+                    regions: vec!["a".into(), "c".into()],
+                },
+                FleetGroup {
+                    class: HostClass::Renders,
+                    driver: renders,
+                    regions: vec!["b".into()],
+                },
+            ],
+            fleet: "test".into(),
+        };
+        let start = tokio::time::Instant::now();
+        let found = fleet.check("i-b", Some(ip("203.0.113.7"))).await;
+        assert_eq!(found, Ok(HostClass::Renders));
+        assert_eq!(start.elapsed(), Duration::from_secs(20));
+        let nowhere = fleet
+            .check("i-x", Some(ip("203.0.113.7")))
+            .await
+            .unwrap_err();
+        assert!(
+            nowhere.contains("in a:") && nowhere.contains("in c:"),
+            "{nowhere}"
+        );
     }
 }
