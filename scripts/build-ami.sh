@@ -425,6 +425,17 @@ else
   echo "WARNING: No NVMe found, using EBS for builds"
 fi
 
+# Apply the security pocket (unattended-upgrade's default origins) before anything is
+# built on the base image. No reboot: the image's next boot picks up a new kernel. The
+# run is retried because the apt timers and Ubuntu Pro's esm-cache can still hold a lock.
+apt_get install -y unattended-upgrades
+for attempt in 1 2 3; do
+  unattended-upgrade -v && break
+  [ "$attempt" = 3 ] && tag_failed "${LINENO}" "unattended-upgrade"
+  echo "unattended-upgrade failed (attempt $attempt of 3)"
+  sleep 30
+done
+
 # Install deps (xz-utils needed for kernel kheaders tarball)
 apt_get install -y build-essential bc bison flex libssl-dev \
   libelf-dev libncurses-dev libdw-dev debhelper-compat rsync kmod cpio curl jq wget git \
