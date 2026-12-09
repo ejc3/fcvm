@@ -287,6 +287,18 @@ class FileTests(unittest.TestCase):
         self.assertEqual("".join(texts[:-1]), "y" * (2 * ls.LINE_MAX + 100))
         self.assertEqual(s.lines[-1][2]["offset"], len(body))
 
+    def test_a_cut_never_splits_a_character(self):
+        body = b"a" * (ls.LINE_MAX - 1) + "é".encode() + b"tail\nnext\n"
+        with open(self.path, "wb") as f:
+            f.write(body)
+        s = self.follow({})
+        wait_for(lambda: s.lines and s.lines[-1][1] == "next", "the line after the cut one")
+        texts = self.texts(s)
+        self.assertNotIn("\ufffd", "".join(texts))
+        self.assertEqual("".join(texts[:-1]), "a" * (ls.LINE_MAX - 1) + "étail")
+        self.assertEqual(s.lines[0][2]["offset"], ls.LINE_MAX - 1)
+        self.assertEqual(s.lines[-1][2]["offset"], len(body))
+
     def test_a_tail_rotated_while_the_service_was_down_is_shipped_first(self):
         with open(self.path, "w") as f:
             f.write("one\ntwo\nthree\n")

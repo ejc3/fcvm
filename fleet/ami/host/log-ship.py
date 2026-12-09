@@ -141,6 +141,16 @@ def journal_lines(stream, cursor):
     raise RuntimeError(f"journalctl exited {proc.wait()}")
 
 
+def utf8_boundary(b):
+    """The length of `b` without a UTF-8 character its end cuts short."""
+    for back in range(1, min(4, len(b)) + 1):
+        c = b[-back]
+        if c & 0xC0 != 0x80:  # ASCII or the first byte of a character
+            need = 1 if c < 0x80 else 2 if c >> 5 == 6 else 3 if c >> 4 == 14 else 4 if c >> 3 == 30 else 1
+            return len(b) - back if need > back else len(b)
+    return len(b)
+
+
 def read_lines(f, stream, inode, offset, at_end, stop):
     """Reads `f` from `offset` until `at_end()` says it is done, one line per newline, cutting
     a line at LINE_MAX bytes so a line that never ends cannot grow without bound. Returns the
@@ -159,10 +169,13 @@ def read_lines(f, stream, inode, offset, at_end, stop):
                 sleep(0.5)
             continue
         if partial:
-            offset += len(partial)
-            text = partial.rstrip(b"\n").decode(errors="replace")
+            cut = len(partial)
+            if not partial.endswith(b"\n") and chunk:
+                cut = utf8_boundary(partial) or cut  # a cut piece ends on a whole character
+            piece, partial = partial[:cut], partial[cut:]
+            offset += len(piece)
+            text = piece.rstrip(b"\n").decode(errors="replace")
             stream.put(int(time.time() * 1000), text, {"inode": inode, "offset": offset})
-            partial = b""
         if last and not chunk:
             break
     return offset
