@@ -27,11 +27,11 @@
         },
         {
             "syscall": "clone",
-            "why": "the VMM thread starting a block worker thread: Firecracker runs a drive on worker threads only when the drive sets num_queues, which fcvm never sends (no_drive_asks_for_worker_threads), and starts them from the VMM thread only for a drive attached to a running VM, which fcvm never does (every_drive_is_attached_before_the_guest_boots). Without it no thread of the VMM can create a thread or a process."
+            "why": "the VMM thread starting a block worker thread: fcvm gives every drive a worker thread (every_drive_config_comes_from_the_one_constructor), and Firecracker starts it from the VMM thread only while the VM is being configured, at attach or restore; fcvm never attaches a drive to a running VM (every_drive_is_attached_before_the_guest_boots), so the VMM thread never starts one once the guest runs. Without it no thread of the VMM can create a thread or a process."
         },
         {
             "syscall": "seccomp",
-            "why": "the VMM thread starting a block worker thread: Firecracker runs a drive on worker threads only when the drive sets num_queues, which fcvm never sends (no_drive_asks_for_worker_threads), and starts them from the VMM thread only for a drive attached to a running VM, which fcvm never does (every_drive_is_attached_before_the_guest_boots). The new thread installs its own filter with it."
+            "why": "the VMM thread starting a block worker thread: fcvm gives every drive a worker thread (every_drive_config_comes_from_the_one_constructor), and Firecracker starts it from the VMM thread only while the VM is being configured, at attach or restore; fcvm never attaches a drive to a running VM (every_drive_is_attached_before_the_guest_boots), so the VMM thread never starts one once the guest runs. The new thread installs its own filter with it."
         },
         {
             "syscall": "prctl",
@@ -39,7 +39,7 @@
                 "index": 0,
                 "val": 15
             },
-            "why": "the VMM thread starting a block worker thread: Firecracker runs a drive on worker threads only when the drive sets num_queues, which fcvm never sends (no_drive_asks_for_worker_threads), and starts them from the VMM thread only for a drive attached to a running VM, which fcvm never does (every_drive_is_attached_before_the_guest_boots). PR_SET_NAME, the new thread's name."
+            "why": "the VMM thread starting a block worker thread: fcvm gives every drive a worker thread (every_drive_config_comes_from_the_one_constructor), and Firecracker starts it from the VMM thread only while the VM is being configured, at attach or restore; fcvm never attaches a drive to a running VM (every_drive_is_attached_before_the_guest_boots), so the VMM thread never starts one once the guest runs. PR_SET_NAME, the new thread's name."
         },
         {
             "syscall": "prctl",
@@ -47,7 +47,7 @@
                 "index": 0,
                 "val": 38
             },
-            "why": "the VMM thread starting a block worker thread: Firecracker runs a drive on worker threads only when the drive sets num_queues, which fcvm never sends (no_drive_asks_for_worker_threads), and starts them from the VMM thread only for a drive attached to a running VM, which fcvm never does (every_drive_is_attached_before_the_guest_boots). PR_SET_NO_NEW_PRIVS, before the new thread's filter."
+            "why": "the VMM thread starting a block worker thread: fcvm gives every drive a worker thread (every_drive_config_comes_from_the_one_constructor), and Firecracker starts it from the VMM thread only while the VM is being configured, at attach or restore; fcvm never attaches a drive to a running VM (every_drive_is_attached_before_the_guest_boots), so the VMM thread never starts one once the guest runs. PR_SET_NO_NEW_PRIVS, before the new thread's filter."
         },
         {
             "syscall": "mmap",
@@ -55,7 +55,7 @@
                 "index": 3,
                 "val": 131106
             },
-            "why": "the VMM thread starting a block worker thread: Firecracker runs a drive on worker threads only when the drive sets num_queues, which fcvm never sends (no_drive_asks_for_worker_threads), and starts them from the VMM thread only for a drive attached to a running VM, which fcvm never does (every_drive_is_attached_before_the_guest_boots). MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, the new thread's stack."
+            "why": "the VMM thread starting a block worker thread: fcvm gives every drive a worker thread (every_drive_config_comes_from_the_one_constructor), and Firecracker starts it from the VMM thread only while the VM is being configured, at attach or restore; fcvm never attaches a drive to a running VM (every_drive_is_attached_before_the_guest_boots), so the VMM thread never starts one once the guest runs. MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, the new thread's stack."
         },
         {
             "syscall": "fcntl",
@@ -63,11 +63,11 @@
                 "index": 1,
                 "val": 1030
             },
-            "why": "the VMM thread starting a block worker thread: Firecracker runs a drive on worker threads only when the drive sets num_queues, which fcvm never sends (no_drive_asks_for_worker_threads), and starts them from the VMM thread only for a drive attached to a running VM, which fcvm never does (every_drive_is_attached_before_the_guest_boots). F_DUPFD_CLOEXEC, the worker's copies of the queue eventfds."
+            "why": "the VMM thread starting a block worker thread: fcvm gives every drive a worker thread (every_drive_config_comes_from_the_one_constructor), and Firecracker starts it from the VMM thread only while the VM is being configured, at attach or restore; fcvm never attaches a drive to a running VM (every_drive_is_attached_before_the_guest_boots), so the VMM thread never starts one once the guest runs. F_DUPFD_CLOEXEC, the worker's copies of the queue eventfds."
         },
         {
             "syscall": "epoll_create1",
-            "why": "the VMM thread starting a block worker thread: Firecracker runs a drive on worker threads only when the drive sets num_queues, which fcvm never sends (no_drive_asks_for_worker_threads), and starts them from the VMM thread only for a drive attached to a running VM, which fcvm never does (every_drive_is_attached_before_the_guest_boots). The worker's event loop."
+            "why": "the VMM thread starting a block worker thread: fcvm gives every drive a worker thread (every_drive_config_comes_from_the_one_constructor), and Firecracker starts it from the VMM thread only while the VM is being configured, at attach or restore; fcvm never attaches a drive to a running VM (every_drive_is_attached_before_the_guest_boots), so the VMM thread never starts one once the guest runs. The worker's event loop."
         },
         {
             "syscall": "ioctl",
@@ -404,19 +404,6 @@
             "rule": {
                 "syscall": "epoll_wait",
                 "comment": "glibc's epoll_wait on x86_64 (musl uses epoll_pwait, which the fork's filter lists)"
-            }
-        },
-        {
-            "arches": [
-                "x86_64",
-                "aarch64"
-            ],
-            "classes": [
-                "vmm"
-            ],
-            "rule": {
-                "syscall": "fstatfs",
-                "comment": "vstate::memory::BackingFileSystem::of: the filesystem of a guest memory backing file (hugetlbfs, shmem or another), read on a File-backed restore; the fork's musl filter does not list it"
             }
         },
         {

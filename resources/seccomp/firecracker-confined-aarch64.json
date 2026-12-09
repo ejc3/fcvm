@@ -1842,10 +1842,6 @@
                 "syscall": "futex"
             },
             {
-                "comment": "vstate::memory::BackingFileSystem::of: the filesystem of a guest memory backing file (hugetlbfs, shmem or another), read on a File-backed restore; the fork's musl filter does not list it",
-                "syscall": "fstatfs"
-            },
-            {
                 "args": [
                     {
                         "comment": "KVM_HAS_DEVICE_ATTR",

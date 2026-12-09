@@ -147,8 +147,8 @@ archives = [
 #   good (#2131). KVM from 6.15 on clears the kick again on the vCPU's first
 #   entry (#2132) unless it carries the patch that keeps it (kernel/README.md):
 #   every x86_64 kernel below that builds KVM does, the host kernel and the guest
-#   kernels that run KVM themselves, and no distribution kernel does. The gpu,
-#   phone and nested amd64 profiles pin the same fix on their own branches, and
+#   kernels that run KVM themselves, and no distribution kernel does. The gpu
+#   and phone profiles pin the same fix on their own branches, and
 #   every_x86_64_firecracker_pin_kicks_runnable_vcpus_on_restore fails when one
 #   of these pins moves to a commit that is not listed as carrying it.
 # - on x86_64 a snapshot holds each vCPU's nested virtualization state
@@ -195,7 +195,7 @@ archives = [
 # Kernel profiles can override with their own firecracker_repo/branch/commit.
 [firecracker]
 repo = "ejc3/firecracker"
-branch = "wip/fcvm-base-2a8d0138-vhost018-nv2-hvtimer-readahead-queues"
+branch = "fcvm/base-block-queues"
 commit = "b13ec9cfe23bec73c84c1b9848e714d3611e92a0"
 
 # Cloud Hypervisor backend (#632), optional VMM selected via --hypervisor cloud-hypervisor.

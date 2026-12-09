@@ -2006,10 +2006,6 @@
             {
                 "comment": "glibc's epoll_wait on x86_64 (musl uses epoll_pwait, which the fork's filter lists)",
                 "syscall": "epoll_wait"
-            },
-            {
-                "comment": "vstate::memory::BackingFileSystem::of: the filesystem of a guest memory backing file (hugetlbfs, shmem or another), read on a File-backed restore; the fork's musl filter does not list it",
-                "syscall": "fstatfs"
             }
         ],
         "filter_action": "allow"
