@@ -255,6 +255,18 @@ impl StoreTemp {
     }
 }
 
+impl StoreTemp {
+    /// Rename the temp onto `dest` without handing the file to the sudo invoker: it keeps
+    /// this process's uid, for a file only this user may own, such as root's record of a
+    /// stored package's digest.
+    pub(crate) fn rename_into(mut self, dest: &Path) -> std::io::Result<()> {
+        std::fs::rename(&self.path, dest)?;
+        self.published = true;
+        self.discard_record();
+        Ok(())
+    }
+}
+
 impl Drop for StoreTemp {
     fn drop(&mut self) {
         if self.published {
