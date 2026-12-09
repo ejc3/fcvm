@@ -29,6 +29,8 @@ import {
   potatoView,
   ringGeometry,
   type PotatoInput,
+  type RingTile,
+  placeLabels,
   placeReadout,
   tileReadout,
 } from "../potato.ts";
@@ -774,4 +776,40 @@ describe("the readout card stays inside the stage", () => {
       }
     });
   }
+});
+
+describe("the text under a tile stays inside the stage and off the other tiles", () => {
+  const LATE = "waited 284 ms for a CPU";
+  for (const [name, w, h] of [["320 px", 288, 288], ["360 px", 328, 328], ["a desktop", 880, 710]] as const) {
+    for (const n of [16, 32, 64, 96]) {
+      it(`on ${name}, in a ring of ${n}, the late text of any tile is placed whole and clear`, () => {
+        const area = { x: 0, y: 0, w, h };
+        const g = ringGeometry(area, n);
+        const make = (late: number) =>
+          g.places.map((c, i) => ({ player: i, box: { x: c.x - g.tile / 2, y: c.y - g.tile / 2, w: g.tile, h: g.tile }, late: i === late ? LATE : null, line: null, label: null }) as unknown as RingTile);
+        for (let i = 0; i < n; i++) {
+          const tiles = make(i);
+          placeLabels(tiles, g.centre, area);
+          const l = tiles[i]!.label!;
+          expect(l, `tile ${i} has a place`).not.toBeNull();
+          expect(l.left, `tile ${i} left`).toBeGreaterThanOrEqual(0);
+          expect(l.left + l.width, `tile ${i} right`).toBeLessThanOrEqual(w);
+          expect(l.top, `tile ${i} top`).toBeGreaterThanOrEqual(0);
+          expect(l.top + 20, `tile ${i} bottom of its first line`).toBeLessThanOrEqual(h);
+          for (const o of tiles) {
+            if (o === tiles[i]) continue;
+            const apart = l.left + l.width <= o.box.x || o.box.x + o.box.w <= l.left || l.top + 20 <= o.box.y || o.box.y + o.box.h <= l.top;
+            expect(apart, `tile ${i}'s text clear of tile ${o.player}`).toBe(true);
+          }
+        }
+      });
+    }
+  }
+  it("a tile with no text has no place", () => {
+    const area = { x: 0, y: 0, w: 328, h: 328 };
+    const g = ringGeometry(area, 8);
+    const tiles = g.places.map((c, i) => ({ player: i, box: { x: c.x - 10, y: c.y - 10, w: 20, h: 20 }, late: null, line: null, label: null }) as unknown as RingTile);
+    placeLabels(tiles, g.centre, area);
+    expect(tiles.every((t) => t.label === null)).toBe(true);
+  });
 });
