@@ -28,8 +28,10 @@ const LISTEN_FDS_START: RawFd = 3;
 struct Store {
     /// Where systemd takes notifications (`NOTIFY_SOCKET`), if the unit takes them.
     notify_socket: Option<String>,
-    /// The descriptors systemd passed this agent, by name, until the agent takes them.
-    passed: Mutex<HashMap<String, OwnedFd>>,
+    /// The descriptors systemd passed this agent, by name, in the order it passed them,
+    /// until the agent takes them. A name can come more than once: a store whose removal
+    /// did not land holds an older descriptor beside the one that replaced it.
+    passed: Mutex<HashMap<String, Vec<OwnedFd>>>,
 }
 
 static STORE: OnceLock<Store> = OnceLock::new();
@@ -67,12 +69,7 @@ pub fn init() {
             unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
             if let Some(name) = name {
                 eprintln!("[fc-agent] systemd passed {name:?} from its descriptor store");
-                if taken.insert(name.clone(), owned).is_some() {
-                    eprintln!(
-                        "[fc-agent] WARNING: systemd passed more than one {name:?}; the \
-                         earlier one is closed"
-                    );
-                }
+                taken.entry(name).or_insert_with(Vec::new).push(owned);
             }
         }
         Store {
@@ -110,10 +107,13 @@ fn passed_descriptors(
         .collect()
 }
 
-/// The descriptor systemd passed under `name`, taken out of the store's hand-over: a second
-/// call for the same name returns None.
-pub fn take(name: &str) -> Option<OwnedFd> {
-    STORE.get()?.passed.lock().unwrap().remove(name)
+/// The descriptors systemd passed under `name`, in the order it passed them, taken out of
+/// the store's hand-over: a second call for the same name returns none.
+pub fn take(name: &str) -> Vec<OwnedFd> {
+    STORE
+        .get()
+        .and_then(|store| store.passed.lock().unwrap().remove(name))
+        .unwrap_or_default()
 }
 
 /// Hand `fd` to systemd's store under `name`. Fails when the unit takes no notifications.
@@ -125,11 +125,11 @@ pub fn keep(name: &str, fd: &impl AsRawFd) -> anyhow::Result<()> {
     send_fdstore(socket, name, fd.as_raw_fd())
 }
 
-/// How long `forget` waits for systemd to have read its request.
+/// How long `forget` waits for systemd to read its request.
 const FORGET_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Ask systemd to close and drop every descriptor it stores under `name`, and wait until it
-/// has read the request. A descriptor the agent was passed and does not use stays in the
+/// has read the request. It blocks for up to `FORGET_WAIT`: call it off the async runtime. A descriptor the agent was passed and does not use stays in the
 /// store otherwise: it holds what it is bound to (a stored listener holds its port against
 /// the agent's own bind) and a slot of `FileDescriptorStoreMax=`, and the next agent is
 /// passed it again beside whatever replaced it.
@@ -142,8 +142,10 @@ pub fn forget(name: &str) -> anyhow::Result<()> {
 }
 
 /// `forget` with systemd at `socket`. systemd reads its notifications in order, so once it
-/// has closed the pipe end sent with `BARRIER=1` (sd_notify_barrier) it has acted on the
-/// removal before it.
+/// has closed the pipe end sent with `BARRIER=1` (sd_notify_barrier) it has read the
+/// removal before it. It acts on a removal only from the unit's main process
+/// (`NotifyAccess=main`), which the agent is in `FC_AGENT_SERVICE`; the strace unit takes no
+/// notifications, so the agent there is given no `NOTIFY_SOCKET` and stores nothing.
 fn forget_at(socket: &str, name: &str, wait: std::time::Duration) -> anyhow::Result<()> {
     use anyhow::Context;
     check_name(name)?;
@@ -159,8 +161,10 @@ fn forget_at(socket: &str, name: &str, wait: std::time::Duration) -> anyhow::Res
         events: 0,
         revents: 0,
     }];
-    let timeout = libc::c_int::try_from(wait.as_millis()).unwrap_or(libc::c_int::MAX);
+    let deadline = std::time::Instant::now() + wait;
     loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let timeout = libc::c_int::try_from(left.as_millis()).unwrap_or(libc::c_int::MAX);
         // SAFETY: `fds` holds one open descriptor and outlives the call.
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), 1, timeout) };
         if rc < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
