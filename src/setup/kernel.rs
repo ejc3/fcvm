@@ -1728,7 +1728,10 @@ fn host_kernel_recipe(script: &str, repo_root: &Path) -> String {
         match line.strip_prefix("PATCHES_DIR=\"") {
             Some(value) => {
                 recipe.push_str("PATCHES_DIR=\"");
-                match value.strip_prefix(&root) {
+                match value
+                    .strip_prefix(&root)
+                    .filter(|rest| rest.starts_with('/') || rest.starts_with('"'))
+                {
                     Some(rest) => {
                         recipe.push_str("<repo>");
                         recipe.push_str(rest);
@@ -1917,7 +1920,9 @@ fn copy_hashing(
 ///
 /// Nothing is created unless `<assets>/kernels`, the parent of the store directory, already
 /// exists: it does on a host whose assets directory is set up, and does not while that
-/// directory is unmounted, where a publish would write into the mount point.
+/// directory is unmounted, where a publish would write into the mount point. The same holds
+/// for the data directory: one that exists, is empty and sits on its parent's device is an
+/// unmounted mount point, and is refused before anything is made.
 async fn publish_host_kernel_package(
     deb: &Path,
     final_path: &Path,
@@ -1937,20 +1942,21 @@ async fn publish_host_kernel_package(
             kernels.display()
         );
     }
+    // The temp's record goes in the data directory. An existing data directory with nothing
+    // in it that sits on its parent's device is a mount point whose volume is not mounted: a
+    // record made there would sit under the mount and be hidden by it. An empty directory
+    // that is a mount point of its own (a fresh volume) is fine.
+    if data_dir_is_unmounted(data_dir) {
+        bail!(
+            "{} is empty and on its parent's device, so the data directory is not set up or \
+             not mounted; mount it or run `fcvm setup`, then install again to store the package",
+            data_dir.display()
+        );
+    }
     match std::fs::create_dir(dir) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e).with_context(|| format!("creating {}", dir.display())),
-    }
-    // The temp's record goes in the data directory. An existing data directory with nothing
-    // in it is a mount point whose volume is not mounted: a record made there would sit
-    // under the mount and be hidden by it.
-    if std::fs::read_dir(data_dir).is_ok_and(|mut entries| entries.next().is_none()) {
-        bail!(
-            "{} is empty, so the data directory is not set up or not mounted; mount it or \
-             run `fcvm setup`, then install again to store the package",
-            data_dir.display()
-        );
     }
     let owners = crate::reclaim::owner_dir_in(data_dir)?;
     // A publish or a record write killed part way left a temp recorded here; this install
@@ -2169,6 +2175,22 @@ fn host_kernel_build_dir_from(value: Option<std::ffi::OsString>) -> PathBuf {
 
 fn host_kernel_build_dir() -> PathBuf {
     host_kernel_build_dir_from(std::env::var_os(HOST_KERNEL_BUILD_DIR_ENV))
+}
+
+/// An existing, empty `data_dir` on the same device as its parent: a mount point with
+/// nothing mounted on it.
+fn data_dir_is_unmounted(data_dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let empty = std::fs::read_dir(data_dir).is_ok_and(|mut entries| entries.next().is_none());
+    if !empty {
+        return false;
+    }
+    let dev = |path: &Path| std::fs::metadata(path).ok().map(|m| m.dev());
+    let parent = data_dir.parent().filter(|p| !p.as_os_str().is_empty());
+    match (dev(data_dir), parent.and_then(dev)) {
+        (Some(own), Some(up)) => own == up,
+        _ => false,
+    }
 }
 
 /// Remove the temps of host kernel publishes that were killed part way. A publish records
@@ -5768,6 +5790,14 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
         );
     }
 
+    /// A patches directory outside the checkout whose path starts with the checkout's text is
+    /// not under the checkout and keeps its path.
+    #[test]
+    fn the_recipe_keeps_a_patches_directory_that_only_shares_the_checkouts_prefix() {
+        let script = "PATCHES_DIR=\"/a-other/p\"\n";
+        assert_eq!(host_kernel_recipe(script, Path::new("/a")), script);
+    }
+
     #[test]
     fn the_stored_host_kernel_package_is_keyed_by_the_build_recipe() {
         let host = amd64_host_kernel();
@@ -5984,12 +6014,14 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
         let t = test_store();
         let deb = t.root.join("built.deb");
         std::fs::write(&deb, b"deb").unwrap();
-        std::fs::create_dir_all(t.stored.parent().unwrap().parent().unwrap()).unwrap();
         std::fs::create_dir(&t.data).unwrap();
         let err = publish_host_kernel_package(&deb, &t.stored, &t.data, &t.digests)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("not mounted"), "{err:#}");
+        assert!(
+            err.to_string().contains("is empty and on its parent"),
+            "{err:#}"
+        );
         assert_eq!(
             std::fs::read_dir(&t.data).unwrap().count(),
             0,
