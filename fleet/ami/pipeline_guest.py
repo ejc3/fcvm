@@ -838,6 +838,7 @@ def unit_census(conf, name, paths):
     out, data = conf["RENDERS_OUT"], paths["data_dir"]
     args = ["--unit", name, "--status", out + ".status.json", "--teardown", out + "/teardown.json",
             "--run-dir", conf["RENDERS_RUN_DIR"], "--state-dir", paths["state_dir"], "--vm-dir", data + "/vm-disks",
+            "--runtime-vm-dir", os.path.dirname(paths["state_dir"]) + "/vm",
             "--data-dir", data, "--snapshot-tag", conf["RENDERS_SNAPSHOT_TAG"]]
     for address in ("127.0.0.1", "127.0.0.3"):
         for port in (80, 443):

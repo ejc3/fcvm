@@ -92,9 +92,9 @@ pub struct AdmitKey(pub [u8; 32]);
 
 impl AdmitKey {
     pub fn random() -> Self {
-        use rand::TryRngCore;
+        use rand::TryRng;
         let mut k = [0u8; 32];
-        rand::rngs::OsRng
+        rand::rngs::SysRng
             .try_fill_bytes(&mut k)
             .expect("the OS random source failed");
         AdmitKey(k)

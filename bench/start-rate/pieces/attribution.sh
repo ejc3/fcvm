@@ -2,6 +2,7 @@
 # Kernel attribution pass for pieces: one cell per piece with kernel.bt running over it
 # (rtnl_mutex hold and wait, RCU syncs, netns cleanup, KVM VM create and destroy, CoW and
 # userfaultfd faults, KVM exits by class, execs).
+# The tracer is kernel.bt, or kernel-kprobe.bt on a kernel without BTF (tracer.sh).
 # Timings from these cells are not measurements: the tracers cost CPU.
 # Usage: attribution.sh OUT_ROOT PIECE[,PIECE...]   (env: C, N, ALIVE, plus matrix.sh's)
 set -uo pipefail
@@ -12,14 +13,15 @@ here=$(cd "$(dirname "$0")" && pwd)
 cd "$here/../../.."
 source "$here/matrix.sh"  # quiet()
 mkdir -p "$out_root"
+tracer_bt=$("$here/tracer.sh") || exit 1
 failed=0
 for piece in ${pieces//,/ }; do
   cell="$out_root/$piece-c$C-n$N-a$ALIVE"
   # A cell is done when the tracer ran and exited cleanly over it, not when summary.json
   # exists: a bpftrace that failed to attach leaves a summary and no trace.
-  [ -f "$cell.done" ] && continue
+  [ "$(cat "$cell.done" 2> /dev/null)" = "$(basename "$tracer_bt")" ] && continue
   rm -rf "$cell" "$cell.bt" "$cell.done"
-  sudo bpftrace "$here/kernel.bt" > "$cell.bt" 2>&1 &
+  sudo bpftrace "$tracer_bt" > "$cell.bt" 2>&1 &
   bt=$!
   sleep 5
   if ! kill -0 "$bt" 2> /dev/null; then
@@ -42,7 +44,7 @@ for piece in ${pieces//,/ }; do
   tracer=$?
   sudo chown "$(id -u):$(id -g)" "$cell.bt" 2>/dev/null
   if [ "$tracer" -eq 0 ] && [ -s "$cell.bt" ] && [ -f "$cell/summary.json" ]; then
-    touch "$cell.done"
+    basename "$tracer_bt" > "$cell.done"
   else
     echo "FAIL: $piece: tracer status $tracer, summary.json $([ -f "$cell/summary.json" ] && echo present || echo missing); not marked done"
     failed=1

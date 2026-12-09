@@ -206,7 +206,7 @@ impl S3Object {
             region: region.into(),
             base: base.into(),
             chain: super::aws::CredentialChain::new()?,
-            http: reqwest::Client::builder()
+            http: crate::tls_provider::client_builder()
                 .timeout(std::time::Duration::from_secs(30))
                 .build()?,
             etag: std::sync::Mutex::new(None),

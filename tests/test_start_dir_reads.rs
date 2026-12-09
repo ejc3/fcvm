@@ -52,7 +52,7 @@
 //! for writing, and on btrfs the holder can wait out a transaction commit (a clone's disk is
 //! a subvolume snapshot, each ending in one), so a store directory that every start writes
 //! into makes the starts take turns however few entries it holds: measured on fcvm's host
-//! kernel, `vm-disks`, where every start makes its runtime directory, held 968 of 1411 ms of
+//! kernel, `vm-disks`, where every start makes its disk directory, held 968 of 1411 ms of
 //! lock wait per clone at 512 starts in flight. So every start is traced, the measured two
 //! and the four added beside them, and a directory under the data directory that each of
 //! the six created an entry in, and that is not a VM's own (no component is a VM id), fails.
@@ -98,6 +98,10 @@ struct Trace {
     /// Such calls whose directory strace's log does not name (a relative path of a call
     /// that takes no directory descriptor).
     unplaced_creates: u64,
+    /// Unix sockets bound to a path, by the directory the socket's entry is in: the call and
+    /// the socket's name with its result (`bind vsock.sock_4999 = 0`). Abstract sockets have
+    /// no entry and are not counted.
+    binds: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// A call strace logged the beginning of, by the process that is still in it.
@@ -106,6 +110,9 @@ enum Pending {
     Exec(String),
     /// A call that may create a directory entry: where it lands, if it creates one.
     Create(Option<Placed>, String),
+    /// A bind of a Unix socket to a path: the directory its entry lands in, or that the log
+    /// does not say, and the label.
+    Bind(Option<Placed>, String),
 }
 
 /// The directory an entry-creating call puts its entry in, or that the log does not say, or
@@ -429,6 +436,52 @@ fn finish_create(placed: Option<Placed>, label: &str, result: &str, trace: &mut 
     }
 }
 
+/// The directory a `bind` call's Unix socket lands in and the call's label, from the call's
+/// arguments as strace printed them (`3<UNIX:[1]>, {sa_family=AF_UNIX, sun_path="/a/b"}, 110`);
+/// [`Placed::Unplaced`] for a relative path, which strace prints as given and which lands in
+/// the caller's working directory, a directory the log does not name; `None` for a socket
+/// that is not a Unix socket with a path (an abstract one, `sun_path=@...`, or another
+/// family).
+fn bind_target(args: &str) -> Option<(Placed, String)> {
+    let start = args.find("sun_path=\"")? + "sun_path=\"".len();
+    let bytes = args.as_bytes();
+    let mut end = start;
+    while end < bytes.len() && bytes[end] != b'"' {
+        end += if bytes[end] == b'\\' { 2 } else { 1 };
+    }
+    // strace escapes the bytes of a path (`\"`, `\303\251`), and the directory is matched
+    // against the roots as the filesystem names it.
+    let path = unescape(args.get(start..end)?);
+    if !path.starts_with('/') {
+        return Some((Placed::Unplaced, format!("bind {path}")));
+    }
+    let (dir, name) = path.rsplit_once('/')?;
+    let dir = if dir.is_empty() { "/" } else { dir };
+    Some((Placed::In(dir.to_string()), format!("bind {name}")))
+}
+
+/// Record a finished `bind` of a Unix socket to a path. A bind that failed (`-1 EADDRINUSE`)
+/// still looked its name up in the directory, so it counts like one that made its entry. One
+/// whose directory the log does not name counts as an unplaced create, which the audit
+/// refuses.
+fn finish_bind(target: Option<Placed>, label: &str, result: &str, trace: &mut Trace) {
+    if result.starts_with('?') {
+        return;
+    }
+    match target {
+        Some(Placed::In(dir)) => {
+            let result = result.split(" (").next().unwrap_or(result);
+            trace
+                .binds
+                .entry(dir)
+                .or_default()
+                .insert(format!("{label} = {result}"));
+        }
+        Some(Placed::Unplaced) => trace.unplaced_creates += 1,
+        Some(Placed::Bucket) | None => {}
+    }
+}
+
 fn finish_listing(
     reader: String,
     dir: Option<String>,
@@ -558,6 +611,28 @@ fn parse_line(line: &str, trace: &mut Trace, processes: &mut Processes) -> Resul
         if result_of(rest)? == Some("0") {
             processes.became(pid, program, trace);
         }
+        return Ok(());
+    }
+    if let Some(args) = rest.strip_prefix("bind(") {
+        let (_, after) = call_args(args);
+        let (dir, label) = match bind_target(args) {
+            Some((placed, label)) => (Some(placed), label),
+            None => (None, String::new()),
+        };
+        match result_of(after)? {
+            Some(result) => finish_bind(dir, &label, result, trace),
+            None => {
+                processes.pending.insert(pid, Pending::Bind(dir, label));
+            }
+        }
+        return Ok(());
+    }
+    if let Some(rest) = rest.strip_prefix("<... bind resumed>") {
+        let Some(Pending::Bind(dir, label)) = processes.pending.remove(&pid) else {
+            bail!("the end of a bind whose beginning is not in the log");
+        };
+        let result = result_of(rest)?.context("a resumed call that is unfinished again")?;
+        finish_bind(dir, &label, result, trace);
         return Ok(());
     }
     for (call, _, _) in CREATING {
@@ -761,17 +836,28 @@ fn judge(few: &Reads, many: &Reads, added: u64, allowances: &[Allowance]) -> Vec
 type Creates = BTreeMap<String, u64>;
 
 /// The name a directory a start created an entry in is compared under: [`dir_key`]'s, with
-/// every component that is a VM's id (`vm-` and 32 hex digits) as `<vm>`, so a directory of
-/// the start's own VM is named the same in every start and is known to be its own, and every
+/// every component that is a VM's id (`vm-` and 32 hex digits), or the name of a VM's
+/// runtime directory in a runtime directory's `vm/` (16 hex digits of the id), as `<vm>`, so
+/// a directory of the start's own VM is named the same in every start and is known to be its
+/// own, and every
 /// component that is a bucket of a hashed layout (one or two lowercase hex digits) as
 /// `<b16>` or `<b256>`, the number of buckets a name of that length is one of, so the
 /// buckets of one layout are one family whatever bucket each start's key fell in.
 fn create_key(dir: &str, roots: &[Root]) -> String {
-    dir_key(dir, roots)
-        .split('/')
-        .map(|part| {
+    let key = dir_key(dir, roots);
+    let parts: Vec<&str> = key.split('/').collect();
+    parts
+        .iter()
+        .enumerate()
+        .map(|(at, part)| {
             let id = part.strip_prefix("vm-");
-            if id.is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())) {
+            let runtime_name = at > 0
+                && parts[at - 1] == "vm"
+                && part.len() == 16
+                && part.bytes().all(|b| b.is_ascii_hexdigit());
+            if runtime_name
+                || id.is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
                 "<vm>".to_string()
             } else if let Some(buckets) = bucket_family(part) {
                 format!("<b{buckets}>")
@@ -832,7 +918,39 @@ fn creates_of(trace: &Trace, roots: &[Root]) -> Creates {
             .or_default()
             .extend(made.iter().cloned());
     }
+    let mut binds = STORE_BINDS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for (dir, bound) in &trace.binds {
+        binds
+            .entry(create_key(dir, roots))
+            .or_default()
+            .extend(bound.iter().cloned());
+    }
     creates
+}
+
+/// The Unix sockets the traced starts of this process bound, by directory key
+/// ([`creates_of`]), for [`binds_on_the_store`]. One test runs per process.
+static STORE_BINDS: std::sync::Mutex<BTreeMap<String, BTreeSet<String>>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// The directories under the data directory (`<data>`) a start bound a Unix socket in, with
+/// what it bound. A bind makes the socket's entry, and on the store that joins a btrfs
+/// transaction, which waits out whatever commit another start's subvolume snapshot forced: 7
+/// sockets a start, 108 ms a clone at C=512. A VM's sockets belong in its runtime directory on
+/// tmpfs. A VM's runtime directory in the runtime directory's fallback place in the data
+/// directory (`<data>/run/boot-<id>/vm/<vm>`, where there is no tmpfs) is not the store's
+/// disk path and is left out; any other directory there is not.
+fn binds_on_the_store(binds: &BTreeMap<String, BTreeSet<String>>) -> Vec<(String, Vec<String>)> {
+    binds
+        .iter()
+        .filter(|(dir, _)| {
+            (dir.starts_with("<data>/") && !dir.starts_with("<data>/run/boot-<id>/vm/"))
+                || *dir == "<data>"
+        })
+        .map(|(dir, bound)| (dir.clone(), bound.iter().cloned().collect()))
+        .collect()
 }
 
 /// The entry-creating calls each directory key received in the traced starts of this
@@ -963,12 +1081,13 @@ fn table(few: &Reads, many: &Reads) -> String {
     text
 }
 
-/// The calls strace logs: every program a process becomes, every directory read, and every
-/// call that can create a directory entry ([`CREATING`]). A `?` keeps strace from refusing a
+/// The calls strace logs: every program a process becomes, every directory read, every call
+/// that can create a directory entry ([`CREATING`]), and every `bind` (a Unix socket bound to a
+/// path makes its entry: [`bind_target`]). A `?` keeps strace from refusing a
 /// call the architecture does not have (arm64 has only the `*at` forms and `renameat2`).
 const TRACED: &str =
     "trace=execve,?getdents,getdents64,openat,?openat2,?open,?creat,mkdirat,?mkdir,\
-     renameat2,?renameat,?rename,linkat,?link,symlinkat,?symlink,mknodat,?mknod";
+     renameat2,?renameat,?rename,linkat,?link,symlinkat,?symlink,mknodat,?mknod,bind";
 
 /// strace's arguments before the command it runs. `-D` makes strace the grandchild and
 /// the command the child, so the caller's child is the command itself, with its pid. `-f`
@@ -1147,6 +1266,130 @@ mod parsing {
                 "openat x.lock = 5</srv/store/x.lock>".to_string(),
             ]),
             "a finding names each call, its entry and its result"
+        );
+    }
+
+    /// A data directory whose path strace prints with escaped bytes (a quotation mark, a
+    /// non-ASCII byte) is still the root a bound socket is matched against, so a socket bound
+    /// on the store under it is a finding. RED BEFORE THE FIX (PRRT_kwDOQSXJos69GTpM): the
+    /// bind's directory kept strace's escapes, matched no root, and the store check passed.
+    #[test]
+    fn a_socket_bound_on_a_store_whose_path_strace_escapes_is_a_finding() {
+        let trace = parse_trace(concat!(
+            "5111<fcvm> bind(7<UNIX:[1]>, {sa_family=AF_UNIX, sun_path=",
+            r#""/srv/st\"or\303\251/vm-disks/ab/vm-1/vsock.sock_4999"}, 110) = 0"#,
+            "\n",
+        ))
+        .unwrap();
+        let dir = "/srv/st\"or\u{e9}/vm-disks/ab/vm-1";
+        assert_eq!(
+            trace.binds,
+            BTreeMap::from([(
+                dir.to_string(),
+                BTreeSet::from(["bind vsock.sock_4999 = 0".to_string()])
+            )])
+        );
+        let roots = [Root {
+            name: "<data>",
+            path: PathBuf::from("/srv/st\"or\u{e9}"),
+        }];
+        let keyed = BTreeMap::from([(
+            create_key(dir, &roots),
+            BTreeSet::from(["bind vsock.sock_4999 = 0".to_string()]),
+        )]);
+        assert_eq!(
+            binds_on_the_store(&keyed),
+            vec![(
+                "<data>/vm-disks/<b256>/vm-1".to_string(),
+                vec!["bind vsock.sock_4999 = 0".to_string()]
+            )]
+        );
+    }
+
+    /// A socket bound by a relative path lands in the caller's working directory, which the
+    /// log does not name, so it is an unplaced create and the audit refuses the trace.
+    ///
+    /// RED BEFORE THE FIX (PRRT_kwDOQSXJos69Jijl): a `sun_path` with no slash was read as no
+    /// socket at all, and a store bind made that way passed the audit.
+    #[test]
+    fn a_unix_socket_bound_by_a_relative_path_is_unplaced() {
+        let trace = parse_trace(concat!(
+            "5111<fcvm> bind(7<UNIX:[1]>, {sa_family=AF_UNIX, sun_path=\"firecracker.sock\"}, 110) = 0\n",
+            "5111<fcvm> bind(8<UNIX:[2]>, {sa_family=AF_UNIX, sun_path=\"vm/api.sock\"}, 110) = 0\n",
+        ))
+        .unwrap();
+        assert!(trace.binds.is_empty(), "{trace:?}");
+        assert_eq!(trace.unplaced_creates, 2);
+    }
+
+    /// A bind of a Unix socket to a path is read with the directory its entry lands in, whole
+    /// or split across a resume, failed or not; an abstract socket and an inet socket make no
+    /// entry. A socket bound in a VM's disk directory on the store is a finding, one in the
+    /// runtime directory (on tmpfs, or in the data directory's fallback place) is not.
+    ///
+    /// RED BEFORE THE CHANGE: strace was not asked for `bind`, so every socket a start bound
+    /// on the store went uncounted.
+    #[test]
+    fn a_unix_socket_bound_on_the_store_is_a_finding_and_one_in_the_runtime_directory_is_not() {
+        let trace = parse_trace(concat!(
+            "5111<fcvm> bind(7<UNIX:[1]>, {sa_family=AF_UNIX, sun_path=\"/srv/store/vm-disks/ab/vm-1/vsock.sock_4999\"}, 110) = 0\n",
+            "5112<firecracker> bind(8<UNIX:[2]>, {sa_family=AF_UNIX, sun_path=\"/run/fcvm-0/k/boot-b/vm/1/firecracker.sock\"} <unfinished ...>\n",
+            "5112<firecracker> <... bind resumed>, 110) = 0\n",
+            "5111<fcvm> bind(9<UNIX:[3]>, {sa_family=AF_UNIX, sun_path=\"/srv/store/vm-disks/ab/vm-1/vsock.sock_52000\"}, 110) = -1 EADDRINUSE (Address in use)\n",
+            "5111<fcvm> bind(10<UNIX:[4]>, {sa_family=AF_UNIX, sun_path=@\"fcvm-abstract\"}, 16) = 0\n",
+            "5111<fcvm> bind(11<TCP:[5]>, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr(\"127.0.0.1\")}, 16) = 0\n",
+        ))
+        .unwrap();
+        assert_eq!(
+            trace.binds,
+            BTreeMap::from([
+                (
+                    "/run/fcvm-0/k/boot-b/vm/1".to_string(),
+                    BTreeSet::from(["bind firecracker.sock = 0".to_string()])
+                ),
+                (
+                    "/srv/store/vm-disks/ab/vm-1".to_string(),
+                    BTreeSet::from([
+                        "bind vsock.sock_4999 = 0".to_string(),
+                        "bind vsock.sock_52000 = -1 EADDRINUSE".to_string(),
+                    ])
+                ),
+            ])
+        );
+        assert!(
+            trace.creates.is_empty(),
+            "a bind is not counted as a create"
+        );
+        let keyed = BTreeMap::from([
+            (
+                "<data>/vm-disks/<b256>/<vm>".to_string(),
+                BTreeSet::from(["bind vsock.sock_4999 = 0".to_string()]),
+            ),
+            (
+                "<data>/run/boot-<id>/vm/<vm>".to_string(),
+                BTreeSet::from(["bind firecracker.sock = 0".to_string()]),
+            ),
+            (
+                "<data>/run/boot-<id>/state".to_string(),
+                BTreeSet::from(["bind firecracker.sock = 0".to_string()]),
+            ),
+            (
+                "/run/fcvm-0/<k>/boot-<id>/vm/<vm>".to_string(),
+                BTreeSet::from(["bind vsock.sock = 0".to_string()]),
+            ),
+        ]);
+        assert_eq!(
+            binds_on_the_store(&keyed),
+            vec![
+                (
+                    "<data>/run/boot-<id>/state".to_string(),
+                    vec!["bind firecracker.sock = 0".to_string()]
+                ),
+                (
+                    "<data>/vm-disks/<b256>/<vm>".to_string(),
+                    vec!["bind vsock.sock_4999 = 0".to_string()]
+                )
+            ]
         );
     }
 
@@ -1391,6 +1634,19 @@ mod judging {
             (
                 "/mnt/store/dl-1/reclaim/1000/c",
                 "<data>/reclaim/1000/<b16>",
+            ),
+            (
+                "/mnt/store/dl-1/run/boot-0123456789abcdef/vm/0123456789abcdef",
+                "<data>/run/boot-<id>/vm/<vm>",
+            ),
+            (
+                "/mnt/store/dl-1/run/boot-0123456789abcdef/vm",
+                "<data>/run/boot-<id>/vm",
+            ),
+            // Only in a `vm/` directory: 16 hex digits elsewhere are not a VM's.
+            (
+                "/mnt/store/dl-1/snapshots/0123456789abcdef",
+                "<data>/snapshots/0123456789abcdef",
             ),
         ] {
             assert_eq!(create_key(dir, &roots), key, "{dir}");
@@ -1821,6 +2077,486 @@ mod detector {
 /// rootless start would then write the single-id map, which is not the path it takes
 /// untraced. Root's strace leaves the bit alone, so it traces root's own starts and, with
 /// `-u`, an unprivileged user's.
+/// A VM has two directories (`fcvm::paths`): its runtime directory, which holds its sockets,
+/// pid files and markers, and its disk directory on the store, which holds its disks. Every
+/// consumer of either, in fcvm, its tests, the benches and the scripts, has to treat them as two:
+/// build a runtime file on the runtime directory and a disk on the disk directory, and reap or
+/// check both. Four consumers did not when the runtime directory moved to tmpfs (#2258): the
+/// bench forensics fixture put pasta.pid in the disk directory, the start pieces put the clone's
+/// disks in the runtime directory, and the bench's fast teardown and a signal test reaped and
+/// checked the disk directory only. This module reads the code and fails on each shape.
+mod directory_consumers {
+    use std::path::{Path, PathBuf};
+
+    /// What fcvm keeps in a VM's runtime directory and nowhere else.
+    const RUNTIME_FILES: [&str; 7] = [
+        "pasta.pid",
+        "firecracker.sock",
+        "vsock.sock",
+        "uffd.sock",
+        "container-ready",
+        "container-exit",
+        "rdp.sock",
+    ];
+    /// What names a VM's disk directory, in the code that builds a path on it.
+    const DISK_DIR: [&str; 5] = [
+        "vm-disks",
+        "vm_disk_dir",
+        "disk_dir",
+        "clone_data_dir(",
+        "safe_vm_data_dir(",
+    ];
+    /// What is a VM's disk directory's and nowhere else.
+    const DISK_FILES: [&str; 4] = ["\"disks", "rootfs.raw", "disk.raw", "disk-dir-staging"];
+    /// What names a VM's runtime directory, in the code that builds a path on it.
+    const RUNTIME_DIR: [&str; 3] = ["runtime_dir(", "vm_runtime_dir", ".runtime"];
+    /// What a file names when it handles the runtime directory at all.
+    const NAMES_THE_RUNTIME_DIR: [&str; 4] =
+        ["vm_runtime_dir", "runtime_dir", "runtime-vm-dir", "/vm/"];
+    /// The bench's reaps and checks of a VM's directories, which take both.
+    const BENCH_PAIR_CALLS: [&str; 4] = [
+        "reap_disk(",
+        "left_on_disk(",
+        "teardown_fast(",
+        "teardown_normal(",
+    ];
+
+    /// A consumer whose shape is the rule's on purpose, with why.
+    const ALLOWED: [(&str, &str, &str); 6] = [
+        (
+            "src/commands/vm.rs",
+            "source_vsock_socket_path = Some(disk_dir.join(\"vsock.sock\"))",
+            "a raw VM has no vsock; the path is the key a restore finds the source's disk directory by",
+        ),
+        (
+            "src/commands/snapshot.rs",
+            "socket_path: &data_dir.join(\"firecracker.sock\")",
+            "data_dir is the runtime directory there; the disk directory is the field above",
+        ),
+        (
+            "tests/test_reclaim.rs",
+            "disk_dir.join(\"pasta.pid\")",
+            "asserts that pasta.pid is not in the disk directory",
+        ),
+        (
+            "tests/test_reclaim.rs",
+            "runtime_dir.join(\"firecracker.sock\").exists()",
+            "the disk directory's check is the line above",
+        ),
+        (
+            "tests/test_race_gym_controller.rs",
+            "",
+            "lock names the gym masks, not paths it reaps",
+        ),
+        (
+            "tests/test_diff_snapshot.rs",
+            "",
+            "checks that the ancestors' disk directories are gone before a restore reads their disks (#608)",
+        ),
+    ];
+
+    fn allowed(path: &str, line: &str) -> bool {
+        ALLOWED.iter().any(|(file, snippet, _)| {
+            *file == path && !snippet.is_empty() && line.contains(snippet)
+        })
+    }
+
+    /// The findings of one file's `text` (its code only, for a source file of fcvm).
+    fn findings(path: &str, text: &str) -> Vec<String> {
+        if bench_test(path) {
+            return Vec::new();
+        }
+        let lines: Vec<&str> = text.lines().collect();
+        let mut found = Vec::new();
+        let window = |at: usize, markers: &[&str]| {
+            lines[at.saturating_sub(3)..=at]
+                .iter()
+                .any(|line| markers.iter().any(|marker| line.contains(marker)))
+        };
+        for (at, line) in lines.iter().enumerate() {
+            if allowed(path, line) {
+                continue;
+            }
+            if RUNTIME_FILES.iter().any(|file| line.contains(file)) && window(at, &DISK_DIR) {
+                found.push(format!(
+                    "{path}:{}: a runtime directory file built on a disk directory: {}",
+                    at + 1,
+                    line.trim()
+                ));
+            }
+            if DISK_FILES.iter().any(|file| line.contains(file)) && window(at, &RUNTIME_DIR) {
+                found.push(format!(
+                    "{path}:{}: a disk directory file built on a runtime directory: {}",
+                    at + 1,
+                    line.trim()
+                ));
+            }
+            let bench = path.starts_with("bench/") && path.ends_with(".py");
+            if bench && !line.trim_start().starts_with("def ") {
+                for call in BENCH_PAIR_CALLS {
+                    let Some(start) = line.find(call) else {
+                        continue;
+                    };
+                    let rest: String = lines[at..lines.len().min(at + 12)].join("\n");
+                    let rest = &rest[start..];
+                    let mut depth = 0;
+                    let end = rest
+                        .char_indices()
+                        .find(|&(_, c)| {
+                            match c {
+                                '(' => depth += 1,
+                                ')' => depth -= 1,
+                                _ => {}
+                            }
+                            c == ')' && depth == 0
+                        })
+                        .map_or(rest.len(), |(end, _)| end);
+                    if !rest[..end].contains("runtime_dir") {
+                        found.push(format!(
+                            "{path}:{}: {call}...) is given the disk directory and not the \
+                             runtime directory",
+                            at + 1
+                        ));
+                    }
+                }
+            }
+        }
+        let reaps_or_checks = regex_lite(&lines);
+        let names_runtime = NAMES_THE_RUNTIME_DIR
+            .iter()
+            .any(|marker| text.contains(marker));
+        let whole_file_allowed = ALLOWED
+            .iter()
+            .any(|(file, snippet, _)| *file == path && snippet.is_empty());
+        if reaps_or_checks && !names_runtime && !whole_file_allowed {
+            found.push(format!(
+                "{path}: reaps or checks VM disk directories and never names a runtime directory"
+            ));
+        }
+        found
+    }
+
+    /// Whether some line near one that names a VM's disk directory removes or checks a path.
+    fn regex_lite(lines: &[&str]) -> bool {
+        const DISK: [&str; 4] = [
+            "vm_disk_dir(",
+            "clone_data_dir(",
+            "vm-disks/",
+            "vm_disk_dir_under(",
+        ];
+        const VERBS: [&str; 9] = [
+            "remove_dir_all",
+            "rmtree",
+            "rm -rf",
+            ".is_dir()",
+            ".exists()",
+            "lexists",
+            "isdir",
+            "[ -d ",
+            "[ -e ",
+        ];
+        lines.iter().enumerate().any(|(at, line)| {
+            DISK.iter().any(|disk| line.contains(disk))
+                && lines[at.saturating_sub(5)..lines.len().min(at + 6)]
+                    .iter()
+                    .any(|near| VERBS.iter().any(|verb| near.contains(verb)))
+        })
+    }
+
+    /// The files read: fcvm's sources (their code, above the test module), its tests, and
+    /// every script and harness under bench/ and scripts/, bench tests included: the
+    /// directory rules leave the bench tests out (their fixtures make stale layouts on
+    /// purpose), the reqbench name rule reads them too. A recorded run's copies of the
+    /// harness (results, report evidence) and captured pages are not code.
+    fn consumers(root: &Path) -> Vec<(String, String)> {
+        let mut files = Vec::new();
+        let mut stack: Vec<PathBuf> = ["src", "tests", "bench", "scripts"]
+            .iter()
+            .map(|dir| root.join(dir))
+            .collect();
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let relative = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                // The entry's own type: a link to a directory elsewhere (another checkout
+                // linked under bench/) is not this tree's, and is not followed.
+                if entry.file_type().unwrap().is_dir() {
+                    let skipped = [
+                        "target",
+                        "corpus",
+                        "corpus-live",
+                        "results",
+                        "traces",
+                        "report",
+                        "evidence",
+                        "node_modules",
+                        "__pycache__",
+                    ]
+                    .iter()
+                    .any(|name| path.file_name().is_some_and(|f| f == *name));
+                    if !skipped {
+                        stack.push(path);
+                    }
+                    continue;
+                }
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                let script = [".rs", ".py", ".sh"].iter().any(|ext| name.ends_with(ext));
+                if !script || relative == "tests/test_start_dir_reads.rs" {
+                    continue;
+                }
+                // A selected script that cannot be read fails the audit: skipping it would let
+                // the others satisfy the count without it.
+                let text = std::fs::read(&path)
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                    .unwrap_or_else(|error| panic!("reading {relative}: {error}"));
+                let code = if relative.starts_with("src/") {
+                    text.split(concat!("#[cfg", "(test)]\nmod "))
+                        .next()
+                        .unwrap()
+                        .to_string()
+                } else {
+                    text
+                };
+                files.push((relative, code));
+            }
+        }
+        files
+    }
+
+    /// Whether `path` is a bench test, which the directory rules leave out.
+    fn bench_test(path: &str) -> bool {
+        path.starts_with("bench/")
+            && Path::new(path)
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("test_"))
+    }
+
+    /// The names bench/chromium/reqbench.py defines at its top level: its functions, classes,
+    /// assignments and imports.
+    fn reqbench_names(reqbench: &str) -> std::collections::BTreeSet<String> {
+        let word = regex::Regex::new(r"[A-Za-z_]\w*").unwrap();
+        let comment = regex::Regex::new(r"#[^\n]*").unwrap();
+        let top = regex::Regex::new(
+            r"(?m)^(?:(?:async\s+)?def\s+(\w+)|class\s+(\w+)|(\w+)\s*(?::[^=\n]*)?=|import\s+(\w+)(?:\s+as\s+(\w+))?)",
+        )
+        .unwrap();
+        let mut names = std::collections::BTreeSet::new();
+        for caps in top.captures_iter(reqbench) {
+            names.extend(
+                (1..=5)
+                    .filter_map(|at| caps.get(at))
+                    .map(|m| m.as_str().to_string()),
+            );
+        }
+        let from = regex::Regex::new(r"(?m)^from\s+\S+\s+import\s+(\([^)]*\)|[^\n]*)").unwrap();
+        for caps in from.captures_iter(reqbench) {
+            let body = comment.replace_all(&caps[1], "");
+            names.extend(word.find_iter(&body).map(|m| m.as_str().to_string()));
+        }
+        names
+    }
+
+    /// The reqbench names a bench file uses that reqbench.py does not define: a caller left
+    /// behind by a rename (restore-matrix.py's `reqbench.vm_runtime_dir`,
+    /// PRRT_kwDOQSXJos69IL8q).
+    fn undefined_reqbench_names(
+        path: &str,
+        text: &str,
+        defined: &std::collections::BTreeSet<String>,
+    ) -> Vec<String> {
+        // Not Python, or a test that writes and imports a stand-in reqbench of its own.
+        if !path.ends_with(".py") || path == "bench/chromium/test_renders_worker.py" {
+            return Vec::new();
+        }
+        let files = ["py", "sh", "jsonl", "json", "log", "txt"];
+        let attribute = regex::Regex::new(r"(?:^|[^/\w-])reqbench\.([A-Za-z_]\w*)").unwrap();
+        let from =
+            regex::Regex::new(r"(?m)^\s*from\s+reqbench\s+import\s+(\([^)]*\)|[^\n]*)").unwrap();
+        let word = regex::Regex::new(r"[A-Za-z_]\w*").unwrap();
+        let comment = regex::Regex::new(r"#[^\n]*").unwrap();
+        let mut used: Vec<String> = attribute
+            .captures_iter(text)
+            .map(|caps| caps[1].to_string())
+            .filter(|name| !files.contains(&name.as_str()))
+            .collect();
+        // Each imported item's first word is the name reqbench exports; a word after `as`
+        // is this file's own alias for it.
+        for caps in from.captures_iter(text) {
+            let body = comment.replace_all(&caps[1], "");
+            used.extend(
+                body.split(',')
+                    .filter_map(|item| word.find(item).map(|m| m.as_str().to_string())),
+            );
+        }
+        used.sort();
+        used.dedup();
+        used.into_iter()
+            .filter(|name| !defined.contains(name))
+            .map(|name| format!("{path}: uses reqbench.{name}, which reqbench.py does not define"))
+            .collect()
+    }
+
+    /// A call of a reqbench function the harness no longer has is found; one it has is not.
+    #[test]
+    fn a_reqbench_name_the_harness_does_not_define_is_found() {
+        let defined = reqbench_names(
+            "import os\ndef vm_disk_dir(data_root, vm_id):\n    pass\nSTATE_LOCK_WAIT_S = 5.0\n\
+             from x import (\n    a,  # why\n    b,\n)\n",
+        );
+        let old = "        disk = Path(reqbench.vm_runtime_dir(str(self.data_root), vm_id))";
+        assert_eq!(
+            undefined_reqbench_names("bench/restore-matrix.py", old, &defined).len(),
+            1
+        );
+        let fine = "x = reqbench.vm_disk_dir(r, v); reqbench.os.kill; reqbench.STATE_LOCK_WAIT_S\n\
+                    from reqbench import (a, b)  # reqbench.py";
+        assert!(undefined_reqbench_names("bench/restore-matrix.py", fine, &defined).is_empty());
+        // An alias names nothing in reqbench. RED BEFORE THE FIX (PRRT_kwDOQSXJos69Jijo): the
+        // alias was read as a reqbench name and reported undefined.
+        let aliased = "from reqbench import vm_disk_dir as disk_path\n\
+                       from reqbench import (\n    a as first,  # why\n    b,\n)\n";
+        assert!(undefined_reqbench_names("bench/restore-matrix.py", aliased, &defined).is_empty());
+        let wrong = "from reqbench import vm_runtime_dir as disk_path\n";
+        assert_eq!(
+            undefined_reqbench_names("bench/restore-matrix.py", wrong, &defined),
+            ["bench/restore-matrix.py: uses reqbench.vm_runtime_dir, which reqbench.py does not define"]
+        );
+    }
+
+    /// The scan reads this tree only: a link under bench/ to a directory elsewhere is not
+    /// followed. RED BEFORE THE FIX (PRRT_kwDOQSXJos69Jijn): `Path::is_dir` follows links, and
+    /// the scan read the linked directory's files as this checkout's.
+    #[test]
+    fn the_consumer_scan_does_not_follow_a_linked_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        for dir in ["src", "tests", "bench", "scripts"] {
+            std::fs::create_dir(root.path().join(dir)).unwrap();
+        }
+        std::fs::write(root.path().join("bench/own.py"), "x = 1\n").unwrap();
+        std::fs::write(elsewhere.path().join("theirs.py"), "x = 2\n").unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), root.path().join("bench/linked")).unwrap();
+        let read: Vec<String> = consumers(root.path())
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        assert_eq!(read, ["bench/own.py"]);
+    }
+
+    /// A selected script the scan cannot read fails it. RED BEFORE THE FIX (CodeRabbit on
+    /// #2258, tests/test_start_dir_reads.rs:2302): a read error skipped the file, and the
+    /// scan went on without it.
+    #[test]
+    #[should_panic(expected = "reading bench/gone.py")]
+    fn the_consumer_scan_fails_on_a_script_it_cannot_read() {
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["src", "tests", "bench", "scripts"] {
+            std::fs::create_dir(root.path().join(dir)).unwrap();
+        }
+        // A link to nothing: reading it fails as root too.
+        std::os::unix::fs::symlink(
+            root.path().join("nothing"),
+            root.path().join("bench/gone.py"),
+        )
+        .unwrap();
+        consumers(root.path());
+    }
+
+    /// The start-rate bench makes the shared `vm/` the way a real start does
+    /// (`runtime_dir::make_vm_dir`) before its own VM directory. RED BEFORE THE FIX
+    /// (CodeRabbit on #2258, bench/start-rate/pieces/src/pieces.rs:250): a root run of the
+    /// bench made `vm/` with `create_dir_all`, root's, and the store owner's later starts could
+    /// not make their directories in it.
+    #[test]
+    fn the_start_rate_bench_makes_the_vm_directory_as_a_start_does() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let source =
+            std::fs::read_to_string(root.join("bench/start-rate/pieces/src/pieces.rs")).unwrap();
+        let body = source
+            .split("async fn runtime_dir(held: &mut Held)")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("the bench's runtime_dir");
+        let made = body
+            .find("make_vm_dir(")
+            .expect("runtime_dir calls make_vm_dir");
+        let own = body
+            .find("make_own_vm_dir(")
+            .expect("runtime_dir makes its own directory as a start does");
+        assert!(
+            made < own,
+            "vm/ is made before the VM's own directory:\n{body}"
+        );
+    }
+
+    /// Each shape is found in the line of the consumer it came from, and not in its fix.
+    #[test]
+    fn each_shape_is_found_where_it_was_and_not_in_its_fix() {
+        let old = r#"        path = os.path.join(args.data_root, "vm-disks", bucket, clone["vm_id"], "pasta.pid")"#;
+        assert_eq!(findings("bench/chromium/corpus_mem.py", old).len(), 1);
+        assert!(findings(
+            "bench/chromium/corpus_mem.py",
+            r#"        path = os.path.join(clone["vm_runtime_dir"], "pasta.pid")"#
+        )
+        .is_empty());
+        let old = "    let vm_dir = runtime_dir(held).await?.join(\"disks\");";
+        assert_eq!(
+            findings("bench/start-rate/pieces/src/pieces.rs", old).len(),
+            1
+        );
+        assert!(findings(
+            "bench/start-rate/pieces/src/pieces.rs",
+            "    let vm_dir = disk_dir(held).await?.join(\"disks\");"
+        )
+        .is_empty());
+        let old = "    reaped = reap_disk(out, data_root, state_path, data_dir, expected_owner)";
+        assert_eq!(findings("bench/chromium/reqbench.py", old).len(), 1);
+        assert!(findings(
+            "bench/chromium/reqbench.py",
+            "    reaped = reap_disk(out, data_root, state_path, data_dir, expected_owner,\n\
+             \x20                      runtime_dir=runtime_dir)"
+        )
+        .is_empty());
+        let old = "        let dir = fcvm::paths::vm_disk_dir(&vm_id);\n\
+                   \x20       std::fs::remove_dir_all(&dir).ok();";
+        assert_eq!(findings("tests/test_signal_cleanup.rs", old).len(), 1);
+        let fixed = format!("{old}\n        std::fs::remove_dir_all(state.vm_runtime_dir()).ok();");
+        assert!(findings("tests/test_signal_cleanup.rs", &fixed).is_empty());
+    }
+
+    /// Every consumer in the tree.
+    #[test]
+    fn every_consumer_treats_the_two_vm_directories_as_two() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let files = consumers(root);
+        assert!(files.len() > 300, "read only {} files", files.len());
+        let defined = reqbench_names(
+            &std::fs::read_to_string(root.join("bench/chromium/reqbench.py")).unwrap(),
+        );
+        assert!(defined.len() > 100, "read {} reqbench names", defined.len());
+        let found: Vec<String> = files
+            .iter()
+            .flat_map(|(path, text)| {
+                let mut found = findings(path, text);
+                found.extend(undefined_reqbench_names(path, text, &defined));
+                found
+            })
+            .collect();
+        assert!(found.is_empty(), "{}", found.join("\n"));
+        for (file, _, _) in ALLOWED {
+            assert!(
+                root.join(file).exists(),
+                "{file} is allowed and no longer exists: remove its entry"
+            );
+        }
+    }
+}
+
 #[cfg(all(feature = "integration-slow", feature = "privileged-tests"))]
 mod start {
     use super::*;
@@ -2131,7 +2867,7 @@ mod start {
     /// names its issue and comes out with the fix ([`judge_creates`]).
     ///
     /// `fallback`: the starts keep their VM states in the runtime directory's fallback place,
-    /// `<data>/runtime` (a user with no base).
+    /// `<data>/run` (a user with no base).
     fn create_allowances(fallback: bool) -> Vec<CreateAllowance> {
         if !fallback {
             return Vec::new();
@@ -2141,10 +2877,13 @@ mod start {
         // changing their count is a layout change the runtime directory's upgrade refusal
         // would have to cover for running VMs, which is not worth it for a fallback the
         // binding already tells the operator to replace (`sudo fcvm setup --runtime-dir`).
+        // The directory the VMs' runtime directories are in is one plain directory for the
+        // same reason, made on tmpfs everywhere but here.
         [
-            "<data>/runtime/boot-<id>/state/vms/<b16>",
-            "<data>/runtime/boot-<id>/state/names/<b16>",
-            "<data>/runtime/boot-<id>/state/pids/<b16>",
+            "<data>/run/boot-<id>/state/vms/<b16>",
+            "<data>/run/boot-<id>/state/names/<b16>",
+            "<data>/run/boot-<id>/state/pids/<b16>",
+            "<data>/run/boot-<id>/vm",
         ]
         .map(|dir| CreateAllowance { dir, issue: 2240 })
         .into()
@@ -2202,12 +2941,42 @@ mod start {
             "dl",
         );
         let data_dir_str = data_dir.to_str().context("data dir path")?.to_string();
+        // The user's runtime base: a tmpfs directory of this test's, the user's and closed
+        // to others, named to the starts with FCVM_RUNTIME_DIR, so the user's starts keep
+        // their states and sockets on tmpfs as root's do and the store rule covers both. Not
+        // /run/fcvm-<uid>, which would outlive the test and move that user's later starts
+        // off the store fallback (PRRT_kwDOQSXJos69Jijp). As long as `fcvm-<uid>` for a
+        // four-digit uid, so a VM's socket paths are as long as they are under that base.
+        let mut runtime_base = None;
         if let Some(user) = &runner.user {
             std::fs::create_dir(&data_dir)
                 .with_context(|| format!("creating {}", data_dir.display()))?;
             std::os::unix::fs::chown(&data_dir, Some(user.uid), Some(user.gid))
                 .with_context(|| format!("giving {} to {}", data_dir.display(), user.name))?;
+            use std::os::unix::fs::DirBuilderExt;
+            // As long as a four-digit uid's base, so the socket paths measure the same, and
+            // never a uid's name: a user's starts would otherwise bind under it, and the
+            // cleanup below would remove their runtime directory.
+            let base = Path::new(fcvm::runtime_dir::RUN).join(format!("fcvm-t{}", &id[..3]));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&base)
+                .with_context(|| format!("creating {}", base.display()))?;
+            if let Err(error) = std::os::unix::fs::chown(&base, Some(user.uid), Some(user.gid)) {
+                let _ = std::fs::remove_dir(&base);
+                return Err(error)
+                    .with_context(|| format!("giving {} to {}", base.display(), user.name));
+            }
+            runtime_base = Some(base.clone());
         }
+        let runtime_base_str = runtime_base
+            .as_ref()
+            .map(|base| {
+                base.to_str()
+                    .context("runtime base path")
+                    .map(str::to_string)
+            })
+            .transpose()?;
         // The starts' cgroup scopes go under a parent of the test's own, so the entries of
         // that directory follow this test's VMs and no other test's.
         let scopes = format!("fcvm-dl-{id}.slice");
@@ -2227,6 +2996,9 @@ mod start {
             (fcvm::cgroup::PARENT_ENV, scopes.as_str()),
             (fcvm::sweep::EVERY_ENV, SWEEPS_HELD_OFF),
         ];
+        if let Some(base) = &runtime_base_str {
+            env.push(("FCVM_RUNTIME_DIR", base.as_str()));
+        }
         env.extend(runner.env());
         let untraced = runner.untraced();
         let untraced: Vec<&str> = untraced.iter().map(String::as_str).collect();
@@ -2384,12 +3156,12 @@ mod start {
             );
             let fallback = creates
                 .iter()
-                .any(|start| start.keys().any(|dir| dir.starts_with("<data>/runtime/")));
+                .any(|start| start.keys().any(|dir| dir.starts_with("<data>/run/")));
             let allowances = create_allowances(fallback);
             for allowance in &allowances {
                 println!(
                     "allowed as a shared directory while states are in the fallback place \
-                     <data>/runtime (#{}): {}; production keeps states on tmpfs under \
+                     <data>/run (#{}): {}; production keeps states on tmpfs under \
                      /run/fcvm-<uid> or a named base",
                     allowance.issue, allowance.dir
                 );
@@ -2421,6 +3193,18 @@ mod start {
                     ),
                 });
             }
+            let bound = STORE_BINDS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            for (dir, sockets) in binds_on_the_store(&bound) {
+                report.push_str(&format!(
+                    "a start bound a Unix socket on the store in {dir} ({}): a bind there joins a \
+                     btrfs transaction and waits out the commit another start's snapshot forced; \
+                     a VM's sockets belong in its runtime directory\n",
+                    sockets.join(", ")
+                ));
+            }
             ensure!(report.is_empty(), "{report}{listed}\n{made}");
             Ok(())
         }
@@ -2430,6 +3214,9 @@ mod start {
             let _ = child.wait().await;
         }
         let _ = tokio::fs::remove_dir_all(&data_dir).await;
+        if let Some(base) = &runtime_base {
+            let _ = tokio::fs::remove_dir_all(base).await;
+        }
         let removed = remove_scopes_parent(&scopes_dir).await;
         if let (Err(_), Err(left)) = (&result, &removed) {
             eprintln!("{left:#}");

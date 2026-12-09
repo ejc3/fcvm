@@ -50,7 +50,7 @@ pub async fn run(args: FleetLambdaTileArgs) -> Result<()> {
 /// The environment as the tunnel names it: a random id and when it started.
 fn environment() -> (String, u64) {
     let mut b = [0u8; 6];
-    rand::Rng::fill(&mut rand::rng(), &mut b[..]);
+    rand::RngExt::fill(&mut rand::rng(), &mut b[..]);
     (hex::encode(b), super::now_ms())
 }
 
@@ -302,13 +302,12 @@ impl Local for Loopback {
 fn connector() -> tokio_rustls::TlsConnector {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("the ring provider supports the default versions")
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let config =
+        rustls::ClientConfig::builder_with_provider(Arc::new(crate::tls_provider::provider()))
+            .with_safe_default_protocol_versions()
+            .expect("the ring provider supports the default versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     tokio_rustls::TlsConnector::from(Arc::new(config))
 }
 
@@ -384,7 +383,7 @@ async fn init(args: &FleetLambdaTileArgs) -> Result<Tile> {
     tracing::info!(slot = %id.slot, generation = id.generation, env = %id.env, "the Lambda tile started its renderer and its tunnel");
     Ok(Tile {
         id,
-        http: reqwest::Client::builder()
+        http: crate::tls_provider::client_builder()
             .timeout(Duration::from_secs(5))
             .build()?,
         health_url: format!("http://127.0.0.1:{}/health", args.http_port),
@@ -404,7 +403,7 @@ impl Runtime {
         Ok(Runtime {
             base: format!("http://{api}/2018-06-01/runtime"),
             // `next` blocks until an invocation arrives: no timeout on it.
-            http: reqwest::Client::builder().build()?,
+            http: crate::tls_provider::client_builder().build()?,
         })
     }
 

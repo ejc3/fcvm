@@ -3602,15 +3602,20 @@ class ZeroBasis(unittest.TestCase):
                 bench_report.measure_cgroup_set(missing, "serve-")
 
     def _forensics_box(self, tmp, pasta_pid):
-        """A results dir, a clone's vm-disks/<bucket>/<id>/pasta.pid, a fake `ss` that
-        lists two listeners on the DevTools port and a fake fcvm whose exec
-        prints what the guest would."""
+        """A results dir, a clone's pasta.pid in its runtime directory (where fcvm
+        writes it: <runtime>/vm/<16 hex digits of the id>, which the clone's state
+        records as config.vm_runtime_dir), a fake `ss` that lists two listeners on
+        the DevTools port and a fake fcvm whose exec prints what the guest would.
+        The clone's disk directory on the store (vm-disks/<bucket>/<id>) holds no
+        pasta.pid."""
         bindir = os.path.join(tmp, "bin")
         os.makedirs(bindir)
         vm_id = "vm-" + "7" * 32
         bucket = hashlib.sha256(vm_id.encode()).hexdigest()[:2]
         os.makedirs(os.path.join(tmp, "vm-disks", bucket, vm_id))
-        with open(os.path.join(tmp, "vm-disks", bucket, vm_id, "pasta.pid"), "w") as f:
+        runtime_dir = os.path.join(tmp, "run", "boot-0123456789abcdef", "vm", vm_id[3:19])
+        os.makedirs(runtime_dir)
+        with open(os.path.join(runtime_dir, "pasta.pid"), "w") as f:
             f.write(f"{pasta_pid}\n")
         with open(os.path.join(bindir, "ss"), "w") as f:
             f.write("#!/bin/sh\n"
@@ -3629,9 +3634,30 @@ class ZeroBasis(unittest.TestCase):
                                state_dir=os.path.join(tmp, "state"), op="screenshot",
                                cdp_port=9222, urls=["https://example.com/"])
         clone = {"i": 0, "name": "mem-run-fcvm96r4-72", "vm_id": vm_id, "fcvm_pid": 4242,
-                 "endpoint": "127.0.0.75:9222", "log": os.path.join(tmp, "clone.log")}
+                 "endpoint": "127.0.0.75:9222", "log": os.path.join(tmp, "clone.log"),
+                 "vm_runtime_dir": runtime_dir}
         return args, clone, dict(os.environ, PATH=bindir + os.pathsep + os.environ["PATH"],
                                  FCVM_ARGV=os.path.join(tmp, "argv"))
+
+    def _failed_render_record(self, args, clone, env, state):
+        """The forensics record of a clone whose render failed, with `state` as its
+        state file reads."""
+        side = corpus_mem.FcvmSide(args, SimpleNamespace(base="/cgroup"), "run")
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(corpus_mem, "find_clone_state",
+                                  return_value=(state, "127.0.0.75")), \
+                mock.patch.object(corpus_mem, "port_open", return_value=True), \
+                mock.patch.object(corpus_mem, "spawn_in_cgroup", return_value=mock.Mock()), \
+                mock.patch.object(corpus_mem, "render",
+                                  return_value=(False, "ConnectionError: os-ECONNRESET")), \
+                mock.patch.object(side.cg, "leaf", create=True, return_value="/cgroup/x"):
+            side.serve_pid = 1
+            with self.assertRaises(SystemExit):
+                side.bring_up(1, "fcvm96r4", [0])
+        path = os.path.join(args.results, "logs", "mem-run-fcvm96r4-0.forensics.json")
+        self.assertTrue(os.path.exists(path), os.listdir(os.path.dirname(args.results)))
+        with open(path) as f:
+            return json.load(f)
 
     def test_a_failed_render_records_who_answered_on_the_port_before_teardown(self):
         """RED BEFORE THE FIX (#1135): a clone whose published DevTools port
@@ -3641,23 +3667,9 @@ class ZeroBasis(unittest.TestCase):
         for pasta_pid, ours in ((5002, True), (5001, False)):
             with self.subTest(pasta_pid=pasta_pid), tempfile.TemporaryDirectory() as tmp:
                 args, clone, env = self._forensics_box(tmp, pasta_pid)
-                side = corpus_mem.FcvmSide(args, SimpleNamespace(base="/cgroup"), "run")
-                with mock.patch.dict(os.environ, env, clear=True), \
-                        mock.patch.object(corpus_mem, "find_clone_state",
-                                          return_value=({"vm_id": clone["vm_id"], "pid": 4242},
-                                                        "127.0.0.75")), \
-                        mock.patch.object(corpus_mem, "port_open", return_value=True), \
-                        mock.patch.object(corpus_mem, "spawn_in_cgroup", return_value=mock.Mock()), \
-                        mock.patch.object(corpus_mem, "render",
-                                          return_value=(False, "ConnectionError: os-ECONNRESET")), \
-                        mock.patch.object(side.cg, "leaf", create=True, return_value="/cgroup/x"):
-                    side.serve_pid = 1
-                    with self.assertRaises(SystemExit):
-                        side.bring_up(1, "fcvm96r4", [0])
-                path = os.path.join(args.results, "logs", f"mem-run-fcvm96r4-0.forensics.json")
-                self.assertTrue(os.path.exists(path), os.listdir(tmp))
-                with open(path) as f:
-                    record = json.load(f)
+                state = {"vm_id": clone["vm_id"], "pid": 4242,
+                         "config": {"vm_runtime_dir": clone["vm_runtime_dir"]}}
+                record = self._failed_render_record(args, clone, env, state)
                 self.assertEqual(record["endpoint_listener_owners"], [{"comm": "pasta", "pid": 5002}])
                 # pasta is non-dumpable, so only root's ss names the owner.
                 self.assertEqual(record["host_listeners_as"], "root")
@@ -3672,6 +3684,27 @@ class ZeroBasis(unittest.TestCase):
                 self.assertNotIn("curl", argv)
                 self.assertIn("nft list ruleset", argv)
                 self.assertIn("/proc/net/snmp", argv)
+
+    def test_the_pasta_pid_is_read_from_the_runtime_directory_the_state_records(self):
+        """pasta.pid is where fcvm writes it, in the runtime directory the clone's state
+        records (config.vm_runtime_dir), never in its disk directory on the store; a
+        state that records none says so instead of a pid."""
+        with tempfile.TemporaryDirectory() as tmp:
+            args, clone, env = self._forensics_box(tmp, 5002)
+            bucket = hashlib.sha256(clone["vm_id"].encode()).hexdigest()[:2]
+            # A stale pid file where the disk directory is: never the one read.
+            with open(os.path.join(tmp, "vm-disks", bucket, clone["vm_id"], "pasta.pid"), "w") as f:
+                f.write("9999\n")
+            state = {"vm_id": clone["vm_id"], "pid": 4242,
+                     "config": {"vm_runtime_dir": clone["vm_runtime_dir"]}}
+            self.assertEqual(self._failed_render_record(args, clone, env, state)["clone_pasta_pid"], 5002)
+        with tempfile.TemporaryDirectory() as tmp:
+            args, clone, env = self._forensics_box(tmp, 5002)
+            record = self._failed_render_record(args, clone, env,
+                                                {"vm_id": clone["vm_id"], "pid": 4242})
+            self.assertIsNone(record["clone_pasta_pid"])
+            self.assertEqual(record["clone_pasta_pid_error"],
+                             "the clone's state records no vm_runtime_dir")
 
     def test_a_serve_sample_with_no_process_basis_is_refused(self):
         args = SimpleNamespace(state_dir="/state")

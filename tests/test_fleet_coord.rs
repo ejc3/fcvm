@@ -2579,7 +2579,9 @@ async fn the_poster_is_the_whole_image_at_a_hold() {
         .unwrap();
     agent.report("slot-1", "running", 1);
 
-    let http = reqwest::Client::new();
+    let http = fcvm::tls_provider::client_builder()
+        .build()
+        .expect("http client");
     let r = http.get(format!("{base}/poster.jpg")).send().await.unwrap();
     assert_eq!(r.status(), 404, "no poster before the first hold converged");
     assert_eq!(r.headers()["cache-control"], "no-store");
@@ -3871,6 +3873,7 @@ async fn a_failed_state_write_is_retried_while_the_state_is_unchanged() {
         broadcast_layout: tokio::sync::watch::channel(None).0,
         power: tokio::sync::watch::channel(String::new()).0,
         draining: Default::default(),
+        hellos: Default::default(),
         scene: tokio::sync::watch::channel(None).0,
         budget: tokio::sync::watch::channel(None).0,
         zone: None,
@@ -4280,7 +4283,9 @@ async fn a_quarantined_gpu_returns_only_by_the_operator() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(snap(&handle)["counters"]["restores"], 1);
-    let r = reqwest::Client::new()
+    let r = fcvm::tls_provider::client_builder()
+        .build()
+        .expect("http client")
         .post(format!("{admin_url}/quarantine/release"))
         .json(&json!({"host": "gpu-a", "sbdf": "0000:01:00.0"}))
         .send()
@@ -4382,6 +4387,7 @@ fn host_config(
         liveness: Duration::from_millis(100),
         capacity_retry: Duration::from_millis(300),
         lost_launch_ttl: Duration::from_secs(60),
+        agent_deadline: Some(Duration::from_secs(300)),
     }
 }
 
@@ -4393,6 +4399,7 @@ fn renders_config(
 ) -> fcvm::fleet::coord::hosts::HostConfig {
     fcvm::fleet::coord::hosts::HostConfig {
         class: fcvm::fleet::coord::hosts::HostClass::Renders,
+        agent_deadline: None,
         ..host_config(fake, &[region], 1, 1)
     }
 }
@@ -5372,10 +5379,13 @@ async fn a_renders_group_reports_no_gpu_hosts() {
     let (handle, _reports, events) = recorder();
     let (power_tx, power_rx) = tokio::sync::watch::channel("waking".to_string());
     let (_drain_tx, drain_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_hello_tx, hello_rx) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(run(
         renders_config(&renders, "us-east-1"),
         power_rx,
         drain_rx,
+        hello_rx,
+        tokio::sync::watch::channel(true).1,
         handle,
     ));
     until_hosts(&renders, "the renders host", |f| {
@@ -10355,7 +10365,7 @@ async fn the_coordinator_reports_the_commit_it_was_built_from() {
             .url
             .replace("ws://", "http://")
             .replace("/live", "/version");
-        let r = reqwest::get(&url).await.unwrap();
+        let r = fcvm::tls_provider::get(&url).await.unwrap();
         assert_eq!(r.status(), 200);
         let body: Value = r.json().await.unwrap();
         assert_eq!(body, json!({"commit": commit}));

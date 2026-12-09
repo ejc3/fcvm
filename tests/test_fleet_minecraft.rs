@@ -324,7 +324,10 @@ async fn fake_gated(
             tls_port: None,
         },
         out,
-        reqwest::Client::builder().no_proxy().build().unwrap(),
+        fcvm::tls_provider::client_builder()
+            .no_proxy()
+            .build()
+            .unwrap(),
         scene_rx,
     )
     .await;

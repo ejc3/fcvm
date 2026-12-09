@@ -253,7 +253,7 @@ hostops` prints, and compares each resulting state with what the rule book compu
 `kernel/patches-x86-host/0003-kvm-x86-keep-a-pending-pv-kick-across-async-page-ready.patch`
 applied. Each is compared with its rule book (`V614.kernel`, `V733.kernel`,
 `V733Patched.kernel`). No other release is run: not the releases between v6.14 and v7.3.3, not a
-distribution's kernel, and not the guest kernels that carry the same patch since #2146 (6.18.60,
+distribution's kernel, and not the guest kernels that carry the same patch since #2146 (7.3.6,
 6.16.1).
 
 **Which functions**, 21 in v7.3.3 and 19 in v6.14 (which has no `kvm_set_mp_state` and one

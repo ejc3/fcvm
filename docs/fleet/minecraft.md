@@ -123,10 +123,12 @@ fcvm's lockfile.
 - **The agent** (`fcvm fleet agent --minecraft N`): runs N servers on a host, named in its hello
   (`minecraft`), each an fcvm VM of the `fleet/minecraft` image in routed mode with its own
   public IPv6 address. With `--tls-publish-base` and the host's public IPv4 address, each server's
-  view socket (443 in the VM) is also published on the host at the base plus the Minecraft
-  range's offset plus its index (`fleet/published-ports.json`), behind the host's IPv4 front on
-  443, which routes `mc-<n>-<token>-v4` there by TLS server name: a viewer with no IPv6 reaches
-  the tile on 443, as it reaches a GPU slot or a sandbox. The game port (25565) is IPv6 only and
+  view socket (443 in the VM) also listens on the host at the base plus the Minecraft range's
+  offset plus its index (`fleet/published-ports.json`), behind the host's IPv4 front on 443,
+  which routes `mc-<n>-<token>-v4` there by TLS server name: a viewer with no IPv6 reaches the
+  tile on 443, as it reaches a GPU slot or a sandbox. The range is not published (no security
+  group admits it) and holds 1024 servers, so the front is the only IPv4 path to a server and
+  the port count does not bound how many a host runs. The game port (25565) is IPv6 only and
   not part of the front. At
   start it boots one gold VM (`mc-gold`), waits until its `/health` says
   ready (the server listens, every bot spawned, every column of the map known) and the tick rate
@@ -220,9 +222,10 @@ IPv6 neighbour limit was Ubuntu's 1024 for the first two runs and 16384 after.
      377 GiB hold about 610 with the store in RAM and about 660 with it on a disk.
   4. CPU: 0.26 of a CPU a server in its first minutes, 0.20 at 30. 192 CPUs give about 730 at
      the first figure.
-  5. On a fleet host, before any of these: `fleet/published-ports.json` declares 4 IPv4 ports
-     for Minecraft view sockets, and with `--tls-publish-base` the agent refuses a fifth
-     server. This run gave the agent no base.
+  5. On a fleet host, Minecraft's range of `fleet/published-ports.json`: 1024 host-local view
+     socket listeners, behind the host's IPv4 front on 443, so more than the other bounds allow.
+     Until #2119 it declared 4 published ports and the agent with `--tls-publish-base` refused a
+     fifth server. This run gave the agent no base.
   Addresses do not bound it: a server takes one of the host's /80.
 - **Not measured:** a local NVMe store, an x86 host, the fleet's GPU host with its other modes
   running, and more than 512 servers through this path.
@@ -460,8 +463,9 @@ timeout below), in offline mode, speaking Java Edition 26.3 and nothing else, on
 only. Nothing else in a Minecraft VM or on a host listens on 25565, and Pumpkin's query,
 management, proxy, LAN and Bedrock services are off by name
 (`the_config_is_offline_creative_and_reaches_nowhere`). Every other port of a VM is closed to the
-internet by the security group, except the tile's view socket (443 over IPv6, and its port of the
-host's IPv4 range over IPv4).
+internet by the security group, except the tile's view socket (443 over IPv6 on the server's
+own address, and over IPv4 the host's front on 443, which relays it by TLS server name to the
+server's host-local listener).
 
 **Limits**, each enforced by code and covered by a test that fails without it:
 

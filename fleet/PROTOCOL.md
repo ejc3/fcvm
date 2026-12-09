@@ -2308,9 +2308,15 @@ fcvm, with `--publish-limit-per-source 32`, "Connection limits"), and
 launch) as `ipv4`, with `v4_port` 443, the IPv4 front's port (below). Every place's
 TLS port is in its mode's range of `fleet/published-ports.json`: `<port>` plus the range's
 offset plus the place's index in its mode (GPU slots by GPU index, then Windows sandboxes,
-Minecraft servers and the aggregator in ranges of their own). The agent refuses to start with
+the aggregator and Minecraft servers in ranges of their own). The agent refuses to start with
 more places of a mode than its range holds, and an `--aggregate-tls-port` other than the
-declared one.
+declared one. A range is `published` when the security group also admits its ports from
+viewers; Minecraft's is not (1024 ports at offset 1000, after every published range), so a
+Minecraft server's IPv4 listener is reached only through the front. A host runs as many
+servers as its IPv6 neighbour table, store, memory and CPUs hold, and at most the range's 1024
+(docs/fleet/minecraft.md, "What bounds N"); the agent refuses a count the neighbour tables
+have no room for (about 39 servers at the kernel's default of 1024 IPv6 entries). Over IPv6
+each server has its own address in the host's prefix, on 443.
 
 #### The IPv4 front
 
@@ -2346,15 +2352,24 @@ this one route (`src/fleet/agent/sni.rs`). Minecraft's Java Edition game port (2
 IPv6) is not TLS and not part of it.
 
 Rollout: the places' own ports still listen, as the front's backends, and the security group
-admits them as before (with the per-source cap of "Connection limits" on each), so a page
-that holds a URL an agent without the front published (`...-v4.<subzone>:<port>/...`) keeps working until that launch ends. The front takes effect
+admits the published ranges' ports as before (with the per-source cap of "Connection limits"
+on each), so a page that holds a URL an agent without the front published
+(`...-v4.<subzone>:<port>/...`) keeps working until that launch ends. The front takes effect
 on a host started from a host image built with it (the agent binary is in the image). The
 security group's rule for 443 from any IPv4 address already covers the hosts (it is the
-fleet's one group, shared with the EC2 tiles). The per-place range can leave the security
+fleet's one group, shared with the EC2 tiles). A published range can leave the security
 group once no host runs an older image: then no published name carries a port other than 443
 (check the coordinator's state for a `frame_url_v4` with a port), and the places' ports are
-only the front's backends. The viewer-path smoke accepts both 443 and a place's own port
-until then. The host
+only the front's backends. The viewer-path smoke accepts both 443 and a place's own port in a
+published range or a retired one of its mode until then, and only 443 otherwise. Minecraft's
+range left the published ones first (#2119). An agent built before that listens for
+Minecraft's view sockets at offsets 12 to 15 and runs at most 4 servers; those offsets are
+`gpu_host_ipv4.retired`, which the security group keeps admitting while a host can boot such
+an image and no agent allocates. One built after it runs up to 1024, whose listeners only the
+front reaches, and its image says so (`MINECRAFT_SERVERS_MAX` in
+`/etc/fcvm-fleet/minecraft.env`, `fleet/ami/host/build.sh`). The host bootstrap is to give
+`--minecraft` past 4 only to such an image; that check is in the host's Terraform
+(ejc3/aws#1163), not in this repository, and until it lands every host gets at most 4. The host
 AMI's unit (`fcvm-fleet-agent.service`, `ExecStart=/usr/local/bin/fcvm fleet agent
 $FLEET_AGENT_ARGS`) takes, in `/etc/fcvm-fleet/agent.env`:
 

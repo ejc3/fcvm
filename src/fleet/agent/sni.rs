@@ -445,7 +445,7 @@ mod tests {
     use rustls::pki_types::ServerName;
 
     fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-        Arc::new(rustls::crypto::ring::default_provider())
+        Arc::new(crate::tls_provider::provider())
     }
 
     /// A certificate for every launch name of `zone`, and the client trust that takes it.

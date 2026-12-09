@@ -46,17 +46,17 @@ ring = "0.17"  # ES384 playback tokens and HMAC direct tokens (fleet coordinator
 hex = "0.4"
 toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }
 tokio = { version = "1.51.6", features = ["rt-multi-thread", "macros", "process", "fs", "signal", "io-util", "io-std", "sync", "time"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "form", "rustls-no-provider"] }
 which = "8"
 uuid = { version = "1", features = ["v4", "serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing-log = "0.2"  # Bridge log crate to tracing (for fuse-backend-rs)
 libc = "0.2"
-nix = { version = "0.30", features = ["sched", "net", "fs", "dir", "user", "mount", "signal", "term", "inotify"] }
-jiff = { version = "0.2", features = ["serde"] }
+nix = { version = "0.32", features = ["sched", "net", "fs", "dir", "user", "mount", "signal", "term", "inotify"] }
+jiff = { version = "1", features = ["serde"] }
 tempfile = "3"
-rand = "0.9"
+rand = "0.10"
 async-trait = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
@@ -116,7 +116,7 @@ tokio = { version = "1.51.6", features = ["test-util"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # small_rng: SmallRng for the seeded chaos harness (tests/test_fuzz_chaos.rs)
-rand = { version = "0.9", features = ["small_rng"] }
+rand = "0.10"
 serde_norway = "0.9.42"
 # The encoding of a compiled seccomp filter file (Firecracker's seccompiler writes it with
 # bitcode 0.6): tests decode the confined filter and write filters of their own.

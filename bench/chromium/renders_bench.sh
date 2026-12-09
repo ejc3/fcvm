@@ -136,6 +136,7 @@ census_args() {  # what renders_teardown_check.py counts, for both checks
     case "${FCVM_DATA_ROOT:-}" in /*) ;; *) echo "BLOCKED: census_args: no data directory from fcvm's 'paths --json' (FCVM_DATA_ROOT='${FCVM_DATA_ROOT:-}')" >&2; return 2 ;; esac
     printf '%s\0' --unit "$UNIT" --status "$STATUS" --teardown "$OUT/teardown.json" \
         --run-dir "$RUN_DIR" --state-dir "$FCVM_STATE_DIR" --vm-dir "$FCVM_DATA_ROOT/vm-disks" \
+        --runtime-vm-dir "$(dirname "$FCVM_STATE_DIR")/vm" \
         --data-dir "$FCVM_DATA_ROOT" --snapshot-tag "$TAG"
     for a in 127.0.0.1 127.0.0.3; do for p in 80 443; do printf '%s\0' --port "$a:$p"; done; done
     printf '%s\0' --port 127.0.0.1:53

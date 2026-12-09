@@ -423,3 +423,143 @@ async fn a_killed_agent_leaves_a_users_container_running() -> Result<()> {
     let _ = child.wait().await;
     checked
 }
+
+/// Spawn a booted VM of nginx with `env`, for the tests below.
+async fn spawn_nginx_vm(
+    prefix: &str,
+    env: &[(&str, &str)],
+) -> Result<(tokio::process::Child, u32, std::path::PathBuf)> {
+    let (name, _, _, _) = common::unique_names(prefix);
+    let mut env = env.to_vec();
+    env.push(("FCVM_NO_SNAPSHOT", "1"));
+    common::spawn_fcvm_with_env_and_log_path(
+        &[
+            "podman",
+            "run",
+            "--name",
+            &name,
+            "--network",
+            "rootless",
+            "--health-check",
+            "http://localhost:80",
+            common::TEST_IMAGE,
+        ],
+        &env,
+    )
+    .await
+    .context("spawning the VM")
+}
+
+/// An `fcvm exec` command whose agent dies ends with it, as it would have ended when its
+/// host connection closed with that agent alive (#2305, case 1). With `KillMode=process`
+/// nothing killed it: a silent command ran until the VM ended. The next agent ends it
+/// before it serves exec.
+#[tokio::test]
+async fn an_exec_command_ends_with_the_agent_that_ran_it() -> Result<()> {
+    const PID_FILE: &str = "/run/agent-restart-exec-session.pid";
+    let (mut child, vm, log) = spawn_nginx_vm("agent-death-exec", &[]).await?;
+    let checked: Result<()> = async {
+        common::poll_health_by_pid(vm, 180).await?;
+        // A silent command that runs until it is killed, and reports its PID first.
+        let mut session = tokio::process::Command::new(common::find_fcvm_binary()?)
+            .args([
+                "exec",
+                "--pid",
+                &vm.to_string(),
+                "--vm",
+                "--",
+                "sh",
+                "-c",
+                &format!(
+                    "export PATH=/usr/sbin:/usr/bin:/sbin:/bin; echo $$ > {PID_FILE}.tmp && \
+                     mv {PID_FILE}.tmp {PID_FILE} && exec sleep 6000"
+                ),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .context("spawning the exec session")?;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let command = loop {
+            if let Ok(pid) = common::exec_in_vm(vm, &[&format!("cat {PID_FILE}")]).await {
+                break pid.trim().to_string();
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "the exec session's command did not start within 60 s"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        anyhow::ensure!(
+            common::exec_in_vm(vm, &[&format!("kill -0 {command}")])
+                .await
+                .is_ok(),
+            "the exec session's command {command} is not running before the agent dies"
+        );
+
+        kill_and_require_take_over(vm, &log, 1).await?;
+        // The host's end saw its connection close with the agent.
+        tokio::time::timeout(Duration::from_secs(30), session.wait())
+            .await
+            .context("the host's exec did not end within 30 s of its agent's death")??;
+        // The new agent has served exec, so it has signalled the command: wait for the
+        // process to exit, with a hang guard.
+        let ended = common::exec_in_vm(
+            vm,
+            &[&guest(&format!(
+                "timeout 30 tail --pid={command} -f /dev/null"
+            ))],
+        )
+        .await;
+        anyhow::ensure!(
+            ended.is_ok(),
+            "the exec session's command {command} still runs 30 s after the agent that ran \
+             it died: {ended:?}"
+        );
+        Ok(())
+    }
+    .await;
+    common::kill_process(vm).await;
+    let _ = child.wait().await;
+    checked
+}
+
+/// An agent killed after its container exited and was removed, before the VM powered off,
+/// leaves the container's exit code to the agent that takes over, which reports it to the
+/// host (#2305, case 2). It used to find no container for `podman wait` and fail.
+#[tokio::test]
+async fn an_agent_killed_after_its_containers_exit_leaves_the_exit_code() -> Result<()> {
+    const HELD: &str = "FAILPOINT finish.pre_exit_notify reached";
+    let (mut child, vm, log) = spawn_nginx_vm(
+        "agent-death-finish",
+        &[("FCVM_GUEST_FAILPOINT", "finish.pre_exit_notify:sleep:15000")],
+    )
+    .await?;
+    let checked: Result<()> = async {
+        common::poll_health_by_pid(vm, 180).await?;
+        common::exec_in_vm(vm, &[&guest("podman stop -t 10 fcvm-container")])
+            .await
+            .context("stopping the container")?;
+        wait_for_vm_log(&log, vm, HELD, 1)
+            .await
+            .context("the agent did not reach its finish after the container exited")?;
+        // The next agent's finish is held as long, so the VM ends 15 s after it starts.
+        kill_agent(vm).await?;
+        let status = tokio::time::timeout(Duration::from_secs(90), child.wait())
+            .await
+            .context("the VM did not end within 90 s of its agent's death")??;
+        let logged = std::fs::read_to_string(&log).unwrap_or_default();
+        anyhow::ensure!(
+            status.success()
+                && logged.contains("the container taken over had already exited with code 0"),
+            "the VM ended {status} after its container stopped with 0 and its agent was killed \
+             before the power-off"
+        );
+        Ok(())
+    }
+    .await;
+    common::kill_process(vm).await;
+    let _ = child.wait().await;
+    checked
+}

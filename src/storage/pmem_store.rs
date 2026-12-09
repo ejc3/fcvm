@@ -910,23 +910,37 @@ pub fn is_entry_of(dir: &Path, path: &Path) -> bool {
 }
 
 /// The ids that decide which store entries a run can use: the run's real uid and gid, which
-/// a VM's holder namespace maps at 0, and in a root run the sudo invoker's uid and gid.
+/// a VM's holder namespace maps at 0, and in a root run the users it maps beside itself
+/// (`commands::common::namespace_users`): the sudo invoker's uid and gid, and the data
+/// directory's owner's when that is neither root nor the invoker.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RunIds {
     pub(crate) own: (u32, u32),
     pub(crate) invoker: Option<(u32, u32)>,
+    pub(crate) store_owner: Option<(u32, u32)>,
 }
 
 impl RunIds {
     /// This process's real uid and gid, with the sudo invoker `invoker`.
     pub(crate) fn of_run(invoker: Option<&User>) -> Self {
+        let own = (
+            nix::unistd::getuid().as_raw(),
+            nix::unistd::getgid().as_raw(),
+        );
+        let invoker = invoker.map(|user| (user.uid.as_raw(), user.gid.as_raw()));
+        let store_owner = crate::commands::common::mapped_users(own.0)
+            .into_iter()
+            .find(|user| Some(*user) != invoker);
         Self {
-            own: (
-                nix::unistd::getuid().as_raw(),
-                nix::unistd::getgid().as_raw(),
-            ),
-            invoker: invoker.map(|user| (user.uid.as_raw(), user.gid.as_raw())),
+            own,
+            invoker,
+            store_owner,
         }
+    }
+
+    /// The users the holder maps beside the run's own ids, in the holder's order.
+    fn mapped(&self) -> Vec<(u32, u32)> {
+        self.invoker.into_iter().chain(self.store_owner).collect()
     }
 }
 
@@ -942,18 +956,29 @@ pub(crate) fn check_entry_owner(
     store_dir: &Path,
     run: RunIds,
 ) -> Result<()> {
-    if entry_owner_is_mapped(owner, run.own, run.invoker) {
+    if entry_owner_is_mapped(owner, run.own, &run.mapped()) {
         return Ok(());
     }
     let (owner_uid, owner_gid) = owner;
     let (uid, gid) = run.own;
-    if let Some((invoker_uid, invoker_gid)) = run.invoker.filter(|(id, _)| *id == owner_uid) {
+    let mapped = run.mapped();
+    if mapped.iter().any(|(id, _)| *id == owner_uid) {
+        let groups = std::iter::once(gid)
+            .chain(mapped.iter().map(|(_, id)| *id))
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let whose = if run.invoker.is_some_and(|(id, _)| id == owner_uid) {
+            "the sudo invoker"
+        } else {
+            "the data directory's owner"
+        };
         bail!(
-            "pmem store entry {} belongs to the sudo invoker, uid {invoker_uid}, with gid \
-             {owner_gid}: Firecracker in a VM's namespace can open that user's entry only with \
-             gid {invoker_gid} or {gid}, the groups the namespace maps. A setgid directory or \
-             a run under another group gave it this one; use a data_dir of your own without \
-             setgid directories (FCVM_DATA_DIR or paths.data_dir)",
+            "pmem store entry {} belongs to {whose}, uid {owner_uid}, with gid {owner_gid}: \
+             Firecracker in a VM's namespace can open that user's entry only with one of the \
+             groups the namespace maps ({groups}). A setgid directory or a run under another \
+             group gave it this one; use a data_dir of your own without setgid directories \
+             (FCVM_DATA_DIR or paths.data_dir)",
             entry.display()
         );
     }
@@ -965,7 +990,7 @@ pub(crate) fn check_entry_owner(
             entry.display()
         );
     }
-    if uid == 0 && run.invoker.is_none() {
+    if uid == 0 && mapped.is_empty() {
         bail!(
             "uid 0 cannot use pmem store entry {}, which belongs to uid {owner_uid}: this run \
              as root has no sudo invoker (SUDO_USER is unset), so a VM's holder namespace maps \
@@ -984,28 +1009,29 @@ pub(crate) fn check_entry_owner(
 }
 
 /// Whether Firecracker can open a mode 0400 store entry owned by `owner` (uid, gid) in a run
-/// whose real uid and gid are `own`, with the sudo invoker `invoker` (uid, gid).
+/// whose real uid and gid are `own`, whose holder maps the users `mapped` (uid, gid) beside
+/// them.
 ///
 /// Firecracker runs as the run's uid, so an entry of that uid is readable through its owner
 /// bits whatever its group. Any other owner needs the capability that overrides file
 /// permissions, which inside a VM's holder namespace applies only to a file whose uid and gid
 /// the namespace maps. The rule asks the holder's own maps (`holder_maps_id` in
 /// commands/common.rs), the entry's uid against the uid map and its gid against the gid map.
-/// A root run's holder maps the run's ids and the invoker's, so an entry of the invoker is
-/// readable only with the invoker's group or the run's, and a run without an invoker can use
-/// only its own entries. A bridged root run starts Firecracker in no user namespace, where
+/// A root run's holder maps the run's ids, the invoker's and the store owner's, so an entry
+/// of one of them is readable only with a group the namespace maps, and a run that maps
+/// nobody beside itself can use only its own entries. A bridged root run starts Firecracker in no user namespace, where
 /// root could read any entry; the rule is the same there, so a run can use an entry in every
 /// network mode or in none.
 pub(crate) fn entry_owner_is_mapped(
     owner: (u32, u32),
     own: (u32, u32),
-    invoker: Option<(u32, u32)>,
+    mapped: &[(u32, u32)],
 ) -> bool {
     use crate::commands::common::holder_maps_id;
     let (uid, gid) = owner;
-    uid == own.0
-        || (holder_maps_id(own.0, invoker.map(|(id, _)| id), uid)
-            && holder_maps_id(own.1, invoker.map(|(_, id)| id), gid))
+    let uids: Vec<u32> = mapped.iter().map(|(id, _)| *id).collect();
+    let gids: Vec<u32> = mapped.iter().map(|(_, id)| *id).collect();
+    uid == own.0 || (holder_maps_id(own.0, &uids, uid) && holder_maps_id(own.1, &gids, gid))
 }
 
 /// Flags that open a store directory: only a directory, and never through a symlink.
@@ -2169,7 +2195,7 @@ mod tests {
     }
 
     fn random(len: usize) -> Vec<u8> {
-        use rand::RngCore;
+        use rand::Rng;
         let mut bytes = vec![0u8; len];
         rand::rng().fill_bytes(&mut bytes);
         bytes
@@ -2723,42 +2749,58 @@ mod tests {
     fn only_entries_firecracker_can_open_are_usable() {
         let rootless = (1000, 1000);
         assert!(
-            entry_owner_is_mapped((1000, 1000), rootless, None),
+            entry_owner_is_mapped((1000, 1000), rootless, &[]),
             "a run without root refused its own entry"
         );
         assert!(
-            entry_owner_is_mapped((1000, 3000), rootless, None),
+            entry_owner_is_mapped((1000, 3000), rootless, &[]),
             "a run without root refused its own entry with another group"
         );
         assert!(
-            !entry_owner_is_mapped((2000, 2000), rootless, None),
+            !entry_owner_is_mapped((2000, 2000), rootless, &[]),
             "a run without root used another user's entry"
         );
         let root = (0, 0);
-        let invoker = Some((1000, 1000));
+        let invoker = [(1000, 1000)];
         assert!(
-            entry_owner_is_mapped((0, 0), root, invoker),
+            entry_owner_is_mapped((0, 0), root, &invoker),
             "a root run refused its own entry"
         );
         assert!(
-            entry_owner_is_mapped((1000, 1000), root, invoker),
+            entry_owner_is_mapped((1000, 1000), root, &invoker),
             "a root run refused the invoker's entry"
         );
         assert!(
-            entry_owner_is_mapped((1000, 0), root, invoker),
+            entry_owner_is_mapped((1000, 0), root, &invoker),
             "a root run refused the invoker's entry with root's group"
         );
         assert!(
-            !entry_owner_is_mapped((2000, 2000), root, invoker),
+            !entry_owner_is_mapped((2000, 2000), root, &invoker),
             "a root run with an invoker used another user's entry"
         );
         assert!(
-            !entry_owner_is_mapped((1000, 3000), root, invoker),
+            !entry_owner_is_mapped((1000, 3000), root, &invoker),
             "a root run used the invoker's entry with a group its namespace does not map"
         );
         assert!(
-            !entry_owner_is_mapped((2000, 2000), root, None),
+            !entry_owner_is_mapped((2000, 2000), root, &[]),
             "a root run without an invoker used another user's entry"
+        );
+        // A sudo run by 1000 for a store 2000 owns maps both: the store owner's entry is
+        // readable with its own group, and a third user's still is not. RED BEFORE THE FIX
+        // (stand-in review of #2258): the rule mapped the invoker only and refused it.
+        let both = [(1000, 1000), (2000, 2000)];
+        assert!(
+            entry_owner_is_mapped((2000, 2000), root, &both),
+            "a root run refused the store owner's entry its namespace maps"
+        );
+        assert!(
+            !entry_owner_is_mapped((3000, 3000), root, &both),
+            "a root run used a third user's entry"
+        );
+        assert!(
+            !entry_owner_is_mapped((2000, 3000), root, &both),
+            "a root run used the store owner's entry with a group its namespace does not map"
         );
     }
 
@@ -2810,8 +2852,18 @@ mod tests {
     fn each_owner_a_run_cannot_use_is_refused_with_its_reason() {
         let store = Path::new("/data/pmem");
         let entry = store.join(format!("{}.img", "a".repeat(64)));
-        let check =
-            |owner, own, invoker| check_entry_owner(&entry, owner, store, RunIds { own, invoker });
+        let check = |owner, own, invoker| {
+            check_entry_owner(
+                &entry,
+                owner,
+                store,
+                RunIds {
+                    own,
+                    invoker,
+                    store_owner: None,
+                },
+            )
+        };
         let refusal = |owner, own, invoker| {
             format!(
                 "{:#}",

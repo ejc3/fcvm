@@ -15,6 +15,7 @@ mod bootplan;
 mod console;
 mod container;
 mod exec;
+mod exec_record;
 mod fuse;
 mod gpu;
 mod gpu_park;

@@ -2472,7 +2472,9 @@ mod tests {
             cfg: Arc::new(test_cfg()),
             agent: Arc::new(agent),
             out: tx,
-            http: reqwest::Client::new(),
+            http: crate::tls_provider::client_builder()
+                .build()
+                .expect("http client"),
             scene: watch::channel(None).1,
         };
         s.report(

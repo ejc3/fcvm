@@ -340,7 +340,7 @@ pub struct PathsConfig {
     pub assets_dir: String,
     /// Directory under which each data directory keeps what describes running processes
     /// only (VM states, the namespace pool), in `<runtime_dir>/<key>`. Unset:
-    /// `/run/fcvm-<uid>` when it exists or the caller is root, else `<data_dir>/runtime`
+    /// `/run/fcvm-<uid>` when it exists or the caller is root, else `<data_dir>/run`
     /// (`crate::runtime_dir`).
     #[serde(default)]
     pub runtime_dir: Option<String>,

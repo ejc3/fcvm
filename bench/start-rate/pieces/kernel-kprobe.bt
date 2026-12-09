@@ -1,0 +1,86 @@
+// kprobe variant of kernel.bt for kernels without BTF (the host kernels built from
+// kernel/host-arm64.conf and kernel/host-x86.conf set no CONFIG_DEBUG_INFO_BTF, so
+// /sys/kernel/btf/vmlinux is absent and kernel.bt's fentry and fexit probes cannot attach).
+// tracer.sh picks this file when the BTF file is missing.
+//
+// Covers the rtnl_mutex part of kernel.bt (hold, wait, holder by work function or comm,
+// on-CPU stacks under the mutex, rcu_barrier under the mutex, expedited grace periods by comm)
+// under the same map names, so rtnl.py reads the dump. rtnl.py reads nothing else.
+//
+// Does not cover, compared with kernel.bt: the wait histogram (@rtnl_wait_us), the hold by
+// call site (@rtnl_hold_us_by_site), synchronize_rcu and synchronize_net counts, expedited
+// grace period durations, copy_net_ns, KVM VM create and destroy, cleanup_net duration,
+// copy-on-write and userfaultfd fault counts, KVM exits by class, and execs. Use a kernel
+// with BTF and kernel.bt for those.
+//
+// Dropped returns: the lock is not readable in a return probe, so the acquisition is matched
+// to its request by thread, and the kernel keeps 2 x CPUs return-probe instances per probe and
+// drops the rest without a word. With more threads asleep in mutex_lock than that, some
+// acquisitions are not seen and their holds go unsummed. That shows as @rtnl_requests and
+// @rtnl_acquired differing, which rtnl.py refuses when they differ by over 0.5% (see
+// RESULTS.md, entry 8). A lock entry on another mutex discards a request left pending by a
+// dropped return, so a later return cannot be taken for the acquisition: the loss stays visible
+// as requests above acquisitions.
+tracepoint:workqueue:workqueue_execute_start { @wq_fn[tid] = (uint64)args->function; }
+tracepoint:workqueue:workqueue_execute_end { delete(@wq_fn[tid]); }
+
+// A thread calls mutex_lock again only after the previous call returned, so a request still
+// pending when it enters on another lock means that return was dropped. It is discarded here:
+// left set, the thread's next return from any mutex_lock would be taken for the acquisition.
+// An entry on rtnl_mutex itself that finds a request pending overwrites it and counts it too.
+// Either way the request stays without an acquisition, which rtnl.py refuses.
+kprobe:mutex_lock, kprobe:mutex_lock_killable, kprobe:mutex_lock_interruptible {
+  if (arg0 == kaddr("rtnl_mutex")) {
+    if (@rtnl_req[tid]) { @rtnl_returns_dropped = count(); }
+    @rtnl_req[tid] = nsecs; @rtnl_requests = count();
+  } else if (@rtnl_req[tid]) {
+    delete(@rtnl_req[tid]); @rtnl_returns_dropped = count();
+  }
+}
+kretprobe:mutex_lock /@rtnl_req[tid]/ {
+  @rtnl_wait_us_total = sum((nsecs - @rtnl_req[tid]) / 1000);
+  delete(@rtnl_req[tid]);
+  @rtnl_held[tid] = nsecs;
+  @rtnl_acquired = count();
+}
+kretprobe:mutex_lock_killable, kretprobe:mutex_lock_interruptible /@rtnl_req[tid]/ {
+  if (retval == 0) {
+    @rtnl_wait_us_total = sum((nsecs - @rtnl_req[tid]) / 1000);
+    @rtnl_held[tid] = nsecs;
+    @rtnl_acquired = count();
+  } else {
+    @rtnl_interrupted = count();
+  }
+  delete(@rtnl_req[tid]);
+}
+kprobe:mutex_trylock {
+  if (arg0 == kaddr("rtnl_mutex")) { @rtnl_try[tid] = 1; } else if (@rtnl_try[tid]) { delete(@rtnl_try[tid]); }
+}
+kretprobe:mutex_trylock /@rtnl_try[tid]/ {
+  if (retval == 1) { @rtnl_held[tid] = nsecs; }
+  delete(@rtnl_try[tid]);
+}
+kprobe:mutex_unlock /arg0 == kaddr("rtnl_mutex") && @rtnl_held[tid]/ {
+  $us = (nsecs - @rtnl_held[tid]) / 1000;
+  @rtnl_hold_us = hist($us);
+  @rtnl_hold_us_total = sum($us);
+  if (@wq_fn[tid]) {
+    @rtnl_hold_us_by_work[ksym(@wq_fn[tid])] = sum($us);
+    @rtnl_holds_by_work[ksym(@wq_fn[tid])] = count();
+  } else {
+    @rtnl_hold_us_by_comm[comm] = sum($us);
+    @rtnl_holds[comm] = count();
+  }
+  delete(@rtnl_held[tid]);
+}
+profile:hz:1999 /@rtnl_held[tid]/ { @rtnl_oncpu[kstack(9)] = count(); }
+
+kprobe:rcu_barrier /@rtnl_held[tid]/ { @rcu_barrier_s[tid] = nsecs; }
+kretprobe:rcu_barrier /@rcu_barrier_s[tid]/ {
+  @rcu_barrier_us_under_rtnl = sum((nsecs - @rcu_barrier_s[tid]) / 1000);
+  @rcu_barriers_under_rtnl = count();
+  delete(@rcu_barrier_s[tid]);
+}
+kprobe:synchronize_rcu_expedited { @rcu_exp[comm] = count(); }
+
+END { clear(@wq_fn); clear(@rtnl_req); clear(@rtnl_held); clear(@rtnl_try); clear(@rcu_barrier_s); }

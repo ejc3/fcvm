@@ -36,7 +36,7 @@ mod common;
 
 use anyhow::{bail, ensure, Context, Result};
 use rand::rngs::SmallRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};

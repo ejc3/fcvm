@@ -2512,6 +2512,9 @@ pub async fn run_async(
     cmd.stderr(Stdio::piped());
     start_in_cgroup(&mut cmd, CONTAINER_CGROUP)
         .with_context(|| format!("placing podman in {CONTAINER_CGROUP}"))?;
+    // A code an earlier agent recorded is not this container's: an agent that took this
+    // one over would report it.
+    forget_exit_code(Path::new(EXIT_RECORD))?;
 
     let mut child = cmd.spawn().context("spawning Podman container")?;
     // The socket is already bound, so a READY=1 sent before this task first reads it
@@ -2553,6 +2556,7 @@ pub async fn run_async(
         // output forwarding and sent to the host via vsock.
     }
 
+    record_exit_code(Path::new(EXIT_RECORD), exit_code);
     remove_container();
     Ok(exit_code)
 }
@@ -2626,6 +2630,66 @@ fn forward_output(
 /// tmpfs: a reboot (a disk-only clone's cold boot) starts without it, and a restored clone
 /// has its snapshot's, which is its own container.
 pub const LAUNCH_RECORD: &str = "/run/fcvm/container-launch.json";
+
+/// The exit code of the container, written before the container is removed. An agent that
+/// dies after the removal and before the VM powers off leaves the launch record, and the
+/// agent systemd starts next takes the container over: with no container left for
+/// `podman wait` to answer for, this is where it reads the code from ([`take_over`]).
+pub const EXIT_RECORD: &str = "/run/fcvm/container-exit-code";
+
+/// Write `code` at `path` whole or not at all: staged, then renamed over `path`. A failure
+/// is reported, not returned: the container has exited, and the code still goes to the host.
+pub fn record_exit_code(path: &Path, code: i32) {
+    let written = (|| -> Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {dir:?}"))?;
+        }
+        let staged = path.with_extension(format!("tmp.{}", std::process::id()));
+        let renamed = std::fs::write(&staged, format!("{code}\n"))
+            .and_then(|()| std::fs::rename(&staged, path));
+        if renamed.is_err() {
+            let _ = std::fs::remove_file(&staged);
+        }
+        renamed.with_context(|| format!("writing {path:?}"))
+    })();
+    if let Err(e) = written {
+        eprintln!(
+            "[fc-agent] WARNING: recording the container's exit code failed: {e:#}; an agent \
+             restarted before the VM powers off cannot report it"
+        );
+    }
+}
+
+/// Remove what [`record_exit_code`] wrote at `path`, before a container is launched.
+pub fn forget_exit_code(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("removing an earlier agent's {path:?}")),
+    }
+}
+
+/// The exit code [`record_exit_code`] wrote at `path`, if it did.
+pub fn recorded_exit_code(path: &Path) -> Option<i32> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            eprintln!("[fc-agent] WARNING: reading {path:?} failed: {e}");
+            return None;
+        }
+    };
+    match text.trim().parse() {
+        Ok(code) => Some(code),
+        Err(e) => {
+            eprintln!(
+                "[fc-agent] WARNING: {path:?} holds {:?}, not an exit code: {e}",
+                text.trim()
+            );
+            None
+        }
+    }
+}
 
 /// Written by an agent that takes a container over ([`take_over`]), before it serves exec.
 /// Such an agent did not run the boot, so it lacks what the boot left in the agent's memory
@@ -2753,6 +2817,13 @@ pub async fn take_over(record: &LaunchRecord, output: &OutputHandle) -> Result<i
     if let Some(id) = &record.captured {
         record_captured_container(id.clone());
     }
+    // The agent that died had seen the container exit and removed it: what it recorded is
+    // the code, and there is no container left to attach to or wait for.
+    if let Some(exit_code) = recorded_exit_code(Path::new(EXIT_RECORD)) {
+        CONTAINER_EXITED.store(true, Ordering::Release);
+        eprintln!("[fc-agent] the container taken over had already exited with code {exit_code}");
+        return Ok(exit_code);
+    }
     CONTAINER_START.store(
         if record.healthcheck {
             STARTED_WITH_HEALTHCHECK
@@ -2766,20 +2837,35 @@ pub async fn take_over(record: &LaunchRecord, output: &OutputHandle) -> Result<i
     // hears it, as it does a restored clone's resend.
     send_container_started(record.healthcheck).await;
 
-    let mut attach = Command::from(podman(&[
-        "attach",
-        "--no-stdin",
-        "--sig-proxy=false",
-        "fcvm-container",
-    ]));
-    attach.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut attach = attach.spawn().context("spawning podman attach")?;
-    let forwarding = forward_output(&mut attach, output, record.plan.non_blocking_output);
-    let attached = attach.wait().await;
-    for task in forwarding {
-        let _ = task.await;
-    }
-    eprintln!("[fc-agent] podman attach returned ({attached:?}); waiting for the container's exit");
+    let non_blocking_output = record.plan.non_blocking_output;
+    attach_while_running(
+        || async move {
+            let mut attach = Command::from(podman(&[
+                "attach",
+                "--no-stdin",
+                "--sig-proxy=false",
+                "fcvm-container",
+            ]));
+            attach.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let attached = match attach.spawn() {
+                Ok(mut attach) => {
+                    let forwarding = forward_output(&mut attach, output, non_blocking_output);
+                    let attached = attach.wait().await;
+                    for task in forwarding {
+                        let _ = task.await;
+                    }
+                    format!("{attached:?}")
+                }
+                Err(e) => format!("spawning it failed: {e}"),
+            };
+            eprintln!("[fc-agent] podman attach returned ({attached})");
+        },
+        container_running,
+        REATTACH_LIMIT,
+        Duration::from_secs(1),
+    )
+    .await;
+    eprintln!("[fc-agent] waiting for the container's exit");
 
     let waited = Command::from(podman(&["wait", "fcvm-container"]))
         .output()
@@ -2788,8 +2874,71 @@ pub async fn take_over(record: &LaunchRecord, output: &OutputHandle) -> Result<i
     CONTAINER_EXITED.store(true, Ordering::Release);
     let exit_code = parse_wait_output(&waited)?;
     eprintln!("[fc-agent] the container taken over exited with code {exit_code}");
+    record_exit_code(Path::new(EXIT_RECORD), exit_code);
     remove_container();
     Ok(exit_code)
+}
+
+/// How many times a take-over attaches again to a container that `podman attach` left while
+/// it still ran (a podman or conmon attach error). Bounded, so an attach that fails at once
+/// for good does not keep the agent busy; past the bound the output is lost and the agent
+/// waits for the exit code.
+const REATTACH_LIMIT: u32 = 10;
+
+/// Run `attach`, and again while `running` says the container still runs once it returns,
+/// at most `limit` times again, `pause` apart. Returns how many attaches ran.
+async fn attach_while_running<A, AF, R, RF>(
+    mut attach: A,
+    mut running: R,
+    limit: u32,
+    pause: Duration,
+) -> u32
+where
+    A: FnMut() -> AF,
+    AF: std::future::Future<Output = ()>,
+    R: FnMut() -> RF,
+    RF: std::future::Future<Output = bool>,
+{
+    let mut attaches = 0;
+    loop {
+        attach().await;
+        attaches += 1;
+        if !running().await {
+            return attaches;
+        }
+        if attaches > limit {
+            eprintln!(
+                "[fc-agent] WARNING: podman attach returned {attaches} times while the \
+                 container runs; its output no longer reaches the host"
+            );
+            return attaches;
+        }
+        eprintln!(
+            "[fc-agent] WARNING: podman attach returned while the container runs; attaching \
+             again"
+        );
+        sleep(pause).await;
+    }
+}
+
+/// Whether podman says `fcvm-container` is running. A failed inspect says no: the attach
+/// loop then goes on to `podman wait`, which reports what is wrong.
+async fn container_running() -> bool {
+    match Command::from(podman(&[
+        "inspect",
+        "--format",
+        "{{.State.Running}}",
+        "fcvm-container",
+    ]))
+    .output()
+    .await
+    {
+        Ok(out) => out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true",
+        Err(e) => {
+            eprintln!("[fc-agent] WARNING: podman inspect fcvm-container failed: {e}");
+            false
+        }
+    }
 }
 
 /// The exit code `podman wait` printed for the one container it waited for.
@@ -2857,6 +3006,96 @@ mod tests {
         assert_eq!(read.plan.nfs_mounts[0].mount_path, "/y");
         std::fs::write(&path, b"{").unwrap();
         assert!(LaunchRecord::load(&path).is_none());
+    }
+
+    /// The exit code of a container that exited is recorded before the container is removed,
+    /// by the agent that launched it and by one that took it over, and a take-over that
+    /// finds it reports it without looking for the container: an agent killed between the
+    /// removal and the power-off used to leave its successor a `podman wait` with nothing
+    /// to wait for, and the host was told 1 (#2305, case 2).
+    #[test]
+    fn a_take_over_reports_the_exit_code_recorded_before_the_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fcvm").join("container-exit-code");
+        assert_eq!(recorded_exit_code(&path), None);
+        record_exit_code(&path, 0);
+        assert_eq!(recorded_exit_code(&path), Some(0));
+        record_exit_code(&path, 137);
+        assert_eq!(recorded_exit_code(&path), Some(137));
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            1,
+            "the staged file was left behind"
+        );
+        std::fs::write(&path, b"").unwrap();
+        assert_eq!(recorded_exit_code(&path), None);
+        record_exit_code(&path, 3);
+        forget_exit_code(&path).unwrap();
+        assert_eq!(recorded_exit_code(&path), None);
+        forget_exit_code(&path).unwrap();
+
+        let body = include_str!("container.rs");
+        let function = |name: &str| {
+            let start = body.find(name).unwrap_or_else(|| panic!("no {name}"));
+            &body[start..start + body[start..].find("\n}\n").unwrap()]
+        };
+        for name in ["pub async fn run_async(", "pub async fn take_over("] {
+            let f = function(name);
+            let recorded = f
+                .find("record_exit_code(Path::new(EXIT_RECORD), exit_code);")
+                .unwrap_or_else(|| panic!("{name} does not record the exit code"));
+            let removed = f.find("remove_container();").unwrap();
+            assert!(recorded < removed, "{name} removes the container first");
+        }
+        // A launch forgets a code an earlier agent recorded before its container starts: a
+        // take-over of this container must not report it.
+        let launch = function("pub async fn run_async(");
+        let forgot = launch
+            .find("forget_exit_code(Path::new(EXIT_RECORD))?;")
+            .expect("a launch keeps an earlier agent's exit code");
+        assert!(forgot < launch.find("cmd.spawn()").unwrap());
+        let take_over = function("pub async fn take_over(");
+        let looked = take_over
+            .find("if let Some(exit_code) = recorded_exit_code(Path::new(EXIT_RECORD)) {")
+            .expect("the take-over does not look for a recorded exit code");
+        for later in ["send_container_started(", "\"attach\",", "\"wait\","] {
+            assert!(
+                looked < take_over.find(later).unwrap(),
+                "the take-over looks for the recorded exit code after {later}"
+            );
+        }
+    }
+
+    /// A take-over attaches again while `podman attach` returns with the container still
+    /// running, so the container's output is not lost for good on an attach error
+    /// (#2305, the comment's case 6); it stops once the container is not running, and
+    /// after `limit` attaches more.
+    #[tokio::test]
+    async fn an_attach_that_returns_while_the_container_runs_is_made_again() {
+        use std::sync::atomic::AtomicU32;
+        let attaches = Arc::new(AtomicU32::new(0));
+        let count = || {
+            let attaches = attaches.clone();
+            async move {
+                attaches.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+        // The container runs through the first two attaches and has exited by the third's
+        // return.
+        let running = || {
+            let attaches = attaches.clone();
+            async move { attaches.load(Ordering::SeqCst) < 3 }
+        };
+        let made = attach_while_running(count, running, 10, Duration::ZERO).await;
+        assert_eq!((made, attaches.load(Ordering::SeqCst)), (3, 3));
+
+        attaches.store(0, Ordering::SeqCst);
+        let made = attach_while_running(count, || async { true }, 4, Duration::ZERO).await;
+        assert_eq!(made, 5, "the attaches are not bounded");
+
+        attaches.store(0, Ordering::SeqCst);
+        let made = attach_while_running(count, || async { false }, 4, Duration::ZERO).await;
+        assert_eq!(made, 1, "a container that exited is attached to again");
     }
 
     /// An agent that takes a container over marks the guest before it serves exec, and a

@@ -421,7 +421,7 @@ enum ListenAddress<'a> {
 
 /// Generate a random MAC address for the guest
 pub fn generate_mac() -> String {
-    use rand::Rng;
+    use rand::RngExt;
     let mut rng = rand::rng();
 
     // Use locally administered unicast MAC (first byte is 0x02)

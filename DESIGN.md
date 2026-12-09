@@ -612,7 +612,7 @@ Which kernels carry that patch:
 | KVM that runs the restored guest | carries the patch |
 |---|---|
 | fcvm's x86_64 host kernel (`[kernel_profiles.nested.amd64.host_kernel]`, `kernel/patches-x86-host`), on the x64 runners and the fleet's GPU hosts once their images are rebuilt from a main that has it | yes |
-| KVM inside an fcvm guest, for a VM restored inside that guest: `nested.amd64` (6.18.60, a port in `kernel/patches-x86`), `phone.amd64` (7.3.6, a link to the host's patch in `kernel/patches-phone-7.3`) and the `mountinfo` pair (6.16.1, a port in `kernel/patches-mountinfo`, to which the control's `kernel/patches-mountinfo-base` links) | yes |
+| KVM inside an fcvm guest, for a VM restored inside that guest: `nested.amd64` and `phone.amd64` (7.3.6, links to the host's patch in `kernel/patches-x86` and `kernel/patches-phone-7.3`) and the `mountinfo` pair (6.16.1, a port in `kernel/patches-mountinfo`, to which the control's `kernel/patches-mountinfo-base` links) | yes |
 | a distribution's or any other kernel from 6.15 on that fcvm did not build | no |
 
 `every_x86_kernel_that_builds_kvm_carries_the_pv_kick_patch`
@@ -2457,7 +2457,7 @@ This ensures automatic cache invalidation when any component changes.
 
 ### State Persistence
 
-**VM State** (`<runtime_dir>/state/vms/<b>/{vm-id}.json`, `<b>` the first hex digit of the vm-id's SHA-256; the runtime directory is `/run/fcvm-<uid>/<key of the data directory>/boot-<boot id>` when root has made that base (`sudo fcvm setup`) or the caller is root, else `<data_dir>/runtime/boot-<boot id>`, unless `paths.runtime_dir` names a base; the data directory records which one it is bound to in `state/runtime`, and `fcvm ls --runtime-dir` prints it):
+**VM State** (`<runtime_dir>/state/vms/<b>/{vm-id}.json`, `<b>` the first hex digit of the vm-id's SHA-256; the runtime directory is `/run/fcvm-<uid>/<key of the data directory>/boot-<boot id>` when root has made that base (`sudo fcvm setup`) or the caller is root, else `<data_dir>/run/boot-<boot id>`, unless `paths.runtime_dir` names a base; the data directory records which one it is bound to in `state/runtime`, and `fcvm ls --runtime-dir` prints it):
 ```json
 {
   "schema_version": 1,

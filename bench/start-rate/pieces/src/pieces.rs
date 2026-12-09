@@ -52,7 +52,10 @@ pub struct PieceArgs {
     #[arg(long, value_enum)]
     pub piece: Piece,
     /// Where the state piece keeps its state files. The other pieces put a clone's runtime
-    /// directory where fcvm does (`paths::vm_runtime_dir`).
+    /// directory (`paths::vm_runtime_dir`, sockets and pid files) and its disk directory
+    /// (`paths::vm_disk_dir`, on the store) where fcvm does: the runtime directory is on
+    /// tmpfs when the store is bound to a runtime base, and on the store, under
+    /// `<data_dir>/run`, when no base exists for an unprivileged caller.
     #[arg(long, default_value = "/mnt/fcvm-btrfs/pieces")]
     pub work_dir: PathBuf,
     /// A snapshot directory (`snapshots/<tag>`) for the disk and vmm pieces.
@@ -104,6 +107,7 @@ struct Held {
     state: Option<fcvm::state::StateManager>,
     server: Option<std::process::Child>,
     runtime_dir: Option<PathBuf>,
+    disk_dir: Option<PathBuf>,
     kvm: Option<crate::kvm::BareVm>,
     tap: Option<crate::tap::Helper>,
     lease: Option<fcvm::netpool::client::Lease>,
@@ -240,11 +244,38 @@ async fn isolated_network(held: &mut Held) -> Result<u32> {
     Ok(pid)
 }
 
-/// The clone's runtime directory (`vm-disks/<bucket>/<vm_id>`), as `cmd_snapshot_run_inner` makes it.
+/// The clone's runtime directory (`<runtime>/vm/<v>`: its sockets and pasta's PID file),
+/// where `cmd_snapshot_run_inner` makes it, in the runtime directory the store is bound to.
+/// The shared `vm/` comes from `make_vm_dir`, as for a real start, so a root run leaves it
+/// the store owner's and a later start of that user can make its directory in it.
 async fn runtime_dir(held: &mut Held) -> Result<PathBuf> {
-    let dir = fcvm::paths::vm_runtime_dir(&held.vm_id);
-    tokio::fs::create_dir_all(&dir).await?;
+    let dir = fcvm::paths::VmDirs::for_start(&held.vm_id)?.runtime;
+    let (data, runtime) = (fcvm::paths::data_dir(), fcvm::paths::runtime_dir());
+    let own = dir.clone();
+    tokio::task::spawn_blocking(move || {
+        fcvm::runtime_dir::make_vm_dir(&data, &runtime)?;
+        fcvm::runtime_dir::make_own_vm_dir(&own)
+    })
+    .await??;
     held.runtime_dir = Some(dir.clone());
+    Ok(dir)
+}
+
+/// The runtime directory `prepare` made, made now only by a piece that runs without it: a
+/// timed VMM operation does not also time a directory creation.
+async fn prepared_runtime_dir(held: &mut Held) -> Result<PathBuf> {
+    match held.runtime_dir.clone() {
+        Some(dir) => Ok(dir),
+        None => runtime_dir(held).await,
+    }
+}
+
+/// The clone's disk directory (`vm-disks/<bucket>/<vm_id>`, on the store with the snapshot
+/// it clones), where `cmd_snapshot_run_inner` makes it.
+async fn disk_dir(held: &mut Held) -> Result<PathBuf> {
+    let dir = fcvm::paths::vm_disk_dir(&held.vm_id);
+    tokio::fs::create_dir_all(&dir).await?;
+    held.disk_dir = Some(dir.clone());
     Ok(dir)
 }
 
@@ -266,7 +297,7 @@ async fn clone_disk(args: &PieceArgs, held: &mut Held) -> Result<PathBuf> {
         }
         None => snapshot_dir(args)?.join("disk").join("disk.raw"),
     };
-    let vm_dir = runtime_dir(held).await?.join("disks");
+    let vm_dir = disk_dir(held).await?.join("disks");
     let disk = fcvm::storage::DiskManager::new(held.vm_id.clone(), base, vm_dir);
     let result = disk.create_cow_disk().await;
     held.disk = Some(disk);
@@ -419,7 +450,7 @@ async fn op(args: &PieceArgs, held: &mut Held) -> Result<Stages> {
         Piece::FcSpawn => {
             let pid = held.holder.as_ref().map(|(_, p)| *p).context("no holder")?;
             let firecracker = args.firecracker.as_ref().context("needs --firecracker")?;
-            let dir = runtime_dir(held).await?;
+            let dir = prepared_runtime_dir(held).await?;
             let mut vmm = fcvm::firecracker::VmManager::new(
                 held.vm_id.clone(),
                 dir.join("firecracker.sock"),
@@ -483,7 +514,7 @@ async fn restore(args: &PieceArgs, held: &mut Held, stages: &mut Stages) -> Resu
     let pid = held.holder.as_ref().map(|(_, p)| *p).context("no holder")?;
     let firecracker = args.firecracker.as_ref().context("needs --firecracker")?;
     let disk = held.disk_path.clone().context("no disk")?;
-    let dir = fcvm::paths::vm_runtime_dir(&held.vm_id);
+    let dir = prepared_runtime_dir(held).await?;
     let t = Instant::now();
     let mut vmm = fcvm::firecracker::VmManager::new(
         held.vm_id.clone(),
@@ -613,6 +644,19 @@ async fn teardown(held: &mut Held) -> Result<Stages> {
             },
         );
         stages.push(("runtime-dir", ms(t)));
+    }
+    if let Some(dir) = held.disk_dir.take() {
+        let t = Instant::now();
+        // Noted, not returned: the state below is still removed, and the first failure is
+        // what the teardown reports.
+        first.note(
+            "disk-dir",
+            match tokio::fs::remove_dir_all(&dir).await {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+                _ => Ok(()),
+            },
+        );
+        stages.push(("disk-dir", ms(t)));
     }
     if let Some(manager) = held.state.take() {
         let t = Instant::now();

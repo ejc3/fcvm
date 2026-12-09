@@ -45,8 +45,10 @@ test-runner-acceptance:
 
 # Offline CI trust and AWS argument regressions. No credentials or builds.
 .PHONY: test-ci-scope
+# The tests run record under the real strace, so they get the patched one
+# (scripts/ci-install-strace.sh, #2410) first on PATH, built once into ~/.cache.
 test-ci-scope:
-	python3 scripts/test-ci-stack-scope.py
+	bin=$$(bash scripts/ci-install-strace.sh) && PATH="$$bin:$$PATH" python3 scripts/test-ci-stack-scope.py
 
 # scripts/ci-pool/ci_pool.py (pooled CI, docs/ci-pool.md) against a fake gh and temporary
 # git repositories. Needs git, jq and Python 3.9 or later; no network.
@@ -572,12 +574,12 @@ clean-test-data: cargo-target-link $(if $(filter 1,$(CLEAN_PRUNE)),build)
 	@# The VMs were killed above, so their states (in the runtime directories) and each
 	@# data directory's record of its runtime directory go together: the next fcvm binds
 	@# a new one. What an older layout kept in the data directory goes too.
-	@# A runtime directory is /run/fcvm-<uid>/<key> or <data_dir>/runtime, the key being
+	@# A runtime directory is /run/fcvm-<uid>/<key> or <data_dir>/run, the key being
 	@# 16 hex digits of the SHA-256 of the data directory's canonical path
 	@# (src/runtime_dir.rs).
 	for d in /mnt/fcvm-btrfs $(ROOT_DATA_DIR) $(CONTAINER_DATA_DIR); do \
 		key=$$(printf %s "$$(realpath -m $$d)" | sha256sum | cut -c1-16); \
-		sudo rm -rf /run/fcvm-*/$$key $$d/runtime $(CONTAINER_RUNTIME_DIR) \
+		sudo rm -rf /run/fcvm-*/$$key $$d/run $(CONTAINER_RUNTIME_DIR) \
 			$$d/state/runtime $$d/state/vms $$d/state/names $$d/state/pids $$d/state/*.json* $$d/state/sweep.*; \
 	done
 	@echo "==> Removing root owner records that root does not own..."

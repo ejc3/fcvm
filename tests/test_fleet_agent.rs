@@ -1154,10 +1154,9 @@ async fn the_agent_runs_and_feeds_its_aggregator() {
         }
     }
     // Browsers: TLS on the IPv4 port, the stream and the health check only.
-    let https = reqwest::Client::builder()
+    let https = fcvm::tls_provider::client_builder()
         .use_rustls_tls()
-        .tls_built_in_root_certs(false)
-        .add_root_certificate(reqwest::Certificate::from_pem(ck.cert.pem().as_bytes()).unwrap())
+        .tls_certs_only([reqwest::Certificate::from_pem(ck.cert.pem().as_bytes()).unwrap()])
         .resolve(
             "agg.fleet.test",
             std::net::SocketAddr::from((publish_ip, tls_port)),
@@ -1180,7 +1179,7 @@ async fn the_agent_runs_and_feeds_its_aggregator() {
     let layout_url = format!("http://{publish_ip}:{port}/layout");
     let deadline = Instant::now() + Duration::from_secs(10);
     let layout = loop {
-        let l: serde_json::Value = reqwest::get(&layout_url)
+        let l: serde_json::Value = fcvm::tls_provider::get(&layout_url)
             .await
             .unwrap()
             .json()
@@ -1234,7 +1233,7 @@ async fn the_agent_runs_and_feeds_its_aggregator() {
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let l: serde_json::Value = reqwest::get(&layout_url)
+        let l: serde_json::Value = fcvm::tls_provider::get(&layout_url)
             .await
             .unwrap()
             .json()
@@ -1257,7 +1256,7 @@ async fn the_agent_runs_and_feeds_its_aggregator() {
         .unwrap()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while reqwest::get(&layout_url).await.is_ok() {
+    while fcvm::tls_provider::get(&layout_url).await.is_ok() {
         assert!(
             Instant::now() < deadline,
             "the aggregator outlived its agent"
@@ -2180,7 +2179,7 @@ async fn a_routed_slot_publishes_its_ipv4_path_on_443_through_the_front() {
 /// The first bytes a TLS client sends for `name`.
 fn client_hello(name: &str) -> Vec<u8> {
     let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
+        fcvm::tls_provider::provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()

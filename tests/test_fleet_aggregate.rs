@@ -345,7 +345,7 @@ async fn tiles_are_joined_at_one_t_without_their_margins() {
         "a joining viewer starts at a keyframe"
     );
 
-    let stats: serde_json::Value = reqwest::get(format!("http://{addr}/stats"))
+    let stats: serde_json::Value = fcvm::tls_provider::get(format!("http://{addr}/stats"))
         .await
         .unwrap()
         .json()
@@ -718,13 +718,11 @@ fn trusting(pem: &str) -> Arc<rustls::ClientConfig> {
         roots.add(c.unwrap()).unwrap();
     }
     Arc::new(
-        rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth(),
+        rustls::ClientConfig::builder_with_provider(Arc::new(fcvm::tls_provider::provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
     )
 }
 
@@ -797,10 +795,9 @@ async fn the_public_listener_serves_frames_with_tls_and_no_control_routes() {
     assert!(matches!(next_msg(&mut ws).await, Message::Binary(_)));
 
     let http = |pem: &str| {
-        reqwest::Client::builder()
+        fcvm::tls_provider::client_builder()
             .use_rustls_tls()
-            .tls_built_in_root_certs(false)
-            .add_root_certificate(reqwest::Certificate::from_pem(pem.as_bytes()).unwrap())
+            .tls_certs_only([reqwest::Certificate::from_pem(pem.as_bytes()).unwrap()])
             .resolve(NAME, addr)
             .no_proxy()
             .build()
@@ -865,7 +862,10 @@ async fn a_supervised_aggregator_that_needs_a_layout_stops_without_one() {
             only_with_layout: true,
         },
     ));
-    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let http = fcvm::tls_provider::client_builder()
+        .no_proxy()
+        .build()
+        .unwrap();
     let healthy = |http: reqwest::Client, listen: String| async move {
         http.get(format!("http://{listen}/healthz"))
             .timeout(Duration::from_millis(500))
