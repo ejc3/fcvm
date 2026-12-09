@@ -1678,68 +1678,34 @@ const EXEC_HELPER_TIMEOUT: Duration = Duration::from_secs(120);
 /// The script the exec helpers hand to the guest's `sh -c`: `cmd` joined with spaces, so a
 /// caller writes a shell command line, as one element or as several.
 ///
-/// A command that starts with a shell's `-c` whose inner script is unquoted and is
-/// followed by another word for that command is refused, whether it arrives as one element
-/// or several: joined, `["sh", "-c", "dd if=/dev/zero of=f"]` and
+/// A command that starts with a shell's `-c` must quote the inner script as one word, unless
+/// that script is the command's last word. Otherwise it is refused, whether it arrives as one
+/// element or several: joined, `["sh", "-c", "dd if=/dev/zero of=f"]` and
 /// `["sh -c dd if=/dev/zero of=f"]` both run `sh -c dd if=/dev/zero of=f`, whose inner shell
 /// runs `dd` with no operands (the other words become its `$0` and `$1`), and `dd` copies an
-/// empty stdin and exits 0. A test written that way checked nothing. An inner script quoted
-/// as one word is accepted with anything after it. An unquoted one is accepted when the
-/// words after it, up to the first operator (`;`, `|`, `&`, `#`), are only redirections for
-/// the outer shell. Only a shell that is the command's first word is checked:
+/// empty stdin and exits 0. A test written that way checked nothing. The rule does not parse
+/// shell: `sh -c true; echo done` is correct and still refused; quote it as
+/// `sh -c 'true'; echo done`. Only a shell that is the command's first word is checked:
 /// `timeout 5 sh -c ...` or `sh -ec ...` are not.
 pub fn exec_script(cmd: &[&str]) -> anyhow::Result<String> {
     let script = cmd.join(" ");
     let mut words = script.split_whitespace();
-    let (Some(shell), Some("-c"), Some(inner)) = (words.next(), words.next(), words.next()) else {
+    let (Some(shell), Some("-c"), Some(inner), Some(_)) =
+        (words.next(), words.next(), words.next(), words.next())
+    else {
         return Ok(script);
     };
     let is_shell = matches!(
         shell.rsplit('/').next(),
         Some("sh" | "bash" | "ash" | "dash")
     );
-    let quoted = inner.starts_with(['\'', '"']);
-    let operand = if inner.ends_with([';', '|', '&']) {
-        None
-    } else {
-        first_operand(words)
-    };
     anyhow::ensure!(
-        !(is_shell && !quoted && operand.is_some()),
+        !is_shell || inner.starts_with(['\'', '"']),
         "the exec helpers already run the command through sh -c: pass the script as the \
          command, or quote the inner script as one word, not {cmd:?} (the inner shell would \
-         run {inner:?} alone and take {:?} as its $0)",
-        operand.unwrap_or_default()
+         run {inner:?} alone)"
     );
     Ok(script)
-}
-
-/// The first word, before the command's first operator, that is neither a redirection nor
-/// a redirection's target.
-fn first_operand<'a>(words: impl Iterator<Item = &'a str>) -> Option<&'a str> {
-    let mut target = false;
-    for word in words {
-        if word.starts_with(['|', ';', '#']) || (word.starts_with('&') && !word.starts_with("&>")) {
-            return None;
-        }
-        let redirect = word.starts_with("&>")
-            || word
-                .trim_start_matches(|c: char| c.is_ascii_digit())
-                .starts_with(['>', '<']);
-        if !redirect && !target {
-            return Some(word);
-        }
-        if word.ends_with([';', '|', '&']) {
-            return None;
-        }
-        // A bare redirection operator (`>`, `2>>`, `<`) takes the next word as its target.
-        target = redirect
-            && word
-                .trim_end_matches(['>', '<', '&'])
-                .chars()
-                .all(|c| c.is_ascii_digit());
-    }
-    None
 }
 
 /// Run `fcvm exec` with a host-side timeout, returning stdout on success.

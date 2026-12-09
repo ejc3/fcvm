@@ -392,42 +392,29 @@ fn paths_prints_the_directories_the_path_functions_resolve() {
 #[test]
 fn the_exec_helpers_refuse_a_command_that_is_itself_a_shell_dash_c() {
     for shell in ["sh", "/bin/sh", "bash", "/usr/bin/bash"] {
-        let refused = common::exec_script(&[shell, "-c", "dd if=/dev/zero of=f"]);
-        assert!(refused.is_err(), "{shell} -c was accepted: {refused:?}");
-        let one = format!("{shell} -c dd if=/dev/zero of=f");
-        let refused = common::exec_script(&[one.as_str()]);
-        assert!(refused.is_err(), "{one} was accepted: {refused:?}");
-        let quoted = format!("{shell} -c 'dd if=/dev/zero of=f'");
-        assert_eq!(common::exec_script(&[quoted.as_str()]).unwrap(), quoted);
-        let redirected = format!("{shell} -c 'sleep 600' >/dev/null 2>&1 &");
-        assert_eq!(
-            common::exec_script(&[redirected.as_str()]).unwrap(),
-            redirected
-        );
-        let status = format!("{shell} -c 'true' 2>&1; echo status=$?");
-        assert_eq!(common::exec_script(&[status.as_str()]).unwrap(), status);
-        for ok in [
-            format!("{shell} -c 'true'; echo status=$?"),
-            format!("{shell} -c 'x'|grep y"),
-            format!("{shell} -c 'echo \"$1\"' sh arg"),
-            format!("{shell} -c true; echo done"),
-            format!("{shell} -c true > /tmp/out 2>&1 && echo done"),
-            format!("{shell} -c true >/dev/null 2>&1 &"),
-        ] {
-            assert_eq!(common::exec_script(&[ok.as_str()]).unwrap(), ok);
-        }
         for refused in [
+            format!("{shell} -c dd if=/dev/zero of=f"),
             format!("{shell} -c dd >/dev/null of=/tmp/example-output bs=1 count=1"),
-            format!("{shell} -c dd > /tmp/out of=/tmp/example-output"),
+            format!("{shell} -c dd >& /tmp/out of=f"),
+            format!("{shell} -c true; echo done"),
         ] {
             let r = common::exec_script(&[refused.as_str()]);
             assert!(r.is_err(), "{refused} was accepted: {r:?}");
         }
-        let split = common::exec_script(&[shell, "-c", "dd >/dev/null of=/tmp/example-output"]);
-        assert!(
-            split.is_err(),
-            "{shell} -c split with a redirection was accepted: {split:?}"
-        );
+        let split = common::exec_script(&[shell, "-c", "dd if=/dev/zero of=f"]);
+        assert!(split.is_err(), "{shell} -c split was accepted: {split:?}");
+        for ok in [
+            format!("{shell} -c 'dd if=/dev/zero of=f'"),
+            format!("{shell} -c 'sleep 600' >/dev/null 2>&1 &"),
+            format!("{shell} -c 'true' 2>&1; echo status=$?"),
+            format!("{shell} -c 'true'; echo status=$?"),
+            format!("{shell} -c 'x'|grep y"),
+            format!("{shell} -c 'echo \"$1\"' sh arg"),
+            format!("{shell} -c \"echo hi\" > \"/tmp/my file\""),
+            format!("{shell} -c true"),
+        ] {
+            assert_eq!(common::exec_script(&[ok.as_str()]).unwrap(), ok);
+        }
     }
     assert_eq!(
         common::exec_script(&["dd if=/dev/zero of=f 2>&1 && echo done"]).unwrap(),
