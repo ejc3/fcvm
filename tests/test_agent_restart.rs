@@ -693,56 +693,75 @@ async fn a_connection_made_while_no_agent_runs_goes_out_through_the_next_one() -
 #[tokio::test]
 async fn a_restored_clones_agent_that_dies_before_the_launch_ends_the_vm() -> Result<()> {
     const HELD: &str = "FAILPOINT launch.pre_container_start reached";
+    const MISS: &str = "Snapshot miss, will create snapshot after image load";
+    const HIT: &str = "Pre-start snapshot hit! Restoring from cached snapshot";
     const WARM: &str = "warm start (snapshot restore detected)";
     const REFUSED: &str = "a restored clone cannot repeat the boot";
-    // No FCVM_NO_SNAPSHOT: the run makes (or finds) the pre-start snapshot, keyed by the
-    // failpoint, and the VM that reaches the launch is a restore of it.
-    let (name, _, _, _) = common::unique_names("agent-death-prestart");
-    let (mut child, vm, log) = common::spawn_fcvm_with_env_and_log_path(
-        &[
-            "podman",
-            "run",
-            "--name",
-            &name,
-            "--network",
-            "rootless",
-            "--health-check",
-            "http://localhost:80",
-            common::TEST_IMAGE,
-        ],
-        &[(
-            "FCVM_GUEST_FAILPOINT",
-            "launch.pre_container_start:sleep:30000",
-        )],
-    )
-    .await
-    .context("spawning the VM")?;
-    let checked: Result<()> = async {
-        // A cache miss boots, snapshots and restores before the launch.
-        wait_for_vm_log_within(&log, vm, HELD, 1, Duration::from_secs(300))
-            .await
-            .context("the agent did not reach the container's launch")?;
-        let logged = std::fs::read_to_string(&log).unwrap_or_default();
-        anyhow::ensure!(
-            logged.contains(WARM),
-            "the VM that reached the launch was not restored from the pre-start snapshot, so \
-             the test tested nothing"
-        );
-        kill_agent(vm).await?;
-        let status = tokio::time::timeout(Duration::from_secs(90), child.wait())
-            .await
-            .context(
-                "the restored clone still runs 90 s after its agent died before the launch",
-            )??;
-        let logged = std::fs::read_to_string(&log).unwrap_or_default();
-        anyhow::ensure!(
-            !status.success() && logged.contains(REFUSED),
-            "the VM ended {status} without the next agent refusing to repeat the boot"
-        );
-        Ok(())
+    // No FCVM_NO_SNAPSHOT: the pre-start snapshot is keyed by the failpoint. A run that
+    // misses makes it and goes on in the VM it snapshotted, which is a source and not a
+    // restore, so that run only makes the snapshot; the run after it restores it. The
+    // host logs which of the two a run is before the VM starts.
+    let spawn = || async {
+        let (name, _, _, _) = common::unique_names("agent-death-prestart");
+        common::spawn_fcvm_with_env_and_log_path(
+            &[
+                "podman",
+                "run",
+                "--name",
+                &name,
+                "--network",
+                "rootless",
+                "--health-check",
+                "http://localhost:80",
+                common::TEST_IMAGE,
+            ],
+            &[(
+                "FCVM_GUEST_FAILPOINT",
+                "launch.pre_container_start:sleep:30000",
+            )],
+        )
+        .await
+        .context("spawning the VM")
+    };
+    let mut runs = 0;
+    loop {
+        runs += 1;
+        let (mut child, vm, log) = spawn().await?;
+        let checked: Result<bool> = async {
+            wait_for_vm_log_within(&log, vm, HELD, 1, Duration::from_secs(300))
+                .await
+                .context("the agent did not reach the container's launch")?;
+            let logged = std::fs::read_to_string(&log).unwrap_or_default();
+            if logged.contains(MISS) {
+                // This run made the snapshot; the next one restores it.
+                anyhow::ensure!(runs == 1, "run {runs} missed the pre-start snapshot again");
+                return Ok(false);
+            }
+            anyhow::ensure!(
+                logged.contains(HIT),
+                "the run neither missed nor hit the pre-start snapshot"
+            );
+            wait_for_vm_log_within(&log, vm, WARM, 1, Duration::from_secs(30))
+                .await
+                .context("the VM that reached the launch did not report its restore")?;
+            kill_agent(vm).await?;
+            let status = tokio::time::timeout(Duration::from_secs(90), child.wait())
+                .await
+                .context(
+                    "the restored clone still runs 90 s after its agent died before the launch",
+                )??;
+            let logged = std::fs::read_to_string(&log).unwrap_or_default();
+            anyhow::ensure!(
+                !status.success() && logged.contains(REFUSED),
+                "the VM ended {status} without the next agent refusing to repeat the boot"
+            );
+            Ok(true)
+        }
+        .await;
+        common::kill_process(vm).await;
+        let _ = child.wait().await;
+        if checked? {
+            return Ok(());
+        }
     }
-    .await;
-    common::kill_process(vm).await;
-    let _ = child.wait().await;
-    checked
 }
