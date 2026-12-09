@@ -252,7 +252,7 @@ class FailedStart(unittest.TestCase):
             with open(fake, "w") as f:
                 f.write(f"#!/bin/sh\n"
                         f"if [ \"$(echo $@ | grep -c 'POTATO_PLAYER=0 ')\" = 1 ]; then\n"
-                        f"  while [ $(ls {d}/pid.* 2>/dev/null | wc -l) -lt 3 ]; do sleep 0.05; done\n"
+                        f"  n=0; while [ $(ls {d}/pid.* 2>/dev/null | wc -l) -lt 3 ] && [ $n -lt 1200 ]; do n=$((n+1)); sleep 0.05; done\n"
                         "  echo '2026-12-09T00:00:00.000000Z ERROR fcvm: boom' >&2; exit 1\n"
                         "fi\n"
                         f"echo $$ > {d}/pid.$$\nexec sleep 300\n")
@@ -267,8 +267,17 @@ class FailedStart(unittest.TestCase):
                                 "burst", "--concurrency", "2", "--trials", "2", os.path.join(d, "out")],
                                env=env, capture_output=True, text=True, timeout=self.BOUND)
             pids = [int(n.split(".")[1]) for n in os.listdir(d) if n.startswith("pid.")]
+
+            def reap():
+                for pid in pids:
+                    try:
+                        os.kill(pid, 9)
+                    except ProcessLookupError:
+                        pass
+            self.addCleanup(reap)
             self.assertNotEqual(p.returncode, 0)
             self.assertGreaterEqual(len(pids), 3)
+            alive = []
             for pid in pids:
                 # SIGTERM was sent; wait for the exit itself (a hang guard, not a timing assumption)
                 for _ in range(BOUND_POLLS):
@@ -278,8 +287,24 @@ class FailedStart(unittest.TestCase):
                         break
                     time.sleep(0.05)
                 else:
-                    os.kill(pid, 9)
-                    self.fail(f"player process {pid} still running after the bench exited")
+                    alive.append(pid)
+            self.assertEqual(alive, [], "player processes still running after the bench exited")
+
+    def test_a_successful_run_exits_even_when_a_leftover_task_ignores_its_cancel(self):
+        code = ("import asyncio, sys; sys.argv = ['x', 'burst', sys.argv[1]]; import potatobench as pb\n"
+                "async def stubborn():\n"
+                "    while True:\n"
+                "        try:\n            await asyncio.sleep(3600)\n"
+                "        except asyncio.CancelledError:\n            pass\n"
+                "async def ok(a):\n    asyncio.create_task(stubborn()); await asyncio.sleep(0)\n"
+                "pb.require_ipv6_forwarding = lambda: None\n"
+                "pb.cmd_burst = ok\n"
+                "pb.main()\n")
+        with tempfile.TemporaryDirectory() as d:
+            p = subprocess.run([sys.executable, "-c", code, os.path.join(d, "out")], cwd=os.path.dirname(
+                os.path.abspath(__file__)), env=dict(os.environ, POTATO_EXIT_GRACE="0.5"),
+                capture_output=True, text=True, timeout=self.BOUND)
+        self.assertEqual(p.returncode, 0)
 
     def test_a_successful_run_leaves_stderr_empty_and_a_failure_prints_its_traceback(self):
         code = ("import asyncio, sys; out = sys.argv[1]; sys.argv = ['x', 'burst', out]; import potatobench as pb\n"

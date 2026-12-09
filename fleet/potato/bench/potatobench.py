@@ -370,6 +370,7 @@ async def probe_until_open(addr, port, timeout):
     raise TimeoutError(f"[{addr}]:{port} never answered a probe")
 
 
+EXIT_GRACE = float(os.environ.get("POTATO_EXIT_GRACE", "10"))  # seconds
 STARTED = []  # every player of this run, for kill_players
 
 
@@ -963,11 +964,16 @@ def main():
             traceback.print_exc()
             print(f"potatobench {a.cmd}: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
         os._exit(130 if isinstance(e, KeyboardInterrupt) else 1)
-    # nothing is being spawned now, so cancelling the leftovers (ladder's watchers) cannot hang
+    # The run is over. Cancel what is left (ladder's watchers, a late sleep) and give it a bounded
+    # time to end: a task cancelled mid-spawn never does, so stop the players and exit instead.
     leftovers = asyncio.all_tasks(loop)
     for t in leftovers:
         t.cancel()
-    loop.run_until_complete(asyncio.gather(*leftovers, return_exceptions=True))
+    if leftovers:
+        _, stuck = loop.run_until_complete(asyncio.wait(leftovers, timeout=EXIT_GRACE))
+        if stuck:
+            kill_players()
+            os._exit(0)
     loop.close()
 
 
