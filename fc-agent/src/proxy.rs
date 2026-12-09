@@ -296,7 +296,19 @@ pub async fn run_egress_proxy(gen_tx: watch::Sender<u64>) {
     // Use TcpSocket to set a large listen backlog (8192 instead of default 128).
     // With 8000+ concurrent connections, the default backlog causes accept queue
     // overflow and connection drops under load.
-    let listener_v4 = match bind_with_backlog("127.0.0.1", PROXY_LISTEN_PORT, false).await {
+    //
+    // The listeners outlive the agent: an agent before this one may have left them in
+    // systemd's descriptor store, and one this agent binds goes there (`crate::fdstore`),
+    // so a connection made while no agent runs waits for the next one instead of meeting
+    // a REDIRECT to a port nothing listens on (#2305).
+    let listener_v4 = match kept_listener(
+        crate::fdstore::EGRESS_PROXY_V4,
+        "127.0.0.1",
+        PROXY_LISTEN_PORT,
+        false,
+    )
+    .await
+    {
         Ok(l) => {
             eprintln!(
                 "[fc-agent] egress proxy listening on 127.0.0.1:{} (backlog=8192)",
@@ -320,7 +332,14 @@ pub async fn run_egress_proxy(gen_tx: watch::Sender<u64>) {
         return;
     }
 
-    let listener_v6 = match bind_with_backlog("::1", PROXY_LISTEN_PORT, true).await {
+    let listener_v6 = match kept_listener(
+        crate::fdstore::EGRESS_PROXY_V6,
+        "::1",
+        PROXY_LISTEN_PORT,
+        true,
+    )
+    .await
+    {
         Ok(l) => {
             eprintln!(
                 "[fc-agent] egress proxy listening on [::1]:{} (backlog=8192)",
@@ -713,6 +732,68 @@ const LISTEN_BACKLOG: u32 = 8192;
 /// Bind a TCP listener with a large backlog.
 /// Uses TcpSocket to control the listen() backlog parameter, which
 /// TcpListener::bind() hardcodes to 128.
+/// The listener on `addr`:`port` systemd kept under `name` for this agent, or a new one,
+/// which goes into systemd's store. A stored descriptor that is not a socket listening on
+/// that address is closed, and a new listener bound.
+async fn kept_listener(
+    name: &str,
+    addr: &str,
+    port: u16,
+    ipv6: bool,
+) -> Result<TcpListener, std::io::Error> {
+    if let Some(fd) = crate::fdstore::take(name) {
+        match adopt_listener(fd, addr, port) {
+            Ok(listener) => {
+                eprintln!("[fc-agent] egress proxy took {name} over from the agent before it");
+                return Ok(listener);
+            }
+            Err(e) => eprintln!(
+                "[fc-agent] WARNING: the stored {name} is not the egress listener ({e}); \
+                 binding a new one"
+            ),
+        }
+    }
+    let listener = bind_with_backlog(addr, port, ipv6).await?;
+    if let Err(e) = crate::fdstore::keep(name, &listener) {
+        eprintln!(
+            "[fc-agent] WARNING: {name} is not kept for the next agent: {e:#}; connections \
+             made while no agent runs are refused"
+        );
+    }
+    Ok(listener)
+}
+
+/// `fd` as the listener on `addr`:`port`, if it is one.
+fn adopt_listener(fd: std::os::fd::OwnedFd, addr: &str, port: u16) -> std::io::Result<TcpListener> {
+    let listener = std::net::TcpListener::from(fd);
+    let local = listener.local_addr()?;
+    let expected: IpAddr = addr
+        .parse()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{e}")))?;
+    let mut accepting: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `listener` is open; `accepting` and `len` outlive the call.
+    let rc = unsafe {
+        libc::getsockopt(
+            listener.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_ACCEPTCONN,
+            (&mut accepting as *mut libc::c_int).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if local.ip() != expected || local.port() != port || accepting != 1 {
+        return Err(std::io::Error::other(format!(
+            "it is bound to {local}, listening={accepting}"
+        )));
+    }
+    listener.set_nonblocking(true)?;
+    TcpListener::from_std(listener)
+}
+
 async fn bind_with_backlog(
     addr: &str,
     port: u16,

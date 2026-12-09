@@ -1775,6 +1775,11 @@ KillMode=process
 # over the cgroup it starts in (a runtime/ child, controllers enabled), and systemd
 # cannot start a restarted agent in a cgroup that has controllers enabled.
 DelegateSubgroup=agent
+# The egress proxy's listening sockets are kept here while the agent is restarted, so a
+# connection the guest makes meanwhile waits for the next agent instead of being refused
+# (fc-agent/src/fdstore.rs). The agent sends them with sd_notify, from its main process.
+FileDescriptorStoreMax=4
+NotifyAccess=main
 
 [Install]
 WantedBy=multi-user.target

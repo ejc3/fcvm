@@ -16,6 +16,7 @@ mod console;
 mod container;
 mod exec;
 mod exec_record;
+mod fdstore;
 mod fuse;
 mod gpu;
 mod gpu_park;
@@ -254,6 +255,10 @@ async fn main() {
         }
         return;
     }
+
+    // What systemd passed this agent (its descriptor store, where to notify it), taken out
+    // of the environment before anything starts a process that would inherit it (#2305).
+    fdstore::init();
 
     // Use a non-blocking writer for stderr so that log writes never block the
     // tokio runtime. Without this, heavy FUSE traffic generates thousands of
