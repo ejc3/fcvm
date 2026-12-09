@@ -394,10 +394,11 @@ fn log_options(begin: bool) -> std::fs::OpenOptions {
 const LOG_LIMIT: u64 = 64 * 1024 * 1024;
 const LOG_KEPT: u64 = 8 * 1024 * 1024;
 
-/// Cut a log that passed `limit` down to its last `kept` bytes, from the start of a line. The
-/// process writing it (the log is opened by [`log_options`]) goes on at the new end. The tail
-/// is kept in `<name>.tail` until it is written back, so a cut that dies half way leaves it.
-/// What the process writes between the tail's read and the cut comes before the tail.
+/// Cut a log that passed `limit` down to about its last `kept` bytes, from the start of a line
+/// (of a character, when the tail holds no line start). The process writing it (the log is
+/// opened by [`log_options`]) goes on at the new end. What it writes between the read of the
+/// tail and the cut is lost, and what it writes between the cut and the tail's write comes
+/// before the tail. Returns whether a cut was made.
 fn bound_log(path: &Path, limit: u64, kept: u64) -> std::io::Result<bool> {
     use std::io::Write;
     use std::os::unix::fs::FileExt;
@@ -413,15 +414,15 @@ fn bound_log(path: &Path, limit: u64, kept: u64) -> std::io::Result<bool> {
     let kept = kept.min(len);
     let mut tail = vec![0u8; kept as usize];
     file.read_exact_at(&mut tail, len - kept)?;
-    // begin at a line: a cut inside a character would leave a log that is not UTF-8
-    let from = tail.iter().position(|b| *b == b'\n').map_or(0, |n| n + 1);
+    // A line start, unless the line is the whole tail; then past the bytes of a split character.
+    let from = match tail.iter().position(|b| *b == b'\n') {
+        Some(n) if n + 1 < tail.len() => n + 1,
+        _ => tail.iter().take_while(|b| **b & 0xC0 == 0x80).count(),
+    };
     let tail = &tail[from..];
-    let saved = path.with_extension("tail");
-    std::fs::write(&saved, tail)?;
     file.set_len(0)?;
     // Appended, so what the process wrote since the cut is not written over.
     log_options(false).open(path)?.write_all(tail)?;
-    std::fs::remove_file(&saved)?;
     Ok(true)
 }
 
@@ -1226,6 +1227,14 @@ impl Module {
         let dir = self.sides[0].spec.logs.clone();
         let flag = self.bounding.clone();
         tokio::task::spawn_blocking(move || {
+            // cleared on a panic too, or the logs would never be bounded again
+            struct Pass(std::sync::Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for Pass {
+                fn drop(&mut self) {
+                    self.0.store(false, std::sync::atomic::Ordering::Release);
+                }
+            }
+            let _pass = Pass(flag);
             for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
                 let path = entry.path();
                 if path.extension().is_none_or(|e| e != "log") {
@@ -1241,7 +1250,6 @@ impl Module {
                     }
                 }
             }
-            flag.store(false, std::sync::atomic::Ordering::Release);
         });
     }
 
@@ -3348,7 +3356,6 @@ mod tests {
         assert!(!bound_log(&path, 1 << 20, 1024).unwrap(), "under its limit");
         assert!(bound_log(&path, 1024, 100).unwrap());
         assert_eq!(std::fs::read(&path).unwrap(), b"the last line\n");
-        assert!(!dir.path().join("engine-0.tail").exists());
         log.write_all(b"after the cut\n").unwrap();
         let text = std::fs::read(&path).unwrap();
         assert!(!text.contains(&0), "a hole where the writer's offset was");
@@ -3362,9 +3369,17 @@ mod tests {
         log.write_all("é".repeat(600).as_bytes()).unwrap();
         log.write_all("\nthe end\n".as_bytes()).unwrap();
         // 1200 bytes of two-byte characters: a cut at an odd offset is inside one
-        assert!(bound_log(&path, 100, 51).unwrap());
+        assert!(bound_log(&path, 100, 52).unwrap());
         assert!(std::fs::read_to_string(&path).is_ok(), "not UTF-8");
         assert_eq!(tail(&path), "the end");
+        // a tail with no line start in it begins past a split character, and a reader that
+        // meets a log that is not UTF-8 still sees its lines
+        let (path, mut log) = log_file(dir.path(), "worker-2.log").unwrap();
+        log.write_all("é".repeat(600).as_bytes()).unwrap();
+        assert!(bound_log(&path, 100, 51).unwrap());
+        assert!(std::fs::read_to_string(&path).is_ok(), "not UTF-8");
+        std::fs::write(&path, b"a\xffb\nlast\n").unwrap();
+        assert_eq!(tail(&path), "a\u{fffd}b | last");
     }
 
     #[test]
