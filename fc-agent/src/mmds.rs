@@ -571,6 +571,21 @@ async fn apply_restore_epoch(
         );
         crate::system::shutdown_vm(1).await;
     }
+    // From here this guest is a restored clone, and an agent restarted in it before the
+    // container is launched cannot repeat the boot (`container::RESTORED_MARK`). Without the
+    // mark such an agent would wait for a boot plan for as long as the VM ran.
+    if let Err(error) = crate::container::mark_restored(
+        std::path::Path::new(crate::container::RESTORED_MARK),
+        current,
+    ) {
+        signals.restore_status.fail();
+        eprintln!(
+            "[fc-agent] FATAL: clone restore failed closed (epoch={}): {:#}; shutting down \
+             clone",
+            current, error
+        );
+        crate::system::shutdown_vm(1).await;
+    }
     // A snapshot of a running VM was taken with the agent's console held quiet
     // (`--prepare-snapshot-network`), and this clone inherits that hold. Release it
     // first, so no line of this restore waits behind it. With a host that takes the

@@ -2713,6 +2713,33 @@ pub fn taken_over(path: &Path) -> bool {
     path.try_exists().unwrap_or(true)
 }
 
+/// Written when a restore of this guest is dispatched (`mmds::apply_restore_epoch`), and
+/// never removed: the guest is a restored clone for the rest of its life, and so is a clone
+/// of it. A restored clone is served no boot plan, and the IPv6 address and resolvers of its
+/// boot command line are its source's (#2139), so an agent that starts and finds this but
+/// no [`LaunchRecord`] cannot repeat the boot: the agent before it died in a clone of a
+/// snapshot taken before the launch, before it launched the container (#2305). It used to
+/// wait for a boot plan for as long as the VM ran.
+pub const RESTORED_MARK: &str = "/run/fcvm/restored";
+
+/// Write [`RESTORED_MARK`] at `path`, naming the restore's `epoch`.
+pub fn mark_restored(path: &Path, epoch: &str) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {dir:?}"))?;
+    }
+    std::fs::write(path, format!("{epoch}\n")).with_context(|| format!("writing {path:?}"))
+}
+
+/// Whether this guest was restored ([`RESTORED_MARK`]). A mark that cannot be looked for is
+/// taken as not there, with a warning: the agent then repeats the boot, as every agent did
+/// before the mark.
+pub fn restored(path: &Path) -> bool {
+    path.try_exists().unwrap_or_else(|e| {
+        eprintln!("[fc-agent] WARNING: looking for {path:?} failed: {e}");
+        false
+    })
+}
+
 /// What an agent that systemd restarts in the same boot needs to take over the container
 /// the agent before it launched (#2158). The unit's `KillMode=process` leaves the container,
 /// its conmon and podman's client running when the agent dies; this says which container it

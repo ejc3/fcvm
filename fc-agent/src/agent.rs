@@ -102,6 +102,14 @@ pub async fn run() -> Result<()> {
     // restore replaced them (#2139).
     let launched = container::LaunchRecord::load(std::path::Path::new(container::LAUNCH_RECORD));
     if launched.is_none() {
+        // A restored clone whose agent died before it launched the container: the boot
+        // cannot be repeated in it (`container::RESTORED_MARK`). The VM ends now rather than
+        // waiting for a boot plan nobody serves.
+        anyhow::ensure!(
+            !container::restored(std::path::Path::new(container::RESTORED_MARK)),
+            "the agent that died had not launched the container of this restored clone, and \
+             a restored clone cannot repeat the boot"
+        );
         network::configure_dns_from_cmdline();
         network::configure_ipv6_from_cmdline();
     }
