@@ -961,13 +961,24 @@ pub(crate) fn check_entry_owner(
     }
     let (owner_uid, owner_gid) = owner;
     let (uid, gid) = run.own;
-    if let Some((invoker_uid, invoker_gid)) = run.invoker.filter(|(id, _)| *id == owner_uid) {
+    let mapped = run.mapped();
+    if mapped.iter().any(|(id, _)| *id == owner_uid) {
+        let groups = std::iter::once(gid)
+            .chain(mapped.iter().map(|(_, id)| *id))
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let whose = if run.invoker.is_some_and(|(id, _)| id == owner_uid) {
+            "the sudo invoker"
+        } else {
+            "the data directory's owner"
+        };
         bail!(
-            "pmem store entry {} belongs to the sudo invoker, uid {invoker_uid}, with gid \
-             {owner_gid}: Firecracker in a VM's namespace can open that user's entry only with \
-             gid {invoker_gid} or {gid}, the groups the namespace maps. A setgid directory or \
-             a run under another group gave it this one; use a data_dir of your own without \
-             setgid directories (FCVM_DATA_DIR or paths.data_dir)",
+            "pmem store entry {} belongs to {whose}, uid {owner_uid}, with gid {owner_gid}: \
+             Firecracker in a VM's namespace can open that user's entry only with one of the \
+             groups the namespace maps ({groups}). A setgid directory or a run under another \
+             group gave it this one; use a data_dir of your own without setgid directories \
+             (FCVM_DATA_DIR or paths.data_dir)",
             entry.display()
         );
     }
@@ -979,7 +990,7 @@ pub(crate) fn check_entry_owner(
             entry.display()
         );
     }
-    if uid == 0 && run.mapped().is_empty() {
+    if uid == 0 && mapped.is_empty() {
         bail!(
             "uid 0 cannot use pmem store entry {}, which belongs to uid {owner_uid}: this run \
              as root has no sudo invoker (SUDO_USER is unset), so a VM's holder namespace maps \

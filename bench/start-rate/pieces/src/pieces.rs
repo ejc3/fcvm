@@ -251,8 +251,12 @@ async fn isolated_network(held: &mut Held) -> Result<u32> {
 async fn runtime_dir(held: &mut Held) -> Result<PathBuf> {
     let dir = fcvm::paths::VmDirs::for_start(&held.vm_id)?.runtime;
     let (data, runtime) = (fcvm::paths::data_dir(), fcvm::paths::runtime_dir());
-    tokio::task::spawn_blocking(move || fcvm::runtime_dir::make_vm_dir(&data, &runtime)).await??;
-    tokio::fs::create_dir_all(&dir).await?;
+    let own = dir.clone();
+    tokio::task::spawn_blocking(move || {
+        fcvm::runtime_dir::make_vm_dir(&data, &runtime)?;
+        fcvm::runtime_dir::make_own_vm_dir(&own)
+    })
+    .await??;
     held.runtime_dir = Some(dir.clone());
     Ok(dir)
 }

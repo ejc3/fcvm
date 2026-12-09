@@ -785,6 +785,25 @@ pub fn make_vm_dir(data_dir: &Path, runtime_dir: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// Make one VM's runtime directory `dir` in [`VM_DIR`], exclusively (one that exists is
+/// another VM's whose id starts with the same 16 digits), mode 0755 whatever the umask: its
+/// sockets and markers are read by other commands, and no one but its owner may add to them
+/// (a `container-exit` someone else wrote would read as a stopped container).
+pub fn make_own_vm_dir(dir: &Path) -> Result<()> {
+    std::fs::DirBuilder::new()
+        .mode(0o755)
+        .create(dir)
+        .with_context(|| {
+            format!(
+                "creating the VM's runtime directory {} (one that exists is another VM's)",
+                dir.display()
+            )
+        })?;
+    // The umask may have cleared bits, never added them; set the mode it asked for.
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
+        .with_context(|| format!("setting the mode of {}", dir.display()))
+}
+
 /// Make this boot's runtime directory, its place and for a place under a base the base,
 /// or check the ones that are there.
 fn make_runtime_dir(runtime: &RuntimeDir, owner: (u32, u32), host: &Host) -> Result<()> {
@@ -1465,6 +1484,26 @@ mod tests {
             make_vm_dir(Path::new("/"), runtime.path()).unwrap(),
             vm,
             "found"
+        );
+    }
+
+    /// A VM's own runtime directory is 0755 whatever the umask. RED BEFORE THE FIX
+    /// (CodeRabbit on #2258, src/paths.rs:477): it was made with the umask's mode, so under
+    /// umask 000 anyone could write a marker into it. nextest runs each test in a process of
+    /// its own, so the umask set here reaches no other test.
+    #[test]
+    fn a_vms_runtime_directory_is_0755_whatever_the_umask() {
+        let runtime = tempfile::tempdir().unwrap();
+        let dir = runtime.path().join("0123456789abcdef");
+        let old = nix::sys::stat::umask(nix::sys::stat::Mode::empty());
+        let made = make_own_vm_dir(&dir);
+        nix::sys::stat::umask(old);
+        made.unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().mode() & 0o7777;
+        assert_eq!(mode, 0o755, "mode {mode:o}");
+        assert!(
+            make_own_vm_dir(&dir).is_err(),
+            "an existing directory is another VM's"
         );
     }
 

@@ -282,6 +282,10 @@ pub(crate) fn holder_id_inputs() -> String {
 /// The holder's namespace, the pool key that names it and the pmem store's owner rule
 /// (`storage::pmem_store::RunIds`) all read it here.
 pub(crate) fn mapped_users(uid: u32) -> Vec<(u32, u32)> {
+    // Only root maps anyone beside itself; any other run reads nothing more.
+    if uid != 0 {
+        return Vec::new();
+    }
     namespace_users(
         uid,
         crate::setup::sudo_invoker().map(|user| (user.uid.as_raw(), user.gid.as_raw())),
@@ -11534,6 +11538,14 @@ mod tests {
         assert_ne!(
             key(Some((1002, 1002)), (1000, 1000)),
             key(Some((1002, 1002)), (1001, 1001))
+        );
+        // The pmem store's owner rule reads the same list (RunIds::of_run).
+        let pmem = include_str!("../storage/pmem_store.rs");
+        let of_run = &pmem[pmem.find("pub(crate) fn of_run(").unwrap()..];
+        let of_run = &of_run[..of_run.find("\n    }\n").unwrap()];
+        assert!(
+            of_run.contains("crate::commands::common::mapped_users(own.0)"),
+            "RunIds::of_run must read the holder's mapped users:\n{of_run}"
         );
         let source = include_str!("common.rs");
         let body = &source[source

@@ -471,17 +471,13 @@ pub async fn create_vm_runtime_dir(vm_id: &str) -> anyhow::Result<VmDirs> {
     create_vm_disk_dir(vm_id).await?;
     let runtime = runtime_dir();
     let data = data_dir();
-    tokio::task::spawn_blocking(move || crate::runtime_dir::make_vm_dir(&data, &runtime))
-        .await
-        .context("the runtime directory task")??;
-    tokio::fs::create_dir(&dirs.runtime)
-        .await
-        .with_context(|| {
-            format!(
-                "creating the VM's runtime directory {} (one that exists is another VM's)",
-                dirs.runtime.display()
-            )
-        })?;
+    let own = dirs.runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::runtime_dir::make_vm_dir(&data, &runtime)?;
+        crate::runtime_dir::make_own_vm_dir(&own)
+    })
+    .await
+    .context("the runtime directory task")??;
     Ok(dirs)
 }
 

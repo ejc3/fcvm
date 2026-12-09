@@ -2486,8 +2486,8 @@ mod directory_consumers {
             .find("make_vm_dir(")
             .expect("runtime_dir calls make_vm_dir");
         let own = body
-            .find("create_dir_all(")
-            .expect("runtime_dir makes its own directory");
+            .find("make_own_vm_dir(")
+            .expect("runtime_dir makes its own directory as a start does");
         assert!(
             made < own,
             "vm/ is made before the VM's own directory:\n{body}"
