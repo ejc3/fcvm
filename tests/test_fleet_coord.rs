@@ -1402,11 +1402,13 @@ async fn an_agent_on_a_host_that_is_not_this_fleets_is_refused() {
                 class: fcvm::fleet::coord::hosts::HostClass::Gpu,
                 driver: fake.clone(),
                 regions: vec!["us-east-1".into()],
+                failures: None,
             },
             agents::FleetGroup {
                 class: fcvm::fleet::coord::hosts::HostClass::Renders,
                 driver: renders.clone(),
                 regions: vec!["us-east-2".into()],
+                failures: None,
             },
         ],
         fleet: "prod".into(),
@@ -1559,6 +1561,7 @@ async fn an_agent_registers_from_each_of_its_hosts_sources_on_its_own() {
                 class: fcvm::fleet::coord::hosts::HostClass::Gpu,
                 driver: fake.clone(),
                 regions: vec!["us-east-1".into()],
+                failures: None,
             }],
             fleet: "prod".into(),
         };
@@ -4388,6 +4391,7 @@ fn host_config(
         capacity_retry: Duration::from_millis(300),
         lost_launch_ttl: Duration::from_secs(60),
         agent_deadline: Some(Duration::from_secs(300)),
+        hello_failures: Default::default(),
     }
 }
 
