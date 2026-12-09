@@ -917,8 +917,6 @@ mod tests {
         assert!(run_dir_owned(&run));
     }
 
-    /// The start's own order (usable, sweep, claim) on a directory that is there, empty
-    /// and nobody's: a person's `mkdir`. The sweep must not report it as left.
     #[test]
     fn an_empty_directory_nobody_claimed_keeps_its_mode_through_a_sweep() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -935,6 +933,8 @@ mod tests {
         );
     }
 
+    /// The start's own order (usable, sweep, claim) on a directory that is there, empty
+    /// and nobody's: a person's `mkdir`. The sweep must not report it as left.
     #[test]
     fn an_empty_directory_nobody_claimed_is_taken_at_a_start() {
         let root = tempfile::tempdir().unwrap();
