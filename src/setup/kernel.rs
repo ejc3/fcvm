@@ -1723,13 +1723,14 @@ fn host_kernel_store_path(
 /// config fragment are in it by content (the build-input SHA and the fragment's lines).
 fn host_kernel_recipe(script: &str, repo_root: &Path) -> String {
     let root = repo_root.display().to_string();
+    let root = root.trim_end_matches('/');
     let mut recipe = String::with_capacity(script.len());
     for line in script.split_inclusive('\n') {
         match line.strip_prefix("PATCHES_DIR=\"") {
             Some(value) => {
                 recipe.push_str("PATCHES_DIR=\"");
                 match value
-                    .strip_prefix(&root)
+                    .strip_prefix(root)
                     .filter(|rest| rest.starts_with('/') || rest.starts_with('"'))
                 {
                     Some(rest) => {
@@ -1921,8 +1922,9 @@ fn copy_hashing(
 /// Nothing is created unless `<assets>/kernels`, the parent of the store directory, already
 /// exists: it does on a host whose assets directory is set up, and does not while that
 /// directory is unmounted, where a publish would write into the mount point. The same holds
-/// for the data directory: one that exists, is empty and sits on its parent's device is an
-/// unmounted mount point, and is refused before anything is made.
+/// for a data directory that is itself such a mount point: one that exists, is empty and sits
+/// on its parent's device is refused before anything is made (a data directory below an
+/// unmounted mount point is not detected).
 async fn publish_host_kernel_package(
     deb: &Path,
     final_path: &Path,
@@ -2182,15 +2184,17 @@ fn host_kernel_build_dir() -> PathBuf {
 fn data_dir_is_unmounted(data_dir: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     let empty = std::fs::read_dir(data_dir).is_ok_and(|mut entries| entries.next().is_none());
-    if !empty {
-        return false;
-    }
     let dev = |path: &Path| std::fs::metadata(path).ok().map(|m| m.dev());
-    let parent = data_dir.parent().filter(|p| !p.as_os_str().is_empty());
-    match (dev(data_dir), parent.and_then(dev)) {
-        (Some(own), Some(up)) => own == up,
-        _ => false,
-    }
+    let parent = data_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    is_unmounted_mount_point(empty, dev(data_dir), dev(parent))
+}
+
+/// The decision of [`data_dir_is_unmounted`]: empty, and on the device of its parent.
+fn is_unmounted_mount_point(empty: bool, own_dev: Option<u64>, parent_dev: Option<u64>) -> bool {
+    empty && matches!((own_dev, parent_dev), (Some(own), Some(up)) if own == up)
 }
 
 /// Remove the temps of host kernel publishes that were killed part way. A publish records
@@ -6007,6 +6011,26 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
         );
     }
 
+    #[test]
+    fn an_empty_directory_is_an_unmounted_mount_point_only_on_its_parents_device() {
+        assert!(is_unmounted_mount_point(true, Some(7), Some(7)));
+        assert!(
+            !is_unmounted_mount_point(true, Some(8), Some(7)),
+            "a fresh volume is mounted"
+        );
+        assert!(!is_unmounted_mount_point(false, Some(7), Some(7)));
+        assert!(!is_unmounted_mount_point(true, None, Some(7)));
+    }
+
+    #[test]
+    fn the_recipe_replaces_a_checkout_path_written_with_a_trailing_slash() {
+        let script = "PATCHES_DIR=\"/a/kernel/p\"\n";
+        assert_eq!(
+            host_kernel_recipe(script, Path::new("/a/")),
+            "PATCHES_DIR=\"<repo>/kernel/p\"\n"
+        );
+    }
+
     /// #2409, 3: a data directory that exists and is empty is an unmounted mount point. The
     /// publish refuses and makes no `reclaim/` in it.
     #[tokio::test]
@@ -6026,6 +6050,10 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
             std::fs::read_dir(&t.data).unwrap().count(),
             0,
             "the publish wrote records into an unmounted data directory"
+        );
+        assert!(
+            !t.stored.parent().unwrap().exists(),
+            "the refused publish made the store directory"
         );
     }
 
