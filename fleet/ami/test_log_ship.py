@@ -15,6 +15,8 @@ spec = importlib.util.spec_from_file_location("log_ship", AMI / "host/log-ship.p
 ls = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ls)
 ls.sleep = lambda s: time.sleep(min(s, 0.01))  # the shipper's waits, shortened
+real_wait = ls.wait
+ls.wait = lambda s: time.sleep(min(s, 0.01))
 
 
 class ClientError(Exception):
@@ -28,6 +30,7 @@ class FakeLogs:
         self.streams = {}
         self.fail = list(fail)
         self.calls = 0
+        self.rejected = 0
 
     def create_log_stream(self, logGroupName, logStreamName):
         if logStreamName in self.streams:
@@ -45,8 +48,13 @@ class FakeLogs:
         if (ts != sorted(ts) or ts[-1] - ts[0] > 24 * 3600 * 1000 or len(logEvents) > 10_000
                 or sum(len(e["message"].encode()) + 26 for e in logEvents) > 1_048_576):
             raise ClientError("InvalidParameterException")
-        self.streams[logStreamName].extend(e["message"] for e in logEvents)
-        return {}
+        # Events over 2 hours ahead or 14 days old are dropped, and the call still succeeds.
+        now = int(time.time() * 1000)
+        kept = [e for e in logEvents
+                if now - 14 * 24 * 3600 * 1000 <= e["timestamp"] <= now + 2 * 3600 * 1000]
+        self.rejected += len(logEvents) - len(kept)
+        self.streams[logStreamName].extend(e["message"] for e in kept)
+        return {"rejectedLogEventsInfo": {"tooNewLogEventStartIndex": 0}} if len(kept) < len(logEvents) else {}
 
 
 def wait_for(pred, what):
@@ -98,7 +106,8 @@ class ShipTests(unittest.TestCase):
         client, s = FakeLogs(), ls.Stream("x")
         client.create_log_stream(logGroupName="g", logStreamName="x")
         day = 24 * 3600 * 1000
-        for i, ms in enumerate((0, 1, day, day + 1)):
+        base = int(time.time() * 1000) - 2 * day
+        for i, ms in enumerate((base, base + 1, base + day, base + day + 1)):
             s.put(ms, f"l{i}", i)
         self.drain(client, s, {})
         self.assertEqual(client.streams["x"], ["l0", "l1", "l2", "l3"])
@@ -134,6 +143,52 @@ class ShipTests(unittest.TestCase):
         while reader.is_alive() or s.lines:
             self.ship(client, s, {})
         self.assertEqual(client.streams["x"], [f"line {i:05d}" for i in range(1000)])
+
+    def test_a_wrong_host_clock_loses_no_events(self):
+        client, s = FakeLogs(), ls.Stream("x")
+        client.create_log_stream(logGroupName="g", logStreamName="x")
+        now = int(time.time() * 1000)
+        for i, ms in enumerate((now - 30 * 24 * 3600 * 1000, now, now + 3 * 3600 * 1000)):
+            s.put(ms, f"l{i}", i)
+        self.drain(client, s, {})
+        self.assertEqual(client.rejected, 0)
+        self.assertEqual(client.streams["x"], ["l0", "l1", "l2"])
+
+    def test_stopping_cuts_a_retry_wait_short_and_keeps_the_batch(self):
+        class Down(FakeLogs):
+            def put_log_events(self, **kw):
+                self.calls += 1
+                raise ClientError("ServiceUnavailableException")
+        client, s = Down(), ls.Stream("x")
+        s.put(1, "kept", 1)
+        waiting = threading.Event()
+
+        def wait_watched(seconds):
+            waiting.set()
+            real_wait(seconds)
+
+        ls.wait, ls.RETRY_FIRST = wait_watched, 60.0
+        result = []
+        try:
+            t = threading.Thread(target=lambda: result.append(
+                ls.ship_once(client, "g", s, {}, "journal", os.path.join(self.dir.name, "st"))))
+            t.start()
+            wait_for(waiting.is_set, "the retry wait")
+            ls.stopping.set()
+            t.join(10)
+            self.assertFalse(t.is_alive(), "a retry wait must end when the service stops")
+        finally:
+            ls.stopping.clear()
+            ls.wait, ls.RETRY_FIRST = (lambda x: time.sleep(min(x, 0.01))), 1.0
+        self.assertEqual(result, [False])
+        self.assertEqual([t for _, t, _ in s.lines], ["kept"])
+
+    def test_a_batch_given_back_keeps_each_lines_own_position(self):
+        s = ls.Stream("x")
+        for i in range(3):
+            s.put(i, f"l{i}", f"c{i}")
+        s.give_back(s.take())
+        self.assertEqual([p for _, _, p in s.lines], ["c0", "c1", "c2"])
 
     def test_a_long_line_is_cut(self):
         client, s = FakeLogs(), ls.Stream("x")
@@ -219,6 +274,29 @@ class FileTests(unittest.TestCase):
         s2 = self.follow(s.lines[1][2])
         wait_for(lambda: len(s2.lines) >= 1, "the new file after a restart")
         self.assertEqual(self.texts(s2), ["new"])
+
+
+    def test_a_line_without_an_end_is_cut_and_nothing_is_lost(self):
+        body = b"y" * (2 * ls.LINE_MAX + 100) + b"\nnext\n"
+        with open(self.path, "wb") as f:
+            f.write(body)
+        s = self.follow({})
+        wait_for(lambda: s.lines and s.lines[-1][1] == "next", "the line after the long one")
+        texts = self.texts(s)
+        self.assertTrue(all(len(t.encode()) <= ls.LINE_MAX for t in texts))
+        self.assertEqual("".join(texts[:-1]), "y" * (2 * ls.LINE_MAX + 100))
+        self.assertEqual(s.lines[-1][2]["offset"], len(body))
+
+    def test_a_tail_rotated_while_the_service_was_down_is_shipped_first(self):
+        with open(self.path, "w") as f:
+            f.write("one\ntwo\nthree\n")
+        saved = {"inode": os.stat(self.path).st_ino, "offset": 4}  # "one" was accepted
+        os.rename(self.path, self.path + ".1")
+        with open(self.path, "w") as f:
+            f.write("new\n")
+        s = self.follow(saved)
+        wait_for(lambda: len(s.lines) >= 3, "the old tail and the new file")
+        self.assertEqual(self.texts(s), ["two", "three", "new"])
 
 
 class RecipeTests(unittest.TestCase):

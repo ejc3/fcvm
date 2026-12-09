@@ -39,6 +39,16 @@ BACKOFF_MAX = 300.0
 
 sleep = time.sleep  # tests replace it
 stopping = threading.Event()
+RETRY_FIRST = 1.0
+# CloudWatch accepts events from 14 days old (or the group's retention) to 2 hours ahead, and
+# returns the others as rejected with a success. A host clock that is wrong would lose them.
+OLDEST_MS = 14 * 24 * 3600 * 1000 - 3600 * 1000
+NEWEST_MS = 3600 * 1000
+
+
+def wait(seconds):
+    """Waits for a retry, returning early when the service is told to stop."""
+    stopping.wait(seconds)
 
 
 def instance_id():
@@ -131,10 +141,53 @@ def journal_lines(stream, cursor):
     raise RuntimeError(f"journalctl exited {proc.wait()}")
 
 
+def read_lines(f, stream, inode, offset, at_end, stop):
+    """Reads `f` from `offset` until `at_end()` says it is done, one line per newline, cutting
+    a line at LINE_MAX bytes so a line that never ends cannot grow without bound. Returns the
+    offset after the last line read."""
+    partial, last = b"", False
+    while not stop.is_set():
+        chunk = f.readline(LINE_MAX - len(partial))
+        if chunk:
+            partial += chunk
+            if not partial.endswith(b"\n") and len(partial) < LINE_MAX:
+                continue
+        elif not last:
+            if at_end():
+                last = True  # read once more: lines written before the file was replaced
+            else:
+                sleep(0.5)
+            continue
+        if partial:
+            offset += len(partial)
+            text = partial.rstrip(b"\n").decode(errors="replace")
+            stream.put(int(time.time() * 1000), text, {"inode": inode, "offset": offset})
+            partial = b""
+        if last and not chunk:
+            break
+    return offset
+
+
 def file_lines(stream, path, saved, stop=stopping):
-    """Follow `path` from `saved` ({"inode", "offset"}), from the start of a new file when it
-    was replaced (rotated) or is shorter than the saved offset."""
+    """Follow `path` from `saved` ({"inode", "offset"}). A file replaced by rotation is read to
+    its end first: the open one when it is rotated while followed, and `path`.1 (logrotate's
+    name with delaycompress) when it was rotated while the service was down. A new file is
+    read from its start."""
     inode, offset = saved.get("inode"), saved.get("offset", 0)
+    if inode is not None:
+        try:
+            current = os.stat(path).st_ino
+        except FileNotFoundError:
+            current = None
+        if current != inode:
+            try:
+                with open(f"{path}.1", "rb") as old:
+                    if os.fstat(old.fileno()).st_ino == inode:
+                        old.seek(offset)
+                        read_lines(old, stream, inode, offset, lambda: True, stop)
+            except FileNotFoundError:
+                pass
+            inode, offset = None, 0
     while not stop.is_set():
         try:
             f = open(path, "rb")
@@ -146,24 +199,14 @@ def file_lines(stream, path, saved, stop=stopping):
             if st.st_ino != inode or offset > st.st_size:
                 inode, offset = st.st_ino, 0
             f.seek(offset)
-            partial = b""
-            while not stop.is_set():
-                chunk = f.readline()
-                if not chunk:
-                    try:
-                        if os.stat(path).st_ino != inode:
-                            break  # rotated: this file is read to its end, so open the new one
-                    except FileNotFoundError:
-                        pass
-                    sleep(0.5)
-                    continue
-                partial += chunk
-                if not partial.endswith(b"\n"):
-                    continue
-                offset += len(partial)
-                text = partial.rstrip(b"\n").decode(errors="replace")
-                stream.put(int(time.time() * 1000), text, {"inode": inode, "offset": offset})
-                partial = b""
+
+            def rotated(inode=inode):
+                try:
+                    return os.stat(path).st_ino != inode
+                except FileNotFoundError:
+                    return False
+
+            offset = read_lines(f, stream, inode, offset, rotated, stop)
 
 
 def load_state(path):
@@ -192,8 +235,11 @@ def ship_once(client, group, stream, state, key, state_path):
     batch = stream.take()
     if not batch:
         return False
-    events = [{"timestamp": ms, "message": text or " "} for ms, text, _ in batch]
-    delay = 1.0
+    now = int(time.time() * 1000)
+    # Clamping keeps the batch in time order: it only raises the earliest and lowers the latest.
+    events = [{"timestamp": min(max(ms, now - OLDEST_MS), now + NEWEST_MS), "message": text or " "}
+              for ms, text, _ in batch]
+    delay = RETRY_FIRST
     while True:
         try:
             r = client.put_log_events(logGroupName=group, logStreamName=stream.name, logEvents=events)
@@ -215,7 +261,7 @@ def ship_once(client, group, stream, state, key, state_path):
             if stopping.is_set():
                 stream.give_back(batch)
                 return False
-            sleep(delay)
+            wait(delay)
             delay = min(BACKOFF_MAX, delay * 2)
     if batch[-1][2] is not None:
         state[key] = batch[-1][2]
@@ -224,7 +270,7 @@ def ship_once(client, group, stream, state, key, state_path):
 
 
 def ensure_stream(client, group, name):
-    delay = 1.0
+    delay = RETRY_FIRST
     while True:
         try:
             client.create_log_stream(logGroupName=group, logStreamName=name)
@@ -234,15 +280,20 @@ def ensure_stream(client, group, name):
             if code == "ResourceAlreadyExistsException":
                 return
             print(f"log-ship: creating {name}: {code}: {e}", file=sys.stderr, flush=True)
-            sleep(delay)
+            if stopping.is_set():
+                return  # the send fails and keeps its batch
+            wait(delay)
             delay = min(BACKOFF_MAX, delay * 2)
 
 
 def main():
     group, region = os.environ["FLEET_LOG_GROUP"], os.environ["FLEET_LOG_REGION"]
     import boto3
+    from botocore.config import Config
 
-    client = boto3.client("logs", region_name=region)
+    # Bounded calls, so the drain at SIGTERM fits in the unit's stop timeout.
+    client = boto3.client("logs", region_name=region, config=Config(
+        connect_timeout=5, read_timeout=10, retries={"max_attempts": 2}))
     iid = instance_id()
     state = load_state(STATE)
     journal, cloud_init = Stream(f"{iid}/journal"), Stream(f"{iid}/cloud-init")
