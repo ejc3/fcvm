@@ -83,10 +83,11 @@ export function ringGeometry(area: Box, n: number): RingGeometry {
 }
 
 export interface LabelPlace {
-  /** The text box's top left corner and width, CSS px; it wraps inside the width. */
+  /** The text box, CSS px; the text wraps inside the width, and the height is the lines it is estimated to need. */
   left: number;
   top: number;
   width: number;
+  height: number;
   align: "left" | "center" | "right";
 }
 
@@ -329,8 +330,10 @@ const LABEL_MAX_PUSH = 40;
  * further in, past any tile it would still cover. The text is tried on one line, then wrapped to two
  * and three, and the first that fits is used; its width is estimated from its length.
  */
-export function placeLabels(tiles: RingTile[], centre: Point, area: Box): void {
-  for (const t of tiles) {
+export function placeLabels(tiles: RingTile[], centre: Point, area: Box, fixed: Box[] = []): void {
+  const placed: Box[] = [];
+  // the late text first, so a state line moves off it and not the other way round
+  for (const t of [...tiles.filter((x) => x.late !== null), ...tiles.filter((x) => x.late === null)]) {
     const text = t.late ?? t.line;
     if (text === null) continue;
     const full = text.length * LABEL_CHAR_W;
@@ -338,8 +341,8 @@ export function placeLabels(tiles: RingTile[], centre: Point, area: Box): void {
     const b = t.box;
     const cx = b.x + b.w / 2;
     const cy = b.y + b.h / 2;
-    const others = tiles.filter((o) => o !== t);
-    const hits = (x0: number, y0: number, x1: number, y1: number) => others.filter((o) => o.box.x < x1 && x0 < o.box.x + o.box.w && o.box.y < y1 && y0 < o.box.y + o.box.h);
+    const others = [...tiles.filter((o) => o !== t).map((o) => o.box), ...fixed, ...placed];
+    const hits = (x0: number, y0: number, x1: number, y1: number) => others.filter((o) => o.x < x1 && x0 < o.x + o.w && o.y < y1 && y0 < o.y + o.h);
     const inside = (x0: number, y0: number, x1: number, y1: number) => x0 >= area.x && y0 >= area.y && x1 <= area.x + area.w && y1 <= area.y + area.h;
     // the way the tile faces first, then the other, each toward the centre and then away from it: beside the tile, or over or under it
     const sideFirst = Math.abs(cx - centre.x) > Math.abs(cy - centre.y);
@@ -358,11 +361,11 @@ export function placeLabels(tiles: RingTile[], centre: Point, area: Box): void {
           for (let i = 0; i < tiles.length; i++) {
             const h0 = hits(dir > 0 ? x : x - w, cy - h / 2, dir > 0 ? x + w : x, cy + h / 2);
             if (h0.length === 0) break;
-            x = dir > 0 ? Math.max(...h0.map((o) => o.box.x + o.box.w)) + LABEL_GAP : Math.min(...h0.map((o) => o.box.x)) - LABEL_GAP;
+            x = dir > 0 ? Math.max(...h0.map((o) => o.x + o.w)) + LABEL_GAP : Math.min(...h0.map((o) => o.x)) - LABEL_GAP;
           }
           box = [dir > 0 ? x : x - w, cy - h / 2, dir > 0 ? x + w : x, cy + h / 2];
           pushed = Math.abs(x - (dir > 0 ? b.x + b.w + LABEL_GAP : b.x - LABEL_GAP));
-          place = { left: box[0], top: box[1], width: w, align: dir > 0 ? "left" : "right" };
+          place = { left: box[0], top: box[1], width: w, height: h, align: dir > 0 ? "left" : "right" };
         } else {
           // centred on the tile's width but kept inside the area; moved inward past the tiles it would cover
           const dir = (cy < centre.y ? 1 : -1) * (out ? -1 : 1);
@@ -371,17 +374,18 @@ export function placeLabels(tiles: RingTile[], centre: Point, area: Box): void {
           for (let i = 0; i < tiles.length; i++) {
             const h0 = hits(left, dir > 0 ? y : y - h, left + w, dir > 0 ? y + h : y);
             if (h0.length === 0) break;
-            y = dir > 0 ? Math.max(...h0.map((o) => o.box.y + o.box.h)) + LABEL_GAP : Math.min(...h0.map((o) => o.box.y)) - LABEL_GAP;
+            y = dir > 0 ? Math.max(...h0.map((o) => o.y + o.h)) + LABEL_GAP : Math.min(...h0.map((o) => o.y)) - LABEL_GAP;
           }
           box = [left, dir > 0 ? y : y - h, left + w, dir > 0 ? y + h : y];
           pushed = Math.abs(y - (dir > 0 ? b.y + b.h + LABEL_GAP : b.y - LABEL_GAP));
-          place = { left, top: box[1], width: w, align: "center" };
+          place = { left, top: box[1], width: w, height: h, align: "center" };
         }
         best = place;
         if (pushed <= limit && inside(...box) && hits(...box).length === 0) break search;
       }
     }
     t.label = best;
+    if (best) placed.push({ x: best.left, y: best.top, w: best.width, h: best.height });
   }
 }
 
@@ -412,7 +416,6 @@ function ringOf(p: Potato, area: Box | null, now: number, reducedMotion: boolean
     const t = tiles.find((x) => x.player === drop.player);
     if (t) t.late = late;
   }
-  placeLabels(tiles, g.centre, area);
   let arc: RingView["arc"] = null;
   const a = r ? arcOf(r, p) : null;
   if (a) {
@@ -436,6 +439,14 @@ function ringOf(p: Potato, area: Box | null, now: number, reducedMotion: boolean
     : drop
       ? `Ring of ${drop.size}: the ball dropped`
       : `Next: a ring of ${players.length}`;
+  const fixed: Box[] = [];
+  if (ball && !ball.flying) fixed.push({ x: ball.at.x - ball.size / 2, y: ball.at.y - ball.size / 2, w: ball.size, h: ball.size });
+  if (arc) fixed.push({ x: arc.labelAt.x - LABEL_HALF_W, y: arc.labelAt.y - LABEL_HALF_H, w: 2 * LABEL_HALF_W, h: 2 * LABEL_HALF_H });
+  if (r && p.cpus !== null && p.cpus > 0) {
+    const slots = slotsLayout(g, p.cpus);
+    if (slots.form !== "below") fixed.push({ x: g.centre.x - slots.w / 2, y: g.centre.y - slots.h / 2, w: slots.w, h: slots.h });
+  }
+  placeLabels(tiles, g.centre, area, fixed);
   return { geometry: g, tiles, ball, arc, flash, caption, ariaLabel: `${caption}. ${plural(players.length, "player", "players")} on a circle.` };
 }
 

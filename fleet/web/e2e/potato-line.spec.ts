@@ -43,23 +43,32 @@ function sweep(page: Page, size: number, cause_ms: number, version: number): Pro
         };
         client.dispatch({ type: "message", text: JSON.stringify({ type: "snapshot", version: version + player, state }), at: Date.now() });
         await frames();
+        await frames();
+        // the page now shows this drop: the late label belongs to this tile, and only this tile is outlined
+        for (let i = 0; i < 200 && document.querySelector<HTMLElement>('[data-testid="potato-late"]')?.dataset["player"] !== String(player); i++) await frames();
         const stage = stageEl.getBoundingClientRect();
         const tiles = [...document.querySelectorAll<HTMLElement>('[data-testid="potato-tile"]')];
         const lines = [...document.querySelectorAll<HTMLElement>(".potato-line")];
         const problems: string[] = [];
         if (tiles.length !== size) problems.push(`${tiles.length} tiles for a ring of ${size}`);
-        if (!lines.some((l) => l.dataset["testid"] === "potato-late" || l.classList.contains("late"))) problems.push("no late label");
-        for (const l of lines) {
+        const late = document.querySelector<HTMLElement>('[data-testid="potato-late"]');
+        if (late?.dataset["player"] !== String(player)) problems.push(`the late label is on tile ${late?.dataset["player"]}, not ${player}`);
+        if (document.querySelector('[data-testid="potato-tile"][data-late]')?.getAttribute("data-player") !== String(player)) problems.push("the outlined tile is not the late one");
+        const ball = document.querySelector('[data-testid="potato-ball"]')?.getBoundingClientRect();
+        const hit = (a: DOMRect, c: DOMRect) => a.left < c.right - 1 && c.left < a.right - 1 && a.top < c.bottom - 1 && c.top < a.bottom - 1;
+        lines.forEach((l, k) => {
           const b = l.getBoundingClientRect();
+          for (const m of lines.slice(k + 1)) if (hit(b, m.getBoundingClientRect())) problems.push(`text of ${l.dataset["player"]} covers the text of ${m.dataset["player"]}`);
+          if (ball && hit(b, ball)) problems.push(`text of ${l.dataset["player"]} covers the ball`);
           const who = `${l.classList.contains("late") ? "late" : "line"} of ${l.dataset["player"]} "${l.textContent}"`;
           if (b.left < stage.left - 1 || b.right > stage.right + 1 || b.top < stage.top - 1 || b.bottom > stage.bottom + 1) problems.push(`${who} outside the stage`);
           if (b.left < -1 || b.right > window.innerWidth + 1) problems.push(`${who} outside the viewport`);
           for (const t of tiles) {
             if (t.dataset["player"] === l.dataset["player"]) continue;
             const r = t.getBoundingClientRect();
-            if (b.left < r.right - 1 && r.left < b.right - 1 && b.top < r.bottom - 1 && r.top < b.bottom - 1) problems.push(`${who} covers tile ${t.dataset["player"]}`);
+            if (hit(b, r)) problems.push(`${who} covers tile ${t.dataset["player"]}`);
           }
-        }
+        });
         out.push({ tile: player, late: lines.find((l) => l.classList.contains("late"))?.textContent ?? null, problems });
       }
       return out;

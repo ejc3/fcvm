@@ -4,6 +4,7 @@ import {
   arcMs,
   arcPoint,
   ballAnchor,
+  ballSize,
   ballOf,
   causeOf,
   chartOf,
@@ -34,6 +35,7 @@ import {
   placeReadout,
   tileReadout,
 } from "../potato.ts";
+import type { Box } from "../layout.ts";
 import { parseServerMsg, ProtocolError, type Potato, type PotatoDrop, type PotatoRound } from "../protocol.ts";
 import { initialState, reduce, type ClientState } from "../store.ts";
 import { EPOCH, fleet, snapshotText } from "./fixtures.ts";
@@ -780,26 +782,38 @@ describe("the readout card stays inside the stage", () => {
 
 describe("the text under a tile stays inside the stage and off the other tiles", () => {
   const LATE = "waited 284 ms for a CPU";
+  const apart = (a: Box, b: Box) => a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y;
   for (const [name, w, h] of [["320 px", 288, 288], ["360 px", 328, 328], ["a desktop", 880, 710]] as const) {
     for (const n of [16, 32, 64, 96]) {
-      it(`on ${name}, in a ring of ${n}, the late text of any tile is placed whole and clear`, () => {
+      it(`on ${name}, in a ring of ${n}, the late text of any tile is placed whole, clear of the tiles, the other text, the ball and the slots`, () => {
         const area = { x: 0, y: 0, w, h };
         const g = ringGeometry(area, n);
+        // the dropped ball lies a quarter of the way in on the line to the late tile; the slots stand in the centre when they fit
+        const slots = slotsLayout(g, 8);
         const make = (late: number) =>
-          g.places.map((c, i) => ({ player: i, box: { x: c.x - g.tile / 2, y: c.y - g.tile / 2, w: g.tile, h: g.tile }, late: i === late ? LATE : null, line: null, label: null }) as unknown as RingTile);
+          g.places.map(
+            (c, i) =>
+              ({ player: i, box: { x: c.x - g.tile / 2, y: c.y - g.tile / 2, w: g.tile, h: g.tile }, late: i === late ? LATE : null, line: g.tile >= LINE_MIN_TILE ? "going to sleep" : null, label: null }) as unknown as RingTile,
+          );
         for (let i = 0; i < n; i++) {
           const tiles = make(i);
-          placeLabels(tiles, g.centre, area);
-          const l = tiles[i]!.label!;
-          expect(l, `tile ${i} has a place`).not.toBeNull();
-          expect(l.left, `tile ${i} left`).toBeGreaterThanOrEqual(0);
-          expect(l.left + l.width, `tile ${i} right`).toBeLessThanOrEqual(w);
-          expect(l.top, `tile ${i} top`).toBeGreaterThanOrEqual(0);
-          expect(l.top + 20, `tile ${i} bottom of its first line`).toBeLessThanOrEqual(h);
-          for (const o of tiles) {
-            if (o === tiles[i]) continue;
-            const apart = l.left + l.width <= o.box.x || o.box.x + o.box.w <= l.left || l.top + 20 <= o.box.y || o.box.y + o.box.h <= l.top;
-            expect(apart, `tile ${i}'s text clear of tile ${o.player}`).toBe(true);
+          const c = g.places[i]!;
+          const size = ballSize(g);
+          const ball = { x: g.centre.x + (c.x - g.centre.x) * 0.25 - size / 2, y: g.centre.y + (c.y - g.centre.y) * 0.25 - size / 2, w: size, h: size };
+          const fixed = slots.form === "below" ? [ball] : [ball, { x: g.centre.x - slots.w / 2, y: g.centre.y - slots.h / 2, w: slots.w, h: slots.h }];
+          placeLabels(tiles, g.centre, area, fixed);
+          const boxes = tiles.filter((t) => t.label !== null).map((t) => ({ player: t.player, ...{ x: t.label!.left, y: t.label!.top, w: t.label!.width, h: t.label!.height } }));
+          const mine = boxes.find((b) => b.player === i);
+          expect(mine, `tile ${i} has a place`).toBeDefined();
+          for (const b of boxes) {
+            expect(b.x, `text of ${b.player} left`).toBeGreaterThanOrEqual(0);
+            expect(b.x + b.w, `text of ${b.player} right`).toBeLessThanOrEqual(w);
+            expect(b.y, `text of ${b.player} top`).toBeGreaterThanOrEqual(0);
+            expect(b.y + b.h, `text of ${b.player} bottom`).toBeLessThanOrEqual(h);
+            for (const o of tiles) if (o.player !== b.player) expect(apart(b, o.box), `text of ${b.player} clear of tile ${o.player} (late tile ${i})`).toBe(true);
+            for (const o of boxes) if (o.player < b.player) expect(apart(b, o), `text of ${b.player} clear of the text of ${o.player} (late tile ${i})`).toBe(true);
+            expect(apart(b, ball), `text of ${b.player} clear of the ball (late tile ${i})`).toBe(true);
+            if (slots.form !== "below") expect(apart(b, fixed[1]!), `text of ${b.player} clear of the slots (late tile ${i})`).toBe(true);
           }
         }
       });
