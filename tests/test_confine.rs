@@ -820,7 +820,8 @@ fn status_under_filter(program: &[u64], syscall: libc::c_long, args: [libc::c_lo
 /// the bytes `fcvm setup` compiled for the default Firecracker are decoded, each class's
 /// program is evaluated for syscalls the policy must refuse, and the `vcpu` program is
 /// loaded in a child, where `socket` (which no vCPU thread may make) ends it with SIGSYS
-/// and `getpid` does not.
+/// and `getpid` does not. On aarch64 the `vmm` program is loaded too, and lets through the
+/// vGIC query a snapshot save makes on that thread.
 #[test]
 fn the_compiled_filter_traps_a_syscall_the_policy_does_not_list() -> Result<()> {
     let store = tokio::runtime::Runtime::new()?.block_on(default_firecracker())?;
@@ -893,5 +894,23 @@ fn the_compiled_filter_traps_a_syscall_the_policy_does_not_list() -> Result<()> 
         libc::WIFSIGNALED(trapped) && libc::WTERMSIG(trapped) == libc::SIGSYS,
         "socket under the vcpu filter: wait status {trapped:#x}"
     );
+
+    // A snapshot save on aarch64 asks the vGIC, from the VMM thread, whether each vCPU has
+    // ICH_*_EL2 registers (KVM_HAS_DEVICE_ATTR), and the vmm program must let that through:
+    // trapped, every confined snapshot create stopped the VMM. The child's ioctl on fd -1
+    // fails with EBADF once the filter allows it.
+    #[cfg(target_arch = "aarch64")]
+    {
+        const KVM_HAS_DEVICE_ATTR: libc::c_long = 0x4018_aee3;
+        let asked = status_under_filter(
+            &programs["vmm"],
+            libc::SYS_ioctl,
+            [-1, KVM_HAS_DEVICE_ATTR, 0],
+        );
+        assert!(
+            libc::WIFEXITED(asked) && libc::WEXITSTATUS(asked) == 7,
+            "KVM_HAS_DEVICE_ATTR under the vmm filter: wait status {asked:#x}"
+        );
+    }
     Ok(())
 }

@@ -418,6 +418,27 @@
                 "syscall": "fstatfs",
                 "comment": "vstate::memory::BackingFileSystem::of: the filesystem of a guest memory backing file (hugetlbfs, shmem or another), read on a File-backed restore; the fork's musl filter does not list it"
             }
+        },
+        {
+            "arches": [
+                "aarch64"
+            ],
+            "classes": [
+                "vmm"
+            ],
+            "rule": {
+                "syscall": "ioctl",
+                "comment": "KVM_HAS_DEVICE_ATTR on the vGIC: a snapshot save asks it per vCPU whether the vCPU has ICH_*_EL2 registers (gicv3::regs::icc_regs::has_ich_regs); the fork's musl filter does not list it",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1075359459,
+                        "comment": "KVM_HAS_DEVICE_ATTR"
+                    }
+                ]
+            }
         }
     ]
 }
