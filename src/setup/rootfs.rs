@@ -1478,19 +1478,32 @@ pub fn embedded_profile_firecracker_commit(name: &str) -> Option<String> {
     embedded_commit_in(EMBEDDED_CONFIG, name, config_arch())
 }
 
+/// The Firecracker commit the active config pins for kernel profile `name` on this
+/// architecture, resolved as `embedded_profile_firecracker_commit` resolves this build's.
+pub fn configured_profile_firecracker_commit(name: &str) -> Result<Option<String>> {
+    let (plan, _, _) = load_plan()?;
+    Ok(profile_commit_in(&plan, name, config_arch()))
+}
+
 fn embedded_commit_in(config: &str, name: &str, arch: &str) -> Option<String> {
     // Parsed as a loaded config is, so a default profile inherits the global Firecracker.
-    // A profile with no pin of its own runs the default profile's build.
     let mut plan: Plan = toml::from_str(config).ok()?;
     apply_default_firecracker_config(&mut plan);
+    profile_commit_in(&plan, name, arch)
+}
+
+/// A profile's own Firecracker commit, or, for a profile that names no Firecracker
+/// repository of its own, the default profile's: the build it runs.
+fn profile_commit_in(plan: &Plan, name: &str, arch: &str) -> Option<String> {
     let profile = plan.kernel_profiles.get(name)?.get(arch)?;
-    profile.firecracker_commit.clone().or_else(|| {
-        plan.kernel_profiles
-            .get("default")?
-            .get(arch)?
-            .firecracker_commit
-            .clone()
-    })
+    if profile.firecracker_repo.is_some() {
+        return profile.firecracker_commit.clone();
+    }
+    plan.kernel_profiles
+        .get("default")?
+        .get(arch)?
+        .firecracker_commit
+        .clone()
 }
 
 /// Resolve rootfs filesystem type from CLI override and kernel profile name.
@@ -3422,6 +3435,23 @@ mod tests {
     /// architecture, as a loaded config resolves it: a default profile inherits the global
     /// `[firecracker]` commit (review of #1871).
     #[test]
+    fn a_profile_with_its_own_firecracker_repository_never_reports_the_default_commit() {
+        let mut plan: Plan = toml::from_str(EMBEDDED_CONFIG).unwrap();
+        apply_default_firecracker_config(&mut plan);
+        let nested = plan
+            .kernel_profiles
+            .get_mut("nested")
+            .and_then(|by_arch| by_arch.get_mut("arm64"))
+            .unwrap();
+        nested.firecracker_repo = Some("example/firecracker".into());
+        nested.firecracker_commit = None;
+        // A repository and a branch without a commit run that branch's head, not the
+        // default build.
+        assert_eq!(profile_commit_in(&plan, "nested", "arm64"), None);
+        assert!(profile_commit_in(&plan, "default", "arm64").is_some());
+    }
+
+    #[test]
     fn the_embedded_config_names_each_profiles_firecracker_commit() {
         let mut plan: Plan = toml::from_str(EMBEDDED_CONFIG).unwrap();
         apply_default_firecracker_config(&mut plan);
@@ -3433,9 +3463,13 @@ mod tests {
                 let default = plan.kernel_profiles["default"][arch]
                     .firecracker_commit
                     .clone();
+                let expected = match profile.firecracker_repo {
+                    Some(_) => profile.firecracker_commit.clone(),
+                    None => default,
+                };
                 assert_eq!(
                     embedded_commit_in(EMBEDDED_CONFIG, name, arch),
-                    profile.firecracker_commit.clone().or(default),
+                    expected,
                     "{name}.{arch}"
                 );
             }

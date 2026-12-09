@@ -406,6 +406,14 @@ fn the_exec_helpers_refuse_a_command_that_is_itself_a_shell_dash_c() {
         );
         let status = format!("{shell} -c 'true' 2>&1; echo status=$?");
         assert_eq!(common::exec_script(&[status.as_str()]).unwrap(), status);
+        for ok in [
+            format!("{shell} -c 'true'; echo status=$?"),
+            format!("{shell} -c 'x'|grep y"),
+            format!("{shell} -c 'echo \"$1\"' sh arg"),
+            format!("{shell} -c true; echo done"),
+        ] {
+            assert_eq!(common::exec_script(&[ok.as_str()]).unwrap(), ok);
+        }
     }
     assert_eq!(
         common::exec_script(&["dd if=/dev/zero of=f 2>&1 && echo done"]).unwrap(),
