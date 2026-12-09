@@ -3516,10 +3516,13 @@ mod tests {
         }
         r.hello_failures.report("b".into(), Instant::now());
         r.until(335).await;
-        assert!(
-            !r.terminates().contains(&"terminate b i-b".to_string()),
-            "{:?}",
-            r.fake.calls()
+        assert!(r.terminates().is_empty(), "{:?}", r.fake.calls());
+        // Past b's capped due time (340 s) both are terminated: the hosts are not spared for
+        // another reason.
+        r.until(345).await;
+        assert_eq!(
+            r.terminates(),
+            vec!["terminate a i-a".to_string(), "terminate b i-b".to_string()]
         );
     }
 
