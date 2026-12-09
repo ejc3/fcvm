@@ -8,13 +8,16 @@ agent's included) and `<instance-id>/cloud-init` (/var/log/cloud-init-output.log
 user data's own output goes). A host that never says hello to the coordinator leaves its
 reason there, readable after the host is terminated.
 
-What has been shipped is kept in /var/lib/fcvm-fleet/log-ship.json (the journal cursor and the
-file offset), so a restart of the service sends nothing twice and skips nothing. Lines wait in
-a bounded queue; when CloudWatch cannot be reached for long enough to fill it, the oldest lines
-are dropped and the count is said in the stream once it can be reached again.
+Delivery is at least once. The journal cursor and the file's inode and offset are saved
+(fsynced) in /var/lib/fcvm-fleet/log-ship.json after each batch CloudWatch accepts, so a
+restart resumes after the last accepted line; a batch sent just before a crash is sent again.
+Both sources are on disk, so a reader waits while its stream's queue is full instead of
+dropping lines. A batch CloudWatch refuses as invalid is logged and skipped. File lines carry
+the time they were read, not the time they were written.
 """
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -24,12 +27,18 @@ from collections import deque
 
 STATE = "/var/lib/fcvm-fleet/log-ship.json"
 CLOUD_INIT = "/var/log/cloud-init-output.log"
-# CloudWatch's limits: 1 MiB a batch counting 26 bytes an event, 10,000 events, 256 KiB an event.
+# CloudWatch's limits: 1 MiB a batch counting 26 bytes an event, 10,000 events, 256 KiB an
+# event, and no more than 24 hours between a batch's first and last event.
 BATCH_BYTES = 1_000_000
 BATCH_EVENTS = 10_000
+BATCH_SPAN_MS = 24 * 3600 * 1000 - 60_000
 LINE_MAX = 16 * 1024
-QUEUE_MAX = 50_000
+QUEUE_BYTES = 32 << 20
 FLUSH_SECS = 5.0
+BACKOFF_MAX = 300.0
+
+sleep = time.sleep  # tests replace it
+stopping = threading.Event()
 
 
 def instance_id():
@@ -44,87 +53,117 @@ def instance_id():
 
 
 class Stream:
-    """One log stream's queue of (milliseconds, text, position) and what has been shipped."""
+    """One log stream's queue of (milliseconds, text, position), bounded by bytes."""
 
-    def __init__(self, name):
+    def __init__(self, name, max_bytes=QUEUE_BYTES):
         self.name = name
         self.lines = deque()
-        self.dropped = 0
-        self.lock = threading.Lock()
+        self.bytes = 0
+        self.max_bytes = max_bytes
+        self.cond = threading.Condition()
 
     def put(self, ms, text, position):
-        with self.lock:
-            if len(self.lines) >= QUEUE_MAX:
-                self.lines.popleft()
-                self.dropped += 1
-            self.lines.append((ms, text[:LINE_MAX], position))
+        """Queues a line, waiting while the queue is full: the source keeps it meanwhile."""
+        text = text[:LINE_MAX]
+        n = len(text.encode()) + 26
+        with self.cond:
+            while self.lines and self.bytes + n > self.max_bytes:
+                self.cond.wait()
+            self.lines.append((ms, text, position))
+            self.bytes += n
 
     def take(self):
-        """A batch CloudWatch accepts, in time order, and the position after its last line."""
-        with self.lock:
-            events, size, position = [], 0, None
-            if self.dropped:
-                note = f"[log-ship] {self.dropped} lines dropped while CloudWatch could not be reached"
-                ms = self.lines[0][0] if self.lines else int(time.time() * 1000)
-                events.append({"timestamp": ms, "message": note})
-                size += len(note.encode()) + 26
-            while self.lines and len(events) < BATCH_EVENTS:
+        """The oldest lines CloudWatch accepts as one batch, removed from the queue."""
+        with self.cond:
+            batch, size = [], 0
+            while self.lines and len(batch) < BATCH_EVENTS:
                 ms, text, pos = self.lines[0]
                 n = len(text.encode()) + 26
-                if events and size + n > BATCH_BYTES:
+                if batch and (size + n > BATCH_BYTES or ms - batch[0][0] > BATCH_SPAN_MS):
                     break
-                if events and ms < events[-1]["timestamp"]:
-                    ms = events[-1]["timestamp"]
-                events.append({"timestamp": ms, "message": text or " "})
+                if batch and ms < batch[-1][0]:
+                    ms = batch[-1][0]
+                batch.append((ms, text, pos))
                 size += n
-                position = pos
                 self.lines.popleft()
-            return events, position
+                self.bytes -= len(text.encode()) + 26
+            self.cond.notify_all()
+            return batch
 
-    def shipped(self, had_note):
-        if had_note:
-            with self.lock:
-                self.dropped = 0
+    def give_back(self, batch):
+        """Puts a batch that was not sent back in front, as it was."""
+        with self.cond:
+            for line in reversed(batch):
+                self.lines.appendleft(line)
+                self.bytes += len(line[1].encode()) + 26
+
+
+def journal_args(cursor):
+    # --no-tail: with --follow and no cursor journalctl would start at the last 10 entries.
+    # --all: fields over 4096 bytes would otherwise come out as null.
+    args = ["journalctl", "--boot", "--follow", "--no-tail", "--all", "--output=json", "--no-pager"]
+    if cursor:
+        args.append(f"--after-cursor={cursor}")
+    return args
+
+
+def journal_line(raw):
+    """(milliseconds, text, cursor) of one journal JSON line, or None."""
+    try:
+        e = json.loads(raw)
+    except ValueError:
+        return None
+    msg = e.get("MESSAGE")
+    if isinstance(msg, list):  # a message with bytes that are not UTF-8
+        msg = bytes(msg).decode(errors="replace")
+    who = e.get("_SYSTEMD_UNIT") or e.get("SYSLOG_IDENTIFIER") or e.get("_COMM") or ""
+    ms = int(e.get("__REALTIME_TIMESTAMP") or time.time() * 1e6) // 1000
+    return ms, f"{who}: {msg or ''}", e.get("__CURSOR")
 
 
 def journal_lines(stream, cursor):
     """Follow the journal since boot (or after `cursor`), one line per entry."""
-    args = ["journalctl", "--boot", "--follow", "--output=json", "--no-pager"]
-    if cursor:
-        args.append(f"--after-cursor={cursor}")
-    proc = subprocess.Popen(args, stdout=subprocess.PIPE, text=True, errors="replace")
+    proc = subprocess.Popen(journal_args(cursor), stdout=subprocess.PIPE, text=True, errors="replace")
     for raw in proc.stdout:
-        try:
-            e = json.loads(raw)
-        except ValueError:
-            continue
-        msg = e.get("MESSAGE", "")
-        if isinstance(msg, list):  # a message with bytes that are not UTF-8
-            msg = bytes(msg).decode(errors="replace")
-        who = e.get("_SYSTEMD_UNIT") or e.get("SYSLOG_IDENTIFIER") or e.get("_COMM", "")
-        ms = int(e.get("__REALTIME_TIMESTAMP", time.time() * 1e6)) // 1000
-        stream.put(ms, f"{who}: {msg}", e.get("__CURSOR"))
+        line = journal_line(raw)
+        if line:
+            stream.put(*line)
     raise RuntimeError(f"journalctl exited {proc.wait()}")
 
 
-def file_lines(stream, path, offset):
-    """Follow `path` from byte `offset`, waiting for it to appear."""
-    while not os.path.exists(path):
-        time.sleep(1)
-    with open(path, "rb") as f:
-        f.seek(offset)
-        partial = b""
-        while True:
-            chunk = f.readline()
-            if not chunk:
-                time.sleep(0.5)
-                continue
-            partial += chunk
-            if not partial.endswith(b"\n"):
-                continue
-            offset += len(partial)
-            stream.put(int(time.time() * 1000), partial.rstrip(b"\n").decode(errors="replace"), offset)
+def file_lines(stream, path, saved, stop=stopping):
+    """Follow `path` from `saved` ({"inode", "offset"}), from the start of a new file when it
+    was replaced (rotated) or is shorter than the saved offset."""
+    inode, offset = saved.get("inode"), saved.get("offset", 0)
+    while not stop.is_set():
+        try:
+            f = open(path, "rb")
+        except FileNotFoundError:
+            sleep(1)
+            continue
+        with f:
+            st = os.fstat(f.fileno())
+            if st.st_ino != inode or offset > st.st_size:
+                inode, offset = st.st_ino, 0
+            f.seek(offset)
             partial = b""
+            while not stop.is_set():
+                chunk = f.readline()
+                if not chunk:
+                    try:
+                        if os.stat(path).st_ino != inode:
+                            break  # rotated: this file is read to its end, so open the new one
+                    except FileNotFoundError:
+                        pass
+                    sleep(0.5)
+                    continue
+                partial += chunk
+                if not partial.endswith(b"\n"):
+                    continue
+                offset += len(partial)
+                text = partial.rstrip(b"\n").decode(errors="replace")
+                stream.put(int(time.time() * 1000), text, {"inode": inode, "offset": offset})
+                partial = b""
 
 
 def load_state(path):
@@ -139,41 +178,64 @@ def save_state(path, state):
     tmp = f"{path}.tmp"
     with open(tmp, "w") as f:
         json.dump(state, f)
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, path)
 
 
+def error_code(e):
+    return getattr(e, "response", {}).get("Error", {}).get("Code", type(e).__name__)
+
+
 def ship_once(client, group, stream, state, key, state_path):
-    """Sends one batch of `stream`. True when something was sent."""
-    events, position = stream.take()
-    if not events:
+    """Sends one batch of `stream`. True when one was sent or skipped as invalid."""
+    batch = stream.take()
+    if not batch:
         return False
-    had_note = events[0]["message"].startswith("[log-ship] ")
-    for attempt in range(6):
+    events = [{"timestamp": ms, "message": text or " "} for ms, text, _ in batch]
+    delay = 1.0
+    while True:
         try:
-            client.put_log_events(logGroupName=group, logStreamName=stream.name, logEvents=events)
+            r = client.put_log_events(logGroupName=group, logStreamName=stream.name, logEvents=events)
+            rejected = r.get("rejectedLogEventsInfo") if isinstance(r, dict) else None
+            if rejected:
+                print(f"log-ship: {stream.name}: CloudWatch skipped events {rejected}", file=sys.stderr, flush=True)
             break
-        except client.exceptions.ResourceNotFoundException:
-            ensure_stream(client, group, stream.name)
-        except Exception as e:  # throttling, the network: try again, then keep the lines queued
-            print(f"log-ship: {stream.name}: {e}", file=sys.stderr, flush=True)
-            time.sleep(min(30, 2 ** attempt))
-    else:
-        with stream.lock:  # put the batch back in front, in order
-            for ev in reversed(events[1:] if had_note else events):
-                stream.lines.appendleft((ev["timestamp"], ev["message"], position))
-        return False
-    stream.shipped(had_note)
-    if position is not None:
-        state[key] = position
+        except Exception as e:
+            code = error_code(e)
+            if code == "ResourceNotFoundException":
+                ensure_stream(client, group, stream.name)
+                continue
+            if code == "InvalidParameterException":
+                print(f"log-ship: {stream.name}: a batch of {len(events)} was refused and is skipped: {e}",
+                      file=sys.stderr, flush=True)
+                break
+            # Throttling, the network, a role or group not there yet: keep the batch and wait.
+            print(f"log-ship: {stream.name}: {code}: {e}", file=sys.stderr, flush=True)
+            if stopping.is_set():
+                stream.give_back(batch)
+                return False
+            sleep(delay)
+            delay = min(BACKOFF_MAX, delay * 2)
+    if batch[-1][2] is not None:
+        state[key] = batch[-1][2]
         save_state(state_path, state)
     return True
 
 
 def ensure_stream(client, group, name):
-    try:
-        client.create_log_stream(logGroupName=group, logStreamName=name)
-    except client.exceptions.ResourceAlreadyExistsException:
-        pass
+    delay = 1.0
+    while True:
+        try:
+            client.create_log_stream(logGroupName=group, logStreamName=name)
+            return
+        except Exception as e:
+            code = error_code(e)
+            if code == "ResourceAlreadyExistsException":
+                return
+            print(f"log-ship: creating {name}: {code}: {e}", file=sys.stderr, flush=True)
+            sleep(delay)
+            delay = min(BACKOFF_MAX, delay * 2)
 
 
 def main():
@@ -184,21 +246,29 @@ def main():
     iid = instance_id()
     state = load_state(STATE)
     journal, cloud_init = Stream(f"{iid}/journal"), Stream(f"{iid}/cloud-init")
-    for s in (journal, cloud_init):
+    streams = ((journal, "journal"), (cloud_init, "cloud-init"))
+    for s, _ in streams:
         ensure_stream(client, group, s.name)
+    signal.signal(signal.SIGTERM, lambda *_: stopping.set())
     readers = [
         threading.Thread(target=journal_lines, args=(journal, state.get("journal")), daemon=True),
-        threading.Thread(target=file_lines, args=(cloud_init, CLOUD_INIT, state.get("cloud-init", 0)), daemon=True),
+        threading.Thread(target=file_lines, args=(cloud_init, CLOUD_INIT, state.get("cloud-init") or {}), daemon=True),
     ]
     for t in readers:
         t.start()
-    while all(t.is_alive() for t in readers):
+    while not stopping.is_set() and all(t.is_alive() for t in readers):
         sent = False
-        for s, key in ((journal, "journal"), (cloud_init, "cloud-init")):
+        for s, key in streams:
             sent |= ship_once(client, group, s, state, key, STATE)
         if not sent:
-            time.sleep(FLUSH_SECS)
-    sys.exit("log-ship: a reader stopped")  # systemd restarts the service from the saved state
+            stopping.wait(FLUSH_SECS)
+    # Stopping (the host is being terminated): send what is queued, for at most 10 s.
+    end = time.monotonic() + 10
+    for s, key in streams:
+        while time.monotonic() < end and ship_once(client, group, s, state, key, STATE):
+            pass
+    if not stopping.is_set():
+        sys.exit("log-ship: a reader stopped")  # systemd restarts the service from the saved state
 
 
 if __name__ == "__main__":

@@ -14,6 +14,8 @@ EnvironmentFile=/etc/fcvm-fleet/log.env
 ExecStart=/usr/bin/python3 /usr/local/lib/fcvm-fleet/log-ship.py
 Restart=always
 RestartSec=10
+# SIGTERM sends what is queued, for at most 10 s.
+TimeoutStopSec=20
 Nice=10
 
 [Install]
