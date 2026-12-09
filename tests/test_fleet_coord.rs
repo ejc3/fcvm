@@ -3873,6 +3873,7 @@ async fn a_failed_state_write_is_retried_while_the_state_is_unchanged() {
         broadcast_layout: tokio::sync::watch::channel(None).0,
         power: tokio::sync::watch::channel(String::new()).0,
         draining: Default::default(),
+        hellos: Default::default(),
         scene: tokio::sync::watch::channel(None).0,
         budget: tokio::sync::watch::channel(None).0,
         zone: None,
@@ -4386,6 +4387,7 @@ fn host_config(
         liveness: Duration::from_millis(100),
         capacity_retry: Duration::from_millis(300),
         lost_launch_ttl: Duration::from_secs(60),
+        agent_deadline: Some(Duration::from_secs(300)),
     }
 }
 
@@ -4397,6 +4399,7 @@ fn renders_config(
 ) -> fcvm::fleet::coord::hosts::HostConfig {
     fcvm::fleet::coord::hosts::HostConfig {
         class: fcvm::fleet::coord::hosts::HostClass::Renders,
+        agent_deadline: None,
         ..host_config(fake, &[region], 1, 1)
     }
 }
@@ -5376,10 +5379,13 @@ async fn a_renders_group_reports_no_gpu_hosts() {
     let (handle, _reports, events) = recorder();
     let (power_tx, power_rx) = tokio::sync::watch::channel("waking".to_string());
     let (_drain_tx, drain_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_hello_tx, hello_rx) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(run(
         renders_config(&renders, "us-east-1"),
         power_rx,
         drain_rx,
+        hello_rx,
+        tokio::sync::watch::channel(true).1,
         handle,
     ));
     until_hosts(&renders, "the renders host", |f| {

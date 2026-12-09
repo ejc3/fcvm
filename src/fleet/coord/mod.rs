@@ -169,6 +169,8 @@ pub struct Outputs {
     /// Spot interruption notices for the host launcher, by host name (the instance id of a
     /// host the coordinator launched).
     pub draining: DrainNotices,
+    /// Agent hellos for the host launchers, by host name, each sent as the hello is accepted.
+    pub hellos: AgentHellos,
     /// The shared scene, for the EC2 tiles' renderers.
     pub scene: watch::Sender<Option<SharedScene>>,
     /// The grid budget, for the EC2 tiles' renderers.
@@ -859,6 +861,7 @@ impl Actor {
                 }
                 let host = host.clone();
                 tracing::info!(%host, conn, "agent hello");
+                self.out.hellos.send(&host);
                 self.agents.insert(
                     conn,
                     AgentConn {
@@ -1222,6 +1225,30 @@ impl DrainNotices {
     }
 }
 
+/// Agent hellos, each host's name sent to every host launcher (one per host group) as its
+/// agent's hello is accepted: a launcher terminates a running host whose agent has not said
+/// hello within its deadline (`hosts::HostConfig::agent_deadline`). A launcher keeps only the
+/// hellos of its own instances.
+#[derive(Default)]
+pub struct AgentHellos {
+    tx: Vec<mpsc::UnboundedSender<String>>,
+}
+
+impl AgentHellos {
+    /// A launcher's channel: every hello accepted from now on.
+    pub fn subscribe(&mut self) -> mpsc::UnboundedReceiver<String> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.tx.push(tx);
+        rx
+    }
+
+    fn send(&self, host: &str) {
+        for tx in &self.tx {
+            let _ = tx.send(host.to_string());
+        }
+    }
+}
+
 /// The launch names' subzone, served by this coordinator ([`authority`]): names are
 /// published as they are minted, and the zone the server answers from is sent on `zone`.
 pub struct Names {
@@ -1288,6 +1315,8 @@ pub fn start_with_groups(
     let (power_tx, power_rx) = watch::channel(state.fleet.power.state.clone());
     let mut draining_tx = DrainNotices::default();
     let draining_rx: Vec<_> = groups.iter().map(|_| draining_tx.subscribe()).collect();
+    let mut hellos_tx = AgentHellos::default();
+    let hellos_rx: Vec<_> = groups.iter().map(|_| hellos_tx.subscribe()).collect();
     let (scene_tx, scene_rx) = watch::channel(None);
     let (budget_tx, budget_rx) = watch::channel(state.fleet.budget.body());
     let (owned_tx, owned_rx) = watch::channel(store.is_none());
@@ -1304,6 +1333,7 @@ pub fn start_with_groups(
             broadcast_layout: broadcast_layout_tx,
             power: power_tx,
             draining: draining_tx,
+            hellos: hellos_tx,
             scene: scene_tx,
             budget: budget_tx,
             zone: names,
@@ -1343,6 +1373,7 @@ pub fn start_with_groups(
             }
         }
     });
+    let hosts_owned = owned_rx.clone();
     if let Some(driver) = lambda {
         let mut owned = owned_rx.clone();
         let handle = handle.clone();
@@ -1367,8 +1398,15 @@ pub fn start_with_groups(
             }
         });
     }
-    for (cfg, draining) in groups.into_iter().zip(draining_rx) {
-        tokio::spawn(hosts::run(cfg, power_rx.clone(), draining, handle.clone()));
+    for ((cfg, draining), hellos) in groups.into_iter().zip(draining_rx).zip(hellos_rx) {
+        tokio::spawn(hosts::run(
+            cfg,
+            power_rx.clone(),
+            draining,
+            hellos,
+            hosts_owned.clone(),
+            handle.clone(),
+        ));
     }
     (handle, task)
 }
@@ -1482,6 +1520,8 @@ pub fn host_groups(args: &FleetCoordArgs) -> Result<Vec<hosts::HostConfig>> {
             liveness: Duration::from_secs(15),
             capacity_retry: Duration::from_secs(10),
             lost_launch_ttl: Duration::from_secs(120),
+            // About five times the 58 s from boot to hello measured on good wakes.
+            agent_deadline: Some(Duration::from_secs(300)),
         });
     }
     if args.renders_templates.is_empty() {
@@ -1508,6 +1548,8 @@ pub fn host_groups(args: &FleetCoordArgs) -> Result<Vec<hosts::HostConfig>> {
             liveness: Duration::from_secs(15),
             capacity_retry: Duration::from_secs(10),
             lost_launch_ttl: Duration::from_secs(120),
+            // No boot-to-hello time is measured for pages mode's host.
+            agent_deadline: None,
         });
     }
     Ok(groups)
@@ -2468,6 +2510,7 @@ mod store_tests {
             broadcast_layout: watch::channel(None).0,
             power: watch::channel(String::new()).0,
             draining: Default::default(),
+            hellos: Default::default(),
             scene: watch::channel(None).0,
             budget: watch::channel(None).0,
             zone: None,
@@ -2534,6 +2577,7 @@ mod store_tests {
             broadcast_layout: watch::channel(None).0,
             power: watch::channel(String::new()).0,
             draining: Default::default(),
+            hellos: Default::default(),
             scene: watch::channel(None).0,
             budget: watch::channel(None).0,
             zone: Some(Names { cfg, zone: zone_tx }),
@@ -2639,6 +2683,7 @@ mod store_tests {
             broadcast_layout: watch::channel(None).0,
             power: watch::channel(String::new()).0,
             draining: Default::default(),
+            hellos: Default::default(),
             scene: watch::channel(None).0,
             budget: watch::channel(None).0,
             zone: None,
