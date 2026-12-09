@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -199,6 +200,9 @@ class LadderExit(unittest.TestCase):
         self.assertEqual(calls, ["start", "play 2", "quiesce"])
 
 
+BOUND_POLLS = 1200  # 60 s hang guard at 50 ms
+
+
 class FailedStart(unittest.TestCase):
     """Every player's fcvm exits at once (a refused routed preflight): the bench must say so and exit."""
 
@@ -241,6 +245,59 @@ class FailedStart(unittest.TestCase):
         self.assertIn("sysctl -w net.ipv6.conf.all.forwarding=1", p.stderr)
         self.assertIn("forwarding", p.stderr)
         self.assertFalse(started, "a player's fcvm was started")
+
+    def test_a_failure_stops_the_players_that_are_still_running(self):
+        with tempfile.TemporaryDirectory() as d:
+            fake = os.path.join(d, "fcvm")
+            with open(fake, "w") as f:
+                f.write(f"#!/bin/sh\n"
+                        f"if [ \"$(echo $@ | grep -c 'POTATO_PLAYER=0 ')\" = 1 ]; then\n"
+                        f"  while [ $(ls {d}/pid.* 2>/dev/null | wc -l) -lt 3 ]; do sleep 0.05; done\n"
+                        "  echo '2026-12-09T00:00:00.000000Z ERROR fcvm: boom' >&2; exit 1\n"
+                        "fi\n"
+                        f"echo $$ > {d}/pid.$$\nexec sleep 300\n")
+            os.chmod(fake, 0o755)
+            fwd = os.path.join(d, "forwarding")
+            with open(fwd, "w") as f:
+                f.write("1\n")
+            env = dict(os.environ, FCVM=fake, POTATO_PREFIX="fd99::/80", POTATO_REPORT_PORT="0",
+                       POTATO_SINK_PORT="0", POTATO_IPV6_FORWARDING_PATH=fwd)
+            p = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                             "potatobench.py"),
+                                "burst", "--concurrency", "2", "--trials", "2", os.path.join(d, "out")],
+                               env=env, capture_output=True, text=True, timeout=self.BOUND)
+            pids = [int(n.split(".")[1]) for n in os.listdir(d) if n.startswith("pid.")]
+            self.assertNotEqual(p.returncode, 0)
+            self.assertGreaterEqual(len(pids), 3)
+            for pid in pids:
+                # SIGTERM was sent; wait for the exit itself (a hang guard, not a timing assumption)
+                for _ in range(BOUND_POLLS):
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        break
+                    time.sleep(0.05)
+                else:
+                    os.kill(pid, 9)
+                    self.fail(f"player process {pid} still running after the bench exited")
+
+    def test_a_successful_run_leaves_stderr_empty_and_a_failure_prints_its_traceback(self):
+        code = ("import asyncio, sys; out = sys.argv[1]; sys.argv = ['x', 'burst', out]; import potatobench as pb\n"
+                "async def ok(a):\n    asyncio.create_task(asyncio.Event().wait())\n"
+                "async def bad(a):\n    raise KeyError('missing')\n"
+                "pb.require_ipv6_forwarding = lambda: None\n"
+                "pb.cmd_burst = ok if out.endswith('ok') else bad\n"
+                "pb.main()\n")
+        here = os.path.dirname(os.path.abspath(__file__))
+        with tempfile.TemporaryDirectory() as d:
+            ok = subprocess.run([sys.executable, "-c", code, os.path.join(d, "ok")], cwd=here,
+                                capture_output=True, text=True, timeout=self.BOUND)
+            bad = subprocess.run([sys.executable, "-c", code, os.path.join(d, "bad")], cwd=here,
+                                 capture_output=True, text=True, timeout=self.BOUND)
+        self.assertEqual((ok.returncode, ok.stderr), (0, ""))
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn("Traceback", bad.stderr)
+        self.assertIn("KeyError", bad.stderr)
 
 
 if __name__ == "__main__":

@@ -19,7 +19,7 @@ fcvm exits) and wakes them (fcvm snapshot run --snapshot).
 
 Every time is taken on the host, by this process's monotonic clock.
 """
-import argparse, asyncio, json, os, re, signal, socket, statistics, sys, time, urllib.request
+import argparse, asyncio, json, os, re, signal, socket, statistics, sys, time, traceback, urllib.request
 
 FCVM = os.environ.get("FCVM", "/usr/local/bin/fcvm")
 IMAGE = os.environ.get("POTATO_IMAGE", "localhost/fcvm-potato:dev")
@@ -374,7 +374,8 @@ STARTED = []  # every player of this run, for kill_players
 
 
 def kill_players():
-    """SIGTERM the process group of every player whose fcvm still runs (each is its own session)."""
+    """SIGTERM the process group of every player whose fcvm still runs (each is its own session).
+    Best effort: a player whose spawn has not returned yet has no proc to signal."""
     for p in STARTED:
         if p.proc is not None and p.proc.returncode is None:
             try:
@@ -956,8 +957,17 @@ def main():
                                  "burst": cmd_burst}[a.cmd](a))
     except BaseException as e:
         kill_players()
-        print(f"potatobench {a.cmd}: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+        if isinstance(e, SystemExit):
+            print(f"potatobench {a.cmd}: {e.code}", file=sys.stderr, flush=True)
+        else:
+            traceback.print_exc()
+            print(f"potatobench {a.cmd}: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
         os._exit(130 if isinstance(e, KeyboardInterrupt) else 1)
+    # nothing is being spawned now, so cancelling the leftovers (ladder's watchers) cannot hang
+    leftovers = asyncio.all_tasks(loop)
+    for t in leftovers:
+        t.cancel()
+    loop.run_until_complete(asyncio.gather(*leftovers, return_exceptions=True))
     loop.close()
 
 
