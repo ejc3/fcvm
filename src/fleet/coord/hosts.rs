@@ -697,8 +697,9 @@ pub async fn run(
             let Some(hosts) = &listed[i] else {
                 busy = true;
                 // Its hosts' hellos may be refused while it cannot be listed: their clocks
-                // run on, and none is due until a redial and a check after it (`due`), so one
-                // failed listing costs a redial, not a whole deadline.
+                // run on, and none is due until a redial and a check after it (`due`), up to
+                // HELLO_RETRY past its deadline, so one failed listing costs a redial, not a
+                // whole deadline.
                 continue;
             };
             report.extend(hosts.iter().filter(|h| h.present()).map(|h| ScaleInstance {
@@ -1048,6 +1049,11 @@ async fn terminate_late(
                 .is_none_or(|u| now >= due(u, failed_at, deadline))
         });
         for (id, _) in &deferred {
+            // Its console is read again when it is terminated, so the log holds what it
+            // printed during the redial it was kept for.
+            if let Some(u) = unheard.get_mut(id) {
+                u.console_read = false;
+            }
             tracing::info!(%region, instance = %id,
                 "a listing of its region failed while a {noun}'s deadline terminate was prepared; keeping it until its agent can dial again");
         }
@@ -3482,6 +3488,14 @@ mod tests {
         assert!(r.terminates().is_empty(), "{:?}", r.fake.calls());
         r.until(367).await;
         assert_eq!(r.terminates(), vec![format!("terminate r {a}")]);
+        // Read again for the terminate it was kept from, not only before the deferral.
+        let reads = r
+            .fake
+            .calls()
+            .iter()
+            .filter(|c| **c == format!("console r {a}"))
+            .count();
+        assert_eq!(reads, 2, "{:?}", r.fake.calls());
     }
 
     /// A failed listing in an agent's hello check spares its region's late host as a failed
