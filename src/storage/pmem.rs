@@ -572,7 +572,11 @@ mod tests {
                 std::slice::from_ref(&device),
                 "snapshot pmem image changed",
                 "the snapshot was taken",
-                RunIds { own, invoker: None },
+                RunIds {
+                    own,
+                    invoker: None,
+                    store_owner: None,
+                },
             )
         };
         check(owner).expect("a run as the entry's owner was refused");

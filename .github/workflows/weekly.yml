@@ -263,9 +263,9 @@ jobs:
           sleep 2
           # Remove stale state files and snapshots from previous benchmark runs
           # The states are in the runtime directories (under /run/fcvm-<uid>, or in the data
-          # directory's runtime/); each data directory's record of its runtime directory
+          # directory's run/); each data directory's record of its runtime directory
           # goes with them, so the next fcvm binds a new one.
-          sudo rm -rf /run/fcvm-*/* /mnt/fcvm-btrfs/runtime /mnt/fcvm-btrfs/*/runtime 2>/dev/null || true
+          sudo rm -rf /run/fcvm-*/* /mnt/fcvm-btrfs/run /mnt/fcvm-btrfs/*/run 2>/dev/null || true
           sudo rm -rf /mnt/fcvm-btrfs/state/runtime /mnt/fcvm-btrfs/*/state/runtime 2>/dev/null || true
           sudo rm -rf /mnt/fcvm-btrfs/state/vms /mnt/fcvm-btrfs/state/names /mnt/fcvm-btrfs/state/pids 2>/dev/null || true
           sudo rm -rf /mnt/fcvm-btrfs/snapshots/bench-* 2>/dev/null || true

@@ -132,13 +132,34 @@ class Harness:
         state = Path(reqbench.vm_state_path(str(self.state_dir), vm_id))
         return [state, Path(f"{state}.lock"), Path(f"{state}.tmp")]
 
+    def vm_dirs(self, vm_id):
+        """This VM's two directories: its disk directory on the store and its runtime
+        directory (sockets, pid files), beside fcvm's state directory."""
+        return [
+            Path(reqbench.vm_disk_dir(str(self.data_root), vm_id)),
+            Path(reqbench.vm_runtime_dir_under_state_dir(str(self.state_dir), vm_id)),
+        ]
+
     def remove_residue(self, vm_id):
-        """What a SIGKILLed clone left: its state files and its runtime directory."""
+        """What a SIGKILLed clone left: its state files and both of its directories.
+        Returns a failure for each directory still there afterwards; every one is tried."""
         for path in self.state_files(vm_id):
             path.unlink(missing_ok=True)
-        disk = Path(reqbench.vm_runtime_dir(str(self.data_root), vm_id))
-        if disk.exists():
-            subprocess.run(["rm", "-rf", str(disk)], timeout=60, check=False)
+        failures = []
+        for directory in self.vm_dirs(vm_id):
+            if not directory.exists():
+                continue
+            try:
+                out = subprocess.run(
+                    ["rm", "-rf", str(directory)], timeout=60, check=False,
+                    capture_output=True, text=True,
+                )
+                why = f"rm exit {out.returncode}: {out.stderr.strip()}"
+            except subprocess.TimeoutExpired:
+                why = "rm took over 60 s"
+            if directory.exists():
+                failures.append(f"{vm_id}: could not remove {directory} ({why})")
+        return failures
 
     # ---- infrastructure -------------------------------------------------
 
@@ -293,10 +314,7 @@ class Harness:
         while time.monotonic() < deadline:
             leftovers = [
                 str(p)
-                for p in (
-                    *self.state_files(vm_id),
-                    Path(reqbench.vm_runtime_dir(str(self.data_root), vm_id)),
-                )
+                for p in (*self.state_files(vm_id), *self.vm_dirs(vm_id))
                 if p.exists()
             ]
             if not leftovers:
@@ -402,7 +420,7 @@ class Harness:
         # Sweep the documented crash residue so later cells start clean.
         for _clone, vm_id in victims:
             if vm_id:
-                self.remove_residue(vm_id)
+                failures.extend(self.remove_residue(vm_id))
 
     def run_cell(self, cell, tag, serve_pid, rep) -> Result:
         failures = []
@@ -418,17 +436,15 @@ class Harness:
                 self.kill_mid_restore(
                     cell, tag, serve_pid, rep, clones, phases, ready, failures
                 )
-                return Result(cell.name(), rep, not failures, failures, phases, ready)
-
-            for clone in clones:
-                if not self.wait_ready(clone):
-                    failures.append(
-                        f"{clone['name']}: never ACKed a restore generation; "
-                        f"log tail: {clone['log'].read_text(errors='replace')[-400:]}"
-                    )
-                    continue
-                self.validate_ready_clone(clone, cell, phases, ready, failures)
-            return Result(cell.name(), rep, not failures, failures, phases, ready)
+            else:
+                for clone in clones:
+                    if not self.wait_ready(clone):
+                        failures.append(
+                            f"{clone['name']}: never ACKed a restore generation; "
+                            f"log tail: {clone['log'].read_text(errors='replace')[-400:]}"
+                        )
+                        continue
+                    self.validate_ready_clone(clone, cell, phases, ready, failures)
         finally:
             # Every launched clone is torn down on EVERY path — the ordinary
             # return, the kill-cell return, and any exception out of
@@ -441,6 +457,8 @@ class Harness:
                     failures,
                     expect_clean=(cell.lifecycle != "kill-mid-restore"),
                 )
+        # After teardown, whose residue check adds to `failures`.
+        return Result(cell.name(), rep, not failures, failures, phases, ready)
 
 
 def build_cells(selected):

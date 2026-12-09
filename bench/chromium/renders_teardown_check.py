@@ -73,7 +73,7 @@ def files_under(root):
 
 
 def vm_dirs(root):
-    """Every VM's runtime directory name under `root` (`vm-disks`), which holds them one level
+    """Every VM's disk directory name under `root` (`vm-disks`), which holds them one level
     down, in buckets named by two hex digits."""
     found = set()
     for bucket in os.listdir(root):
@@ -103,6 +103,11 @@ def census(opts):
         "namespaces": set(out(["lsns", "-t", "net", "-n", "-o", "NS"]).split()),
         "states": files_under(opts.state_dir) if opts.state_dir else set(),
         "vms": vm_dirs(opts.vm_dir) if opts.vm_dir and os.path.isdir(opts.vm_dir) else set(),
+        # A VM's runtime directory (sockets, pid files), apart from its disk directory: the
+        # runtime directory's `vm/`, one entry per VM.
+        "runtime_vms": (set(os.listdir(opts.runtime_vm_dir))
+                        if getattr(opts, "runtime_vm_dir", "") and os.path.isdir(opts.runtime_vm_dir)
+                        else set()),
         "pages": hugepages_free(),
     }
 
@@ -118,7 +123,8 @@ def leftovers(opts, before, after, reaped, cgroups):
         "processes": sorted(cmd for pid, cmd in after["processes"].items() if pid not in before["processes"]),
         "cgroup": [c for c in cgroups if os.path.exists(f"/sys/fs/cgroup{c}")],
         "namespaces": sorted(after["namespaces"] - before["namespaces"]),
-        "clones": sorted((after["states"] - before["states"]) | (after["vms"] - before["vms"])),
+        "clones": sorted((after["states"] - before["states"]) | (after["vms"] - before["vms"])
+                         | (after["runtime_vms"] - before["runtime_vms"])),
         "sockets": sockets,
         "ports": ports,
         "run dir": [opts.run_dir] if os.path.exists(opts.run_dir) else [],
@@ -205,6 +211,7 @@ def main(argv=None):
     p.add_argument("--port", action="append", default=[], metavar="ADDR:PORT")
     p.add_argument("--state-dir", default="")
     p.add_argument("--vm-dir", default="")
+    p.add_argument("--runtime-vm-dir", default="", help="the runtime directory's vm/: each VM's runtime directory")
     p.add_argument("--data-dir", default="")
     p.add_argument("--snapshot-tag", default="")
     p.add_argument("--after-s", type=float, default=0.0, help="seconds of a stage's work before the signal, at 'golden' and 'running'")

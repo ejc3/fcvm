@@ -35,6 +35,7 @@ async fn test_state_persistence() {
         last_updated: now,
         config: VmConfig {
             vm_runtime_dir: None,
+            vm_disk_dir: None,
             image: "nginx:alpine".to_string(),
             vcpu: 2,
             memory_mib: 512,
@@ -162,6 +163,7 @@ async fn test_list_vms() {
             last_updated: now,
             config: VmConfig {
                 vm_runtime_dir: None,
+                vm_disk_dir: None,
                 image: "nginx:alpine".to_string(),
                 vcpu: 1,
                 memory_mib: 256,
@@ -259,6 +261,7 @@ async fn test_load_state_by_name_duplicate_detection() {
             last_updated: now,
             config: VmConfig {
                 vm_runtime_dir: None,
+                vm_disk_dir: None,
                 image: "nginx:alpine".to_string(),
                 vcpu: 1,
                 memory_mib: 256,
@@ -351,6 +354,7 @@ async fn test_load_state_by_name_duplicate_detection() {
         last_updated: now,
         config: VmConfig {
             vm_runtime_dir: None,
+            vm_disk_dir: None,
             image: "nginx:alpine".to_string(),
             vcpu: 1,
             memory_mib: 256,
@@ -511,6 +515,7 @@ fn make_vm_state(vm_id: &str, name: &str, pid: u32) -> VmState {
         last_updated: Timestamp::now(),
         config: VmConfig {
             vm_runtime_dir: None,
+            vm_disk_dir: None,
             image: "test:latest".to_string(),
             vcpu: 1,
             memory_mib: 256,
@@ -1865,7 +1870,7 @@ async fn bound_launch(
 ///
 /// - root first, no base: root makes `<run>/fcvm-<owner>` for the owner, and the states
 ///   are under it;
-/// - the owner first, no base: the states are in `<data_dir>/runtime`, and root follows
+/// - the owner first, no base: the states are in `<data_dir>/run`, and root follows
 ///   the store's record there;
 /// - the owner first, the base made beforehand as `sudo fcvm setup` and the tmpfiles.d
 ///   rule make it: the states are under the base.
@@ -1934,7 +1939,7 @@ async fn root_and_the_stores_owner_each_start_on_a_runtime_directory_the_other_m
         // Root's VM stays up while the owner starts and stops one in the same bucket.
         let state_dir = bound_launch(&data, &run, &root_vm, false).await;
         let place = if on_store {
-            data.join("runtime")
+            data.join(fcvm::runtime_dir::STORE_PLACE)
         } else {
             base.clone()
         };
