@@ -52,7 +52,18 @@
 //! shortfall launches its replacement on the next pass. The clock starts in this process, so
 //! a restarted coordinator gives every host a full deadline (agents say hello again on
 //! reconnecting); a host whose agent said hello once is never terminated for this, and a
-//! draining host or an asleep fleet is left to the rules above.
+//! draining host or an asleep fleet is left to the rules above. The clock starts when the
+//! region's list returns. A listing of its region that fails, in a pass or in an agent's hello
+//! check (`HelloListingFailures`), keeps a host's clock, but spares the host until
+//! `HELLO_RETRY` after the region's latest failed listing: a hello refused meanwhile is dialed
+//! again and checked within it. The extension is capped at `HELLO_RETRY` past the deadline, so
+//! a region that keeps failing delays a late host by that much at most, and a host whose
+//! region lists again after a longer outage is terminated at once. Just before the terminates
+//! of a pass, every late
+//! host's console (EC2 GetConsoleOutput) is read once, all at the same time, and its last
+//! `CONSOLE_LINES` lines are logged at warn, each cut to `CONSOLE_LINE_CHARS` characters, as
+//! GPU hosts ship no logs; a read that fails or gets no answer within `REQUEST_TIMEOUT` is
+//! logged and the host is terminated anyway.
 
 use super::aws::{set_items, signed, xml_tag, CredentialChain};
 use super::sigv4::uri_encode;
@@ -218,6 +229,9 @@ pub trait HostDriver: Send + Sync {
         zones: &[String],
     ) -> Result<Launch>;
     async fn terminate(&self, region: &str, ids: &[String]) -> Result<()>;
+    /// The latest console output of instance `id` in `region`, as text (empty when EC2 has
+    /// none).
+    async fn console(&self, region: &str, id: &str) -> Result<String>;
 }
 
 /// The host regions, their awake capacity, and the on-demand cap.
@@ -245,6 +259,38 @@ pub struct HostConfig {
     /// How long a host may run, from this process first listing it running, before its
     /// agent says hello; past it the host is terminated and replaced. `None`: no deadline.
     pub agent_deadline: Option<Duration>,
+    /// The listing failures of the agent hello checks of this group's hosts.
+    pub hello_failures: HelloListingFailures,
+}
+
+/// The failed listings of a group's regions in its agents' hello checks
+/// (`agents::FleetHosts::check`): a hello refused for one spares its host as a failed listing
+/// of [`run`]'s own does. Each region keeps only its latest failure, so a check reports
+/// without waiting and no report is lost, however many arrive before [`run`] reads them.
+#[derive(Clone, Default)]
+pub struct HelloListingFailures {
+    latest: Arc<Mutex<HashMap<String, Instant>>>,
+    wake: Arc<tokio::sync::Notify>,
+}
+
+impl HelloListingFailures {
+    /// What a hello check reports its failed listings of this group's regions to.
+    pub fn reporter(&self) -> HelloListingFailures {
+        self.clone()
+    }
+
+    /// Records that `region`'s listing failed at `at`, and wakes [`run`].
+    pub fn report(&self, region: String, at: Instant) {
+        note_failure(&mut self.latest.lock().unwrap(), region, at);
+        self.wake.notify_one();
+    }
+
+    /// Moves every failure reported since the last call into `failed`.
+    pub(super) fn drain_into(&self, failed: &mut HashMap<String, Instant>) {
+        for (region, at) in self.latest.lock().unwrap().drain() {
+            note_failure(failed, region, at);
+        }
+    }
 }
 
 /// A running host whose agent has not said hello, since this process first listed it running.
@@ -253,16 +299,50 @@ struct Unheard {
     since: Instant,
     /// Terminated for its deadline: not asked again while lists still show it running.
     terminated: bool,
+    /// Its console was read before its terminate: not read again for a retried terminate.
+    /// Cleared when the host is deferred, so its console is read again when it is due.
+    console_read: bool,
 }
 
-/// The running hosts of `hosts` whose agent deadline has passed at `now`, each with how long
-/// it has run unheard: not draining, never heard from, not already terminated for it, and not
-/// in `ids` (terminated by this pass for another reason).
+/// How long the AWS driver waits for each EC2 request, and for a console read.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long after a region's listing failed its hosts are spared: a hello refused while its
+/// region could not be listed is dialed again within the agent's longest redial wait
+/// ([`BACKOFF_MAX`](crate::fleet::agent::dial::BACKOFF_MAX)) and checked within one request
+/// timeout (`agents::FleetHosts::check` lists its regions concurrently).
+const HELLO_RETRY: Duration = Duration::from_secs(
+    crate::fleet::agent::dial::BACKOFF_MAX.as_secs() + REQUEST_TIMEOUT.as_secs(),
+);
+
+/// How many of a late host's last console lines are logged.
+const CONSOLE_LINES: usize = 40;
+
+/// How many characters of one console line are logged.
+const CONSOLE_LINE_CHARS: usize = 1000;
+
+/// When a host is late: `deadline` after its clock started, or [`HELLO_RETRY`] after its
+/// region's latest failed listing since then (`failed`) if that is later, but no more than
+/// `HELLO_RETRY` past the deadline.
+fn due(u: &Unheard, failed: Option<Instant>, deadline: Duration) -> Instant {
+    let due = u.since + deadline;
+    match failed {
+        Some(f) if f > u.since => due.max((f + HELLO_RETRY).min(due + HELLO_RETRY)),
+        _ => due,
+    }
+}
+
+/// The running hosts of `hosts` that are [`due`] at `now`, each with how long it has run
+/// unheard: not draining, never heard from, not already terminated for it, and not in `ids`
+/// (terminated by this pass for another reason). `failed` holds each region's latest failed
+/// listing.
+#[allow(clippy::too_many_arguments)]
 fn late_agents(
     hosts: &[Host],
     unheard: &HashMap<String, Unheard>,
     heard: &HashMap<String, Instant>,
     drained: &BTreeSet<String>,
+    failed: &HashMap<String, Instant>,
     ids: &[String],
     deadline: Duration,
     now: Instant,
@@ -277,8 +357,8 @@ fn late_agents(
         })
         .filter_map(|h| {
             let u = unheard.get(&h.id).filter(|u| !u.terminated)?;
-            let waited = now.duration_since(u.since);
-            (waited >= deadline).then(|| (h.id.clone(), waited))
+            (now >= due(u, failed.get(&u.region).copied(), deadline))
+                .then(|| (h.id.clone(), now.saturating_duration_since(u.since)))
         })
         .collect()
 }
@@ -483,6 +563,10 @@ pub async fn run(
     let mut heard: HashMap<String, Instant> = HashMap::new();
     // Every running host not heard from, since this process first listed it running.
     let mut unheard: HashMap<String, Unheard> = HashMap::new();
+    // When each region's listing last failed: the end of a pass of this loop that could not
+    // list it, or a failed listing of a hello check.
+    let mut failed: HashMap<String, Instant> = HashMap::new();
+    let hello_failures = cfg.hello_failures.clone();
     let hello_memory = cfg.agent_deadline.unwrap_or(LIST_GRACE);
     loop {
         let state = power.borrow_and_update().clone();
@@ -492,6 +576,7 @@ pub async fn run(
         while let Ok(id) = hellos.try_recv() {
             heard.insert(id, Instant::now());
         }
+        hello_failures.drain_into(&mut failed);
         let want = if state == "asleep" {
             0
         } else {
@@ -529,8 +614,13 @@ pub async fn run(
         let mut errors: Vec<String> = Vec::new();
         // Every region's hosts; `None` for a region that could not be listed.
         let mut listed: Vec<Option<Vec<Host>>> = Vec::new();
+        // When each region's list returned: a host's agent clock starts there, not at the
+        // start of the pass, so a slow list does not shorten it.
+        let mut listed_at: Vec<Instant> = Vec::new();
         for region in &cfg.regions {
-            match cfg.driver.hosts(region).await {
+            let got = cfg.driver.hosts(region).await;
+            listed_at.push(Instant::now());
+            match got {
                 Ok(h) => listed.push(Some(with_recent(region, h, &mut recent, now))),
                 Err(e) => {
                     tracing::warn!(%region, error = %format!("{e:#}"), "listing the {}s failed", cfg.class.noun());
@@ -542,7 +632,7 @@ pub async fn run(
         // The agent deadline's clocks run only once this coordinator owns the state object:
         // before that, agents may be connected to another coordinator. Until then every
         // clock starts again, which only delays a termination. A region whose list fails is
-        // skipped below, so its hosts' clocks are neither started nor acted on.
+        // skipped below, so its hosts' clocks are neither started nor acted on in that pass.
         let clocks = *owned.borrow();
         if !clocks {
             unheard.clear();
@@ -595,12 +685,15 @@ pub async fn run(
         }
         let mut report = Vec::new();
         let mut busy = false;
+        // Each region's hosts past their agent deadline, terminated after the region loop.
+        let mut late_by_region: Vec<(String, Vec<(String, Duration)>)> = Vec::new();
         for (i, region) in cfg.regions.iter().enumerate() {
             let Some(hosts) = &listed[i] else {
                 busy = true;
                 // Its hosts' hellos may be refused while it cannot be listed: their clocks
-                // start again once it is.
-                unheard.retain(|_, u| u.region != *region);
+                // run on, and none is due until a redial and a check after it (`due`), up to
+                // HELLO_RETRY past its deadline, so one failed listing costs a redial, not a
+                // whole deadline.
                 continue;
             };
             report.extend(hosts.iter().filter(|h| h.present()).map(|h| ScaleInstance {
@@ -636,8 +729,9 @@ pub async fn run(
             for h in hosts.iter().filter(|h| clocks && h.state == "running") {
                 unheard.entry(h.id.clone()).or_insert_with(|| Unheard {
                     region: region.clone(),
-                    since: now,
+                    since: listed_at[i],
                     terminated: false,
+                    console_read: false,
                 });
             }
             // Stopped or stopping hosts serve nothing: terminate them, as everything when
@@ -672,31 +766,25 @@ pub async fn run(
             // here, it is replaced by the shortfall launch of the next pass.
             // Asleep, every present host is already in `ids`, which `late_agents` leaves out.
             if let Some(deadline) = cfg.agent_deadline {
-                // A hello accepted since the pass began spares its host.
+                // A hello accepted since the pass began spares its host, and a failed listing
+                // of a hello check since then is counted.
                 while let Ok(id) = hellos.try_recv() {
                     heard.insert(id, Instant::now());
                 }
-                let late = late_agents(hosts, &unheard, &heard, &drained, &ids, deadline, now);
+                hello_failures.drain_into(&mut failed);
+                let late = late_agents(
+                    hosts,
+                    &unheard,
+                    &heard,
+                    &drained,
+                    &failed,
+                    &ids,
+                    deadline,
+                    Instant::now(),
+                );
                 if !late.is_empty() {
                     busy = true;
-                    let late_ids: Vec<String> = late.iter().map(|(id, _)| id.clone()).collect();
-                    match cfg.driver.terminate(region, &late_ids).await {
-                        Ok(()) => {
-                            for (id, waited) in &late {
-                                tracing::warn!(%region, instance = %id, waited_s = waited.as_secs(),
-                                    deadline_s = deadline.as_secs(),
-                                    "terminating a {} whose agent never said hello", cfg.class.noun());
-                                if let Some(u) = unheard.get_mut(id) {
-                                    u.terminated = true;
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!(%region, instances = ?late_ids, error = %format!("{e:#}"),
-                                "terminating {}s whose agent never said hello failed", cfg.class.noun());
-                            errors.push(format!("{region}: {e:#}"));
-                        }
-                    }
+                    late_by_region.push((region.clone(), late));
                 }
             }
             if want == 0 {
@@ -799,6 +887,26 @@ pub async fn run(
                 busy = true;
             }
         }
+        if let Some(deadline) = cfg.agent_deadline {
+            terminate_late(
+                &cfg,
+                late_by_region,
+                &mut unheard,
+                &mut heard,
+                &mut hellos,
+                &mut failed,
+                &hello_failures,
+                deadline,
+                &mut errors,
+            )
+            .await;
+        }
+        let ended = Instant::now();
+        for (region, hosts) in cfg.regions.iter().zip(&listed) {
+            if hosts.is_none() {
+                note_failure(&mut failed, region.clone(), ended);
+            }
+        }
         // The hosts kept for the awake capacity, once every region is listed and holds that
         // many: the side then needs no place for a GPU no connected host listed (#1517).
         // Only the GPU hosts are the wall's: pages mode's host has no GPU, and is no host of
@@ -849,7 +957,7 @@ pub async fn run(
                 .filter(|(id, u)| {
                     !u.terminated && !heard.contains_key(*id) && !drained.contains(*id)
                 })
-                .map(|(_, u)| u.since + deadline)
+                .map(|(_, u)| due(u, failed.get(&u.region).copied(), deadline))
                 .filter(|t| *t > now)
                 .min();
             if let Some(t) = next {
@@ -869,10 +977,157 @@ pub async fn run(
                     Some(id) => { heard.insert(id, Instant::now()); }
                     None => return,
                 },
+                _ = hello_failures.wake.notified() => hello_failures.drain_into(&mut failed),
                 _ = tokio::time::sleep_until(until) => break,
             }
         }
     }
+}
+
+/// Record a failed listing of `region` at `at`, keeping the latest.
+fn note_failure(failed: &mut HashMap<String, Instant>, region: String, at: Instant) {
+    let t = failed.entry(region).or_insert(at);
+    *t = (*t).max(at);
+}
+
+/// Terminate the hosts of `late` (by region) whose agent never said hello. First every one's
+/// console is read and logged, once per terminate it is due for (again after a deferral) and
+/// all at the same time ([`log_consoles`]), so
+/// a pass waits one request timeout for them however many regions it covers. Then, just
+/// before each region's request, the hellos and the hello checks' failed listings that
+/// arrived meanwhile are taken in: a host heard from is kept, and so is one whose region's
+/// listing failed so that it is no longer [`due`]. What remains is the window of a request's
+/// own setup (credentials, signing, the round trip), and a hello lost in it costs one
+/// replacement boot, for a host silent for the whole deadline.
+#[allow(clippy::too_many_arguments)]
+async fn terminate_late(
+    cfg: &HostConfig,
+    late: Vec<(String, Vec<(String, Duration)>)>,
+    unheard: &mut HashMap<String, Unheard>,
+    heard: &mut HashMap<String, Instant>,
+    hellos: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+    failed: &mut HashMap<String, Instant>,
+    hello_failures: &HelloListingFailures,
+    deadline: Duration,
+    errors: &mut Vec<String>,
+) {
+    if late.is_empty() {
+        return;
+    }
+    let noun = cfg.class.noun();
+    let unread: Vec<(String, String)> = late
+        .iter()
+        .flat_map(|(region, hosts)| hosts.iter().map(move |(id, _)| (region, id)))
+        .filter(|(_, id)| unheard.get(*id).is_some_and(|u| !u.console_read))
+        .map(|(region, id)| (region.clone(), id.clone()))
+        .collect();
+    log_consoles(&*cfg.driver, &unread, noun).await;
+    for (_, id) in &unread {
+        if let Some(u) = unheard.get_mut(id) {
+            u.console_read = true;
+        }
+    }
+    for (region, hosts) in late {
+        while let Ok(id) = hellos.try_recv() {
+            heard.insert(id, Instant::now());
+        }
+        hello_failures.drain_into(failed);
+        let now = Instant::now();
+        let failed_at = failed.get(&region).copied();
+        let (hosts, deferred): (Vec<_>, Vec<_>) = hosts.into_iter().partition(|(id, _)| {
+            unheard
+                .get(id)
+                .is_none_or(|u| now >= due(u, failed_at, deadline))
+        });
+        for (id, _) in &deferred {
+            // Its console is read again when it is terminated, so the log holds what it
+            // printed during the redial it was kept for.
+            if let Some(u) = unheard.get_mut(id) {
+                u.console_read = false;
+            }
+            tracing::info!(%region, instance = %id,
+                "a listing of its region failed while a {noun}'s deadline terminate was prepared; keeping it until its agent can dial again");
+        }
+        let (hosts, spared): (Vec<_>, Vec<_>) = hosts
+            .into_iter()
+            .partition(|(id, _)| !heard.contains_key(id));
+        for (id, _) in &spared {
+            tracing::info!(%region, instance = %id,
+                "the agent of a {noun} said hello just before its deadline terminate; keeping it");
+        }
+        if hosts.is_empty() {
+            continue;
+        }
+        let ids: Vec<String> = hosts.iter().map(|(id, _)| id.clone()).collect();
+        match cfg.driver.terminate(&region, &ids).await {
+            Ok(()) => {
+                for (id, waited) in &hosts {
+                    tracing::warn!(%region, instance = %id, waited_s = waited.as_secs(),
+                        deadline_s = deadline.as_secs(),
+                        "terminating a {noun} whose agent never said hello");
+                    if let Some(u) = unheard.get_mut(id) {
+                        u.terminated = true;
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(%region, instances = ?ids, error = %format!("{e:#}"),
+                    "terminating {noun}s whose agent never said hello failed");
+                errors.push(format!("{region}: {e:#}"));
+            }
+        }
+    }
+}
+
+/// Read the console of each (region, instance) of `hosts` (one call each, all at the same
+/// time, each bounded by [`REQUEST_TIMEOUT`]) and log its last [`CONSOLE_LINES`] lines at
+/// warn, one event per line naming the instance, so each survives a log pipeline that splits
+/// on newlines; a line longer than [`CONSOLE_LINE_CHARS`] characters is cut there and says
+/// so. A read that fails or gets no answer is logged once; the caller terminates regardless.
+async fn log_consoles(driver: &dyn HostDriver, hosts: &[(String, String)], noun: &str) {
+    let reads = hosts.iter().map(|(region, id)| async move {
+        (
+            region,
+            id,
+            tokio::time::timeout(REQUEST_TIMEOUT, driver.console(region, id)).await,
+        )
+    });
+    for (region, id, got) in futures_util::future::join_all(reads).await {
+        let text = match got {
+            Ok(Ok(text)) => text,
+            Ok(Err(e)) => {
+                tracing::warn!(%region, instance = %id, error = %format!("{e:#}"),
+                    "reading the console of a {noun} whose agent never said hello failed; terminating it anyway");
+                continue;
+            }
+            Err(_) => {
+                tracing::warn!(%region, instance = %id, timeout_s = REQUEST_TIMEOUT.as_secs(),
+                    "reading the console of a {noun} whose agent never said hello got no answer; terminating it anyway");
+                continue;
+            }
+        };
+        let lines = last_lines(&text, CONSOLE_LINES);
+        if lines.is_empty() {
+            tracing::warn!(%region, instance = %id, "the console of a {noun} whose agent never said hello is empty");
+        }
+        for (n, line) in lines.iter().enumerate() {
+            match line.char_indices().nth(CONSOLE_LINE_CHARS) {
+                None => tracing::warn!(%region, instance = %id, line = n + 1, lines = lines.len(),
+                    console = ?line, "console of a {noun} whose agent never said hello"),
+                Some((cut, _)) => tracing::warn!(%region, instance = %id, line = n + 1,
+                    lines = lines.len(), console = ?&line[..cut],
+                    truncated_from_chars = line.chars().count(),
+                    "console of a {noun} whose agent never said hello"),
+            }
+        }
+    }
+}
+
+/// The last `n` lines of `text`, oldest first.
+fn last_lines(text: &str, n: usize) -> Vec<&str> {
+    let mut lines: Vec<&str> = text.lines().rev().take(n).collect();
+    lines.reverse();
+    lines
 }
 
 /// Ask `region`'s lost launches again with their tokens. Returns the instances they launched
@@ -1312,7 +1567,7 @@ impl AwsHosts {
             subnet_zones: Mutex::new(HashMap::new()),
             chain: CredentialChain::new()?,
             http: crate::tls_provider::client_builder()
-                .timeout(Duration::from_secs(20))
+                .timeout(REQUEST_TIMEOUT)
                 .build()?,
         })
     }
@@ -1573,6 +1828,29 @@ fn items_of(xml: &str, name: &str) -> Vec<String> {
     out
 }
 
+/// The text of a GetConsoleOutput answer: its `output` element, base64, decoded (lossily, as
+/// a console can print anything). No `output` is an empty console.
+pub fn parse_console_output(xml: &str) -> Result<String> {
+    let Some(b64) = xml_tag(xml, "output") else {
+        return Ok(String::new());
+    };
+    let url: String = b64
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .trim_end_matches('=')
+        .chars()
+        .map(|c| match c {
+            '+' => '-',
+            '/' => '_',
+            c => c,
+        })
+        .collect();
+    let bytes =
+        super::admission::b64url_decode(&url).context("GetConsoleOutput's output is not base64")?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// Each subnet of a DescribeSubnets answer and its availability zone.
 pub fn parse_subnet_zones(xml: &str) -> BTreeMap<String, String> {
     set_items(xml, "subnetSet")
@@ -1806,6 +2084,21 @@ impl HostDriver for AwsHosts {
         }
         self.call_ok(region, &params).await.map(|_| ())
     }
+
+    async fn console(&self, region: &str, id: &str) -> Result<String> {
+        let xml = self
+            .call_ok(
+                region,
+                &[
+                    p("Action", "GetConsoleOutput"),
+                    p("InstanceId", id),
+                    p("Latest", "true"),
+                ],
+            )
+            .await
+            .with_context(|| format!("reading the console of {id} in {region}"))?;
+        parse_console_output(&xml)
+    }
 }
 
 /// Hosts in memory. Each region's spot and on-demand capacity is set by the test (`None`:
@@ -1823,6 +2116,8 @@ impl HostDriver for AwsHosts {
 /// availability zones: a launch places each instance in the first of the zones it may use
 /// (the request's, or every zone of the region) that `zone_capacity` (region, zone, market;
 /// unlimited when absent) still has room in, and records ` in <zones>` when it named zones.
+/// A console read records `console <region> <id>` and answers `console_text`, waiting
+/// `console_delay` first and failing with `fail_console` when set.
 #[derive(Default)]
 pub struct FakeHosts {
     pub hosts: Mutex<BTreeMap<String, Vec<Host>>>,
@@ -1844,6 +2139,16 @@ pub struct FakeHosts {
     pub fail_launch: Mutex<Option<String>>,
     /// That many next terminates fail and change nothing.
     pub fail_terminate: Mutex<u32>,
+    /// Every terminate waits for this lock after recording its call: a test that holds it
+    /// keeps the launcher inside a terminate request.
+    pub hold_terminates: Arc<tokio::sync::Mutex<()>>,
+    /// Every region's lists wait this long after recording their call, as a slow request.
+    pub list_delay: Mutex<HashMap<String, Duration>>,
+    /// Per region (n, count): every nth list of the region fails, counted from when set.
+    pub fail_every: Mutex<HashMap<String, (u32, u32)>>,
+    pub console_text: Mutex<String>,
+    pub fail_console: Mutex<Option<String>>,
+    pub console_delay: Mutex<Option<Duration>>,
     stuck_tokens: Mutex<std::collections::HashSet<String>>,
     by_token: Mutex<HashMap<String, Launch>>,
     visibility: Mutex<HashMap<String, (u32, u32)>>,
@@ -1898,10 +2203,20 @@ impl HostDriver for FakeHosts {
     async fn hosts(&self, region: &str) -> Result<Vec<Host>> {
         self.calls.lock().unwrap().push(format!("list {region}"));
         drop(self.hold_lists.lock().await);
+        let delay = self.list_delay.lock().unwrap().get(region).copied();
+        if let Some(d) = delay {
+            tokio::time::sleep(d).await;
+        }
         if let Some(n) = self.fail_lists.lock().unwrap().get_mut(region) {
             if *n > 0 {
                 *n -= 1;
                 bail!("injected list failure in {region}");
+            }
+        }
+        if let Some((n, count)) = self.fail_every.lock().unwrap().get_mut(region) {
+            *count += 1;
+            if *count % *n == 0 {
+                bail!("injected periodic list failure in {region}");
             }
         }
         let all = self
@@ -2090,6 +2405,7 @@ impl HostDriver for FakeHosts {
             .lock()
             .unwrap()
             .push(format!("terminate {region} {}", ids.join(",")));
+        drop(self.hold_terminates.lock().await);
         {
             let mut fail = self.fail_terminate.lock().unwrap();
             if *fail > 0 {
@@ -2103,6 +2419,21 @@ impl HostDriver for FakeHosts {
             }
         }
         Ok(())
+    }
+
+    async fn console(&self, region: &str, id: &str) -> Result<String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("console {region} {id}"));
+        let delay = *self.console_delay.lock().unwrap();
+        if let Some(d) = delay {
+            tokio::time::sleep(d).await;
+        }
+        if let Some(why) = self.fail_console.lock().unwrap().clone() {
+            bail!("{why}");
+        }
+        Ok(self.console_text.lock().unwrap().clone())
     }
 }
 
@@ -2252,6 +2583,7 @@ mod tests {
             capacity_retry: Duration::from_millis(50),
             lost_launch_ttl: Duration::from_secs(120),
             agent_deadline: None,
+            hello_failures: Default::default(),
         };
         let (mut on_demand, mut recent, mut tokens, mut errors, mut quota) =
             (Some(0), HashMap::new(), HashMap::new(), Vec::new(), None);
@@ -2680,6 +3012,8 @@ mod tests {
         owned: watch::Sender<bool>,
         draining: tokio::sync::mpsc::UnboundedSender<String>,
         hellos: tokio::sync::mpsc::UnboundedSender<String>,
+        /// Reports a failed listing of a hello check, as `agents::FleetHosts::check` does.
+        hello_failures: HelloListingFailures,
         logs: Logs,
         _guard: tracing::subscriber::DefaultGuard,
         start: Instant,
@@ -2729,7 +3063,9 @@ mod tests {
                 capacity_retry: Duration::from_secs(10),
                 lost_launch_ttl: Duration::from_secs(120),
                 agent_deadline: Some(DEADLINE),
+                hello_failures: Default::default(),
             };
+            let hello_failures = cfg.hello_failures.reporter();
             let (power_tx, power_rx) = watch::channel(power.to_string());
             let (draining, draining_rx) = tokio::sync::mpsc::unbounded_channel();
             let (hellos, hellos_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2742,6 +3078,7 @@ mod tests {
                 owned,
                 draining,
                 hellos,
+                hello_failures,
                 logs,
                 _guard: guard,
                 start,
@@ -2801,7 +3138,7 @@ mod tests {
         let logs = r.logs.text();
         let line = logs
             .lines()
-            .find(|l| l.contains("never said hello"))
+            .find(|l| l.contains("terminating a GPU host whose agent never said hello"))
             .unwrap_or_else(|| panic!("{logs}"));
         assert!(line.contains("WARN"), "{line}");
         assert!(line.contains(&a), "{line}");
@@ -2898,10 +3235,11 @@ mod tests {
         assert_eq!(r.terminates(), vec!["terminate b i-b".to_string()]);
     }
 
-    /// A region that cannot be listed restarts its own hosts' clocks: their hellos may be
-    /// refused meanwhile, so the time it was unlisted does not count against them.
+    /// A region that cannot be listed keeps its hosts' clocks, and the extension its failures
+    /// give is capped at `HELLO_RETRY` past the deadline: a host due at 300 s whose region
+    /// cannot be listed from 100 s to 700 s is terminated by the first pass that lists it.
     #[tokio::test(start_paused = true)]
-    async fn agent_deadline_restarts_in_a_region_that_could_not_be_listed() {
+    async fn agent_deadline_terminates_once_a_long_failing_region_lists_again() {
         let fake = Arc::new(FakeHosts::default());
         fake.hosts
             .lock()
@@ -2917,11 +3255,317 @@ mod tests {
         r.until(700).await;
         assert!(r.terminates().is_empty(), "{:?}", r.fake.calls());
         r.fake.fail_lists.lock().unwrap().insert("a".into(), 0);
-        // Listed again within a 2 s poll of 700 s: the clock starts there.
-        r.until(990).await;
-        assert!(r.terminates().is_empty(), "{:?}", r.fake.calls());
-        r.until(1040).await;
+        // Passes every 2 s from 105 s: 699 s fails, 701 s lists, past the 350 s cap.
+        r.until(705).await;
         assert_eq!(r.terminates(), vec!["terminate a i-a".to_string()]);
+    }
+
+    /// One failed listing costs a host's deadline a redial and a check, not a restart: one
+    /// throttled DescribeInstances near the deadline moves it from 302 s to 337 s, not to
+    /// 589 s (#2419).
+    #[tokio::test(start_paused = true)]
+    async fn agent_deadline_counts_through_one_failed_listing() {
+        let r = DeadlineRun::awake();
+        r.until(10).await;
+        let a = r.first_host();
+        // Listed running at 2 s, then every 15 s: the pass at 287 s fails, the next lists.
+        r.until(280).await;
+        r.fake.fail_lists.lock().unwrap().insert("r".into(), 1);
+        r.until(330).await;
+        assert!(r.terminates().is_empty(), "{:?}", r.fake.calls());
+        r.until(345).await;
+        assert_eq!(r.terminates(), vec![format!("terminate r {a}")]);
+    }
+
+    /// A host's clock starts when its region's list returns, not when the pass began: a list
+    /// that took 20 s does not take 20 s off its agent's time.
+    #[tokio::test(start_paused = true)]
+    async fn agent_deadline_starts_when_the_list_returns() {
+        let fake = Arc::new(FakeHosts::default());
+        fake.hosts
+            .lock()
+            .unwrap()
+            .insert("r".into(), vec![host("i-a", "running", Market::Spot)]);
+        let held = fake.hold_lists.clone().lock_owned().await;
+        let r = DeadlineRun::start(fake, "awake");
+        r.until(20).await;
+        drop(held);
+        r.until(310).await;
+        assert!(r.terminates().is_empty(), "{:?}", r.fake.calls());
+        r.until(330).await;
+        assert_eq!(r.terminates(), vec!["terminate r i-a".to_string()]);
+    }
+
+    /// Before a host is terminated for its agent, its console is read and its last 40 lines
+    /// are logged at warn, each naming the instance.
+    #[tokio::test(start_paused = true)]
+    async fn agent_deadline_logs_the_console_before_terminating() {
+        let r = DeadlineRun::awake();
+        let text: String = (1..=50).map(|i| format!("line {i}\r\n")).collect();
+        *r.fake.console_text.lock().unwrap() = text;
+        r.until(10).await;
+        let a = r.first_host();
+        r.until(320).await;
+        let calls = r.fake.calls();
+        let read = calls.iter().position(|c| *c == format!("console r {a}"));
+        let term = calls.iter().position(|c| *c == format!("terminate r {a}"));
+        assert!(
+            matches!((read, term), (Some(x), Some(y)) if x < y),
+            "{calls:?}"
+        );
+        let logs = r.logs.text();
+        let lines: Vec<&str> = logs
+            .lines()
+            .filter(|l| {
+                l.contains("console of a GPU host whose agent never said hello")
+                    && l.contains("console=")
+            })
+            .collect();
+        assert_eq!(lines.len(), 40, "{logs}");
+        assert!(
+            lines.iter().all(|l| l.contains("WARN") && l.contains(&a)),
+            "{logs}"
+        );
+        assert!(lines[0].contains("console=\"line 11\""), "{}", lines[0]);
+        assert!(lines[39].contains("console=\"line 50\""), "{}", lines[39]);
+        assert!(!logs.contains("console=\"line 10\""), "{logs}");
+    }
+
+    /// A console read that fails is logged and the host is terminated regardless.
+    #[tokio::test(start_paused = true)]
+    async fn agent_deadline_terminates_when_the_console_read_fails() {
+        let r = DeadlineRun::awake();
+        *r.fake.fail_console.lock().unwrap() = Some("injected console refusal".into());
+        r.until(10).await;
+        let a = r.first_host();
+        r.until(320).await;
+        assert_eq!(r.terminates(), vec![format!("terminate r {a}")]);
+        let logs = r.logs.text();
+        let line = logs
+            .lines()
+            .find(|l| l.contains("injected console refusal"))
+            .unwrap_or_else(|| panic!("{logs}"));
+        assert!(line.contains("WARN") && line.contains(&a), "{line}");
+    }
+
+    /// A console read that never answers holds the terminate for one request timeout only.
+    #[tokio::test(start_paused = true)]
+    async fn agent_deadline_terminates_when_the_console_read_hangs() {
+        let r = DeadlineRun::awake();
+        *r.fake.console_delay.lock().unwrap() = Some(Duration::from_secs(3600));
+        r.until(10).await;
+        let a = r.first_host();
+        // Due at 302 s; the read gives up at 322 s.
+        r.until(315).await;
+        assert!(r.terminates().is_empty(), "{:?}", r.fake.calls());
+        r.until(330).await;
+        assert_eq!(r.terminates(), vec![format!("terminate r {a}")]);
+        let logs = r.logs.text();
+        assert!(logs.contains("got no answer"), "{logs}");
+    }
+
+    /// A console answer is base64; no `output` element is an empty console.
+    #[test]
+    fn a_console_answer_is_decoded() {
+        let xml = "<GetConsoleOutputResponse><instanceId>i-0</instanceId><timestamp>t</timestamp>\
+                   <output>Ym9vdA0KYWdlbnQ6IGNhbm5vdCByZWFjaCB0aGUgY29v\ncmRpbmF0b3IK/yBlbmQK</output>\
+                   </GetConsoleOutputResponse>";
+        let text = parse_console_output(xml).unwrap();
+        assert_eq!(
+            last_lines(&text, 2),
+            ["agent: cannot reach the coordinator", "\u{fffd} end"]
+        );
+        assert_eq!(last_lines(&text, 40).len(), 3);
+        assert_eq!(
+            parse_console_output("<GetConsoleOutputResponse/>").unwrap(),
+            ""
+        );
+        assert!(parse_console_output("<output>not*base64</output>").is_err());
+    }
+
+    /// A hello accepted while the console of its late host is read spares the host: hellos
+    /// are drained again just before the terminate request is sent.
+    #[tokio::test(start_paused = true)]
+    async fn agent_deadline_spares_a_host_heard_from_during_the_console_read() {
+        let r = DeadlineRun::awake();
+        *r.fake.console_delay.lock().unwrap() = Some(Duration::from_secs(10));
+        r.until(10).await;
+        let a = r.first_host();
+        // Due at 302 s; the console read runs until 312 s.
+        r.until(306).await;
+        assert!(r.fake.calls().contains(&format!("console r {a}")));
+        r.hellos.send(a.clone()).unwrap();
+        r.until(700).await;
+        assert!(r.terminates().is_empty(), "{:?}", r.fake.calls());
+        assert!(r.logs.text().contains("keeping it"), "{}", r.logs.text());
+    }
+
+    /// A region that keeps failing extends a late host's deadline by `HELLO_RETRY` at most:
+    /// one listing in three fails (a failure every 32 s or so), so an extension from every
+    /// failure would never let the deadline act. Each failure spares the host past the next
+    /// pass, so it goes at the cap: the deadline and one `HELLO_RETRY`, within one poll.
+    #[tokio::test(start_paused = true)]
+    async fn agent_deadline_extends_once_for_a_region_that_keeps_failing() {
+        let r = DeadlineRun::awake();
+        r.until(10).await;
+        let a = r.first_host();
+        r.fake.fail_every.lock().unwrap().insert("r".into(), (3, 0));
+        // Listed running at 2 s: due at 302 s, capped at 352 s, plus a 15 s poll.
+        r.until(350).await;
+        assert!(r.terminates().is_empty(), "{:?}", r.fake.calls());
+        r.until(367).await;
+        assert_eq!(r.terminates(), vec![format!("terminate r {a}")]);
+    }
+
+    /// The latest failure counts, not the first: listed at 2 s, failures at 257 s and 301 s
+    /// (the deadline less 45 s and less 1 s) spare the host until 351 s, not 307 s.
+    #[tokio::test(start_paused = true)]
+    async fn agent_deadline_counts_from_the_latest_failed_listing() {
+        let r = DeadlineRun::awake();
+        r.until(10).await;
+        let a = r.first_host();
+        r.until(257).await;
+        r.hello_failures.report("r".into(), Instant::now());
+        r.until(301).await;
+        r.hello_failures.report("r".into(), Instant::now());
+        r.until(350).await;
+        assert!(r.terminates().is_empty(), "{:?}", r.fake.calls());
+        r.until(366).await;
+        assert_eq!(r.terminates(), vec![format!("terminate r {a}")]);
+    }
+
+    /// Hellos are drained before each region's terminate request: a hello for region b's
+    /// host that arrives while region a's terminate is under way keeps b's host.
+    #[tokio::test(start_paused = true)]
+    async fn agent_deadline_spares_a_host_heard_from_during_another_regions_terminate() {
+        let fake = Arc::new(FakeHosts::default());
+        for (region, id) in [("a", "i-a"), ("b", "i-b")] {
+            fake.hosts
+                .lock()
+                .unwrap()
+                .insert(region.into(), vec![host(id, "running", Market::Spot)]);
+        }
+        let held = fake.hold_terminates.clone().lock_owned().await;
+        let r = DeadlineRun::start_with(fake, "awake", &["a", "b"], true);
+        // Both due at 300 s.
+        r.until(305).await;
+        assert_eq!(r.terminates(), vec!["terminate a i-a".to_string()]);
+        r.hellos.send("i-b".into()).unwrap();
+        drop(held);
+        r.until(700).await;
+        assert_eq!(r.terminates(), vec!["terminate a i-a".to_string()]);
+        assert!(r.logs.text().contains("keeping it"), "{}", r.logs.text());
+    }
+
+    /// A failed listing a hello check reports while a late host's console is read spares the
+    /// host in that pass: reported at 306 s, during a read from 302 s to 312 s, it moves the
+    /// host's due time to the 352 s cap.
+    #[tokio::test(start_paused = true)]
+    async fn agent_deadline_spares_a_host_for_a_failed_listing_during_the_console_read() {
+        let r = DeadlineRun::awake();
+        *r.fake.console_delay.lock().unwrap() = Some(Duration::from_secs(10));
+        r.until(10).await;
+        let a = r.first_host();
+        r.until(306).await;
+        assert!(r.fake.calls().contains(&format!("console r {a}")));
+        r.hello_failures.report("r".into(), Instant::now());
+        r.until(345).await;
+        assert!(r.terminates().is_empty(), "{:?}", r.fake.calls());
+        r.until(367).await;
+        assert_eq!(r.terminates(), vec![format!("terminate r {a}")]);
+        // Read again for the terminate it was kept from, not only before the deferral.
+        let reads = r
+            .fake
+            .calls()
+            .iter()
+            .filter(|c| **c == format!("console r {a}"))
+            .count();
+        assert_eq!(reads, 2, "{:?}", r.fake.calls());
+    }
+
+    /// A failed listing in an agent's hello check spares its region's late host as a failed
+    /// listing of the launcher's own: reported at 290 s, it moves the 302 s deadline to 340 s.
+    #[tokio::test(start_paused = true)]
+    async fn agent_deadline_spares_a_host_for_a_failed_listing_of_a_hello_check() {
+        let r = DeadlineRun::awake();
+        r.until(10).await;
+        let a = r.first_host();
+        r.until(290).await;
+        r.hello_failures.report("r".into(), Instant::now());
+        r.until(335).await;
+        assert!(r.terminates().is_empty(), "{:?}", r.fake.calls());
+        r.until(345).await;
+        assert_eq!(r.terminates(), vec![format!("terminate r {a}")]);
+    }
+
+    /// A burst of failed hello-check listings for one region does not hide another region's:
+    /// 64 reports for region a, then one for b, all before `run` drains them, spare b's host.
+    #[tokio::test(start_paused = true)]
+    async fn agent_deadline_keeps_every_regions_hello_check_failure_through_a_burst() {
+        let fake = Arc::new(FakeHosts::default());
+        for (region, id) in [("a", "i-a"), ("b", "i-b")] {
+            fake.hosts
+                .lock()
+                .unwrap()
+                .insert(region.into(), vec![host(id, "running", Market::Spot)]);
+        }
+        let r = DeadlineRun::start_with(fake, "awake", &["a", "b"], true);
+        r.until(290).await;
+        for _ in 0..64 {
+            r.hello_failures.report("a".into(), Instant::now());
+        }
+        r.hello_failures.report("b".into(), Instant::now());
+        r.until(335).await;
+        assert!(r.terminates().is_empty(), "{:?}", r.fake.calls());
+        // Past b's capped due time (340 s) both are terminated: the hosts are not spared for
+        // another reason.
+        r.until(345).await;
+        assert_eq!(
+            r.terminates(),
+            vec!["terminate a i-a".to_string(), "terminate b i-b".to_string()]
+        );
+    }
+
+    /// The consoles of every region's late hosts are read at the same time: with two regions
+    /// whose reads never answer, both terminates land one request timeout after the deadline.
+    #[tokio::test(start_paused = true)]
+    async fn agent_deadline_reads_every_regions_consoles_at_once() {
+        let fake = Arc::new(FakeHosts::default());
+        for (region, id) in [("a", "i-a"), ("b", "i-b")] {
+            fake.hosts
+                .lock()
+                .unwrap()
+                .insert(region.into(), vec![host(id, "running", Market::Spot)]);
+        }
+        *fake.console_delay.lock().unwrap() = Some(Duration::from_secs(3600));
+        let r = DeadlineRun::start_with(fake, "awake", &["a", "b"], true);
+        // Due at 300 s; the reads give up at 320 s.
+        r.until(315).await;
+        assert!(r.terminates().is_empty(), "{:?}", r.fake.calls());
+        r.until(330).await;
+        assert_eq!(
+            r.terminates(),
+            vec!["terminate a i-a".to_string(), "terminate b i-b".to_string()]
+        );
+    }
+
+    /// A console line is logged up to 1,000 characters, cut on a character boundary, with
+    /// its full length: a 64 KiB console with no newline logs one bounded line.
+    #[tokio::test(start_paused = true)]
+    async fn agent_deadline_cuts_a_long_console_line() {
+        let r = DeadlineRun::awake();
+        *r.fake.console_text.lock().unwrap() = "é".repeat(32 * 1024);
+        r.until(320).await;
+        let logs = r.logs.text();
+        let lines: Vec<&str> = logs.lines().filter(|l| l.contains("console=")).collect();
+        assert_eq!(lines.len(), 1, "{}", logs.len());
+        let line = lines[0];
+        assert_eq!(line.matches('é').count(), 1000, "{}", line.len());
+        assert!(
+            line.contains("truncated_from_chars=32768"),
+            "{}",
+            &line[..200]
+        );
     }
 
     /// A hello accepted while a pass is under way spares its host in that pass.
@@ -2990,5 +3634,10 @@ mod tests {
             .logs
             .text()
             .contains("whose agent never said hello failed"));
+        let reads = calls
+            .iter()
+            .filter(|c| **c == format!("console r {a}"))
+            .count();
+        assert_eq!(reads, 1, "the console is read once: {calls:?}");
     }
 }

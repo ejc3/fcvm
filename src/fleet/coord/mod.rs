@@ -1522,6 +1522,7 @@ pub fn host_groups(args: &FleetCoordArgs) -> Result<Vec<hosts::HostConfig>> {
             lost_launch_ttl: Duration::from_secs(120),
             // About five times the 58 s from boot to hello measured on good wakes.
             agent_deadline: Some(Duration::from_secs(300)),
+            hello_failures: Default::default(),
         });
     }
     if args.renders_templates.is_empty() {
@@ -1550,6 +1551,7 @@ pub fn host_groups(args: &FleetCoordArgs) -> Result<Vec<hosts::HostConfig>> {
             lost_launch_ttl: Duration::from_secs(120),
             // No boot-to-hello time is measured for pages mode's host.
             agent_deadline: None,
+            hello_failures: Default::default(),
         });
     }
     Ok(groups)
@@ -1830,6 +1832,7 @@ pub async fn run(args: FleetCoordArgs) -> Result<()> {
                     class: p.class,
                     driver: p.driver.clone(),
                     regions: p.regions.clone(),
+                    failures: Some(p.hello_failures.reporter()),
                 })
                 .collect(),
             fleet: args.fleet_name.clone(),

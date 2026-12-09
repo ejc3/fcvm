@@ -1402,11 +1402,13 @@ async fn an_agent_on_a_host_that_is_not_this_fleets_is_refused() {
                 class: fcvm::fleet::coord::hosts::HostClass::Gpu,
                 driver: fake.clone(),
                 regions: vec!["us-east-1".into()],
+                failures: None,
             },
             agents::FleetGroup {
                 class: fcvm::fleet::coord::hosts::HostClass::Renders,
                 driver: renders.clone(),
                 regions: vec!["us-east-2".into()],
+                failures: None,
             },
         ],
         fleet: "prod".into(),
@@ -1559,6 +1561,7 @@ async fn an_agent_registers_from_each_of_its_hosts_sources_on_its_own() {
                 class: fcvm::fleet::coord::hosts::HostClass::Gpu,
                 driver: fake.clone(),
                 regions: vec!["us-east-1".into()],
+                failures: None,
             }],
             fleet: "prod".into(),
         };
@@ -4388,6 +4391,7 @@ fn host_config(
         capacity_retry: Duration::from_millis(300),
         lost_launch_ttl: Duration::from_secs(60),
         agent_deadline: Some(Duration::from_secs(300)),
+        hello_failures: Default::default(),
     }
 }
 
@@ -7544,6 +7548,7 @@ async fn fake_ec2_api(api: FakeEc2Api) -> String {
                     "DescribeInstances" if api.gone.contains(&params["InstanceId.1"]) => (StatusCode::OK, format!("<DescribeInstancesResponse><reservationSet><item><instancesSet><item><instanceId>{}</instanceId><instanceState><code>48</code><name>terminated</name></instanceState></item></instancesSet></item></reservationSet></DescribeInstancesResponse>", params["InstanceId.1"])),
                     "DescribeInstances" => (StatusCode::OK, "<DescribeInstancesResponse><reservationSet><item><instancesSet><item><instanceId>i-0123456789abcdef0</instanceId><instanceState><code>16</code><name>running</name></instanceState><ipAddress>127.0.0.1</ipAddress><ipv6Address>2001:db8::5</ipv6Address></item></instancesSet></item></reservationSet></DescribeInstancesResponse>".into()),
                     "TerminateInstances" => (StatusCode::OK, "<TerminateInstancesResponse/>".into()),
+                    "GetConsoleOutput" => (StatusCode::OK, format!("<GetConsoleOutputResponse><instanceId>{}</instanceId><timestamp>2026-12-09T01:40:00.000Z</timestamp><output>WyAgICAwLjAwMDAwMF0gTGludXggdmVyc2lvbgpmYy1hZ2VudDogbm8gcm91dGUgdG8gdGhlIGNvb3JkaW5hdG9yCg==</output></GetConsoleOutputResponse>", params["InstanceId"])),
                     // An instant EC2 Fleet: spot is refused per pool where the region has no spot
                     // capacity (a 200 with an errorSet, as EC2 answers it); on demand launches.
                     "DescribeLaunchTemplateVersions" => {
@@ -7620,6 +7625,37 @@ async fn fake_ec2_api(api: FakeEc2Api) -> String {
     let base = format!("http://{}", l.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
     base
+}
+
+/// The host driver reads an instance's latest console with one GetConsoleOutput, signed like
+/// its other EC2 calls, and decodes its base64 output.
+#[tokio::test]
+async fn the_aws_host_driver_reads_the_latest_console() {
+    use fcvm::fleet::coord::hosts::{AwsHosts, HostDriver};
+    std::env::set_var("AWS_ACCESS_KEY_ID", "AKIDFORTESTS");
+    std::env::set_var("AWS_SECRET_ACCESS_KEY", "secret-for-tests");
+    let api = FakeEc2Api::default();
+    let base = fake_ec2_api(api.clone()).await;
+    let mut d = AwsHosts::new(
+        &["us-east-1:fcvm-fleet-host-x86_64".parse().unwrap()],
+        &["us-east-1:subnet-0000000000000000a".parse().unwrap()],
+        "prod".into(),
+    )
+    .unwrap();
+    d.endpoints.insert("us-east-1".into(), base);
+    let text = d.console("us-east-1", "i-0123456789abcdef0").await.unwrap();
+    assert_eq!(
+        text,
+        "[    0.000000] Linux version\nfc-agent: no route to the coordinator\n"
+    );
+    let calls = api.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    let (region, params) = &calls[0];
+    assert_eq!(region, "us-east-1");
+    assert_eq!(params["Action"], "GetConsoleOutput");
+    assert_eq!(params["InstanceId"], "i-0123456789abcdef0");
+    assert_eq!(params["Latest"], "true");
+    assert_eq!(params["Version"], "2016-11-15");
 }
 
 /// A spread launch reads the region's subnets' zones once (DescribeSubnets), names only the
