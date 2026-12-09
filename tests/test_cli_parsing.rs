@@ -385,3 +385,22 @@ fn paths_prints_the_directories_the_path_functions_resolve() {
         );
     }
 }
+
+/// The exec helpers join their command and run it through the guest's `sh -c`, so a command
+/// that is itself `sh -c SCRIPT` would give the inner shell only SCRIPT's first word: a
+/// `dd` with no operands that copies nothing and exits 0. The helpers refuse that form.
+#[test]
+fn the_exec_helpers_refuse_a_command_that_is_itself_a_shell_dash_c() {
+    for shell in ["sh", "/bin/sh", "bash", "/usr/bin/bash"] {
+        let refused = common::exec_script(&[shell, "-c", "dd if=/dev/zero of=f"]);
+        assert!(refused.is_err(), "{shell} -c was accepted: {refused:?}");
+    }
+    assert_eq!(
+        common::exec_script(&["dd if=/dev/zero of=f 2>&1 && echo done"]).unwrap(),
+        "dd if=/dev/zero of=f 2>&1 && echo done"
+    );
+    assert_eq!(
+        common::exec_script(&["ping", "-6", "-c", "1", "fd00::2"]).unwrap(),
+        "ping -6 -c 1 fd00::2"
+    );
+}

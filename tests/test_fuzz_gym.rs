@@ -1047,8 +1047,6 @@ async fn holds_keep_working(
             let state = common::exec_in_vm(
                 pid,
                 &[
-                    "sh",
-                    "-c",
                     "cat /proc/fs/nfsfs/servers /proc/fs/nfsfs/volumes 2>/dev/null; ss -tn 2>/dev/null; grep -h nfs /proc/self/mountinfo; \
                      for p in $(pgrep gymhold); do \
                        echo \"== $p $(cut -d' ' -f3 /proc/$p/stat)\"; cat /proc/$p/stack; done",

@@ -554,13 +554,13 @@ async fn test_balloon_inflate_on_a_hugepage_minor_clone_copies_no_huge_pages() -
 
         // 64 MiB the guest must still hold after the balloon has come and gone.
         let sum = |when: &'static str| async move {
-            common::exec_in_vm(clone_pid, &["sh", "-c", "sha256sum /dev/shm/kept | cut -d' ' -f1"])
+            common::exec_in_vm(clone_pid, &["sha256sum /dev/shm/kept | cut -d' ' -f1"])
                 .await
                 .with_context(|| format!("checksum {when}"))
         };
         common::exec_in_vm(
             clone_pid,
-            &["sh", "-c", "dd if=/dev/urandom of=/dev/shm/kept bs=1M count=64 2>/dev/null"],
+            &["dd if=/dev/urandom of=/dev/shm/kept bs=1M count=64 2>/dev/null"],
         )
         .await?;
         let kept = sum("before the inflate").await?;
@@ -591,8 +591,6 @@ async fn test_balloon_inflate_on_a_hugepage_minor_clone_copies_no_huge_pages() -
         let nonzero = common::exec_in_vm(
             clone_pid,
             &[
-                "sh",
-                "-c",
                 "dd if=/dev/zero of=/dev/shm/zeros bs=1M count=192 2>/dev/null && \
                  tr -d '\\000' < /dev/shm/zeros | wc -c",
             ],

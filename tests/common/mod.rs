@@ -1675,11 +1675,32 @@ pub async fn poll_serve_state_by_pid(pid: u32, timeout_secs: u64) -> anyhow::Res
 /// 120s is well under that ceiling but generous for any legitimately slow command.
 const EXEC_HELPER_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// The script the exec helpers hand to the guest's `sh -c`: `cmd` joined with spaces, so a
+/// caller writes a shell command line, as one element or as several.
+///
+/// A `cmd` that is itself a shell's `-c` is refused. Joined, its script stops being one
+/// word: `["sh", "-c", "dd if=/dev/zero of=f"]` runs `sh -c dd if=/dev/zero of=f`, whose
+/// inner shell runs `dd` with no operands (the other words become its `$0` and `$1`), and
+/// `dd` copies an empty stdin and exits 0. A test written that way checked nothing.
+pub fn exec_script(cmd: &[&str]) -> anyhow::Result<String> {
+    if let [shell, "-c", ..] = cmd {
+        anyhow::ensure!(
+            !matches!(
+                shell.rsplit('/').next(),
+                Some("sh" | "bash" | "ash" | "dash")
+            ),
+            "the exec helpers already run the command through sh -c: pass the script as the \
+             command, not {cmd:?}"
+        );
+    }
+    Ok(cmd.join(" "))
+}
+
 /// Run `fcvm exec` with a host-side timeout, returning stdout on success.
 /// `vm == true` execs at VM level (`--vm`); otherwise inside the container.
 async fn exec_with_timeout(pid: u32, cmd: &[&str], vm: bool) -> anyhow::Result<String> {
     let fcvm_path = find_fcvm_binary()?;
-    let script = cmd.join(" ");
+    let script = exec_script(cmd)?;
 
     let mut command = tokio::process::Command::new(&fcvm_path);
     command.arg("exec").arg("--pid").arg(pid.to_string());

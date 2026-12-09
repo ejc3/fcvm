@@ -247,16 +247,10 @@ async fn a_drive_writes_on_its_worker_thread(confine: bool) -> Result<()> {
         );
         let vmm = firecrackers[0];
         let before = thread_write_chars(vmm)?;
-        let out = common::exec_in_vm(
-            fcvm_pid,
-            &[
-                "/bin/sh",
-                "-c",
-                "/usr/bin/dd if=/dev/zero of=/var/tmp/fcvm-write-out bs=1M count=256 conv=fsync \
-                 2>&1 && /bin/rm /var/tmp/fcvm-write-out && echo write-out-done",
-            ],
-        )
-        .await?;
+        // One script: the helper runs it through the guest's sh -c.
+        let write_out = "/usr/bin/dd if=/dev/zero of=/var/tmp/fcvm-write-out bs=1M count=256 \
+                         conv=fsync 2>&1 && /bin/rm /var/tmp/fcvm-write-out && echo write-out-done";
+        let out = common::exec_in_vm(fcvm_pid, &[write_out]).await?;
         anyhow::ensure!(out.contains("write-out-done"), "the write-out: {out}");
         let after = thread_write_chars(vmm)?;
         println!("firecracker threads' written bytes before: {before:?}, after: {after:?}");
