@@ -200,6 +200,13 @@ class LadderExit(unittest.TestCase):
         self.assertEqual(calls, ["start", "play 2", "quiesce"])
 
 
+def kill_quietly(pid):
+    try:
+        os.kill(pid, 9)
+    except ProcessLookupError:
+        pass
+
+
 BOUND_POLLS = 1200  # 60 s hang guard at 50 ms
 
 
@@ -268,11 +275,8 @@ class FailedStart(unittest.TestCase):
                                env=env, capture_output=True, text=True, timeout=self.BOUND)
             pids = [int(n.split(".")[1]) for n in os.listdir(d) if n.startswith("pid.")]
 
-            def reap():
-                for pid in pids:
-                    if os.path.exists(f"/proc/{pid}"):
-                        os.kill(pid, 9)
-            self.addCleanup(reap)
+            for pid in pids:
+                self.addCleanup(kill_quietly, pid)
             self.assertNotEqual(p.returncode, 0)
             self.assertGreaterEqual(len(pids), 3)
             alive = []
@@ -300,9 +304,11 @@ class FailedStart(unittest.TestCase):
                 "class P:\n    pass\n"
                 "async def ok(a):\n"
                 "    asyncio.create_task(stubborn()); asyncio.create_task(broken_teardown())\n"
-                "    p = P(); p.proc = await asyncio.create_subprocess_exec('sh', '-c', 'echo $$ > ' + a.out + '.pid; exec sleep 300', start_new_session=True)\n"
+                "    p = P(); p.proc = await asyncio.create_subprocess_exec('sh', '-c', 'echo $$ > ' + a.out + '.pid; exec sleep 300', start_new_session=True, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)\n"
                 "    pb.STARTED.append(p)\n"
-                "    await asyncio.sleep(0.3)\n"
+                "    import os\n"
+                "    while not (os.path.exists(a.out + '.pid') and open(a.out + '.pid').read().strip()):\n"
+                "        await asyncio.sleep(0.01)\n"
                 "pb.require_ipv6_forwarding = lambda: None\n"
                 "pb.cmd_burst = ok\n"
                 "pb.main()\n")
@@ -311,10 +317,13 @@ class FailedStart(unittest.TestCase):
                 os.path.abspath(__file__)), env=dict(os.environ, POTATO_EXIT_GRACE="0.5"),
                 capture_output=True, text=True, timeout=self.BOUND)
             pid = int(open(os.path.join(d, "out.pid")).read())
-            self.addCleanup(lambda: os.path.exists(f"/proc/{pid}") and os.kill(pid, 9))
+            self.addCleanup(kill_quietly, pid)
             self.assertEqual((p.returncode, p.stderr), (0, ""))
             for _ in range(BOUND_POLLS):
-                if not os.path.exists(f"/proc/{pid}") or open(f"/proc/{pid}/stat").read().split(")")[-1].split()[0] == "Z":
+                try:
+                    if open(f"/proc/{pid}/stat").read().split(")")[-1].split()[0] == "Z":
+                        break
+                except FileNotFoundError:
                     break
                 time.sleep(0.05)
             else:
@@ -322,18 +331,25 @@ class FailedStart(unittest.TestCase):
 
     def test_a_successful_run_leaves_stderr_empty_and_a_failure_prints_its_traceback(self):
         code = ("import asyncio, sys; out = sys.argv[1]; sys.argv = ['x', 'burst', out]; import potatobench as pb\n"
+                "async def broken_teardown():\n"
+                "    try:\n        await asyncio.sleep(3600)\n"
+                "    finally:\n        raise RuntimeError('teardown failed')\n"
                 "async def ok(a):\n    asyncio.create_task(asyncio.Event().wait())\n"
+                "    if out.endswith('broken'):\n        asyncio.create_task(broken_teardown()); await asyncio.sleep(0)\n"
                 "async def bad(a):\n    raise KeyError('missing')\n"
                 "pb.require_ipv6_forwarding = lambda: None\n"
-                "pb.cmd_burst = ok if out.endswith('ok') else bad\n"
+                "pb.cmd_burst = bad if out.endswith('bad') else ok\n"
                 "pb.main()\n")
         here = os.path.dirname(os.path.abspath(__file__))
         with tempfile.TemporaryDirectory() as d:
             ok = subprocess.run([sys.executable, "-c", code, os.path.join(d, "ok")], cwd=here,
                                 capture_output=True, text=True, timeout=self.BOUND)
+            broken = subprocess.run([sys.executable, "-c", code, os.path.join(d, "broken")], cwd=here,
+                                    capture_output=True, text=True, timeout=self.BOUND)
             bad = subprocess.run([sys.executable, "-c", code, os.path.join(d, "bad")], cwd=here,
                                  capture_output=True, text=True, timeout=self.BOUND)
         self.assertEqual((ok.returncode, ok.stderr), (0, ""))
+        self.assertEqual((broken.returncode, broken.stderr), (0, ""), "a cancelled leftover's teardown error")
         self.assertEqual(bad.returncode, 1)
         self.assertIn("Traceback", bad.stderr)
         self.assertIn("KeyError", bad.stderr)
