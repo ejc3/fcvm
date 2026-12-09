@@ -86,7 +86,6 @@ tower-http = { version = "0.7", features = ["cors"] }
 percent-encoding = "2"
 tokio-util = "0.7"
 regex = "1.12.2"
-fs2 = "0.4.3"
 dirs = "7"
 glob = "0.3"
 tar = "0.4"

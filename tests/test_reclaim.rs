@@ -1312,7 +1312,7 @@ async fn wait_for_helpers(locks: &[PathBuf]) -> Result<()> {
             locks
                 .iter()
                 .all(|lock| match std::fs::File::open(lock) {
-                    Ok(file) => fs2::FileExt::try_lock_exclusive(&file).is_ok(),
+                    Ok(file) => file.try_lock().is_ok(),
                     Err(_) => true,
                 })
                 .then_some(())

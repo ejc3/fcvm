@@ -6118,14 +6118,13 @@ async fn lock_vm_snapshots(
     let lock_path = vm_dir.join("snapshot.lock");
     let lock_file = open_lock_file(&lock_path)
         .with_context(|| format!("creating snapshot lock: {}", lock_path.display()))?;
-    use fs2::FileExt;
     let mut noted_wait = false;
     // A holder that is about to let go (a restore publishing its clone holds this for a
     // few milliseconds) is not waited out in 100 ms steps: the wait starts short and
     // doubles up to that.
     let mut pause = std::time::Duration::from_millis(2);
     loop {
-        match lock_file.try_lock_exclusive() {
+        match lock_file.try_lock().map_err(std::io::Error::from) {
             Ok(()) => break,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if give_up_at.is_some_and(|at| std::time::Instant::now() >= at) {
@@ -6290,13 +6289,11 @@ async fn acquire_flock(lock_path: &Path, exclusive: bool) -> Result<std::fs::Fil
     let mut next_info_log = std::time::Duration::from_secs(5);
     let mut noted_wait = false;
     loop {
-        // Fully-qualified fs2 calls: std::fs::File now has inherent try_lock_*
-        // methods with a different error type, and inherent methods win over
-        // trait methods.
+        // As an io::Error, a held lock is ErrorKind::WouldBlock.
         let result = if exclusive {
-            fs2::FileExt::try_lock_exclusive(&lock_file)
+            lock_file.try_lock().map_err(std::io::Error::from)
         } else {
-            fs2::FileExt::try_lock_shared(&lock_file)
+            lock_file.try_lock_shared().map_err(std::io::Error::from)
         };
         match result {
             Ok(()) => break,

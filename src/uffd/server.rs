@@ -7309,13 +7309,15 @@ mod tests {
     async fn a_server_holds_its_memory_file_in_use_until_it_is_dropped() {
         let snapshot = RecordedSnapshot::new();
         let pass = File::open(&snapshot.image).unwrap();
-        fs2::FileExt::try_lock_exclusive(&pass)
+        pass.try_lock()
+            .map_err(std::io::Error::from)
             .expect("control: nothing holds the file before a server starts");
-        fs2::FileExt::unlock(&pass).unwrap();
+        pass.unlock().unwrap();
 
         let server = snapshot.serve(UffdBacking::Copy, Prefetch::Off).await;
         assert_eq!(
-            fs2::FileExt::try_lock_exclusive(&pass)
+            pass.try_lock()
+                .map_err(std::io::Error::from)
                 .err()
                 .map(|error| error.kind()),
             Some(std::io::ErrorKind::WouldBlock),
@@ -7323,7 +7325,8 @@ mod tests {
         );
 
         drop(server);
-        fs2::FileExt::try_lock_exclusive(&pass)
+        pass.try_lock()
+            .map_err(std::io::Error::from)
             .expect("a dropped server still holds its memory file in use");
     }
 
@@ -7338,7 +7341,8 @@ mod tests {
             .serve(UffdBacking::Minor { hugepages: false }, Prefetch::Off)
             .await;
         assert_eq!(
-            fs2::FileExt::try_lock_exclusive(&pass)
+            pass.try_lock()
+                .map_err(std::io::Error::from)
                 .err()
                 .map(|error| error.kind()),
             Some(std::io::ErrorKind::WouldBlock),
@@ -7346,7 +7350,8 @@ mod tests {
         );
 
         drop(server);
-        fs2::FileExt::try_lock_exclusive(&pass)
+        pass.try_lock()
+            .map_err(std::io::Error::from)
             .expect("a dropped server still holds its memory file in use");
     }
 

@@ -7805,7 +7805,7 @@ mod tests {
             &child_dir, "lock",
         ))
         .unwrap();
-        fs2::FileExt::try_lock_exclusive(&held).unwrap();
+        held.try_lock().unwrap();
 
         let (done, finished) = std::sync::mpsc::channel();
         let child = child_dir.clone();
@@ -7818,7 +7818,7 @@ mod tests {
             .expect("inherit_working_set did not finish within 30 s while the create held the generation lock");
         assert_eq!(inherited.unwrap(), (5, 5 * 4096));
 
-        fs2::FileExt::unlock(&held).unwrap();
+        held.unlock().unwrap();
         let (served, _) = open_snapshot_working_set(&child_dir).unwrap();
         assert_eq!(served.to_prefetch(), observed);
     }

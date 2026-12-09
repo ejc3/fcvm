@@ -1,5 +1,4 @@
 use anyhow::{bail, Context, Result};
-use fs2::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::signal::unix::{signal, SignalKind};
@@ -1441,11 +1440,9 @@ fn lock_image_cache_entries_for(
         }
         Err(error) => return Err(error).context("creating image cache lock file"),
     };
-    if fs2::FileExt::try_lock_exclusive(&lock_file).is_err() {
+    if lock_file.try_lock().is_err() {
         failpoint::note("lock.wait", lock_path.display());
-        lock_file
-            .lock_exclusive()
-            .context("acquiring image cache lock")?;
+        lock_file.lock().context("acquiring image cache lock")?;
     }
     Ok(lock_file)
 }
@@ -7909,11 +7906,13 @@ mod tests {
 
         let other = std::fs::File::open(&lock_path).unwrap();
         assert!(
-            fs2::FileExt::try_lock_exclusive(&other).is_err(),
+            other.try_lock().is_err(),
             "the lock that was returned is not the image's: another holder got it meanwhile"
         );
         drop(lock);
-        fs2::FileExt::try_lock_exclusive(&other).expect("the image's lock, once it was dropped");
+        other
+            .try_lock()
+            .expect("the image's lock, once it was dropped");
     }
 
     /// The lock file is opened in a directory a sudo run hands to its invoker, so a link at
