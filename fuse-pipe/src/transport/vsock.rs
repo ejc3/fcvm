@@ -103,8 +103,13 @@ mod linux {
     }
 
     /// A new AF_VSOCK stream socket whose connects wait [`CONNECT_PATIENCE`].
+    ///
+    /// Close-on-exec, as every socket here is: in the guest, fc-agent mounts a volume over
+    /// this transport and then starts processes (podman, conmon, the container) that outlive
+    /// it when it dies (`KillMode=process`, #2158), and one that inherited the connection
+    /// would hold the volume's connection open after its server is gone.
     fn connecting_socket() -> io::Result<RawFd> {
-        let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM, 0) };
+        let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -273,8 +278,9 @@ mod linux {
         ///
         /// * `port` - The port number to listen on
         pub fn bind(port: u32) -> io::Result<Self> {
-            // Create vsock socket
-            let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM, 0) };
+            // Create vsock socket, close-on-exec (`connecting_socket`).
+            let fd =
+                unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
             if fd < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -319,10 +325,11 @@ mod linux {
             let mut addr_len = std::mem::size_of::<libc::sockaddr_vm>() as u32;
 
             let client_fd = unsafe {
-                libc::accept(
+                libc::accept4(
                     self.fd,
                     &mut addr as *mut libc::sockaddr_vm as *mut libc::sockaddr,
                     &mut addr_len,
+                    libc::SOCK_CLOEXEC,
                 )
             };
 
