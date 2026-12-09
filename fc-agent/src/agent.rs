@@ -102,6 +102,14 @@ pub async fn run() -> Result<()> {
     // restore replaced them (#2139).
     let launched = container::LaunchRecord::load(std::path::Path::new(container::LAUNCH_RECORD));
     if launched.is_none() {
+        // A restored clone whose agent died before it launched the container: the boot
+        // cannot be repeated in it (`container::RESTORED_MARK`). The VM ends now rather than
+        // waiting for a boot plan nobody serves.
+        anyhow::ensure!(
+            !container::restored(std::path::Path::new(container::RESTORED_MARK)),
+            "the agent that died had not launched the container of this restored clone, and \
+             a restored clone cannot repeat the boot"
+        );
         network::configure_dns_from_cmdline();
         network::configure_ipv6_from_cmdline();
     }
@@ -690,6 +698,10 @@ pub async fn run() -> Result<()> {
     if provisioned {
         container::regenerate_identity();
     }
+
+    // Test-only hold before the launch, where a restored clone of a snapshot taken before
+    // the launch has no launch record yet (#2305).
+    failpoint::hit_async("launch.pre_container_start").await;
 
     // Nothing of the workload starts in the middle of a snapshot boundary.
     crate::snapshot_network::hold_the_container_start_through_a_boundary().await;
@@ -1687,12 +1699,24 @@ mod tests {
         let body = &source[..source.find("\n#[cfg(test)]\nmod tests {").unwrap()];
         let run = &body[body.find("pub async fn run() -> Result<()> {").unwrap()..];
         let run = &run[..run.find("\n}\n").unwrap()];
-        let squeezed = run.replace(char::is_whitespace, "");
+        let squeezed: String = run
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<String>()
+            .replace(char::is_whitespace, "");
+        // Without a launch record, a restored clone is refused before the boot command
+        // line's resolvers and address are applied (#2305).
+        let without_record = squeezed
+            .find("iflaunched.is_none(){anyhow::ensure!(!container::restored(")
+            .expect("no restored-clone refusal at the head of the no-record branch");
+        let applied = squeezed[without_record..]
+            .find(
+                ");network::configure_dns_from_cmdline();\
+                 network::configure_ipv6_from_cmdline();}",
+            )
+            .map(|at| without_record + at);
         assert!(
-            squeezed.contains(
-                "iflaunched.is_none(){network::configure_dns_from_cmdline();\
-                 network::configure_ipv6_from_cmdline();}"
-            ),
+            applied.is_some_and(|at| !squeezed[without_record..at].contains('}')),
             "the boot command line's resolvers and address are applied whatever the record"
         );
         let take = squeezed

@@ -730,10 +730,26 @@ mod tests {
 
     /// Every vsock socket the agent makes is close-on-exec. A process the agent starts
     /// outlives an agent that dies (`KillMode=process`, #2158), and one that inherited the
-    /// exec listener kept port 4998 bound, so the next agent could not serve exec.
+    /// exec listener kept port 4998 bound, so the next agent could not serve exec. The
+    /// sockets of the FUSE volumes, which fuse-pipe's vsock transport makes in the agent's
+    /// process, count too (#2305).
     #[test]
     fn every_vsock_socket_is_close_on_exec() {
+        // The call that starts at `at`, to its closing parenthesis.
+        fn call(code: &str, at: usize) -> &str {
+            let mut depth = 0;
+            for (i, c) in code[at..].char_indices() {
+                match c {
+                    '(' => depth += 1,
+                    ')' if depth == 1 => return &code[at..at + i + 1],
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+            }
+            panic!("an unterminated call at {at}");
+        }
         let mut made = 0;
+        let mut raw = 0;
         for (name, source) in [
             ("vsock.rs", include_str!("vsock.rs")),
             ("container.rs", include_str!("container.rs")),
@@ -742,6 +758,10 @@ mod tests {
             ("proxy.rs", include_str!("proxy.rs")),
             ("restore_nudge.rs", include_str!("restore_nudge.rs")),
             ("tty.rs", include_str!("tty.rs")),
+            (
+                "fuse-pipe/src/transport/vsock.rs",
+                include_str!("../../fuse-pipe/src/transport/vsock.rs"),
+            ),
         ] {
             let code = &source[..source.find("\n#[cfg(test)]").unwrap_or(source.len())];
             for (at, _) in code.match_indices("AddressFamily::Vsock,") {
@@ -752,12 +772,32 @@ mod tests {
                 );
                 made += 1;
             }
+            // Sockets made with libc directly: a vsock socket's call names SOCK_CLOEXEC,
+            // and every accept is an accept4 that does.
+            for (at, _) in code.match_indices("libc::socket(") {
+                let call = call(code, at);
+                if call.contains("AF_VSOCK") {
+                    assert!(
+                        call.contains("SOCK_CLOEXEC"),
+                        "{name} makes a vsock socket without SOCK_CLOEXEC: {call}"
+                    );
+                    raw += 1;
+                }
+            }
             assert!(
-                !code.contains("libc::AF_VSOCK, libc::SOCK_STREAM, 0"),
-                "{name}"
+                !code.contains("libc::accept("),
+                "{name} accepts a connection with accept(), which cannot make it close-on-exec"
             );
+            for (at, _) in code.match_indices("libc::accept4(") {
+                let call = call(code, at);
+                assert!(
+                    call.contains("SOCK_CLOEXEC"),
+                    "{name} accepts a connection without SOCK_CLOEXEC: {call}"
+                );
+            }
         }
         assert!(made >= 4, "the vsock sockets moved: {made} found");
+        assert!(raw >= 2, "fuse-pipe's vsock sockets moved: {raw} found");
     }
 
     /// A vsock socket made with a connect timeout reports that timeout back. Linux's

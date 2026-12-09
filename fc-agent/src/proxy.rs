@@ -296,7 +296,20 @@ pub async fn run_egress_proxy(gen_tx: watch::Sender<u64>) {
     // Use TcpSocket to set a large listen backlog (8192 instead of default 128).
     // With 8000+ concurrent connections, the default backlog causes accept queue
     // overflow and connection drops under load.
-    let listener_v4 = match bind_with_backlog("127.0.0.1", PROXY_LISTEN_PORT, false).await {
+    //
+    // The listeners outlive the agent: an agent before this one may have left them in
+    // systemd's descriptor store, and one this agent binds goes there (`crate::fdstore`),
+    // so a connection made while no agent runs waits for the next one instead of meeting
+    // a REDIRECT to a port nothing listens on (#2305).
+    let listener_v4 = match kept_listener(
+        &SystemdStore,
+        crate::fdstore::EGRESS_PROXY_V4,
+        "127.0.0.1",
+        PROXY_LISTEN_PORT,
+        false,
+    )
+    .await
+    {
         Ok(l) => {
             eprintln!(
                 "[fc-agent] egress proxy listening on 127.0.0.1:{} (backlog=8192)",
@@ -320,7 +333,15 @@ pub async fn run_egress_proxy(gen_tx: watch::Sender<u64>) {
         return;
     }
 
-    let listener_v6 = match bind_with_backlog("::1", PROXY_LISTEN_PORT, true).await {
+    let listener_v6 = match kept_listener(
+        &SystemdStore,
+        crate::fdstore::EGRESS_PROXY_V6,
+        "::1",
+        PROXY_LISTEN_PORT,
+        true,
+    )
+    .await
+    {
         Ok(l) => {
             eprintln!(
                 "[fc-agent] egress proxy listening on [::1]:{} (backlog=8192)",
@@ -710,6 +731,134 @@ async fn relay_connection(
 /// the default backlog of 128 causes accept queue overflow under load.
 const LISTEN_BACKLOG: u32 = 8192;
 
+/// Where the egress listeners are kept between agents: systemd's descriptor store, or a
+/// test's stand-in.
+trait ListenerStore {
+    fn take(&self, name: &str) -> Vec<std::os::fd::OwnedFd>;
+    /// Remove `name`, store `replacement` under it in its place when there is one, and
+    /// wait until the store has read both.
+    async fn forget(&self, name: &str, replacement: Option<&TcpListener>) -> anyhow::Result<()>;
+    fn keep(&self, name: &str, listener: &TcpListener) -> anyhow::Result<()>;
+}
+
+/// systemd's descriptor store (`crate::fdstore`).
+struct SystemdStore;
+
+impl ListenerStore for SystemdStore {
+    fn take(&self, name: &str) -> Vec<std::os::fd::OwnedFd> {
+        crate::fdstore::take(name)
+    }
+    async fn forget(&self, name: &str, replacement: Option<&TcpListener>) -> anyhow::Result<()> {
+        // It waits for systemd: off the runtime's workers, with a copy of the replacement
+        // the blocking thread owns.
+        let name = name.to_string();
+        let replacement = replacement
+            .map(|listener| {
+                use std::os::fd::AsFd;
+                listener.as_fd().try_clone_to_owned()
+            })
+            .transpose()?;
+        tokio::task::spawn_blocking(move || {
+            use std::os::fd::AsRawFd;
+            crate::fdstore::forget(&name, replacement.as_ref().map(|fd| fd.as_raw_fd()))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("the removal's thread: {e}"))?
+    }
+    fn keep(&self, name: &str, listener: &TcpListener) -> anyhow::Result<()> {
+        crate::fdstore::keep(name, listener)
+    }
+}
+
+/// The listener on `addr`:`port` the store kept under `name` for this agent, or a new one,
+/// which goes into the store. The first descriptor passed under `name` that is a socket
+/// listening on that address is the listener. When anything passed under `name` is not
+/// used, the name is removed from the store: systemd still holds its own copy of each, which
+/// would keep the port from the bind, take a slot of the store, and be passed to the next
+/// agent again beside the listener. An adopted listener is stored again in the same request,
+/// so the store never lacks it; with none adopted, the removal is read before the bind.
+async fn kept_listener(
+    store: &impl ListenerStore,
+    name: &str,
+    addr: &str,
+    port: u16,
+    ipv6: bool,
+) -> Result<TcpListener, std::io::Error> {
+    let passed = store.take(name);
+    let passed_count = passed.len();
+    let mut adopted = None;
+    for fd in passed {
+        if adopted.is_none() {
+            match adopt_listener(fd, addr, port) {
+                Ok(listener) => adopted = Some(listener),
+                Err(e) => eprintln!(
+                    "[fc-agent] WARNING: a stored {name} is not the egress listener ({e})"
+                ),
+            }
+        }
+        // A descriptor not adopted is closed here, before the removal below.
+    }
+    let unused = passed_count - usize::from(adopted.is_some());
+    if unused > 0 {
+        eprintln!("[fc-agent] removing {name} from systemd's store: {unused} not used");
+        if let Err(e) = store.forget(name, adopted.as_ref()).await {
+            eprintln!("[fc-agent] WARNING: removing {name} from systemd's store failed: {e:#}");
+            // The removal may have been sent without the listener after it: store the
+            // listener on its own. systemd ignores a descriptor it already holds.
+            if let Some(listener) = &adopted {
+                if let Err(e) = store.keep(name, listener) {
+                    eprintln!(
+                        "[fc-agent] WARNING: {name} may not be kept for the next agent: {e:#}"
+                    );
+                }
+            }
+        }
+    }
+    if let Some(listener) = adopted {
+        eprintln!("[fc-agent] egress proxy took {name} over from the agent before it");
+        return Ok(listener);
+    }
+    let listener = bind_with_backlog(addr, port, ipv6).await?;
+    if let Err(e) = store.keep(name, &listener) {
+        eprintln!(
+            "[fc-agent] WARNING: {name} is not kept for the next agent: {e:#}; connections \
+             made while no agent runs are refused"
+        );
+    }
+    Ok(listener)
+}
+
+/// `fd` as the listener on `addr`:`port`, if it is one.
+fn adopt_listener(fd: std::os::fd::OwnedFd, addr: &str, port: u16) -> std::io::Result<TcpListener> {
+    let listener = std::net::TcpListener::from(fd);
+    let local = listener.local_addr()?;
+    let expected: IpAddr = addr
+        .parse()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{e}")))?;
+    let mut accepting: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `listener` is open; `accepting` and `len` outlive the call.
+    let rc = unsafe {
+        libc::getsockopt(
+            listener.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_ACCEPTCONN,
+            (&mut accepting as *mut libc::c_int).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if local.ip() != expected || local.port() != port || accepting != 1 {
+        return Err(std::io::Error::other(format!(
+            "it is bound to {local}, listening={accepting}"
+        )));
+    }
+    listener.set_nonblocking(true)?;
+    TcpListener::from_std(listener)
+}
+
 /// Bind a TCP listener with a large backlog.
 /// Uses TcpSocket to control the listen() backlog parameter, which
 /// TcpListener::bind() hardcodes to 128.
@@ -988,6 +1137,156 @@ fn get_original_dst_v6(fd: std::os::fd::RawFd) -> anyhow::Result<(Ipv6Addr, u16)
 
 #[cfg(test)]
 mod tests {
+    /// A stand-in for systemd's store. It passes `passed` to the agent and holds its own copy
+    /// of each, as systemd does, which only its `forget` closes.
+    struct RecordingStore {
+        passed: std::sync::Mutex<Vec<std::os::fd::OwnedFd>>,
+        systemd_copies: std::sync::Mutex<Vec<std::os::fd::OwnedFd>>,
+        calls: std::sync::Mutex<Vec<String>>,
+        /// The removal reaches systemd and the request then fails before the replacement.
+        removal_then_failure: bool,
+    }
+
+    impl RecordingStore {
+        fn passing(passed: Vec<std::os::fd::OwnedFd>) -> Self {
+            let copies = passed.iter().map(|fd| fd.try_clone().unwrap()).collect();
+            Self {
+                passed: std::sync::Mutex::new(passed),
+                systemd_copies: std::sync::Mutex::new(copies),
+                calls: std::sync::Mutex::new(Vec::new()),
+                removal_then_failure: false,
+            }
+        }
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl super::ListenerStore for RecordingStore {
+        fn take(&self, name: &str) -> Vec<std::os::fd::OwnedFd> {
+            self.calls.lock().unwrap().push(format!("take {name}"));
+            std::mem::take(&mut *self.passed.lock().unwrap())
+        }
+        async fn forget(
+            &self,
+            name: &str,
+            replacement: Option<&tokio::net::TcpListener>,
+        ) -> anyhow::Result<()> {
+            let mut copies = self.systemd_copies.lock().unwrap();
+            copies.clear();
+            if self.removal_then_failure {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(format!("forget {name}, failed"));
+                anyhow::bail!("the replacement was not sent");
+            }
+            match replacement {
+                Some(listener) => {
+                    use std::os::fd::AsFd;
+                    copies.push(listener.as_fd().try_clone_to_owned().unwrap());
+                    self.calls
+                        .lock()
+                        .unwrap()
+                        .push(format!("forget {name}, storing the listener"));
+                }
+                None => self.calls.lock().unwrap().push(format!("forget {name}")),
+            }
+            Ok(())
+        }
+        fn keep(&self, name: &str, _: &tokio::net::TcpListener) -> anyhow::Result<()> {
+            self.calls.lock().unwrap().push(format!("keep {name}"));
+            Ok(())
+        }
+    }
+
+    /// A TCP socket bound to a port of 127.0.0.1 and not listening, without SO_REUSEADDR:
+    /// it holds the port against any other bind, and is not a listener the agent can adopt.
+    fn bound_not_listening() -> (std::os::fd::OwnedFd, u16) {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        // SAFETY: plain socket calls on a descriptor this function owns.
+        unsafe {
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            assert!(fd >= 0);
+            let fd = std::os::fd::OwnedFd::from_raw_fd(fd);
+            let mut addr: libc::sockaddr_in = std::mem::zeroed();
+            addr.sin_family = libc::AF_INET as libc::sa_family_t;
+            addr.sin_addr.s_addr = u32::from(std::net::Ipv4Addr::LOCALHOST).to_be();
+            let len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            let sa = (&addr as *const libc::sockaddr_in).cast();
+            assert_eq!(libc::bind(fd.as_raw_fd(), sa, len), 0);
+            let mut len = len;
+            let sa = (&mut addr as *mut libc::sockaddr_in).cast();
+            assert_eq!(libc::getsockname(fd.as_raw_fd(), sa, &mut len), 0);
+            (fd, u16::from_be(addr.sin_port))
+        }
+    }
+
+    /// A kept descriptor that is not the listener holds the proxy's port while systemd holds
+    /// its copy. The agent removes the name from the store before it binds, so the bind of
+    /// that port succeeds, and then keeps the new listener.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_kept_descriptor_that_is_not_the_listener_is_removed_before_the_bind() {
+        let (stale, port) = bound_not_listening();
+        let store = RecordingStore::passing(vec![stale]);
+        let listener = super::kept_listener(&store, "egress-proxy-v4", "127.0.0.1", port, false)
+            .await
+            .expect("the bind met systemd's copy of the stale descriptor");
+        assert_eq!(listener.local_addr().unwrap().port(), port);
+        assert_eq!(
+            store.calls(),
+            [
+                "take egress-proxy-v4",
+                "forget egress-proxy-v4",
+                "keep egress-proxy-v4"
+            ]
+        );
+    }
+
+    /// With a stale descriptor passed beside the listener under the same name, in either
+    /// order, the agent adopts the listener itself, so a connection queued while no agent ran
+    /// is accepted, and the name is stored again with the listener alone.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_listener_passed_beside_a_stale_descriptor_is_adopted() {
+        for listener_first in [true, false] {
+            let good = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = good.local_addr().unwrap().port();
+            let queued = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let stale: std::os::fd::OwnedFd =
+                std::net::TcpListener::bind("127.0.0.1:0").unwrap().into();
+            let passed = if listener_first {
+                vec![good.into(), stale]
+            } else {
+                vec![stale, good.into()]
+            };
+            let store = RecordingStore::passing(passed);
+            let listener =
+                super::kept_listener(&store, "egress-proxy-v4", "127.0.0.1", port, false)
+                    .await
+                    .unwrap();
+            // A listener bound anew never receives the queued connection, which reached
+            // the socket that was passed.
+            let (accepted, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(60), listener.accept())
+                    .await
+                    .expect("the queued connection was not on the adopted listener")
+                    .unwrap();
+            assert_eq!(
+                accepted.peer_addr().unwrap(),
+                queued.local_addr().unwrap(),
+                "listener_first={listener_first}"
+            );
+            assert_eq!(
+                store.calls(),
+                [
+                    "take egress-proxy-v4",
+                    "forget egress-proxy-v4, storing the listener"
+                ],
+                "listener_first={listener_first}"
+            );
+        }
+    }
+
     /// Both families return a connection to a guest-local address before the catch-all
     /// REDIRECT, so the guest's own listeners stay reachable at every address it holds.
     #[test]
@@ -1233,6 +1532,48 @@ mod tests {
             receivers.push(rx);
         }
         (state, receivers)
+    }
+
+    /// A request that removed the name and failed before storing the adopted listener is
+    /// followed by a keep of the listener alone, so the store does not end up empty.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_adopted_listener_is_kept_when_its_replacement_request_fails() {
+        let good = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = good.local_addr().unwrap().port();
+        let stale: std::os::fd::OwnedFd =
+            std::net::TcpListener::bind("127.0.0.1:0").unwrap().into();
+        let mut store = RecordingStore::passing(vec![good.into(), stale]);
+        store.removal_then_failure = true;
+        let listener = super::kept_listener(&store, "egress-proxy-v4", "127.0.0.1", port, false)
+            .await
+            .unwrap();
+        assert_eq!(listener.local_addr().unwrap().port(), port);
+        assert_eq!(
+            store.calls(),
+            [
+                "take egress-proxy-v4",
+                "forget egress-proxy-v4, failed",
+                "keep egress-proxy-v4"
+            ]
+        );
+    }
+
+    /// systemd's removal waits up to `fdstore`'s bound for systemd to read it, so it runs on
+    /// a blocking thread and never holds a runtime worker (a guest of one vCPU has one).
+    #[test]
+    fn the_store_removal_waits_off_the_runtime() {
+        let source = include_str!("proxy.rs");
+        let code = source.split("#[cfg(test)]").next().unwrap();
+        let store = &code[code
+            .find("impl ListenerStore for SystemdStore {")
+            .expect("no ListenerStore for SystemdStore")..];
+        let forget = &store[store.find("async fn forget(").expect("no forget")..];
+        let forget = &forget[..forget.find("\n    }\n").unwrap()];
+        assert!(
+            forget.contains("tokio::task::spawn_blocking(move || {")
+                && forget.contains("crate::fdstore::forget(&name,"),
+            "SystemdStore::forget waits for systemd on the runtime:\n{forget}"
+        );
     }
 
     /// A restore waits for the reconnect, so nothing between the end of a session and the
