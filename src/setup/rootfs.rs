@@ -1480,13 +1480,17 @@ pub fn embedded_profile_firecracker_commit(name: &str) -> Option<String> {
 
 fn embedded_commit_in(config: &str, name: &str, arch: &str) -> Option<String> {
     // Parsed as a loaded config is, so a default profile inherits the global Firecracker.
+    // A profile with no pin of its own runs the default profile's build.
     let mut plan: Plan = toml::from_str(config).ok()?;
     apply_default_firecracker_config(&mut plan);
-    plan.kernel_profiles
-        .get(name)?
-        .get(arch)?
-        .firecracker_commit
-        .clone()
+    let profile = plan.kernel_profiles.get(name)?.get(arch)?;
+    profile.firecracker_commit.clone().or_else(|| {
+        plan.kernel_profiles
+            .get("default")?
+            .get(arch)?
+            .firecracker_commit
+            .clone()
+    })
 }
 
 /// Resolve rootfs filesystem type from CLI override and kernel profile name.
@@ -3426,9 +3430,12 @@ mod tests {
                 let Some(profile) = by_arch.get(arch) else {
                     continue;
                 };
+                let default = plan.kernel_profiles["default"][arch]
+                    .firecracker_commit
+                    .clone();
                 assert_eq!(
                     embedded_commit_in(EMBEDDED_CONFIG, name, arch),
-                    profile.firecracker_commit,
+                    profile.firecracker_commit.clone().or(default),
                     "{name}.{arch}"
                 );
             }
@@ -3439,6 +3446,12 @@ mod tests {
             Some(global)
         );
         assert!(embedded_commit_in(EMBEDDED_CONFIG, "phone", "amd64").is_some());
+        // nested pins no Firecracker of its own and runs the default build.
+        assert_eq!(
+            embedded_commit_in(EMBEDDED_CONFIG, "nested", "arm64"),
+            embedded_commit_in(EMBEDDED_CONFIG, "default", "arm64")
+        );
+        assert!(embedded_commit_in(EMBEDDED_CONFIG, "nested", "arm64").is_some());
         assert_eq!(
             embedded_commit_in(EMBEDDED_CONFIG, "no-such-profile", "amd64"),
             None

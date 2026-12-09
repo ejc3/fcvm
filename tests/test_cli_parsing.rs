@@ -394,6 +394,18 @@ fn the_exec_helpers_refuse_a_command_that_is_itself_a_shell_dash_c() {
     for shell in ["sh", "/bin/sh", "bash", "/usr/bin/bash"] {
         let refused = common::exec_script(&[shell, "-c", "dd if=/dev/zero of=f"]);
         assert!(refused.is_err(), "{shell} -c was accepted: {refused:?}");
+        let one = format!("{shell} -c dd if=/dev/zero of=f");
+        let refused = common::exec_script(&[one.as_str()]);
+        assert!(refused.is_err(), "{one} was accepted: {refused:?}");
+        let quoted = format!("{shell} -c 'dd if=/dev/zero of=f'");
+        assert_eq!(common::exec_script(&[quoted.as_str()]).unwrap(), quoted);
+        let redirected = format!("{shell} -c 'sleep 600' >/dev/null 2>&1 &");
+        assert_eq!(
+            common::exec_script(&[redirected.as_str()]).unwrap(),
+            redirected
+        );
+        let status = format!("{shell} -c 'true' 2>&1; echo status=$?");
+        assert_eq!(common::exec_script(&[status.as_str()]).unwrap(), status);
     }
     assert_eq!(
         common::exec_script(&["dd if=/dev/zero of=f 2>&1 && echo done"]).unwrap(),

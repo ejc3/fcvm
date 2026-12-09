@@ -1678,22 +1678,35 @@ const EXEC_HELPER_TIMEOUT: Duration = Duration::from_secs(120);
 /// The script the exec helpers hand to the guest's `sh -c`: `cmd` joined with spaces, so a
 /// caller writes a shell command line, as one element or as several.
 ///
-/// A `cmd` that is itself a shell's `-c` is refused. Joined, its script stops being one
-/// word: `["sh", "-c", "dd if=/dev/zero of=f"]` runs `sh -c dd if=/dev/zero of=f`, whose
-/// inner shell runs `dd` with no operands (the other words become its `$0` and `$1`), and
-/// `dd` copies an empty stdin and exits 0. A test written that way checked nothing.
+/// A script that is itself a shell's `-c` whose own script the outer shell splits into
+/// more than one word is refused, whether it arrives as one element or several: joined,
+/// `["sh", "-c", "dd if=/dev/zero of=f"]` and `["sh -c dd if=/dev/zero of=f"]` both run
+/// `sh -c dd if=/dev/zero of=f`, whose inner shell runs `dd` with no operands (the other
+/// words become its `$0` and `$1`), and `dd` copies an empty stdin and exits 0. A test
+/// written that way checked nothing. An inner script quoted as one word is accepted.
 pub fn exec_script(cmd: &[&str]) -> anyhow::Result<String> {
-    if let [shell, "-c", ..] = cmd {
-        anyhow::ensure!(
-            !matches!(
+    let script = cmd.join(" ");
+    if let Ok(words) = shell_words::split(&script) {
+        if let [shell, dash_c, inner, next, ..] = words.as_slice() {
+            let is_shell = matches!(
                 shell.rsplit('/').next(),
                 Some("sh" | "bash" | "ash" | "dash")
-            ),
-            "the exec helpers already run the command through sh -c: pass the script as the \
-             command, not {cmd:?}"
-        );
+            );
+            // A redirection or a control operator after the inner script belongs to the
+            // outer shell; anything else is a word the inner shell takes as $0.
+            let operator = next.starts_with(['>', '<', '&', '|', ';'])
+                || next
+                    .trim_start_matches(|c: char| c.is_ascii_digit())
+                    .starts_with(['>', '<']);
+            anyhow::ensure!(
+                !(is_shell && dash_c == "-c" && !operator),
+                "the exec helpers already run the command through sh -c: pass the script as \
+                 the command, or quote the inner script as one word, not {cmd:?} (the inner \
+                 shell would run {inner:?} alone)"
+            );
+        }
     }
-    Ok(cmd.join(" "))
+    Ok(script)
 }
 
 /// Run `fcvm exec` with a host-side timeout, returning stdout on success.

@@ -1949,10 +1949,20 @@ pub(crate) fn firecracker_takes_numa_window(bin: &Path) -> bool {
 /// own when its version says it takes a queue count, and on the VMM thread when it does not
 /// or its version cannot be read.
 pub(crate) fn firecracker_drive_queue(bin: &Path) -> crate::firecracker::api::DriveQueue {
-    let takes = crate::version_cache::version_output(bin)
-        .ok()
-        .and_then(|out| parse_firecracker_version(&out).ok())
-        .is_some_and(|version| version.block_queues);
+    let version = crate::version_cache::version_output(bin)
+        .map_err(|e| format!("{e:#}"))
+        .and_then(|out| parse_firecracker_version(&out).map_err(|e| format!("{e:#}")));
+    let takes = match version {
+        Ok(version) => version.block_queues,
+        Err(e) => {
+            warn!(
+                firecracker = %bin.display(),
+                error = %e,
+                "could not read the Firecracker version; serving every drive on the VMM thread"
+            );
+            false
+        }
+    };
     if takes {
         crate::firecracker::api::DriveQueue::Worker
     } else {
