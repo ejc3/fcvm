@@ -460,8 +460,20 @@ async fn refused_start(mut command: tokio::process::Command, name: &str) -> Resu
     }
 }
 
+/// A filter file with an empty program for every thread category of `real` (the compiled
+/// filter `fcvm setup` recorded): Firecracker loads it and installs nothing. Every category
+/// is there because Firecracker refuses to start a thread whose category the file lacks: a
+/// file without `blk_worker` fails the boot at the first drive's worker thread ("Missing
+/// block worker seccomp filter"), before the case these tests are about.
+fn empty_programs_for_every_category(real: &[u8]) -> Result<Vec<u8>> {
+    let real: std::collections::HashMap<String, Vec<u64>> = bitcode::deserialize(real)?;
+    let empty: std::collections::HashMap<String, Vec<u64>> =
+        real.into_keys().map(|class| (class, Vec::new())).collect();
+    Ok(bitcode::serialize(&empty)?)
+}
+
 /// A copy of the default Firecracker in `dir`, with a recorded enforce-mode filter of
-/// three empty programs beside it: Firecracker loads the file and installs nothing.
+/// empty programs beside it: Firecracker loads the file and installs nothing.
 async fn firecracker_copy_with_an_empty_filter(
     dir: &std::path::Path,
 ) -> Result<std::path::PathBuf> {
@@ -470,12 +482,12 @@ async fn firecracker_copy_with_an_empty_filter(
     // can write is refused.
     std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
     let firecracker = dir.join("firecracker-copy");
-    std::fs::copy(default_firecracker().await?, &firecracker)?;
-    let empty: std::collections::HashMap<String, Vec<u64>> = ["vmm", "api", "vcpu"]
-        .into_iter()
-        .map(|class| (class.to_string(), Vec::new()))
-        .collect();
-    let bytes = bitcode::serialize(&empty)?;
+    let store = default_firecracker().await?;
+    std::fs::copy(&store, &firecracker)?;
+    let bytes = empty_programs_for_every_category(&fcvm::confine::verified_filter_bytes(
+        &store,
+        SeccompMode::Enforce,
+    )?)?;
     let filter = filter_path(&firecracker, SeccompMode::Enforce);
     fcvm::confine::write_store_file(&filter, &bytes)?;
     fcvm::confine::write_store_file(
@@ -578,7 +590,7 @@ async fn test_confine_cold_boot_kills_a_vmm_whose_filter_installs_nothing() -> R
 /// directory of its own and `--firecracker-bin`:
 /// - no filter beside it: refused before anything is created;
 /// - the real filter without its recorded digest: refused the same way;
-/// - a filter of three empty programs with a matching digest, which Firecracker accepts
+/// - a filter of empty programs with a matching digest, which Firecracker accepts
 ///   and installs nothing for: the VMM is killed before the guest resumes, and the start
 ///   fails naming its unfiltered threads;
 /// - the real filter with its digest: the clone starts and is confined (the control).
@@ -667,12 +679,8 @@ async fn test_confine_refuses_a_filter_that_does_not_confine() -> Result<()> {
             "unrecorded filter: {stderr}"
         );
 
-        // Three empty programs, recorded: Firecracker loads the file and installs nothing.
-        let empty: std::collections::HashMap<String, Vec<u64>> = ["vmm", "api", "vcpu"]
-            .into_iter()
-            .map(|class| (class.to_string(), Vec::new()))
-            .collect();
-        install(&bitcode::serialize(&empty)?, true)?;
+        // Empty programs, recorded: Firecracker loads the file and installs nothing.
+        install(&empty_programs_for_every_category(&real)?, true)?;
         let name = format!("{clone_name}-empty");
         let stderr = refused_clone(&snapshot, &name, &firecracker).await?;
         anyhow::ensure!(
