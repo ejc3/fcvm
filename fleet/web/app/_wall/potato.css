@@ -83,7 +83,7 @@
 .potato-tile[data-holder], .potato-swatch[data-holder] { box-shadow: 0 0 0 3px var(--p-holder), inset 0 0 0 1px var(--p-tile-edge); }
 .potato-tile .wake-bar, .potato-swatch .wake-bar { position: absolute; left: 10%; right: 10%; bottom: 10%; height: 6px; border-radius: 3px; background: rgba(0, 0, 0, 0.45); overflow: hidden; }
 .potato-tile .wake-bar > span, .potato-swatch .wake-bar > span { display: block; height: 100%; background: #ffffff; }
-.potato-line { position: absolute; transform: translateX(-50%); font: 500 14px var(--sans); color: var(--muted); white-space: nowrap; pointer-events: none; }
+.potato-line { position: absolute; font: 500 14px var(--sans); color: var(--muted); line-height: 20px; pointer-events: none; }
 .potato-line[data-phase="waking"] { color: var(--text); font-family: var(--mono); }
 .potato-line[data-phase="failed"] { color: var(--refused); }
 .potato-tile:focus-visible { outline: 3px solid var(--fcvm); outline-offset: 3px; }
@@ -159,7 +159,7 @@
 .potato-arc { position: absolute; left: 0; top: 0; pointer-events: none; color: var(--text); }
 .potato-arc path { fill: none; stroke: currentColor; stroke-width: 2; }
 .potato-arc-label { position: absolute; transform: translate(-50%, -50%); width: 64px; text-align: center; line-height: 1.2; font: 600 14px/1.2 var(--sans); white-space: pre-line; pointer-events: none; }
-.potato-line.late { font: 600 14px var(--mono); color: var(--refused); }
+.potato-line.late { font: 600 14px/20px var(--mono); color: var(--refused); }
 .potato-tile[data-late] { box-shadow: 0 0 0 3px var(--refused), inset 0 0 0 1px var(--p-tile-edge); }
 .potato-track.flash { animation: track-flash 1.2s ease-out 1; }
 @keyframes track-flash { 0% { border-color: var(--fcvm); border-width: 5px; } 100% { border-color: var(--p-ring); border-width: 2px; } }

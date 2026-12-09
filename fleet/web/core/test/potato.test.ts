@@ -4,6 +4,7 @@ import {
   arcMs,
   arcPoint,
   ballAnchor,
+  ballSize,
   ballOf,
   causeOf,
   chartOf,
@@ -29,9 +30,13 @@ import {
   potatoView,
   ringGeometry,
   type PotatoInput,
+  type RingTile,
+  placeLabels,
+  wrappedLines,
   placeReadout,
   tileReadout,
 } from "../potato.ts";
+import type { Box } from "../layout.ts";
 import { parseServerMsg, ProtocolError, type Potato, type PotatoDrop, type PotatoRound } from "../protocol.ts";
 import { initialState, reduce, type ClientState } from "../store.ts";
 import { EPOCH, fleet, snapshotText } from "./fixtures.ts";
@@ -774,4 +779,68 @@ describe("the readout card stays inside the stage", () => {
       }
     });
   }
+});
+
+describe("the text under a tile stays inside the stage and off the other tiles", () => {
+  const LATE = "waited 284 ms for a CPU";
+  const apart = (a: Box, b: Box) => a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y;
+  for (const [name, w, h] of [["320 px", 288, 288], ["360 px", 328, 328], ["a desktop", 880, 710]] as const) {
+    for (const n of [16, 32, 64, 96]) {
+      it(`on ${name}, in a ring of ${n}, the late text of any tile is placed whole, clear of the tiles, the other text, the ball and the slots`, () => {
+        const area = { x: 0, y: 0, w, h };
+        const g = ringGeometry(area, n);
+        // the dropped ball lies a quarter of the way in on the line to the late tile; the slots stand in the centre when they fit
+        const slots = slotsLayout(g, 8);
+        const make = (late: number) =>
+          g.places.map(
+            (c, i) =>
+              ({ player: i, box: { x: c.x - g.tile / 2, y: c.y - g.tile / 2, w: g.tile, h: g.tile }, late: i === late ? LATE : null, line: g.tile >= LINE_MIN_TILE ? "going to sleep" : null, label: null }) as unknown as RingTile,
+          );
+        for (let i = 0; i < n; i++) {
+          const tiles = make(i);
+          const c = ballAnchor(g, i);
+          const size = ballSize(g);
+          const ball = { x: g.centre.x + (c.x - g.centre.x) * 0.25 - size / 2, y: g.centre.y + (c.y - g.centre.y) * 0.25 - size / 2, w: size, h: size };
+          const fixed = slots.form === "below" ? [ball] : [ball, { x: g.centre.x - slots.w / 2, y: g.centre.y - slots.h / 2, w: slots.w, h: slots.h }];
+          placeLabels(tiles, g.centre, area, fixed);
+          const boxes = tiles.filter((t) => t.label !== null).map((t) => ({ player: t.player, ...{ x: t.label!.left, y: t.label!.top, w: t.label!.width, h: t.label!.height } }));
+          const mine = boxes.find((b) => b.player === i);
+          expect(mine, `tile ${i} has a place`).toBeDefined();
+          for (const b of boxes) {
+            // the text wraps in the box's width at the mono advance (8.6 px) into no more lines than the box is tall
+            const text = tiles.find((t) => t.player === b.player)!;
+            expect(wrappedLines((text.late ?? text.line)!, b.w) * 20, `text of ${b.player} wraps into its box (late tile ${i})`).toBeLessThanOrEqual(b.h);
+            expect(b.x, `text of ${b.player} left`).toBeGreaterThanOrEqual(0);
+            expect(b.x + b.w, `text of ${b.player} right`).toBeLessThanOrEqual(w);
+            expect(b.y, `text of ${b.player} top`).toBeGreaterThanOrEqual(0);
+            expect(b.y + b.h, `text of ${b.player} bottom`).toBeLessThanOrEqual(h);
+            for (const o of tiles) if (o.player !== b.player) expect(apart(b, o.box), `text of ${b.player} clear of tile ${o.player} (late tile ${i})`).toBe(true);
+            for (const o of boxes) if (o.player < b.player) expect(apart(b, o), `text of ${b.player} clear of the text of ${o.player} (late tile ${i})`).toBe(true);
+            expect(apart(b, ball), `text of ${b.player} clear of the ball (late tile ${i})`).toBe(true);
+            if (slots.form !== "below") expect(apart(b, fixed[1]!), `text of ${b.player} clear of the slots (late tile ${i})`).toBe(true);
+          }
+        }
+      });
+    }
+  }
+  it("a text that fits its width exactly is one line, whatever its words", () => {
+    // 40 characters: 40 * 8.6 is a whole number of px, and the running sum of its words' widths can come out a hair over it
+    const text = "aaaaaaaaaa bbbbbbbbbbbb cccccccc ddddd e";
+    expect(text.length).toBe(40);
+    expect(wrappedLines(text, Math.ceil(text.length * 8.6))).toBe(1);
+    expect(wrappedLines(text, 343), "one px short of fitting is two lines").toBe(2);
+  });
+  it("wraps at spaces, counted by hand at 8.6 px a character", () => {
+    // 100 px is 11 characters: "waited 284" (10), then "ms for a" (8; with " CPU" it would be 12), then "CPU"
+    expect(wrappedLines("waited 284 ms for a CPU", 100)).toBe(3);
+    expect(wrappedLines("waited 284 ms for a CPU", 150)).toBe(2);
+    expect(wrappedLines("waited 284 ms for a CPU", 198)).toBe(1);
+  });
+  it("a tile with no text has no place", () => {
+    const area = { x: 0, y: 0, w: 328, h: 328 };
+    const g = ringGeometry(area, 8);
+    const tiles = g.places.map((c, i) => ({ player: i, box: { x: c.x - 10, y: c.y - 10, w: 20, h: 20 }, late: null, line: null, label: null }) as unknown as RingTile);
+    placeLabels(tiles, g.centre, area);
+    expect(tiles.every((t) => t.label === null)).toBe(true);
+  });
 });
