@@ -488,6 +488,11 @@ fn seccomp_env(var: Result<String, std::env::VarError>) -> anyhow::Result<Seccom
     }
 }
 
+/// The [`SeccompMode`] a start from this process's environment runs under.
+pub fn seccomp_mode_from_env() -> anyhow::Result<SeccompMode> {
+    seccomp_env(std::env::var(SECCOMP_ENV))
+}
+
 /// Whether a start needs the rest of the host read (the Landlock probe among it): only one
 /// that asks for confinement or runs on a host that requires it. An unconfined start on an
 /// `off` host makes no Landlock syscall at all.
@@ -517,7 +522,7 @@ impl Host {
             strace_fc: std::env::var_os("FCVM_STRACE_FC").is_some(),
             no_seccomp: std::env::var_os("FCVM_NO_SECCOMP").is_some(),
             firecracker_args: std::env::var("FCVM_FIRECRACKER_ARGS").ok(),
-            seccomp: seccomp_env(std::env::var(SECCOMP_ENV))?,
+            seccomp: seccomp_mode_from_env()?,
         })
     }
 }

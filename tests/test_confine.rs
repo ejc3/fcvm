@@ -140,9 +140,15 @@ async fn test_confine_rootless_vm() -> Result<()> {
             .iter()
             .find(|vm| vm["pid"] == serde_json::json!(fcvm_pid))
             .with_context(|| format!("no VM with pid {fcvm_pid} in fcvm ls --json"))?;
+        // The audit lane runs in log mode, whose seccomp layer is named seccomp-log.
+        let mode = fcvm::confine::seccomp_mode_from_env()?;
+        let seccomp_layer = match mode {
+            fcvm::confine::SeccompMode::Enforce => "seccomp",
+            fcvm::confine::SeccompMode::Log => "seccomp-log",
+        };
         anyhow::ensure!(
-            vm["confinement"]["layers"] == serde_json::json!(["process", "seccomp"])
-                && vm["confinement"]["seccomp"] == serde_json::json!("enforce"),
+            vm["confinement"]["layers"] == serde_json::json!(["process", seccomp_layer])
+                && vm["confinement"]["seccomp"] == serde_json::json!(mode),
             "fcvm ls --json confinement: {vm}"
         );
 
@@ -472,23 +478,23 @@ fn empty_programs_for_every_category(real: &[u8]) -> Result<Vec<u8>> {
     Ok(bitcode::serialize(&empty)?)
 }
 
-/// A copy of the default Firecracker in `dir`, with a recorded enforce-mode filter of
-/// empty programs beside it: Firecracker loads the file and installs nothing.
+/// A copy of the default Firecracker in `dir`, with a recorded filter of empty programs
+/// beside it, under the name of the seccomp mode this run selects (the audit lane runs in
+/// log mode): Firecracker loads the file and installs nothing.
 async fn firecracker_copy_with_an_empty_filter(
     dir: &std::path::Path,
 ) -> Result<std::path::PathBuf> {
-    use fcvm::confine::{filter_bytes_digest, filter_digest_path, filter_path, SeccompMode};
+    use fcvm::confine::{filter_bytes_digest, filter_digest_path, filter_path};
     // Writable by its owner only, whatever the umask: a filter in a directory its group
     // can write is refused.
     std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
     let firecracker = dir.join("firecracker-copy");
     let store = default_firecracker().await?;
     std::fs::copy(&store, &firecracker)?;
-    let bytes = empty_programs_for_every_category(&fcvm::confine::verified_filter_bytes(
-        &store,
-        SeccompMode::Enforce,
-    )?)?;
-    let filter = filter_path(&firecracker, SeccompMode::Enforce);
+    let mode = fcvm::confine::seccomp_mode_from_env()?;
+    let bytes =
+        empty_programs_for_every_category(&fcvm::confine::verified_filter_bytes(&store, mode)?)?;
+    let filter = filter_path(&firecracker, mode);
     fcvm::confine::write_store_file(&filter, &bytes)?;
     fcvm::confine::write_store_file(
         &filter_digest_path(&filter),
@@ -601,9 +607,11 @@ async fn test_confine_refuses_a_filter_that_does_not_confine() -> Result<()> {
         // No filter is handed over on a host that cannot confine: the start is refused.
         return assert_a_confined_start_is_refused(&base_name, &expected).await;
     }
-    use fcvm::confine::{filter_bytes_digest, filter_digest_path, filter_path, SeccompMode};
+    use fcvm::confine::{filter_bytes_digest, filter_digest_path, filter_path};
     let store = default_firecracker().await?;
-    let real = fcvm::confine::verified_filter_bytes(&store, SeccompMode::Enforce)
+    // The filter of the seccomp mode this run selects: the audit lane runs in log mode.
+    let mode = fcvm::confine::seccomp_mode_from_env()?;
+    let real = fcvm::confine::verified_filter_bytes(&store, mode)
         .context("the default Firecracker's confined filter")?;
     let dir = tempfile::tempdir()?;
     // Writable by its owner only, whatever the umask: a filter in a directory its group
@@ -614,7 +622,7 @@ async fn test_confine_refuses_a_filter_that_does_not_confine() -> Result<()> {
     )?;
     let firecracker = dir.path().join("firecracker-copy");
     std::fs::copy(&store, &firecracker)?;
-    let filter = filter_path(&firecracker, SeccompMode::Enforce);
+    let filter = filter_path(&firecracker, mode);
     let install = |bytes: &[u8], record: bool| -> Result<()> {
         fcvm::confine::write_store_file(&filter, bytes)?;
         let digest = filter_digest_path(&filter);
