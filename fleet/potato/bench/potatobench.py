@@ -970,7 +970,10 @@ def main():
     for t in leftovers:
         t.cancel()
     if leftovers:
-        _, stuck = loop.run_until_complete(asyncio.wait(leftovers, timeout=EXIT_GRACE))
+        done, stuck = loop.run_until_complete(asyncio.wait(leftovers, timeout=EXIT_GRACE))
+        for t in done:
+            if not t.cancelled():
+                t.exception()  # retrieved: a teardown error of a cancelled task is not news on a good run
         if stuck:
             kill_players()
             os._exit(0)
