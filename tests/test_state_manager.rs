@@ -454,13 +454,22 @@ async fn list_vms_finds_a_vm_whose_state_file_is_replaced_during_the_scan() {
     let state_file = manager.state_file("vm-target");
     let temp_file = state_file.with_extension("json.tmp");
     let replaced = std::fs::read_to_string(&state_file).unwrap();
+    let renamed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let renamed_in_scan = renamed.clone();
     let vms = manager
-        .list_vms_after_open(move || {
-            std::fs::write(&temp_file, &replaced).unwrap();
-            std::fs::rename(&temp_file, &state_file).unwrap();
+        .list_vms_after_open(move |bucket| {
+            if bucket == state_file.parent().unwrap() {
+                std::fs::write(&temp_file, &replaced).unwrap();
+                std::fs::rename(&temp_file, &state_file).unwrap();
+                renamed_in_scan.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
         })
         .await
         .unwrap();
+    assert!(
+        renamed.load(std::sync::atomic::Ordering::SeqCst),
+        "the scan never opened the target's bucket"
+    );
 
     assert!(
         vms.iter().any(|vm| vm.vm_id == "vm-target"),

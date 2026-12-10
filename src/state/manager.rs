@@ -855,14 +855,19 @@ fn on_listing_threads<T: Send, R: Send>(items: Vec<T>, work: impl Fn(T) -> R + S
     })
 }
 
-/// The entries of every bucket of `vms_dir`, as paths. The buckets are opened and read on
-/// blocking threads, with `after_open` between the two: a test seam for the window a
-/// rename has to land in to be missed by a btrfs scan (`list_vms_after_open`). Every bucket
-/// is open before the first is read, so a state that existed when the scan began is in a
-/// directory this scan already holds.
+/// The entries of every bucket of `vms_dir`, as paths. Each bucket is opened, read and
+/// closed in turn on blocking threads, with `after_open` called with the bucket between
+/// the open and the read: a test seam for the window a rename has to land in to be missed
+/// by a btrfs scan (`list_vms_after_open`).
+///
+/// A bucket is closed before the next one is opened, so a listing holds at most one
+/// directory open per thread. Holding all 256 open at once grew the descriptor table of a
+/// process with threads from 64 entries to 512, and every growth of a shared table waits
+/// for an RCU grace period (`expand_files`): `fcvm ls` on an empty store took 30 to 40 ms
+/// instead of 3 (#2240).
 async fn scan_vm_buckets(
     vms_dir: &Path,
-    after_open: impl FnOnce() + Send + 'static,
+    after_open: impl Fn(&Path) + Send + Sync + 'static,
 ) -> Result<Vec<PathBuf>> {
     let vms_dir = vms_dir.to_path_buf();
     tokio::task::spawn_blocking(move || -> std::io::Result<Vec<PathBuf>> {
@@ -880,15 +885,15 @@ async fn scan_vm_buckets(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        let open = on_listing_threads(buckets, |bucket| match std::fs::read_dir(bucket) {
-            Ok(entries) => Ok(Some(entries)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
-        })
-        .into_iter()
-        .collect::<std::io::Result<Vec<_>>>()?;
-        after_open();
-        let read = on_listing_threads(open.into_iter().flatten().collect(), |entries| {
+        let read = on_listing_threads(buckets, |bucket| {
+            let entries = match std::fs::read_dir(&bucket) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(Vec::new());
+                }
+                Err(error) => return Err(error),
+            };
+            after_open(&bucket);
             entries
                 .map(|entry| entry.map(|entry| entry.path()))
                 .collect::<std::io::Result<Vec<PathBuf>>>()
@@ -2404,16 +2409,16 @@ impl StateManager {
 
     /// List all VMs
     pub async fn list_vms(&self) -> Result<Vec<VmState>> {
-        self.list_vms_after_open(|| {}).await
+        self.list_vms_after_open(|_| {}).await
     }
 
-    /// `list_vms` with a seam for tests: `after_open` runs once the state directory is
+    /// `list_vms` with a seam for tests: `after_open` runs with each bucket once it is
     /// open and before any of its entries are read, which is the window a state-file
     /// rename has to land in to be missed by a btrfs directory scan.
     #[doc(hidden)]
     pub async fn list_vms_after_open(
         &self,
-        after_open: impl FnOnce() + Send + 'static,
+        after_open: impl Fn(&Path) + Send + Sync + 'static,
     ) -> Result<Vec<VmState>> {
         self.check_layout_for_read()?;
         let mut vms = Vec::new();
@@ -4473,6 +4478,48 @@ mod tests {
         assert!(
             !is_bucket("a"),
             "a bucket of layout 2 is not one of this layout"
+        );
+    }
+
+    /// A listing holds at most one bucket open per thread. It used to open all of them
+    /// before reading the first, and with 256 buckets that grew the descriptor table of a
+    /// process with threads from 64 entries to 512, each growth an RCU grace period: an
+    /// `fcvm ls` of an empty store took 30 to 40 ms (#2240). The seam counts the buckets
+    /// open while each one is open, leaving 16 of the table's first 64 entries to the
+    /// process's other descriptors.
+    #[tokio::test]
+    async fn a_listing_holds_at_most_one_bucket_open_per_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let vms = dir.path().join(VMS_DIR);
+        for bucket in crate::store_buckets::names() {
+            std::fs::create_dir_all(vms.join(&bucket)).unwrap();
+            std::fs::write(vms.join(&bucket).join(format!("vm-{bucket}.json.lock")), "").unwrap();
+        }
+        let most_open = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = most_open.clone();
+        let root = vms.clone();
+        let paths = scan_vm_buckets(&vms, move |_| {
+            let open = std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .flatten()
+                .filter(|fd| {
+                    std::fs::read_link(fd.path())
+                        .is_ok_and(|target| target.parent() == Some(root.as_path()))
+                })
+                .count();
+            seen.fetch_max(open, std::sync::atomic::Ordering::SeqCst);
+        })
+        .await
+        .unwrap();
+        assert_eq!(paths.len(), crate::store_buckets::COUNT);
+        let most_open = most_open.load(std::sync::atomic::Ordering::SeqCst);
+        // A read of /proc/self/fd is not one instant: a thread that closes a bucket and
+        // opens the next during it can be counted twice. The property is that the table
+        // never has to grow past the 64 entries it starts with.
+        assert!(
+            (1..64 - 16).contains(&most_open),
+            "{most_open} buckets were open at once; a listing holds about one per thread \
+             ({LIST_THREADS} threads)"
         );
     }
 
