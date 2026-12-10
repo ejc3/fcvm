@@ -19,6 +19,7 @@ use tokio::io::AsyncReadExt;
 
 use crate::types::{LatestMetadata, Plan};
 use crate::vsock::{VsockStream, HOST_CID};
+use fuse_pipe::transport::CONNECT_PATIENCE;
 
 /// Vsock port the host serves the boot plan on (guest connects to host CID 2).
 /// Distinct from 4996 (tty) / 4997 (output) / 4998 (exec) / 4999 (status) / 5000+ (volumes).
@@ -53,9 +54,16 @@ pub fn detect_transport() -> Transport {
 }
 
 /// Read the full boot-plan document (the `latest` object) from the host over vsock.
+///
+/// The connect waits fuse-pipe's [`CONNECT_PATIENCE`] for the host's answer, as a
+/// volume's connect does, not Linux's 2 s default. In an L3 guest that answer can take
+/// longer than 2 s (#2281), and a clock sync whose connect gave up at 2 s left the guest
+/// on its RTC clock, which can be 0.5 s off the host's.
 async fn read_vsock_doc() -> Result<serde_json::Value> {
-    let mut stream = VsockStream::connect(HOST_CID, BOOTPLAN_VSOCK_PORT)
-        .context("connecting to host boot-plan vsock port")?;
+    let (mut stream, _) =
+        VsockStream::connect_within(HOST_CID, BOOTPLAN_VSOCK_PORT, CONNECT_PATIENCE)
+            .await
+            .context("connecting to host boot-plan vsock port")?;
     let mut buf = Vec::new();
     // Bounded read: if the host accepts but never closes (a regressed listener/proxy),
     // don't hang the boot fetch forever — time out so the caller's retry loop recovers.
@@ -101,15 +109,17 @@ impl RetryLog {
     }
 
     /// The lines to print for one failed attempt at `now` (time since the loop began).
-    /// `summary` is the error on one line, `detail` its full form.
-    pub fn failed(&mut self, summary: &str, detail: &str, now: std::time::Duration) -> Vec<String> {
+    /// `summary` is the error and its causes on one line (`{:#}`): every line printed here
+    /// carries the `[fc-agent]` marker, which is what gets a line past a nested fcvm
+    /// (see `console::warning`).
+    pub fn failed(&mut self, summary: &str, now: std::time::Duration) -> Vec<String> {
         let known = self.shown.iter().any(|shown| shown == summary);
         if !known && self.shown.len() < RETRY_ERRORS_SHOWN {
             self.shown.push(summary.to_string());
             self.repeats = 0;
             self.last_line = now;
             return vec![
-                format!("[fc-agent] boot plan not ready: {detail}"),
+                format!("[fc-agent] boot plan not ready: {summary}"),
                 "[fc-agent] retrying every 500ms; this error is printed once, then counted"
                     .to_string(),
             ];
@@ -479,18 +489,18 @@ mod tests {
         // One attempt every 500 ms for 25 s, all failing the same way.
         for attempt in 0..50u64 {
             let now = std::time::Duration::from_millis(attempt * 500);
-            printed.extend(log.failed("cannot reach the MMDS", "Error {\n  cannot reach\n}", now));
+            printed.extend(log.failed("cannot reach the MMDS: connection refused", now));
             assert!(!log.verbose());
         }
         let full: Vec<&String> = printed
             .iter()
-            .filter(|line| line.contains("Error {"))
+            .filter(|line| line.contains("not ready: cannot reach the MMDS"))
             .collect();
         assert_eq!(full.len(), 1, "{printed:?}");
         assert_eq!(printed.len(), 4, "{printed:?}");
         assert!(
             printed[2]
-                .contains("still not ready after 20 more attempts (10 s): cannot reach the MMDS"),
+                .contains("still not ready after 20 more attempts (10 s): cannot reach the MMDS: connection refused"),
             "{printed:?}"
         );
         assert!(
@@ -498,19 +508,43 @@ mod tests {
             "{printed:?}"
         );
         // A different failure is new evidence: in full, at once.
-        let other = log.failed(
-            "HTTP 500",
-            "Error { HTTP 500 }",
-            std::time::Duration::from_secs(26),
-        );
+        let other = log.failed("HTTP 500", std::time::Duration::from_secs(26));
         assert_eq!(other.len(), 2, "{other:?}");
-        assert!(other[0].ends_with("Error { HTTP 500 }"), "{other:?}");
+        assert!(other[0].ends_with("not ready: HTTP 500"), "{other:?}");
         // The first error coming back is not new: it is counted, not printed again.
         let back = log.failed(
-            "cannot reach the MMDS",
-            "Error {\n  cannot reach\n}",
+            "cannot reach the MMDS: connection refused",
             std::time::Duration::from_secs(27),
         );
         assert!(back.is_empty(), "{back:?}");
+    }
+
+    /// Every boot-plan read (the plan, the metadata and the host clock) connects with
+    /// [`CONNECT_PATIENCE`], not Linux's 2 s default, which a late answer in an L3 guest
+    /// outlasted. Only the code above the test modules is searched, and comment lines are
+    /// skipped, so neither this test's text nor a comment can satisfy it.
+    #[test]
+    fn the_boot_plan_connect_waits_the_volume_connect_patience() {
+        let source = include_str!("bootplan.rs");
+        let code = &source[..source
+            .find("\n#[cfg(test)]\nmod ")
+            .expect("bootplan.rs has no test module")];
+        let start = code
+            .find("async fn read_vsock_doc(")
+            .expect("read_vsock_doc is gone");
+        let end = code[start..]
+            .find("\n}\n")
+            .expect("read_vsock_doc has no end");
+        let squeezed: String = code[start..start + end]
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(|line| line.split_whitespace())
+            .collect();
+        assert!(
+            squeezed.contains(
+                "VsockStream::connect_within(HOST_CID,BOOTPLAN_VSOCK_PORT,CONNECT_PATIENCE)"
+            ),
+            "read_vsock_doc no longer connects with CONNECT_PATIENCE"
+        );
     }
 }

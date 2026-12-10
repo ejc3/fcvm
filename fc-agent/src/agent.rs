@@ -181,11 +181,7 @@ pub async fn run() -> Result<()> {
                 break p;
             }
             Err(e) => {
-                for line in retries.failed(
-                    &format!("{e:#}"),
-                    &format!("{e:?}"),
-                    fetch_started.elapsed(),
-                ) {
+                for line in retries.failed(&format!("{e:#}"), fetch_started.elapsed()) {
                     eprintln!("{line}");
                 }
                 sleep(Duration::from_millis(500)).await;
@@ -229,7 +225,7 @@ pub async fn run() -> Result<()> {
     let egress_gen_rx = start_egress_proxy(plan.egress_proxy).await?;
 
     if let Err(e) = bootplan::sync_clock_from_host().await {
-        eprintln!("[fc-agent] WARNING: clock sync failed: {:?}", e);
+        eprintln!("{}", crate::console::warning("clock sync failed", &e));
         eprintln!("[fc-agent] continuing anyway (will rely on chronyd)");
     }
 
@@ -650,7 +646,10 @@ pub async fn run() -> Result<()> {
             }
         }
         Err(e) => {
-            eprintln!("[fc-agent] WARNING: failed to inspect the image: {:?}", e);
+            eprintln!(
+                "{}",
+                crate::console::warning("failed to inspect the image", &e)
+            );
         }
     }
     crate::gpu::check_gpu_restore(plan.await_gpu_restore, restored)?;
