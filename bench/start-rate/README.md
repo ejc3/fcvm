@@ -141,6 +141,12 @@ and the steps use that time. Lines the thread took in one read share a time, so 
 of them can read 0. A held line that went to the serial console carries how long it was held
 (`held_ms=`) and is placed the same way.
 
+It also counts which of fc-agent's restore-watcher wakes dispatched each restore, and gives
+resume -> epoch per wake: `reset` (the vsock transport reset Firecracker raises on every restore),
+`nudge` (the host's restore nudge), or `poll` (the watcher's backstop poll). A guest that does not
+run for longer than the poll interval after resume finds both the poll and the reset ready and can
+take the poll, so a long `poll` row is a guest that did not run, not a late notice.
+
 ```bash
 python3 bench/start-rate/restore_timeline.py /mnt/fcvm-btrfs/sr/run-c128
 ```
