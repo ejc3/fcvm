@@ -16,6 +16,7 @@ pub const HOST_POINTS: &[&str] = &[
     "lifecycle.before_ready_claim",
     "pool.post_claim",
     "pool.pre_reset",
+    "reclaim.data_dir.pre_publish",
     "restore.acked_pre_verify",
     "restore.locked",
     "restore.post_clone_disk",
