@@ -766,7 +766,8 @@ bound the start rate; the last two were found by the test below before anything 
 `strace -f -y` beside one clone and beside six, sums the entries each `getdents64` returned
 per directory, and fails a directory from which the second start read at least one entry
 more for each clone added. `a_start_lists_no_directory_that_grows_with_the_vms_alive_rootless`,
-`_bridged`, `_routed` and `_unprivileged` are the starts, all traced by root in `make test-root`: an
+`_bridged`, `_routed`, `_unprivileged` and `_fallback` (a user's start with no runtime base, so
+its states are in `<data>/run` on the store) are the starts, all traced by root in `make test-root`: an
 unprivileged strace takes the setuid bit from `newuidmap`, so a rootless start traced by its
 own user writes the single-id map, and the test fails a traced start whose id map differs
 from an untraced one's. The test holds off the sweeps it knows by name
@@ -3266,27 +3267,35 @@ the first of:
   `root_and_the_stores_owner_each_start_on_a_runtime_directory_the_other_made` runs root
   and a store's owner through both, in both orders.
 
-**Layout** (`src/state/manager.rs`, layout 2). No directory takes every VM's writes and no
+**Layout** (`src/state/manager.rs`, layout 3). No directory takes every VM's writes and no
 lock is host-wide: a create or a rename holds its directory's lock exclusively, and with
 every state in one directory under one `names.lock`, clones starting together queued on
 both.
 
 ```
 <runtime_dir>/state/                    # paths::state_dir(), in the runtime directory
-├── layout                              # "2"
-├── vms/<b>/vm-abc123.json             # { vm_id, pid, pid_start_time, name, ... }
-├── vms/<b>/vm-abc123.json.lock        # per-VM flock; .json.tmp while a write runs
-├── names/<b>/<sha256 of name>/        # a name slot: a directory with one token in it
+├── layout                              # "3"
+├── vms/<bb>/vm-abc123.json            # { vm_id, pid, pid_start_time, name, ... }
+├── vms/<bb>/vm-abc123.json.lock       # per-VM flock; .json.tmp while a write runs
+├── names/<bb>/<sha256 of name>/       # a name slot: a directory with one token in it
 │   └── 5000.12345.vm-abc123            # the holder's <pid>.<start time>.<vm_id>
-├── names/<b>/.claim.<pid>.<start>.<vm_id>/   # a claim being built
-├── pids/<b>/5000.vm-abc123            # PID index entry (empty)
+├── names/<bb>/.claim.<pid>.<start>.<vm_id>/  # a claim being built
+├── pids/<bb>/5000.vm-abc123           # PID index entry (empty)
 └── sweep.lock, sweep.stamp
 ```
 
-- `<b>` is the first hex digit of the SHA-256 of the key (vm_id, name, PID)
-  (`bucket_of`): the same in every process and build. Sixteen buckets: more would cut
-  the wait between starts further, but every listing opens every bucket, and with 256
-  an `fcvm ls` on an empty store spent more than half its time in 281 `openat` calls.
+- `<bb>` is the first byte of the SHA-256 of the key (vm_id, name, PID) as two hex digits
+  (`bucket_of`, `crate::store_buckets::name`): the same in every process and build. 256
+  buckets, each made by the first state that needs it, so in the fallback place, where
+  the state directory is on the store, a bucket's inode lock is shared by one start in
+  256 (#2240; `tests/test_start_dir_reads.rs` holds every store directory a start creates
+  in to 64 buckets or more). Measured there on a c8g.metal-24xl (1000 clones, 256 at
+  once, four runs a layout, interleaved), the start rate and the time to healthy were the
+  same with 16 buckets and with 256: the wait moved from the network setup to the state
+  writes. A listing reads each bucket right after opening it, one bucket open per listing
+  thread: holding all 256 open at once grew the descriptor table, each growth an RCU
+  grace period, and `fcvm ls` of an empty store took 39 ms. It takes 2.9 ms (2.6 ms with
+  16 buckets).
 - **A name is claimed by renaming a directory onto its slot** (`claim_name()`): the claim
   directory holds the claimer's token, and the kernel replaces a directory only with one
   that is absent or empty, so of any number of concurrent claims exactly one rename
@@ -3296,7 +3305,7 @@ both.
   the slot if empty. Every step is conditional in the kernel, so it holds through a
   fuse-pipe mount, where a flock would not
   (`test_rename_directory_onto_directory_needs_an_empty_target`).
-- `pids/<b>/<pid>.<vm_id>` is written by `save_state()` under the VM's state lock;
+- `pids/<bb>/<pid>.<vm_id>` is written by `save_state()` under the VM's state lock;
   `load_state_by_pid()` reads the states its bucket names and scans everything only on a
   miss.
 - The only flock on the start path is the VM's own `<vm_id>.json.lock`.
@@ -3326,9 +3335,14 @@ both.
   (`check_layout_for_write`) removes what layout 1 left with no VM running, under layout
   1's own `names.lock`, held across a second scan and the removal, and writes the marker;
   the lock file stays, so an older launch and a conversion always exclude each other.
-  The marker's content is read: anything but this layout's number is refused. An older
-  fcvm pointed at a layout 2 store sees no VMs and cannot tell, so do not run two fcvm
-  builds of different layouts on one store.
+  The marker's content is read: anything but this layout's number and layout 2's is
+  refused. **A store of layout 2** (marker `2`, the same families in 16 buckets named by
+  one hex digit) is refused the same way while a VM of it runs, and a launch with none
+  running writes the marker `3` and then removes layout 2's one-digit buckets. A layout 2
+  build refuses a store marked `3`. One whose launch checked the marker before it changed
+  can still write a state afterwards, into a one-digit bucket of `vms/` it makes again;
+  every layout check looks those 16 buckets up by name, so the next command refuses the
+  store while that VM runs. Do not run two fcvm builds of different layouts on one store.
 - **Liveness is read from the caller's own /proc** (`process_liveness`): a state directory
   is used from one PID namespace, which holds because each nesting level has its own data
   directory. Only "no such process" (or a zombie, or another start time) is dead; a /proc
@@ -4329,7 +4343,7 @@ data_dir (default: /mnt/fcvm-btrfs, override per nesting level)
 
 runtime_dir (/run/fcvm-<uid>/<key of data_dir>/boot-<boot>, or <data_dir>/run/boot-<boot>)
 ├── store                         # the data directory this serves, and the binding's id
-├── state/vms/<b>/{vm_id}.json    # VM state files, in buckets
+├── state/vms/<bb>/{vm_id}.json   # VM state files, in 256 buckets
 ├── vm/<16 hex digits of vm_id>/  # a VM's runtime directory, paths::vm_runtime_dir: firecracker.sock,
 │                                 # vsock.sock and vsock.sock_<port>, pasta.pid, container-ready,
 │                                 # container-exit, the memory server's socket and failure note, rdp/

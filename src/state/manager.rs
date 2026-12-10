@@ -62,13 +62,11 @@ const CLAIM_ATTEMPTS: usize = 16;
 /// hasher keyed per process would not be: two fcvm processes must look for one VM in one
 /// directory.
 ///
-/// 256 buckets, so a bucket's lock is shared by one start in 256 (#2240). Where the state
-/// directory is on btrfs (the runtime directory's fallback place, `<data_dir>/run`), a
-/// create holds that lock across whatever transaction commit another start's subvolume
-/// snapshot forced, and with 16 buckets each was shared by one start in 16. A listing opens
-/// only the buckets that exist, each made by the first state that needs it, so an empty
-/// store costs a listing nothing and a store that has held every bucket costs it 256 opens
-/// on up to `LIST_THREADS` threads.
+/// 256 buckets, so where the state directory is a store directory (the runtime directory's
+/// fallback place, `<data_dir>/run`) a bucket's inode lock is shared by one start in 256,
+/// not one in 16 (#2240). A listing opens only the buckets that exist, each made by the
+/// first state that needs it, one at a time on up to `LIST_THREADS` threads
+/// (`scan_vm_buckets`).
 pub fn bucket_of(key: &str) -> String {
     crate::store_buckets::name(key)
 }
