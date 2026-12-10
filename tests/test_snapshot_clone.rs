@@ -9724,7 +9724,22 @@ async fn a_snapshot_starts_with_its_parents_write_set_until_its_first_clone_reco
             !provisional.exists(),
             "the provisional set outlived the first clone's own"
         );
-        anyhow::Ok(first_id)
+        // The clone's own Firecracker log, read while it runs: its restore is over once the
+        // clone is healthy, so a populate would be in it by now.
+        let path = fcvm::paths::vm_disk_dir(&first_id).join("firecracker.log");
+        let log = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        anyhow::ensure!(
+            log.contains("API request took"),
+            "{} holds no API request, so the check below cannot fire",
+            path.display()
+        );
+        anyhow::ensure!(
+            !log.contains("populated the write set"),
+            "the recording clone was restored with a set: {}",
+            path.display()
+        );
+        anyhow::Ok(())
     }
     .await;
     for (mut child, pid) in clones {
@@ -9733,15 +9748,7 @@ async fn a_snapshot_starts_with_its_parents_write_set_until_its_first_clone_reco
     }
     let _ = common::delete_snapshot(&child_name).await;
     let _ = common::delete_snapshot(&parent_name).await;
-    // Firecracker's log reaches /tmp when its clone is torn down.
-    let first_id = outcome?;
-    let path = format!("/tmp/fcvm-firecracker-{first_id}.log");
-    let log = std::fs::read_to_string(&path).with_context(|| format!("reading {path}"))?;
-    anyhow::ensure!(
-        !log.contains("populated the write set"),
-        "the recording clone was restored with a set: {path}"
-    );
-    Ok(())
+    outcome
 }
 
 /// What a restoring clone's guest shows of its restore, one `key=value` per line: the
