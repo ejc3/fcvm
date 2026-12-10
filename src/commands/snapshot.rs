@@ -1084,6 +1084,87 @@ fn spawn_refill(refill: &PrefillRefill) {
     }
 }
 
+/// How long `snapshot create`'s write-set probe may run: a hang guard, not a budget. The
+/// probe records two seconds after its output connects and stops itself.
+const WRITE_SET_PROBE_GUARD: Duration = Duration::from_secs(300);
+
+/// Whether `snapshot create` records the new snapshot's write set with a probe before it
+/// returns: only for a Firecracker memory image that got no set from its parent. Never for
+/// hugepage memory (its restores page in through UFFD and take no write set, which covers GPU
+/// snapshots), a GPU-warm snapshot, or a create whose GPU recovery failed.
+/// A snapshot whose parent had a set inherits it instead ([`give_parent_write_set`]), at no
+/// cost to the create. The podman snapshot cache's creates (`commands::podman::snapshot`)
+/// never record one: the probe costs the create about 2 s, which on the cache's miss path is
+/// the first run's own wait.
+fn create_records_write_set(
+    memory_published: bool,
+    inherited: bool,
+    hugepages: bool,
+    gpu_warm: bool,
+    gpu_recovery_failed: bool,
+) -> bool {
+    memory_published && !inherited && !hugepages && !gpu_warm && !gpu_recovery_failed
+}
+
+/// Restore the snapshot just created once, with a probe clone (`snapshot run
+/// --write-set-probe`) that records a provisional write set (`storage::write_set`) and stops
+/// itself, so the snapshot's first clones start with a set. The first clone after it records
+/// the generation's own set, which replaces the probe's. A probe that records nothing is
+/// logged and the snapshot stands: the set is a hint.
+async fn record_write_set_by_probe(snapshot_name: &str, snapshot_dir: &Path, memory: &Path) {
+    let started = std::time::Instant::now();
+    let probe = async {
+        let exe = std::env::current_exe().context("locating the fcvm binary")?;
+        let mut command = super::podman::restore_probe_command(
+            &exe,
+            snapshot_name,
+            &format!("write-set-{}", std::process::id()),
+        );
+        command.arg("--write-set-probe");
+        // The probe stops itself; an error here names a probe that exited unrecorded or ran
+        // past the guard, and the sidecar below is what decides.
+        let ran = super::podman::run_recording(
+            &mut command,
+            WRITE_SET_PROBE_GUARD,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        let target = crate::storage::write_set::Target::at_restore(
+            snapshot_dir,
+            memory,
+            &snapshot_dir.join("config.json"),
+        )?;
+        let provisional = target.provisional();
+        if !provisional.is_file() {
+            return Err(ran
+                .err()
+                .unwrap_or_else(|| anyhow::anyhow!("the probe exited"))
+                .context("the probe recorded no write set"));
+        }
+        if let Err(error) = &ran {
+            warn!(
+                snapshot = %snapshot_name,
+                error = %format!("{error:#}"),
+                "the write-set probe recorded the set but did not stop cleanly"
+            );
+        }
+        Ok(std::fs::read_to_string(&provisional)?.lines().count())
+    };
+    match probe.await {
+        Ok(ranges) => info!(
+            snapshot = %snapshot_name,
+            ranges,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "recorded a provisional write set; the snapshot's first clone records its own"
+        ),
+        Err(error) => warn!(
+            snapshot = %snapshot_name,
+            error = %format!("{error:#}"),
+            "the write-set probe recorded nothing; the snapshot's first clone will record its set"
+        ),
+    }
+}
+
 /// Choose the memory transport for a restore with no serve process.
 ///
 /// `nv2` says whether this restore launches Firecracker with `--enable-nv2`
@@ -1464,15 +1545,15 @@ fn inherit_working_set(
 /// generation's lock exclusively and the parent's shared, so the set read is the pinned
 /// parent's and the new generation's first restore finds it. Not a flag: a set is a hint whose
 /// cost is bounded, and the new generation's first clone records its own in its place. Any
-/// failure leaves the new generation without a set, as before.
+/// failure leaves the new generation without a set, as before. Returns whether it gave one.
 pub(crate) fn give_parent_write_set(
     parent_dir: &Path,
     snapshot_dir: &Path,
     memory: &Path,
     snapshot_name: &str,
-) {
+) -> bool {
     if parent_dir == snapshot_dir {
-        return;
+        return false;
     }
     let given = (|| -> Result<Option<usize>> {
         let config_path = parent_dir.join("config.json");
@@ -1502,17 +1583,26 @@ pub(crate) fn give_parent_write_set(
         .map(Some)
     })();
     match given {
-        Ok(Some(ranges)) => info!(
-            snapshot = %snapshot_name,
-            ranges,
-            "gave the snapshot its parent's write set until its first clone records its own"
-        ),
-        Ok(None) => debug!(snapshot = %snapshot_name, "the parent snapshot has no write set"),
-        Err(error) => warn!(
-            snapshot = %snapshot_name,
-            error = %format!("{error:#}"),
-            "the new snapshot starts without a write set"
-        ),
+        Ok(Some(ranges)) => {
+            info!(
+                snapshot = %snapshot_name,
+                ranges,
+                "gave the snapshot its parent's write set until its first clone records its own"
+            );
+            true
+        }
+        Ok(None) => {
+            debug!(snapshot = %snapshot_name, "the parent snapshot has no write set");
+            false
+        }
+        Err(error) => {
+            warn!(
+                snapshot = %snapshot_name,
+                error = %format!("{error:#}"),
+                "the new snapshot starts without a write set"
+            );
+            false
+        }
     }
 }
 
@@ -2132,16 +2222,15 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
         }
     }
 
-    if published_memory.is_some() {
-        if let Some(parent) = parent_dir.as_deref() {
+    let inherited = published_memory.is_some()
+        && parent_dir.as_deref().is_some_and(|parent| {
             give_parent_write_set(
                 parent,
                 &snapshot_dir,
                 &snapshot_config.memory_path,
                 &snapshot_name,
-            );
-        }
-    }
+            )
+        });
 
     // Give the generation lock back before the memory file is measured, so no clone, create
     // or balloon change waits on the walk.
@@ -2197,8 +2286,21 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
         }
     }
 
+    let memory_published = published_memory.is_some();
     if let Some(published_memory) = published_memory {
         published_memory.log_data_runs().await;
+    }
+
+    // After the generation lock is back: the probe is a restore of this generation.
+    if create_records_write_set(
+        memory_published,
+        inherited,
+        snapshot_config.metadata.hugepages,
+        args.gpu_warm,
+        gpu_recovery_failure.is_some(),
+    ) {
+        record_write_set_by_probe(&snapshot_name, &snapshot_dir, &snapshot_config.memory_path)
+            .await;
     }
 
     match gpu_recovery_failure {
@@ -4557,6 +4659,13 @@ async fn cmd_snapshot_run_inner(
             }
         }
     };
+    if args.write_set_probe && write_set_claim.is_none() {
+        setup_try!(Err(anyhow::anyhow!(
+            "a write-set probe has nothing to record: this restore of '{snapshot_name}' is not \
+             on the File backend of a Firecracker that takes a write set, or its generation \
+             already has a set, is marked unrecordable, or is being recorded by another clone"
+        )));
+    }
 
     let snapshot_dir = paths::snapshot_dir().join(&snapshot_name);
     let restore_config = SnapshotRestoreConfig {
@@ -5223,6 +5332,11 @@ async fn cmd_snapshot_run_inner(
     // A clone whose output never connected gives the recording's claim up here, so another
     // clone of the generation records.
     let write_set_claim = write_set_claim.take().filter(|_| output_connected);
+    let write_set_probe = args.write_set_probe;
+    if write_set_probe && write_set_claim.is_none() {
+        warn!("the write-set probe's output never connected; stopping it unrecorded");
+        super::common::request_process_shutdown();
+    }
     if output_connected {
         // One clone per generation records its write set: the one that claimed the recording
         // before its restore opens its VMM's maps and pagemap now, then reads them
@@ -5244,7 +5358,18 @@ async fn cmd_snapshot_run_inner(
                     _ = cancel.cancelled() => return,
                     _ = tokio::time::sleep(crate::storage::write_set::RECORD_AFTER) => {}
                 }
-                match tokio::task::spawn_blocking(move || recording.record()).await {
+                // A probe's set is provisional: the generation's first clone records its own.
+                let recorded = tokio::task::spawn_blocking(move || {
+                    if write_set_probe {
+                        recording.record_provisional()
+                    } else {
+                        recording.record()
+                    }
+                });
+                match recorded.await {
+                    Ok(Ok(ranges)) if write_set_probe => {
+                        info!(ranges, "recorded a provisional write set for this snapshot")
+                    }
                     Ok(Ok(ranges)) => info!(ranges, "recorded the snapshot's write set"),
                     Ok(Err(error)) => warn!(
                         error = %format!("{error:#}"),
@@ -5252,7 +5377,14 @@ async fn cmd_snapshot_run_inner(
                     ),
                     Err(error) => warn!(%error, "the write-set recording task failed"),
                 }
+                // A probe (`snapshot create`'s write-set probe) has done its work.
+                if write_set_probe {
+                    super::common::request_process_shutdown();
+                }
             });
+        } else if write_set_probe {
+            warn!("the write-set probe could not open its recording; stopping it");
+            super::common::request_process_shutdown();
         }
         let console_lines = vm_manager.console_line_counter();
         let backend = vm_manager.backend();
@@ -7879,6 +8011,41 @@ mod tests {
         dir
     }
 
+    /// `snapshot create` records a write set with a probe only for a memory image that got no
+    /// set from its parent: no parent set means record, a parent set means inherit. Never for a
+    /// disk-only or Cloud Hypervisor snapshot (no memory image published), hugepage memory, a
+    /// GPU-warm snapshot, or a create whose GPU recovery failed.
+    #[test]
+    fn the_create_records_a_write_set_only_without_a_parent_set() {
+        assert!(create_records_write_set(true, false, false, false, false));
+        assert!(!create_records_write_set(true, true, false, false, false));
+        assert!(!create_records_write_set(false, false, false, false, false));
+        assert!(!create_records_write_set(true, false, true, false, false));
+        assert!(!create_records_write_set(true, false, false, true, false));
+        assert!(!create_records_write_set(true, false, false, false, true));
+    }
+
+    /// The podman snapshot cache's creates never run the write-set probe: its 2 s would land on
+    /// the miss path, which a first `podman run` waits on. They give a parent's set and nothing
+    /// else.
+    #[test]
+    fn the_podman_miss_path_never_records_a_write_set() {
+        let flat = |source: &str| source.split_whitespace().collect::<String>();
+        let cache = flat(include_str!("podman/snapshot.rs"));
+        let podman = flat(include_str!("podman/mod.rs"));
+        for probe in ["record_write_set_by_probe", "--write-set-probe", "write_set_probe:true"] {
+            assert!(
+                !cache.contains(probe) && !podman.contains(probe),
+                "the podman snapshot cache runs the write-set probe ({probe})"
+            );
+        }
+        assert!(
+            cache.contains("give_parent_write_set("),
+            "the podman snapshot cache no longer gives a parent's set, so this check reads the \
+             wrong file"
+        );
+    }
+
     #[test]
     fn inherit_working_set_gives_the_child_the_parents_recorded_set() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -9119,6 +9286,7 @@ mod tests {
             non_blocking_output: false,
             on_restore: None,
             inherit_recorded_hook: true,
+            write_set_probe: false,
             guest_thp: None,
             health_check: None,
             prepare: None,
@@ -9823,6 +9991,7 @@ mod tests {
             non_blocking_output: false,
             on_restore: None,
             inherit_recorded_hook: true,
+            write_set_probe: false,
             guest_thp: None,
             health_check: None,
             prepare: None,

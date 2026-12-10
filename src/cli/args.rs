@@ -2329,6 +2329,15 @@ pub struct SnapshotRunArgs {
     #[arg(skip = true)]
     pub inherit_recorded_hook: bool,
 
+    /// Run as `snapshot create`'s write-set probe: restore on the File backend as the clone
+    /// that records, publish its set as the generation's provisional one, and stop once it has
+    /// recorded.
+    /// Refused when this restore would not record one. A serve's clone (`--pid`) never
+    /// records one; `requires = "snapshot"` would not refuse it, because clap waives a
+    /// requirement that conflicts with an argument given.
+    #[arg(long, hide = true, conflicts_with = "pid")]
+    pub write_set_probe: bool,
+
     /// The guest's transparent huge page mode for this clone, instead of the one the
     /// snapshot recorded (see `podman run --guest-thp`). Without either, the guest
     /// kernel's own mode.
@@ -3029,6 +3038,23 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(argv).is_err(), "{argv:?}");
         }
+    }
+
+    /// `snapshot create`'s write-set probe (`snapshot run --write-set-probe`, hidden) restores a
+    /// named snapshot, never a serve's clone.
+    #[test]
+    fn the_write_set_probe_restores_a_named_snapshot() {
+        assert!(parse_snapshot_run(&["--write-set-probe"]).write_set_probe);
+        assert!(!parse_snapshot_run(&[]).write_set_probe);
+        assert!(Cli::try_parse_from([
+            "fcvm",
+            "snapshot",
+            "run",
+            "--pid",
+            "1",
+            "--write-set-probe"
+        ])
+        .is_err());
     }
 
     /// #1079: `snapshot run` takes the prefix a routed clone's address is derived from.

@@ -1139,6 +1139,7 @@ fn snapshot_restore_args(
         // mode may be another run's (neither is in the cache key). No mode is the
         // guest kernel's own, which the restore asks for by name.
         inherit_recorded_hook: false,
+        write_set_probe: false,
         guest_thp: args.guest_thp.clone(),
         // This run's own check: the URL is not in the pre-start key, so the snapshot's
         // recorded check may be another run's (#953), and the timeout is in no key.
@@ -4323,9 +4324,9 @@ fn recording_vm_name() -> String {
     format!("record-{}", std::process::id())
 }
 
-/// Run the recording restore to its end, or stop it when `timeout` passes or the prepare is
+/// Run a recording restore to its end, or stop it when `timeout` passes or the caller is
 /// cancelled: SIGTERM, so the clone tears down, then SIGKILL after 10 s.
-async fn run_recording(
+pub(crate) async fn run_recording(
     command: &mut tokio::process::Command,
     timeout: std::time::Duration,
     cancel: &CancellationToken,
@@ -4359,6 +4360,23 @@ fn recording_restore_command(
     name: &str,
     confine: bool,
 ) -> tokio::process::Command {
+    let mut command = restore_probe_command(exe, snapshot_key, name);
+    command
+        .args(["--exec", "true"])
+        .args(confine.then_some("--confine"))
+        .env("FCVM_FORCE_UFFD", "1");
+    command
+}
+
+/// `fcvm snapshot run --snapshot <key> --name <name>` of the binary `exe`, run for a create or
+/// a prepare that restores its own snapshot once (a working-set or write-set recording): stdin
+/// and stdout closed, so the caller's own record stays alone on its stdout, and killed when
+/// this process exits or drops the child.
+pub(crate) fn restore_probe_command(
+    exe: &std::path::Path,
+    snapshot_key: &str,
+    name: &str,
+) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(exe);
     command
         .args([
@@ -4369,9 +4387,6 @@ fn recording_restore_command(
             "--name",
             name,
         ])
-        .args(["--exec", "true"])
-        .args(confine.then_some("--confine"))
-        .env("FCVM_FORCE_UFFD", "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .kill_on_drop(true);
