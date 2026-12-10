@@ -2662,7 +2662,7 @@ async fn cmd_snapshot_serve(args: SnapshotServeArgs) -> Result<()> {
     let fault_around = FaultAround::new(args.uffd_fault_around.unwrap_or(0))?;
     let replay_threads = match args.uffd_replay_threads {
         Some(count) => ReplayThreads::new(count)?,
-        None => ReplayThreads::default(),
+        None => ReplayThreads::serve_default(),
     };
     // The most of the recorded set one clone replays (--uffd-prefetch-max-mib /
     // FCVM_UFFD_PREFETCH_MAX_MIB). Unbounded unless asked for.

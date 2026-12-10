@@ -3901,8 +3901,9 @@ separately.
   call it makes itself, so a demand fault waits behind at most one of the handler's calls.
   Replay yields to the runtime once per batch (one 2 MiB chunk, or 32 populate calls when the
   runs are small), because a yield after every small copy cost more than the copy. In copy
-  mode the copies of plain runs go to worker threads (`--uffd-replay-threads`,
-  `FCVM_UFFD_REPLAY_THREADS`, default 8 or the host's core count if lower): a large guest's
+  mode the copies of plain runs go to the server's replay pool (`--uffd-replay-threads`,
+  `FCVM_UFFD_REPLAY_THREADS`; `snapshot serve` defaults to the host's core count up to 64, a
+  restore's implicit server to 8 or the core count if lower): a large guest's
   set is millions of runs a few pages long (one 128 GiB guest: 2.36 M pages in 1.00 M runs,
   and merging runs across gaps of up to 4 pages would have cost 39 percent more pages), so
   replay is bound by `UFFDIO_COPY` calls, about 15 us each, and one thread took 15.3 s for
@@ -3912,7 +3913,17 @@ separately.
   their last outcomes; the workers' copies run beside the handler's fault service, never ahead
   of it in the queue. A job is a batch of up to 64 runs, or one 2 MiB chunk of bytes, through
   a bounded queue: one queue slot, one wake of the handler and one outcome per batch, not per
-  run. Each worker has its own handle on the clone's userfaultfd. A copy the kernel refuses
+  run. The pool is started once, when the server's first clone replays, and every clone
+  copies on it through a lane of its own: the lane holds the clone's queue (the pool's
+  threads times 4 jobs), a duplicate of its userfaultfd and its gate, and the pool's threads
+  take jobs from the lanes round-robin, so a clone that queues one job waits behind one job
+  of each other clone, not behind their whole sets. Starting eight threads per clone cost the
+  serve 1035 ms of lock wait per clone (`mmap_lock` for the threads' stacks, `tasklist_lock`
+  for their creation and exit) with 512 clones restoring at once. A clone whose replay ends,
+  finished or not, takes its lane out of the pool with its queued jobs, and a thread inside
+  one of its jobs stops at its next copy; a thread that finds a clone's VMM gone reports it on
+  that clone's lane and keeps serving, and a job that panics is reported refused. A copy the
+  kernel refuses
   while a REMOVE is queued and unread is retried a millisecond apart until it lands or the
   generation moves; if the retries do not clear the refusal within 2 s, the rest of the job
   falls back to demand paging. A clone on 2 MiB hugetlb pages copies one page per piece,
@@ -3933,8 +3944,8 @@ separately.
   the same (6.3 to 6.6 s), so the handler spins. The runs of a planned range come out of a
   cursor (`PlainRuns`) one at a time, so a dense 128 GiB set, 2 M runs of 64 KiB, costs the
   fault server no list. A
-  pool that cannot start, or whose threads have all exited, means the handler copies alone,
-  as it does in minor mode. The runs of a job that a REMOVE read while the workers are finished turned
+  pool that cannot start means the handler copies alone, as it does in minor mode, and the
+  next clone tries to start it again. The runs of a job that a REMOVE read while the workers are finished turned
   stale are left to demand paging, as a refused copy's are. The replay line carries `replay_threads`, `worker_jobs`,
   `worker_runs`, `worker_populated_mib` and `worker_jobs_replanned`. Every recorded run is
   planned. The plan is an iterator over the recorded bitmap, so planning costs no memory, its
