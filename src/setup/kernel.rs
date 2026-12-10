@@ -2234,8 +2234,8 @@ async fn sweep_killed_publishes_in(data_dir: &Path) {
 /// Uses the running kernel's config as base (includes EC2/AWS modules),
 /// applies fcvm patches, and builds deb packages for installation.
 ///
-/// `boot_args` are the kernel boot parameters from the profile config
-/// (e.g., "kvm-arm.mode=nested numa=off"). These are added to GRUB_CMDLINE_LINUX_DEFAULT.
+/// `boot_args` are the host kernel's parameters (`host_kernel.boot_args` in the profile,
+/// e.g. "kvm-arm.mode=nested arm64.nv2"). These are added to GRUB_CMDLINE_LINUX_DEFAULT.
 pub async fn install_host_kernel(profile: &KernelProfile, boot_args: Option<&str>) -> Result<()> {
     if !nix::unistd::geteuid().is_root() {
         bail!("Installing host kernel requires root privileges. Run with sudo.");
