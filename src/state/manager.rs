@@ -713,6 +713,174 @@ fn write_layout_marker(state_dir: &Path) -> std::io::Result<()> {
     written
 }
 
+/// Remove from layout 2's `buckets` what belongs to no running VM, then each bucket that is
+/// then empty. Nothing is removed whole: a launch of layout 2 that checked the marker
+/// before it changed can still write into a bucket after the last scan, and its entries
+/// are those of a running VM, so they stay, and so does their bucket, which the next
+/// command finds and refuses the store over while that VM runs (`scan_layout`). What
+/// cannot be removed now is left for a later launch.
+///
+/// - `vms/<b>`: a state whose VM is not running (`older_state_running`), with its lock and
+///   temporary files; a lock or temporary file with no state, only while this process
+///   holds that lock, which a save holds.
+/// - `names/<b>`: a token whose process is gone, then its slot when that left it empty;
+///   a claim directory of a process that is gone.
+/// - `pids/<b>`: an entry whose VM has no state that is running.
+fn remove_what_layout_2_left(buckets: &[PathBuf]) {
+    let live = |pid: &str, start: Option<&str>| {
+        let Ok(pid) = pid.parse::<u32>() else {
+            return true;
+        };
+        let start = match start.map(str::parse::<u64>) {
+            Some(Ok(start)) => Some(start),
+            Some(Err(_)) => return true,
+            None => None,
+        };
+        process_is_live(pid, start)
+    };
+    // A token or claim name: `<pid>.<start time>.<vm_id>`, with `.claim.` before a claim's.
+    let token_is_live = |name: &str| {
+        let mut parts = name.trim_start_matches(".claim.").splitn(3, '.');
+        match (parts.next(), parts.next()) {
+            (Some(pid), Some(start)) => live(pid, Some(start)),
+            _ => true,
+        }
+    };
+    let state_is_running = |vm_id: &str| {
+        let bucket = &crate::store_buckets::name(vm_id)[..1];
+        let parent = buckets.iter().find_map(|path| {
+            (path.parent()?.file_name()? == VMS_DIR).then(|| path.parent().unwrap().to_path_buf())
+        });
+        let Some(vms) = parent else {
+            return false;
+        };
+        !matches!(
+            older_state_running(&vms.join(bucket).join(format!("{vm_id}.json"))),
+            Ok(None)
+        )
+    };
+    for bucket in buckets {
+        let Some(family) = bucket.parent().and_then(|family| family.file_name()) else {
+            continue;
+        };
+        let Ok(entries) = std::fs::read_dir(bucket) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if family == VMS_DIR {
+                if let Some(vm_id) = name.strip_suffix(".json") {
+                    if matches!(older_state_running(&path), Ok(None)) {
+                        let _ = remove_if_exists(&path);
+                        let _ = remove_if_exists(&bucket.join(format!("{vm_id}.json.tmp")));
+                        let _ = remove_if_exists(&bucket.join(format!("{vm_id}.json.lock")));
+                    }
+                } else if let Some(vm_id) = name.strip_suffix(".json.lock") {
+                    let state = bucket.join(format!("{vm_id}.json"));
+                    let Ok(file) = std::fs::OpenOptions::new().read(true).open(&path) else {
+                        continue;
+                    };
+                    if let Ok(_held) = Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+                        if std::fs::symlink_metadata(&state).is_err() {
+                            let _ = remove_if_exists(&bucket.join(format!("{vm_id}.json.tmp")));
+                            let _ = remove_if_exists(&path);
+                        }
+                    }
+                }
+            } else if family == NAMES_DIR {
+                if name.starts_with(".claim.") {
+                    if !token_is_live(&name) {
+                        let _ = std::fs::remove_dir_all(&path);
+                    }
+                    continue;
+                }
+                let Ok(tokens) = std::fs::read_dir(&path) else {
+                    continue;
+                };
+                for token in tokens.flatten() {
+                    if token
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| !token_is_live(name))
+                    {
+                        let _ = remove_if_exists(&token.path());
+                    }
+                }
+                let _ = std::fs::remove_dir(&path);
+            } else if family == PIDS_DIR {
+                let vm_id = name.split_once('.').map(|(_, vm_id)| vm_id);
+                if vm_id.is_some_and(|vm_id| !state_is_running(vm_id)) {
+                    let _ = remove_if_exists(&path);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir(bucket);
+    }
+}
+
+/// Whether the VM of `path`, a state of an older layout, is running: `Some` with its name
+/// and PID when it is, `None` when it is not or the file is gone, and an error when that
+/// cannot be told.
+fn older_state_running(path: &Path) -> Result<Option<String>> {
+    // A state whose liveness cannot be established is not skipped: a running older VM's
+    // state is whole, so a file that cannot be read or parsed is either a leftover of a
+    // host crash (written before this boot) or a state this build must not convert over.
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        // Removed between the scan and this read: its VM has finished.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "reading {}, a state of an older fcvm: whether its VM is running is not \
+                     known, so this store is not converted",
+                    path.display()
+                )
+            })
+        }
+    };
+    let state = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(state) => state,
+        Err(_) if written_before_this_boot(path) => return Ok(None),
+        Err(error) => bail!(
+            "{}, a state of an older fcvm, does not parse ({error}), so whether its VM is \
+             running is not known and this store is not converted. When no fcvm VM is \
+             running on this store, remove that file and run this command again",
+            path.display()
+        ),
+    };
+    let pid = state
+        .get("pid")
+        .and_then(|pid| pid.as_u64())
+        .and_then(|pid| u32::try_from(pid).ok());
+    let start = state.get("pid_start_time").and_then(|start| start.as_u64());
+    // One whose liveness cannot be read counts as running.
+    Ok(pid.filter(|pid| process_is_live(*pid, start)).map(|pid| {
+        let name = state
+            .get("name")
+            .and_then(|name| name.as_str())
+            .unwrap_or("(unnamed)");
+        format!("'{name}' (pid {pid})")
+    }))
+}
+
+/// The state a layout 2 bucket's entry `name` stands for: `<vm_id>.json` for itself and for
+/// its VM's lock file. A state is published by a rename or an exchange, which on btrfs gives
+/// it a new directory index, and a scan that opened the bucket before that does not see
+/// it; the lock file is made before the first save and never renamed, so every VM whose
+/// state was there when the bucket was opened is named by one or the other (as in
+/// `list_vms`).
+fn layout_2_state_named_by(bucket: &Path, name: &std::ffi::OsStr) -> Option<PathBuf> {
+    let name = name.to_str()?;
+    let vm_id = name
+        .strip_suffix(".json.lock")
+        .or_else(|| name.strip_suffix(".json"))?;
+    Some(bucket.join(format!("{vm_id}.json")))
+}
+
 /// What the state directory's own entries say about its layout (`StateManager::scan_layout`).
 #[derive(Default)]
 struct LayoutScan {
@@ -1032,13 +1200,14 @@ impl StateManager {
                 Ok(entries) => scan.layout_2_states.extend(
                     entries
                         .flatten()
-                        .map(|entry| entry.path())
-                        .filter(|path| path.extension().is_some_and(|ext| ext == "json")),
+                        .filter_map(|entry| layout_2_state_named_by(bucket, &entry.file_name())),
                 ),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(_) => scan.layout_2_states.push(bucket.clone()),
             }
         }
+        scan.layout_2_states.sort();
+        scan.layout_2_states.dedup();
         if scan.marked() == Some(LAYOUT_2) || !vms.is_empty() {
             scan.layout_2_buckets = vms;
             scan.layout_2_buckets.extend(layout_2_buckets(NAMES_DIR));
@@ -1083,47 +1252,8 @@ impl StateManager {
         }
         let mut running = Vec::new();
         for path in scan.old_states.iter().chain(&scan.layout_2_states) {
-            // A state whose liveness cannot be established is not skipped: a running
-            // older VM's state is whole, so a file that cannot be read or parsed is
-            // either a leftover of a host crash (written before this boot) or a state
-            // this build must not convert over.
-            let bytes = match std::fs::read(path) {
-                Ok(bytes) => bytes,
-                // Removed between the scan and this read: its VM has finished.
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!(
-                            "reading {}, a state of an older fcvm: whether its VM is running \
-                             is not known, so this store is not converted",
-                            path.display()
-                        )
-                    })
-                }
-            };
-            let state = match serde_json::from_slice::<serde_json::Value>(&bytes) {
-                Ok(state) => state,
-                Err(_) if written_before_this_boot(path) => continue,
-                Err(error) => bail!(
-                    "{}, a state of an older fcvm, does not parse ({error}), so whether its \
-                     VM is running is not known and this store is not converted. When no \
-                     fcvm VM is running on this store, remove that file and run this command \
-                     again",
-                    path.display()
-                ),
-            };
-            let pid = state
-                .get("pid")
-                .and_then(|pid| pid.as_u64())
-                .and_then(|pid| u32::try_from(pid).ok());
-            let start = state.get("pid_start_time").and_then(|start| start.as_u64());
-            // One whose liveness cannot be read counts as running.
-            if let Some(pid) = pid.filter(|pid| process_is_live(*pid, start)) {
-                let name = state
-                    .get("name")
-                    .and_then(|name| name.as_str())
-                    .unwrap_or("(unnamed)");
-                running.push(format!("'{name}' (pid {pid})"));
+            if let Some(vm) = older_state_running(path)? {
+                running.push(vm);
             }
         }
         if !running.is_empty() {
@@ -1177,15 +1307,18 @@ impl StateManager {
 
     /// The layout check of everything that creates a state (`init`, `save_state`,
     /// `claim_name`): refuse as a reader does, then leave the state directory marked with
-    /// this layout and free of layout 1's files and layout 2's buckets. Once per manager,
-    /// and one read of the directory's own entries and 16 lookups when it is already so.
+    /// this layout and free of layout 1's files and of what layout 2 left. Once per
+    /// manager, and one read of the directory's own entries and 16 lookups when it is
+    /// already so.
     ///
     /// The marker is written before anything is removed, so a build of layout 2 refuses the
-    /// store from then on and does not write again into what is removed next. A launch of that build that
-    /// checked the marker before can still write a state afterwards: it makes one of
-    /// layout 2's buckets of `vms/` again, which the next command finds, and refuses the
-    /// store while that VM runs. Converters of this build remove only layout 2's
-    /// one-digit buckets, never one of this layout's, so two of them at once need no lock.
+    /// store from then on. A launch of that build that checked the marker before can still
+    /// write a state afterwards, so layout 2's buckets are not removed whole: only what
+    /// belongs to no running VM goes, and a bucket only once that left it empty
+    /// (`remove_what_layout_2_left`). What such a launch wrote is in a bucket of layout 2,
+    /// which the next command finds, and refuses the store while that VM runs. Converters
+    /// of this build remove only from layout 2's one-digit buckets, never from one of this
+    /// layout's, so two of them at once need no lock.
     ///
     /// Layout 1's files are removed only under layout 1's own `names.lock`, held
     /// exclusively across a second scan and the removal. A launch of the older build holds
@@ -1223,7 +1356,8 @@ impl StateManager {
                 remove_if_exists(path)
                     .with_context(|| format!("removing {} of an older layout", path.display()))?;
             }
-            for path in scan.old_dirs.iter().chain(&scan.layout_2_buckets) {
+            remove_what_layout_2_left(&scan.layout_2_buckets);
+            for path in &scan.old_dirs {
                 match std::fs::remove_dir_all(path) {
                     // Another converter of this build removed it at the same time.
                     Err(_) if std::fs::symlink_metadata(path).is_err() => {}
@@ -4627,6 +4761,106 @@ mod tests {
         }
         assert!(manager.state_file("vm-new").exists());
         assert_eq!(manager.list_vms().await.unwrap().len(), 1);
+    }
+
+    /// A conversion removes nothing of a layout 2 launch that writes between the
+    /// conversion's last scan and its removal: only what belongs to no running VM goes, and
+    /// a bucket that still holds something stays.
+    #[tokio::test]
+    async fn a_conversion_keeps_what_a_layout_2_launch_wrote_after_its_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = std::process::id();
+        let start = process_start_time(me).unwrap();
+        let mut exited = named_state("vm-two-exited", "two-db");
+        exited.pid = Some(4_000_000_000);
+        exited.pid_start_time = Some(1);
+        std::fs::write(dir.path().join(LAYOUT_FILE), "2\n").unwrap();
+        // Layout 2's bucket of the late VM, which the exited one shares here.
+        let vms = dir
+            .path()
+            .join(VMS_DIR)
+            .join(&crate::store_buckets::name("vm-two-late")[..1]);
+        let names = dir.path().join(NAMES_DIR).join("7");
+        let pids = dir.path().join(PIDS_DIR).join("0");
+        for bucket in [&vms, &names, &pids] {
+            std::fs::create_dir_all(bucket).unwrap();
+        }
+        std::fs::write(
+            vms.join("vm-two-exited.json"),
+            serde_json::to_string(&exited).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(vms.join("vm-two-exited.json.lock"), "").unwrap();
+        std::fs::create_dir(names.join("dead-slot")).unwrap();
+        std::fs::write(
+            names.join("dead-slot").join("4000000000.1.vm-two-exited"),
+            "",
+        )
+        .unwrap();
+        std::fs::write(pids.join("4000000000.vm-two-exited"), "").unwrap();
+        let manager = StateManager::new(dir.path().to_path_buf());
+        let scan = manager.scan_layout().unwrap().unwrap();
+        manager.refuse_other_layouts(&scan).unwrap();
+
+        // The late launch, after the scan: its state, lock, name token and PID entry.
+        let mut late = named_state("vm-two-late", "late");
+        late.pid = Some(me);
+        late.pid_start_time = Some(start);
+        let written = [
+            vms.join("vm-two-late.json"),
+            vms.join("vm-two-late.json.lock"),
+            names
+                .join("late-slot")
+                .join(format!("{me}.{start}.vm-two-late")),
+            pids.join(format!("{me}.vm-two-late")),
+        ];
+        std::fs::write(&written[0], serde_json::to_string(&late).unwrap()).unwrap();
+        std::fs::create_dir(names.join("late-slot")).unwrap();
+        for path in &written[1..] {
+            std::fs::write(path, "").unwrap();
+        }
+        remove_what_layout_2_left(&scan.layout_2_buckets);
+
+        for path in &written {
+            assert!(path.exists(), "the conversion removed {}", path.display());
+        }
+        for path in [
+            vms.join("vm-two-exited.json"),
+            vms.join("vm-two-exited.json.lock"),
+            names.join("dead-slot"),
+            pids.join("4000000000.vm-two-exited"),
+        ] {
+            assert!(!path.exists(), "{} of an exited VM stays", path.display());
+        }
+    }
+
+    /// A layout 2 state the scan did not see, because an exchange moved it to a new
+    /// directory index while the bucket was open, is still found through its lock file,
+    /// and its running VM refuses the store.
+    #[tokio::test]
+    async fn a_layout_2_state_seen_only_through_its_lock_file_refuses_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = std::process::id();
+        std::fs::write(dir.path().join(LAYOUT_FILE), "2\n").unwrap();
+        let vms = dir.path().join(VMS_DIR).join("5");
+        std::fs::create_dir_all(&vms).unwrap();
+        std::fs::write(vms.join("vm-two-hidden.json.lock"), "").unwrap();
+        let manager = StateManager::new(dir.path().to_path_buf());
+        let scan = manager.scan_layout().unwrap().unwrap();
+
+        let mut hidden = named_state("vm-two-hidden", "hidden");
+        hidden.pid = Some(me);
+        hidden.pid_start_time = process_start_time(me);
+        std::fs::write(
+            vms.join("vm-two-hidden.json"),
+            serde_json::to_string(&hidden).unwrap(),
+        )
+        .unwrap();
+        let refusal = format!("{:#}", manager.refuse_other_layouts(&scan).unwrap_err());
+        assert!(
+            refusal.contains("'hidden'") && refusal.contains("older fcvm"),
+            "{refusal}"
+        );
     }
 
     /// A launch of layout 2 that checked the marker before the store was converted can

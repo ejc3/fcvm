@@ -3337,12 +3337,14 @@ both.
   the lock file stays, so an older launch and a conversion always exclude each other.
   The marker's content is read: anything but this layout's number and layout 2's is
   refused. **A store of layout 2** (marker `2`, the same families in 16 buckets named by
-  one hex digit) is refused the same way while a VM of it runs, and a launch with none
-  running writes the marker `3` and then removes layout 2's one-digit buckets. A layout 2
-  build refuses a store marked `3`. One whose launch checked the marker before it changed
-  can still write a state afterwards, into a one-digit bucket of `vms/` it makes again;
-  every layout check looks those 16 buckets up by name, so the next command refuses the
-  store while that VM runs. Do not run two fcvm builds of different layouts on one store.
+  one hex digit) is refused the same way while a VM of it runs (a state is found through
+  its file or its lock file, as in `list_vms`), and a launch with none running writes the
+  marker `3` and then removes what of layout 2 belongs to no running VM, and each
+  one-digit bucket that leaves empty (`remove_what_layout_2_left`). A layout 2 build
+  refuses a store marked `3`. One whose launch checked the marker before it changed can
+  still write a state afterwards: nothing of it is removed, and every layout check looks
+  the 16 buckets of `vms/` up by name, so the next command refuses the store while that
+  VM runs. Do not run two fcvm builds of different layouts on one store.
 - **Liveness is read from the caller's own /proc** (`process_liveness`): a state directory
   is used from one PID namespace, which holds because each nesting level has its own data
   directory. Only "no such process" (or a zombie, or another start time) is dead; a /proc
