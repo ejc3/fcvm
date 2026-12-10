@@ -780,10 +780,11 @@ fn remove_what_layout_2_left(buckets: &[PathBuf]) {
                     }
                 } else if let Some(vm_id) = name.strip_suffix(".json.lock") {
                     let state = bucket.join(format!("{vm_id}.json"));
-                    let Ok(file) = std::fs::OpenOptions::new().read(true).open(&path) else {
-                        continue;
-                    };
-                    if let Ok(_held) = Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+                    // The lock now at the path: one another converter unlinked can be
+                    // held here while a launch saves under its replacement.
+                    if let Ok(Some(_held)) =
+                        lock_existing_state_file(&path, FlockArg::LockExclusiveNonblock)
+                    {
                         if std::fs::symlink_metadata(&state).is_err() {
                             let _ = remove_if_exists(&bucket.join(format!("{vm_id}.json.tmp")));
                             let _ = remove_if_exists(&path);
@@ -4832,6 +4833,29 @@ mod tests {
         ] {
             assert!(!path.exists(), "{} of an exited VM stays", path.display());
         }
+    }
+
+    /// The conversion removes a lock file with no state only while it holds the lock that is
+    /// at that path now (`lock_existing_state_file`): a lock it opened before another
+    /// converter unlinked it is held by nobody else, and the launch saving under its
+    /// replacement would lose its temporary file and its lock. No runtime test reaches the
+    /// window between the open and the lock, so this reads the function.
+    #[test]
+    fn a_conversion_removes_a_lock_only_under_the_lock_at_its_path() {
+        let source = include_str!("manager.rs");
+        let start = source
+            .find("fn remove_what_layout_2_left(")
+            .expect("remove_what_layout_2_left");
+        let body = &source[start..];
+        let body = &body[..body.find("\n}\n").expect("the end of the function")];
+        assert!(
+            body.contains("lock_existing_state_file(&path, FlockArg::LockExclusiveNonblock)"),
+            "remove_what_layout_2_left does not lock through lock_existing_state_file"
+        );
+        assert!(
+            !body.contains("Flock::lock("),
+            "remove_what_layout_2_left locks a lock file it opened itself"
+        );
     }
 
     /// A layout 2 state the scan did not see, because an exchange moved it to a new
