@@ -1274,16 +1274,21 @@ pub fn bind(
     make_dir(&runtime.dir.join("state"), 0o755, owner, host)?;
     // Before the binding: a command that follows it can trust what this says. With no
     // binding to replace (a first binding, or one removed by hand while VMs may run), a VM
-    // of this boot may keep its record in another runtime directory, so none is written.
-    if let Some(earlier) = scan
+    // of this boot may keep its record in another runtime directory, so there is none, also
+    // when an earlier binding of this boot to this directory wrote one.
+    let marker = runtime.dir.join(EARLIER_BOOT_FILE);
+    match scan
         .binding
         .as_ref()
         .filter(|binding| binding.boot_id != host.boot_id)
     {
-        publish(
-            &runtime.dir.join(EARLIER_BOOT_FILE),
-            format!("{}\n", earlier.boot_id).as_bytes(),
-        )?;
+        Some(earlier) => publish(&marker, format!("{}\n", earlier.boot_id).as_bytes())?,
+        None => match std::fs::remove_file(&marker) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error).with_context(|| format!("removing {}", marker.display()))
+            }
+            _ => {}
+        },
     }
     let binding = Binding {
         runtime_dir: runtime.dir.clone(),

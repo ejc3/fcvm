@@ -2930,6 +2930,55 @@ mod tests {
         drop(live);
     }
 
+    /// #2441: a runtime directory bound again in this boot with no binding to replace runs no
+    /// disk scan, though its first binding of the boot replaced an earlier boot's. Bound
+    /// after a reboot to A, the binding removed, a VM started bound to B, the binding removed
+    /// again and the store bound to A again: a scan in A sees none of the VM's records in B.
+    #[tokio::test]
+    async fn a_runtime_directory_bound_again_with_no_binding_to_replace_runs_no_disk_scan() {
+        use crate::runtime_dir::{bind, Access};
+        let (root, _runtime, records) = two_areas();
+        let data = root.path();
+        let (host, earlier) = this_and_an_earlier_boot();
+        let binding = data.join("state").join("runtime");
+        bind(
+            data,
+            &located_at(data, "a", &earlier),
+            Access::Write,
+            &earlier,
+        )
+        .unwrap();
+        let first = bind(data, &located_at(data, "a", &host), Access::Write, &host)
+            .unwrap()
+            .unwrap()
+            .dir;
+        std::fs::remove_file(&binding).unwrap();
+        let other = bind(data, &located_at(data, "b", &host), Access::Write, &host)
+            .unwrap()
+            .unwrap()
+            .dir;
+        let started = new_vm_id();
+        let live = Owner::begin_vm_in(&other, &started).unwrap();
+        let live_disk = crate::paths::vm_disk_dir_under(data, &started);
+        live.record(Resource::RuntimeDir {
+            path: live_disk.clone(),
+        })
+        .unwrap();
+        disk_of(data, &started);
+        std::fs::remove_file(&binding).unwrap();
+        let again = bind(data, &located_at(data, "a", &host), Access::Write, &host)
+            .unwrap()
+            .unwrap()
+            .dir;
+        assert_eq!(again, first);
+        reclaim_disk_dirs(&in_runtime(&records, &again)).await;
+        assert!(
+            live_disk.exists(),
+            "a scan in a runtime directory bound again with no earlier binding removed a running VM's disk directory"
+        );
+        drop(live);
+    }
+
     /// #2441: a bucket of `vm-disks` that is a link names directories elsewhere, and the scan
     /// leaves them.
     #[tokio::test]
