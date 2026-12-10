@@ -37,15 +37,17 @@ mode = "off"
 allow_seccomp_log = false
 
 # Pinned pasta (passt) build
-# This upstream commit keeps `-a`, `-g` and `-n` on a host with no IPv4
-# interface for pasta to copy its configuration from. Before it, pasta used
-# 169.254.2.1 and 169.254.2.2 there instead, answered ARP for the guest's
-# address, and took the packets the VM's namespace sent to the guest.
+# This upstream commit contains the fix that keeps `-a`, `-g` and `-n` on a
+# host with no IPv4 interface for pasta to copy its configuration from
+# (4e8aa70379a3). Before it, pasta used 169.254.2.1 and 169.254.2.2 there
+# instead, answered ARP for the guest's address, and took the packets the VM's
+# namespace sent to the guest.
 # It also contains 3f57f0382f6a, the addr_seen fix for issue #661: overheard
 # bridge traffic must not retarget inbound port forwarding away from the guest.
-# fcvm carries three patches on top of it (scripts/passt-*.patch): a guard of
-# udp_sock_errs() against a NULL flow, and for the pastas of a namespace pool
-# `--no-neigh-notify` and a reset with a status reply on the control socket.
+# fcvm carries three patches on top of it (scripts/passt-*.patch): a fix that
+# keeps flow_log_() from reading the state of a NULL flow, and for the pastas
+# of a namespace pool `--no-neigh-notify` and a reset with a status reply on
+# the control socket.
 # `fcvm setup` builds pasta into a content-addressed binary. Rootless VMs require
 # that binary while this section is present.
 #
@@ -58,10 +60,10 @@ allow_seccomp_log = false
 # here and in scripts/build-passt.sh, and run it again to upload.
 [pasta]
 repo = "https://passt.top/passt"
-commit = "15980a90f9a60e6ae9a3865bb85d20a3d8379deb"
-archive_sha256 = "72c0bf89ad2cb44bed5832c3304e3f6744b5477daa6f530ade7b05f6a51b2d57"
+commit = "a39d958da8eb1ca6b582648f328408623f0a04e4"
+archive_sha256 = "d71ff2abbf33f826b3bee7b675d80c351f4daf3127f446c8201b81d26ce1d9ad"
 archives = [
-    "https://github.com/ejc3/fcvm/releases/download/passt-15980a90f9a6/passt-15980a90f9a60e6ae9a3865bb85d20a3d8379deb-fcvm-600d7b8f8cad.tar.xz",
+    "https://github.com/ejc3/fcvm/releases/download/passt-a39d958da8eb/passt-a39d958da8eb1ca6b582648f328408623f0a04e4-fcvm-49bcea4bc339.tar.xz",
 ]
 
 # Pinned libseccomp, linked into every Firecracker that `fcvm setup` builds.

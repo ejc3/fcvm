@@ -1,0 +1,64 @@
+From a6d90da684e505e4b1b56c0aa1d26606bdc15658 Mon Sep 17 00:00:00 2001
+From: EJ Campbell <ejc3@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 01:18:20 +0000
+Subject: [PATCH] flow: Don't read the state of a NULL flow in flow_log_()
+
+udp_sock_fwd() always calls udp_sock_errs() with FLOW_SIDX_NONE, so
+uflow is NULL there, and udp_sock_errs() passes it to flow_dbg(),
+flow_perror_ratelimit() and flow_err_ratelimit().
+
+Commit bfbd2deae0c3 ("flow: Handle NULL (unknown) flows in flow logging
+functions") made flow_log__() accept a NULL flow, but the flow_log_()
+macro still reads (f_)->state to pass it as an argument, so these calls
+still dereference NULL. That load is the faulting instruction in the
+report linked below, movzbl (%rdi), %r8d, %r8 being the fifth argument
+of flow_log__(), so bfbd2deae0c3 doesn't fix that crash.
+
+Traffic alone can reach this: an ICMP error arriving between the last
+read of the error queue and getsockopt(SO_ERROR) in udp_sock_errs()
+takes the "Unqueued error" branch.
+
+Read the state in an inline function that returns FLOW_STATE_FREE for a
+NULL flow, which flow_log__() doesn't use then. Testing the address in
+the macro itself makes gcc and clang warn (-Waddress,
+-Wpointer-bool-conversion) at every flow_log() caller when the
+preprocessed source is compiled separately.
+
+Reported-by: Doug Baggett <doug.baggett@gmail.com>
+Link: https://bugzilla.redhat.com/show_bug.cgi?id=2529245
+Fixes: edeb2a26c663 ("udp: Improve messages for errors getting errors")
+Fixes: bfbd2deae0c3 ("flow: Handle NULL (unknown) flows in flow logging functions")
+Signed-off-by: EJ Campbell <ejc3@users.noreply.github.com>
+---
+ flow.h | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/flow.h b/flow.h
+index 3b37ac3..26677c0 100644
+--- a/flow.h
++++ b/flow.h
+@@ -284,9 +284,20 @@ void flow_log__(const struct flow_common *f, int pri, bool perror, bool details,
+ 		enum flow_state state, const char *fmt, ...)
+ 	__attribute__((format(printf, 6, 7)));
+ 
++/**
++ * flow_log_state() - Get the state of a flow for logging, tolerating NULL
++ * @f:		Flow, or NULL if not found
++ *
++ * Return: state of @f, or FLOW_STATE_FREE if @f is NULL
++ */
++static inline enum flow_state flow_log_state(const struct flow_common *f)
++{
++	return f ? f->state : FLOW_STATE_FREE;
++}
++
+ #define flow_log_(f_, pri_, perror_, ...)				\
+ 	flow_log__((f_), (pri_), (perror_), (pri_) > LOG_DEBUG,		\
+-		   (f_)->state, __VA_ARGS__)
++		   flow_log_state(f_), __VA_ARGS__)
+ 
+ #define flow_log(flow_, pri_, perror_, ...)				\
+ 	flow_log_(&(flow_)->f, (pri_), (perror_), __VA_ARGS__)
+-- 
+2.43.0
+
