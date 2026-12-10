@@ -125,3 +125,24 @@ fn the_scan_reads_the_production_source() {
     let in_paths = production_lines(&[], |code| code.contains("fn ensure_data_dir("));
     assert_eq!(in_paths.len(), 1, "{in_paths:?}");
 }
+
+/// `fcvm setup` knows its data directory before the store setup makes the assets directory,
+/// which by default is the data directory: `paths::ensure_dir` makes the data directory
+/// holding an entry only when it knows which directory that is.
+#[test]
+fn setup_knows_the_data_directory_before_the_store_setup() {
+    let source = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands/setup.rs"),
+    )
+    .unwrap();
+    let storage = source
+        .find("crate::setup::ensure_storage(")
+        .expect("setup calls ensure_storage");
+    let from = source[..storage]
+        .rfind("return write_runner_bundle(")
+        .expect("the runner bundle branch comes first");
+    assert!(
+        source[from..storage].contains("paths::init_from_loaded_config(&config);"),
+        "fcvm setup makes the store before it initializes its paths"
+    );
+}

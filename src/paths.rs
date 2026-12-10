@@ -245,8 +245,8 @@ fn ensure_dir_for(dir: &Path, data_dir: Option<&Path>, mode: u32) -> std::io::Re
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    if data_dir == Some(dir) {
-        return ensure_data_dir(dir);
+    if data_dir.is_some_and(|data_dir| names(dir, data_dir)) {
+        return make_dir_holding(dir, crate::reclaim::AREA, 0o1777, mode);
     }
     if let Some(parent) = dir.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         ensure_dir_for(parent, data_dir, mode)?;
@@ -256,6 +256,12 @@ fn ensure_dir_for(dir: &Path, data_dir: Option<&Path>, mode: u32) -> std::io::Re
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
         Err(error) => Err(error),
     }
+}
+
+/// Whether `dir` names the absolute path `data_dir`, taking a relative `dir` against the
+/// working directory.
+fn names(dir: &Path, data_dir: &Path) -> bool {
+    dir == data_dir || std::path::absolute(dir).is_ok_and(|dir| dir == data_dir)
 }
 
 /// Make the data directory `data_dir` when it is missing, already holding the owner
@@ -268,22 +274,38 @@ fn ensure_dir_for(dir: &Path, data_dir: Option<&Path>, mode: u32) -> std::io::Re
 /// through here: [`ensure_dir`] for the configured one, and the callers that are handed a
 /// data directory (`reclaim::owner_dir_in`, `runtime_dir::bind`, `PmemStore::open`).
 pub fn ensure_data_dir(data_dir: &Path) -> std::io::Result<()> {
-    if std::fs::metadata(data_dir).is_ok_and(|metadata| metadata.is_dir()) {
-        return Ok(());
-    }
-    make_dir_holding(data_dir, crate::reclaim::AREA, 0o1777)
+    make_dir_holding(data_dir, crate::reclaim::AREA, 0o1777, 0o777)
 }
 
-/// Make the missing directory `dir` with the directory `child` (permission bits `mode`)
-/// already in it. Both are made under a name of their own beside `dir`, then renamed into
-/// place without replacing a `dir` another process made first (RENAME_NOREPLACE), which
-/// then stands, so `dir` is never seen without `child`. No lock is taken: a flock does not
-/// cross a FUSE map in a nested guest (see `store_buckets`).
-pub(crate) fn make_dir_holding(dir: &Path, child: &str, mode: u32) -> std::io::Result<()> {
+/// Make the directory `dir` (permission bits `mode`, less the umask), when it is missing,
+/// with the directory `child` (permission bits `child_mode`) already in it. Both are made
+/// under a name of their own beside `dir`, then renamed into place without replacing a
+/// `dir` another process made first (RENAME_NOREPLACE), which then stands, so `dir` is
+/// never seen without `child`. No lock is taken: a flock does not cross a FUSE map in a
+/// nested guest (see `store_buckets`). A `dir` that resolves to a directory, through a
+/// symlink too, is left as it is, and one that does not is an error.
+pub(crate) fn make_dir_holding(
+    dir: &Path,
+    child: &str,
+    child_mode: u32,
+    mode: u32,
+) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let context = |error: std::io::Error, what: String| {
         std::io::Error::new(error.kind(), format!("{what}: {error}"))
     };
+    let not_a_directory = || {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("{} exists and is not a directory", dir.display()),
+        )
+    };
+    match std::fs::metadata(dir) {
+        Ok(metadata) if metadata.is_dir() => return Ok(()),
+        Ok(_) => return Err(not_a_directory()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
     let parent = match dir.parent() {
         Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
         Some(parent) => parent,
@@ -291,8 +313,9 @@ pub(crate) fn make_dir_holding(dir: &Path, child: &str, mode: u32) -> std::io::R
         None => return Ok(()),
     };
     let Some(name) = dir.file_name() else {
-        // A path ending in `..`, which names a directory that exists.
-        return Ok(());
+        // A path ending in `..`: it names a directory that exists once the components
+        // before the `..` do, and it is not made itself.
+        return ensure_dir_for(dir, None, mode);
     };
     ensure_dir(parent)?;
     let parent_fd = nix::fcntl::open(
@@ -301,32 +324,35 @@ pub(crate) fn make_dir_holding(dir: &Path, child: &str, mode: u32) -> std::io::R
         nix::sys::stat::Mode::empty(),
     )
     .map_err(|errno| context(errno.into(), format!("opening {}", parent.display())))?;
-    let mut staged_name = std::ffi::OsString::from(".");
-    staged_name.push(name);
-    staged_name.push(format!(".{}", uuid::Uuid::new_v4().simple()));
+    // Not derived from `name`, which can be as long as the filesystem allows.
+    let staged_name = format!(".fcvm-staged.{}", uuid::Uuid::new_v4().simple());
     let staged = parent.join(&staged_name);
     let inner = staged.join(child);
-    std::fs::create_dir(&staged)
+    std::fs::DirBuilder::new()
+        .mode(mode)
+        .create(&staged)
         .map_err(|error| context(error, format!("creating {}", staged.display())))?;
     let made = (|| -> std::io::Result<()> {
         std::fs::DirBuilder::new()
-            .mode(mode)
+            .mode(child_mode)
             .create(&inner)
             .map_err(|error| context(error, format!("creating {}", inner.display())))?;
         // The umask cleared some of the bits.
-        std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(mode))
+        std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(child_mode))
             .map_err(|error| context(error, format!("setting the mode of {}", inner.display())))?;
         failpoint::hit("paths.dir_holding.pre_rename");
         match nix::fcntl::renameat2(
             &parent_fd,
-            staged_name.as_os_str(),
+            std::ffi::OsStr::new(&staged_name),
             &parent_fd,
             name,
             nix::fcntl::RenameFlags::RENAME_NOREPLACE,
         ) {
             Ok(()) => Ok(()),
-            // Another process made it first.
-            Err(nix::errno::Errno::EEXIST) => Ok(()),
+            // Another process made it first, or something that is not a directory (a
+            // dangling symlink) is there.
+            Err(nix::errno::Errno::EEXIST) if dir.is_dir() => Ok(()),
+            Err(nix::errno::Errno::EEXIST) => Err(not_a_directory()),
             Err(errno) => Err(context(
                 errno.into(),
                 format!(
@@ -1221,5 +1247,108 @@ mod data_dir_creation_tests {
             1
         );
         assert!(!data.exists());
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A data directory that is a symlink to a directory is used through the link. The
+    /// link's parent is not writable here, so making anything beside the link fails.
+    #[test]
+    fn a_data_directory_reached_through_a_symlink_is_used_as_it_is() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let fixed = root.path().join("fixed");
+        std::fs::create_dir(&fixed).unwrap();
+        let link = fixed.join("data");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        std::fs::set_permissions(&fixed, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let made = (
+            ensure_data_dir(&link).map_err(|e| e.to_string()),
+            crate::reclaim::owner_dir_in(&link).map_err(|e| format!("{e:#}")),
+            crate::reclaim::owner_dir_under(&link, "cgroup-sweep").map_err(|e| format!("{e:#}")),
+        );
+        std::fs::set_permissions(&fixed, std::fs::Permissions::from_mode(0o755)).unwrap();
+        made.0.unwrap();
+        made.1.unwrap();
+        made.2.unwrap();
+        assert_eq!(names_in(&target), ["cgroup-sweep", "reclaim"]);
+        assert_eq!(names_in(&fixed), ["data"]);
+    }
+
+    /// The staged name does not grow with the data directory's name, so a name as long as
+    /// the filesystem allows can still be made.
+    #[test]
+    fn a_data_directory_with_the_longest_name_is_made() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("d".repeat(255));
+        ensure_data_dir(&data).unwrap();
+        assert_eq!(names_in(&data), ["reclaim"]);
+        assert_eq!(names_in(root.path()), ["d".repeat(255)]);
+    }
+
+    /// A data directory that is a missing parent of a directory made with a mode gets that
+    /// mode, as every directory `ensure_dir_mode` makes does.
+    #[test]
+    fn a_data_directory_made_as_a_parent_takes_the_requested_mode() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        ensure_dir_for(&data.join("memory"), Some(&data), 0o700).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&data) & 0o077, 0, "data is {:o}", mode(&data));
+        assert_eq!(mode(&data.join("memory")) & 0o077, 0);
+        assert_eq!(mode(&data.join("reclaim")), 0o1777);
+    }
+
+    /// A data directory given as a path ending in `..` names a directory once the
+    /// components before the `..` exist, so they are made.
+    #[test]
+    fn a_data_directory_ending_in_dot_dot_has_its_components_made() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("missing").join("..");
+        ensure_data_dir(&data).unwrap();
+        assert!(root.path().join("missing").is_dir());
+        assert!(data.is_dir());
+    }
+
+    /// A data directory that is something other than a directory (a file, a dangling
+    /// symlink) is an error, and the staged copy is removed.
+    #[test]
+    fn a_data_directory_that_is_not_a_directory_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        let dangling = root.path().join("dangling");
+        std::os::unix::fs::symlink(root.path().join("nowhere"), &dangling).unwrap();
+        for data in [&file, &dangling] {
+            let error = ensure_data_dir(data).expect_err(&data.display().to_string());
+            assert!(
+                error.to_string().contains("is not a directory"),
+                "{}: {error}",
+                data.display()
+            );
+            let error = ensure_dir_for(data, Some(data), 0o777).expect_err("ensure_dir");
+            assert!(error.to_string().contains("is not a directory"), "{error}");
+        }
+        assert_eq!(names_in(root.path()), ["dangling", "file"]);
+    }
+
+    /// A relative path that names the data directory reaches the staged rename too.
+    #[test]
+    fn a_relative_path_to_the_data_directory_is_made_holding_an_entry() {
+        let root = tempfile::tempdir().unwrap();
+        // The working directory as getcwd reports it, symlinks resolved.
+        let root_path = root.path().canonicalize().unwrap();
+        let data = root_path.join("data");
+        std::env::set_current_dir(&root_path).unwrap();
+        ensure_dir_for(Path::new("data/output"), Some(&data), 0o777).unwrap();
+        assert_eq!(names_in(&data), ["output", "reclaim"]);
     }
 }

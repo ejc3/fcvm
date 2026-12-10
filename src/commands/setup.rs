@@ -99,13 +99,16 @@ pub async fn cmd_setup(args: SetupArgs) -> Result<()> {
         return write_runner_bundle(&config, &config_path, std::path::Path::new(dir)).await;
     }
 
+    // Load config and initialize paths (with helpful error if config missing). Before the
+    // store setup, which makes the assets directory: when that is the data directory,
+    // paths::ensure_dir makes it holding an entry only once it knows the data directory.
+    let (config, _, _) = load_config(args.config.as_deref())?;
+    paths::init_from_loaded_config(&config);
+
     // Ensure btrfs storage is ready (creates loopback if needed)
     // This must be done before accessing any paths under the configured assets_dir
     crate::setup::ensure_storage(args.config.as_deref()).context("initializing storage")?;
 
-    // Load config and initialize paths (with helpful error if config missing)
-    let (config, _, _) = load_config(args.config.as_deref())?;
-    paths::init_from_loaded_config(&config);
     // Store temps of setups killed before they finished (crate::reclaim). A setup under
     // sudo reclaims root's records, which no rootless launch reads.
     crate::reclaim::reclaim_abandoned().await;

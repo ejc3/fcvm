@@ -365,7 +365,7 @@ pub fn owner_dir_under(data_dir: &Path, area: &str) -> Result<PathBuf> {
     if !present(data_dir) {
         // Made holding `area`: an empty data directory reads as a mount point with nothing
         // mounted (`crate::paths::ensure_data_dir`).
-        crate::paths::make_dir_holding(data_dir, area, 0o1777)
+        crate::paths::make_dir_holding(data_dir, area, 0o1777, 0o777)
             .with_context(|| format!("creating data directory {}", data_dir.display()))?;
     }
     let shared = data_dir.join(area);
