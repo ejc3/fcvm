@@ -13093,8 +13093,11 @@ mod tests {
                 .find("\n    }\n")
                 .or_else(|| body.find("\n}\n"))
                 .expect("ends")];
+            // rustfmt may break a call chain across lines, so the call is looked for with the
+            // whitespace taken out.
+            let flat: String = body.split_whitespace().collect();
             assert!(
-                body.contains(through),
+                flat.contains(through),
                 "{start} no longer goes through {through}"
             );
             for lock in locks {
