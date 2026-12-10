@@ -2013,9 +2013,16 @@ class RendersRecipeTests(unittest.TestCase):
         import tomllib
         conf = host_check().read_conf((RENDERS / "renders.conf").read_text())
         profile = tomllib.loads((HERE.parents[1] / "rootfs-config.toml").read_text())["kernel_profiles"]["nested"]["arm64"]
-        # make install-host-kernel writes the profile's boot_args to GRUB; the check expects these
-        self.assertEqual(conf["RENDERS_BOOT_PARAMS"], profile["boot_args"])
+        # The recorded campaign's line, numa=off included, which the host kernel's own boot_args
+        # dropped: prep writes these to GRUB after make install-host-kernel, replacing those.
         self.assertEqual(conf["RENDERS_BOOT_PARAMS"].split(), ["kvm-arm.mode=nested", "numa=off", "arm64.nv2"])
+        self.assertNotIn("numa=off", profile["host_kernel"]["boot_args"].split())
+        _, phases = renders_phases()
+        prep = phases["prep"]
+        write = prep.index('"$RENDERS_BOOT_PARAMS" > /etc/default/grub.d/99-fcvm.cfg')
+        self.assertLess(prep.index('make install-host-kernel"'), write)
+        self.assertLess(write, prep.index("update-grub", write))
+        self.assertLess(prep.index("update-grub", write), prep.index("renders-kernel"))
         self.assertEqual(conf["RENDERS_HUGEPAGES"], "34000")
 
     def test_prep_installs_fcvms_host_kernel_and_records_grubs_default(self):

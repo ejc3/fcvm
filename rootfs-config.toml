@@ -687,7 +687,8 @@ base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecra
 # .claude/CLAUDE.md "The value is 1, and 2 is a different feature").
 firecracker_args = "--enable-nv2"
 
-# Boot args for nested KVM
+# The nested guest's boot args. numa=off is for the guest only; the host kernel has its
+# own boot_args below.
 boot_args = "kvm-arm.mode=nested numa=off arm64.nv2"
 fuse_readers = 64
 
@@ -705,6 +706,10 @@ patches_dir = "kernel/patches-arm64-host"
 # Kconfig lines set on top of the running kernel's config and checked after olddefconfig:
 # no wireless extensions (#2034).
 config_fragment = "kernel/host-arm64.conf"
+# Written to GRUB by --install-host-kernel. No numa=off: on a two-node host it costs each
+# Firecracker's memory setup about five times the CPU (0.23 to 0.28 CPU-s per start against
+# 0.034 to 0.049, under lru_add_drain_cpu), and the host start rate falls with it.
+boot_args = "kvm-arm.mode=nested arm64.nv2"
 
 # Build inputs for SHA calculation (patches and the config fragment)
 build_inputs = [
