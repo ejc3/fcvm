@@ -389,7 +389,7 @@ fn make_fixture() -> tempfile::TempDir {
     w("scripts/build-passt.sh", "#!/bin/sh\n");
     // A carried passt patch: build-ami.sh folds scripts/passt-*.patch into the
     // AMI cache key so a patch change rebuilds the image.
-    w("scripts/passt-udp-sock-errs-null-flow.patch", "passt\n");
+    w("scripts/passt-flow-log-null-flow.patch", "passt\n");
     w("scripts/install-runner-disk-guard.sh", "#!/bin/sh\n");
     w(
         "scripts/build-ami.sh",

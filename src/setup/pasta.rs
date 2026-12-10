@@ -2,14 +2,16 @@
 //!
 //! The pin contains the upstream addr_seen fix for issue #661, and the fix
 //! that keeps `-a`, `-g` and `-n` on a host without IPv4. On top of it fcvm
-//! carries three patches (see `PATCHES`). The first guards `udp_sock_errs()`
-//! against a NULL flow, so a published UDP port's listening socket cannot crash
-//! pasta on a socket error: upstream's `flow_log__()` now accepts a NULL flow,
-//! but the logging macro reads the flow's state before calling it. The other two serve the pastas of a namespace pool:
+//! carries three patches (see `PATCHES`). The first keeps the `flow_log_()`
+//! macro from reading the state of a NULL flow, so a published UDP port's
+//! listening socket cannot crash pasta on a socket error: upstream's
+//! `flow_log__()` accepts a NULL flow, but the macro read the flow's state
+//! before calling it. It is the fix prepared for upstream, as `git
+//! format-patch` wrote it. The other two serve the pastas of a namespace pool:
 //! `--no-neigh-notify`, and a reset with a status reply on the control socket
-//! (`crate::network::pesto`). fcvm builds pasta on demand into the content-addressed shared
-//! assets directory, so rootless networking does not depend on the host's
-//! distro pasta version.
+//! (`crate::network::pesto`). fcvm builds pasta on demand into the
+//! content-addressed shared assets directory, so rootless networking does not
+//! depend on the host's distro pasta version.
 //!
 //! Build and publication rules:
 //! - The upstream ref is a PINNED COMMIT, not a branch: the binary path is
@@ -38,8 +40,8 @@ use crate::setup::rootfs::PastaConfig;
 /// together by `tests/test_pasta_pin.rs`.
 const PATCHES: &[(&str, &str)] = &[
     (
-        "passt-udp-sock-errs-null-flow.patch",
-        include_str!("../../scripts/passt-udp-sock-errs-null-flow.patch"),
+        "passt-flow-log-null-flow.patch",
+        include_str!("../../scripts/passt-flow-log-null-flow.patch"),
     ),
     (
         "passt-no-neigh-notify.patch",

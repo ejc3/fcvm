@@ -1,14 +1,14 @@
 #!/bin/bash
-# Build the same upstream commit as rootfs-config.toml, plus the one local patch
-# fcvm carries. This commit includes the addr_seen fix for #661, the earlier
+# Build the same upstream commit as rootfs-config.toml, plus the patches fcvm
+# carries. This commit includes the addr_seen fix for #661, the earlier
 # netlink neighbour-sync fix, and the fix that keeps -a, -g and -n on a host
 # without IPv4. The checksum verifies the immutable upstream archive.
 #
 # Local patches (passt-*.patch, kept next to this script) are applied on top, in order:
-#   - passt-udp-sock-errs-null-flow.patch: guards udp_sock_errs() against a NULL
-#     flow, so a published UDP port's listening socket does not crash pasta on a
-#     socket error. Upstream bfbd2deae0c3 makes flow_log__() accept a NULL flow, but
-#     the logging macro still reads the flow's state first.
+#   - passt-flow-log-null-flow.patch: flow_log_() no longer reads the state of a
+#     NULL flow, so udp_sock_errs() on a published UDP port's listening socket
+#     does not crash pasta on a socket error. Prepared for upstream; git format-patch
+#     output, unchanged.
 #   - passt-no-neigh-notify.patch: --no-neigh-notify, for the pastas of a namespace
 #     pool (fcvm netpool serve).
 #   - passt-control-reset-status.patch: a reset over the control socket and a status
@@ -16,17 +16,17 @@
 #     pastas (src/network/pesto.rs).
 set -euo pipefail
 
-PASST_COMMIT="15980a90f9a60e6ae9a3865bb85d20a3d8379deb"
+PASST_COMMIT="a39d958da8eb1ca6b582648f328408623f0a04e4"
 # The same archive from two places, tried in order. passt.top refused TLS
 # handshakes from the runners for hours on 2026-09-24 (#1008), so the first
 # copy is a release asset of this repository; scripts/publish-passt-archive.sh
 # uploads it when the pin moves. The checksum, not the host, decides what is
 # built.
 PASST_TARBALL_URLS="https://github.com/ejc3/fcvm/releases/download/passt-${PASST_COMMIT:0:12}/passt-${PASST_COMMIT}.tar.xz https://passt.top/passt/snapshot/passt-${PASST_COMMIT}.tar.xz"
-PASST_TARBALL_SHA256="8a25c40ecfe7bdace74e3c4966c88846b693dce34f6bf8f09e2b607c25b20d42"
+PASST_TARBALL_SHA256="156080a3260005ca99f428caa800c52e7e326d49ef55d9d8783992a01715eff3"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PASST_PATCHES=(
-    "$SCRIPT_DIR/passt-udp-sock-errs-null-flow.patch"
+    "$SCRIPT_DIR/passt-flow-log-null-flow.patch"
     "$SCRIPT_DIR/passt-no-neigh-notify.patch"
     "$SCRIPT_DIR/passt-control-reset-status.patch"
 )

@@ -33,8 +33,8 @@ scripts/lib/vm-evidence.sh
 scripts/no-sudo.sh
 scripts/normalize-store-ownership.sh
 scripts/passt-control-reset-status.patch
+scripts/passt-flow-log-null-flow.patch
 scripts/passt-no-neigh-notify.patch
-scripts/passt-udp-sock-errs-null-flow.patch
 scripts/phone/aosp-build.sh
 scripts/phone/aosp.sh
 scripts/phone/app.sh

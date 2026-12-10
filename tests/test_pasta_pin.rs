@@ -11,22 +11,24 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-/// The pin is the upstream fix that keeps `-a`, `-g` and `-n` on a host without
-/// IPv4. It also contains 3f57f0382f6a, the upstream merge of the addr_seen fix
-/// for issue #661 that this repo used to carry as a patch (stable patch-id
-/// 340576aef02fa19411e69e3587566f3c4950057a): `git merge-base --is-ancestor
-/// 3f57f0382f6a 15980a90f9a6` holds upstream. Nothing here checks that ancestry,
-/// so a later pin has to be checked the same way.
-const PINNED_COMMIT: &str = "15980a90f9a60e6ae9a3865bb85d20a3d8379deb";
-const ARCHIVE_SHA256: &str = "8a25c40ecfe7bdace74e3c4966c88846b693dce34f6bf8f09e2b607c25b20d42";
+/// The pin contains the upstream fix that keeps `-a`, `-g` and `-n` on a host
+/// without IPv4 (4e8aa70379a3). It also contains 3f57f0382f6a, the upstream
+/// merge of the addr_seen fix for issue #661 that this repo used to carry as a
+/// patch (stable patch-id 340576aef02fa19411e69e3587566f3c4950057a):
+/// `git merge-base --is-ancestor 3f57f0382f6a a39d958da8eb` holds upstream.
+/// Nothing here checks that ancestry, so a later pin has to be checked the same
+/// way.
+const PINNED_COMMIT: &str = "a39d958da8eb1ca6b582648f328408623f0a04e4";
+const ARCHIVE_SHA256: &str = "156080a3260005ca99f428caa800c52e7e326d49ef55d9d8783992a01715eff3";
 
-/// `scripts/passt-udp-sock-errs-null-flow.patch`, carried on top of the pin and
+/// `scripts/passt-flow-log-null-flow.patch`, carried on top of the pin and
 /// applied by both build paths, so it is hashed into the pasta binary's
-/// identity. Pinning its content keeps the patch and the archive from drifting
-/// apart; `the_carried_patch_guards_the_null_flow_udp_error_sites` checks what
-/// the patch does.
-const PATCH_FILE: &str = "scripts/passt-udp-sock-errs-null-flow.patch";
-const PATCH_SHA256: &str = "dadb69ec23b51e9d5d5f86782692c241b43ea7133d603e60f4262d27447aa94a";
+/// identity. It is the fix prepared for upstream, as `git format-patch` wrote
+/// it. Pinning its content keeps the patch and the archive from drifting apart;
+/// `the_carried_patch_keeps_flow_log_from_reading_a_null_flows_state` checks
+/// what the patch does.
+const PATCH_FILE: &str = "scripts/passt-flow-log-null-flow.patch";
+const PATCH_SHA256: &str = "b3301e2cbc804afa1a00bc362a9867fb900c0c9439cbe5869a35bb82b8fde31e";
 
 /// Every carried patch, in the order both builds apply them, pinned by content. The last
 /// two serve the pastas of a namespace pool (`fcvm netpool serve`): an option to run
@@ -36,11 +38,11 @@ const PATCHES: &[(&str, &str)] = &[
     (PATCH_FILE, PATCH_SHA256),
     (
         "scripts/passt-no-neigh-notify.patch",
-        "cfe88631a30c71a7ed7872b9505348253f69d5be2e1fbf35b78c4be7e5058bf8",
+        "cdeb7aac1a12cd0c665a8e0de7ea7984f1d83e1d66a7310049470129343f2490",
     ),
     (
         "scripts/passt-control-reset-status.patch",
-        "92b96a1356fa9414c24efd6e6b2be734b36bd6475c1f69e0d48e30801f73861c",
+        "8de4ab90ab3805e0cd2ba203bee8a63e0ca2023f263c4114431c56300aeb2397",
     ),
 ];
 
@@ -175,72 +177,55 @@ fn both_pasta_builds_fetch_the_archive_from_a_source_off_passt_top_first() {
     );
 }
 
-/// The carried patch guards every flow-specific log call in `udp_sock_errs()`
-/// against a NULL flow. The listening-socket caller `udp_sock_fwd()` passes
-/// `FLOW_SIDX_NONE`, so `uflow` is NULL there, and the flow logging macros read
-/// the flow's `state` field before any level check. Without the guard pasta
-/// dereferences NULL and dies, taking the network from a VM that publishes a UDP
-/// port. This fails if the patch, which both build paths apply to the tree they
-/// compile, stops guarding one of the three sites.
+/// The flow logging macros (`flow_dbg()`, `flow_err_ratelimit()` and the rest)
+/// all go through `flow_log_()`, which passed `(f_)->state` to `flow_log__()`.
+/// `udp_sock_errs()` logs through them with the NULL flow `udp_sock_fwd()` hands
+/// it for a listening socket, so pasta read the state of a NULL flow and died,
+/// taking the network from a VM that publishes a UDP port. This fails if the
+/// carried patch, which both build paths apply to the tree they compile, stops
+/// reading the state in that one macro through `flow_log_state()`, which
+/// returns `FLOW_STATE_FREE` for a NULL flow.
 ///
-/// This is a source-level pin, not a run-time trigger. The crash path needs the
-/// published listening socket to report a socket error, but that socket is
-/// receive-only on the host side: ICMP errors attach only to a socket that sent
-/// a matching datagram, and the datagram-sending flow sockets always carry a
-/// valid flow. So EPOLLERR / an unqueued error on the listening socket cannot be
-/// produced from user space here; triggering it would need kernel fault
-/// injection. The run-time path is therefore not exercised by a test.
+/// This is a source-level pin, not a run-time trigger: the crash needs an ICMP
+/// error queued on the published port's listening socket after
+/// `udp_sock_errs()` emptied its error queue, which this suite cannot produce.
 #[test]
-fn the_carried_patch_guards_the_null_flow_udp_error_sites() {
+fn the_carried_patch_keeps_flow_log_from_reading_a_null_flows_state() {
     let patch = read(PATCH_FILE);
-
-    // The three flow-specific log calls the patch must guard, each with the
-    // non-flow fallback it must add (matching udp_sock_recverr's no-flow logging).
-    let sites = [
-        (
-            "flow_perror_ratelimit(uflow, now,",
-            "err_perror(\"Error reading SO_ERROR\");",
-        ),
-        (
-            "flow_dbg(uflow, \"Unqueued error on UDP socket: %s\",",
-            "debug(\"Unqueued error on UDP socket: %s\",",
-        ),
-        (
-            "flow_err_ratelimit(uflow, now,",
-            "err(\"EPOLLERR event without reported errors\");",
-        ),
-    ];
-
-    let removed: Vec<&str> = patch
-        .lines()
-        .filter(|l| l.starts_with('-') && !l.starts_with("---"))
-        .collect();
-    let added: Vec<&str> = patch
-        .lines()
-        .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
-        .collect();
-
-    for (flow_call, fallback) in sites {
-        assert!(
-            removed.iter().any(|l| l.contains(flow_call)),
-            "patch does not touch the unguarded flow call `{flow_call}`"
-        );
-        assert!(
-            added.iter().any(|l| l.contains(fallback)),
-            "patch does not add the NULL-flow fallback `{fallback}`"
-        );
-    }
-
-    let guards = added.iter().filter(|l| l.contains("if (uflow)")).count();
+    // Only the diff: the commit message above it may hold lines that start
+    // with '-' or '+' too.
+    let diff = &patch[patch.find("\ndiff --git ").expect("the patch has a diff")..];
+    let diff = &diff[..diff.rfind("\n-- \n").unwrap_or(diff.len())];
+    let changed = |sign: char| -> Vec<&str> {
+        diff.lines()
+            .filter(|l| l.starts_with(sign) && !l.starts_with(&sign.to_string().repeat(3)))
+            .map(|l| l[1..].trim())
+            .collect()
+    };
+    assert!(
+        diff.contains("\n--- a/flow.h\n+++ b/flow.h\n"),
+        "the patch must change flow.h, where flow_log_() is defined"
+    );
+    assert!(
+        diff.contains("\n #define flow_log_(f_, pri_, perror_, ...)"),
+        "the patch must change the flow_log_() macro"
+    );
     assert_eq!(
-        guards, 3,
-        "all three sites must be guarded with `if (uflow)`; found {guards}"
+        changed('-'),
+        ["(f_)->state, __VA_ARGS__)"],
+        "the patch must replace the unguarded read of the flow's state, and nothing else"
+    );
+    let added = changed('+');
+    assert_eq!(
+        added.last().copied(),
+        Some("flow_log_state(f_), __VA_ARGS__)"),
+        "flow_log_() must read the state through flow_log_state()"
     );
     assert!(
         added
-            .iter()
-            .any(|l| l.trim_start_matches('+').trim() == "else"),
-        "the guard must fall back with `else`"
+            .contains(&"static inline enum flow_state flow_log_state(const struct flow_common *f)")
+            && added.contains(&"return f ? f->state : FLOW_STATE_FREE;"),
+        "flow_log_state() must return FLOW_STATE_FREE for a NULL flow: {added:?}"
     );
 }
 
@@ -308,18 +293,19 @@ fn said(run: &Output) -> String {
     )
 }
 
-/// How many of the patch's three guards `udp.c` in `tree` carries.
+/// How many times `flow.h` in `tree` carries the patch's guard: 1 once patched.
 fn guards(tree: &Path) -> usize {
-    std::fs::read_to_string(tree.join("udp.c"))
-        .unwrap_or_else(|e| panic!("reading udp.c in {}: {e}", tree.display()))
-        .matches("if (uflow)")
+    std::fs::read_to_string(tree.join("flow.h"))
+        .unwrap_or_else(|e| panic!("reading flow.h in {}: {e}", tree.display()))
+        .matches("return f ? f->state : FLOW_STATE_FREE;")
         .count()
 }
 
 /// A stand-in for the upstream archive: one top-level directory holding a
-/// `Makefile` and the part of `udp.c` the carried patch changes. That part is
-/// read out of the patch (its context and removed lines), so the real patch
-/// applies to it and no copy of upstream's source is kept here.
+/// `Makefile` and the part of `flow.h` the carried patch changes. That part is
+/// read out of the patch (its context and removed lines, up to the signature
+/// `git format-patch` ends it with), so the real patch applies to it and no copy
+/// of upstream's source is kept here.
 struct Fixture {
     dir: tempfile::TempDir,
     archive: PathBuf,
@@ -335,6 +321,9 @@ impl Fixture {
         let mut unpatched = String::new();
         let mut in_hunk = false;
         for line in read(PATCH_FILE).lines() {
+            if line == "-- " {
+                break;
+            }
             if line.starts_with("@@") {
                 in_hunk = true;
             } else if in_hunk && !line.starts_with('+') {
@@ -342,7 +331,7 @@ impl Fixture {
                 unpatched.push('\n');
             }
         }
-        std::fs::write(tree.join("udp.c"), unpatched).unwrap();
+        std::fs::write(tree.join("flow.h"), unpatched).unwrap();
         std::fs::write(tree.join("Makefile"), "all:\n").unwrap();
         let archive = dir.path().join("passt-fixture.tar.xz");
         let packed = Command::new("tar")
@@ -403,7 +392,7 @@ fn a_half_made_source_directory_is_never_built_from() {
     );
     assert_eq!(
         guards(&build),
-        3,
+        1,
         "the next run would build an unpatched tree: it took the half-made directory \
          for a finished one. {}",
         said(&run)
@@ -430,8 +419,8 @@ fn a_kept_source_tree_is_patched_and_serves_a_later_run_without_a_download() {
     let first_build = fx.path("passt-build-0123456789ab.build.first");
     let first = fill_build_dir(&kept, &first_build, &fx.url, &fx.sha256);
     assert!(first.status.success(), "first run: {}", said(&first));
-    assert_eq!(guards(&first_build), 3);
-    assert_eq!(guards(&kept), 3, "the kept tree is not the patched one");
+    assert_eq!(guards(&first_build), 1);
+    assert_eq!(guards(&kept), 1, "the kept tree is not the patched one");
 
     let nowhere = format!("file://{}", fx.path("absent.tar.xz").display());
     let second_build = fx.path("passt-build-0123456789ab.build.second");
@@ -441,7 +430,7 @@ fn a_kept_source_tree_is_patched_and_serves_a_later_run_without_a_download() {
         "a run with a kept tree still needed the archive: {}",
         said(&second)
     );
-    assert_eq!(guards(&second_build), 3);
+    assert_eq!(guards(&second_build), 1);
 }
 
 /// The checksum stops a run before anything is extracted, and nothing appears
@@ -457,7 +446,7 @@ fn an_archive_with_the_wrong_checksum_is_neither_extracted_nor_kept() {
         "a wrong checksum was accepted: {}",
         said(&run)
     );
-    assert!(!build.join("udp.c").exists(), "the archive was extracted");
+    assert!(!build.join("flow.h").exists(), "the archive was extracted");
     assert!(!kept.exists(), "a tree was kept from an unverified archive");
 }
 
@@ -480,7 +469,7 @@ fn a_source_that_fails_falls_through_to_the_next_one() {
             "{first} failed and the pinned archive behind it was not tried: {}",
             said(&run)
         );
-        assert_eq!(guards(&build), 3);
+        assert_eq!(guards(&build), 1);
     }
 
     let kept = fx.path("passt-build-0123456789b0");
@@ -491,5 +480,5 @@ fn a_source_that_fails_falls_through_to_the_next_one() {
         "no source served the archive: {}",
         said(&run)
     );
-    assert!(!build.join("udp.c").exists(), "the archive was extracted");
+    assert!(!build.join("flow.h").exists(), "the archive was extracted");
 }
