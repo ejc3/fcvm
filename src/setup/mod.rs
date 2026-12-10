@@ -339,7 +339,7 @@ pub(crate) async fn lock_store_dir(lock_path: &Path, what: &str) -> Result<Flock
     let dir = lock_path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("store lock {} has no parent", lock_path.display()))?;
-    tokio::fs::create_dir_all(dir)
+    crate::paths::ensure_dir_async(dir)
         .await
         .with_context(|| format!("creating {what} directory"))?;
     give_store_entry_to_invoker(dir);

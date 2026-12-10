@@ -365,7 +365,7 @@ where
              of '{tag}' does not hold"
         );
     }
-    tokio::fs::create_dir_all(&host.snapshots_dir)
+    crate::paths::ensure_dir_async(&host.snapshots_dir)
         .await
         .context("creating snapshot directory")?;
     let dir = host.snapshots_dir.join(tag);
@@ -1278,7 +1278,7 @@ pub(crate) mod tests {
             tag: tag.to_string(),
         };
         let dir = fake.dir();
-        std::fs::create_dir_all(dir.join("disk")).unwrap();
+        crate::paths::ensure_dir(dir.join("disk")).unwrap();
 
         std::fs::write(
             fake.firecracker(),
@@ -1371,7 +1371,7 @@ pub(crate) mod tests {
     pub(crate) fn fake_snapshot_with_externals() -> (Fake, Externals) {
         let fake = fake_snapshot();
         let image_disk = fake.image_cache().join("0123456789abcdef.storage-v2.img");
-        std::fs::create_dir_all(fake.image_cache()).unwrap();
+        crate::paths::ensure_dir(fake.image_cache()).unwrap();
         sparse(
             &image_disk,
             IMAGE_DISK_LEN,

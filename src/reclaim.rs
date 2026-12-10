@@ -363,7 +363,9 @@ pub fn owner_dir_under(data_dir: &Path, area: &str) -> Result<PathBuf> {
     // which every launch would then queue on.
     let present = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
     if !present(data_dir) {
-        make_dir_holding(data_dir, area)
+        // Made holding `area`: an empty data directory reads as a mount point with nothing
+        // mounted (`crate::paths::ensure_data_dir`).
+        crate::paths::make_dir_holding(data_dir, area, 0o1777)
             .with_context(|| format!("creating data directory {}", data_dir.display()))?;
     }
     let shared = data_dir.join(area);
@@ -409,72 +411,6 @@ pub fn owner_dir_under(data_dir: &Path, area: &str) -> Result<PathBuf> {
         );
     }
     Ok(mine)
-}
-
-/// Make the missing directory `dir` with the shared directory `area` (mode 1777) already in
-/// it. Both are made under a name of their own beside `dir`, then renamed into place without
-/// replacing a `dir` another process made first (RENAME_NOREPLACE), which then stands.
-///
-/// Made with a mkdir and then given `area`, `dir` was empty in between, and an empty data
-/// directory on its parent's device is what a mount point with nothing mounted looks like.
-/// The host kernel publish refuses one (`data_dir_is_unmounted` in `setup::kernel`), so a
-/// publish that looked while another publish was making the data directory failed. No lock is
-/// taken: a flock does not cross a FUSE map in a nested guest (see `store_buckets`).
-fn make_dir_holding(dir: &Path, area: &str) -> Result<()> {
-    let parent = match dir.parent() {
-        Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
-        Some(parent) => parent,
-        None => return crate::paths::ensure_dir(dir).map_err(Into::into),
-    };
-    let Some(name) = dir.file_name() else {
-        // A path ending in `..`, which names a directory that exists.
-        return crate::paths::ensure_dir(dir).map_err(Into::into);
-    };
-    crate::paths::ensure_dir(parent).with_context(|| format!("creating {}", parent.display()))?;
-    let parent_fd = nix::fcntl::open(
-        parent,
-        nix::fcntl::OFlag::O_PATH | nix::fcntl::OFlag::O_DIRECTORY | nix::fcntl::OFlag::O_CLOEXEC,
-        nix::sys::stat::Mode::empty(),
-    )
-    .with_context(|| format!("opening {}", parent.display()))?;
-    let mut staged_name = std::ffi::OsString::from(".");
-    staged_name.push(name);
-    staged_name.push(format!(".{}", uuid::Uuid::new_v4().simple()));
-    let staged = parent.join(&staged_name);
-    let shared = staged.join(area);
-    std::fs::create_dir(&staged).with_context(|| format!("creating {}", staged.display()))?;
-    let made = (|| -> Result<()> {
-        std::fs::DirBuilder::new()
-            .mode(0o1777)
-            .create(&shared)
-            .with_context(|| format!("creating {}", shared.display()))?;
-        // The umask cleared some of the bits.
-        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o1777))
-            .with_context(|| format!("setting the mode of {}", shared.display()))?;
-        failpoint::hit("reclaim.data_dir.pre_publish");
-        match nix::fcntl::renameat2(
-            &parent_fd,
-            staged_name.as_os_str(),
-            &parent_fd,
-            name,
-            nix::fcntl::RenameFlags::RENAME_NOREPLACE,
-        ) {
-            Ok(()) => Ok(()),
-            // Another process made it first.
-            Err(nix::errno::Errno::EEXIST) => Ok(()),
-            Err(errno) => Err(errno).with_context(|| {
-                format!(
-                    "renaming {} to {} without replacing (RENAME_NOREPLACE)",
-                    staged.display(),
-                    dir.display()
-                )
-            }),
-        }
-    })();
-    // What was not renamed into place; after the rename these name nothing.
-    let _ = std::fs::remove_dir(&shared);
-    let _ = std::fs::remove_dir(&staged);
-    made
 }
 
 /// A user's owner directory, held open. Every record is created, read, renamed and removed
@@ -1509,7 +1445,7 @@ impl Records {
 }
 
 /// The area of a data directory, and of a runtime directory, that holds owner records.
-const AREA: &str = "reclaim";
+pub(crate) const AREA: &str = "reclaim";
 
 /// The runtime directory, bound for writing: where a VM start keeps its owner record.
 fn bound_runtime_dir() -> Result<PathBuf> {

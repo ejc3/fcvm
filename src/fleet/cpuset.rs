@@ -438,7 +438,7 @@ pub(crate) mod tests {
     ) -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
         let unit = root.path().join("system.slice/agent.service");
-        std::fs::create_dir_all(unit.join("agent")).unwrap();
+        crate::paths::ensure_dir(unit.join("agent")).unwrap();
         std::fs::write(unit.join("cgroup.controllers"), controllers).unwrap();
         std::fs::write(unit.join("cpuset.cpus.effective"), unit_cpus).unwrap();
         for (name, effective) in children {

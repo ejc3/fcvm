@@ -1064,7 +1064,7 @@ async fn gold_steps(
     let id = &cfg.gold_key;
     let tag = tag.to_string();
     let dir = cfg.state_dir.join(id);
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    crate::paths::ensure_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let ref_out = desktop_ref(&cfg.state_dir, id);
     let _ = std::fs::remove_file(&ref_out);
     let t0 = Instant::now();

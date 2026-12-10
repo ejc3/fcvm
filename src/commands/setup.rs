@@ -34,7 +34,7 @@ pub async fn cmd_setup(args: SetupArgs) -> Result<()> {
 
         // Use /tmp for kernel build (no btrfs required)
         paths::init_with_paths("/tmp/fcvm-kernel", "/tmp/fcvm-kernel");
-        std::fs::create_dir_all("/tmp/fcvm-kernel/kernels")?;
+        crate::paths::ensure_dir("/tmp/fcvm-kernel/kernels")?;
         // Store temps of host kernel builds killed before they finished (crate::reclaim).
         crate::reclaim::reclaim_abandoned().await;
 
@@ -83,7 +83,7 @@ pub async fn cmd_setup(args: SetupArgs) -> Result<()> {
     if let Some(dir) = args.vmm_artifacts.as_deref() {
         let (config, _, _) = load_config(args.config.as_deref())?;
         paths::init_from_loaded_config(&config);
-        std::fs::create_dir_all(paths::assets_dir())
+        crate::paths::ensure_dir(paths::assets_dir())
             .with_context(|| format!("creating {}", paths::assets_dir().display()))?;
         return write_vmm_artifacts(&config, std::path::Path::new(dir)).await;
     }
@@ -94,7 +94,7 @@ pub async fn cmd_setup(args: SetupArgs) -> Result<()> {
         let config_path = crate::setup::rootfs::find_config_file(args.config.as_deref())?;
         let (config, _, _) = load_config(args.config.as_deref())?;
         paths::init_from_loaded_config(&config);
-        std::fs::create_dir_all(paths::assets_dir())
+        crate::paths::ensure_dir(paths::assets_dir())
             .with_context(|| format!("creating {}", paths::assets_dir().display()))?;
         return write_runner_bundle(&config, &config_path, std::path::Path::new(dir)).await;
     }
@@ -316,7 +316,7 @@ async fn write_vmm_artifacts(
     dir: &std::path::Path,
 ) -> Result<()> {
     use crate::setup::vmm_artifacts::VmmArtifact;
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    crate::paths::ensure_dir(dir).with_context(|| format!("creating {}", dir.display()))?;
     let arch = std::env::consts::ARCH;
     let libc = crate::setup::kernel::libc_version_tag();
     let mut files: Vec<VmmArtifact> = Vec::new();
@@ -471,7 +471,7 @@ fn stage_runner_bundle(
         .parent()
         .with_context(|| format!("{} has no parent directory", out.display()))?
         .to_path_buf();
-    std::fs::create_dir_all(&parent).with_context(|| format!("creating {}", parent.display()))?;
+    crate::paths::ensure_dir(&parent).with_context(|| format!("creating {}", parent.display()))?;
     let staging = tempfile::Builder::new()
         .prefix(".runner-bundle-")
         .tempdir_in(&parent)
@@ -484,7 +484,7 @@ fn stage_runner_bundle(
     let mut copy = |from: &Path, rel: PathBuf| -> Result<()> {
         let to = root.join(&rel);
         if let Some(parent) = to.parent() {
-            std::fs::create_dir_all(parent)
+            crate::paths::ensure_dir(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
         std::fs::copy(from, &to)

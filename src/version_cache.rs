@@ -251,7 +251,7 @@ fn write_disk_entry(dir: &Path, key: &str, id: &BinaryIdentity, namespace: &str,
         namespace: namespace.to_string(),
         stdout: stdout.to_string(),
     };
-    if std::fs::create_dir_all(dir).is_err() {
+    if crate::paths::ensure_dir(dir).is_err() {
         return;
     }
     // uuid, not pid — separate PID namespaces reuse numbers.

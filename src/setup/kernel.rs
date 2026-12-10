@@ -236,7 +236,7 @@ async fn ensure_url_kernel(profile: &KernelProfile, allow_create: bool) -> Resul
     info!(url = %url, path_in_archive = %archive_path, "downloading kernel");
 
     let cache_dir = paths::cache_dir();
-    tokio::fs::create_dir_all(&cache_dir).await?;
+    crate::paths::ensure_dir_async(&cache_dir).await?;
     super::give_store_entry_to_invoker(&cache_dir);
 
     let tarball_path = cache_dir.join(format!("kernel-{}.tar.zst", url_hash));
@@ -273,7 +273,7 @@ async fn ensure_url_kernel(profile: &KernelProfile, allow_create: bool) -> Resul
     println!("  → Extracting kernel...");
     let extract_dir = super::StoreTemp::new(&cache_dir.join(format!("kernel-{}", url_hash)))?;
     let extract_temp = extract_dir.path();
-    tokio::fs::create_dir_all(extract_temp).await?;
+    crate::paths::ensure_dir_async(extract_temp).await?;
     // A killed root run leaves this directory behind; hand it to the invoker so
     // a rootless operator can remove it.
     super::give_store_entry_to_invoker(extract_temp);
@@ -2259,7 +2259,7 @@ pub async fn install_host_kernel(profile: &KernelProfile, boot_args: Option<&str
 
     // Reclaim the trees of installs killed part way, on every path, the installed one too.
     let build_base = host_kernel_build_dir();
-    std::fs::create_dir_all(&build_base)
+    crate::paths::ensure_dir(&build_base)
         .with_context(|| format!("creating {}", build_base.display()))?;
     reclaim_abandoned_build_trees(&build_base);
     // A publish killed part way runs after its package was installed, so the next install
@@ -2876,7 +2876,7 @@ fn write_json_atomic<T: serde::Serialize>(final_path: &Path, value: &T) -> Resul
     let dir = final_path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("no parent directory for {}", final_path.display()))?;
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    crate::paths::ensure_dir(dir).with_context(|| format!("creating {}", dir.display()))?;
     let tmp = dir.join(format!(
         ".{}.{}.tmp",
         final_path
@@ -5991,7 +5991,7 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
     /// One publisher stopped while it makes the data directory, and a second publisher that
     /// runs its whole publish meanwhile: the second never sees a data directory that is made
     /// but empty, which it would refuse as a mount point with nothing mounted. Both store the
-    /// package. The stop is the `reclaim.data_dir.pre_publish` failpoint, parked, so the
+    /// package. The stop is the `paths.dir_holding.pre_rename` failpoint, parked, so the
     /// interleaving is the same every run.
     #[test]
     fn publishing_a_host_kernel_package_never_sees_a_data_directory_another_publish_is_making() {
@@ -6001,7 +6001,7 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
         let park = t.root.join("park");
         std::fs::create_dir(&park).unwrap();
         failpoint::arm_from_str(&format!(
-            "reclaim.data_dir.pre_publish:park:{}",
+            "paths.dir_holding.pre_rename:park:{}",
             park.display()
         ));
 

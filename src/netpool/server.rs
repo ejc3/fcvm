@@ -137,7 +137,7 @@ impl Namespace {
     /// [`Self::build`], with pasta started or not. A unit test builds without it: pasta is
     /// a setup asset, and the unit lanes run no setup.
     async fn build_with(pid_dir: PathBuf, vm_id: String, pasta: bool) -> Result<Self> {
-        tokio::fs::create_dir_all(&pid_dir)
+        crate::paths::ensure_dir_async(&pid_dir)
             .await
             .with_context(|| format!("creating {}", pid_dir.display()))?;
         let mut network = slot_network(vm_id, pid_dir.clone());
