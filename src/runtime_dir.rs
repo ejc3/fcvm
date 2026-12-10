@@ -910,6 +910,8 @@ fn hold_place(
 
 /// Remove the directories of other boots in `place`. A state in one names a process of a
 /// boot that is over; on tmpfs there is none to remove.
+/// A `PermissionDenied` stops `remove_dir_all` partway, so the rest of that tree stays too
+/// (#2438).
 fn remove_other_boots(place: &Path, this_boot: &std::ffi::OsStr) {
     let Ok(entries) = std::fs::read_dir(place) else {
         return;

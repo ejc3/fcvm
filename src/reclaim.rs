@@ -46,9 +46,9 @@
 //! cannot be read stops the scan with nothing removed. `.disk-scan-done` in this boot's
 //! owner directory marks the scan done for the boot, and `.disk-scan-left` names the disk
 //! directories it has not removed yet; an attempt that leaves work holds off the next for a
-//! minute. A command that does not start a VM (setup, an import) and finds the store bound
-//! to no runtime directory in this boot binds it for writing, as a VM start does, so that
-//! its scan has this boot's records and owner directory.
+//! minute. A command that does not start a VM (setup, an import) never binds the store: on
+//! a store no VM has bound in this boot it has no owner directory of this boot and runs no
+//! disk scan, which the first VM start's sweep runs.
 //!
 //! [`reclaim_abandoned`] is the sweep. It lists every bucket and takes every owner lock it
 //! can without waiting, so its cost grows with the owners alive. The commands that need the
@@ -1392,8 +1392,8 @@ pub struct Records {
     /// not see a record kept there.
     pub store: Option<PathBuf>,
     /// `<runtime>/reclaim/<this user>`: VM owners ([`Owner::begin_vm`]). None when the store
-    /// cannot be bound to a runtime directory in this boot, and then the disk scan does not
-    /// run.
+    /// has no runtime directory in this boot, so no VM of this boot, or when that could not
+    /// be read; then the disk scan does not run.
     pub boot: Option<PathBuf>,
     /// The data directory: the disk directories are in its `vm-disks`.
     pub data_dir: PathBuf,
@@ -1403,8 +1403,8 @@ impl Records {
     /// This user's records for a command that does not start a VM (setup, an import, the
     /// fleet's reap).
     fn for_reader() -> Self {
-        Self::with_boot(reader_boot(|access| {
-            crate::paths::bind_runtime_dir(access)
+        Self::with_boot(reader_boot(|| {
+            crate::paths::bind_runtime_dir(crate::runtime_dir::Access::Read)
                 .map(|bound| bound.then(crate::paths::runtime_dir))
         }))
     }
@@ -1444,26 +1444,24 @@ fn boot_owner_dir() -> Result<PathBuf> {
 }
 
 /// This user's owner directory in this boot's runtime directory, for a command that does not
-/// start a VM. `bind` binds the store for an access and returns its runtime directory, or
-/// `None` for a reader when no VM has bound the store in this boot. Then the store is bound
-/// for writing, as a VM start binds it, so that the disk scan reads the records of the one
-/// runtime directory every start of the boot records in, and marks its progress there. None,
-/// with a warning, when the store cannot be bound: then the disk scan does not run.
-fn reader_boot(
-    mut bind: impl FnMut(crate::runtime_dir::Access) -> Result<Option<PathBuf>>,
-) -> Option<PathBuf> {
-    use crate::runtime_dir::Access;
-    let runtime = match bind(Access::Read) {
-        Ok(Some(runtime)) => Ok(runtime),
-        Ok(None) => bind(Access::Write).and_then(|runtime| {
-            runtime.context("binding the data directory for writing bound no runtime directory")
-        }),
-        Err(error) => Err(error),
-    };
-    runtime
-        .and_then(|runtime| owner_dir_under(&runtime, AREA))
-        .map_err(|error| warn!(error = %format!("{error:#}"), "cannot read this boot's owner records; no disk scan"))
-        .ok()
+/// start a VM. `read` reads the store's binding and returns its runtime directory, or `None`
+/// when no VM has bound the store in this boot. A reader never binds the store: the first
+/// command to bind it chooses the boot's runtime directory, and a setup that chose the
+/// store's own place before `sudo fcvm setup --runtime-dir` made the tmpfs base would keep
+/// every start of the boot on the store. With no binding, or one that cannot be read, there
+/// is no owner directory of this boot and the disk scan does not run; the first VM start's
+/// sweep runs it.
+fn reader_boot(read: impl FnOnce() -> Result<Option<PathBuf>>) -> Option<PathBuf> {
+    match read() {
+        Ok(Some(runtime)) => owner_dir_under(&runtime, AREA)
+            .map_err(|error| warn!(error = %format!("{error:#}"), "cannot read this boot's owner records"))
+            .ok(),
+        Ok(None) => None,
+        Err(error) => {
+            warn!(error = %format!("{error:#}"), "cannot locate this boot's owner records");
+            None
+        }
+    }
 }
 
 /// Whether `name` is a VM id: `vm-` and 32 lowercase hex digits (`generate_vm_id`).
@@ -2659,8 +2657,8 @@ mod tests {
         assert!(!records.boot.as_ref().unwrap().join(DISK_SCAN_LEFT).exists());
     }
 
-    /// How a command over the data directory `data` that does not start a VM binds the store,
-    /// as `Records::for_reader` does, with the runtime directory under `data/base`.
+    /// `crate::runtime_dir::bind` of the data directory `data` for an access, with the runtime
+    /// directory under `data/base`: the tests' `crate::paths::bind_runtime_dir`.
     fn binder(
         data: &Path,
     ) -> impl FnMut(crate::runtime_dir::Access) -> Result<Option<PathBuf>> + '_ {
@@ -2677,73 +2675,66 @@ mod tests {
         }
     }
 
-    /// After a reboot, a command that does not start a VM (setup, an import) can run before
-    /// any VM start has bound the store. It binds the store for writing, as a start does,
-    /// and its sweep removes the disk directories no record names. One the store records
-    /// stays.
+    /// A command that does not start a VM (setup, an import) never binds the store. On a
+    /// store no VM has bound in this boot it gets no owner directory of this boot, writes no
+    /// binding, makes no runtime directory, and its sweep removes no disk directory: the
+    /// first VM start binds the store, and its sweep runs the scan.
     #[tokio::test]
-    async fn a_reader_on_an_unbound_store_removes_the_disk_dirs_of_an_earlier_boot() {
-        let (root, _runtime, records) = two_areas();
-        let rebooted = disk_of(root.path(), &new_vm_id());
-        let old_build_id = new_vm_id();
-        let old_build = Owner::begin_in(records.store.as_ref().unwrap(), &old_build_id).unwrap();
-        let old_build_disk = disk_of(root.path(), &old_build_id);
-        old_build
-            .record(Resource::RuntimeDir {
-                path: old_build_disk.clone(),
-            })
-            .unwrap();
-        let reader = Records {
-            boot: reader_boot(binder(root.path())),
-            ..records.clone()
-        };
-        let swept = reclaim_records(&reader).await;
-        assert!(
-            !rebooted.exists(),
-            "a disk directory no record names stayed"
-        );
-        assert!(
-            old_build_disk.exists(),
-            "a disk directory recorded on the store was removed"
-        );
-        assert_eq!(swept.resources, 1, "{swept:?}");
-        drop(old_build);
-    }
-
-    /// A VM start that binds the store, records its disk directory and makes it after a
-    /// reader found the store unbound is in the runtime directory the reader's own binding
-    /// for writing then finds, so the reader's scan leaves its disk directory alone.
-    #[tokio::test]
-    async fn a_reader_on_an_unbound_store_leaves_a_live_vms_disk_dir_alone() {
-        use crate::runtime_dir::Access;
+    async fn a_reader_on_an_unbound_store_binds_nothing_and_removes_nothing() {
         let (root, _runtime, records) = two_areas();
         let data = root.path();
         let rebooted = disk_of(data, &new_vm_id());
-        let started = new_vm_id();
-        let live_disk = crate::paths::vm_disk_dir_under(data, &started);
-        let mut live = None;
-        let mut bind = binder(data);
-        let boot = reader_boot(|access| {
-            if access == Access::Write && live.is_none() {
-                // The start, between the reader's read and its binding for writing.
-                let runtime = bind(Access::Write)?.context("the start bound nothing")?;
-                let owner = Owner::begin_vm_in(&runtime, &started)?;
-                owner.record(Resource::RuntimeDir {
-                    path: live_disk.clone(),
-                })?;
-                disk_of(data, &started);
-                live = Some(owner);
-            }
-            bind(access)
-        });
-        assert!(live.is_some(), "the reader read a bound store");
+        let mut read = binder(data);
+        let boot = reader_boot(|| read(crate::runtime_dir::Access::Read));
+        assert_eq!(boot, None);
+        assert!(
+            !data.join("state").join("runtime").exists(),
+            "the reader bound the store"
+        );
+        assert!(
+            !data.join("base").exists(),
+            "the reader made a runtime directory"
+        );
         reclaim_records(&Records {
             boot,
             ..records.clone()
         })
         .await;
-        assert!(!rebooted.exists(), "the scan removed nothing");
-        assert!(live_disk.exists(), "a live VM's disk directory was removed");
+        assert!(rebooted.exists(), "a reader removed a disk directory");
+    }
+
+    /// A start bound the store and holds the record of its disk directory, and then the
+    /// runtime directory's record of the store is gone, so the binding names a directory
+    /// this process cannot see serving the store (as in a container with its own /run). A
+    /// reader gets no owner directory of this boot, and its sweep leaves the start's disk
+    /// directory, whose record it cannot read.
+    #[tokio::test]
+    async fn a_reader_that_cannot_see_the_bound_runtime_dir_removes_no_disk_dir() {
+        use crate::runtime_dir::Access;
+        let (root, _runtime, records) = two_areas();
+        let data = root.path();
+        let mut bind = binder(data);
+        let runtime = bind(Access::Write).unwrap().unwrap();
+        let started = new_vm_id();
+        let live = Owner::begin_vm_in(&runtime, &started).unwrap();
+        let live_disk = crate::paths::vm_disk_dir_under(data, &started);
+        live.record(Resource::RuntimeDir {
+            path: live_disk.clone(),
+        })
+        .unwrap();
+        disk_of(data, &started);
+        std::fs::remove_file(runtime.join("store")).unwrap();
+        let boot = reader_boot(|| bind(Access::Read));
+        assert_eq!(boot, None);
+        reclaim_records(&Records {
+            boot,
+            ..records.clone()
+        })
+        .await;
+        assert!(
+            live_disk.exists(),
+            "a running VM's disk directory was removed"
+        );
         drop(live);
     }
 
