@@ -624,14 +624,20 @@ pub fn main_if_agent() -> Option<Result<()>> {
 }
 
 /// The executable to start an agent from: this process's own when its `main` begins with
-/// [`main_if_agent`], otherwise the `fcvm` beside it or one directory up (a test binary in
-/// `target/<profile>/deps`).
+/// [`main_if_agent`], otherwise the nearest `fcvm` file in the directories above it, at most
+/// [`TEST_BINARY_DEPTH`] up: a test binary sits in `target/<profile>/deps` before Cargo 1.100
+/// and in `target/<profile>/build/<package>/<hash>/out` from 1.100 on, and the `fcvm` it
+/// needs is in `target/<profile>`.
 pub fn executable() -> Result<std::path::PathBuf> {
     executable_for(
         CAN_BE_AGENT.load(std::sync::atomic::Ordering::Relaxed),
         || std::env::current_exe().context("finding this executable"),
     )
 }
+
+/// How many directories above a test binary [`executable`] looks for `fcvm`: from
+/// `target/<profile>/build/<package>/<hash>/out/<test>` up to `target/<profile>`.
+const TEST_BINARY_DEPTH: usize = 5;
 
 fn executable_for(
     can_be_agent: bool,
@@ -645,7 +651,7 @@ fn executable_for(
     }
     let current = current()?;
     let mut tried = Vec::new();
-    for dir in current.ancestors().skip(1).take(2) {
+    for dir in current.ancestors().skip(1).take(TEST_BINARY_DEPTH) {
         let candidate = dir.join("fcvm");
         if candidate.is_file() {
             return Ok(candidate);
@@ -1132,6 +1138,26 @@ mod tests {
         assert_eq!(from, std::path::Path::new("/proc/self/exe"));
         let missing = executable_for(false, || Ok("/nonexistent/deps/test-binary".into()));
         assert!(format!("{:#}", missing.unwrap_err()).contains("/nonexistent/fcvm"));
+    }
+
+    /// A test binary finds the `fcvm` in its profile directory in both of Cargo's build
+    /// directory layouts: `<profile>/deps/<test>`, and from Cargo 1.100 on
+    /// `<profile>/build/<package>/<hash>/out/<test>`, whose `build/fcvm` is a directory.
+    #[test]
+    fn a_test_binary_finds_the_fcvm_of_its_profile_in_either_cargo_layout() {
+        let target = tempfile::tempdir().unwrap();
+        let profile = target.path().join("release");
+        let new_layout = profile.join("build/fcvm/0123456789abcdef/out");
+        std::fs::create_dir_all(&new_layout).unwrap();
+        std::fs::create_dir_all(profile.join("deps")).unwrap();
+        std::fs::write(profile.join("fcvm"), b"").unwrap();
+        for test in [
+            profile.join("deps/fcvm-0123456789abcdef"),
+            new_layout.join("fcvm-0123456789abcdef"),
+        ] {
+            let found = executable_for(false, || Ok(test.clone())).unwrap();
+            assert_eq!(found, profile.join("fcvm"), "from {}", test.display());
+        }
     }
 
     /// A caller that stops waiting for its reply does not put the next request out of

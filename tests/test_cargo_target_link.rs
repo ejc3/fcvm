@@ -1906,10 +1906,31 @@ fn run_direct_target_pruner(
     command.output().expect("run target pruner directly")
 }
 
+/// Every regular file under `dir`, at any depth. The fixture's artifacts sit in
+/// `debug/deps` and `debug/build/<package>-<hash>/out` before Cargo 1.100, and in
+/// `debug/build/<package>/<hash>/out` from 1.100 on.
+fn fixture_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir)
+            .unwrap_or_else(|error| panic!("read Cargo fixture directory {dir:?}: {error}"))
+        {
+            let entry = entry.expect("read Cargo fixture entry");
+            let kind = entry.file_type().expect("Cargo fixture entry type");
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file() {
+                files.push(entry.path());
+            }
+        }
+    }
+    files
+}
+
 fn find_fixture_rlib(target: &Path) -> PathBuf {
-    std::fs::read_dir(target.join("debug/deps"))
-        .expect("read Cargo fixture deps")
-        .map(|entry| entry.expect("read Cargo fixture dep entry").path())
+    fixture_files(&target.join("debug"))
+        .into_iter()
         .find(|path| {
             path.file_name()
                 .and_then(|name| name.to_str())
@@ -1919,11 +1940,9 @@ fn find_fixture_rlib(target: &Path) -> PathBuf {
 }
 
 fn find_fixture_generated_source(target: &Path) -> PathBuf {
-    std::fs::read_dir(target.join("debug/build"))
-        .expect("read Cargo fixture build directories")
-        .map(|entry| entry.expect("read Cargo fixture build entry").path())
-        .map(|path| path.join("out/generated.rs"))
-        .find(|path| path.exists())
+    fixture_files(&target.join("debug/build"))
+        .into_iter()
+        .find(|path| path.ends_with("out/generated.rs"))
         .expect("find build-script generated source")
 }
 
@@ -2269,12 +2288,24 @@ fn target_pruner_blocks_a_leased_link_creator_and_skips_external_aliases() {
 /// Cargo follows its fingerprint paths. A symlink or special file inside `.fingerprint` cannot
 /// be invalidated through the no-follow target walker, so payload reclamation must fail before
 /// touching any output rather than leave an external valid fingerprint beside a zero binary.
+///
+/// Cargo keeps fingerprints in `<profile>/.fingerprint/<unit>-<hash>` before 1.100 and in
+/// `<profile>/build/<package>/<hash>/fingerprint` from 1.100 on; the pruner must know both.
 #[test]
 fn target_pruner_refuses_a_nonregular_fingerprint_before_payload_reclaim() {
+    for fingerprint in [
+        "debug/.fingerprint/cache-fixture-0123456789abcdef",
+        "debug/build/cache-fixture/0123456789abcdef/fingerprint",
+    ] {
+        refuses_a_nonregular_fingerprint_at(fingerprint);
+    }
+}
+
+fn refuses_a_nonregular_fingerprint_at(fingerprint: &str) {
     let root = tempfile::tempdir().expect("target root");
     let external = tempfile::tempdir().expect("external fingerprint root");
     let target = root.path().join("candidate");
-    let fingerprint = target.join("debug/.fingerprint/cache-fixture");
+    let fingerprint = target.join(fingerprint);
     std::fs::create_dir_all(&fingerprint).expect("create fingerprint directory");
     let external_fingerprint = external.path().join("fingerprint");
     std::fs::write(&external_fingerprint, b"valid external fingerprint")
