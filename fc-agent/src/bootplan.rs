@@ -101,15 +101,17 @@ impl RetryLog {
     }
 
     /// The lines to print for one failed attempt at `now` (time since the loop began).
-    /// `summary` is the error on one line, `detail` its full form.
-    pub fn failed(&mut self, summary: &str, detail: &str, now: std::time::Duration) -> Vec<String> {
+    /// `summary` is the error and its causes on one line (`{:#}`): every line printed here
+    /// carries the `[fc-agent]` marker, which is what gets a line past a nested fcvm
+    /// (see `console::warning`).
+    pub fn failed(&mut self, summary: &str, now: std::time::Duration) -> Vec<String> {
         let known = self.shown.iter().any(|shown| shown == summary);
         if !known && self.shown.len() < RETRY_ERRORS_SHOWN {
             self.shown.push(summary.to_string());
             self.repeats = 0;
             self.last_line = now;
             return vec![
-                format!("[fc-agent] boot plan not ready: {detail}"),
+                format!("[fc-agent] boot plan not ready: {summary}"),
                 "[fc-agent] retrying every 500ms; this error is printed once, then counted"
                     .to_string(),
             ];
@@ -479,18 +481,18 @@ mod tests {
         // One attempt every 500 ms for 25 s, all failing the same way.
         for attempt in 0..50u64 {
             let now = std::time::Duration::from_millis(attempt * 500);
-            printed.extend(log.failed("cannot reach the MMDS", "Error {\n  cannot reach\n}", now));
+            printed.extend(log.failed("cannot reach the MMDS: connection refused", now));
             assert!(!log.verbose());
         }
         let full: Vec<&String> = printed
             .iter()
-            .filter(|line| line.contains("Error {"))
+            .filter(|line| line.contains("not ready: cannot reach the MMDS"))
             .collect();
         assert_eq!(full.len(), 1, "{printed:?}");
         assert_eq!(printed.len(), 4, "{printed:?}");
         assert!(
             printed[2]
-                .contains("still not ready after 20 more attempts (10 s): cannot reach the MMDS"),
+                .contains("still not ready after 20 more attempts (10 s): cannot reach the MMDS: connection refused"),
             "{printed:?}"
         );
         assert!(
@@ -498,17 +500,12 @@ mod tests {
             "{printed:?}"
         );
         // A different failure is new evidence: in full, at once.
-        let other = log.failed(
-            "HTTP 500",
-            "Error { HTTP 500 }",
-            std::time::Duration::from_secs(26),
-        );
+        let other = log.failed("HTTP 500", std::time::Duration::from_secs(26));
         assert_eq!(other.len(), 2, "{other:?}");
-        assert!(other[0].ends_with("Error { HTTP 500 }"), "{other:?}");
+        assert!(other[0].ends_with("not ready: HTTP 500"), "{other:?}");
         // The first error coming back is not new: it is counted, not printed again.
         let back = log.failed(
-            "cannot reach the MMDS",
-            "Error {\n  cannot reach\n}",
+            "cannot reach the MMDS: connection refused",
             std::time::Duration::from_secs(27),
         );
         assert!(back.is_empty(), "{back:?}");

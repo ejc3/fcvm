@@ -1209,11 +1209,9 @@ mod tests {
                 format!("{error:#}").contains("parsing the plan (HTTP 503)"),
                 "the error does not say which step failed: {error:#}"
             );
-            console.extend(retries.failed(
-                &format!("{error:#}"),
-                &format!("{error:?}"),
-                Duration::from_millis(attempt * 500),
-            ));
+            console.extend(
+                retries.failed(&format!("{error:#}"), Duration::from_millis(attempt * 500)),
+            );
             if attempt == 0 {
                 after_first = console.len();
             }

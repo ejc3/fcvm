@@ -509,6 +509,19 @@ const QUIESCE_PHASE_TIMEOUT: Duration = Duration::from_secs(5);
 
 static CONSOLE: OnceLock<Arc<ConsoleShared>> = OnceLock::new();
 
+/// An agent warning about `error`, `[fc-agent] WARNING: <what>: <the error and its causes>`,
+/// on one line.
+///
+/// fcvm keeps a guest console line above DEBUG only when it carries the `[fc-agent]` marker
+/// (`console_line_is_important` in src/utils.rs). `{:?}` prints an anyhow error's causes
+/// under "Caused by:", each on a line of its own without the marker, so a job log had the
+/// warning and never its cause: in L3, `clock sync failed: connecting to host boot-plan
+/// vsock port` arrived in 5 of 6 runs of `test_nested_l3`, with nothing to say why (#2250).
+/// `{:#}` joins the causes with ": " on the warning's own line.
+pub fn warning(what: &str, error: &anyhow::Error) -> String {
+    format!("[fc-agent] WARNING: {what}: {error:#}")
+}
+
 /// fc-agent's `eprintln!`: the line in one write. Panics if the write fails, as std's does.
 pub fn eprint_line(args: std::fmt::Arguments<'_>) {
     if let Err(e) = write_line(&mut std::io::stderr().lock(), args) {
@@ -2907,5 +2920,65 @@ mod tests {
         // A guest the handshake finds is not a restored clone ends the window.
         assert!(container
             .contains("ifresult!=CacheResult::WarmStart{crate::console::end_restore_log();}"));
+    }
+
+    /// An agent warning carries the error's causes on its own line. With `{:?}` they were
+    /// lines of their own under "Caused by:", which fcvm logs at DEBUG because they lack
+    /// the `[fc-agent]` marker, so a nested guest's warning reached the host without its
+    /// cause (#2250).
+    #[test]
+    fn a_warning_carries_the_whole_error_chain_on_one_line() {
+        let error = anyhow::anyhow!("Connection timed out (os error 110)")
+            .context("connecting vsock")
+            .context("connecting to host boot-plan vsock port");
+        let line = warning("clock sync failed", &error);
+        assert_eq!(
+            line,
+            "[fc-agent] WARNING: clock sync failed: connecting to host boot-plan vsock port: \
+             connecting vsock: Connection timed out (os error 110)"
+        );
+        assert!(!line.contains('\n'), "{line:?}");
+    }
+
+    /// No agent line prints an error with `{:?}`, whose causes land on lines without the
+    /// `[fc-agent]` marker. Only the code above each file's test module is searched, and
+    /// comment lines are skipped.
+    #[test]
+    fn no_agent_line_prints_an_error_with_debug() {
+        let sources = [
+            ("agent.rs", include_str!("agent.rs")),
+            ("bootplan.rs", include_str!("bootplan.rs")),
+            ("container.rs", include_str!("container.rs")),
+            ("mmds.rs", include_str!("mmds.rs")),
+            ("mounts.rs", include_str!("mounts.rs")),
+            ("network.rs", include_str!("network.rs")),
+            ("restore.rs", include_str!("restore.rs")),
+            ("snapshot_network.rs", include_str!("snapshot_network.rs")),
+            ("system.rs", include_str!("system.rs")),
+            ("vsock.rs", include_str!("vsock.rs")),
+        ];
+        for (name, source) in sources {
+            let code = source
+                .find("\n#[cfg(test)]\nmod tests {")
+                .map_or(source, |end| &source[..end]);
+            let squeezed: String = code
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .flat_map(|line| line.split_whitespace())
+                .collect();
+            for pattern in [
+                "{e:?}",
+                "{err:?}",
+                "{error:?}",
+                "{:?}\",e)",
+                "{:?}\",err)",
+                "{:?}\",error)",
+            ] {
+                assert!(
+                    !squeezed.contains(pattern),
+                    "{name} prints an error with {pattern}; use console::warning or {{:#}}"
+                );
+            }
+        }
     }
 }
