@@ -97,6 +97,10 @@ pub struct Plan {
     /// A direct token each source is sent as its first message, when the coordinator holds
     /// admission keys (never in the URL).
     pub admit: Option<String>,
+    /// The claims when the plan was made: how many there have been, and the tiles lent now.
+    /// A borrowed tile draws its visitor's camera, so a capture is published only if this is
+    /// unchanged once it is encoded.
+    pub lent: (u64, Vec<String>),
 }
 
 /// One encoded still.
@@ -359,7 +363,18 @@ pub async fn run(
             anyhow::Ok((pic, content_type, bytes))
         })
         .await;
+        // A tile lent during the capture drew its visitor's private camera into what was read.
+        let unchanged = match handle.poster_plan().await {
+            Some(p) => p.lent == plan.lent,
+            None => false,
+        };
         match r {
+            Ok(Ok(_)) if !unchanged => {
+                tracing::warn!(
+                    viewpoint = %plan.viewpoint,
+                    "poster not taken: a tile was lent, or the image changed, during the capture"
+                )
+            }
             Ok(Ok((pic, content_type, bytes))) => {
                 tracing::info!(
                     viewpoint = %plan.viewpoint,

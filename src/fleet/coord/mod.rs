@@ -831,6 +831,15 @@ impl Actor {
                             crate::fleet::now_ms() / 1000 + admission::DIRECT_TOKEN_SECS,
                         )
                     });
+                let mut lent: Vec<String> = f
+                    .slots
+                    .values()
+                    .chain(f.ec2.values())
+                    .chain(f.lambda.values())
+                    .filter(|s| s.claim.is_some())
+                    .map(|s| s.id.clone())
+                    .collect();
+                lent.sort();
                 let plan = poster::Plan {
                     step: d.step,
                     arrive_t: d.arrive_t,
@@ -841,6 +850,7 @@ impl Actor {
                     epoch_unix_ms: f.scene.epoch_unix_ms,
                     sources,
                     admit,
+                    lent: (f.claim_count, lent),
                 };
                 let _ = reply.send(Some(plan));
             }
