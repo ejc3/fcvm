@@ -1992,7 +1992,7 @@ async fn prepare_vm_for_lifecycle(
     // The VM's directories outlive this process unless teardown removes them, so they are
     // recorded before anything creates them, and a SIGKILLed run leaves them to the next
     // launch to reclaim (crate::reclaim).
-    let reclaim_owner = crate::reclaim::Owner::begin(&vm_id)?;
+    let reclaim_owner = crate::reclaim::Owner::begin_vm(&vm_id)?;
     let vm_dirs = paths::VmDirs::for_start(&vm_id)?;
     reclaim_owner.record(crate::reclaim::Resource::RuntimeDir {
         path: vm_dirs.runtime.clone(),
@@ -4995,7 +4995,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("prepare_vm_for_lifecycle has no {needle:?}"))
         };
         let reclaimed = at("crate::reclaim::reclaim_abandoned_if_due().await");
-        let owned = at("crate::reclaim::Owner::begin(&vm_id)?");
+        let owned = at("crate::reclaim::Owner::begin_vm(&vm_id)?");
         let recorded = at("crate::reclaim::Resource::RuntimeDir {\n        path: vm_dirs.runtime");
         let recorded_disk =
             at("crate::reclaim::Resource::RuntimeDir {\n        path: vm_dirs.disk");
@@ -5028,7 +5028,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("cmd_snapshot_run_inner has no {needle:?}"))
         };
         let reclaimed = at("crate::reclaim::reclaim_abandoned_if_due().await");
-        let owned = at("crate::reclaim::Owner::begin(&vm_id)?");
+        let owned = at("crate::reclaim::Owner::begin_vm(&vm_id)?");
         let recorded = at("crate::reclaim::Resource::RuntimeDir {\n        path: vm_dirs.runtime");
         let recorded_disk =
             at("crate::reclaim::Resource::RuntimeDir {\n        path: vm_dirs.disk");

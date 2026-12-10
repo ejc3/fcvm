@@ -56,7 +56,7 @@ pub async fn cmd_setup(args: SetupArgs) -> Result<()> {
 
         // Install as host kernel
         println!("\nInstalling host kernel with fcvm patches...");
-        crate::setup::install_host_kernel(&profile, profile.boot_args.as_deref())
+        crate::setup::install_host_kernel(&profile, host_kernel_boot_args(&profile))
             .await
             .context("installing host kernel")?;
 
@@ -758,6 +758,57 @@ mod runner_bundle_tests {
             !body.contains("out.join(&rel)"),
             "files are copied into out directly"
         );
+    }
+}
+
+/// The parameters `--install-host-kernel` writes to GRUB: the host kernel's own, never the
+/// profile's `boot_args`, which are the guest's.
+fn host_kernel_boot_args(profile: &crate::setup::rootfs::KernelProfile) -> Option<&str> {
+    profile
+        .host_kernel
+        .as_ref()
+        .and_then(|h| h.boot_args.as_deref())
+}
+
+#[cfg(test)]
+mod host_kernel_boot_args_tests {
+    use super::host_kernel_boot_args;
+    use crate::setup::rootfs::{Plan, EMBEDDED_CONFIG};
+
+    /// numa=off is the nested guest's. On a two-node host it made each Firecracker's memory
+    /// setup cost 0.23 to 0.28 CPU-s against 0.034 to 0.049 without it, so the host kernel
+    /// must not take it from the guest's line.
+    #[test]
+    fn the_host_kernel_boots_without_the_guests_numa_off() {
+        let plan: Plan = toml::from_str(EMBEDDED_CONFIG).unwrap();
+        let nested = &plan.kernel_profiles["nested"]["arm64"];
+        assert!(nested
+            .boot_args
+            .as_deref()
+            .unwrap()
+            .split(' ')
+            .any(|a| a == "numa=off"));
+        let host: Vec<&str> = host_kernel_boot_args(nested).unwrap().split(' ').collect();
+        assert_eq!(host, ["kvm-arm.mode=nested", "arm64.nv2"]);
+        // The install passes these, not the profile's own.
+        let source = include_str!("setup.rs");
+        assert!(source.contains(
+            "crate::setup::install_host_kernel(&profile, host_kernel_boot_args(&profile))"
+        ));
+        assert!(!source.contains(&format!(
+            "install_host_kernel(&profile, {}",
+            "profile.boot_args"
+        )));
+        for (name, by_arch) in &plan.kernel_profiles {
+            for (arch, profile) in by_arch {
+                if let Some(args) = host_kernel_boot_args(profile) {
+                    assert!(
+                        !args.split(' ').any(|a| a == "numa=off"),
+                        "{name}.{arch}: the host kernel's boot_args hold numa=off"
+                    );
+                }
+            }
+        }
     }
 }
 

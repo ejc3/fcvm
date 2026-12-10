@@ -1037,7 +1037,7 @@ class Workflow(unittest.TestCase):
     def test_a_change_to_anything_in_the_image_builds_it(self):
         inputs = self.inputs()
         # The derivation finds what a hand-written list missed.
-        for known in ("fleet/published-ports.json", "scripts/passt-flow-log-null-flow.patch",
+        for known in ("fleet/published-ports.json", "fleet/windows/fcvm-agent.ps1",
                       "fleet/core/tests/autopilot_lap.json", "fleet/web/core/layout.ts", "src/paths.rs"):
             self.assertIn(known, inputs)
         for event in ("push", "pull_request"):

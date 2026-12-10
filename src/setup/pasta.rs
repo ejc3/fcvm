@@ -2,9 +2,9 @@
 //!
 //! The pin contains the upstream addr_seen fix for issue #661, and the fix
 //! that keeps `-a`, `-g` and `-n` on a host without IPv4. On top of it fcvm
-//! carries six patches (see `PATCHES`). The first keeps the `flow_log_()`
-//! macro from reading the state of a NULL flow, so a published UDP port's
-//! listening socket cannot crash pasta on a socket error: upstream's
+//! carries six patches (`scripts/passt-*.patch`). The first keeps the
+//! `flow_log_()` macro from reading the state of a NULL flow, so a published
+//! UDP port's listening socket cannot crash pasta on a socket error: upstream's
 //! `flow_log__()` accepts a NULL flow, but the macro read the flow's state
 //! before calling it. The rest serve the pastas of a namespace pool:
 //! `--no-neigh-notify`, and a four-patch series that gives the control socket
@@ -15,11 +15,14 @@
 //! depend on the host's distro pasta version.
 //!
 //! Build and publication rules:
-//! - The upstream ref is a PINNED COMMIT, not a branch: the binary path is
-//!   computable offline (no ls-remote, no network-failure fallback paths).
-//! - Patches are EMBEDDED in the fcvm binary (include_str!), not read from the
-//!   repo checkout: builds work from any working directory, and editing a patch
-//!   automatically produces a new content hash (and thus a rebuild).
+//! - The source is ONE ARCHIVE, the pinned commit with the patches already applied,
+//!   made and uploaded by `scripts/publish-passt-archive.sh` and verified here by
+//!   `[pasta] archive_sha256`. Nothing is patched at build time, so the fcvm binary
+//!   carries none of passt's (GPL-2.0-or-later) code; `tests/test_pasta_pin.rs`
+//!   fails if a source embeds a patch again.
+//! - The upstream ref is a PINNED COMMIT, not a branch, and the binary path is a hash
+//!   of the archive's checksum: computable offline (no ls-remote, no network-failure
+//!   fallback paths), and a new patch set, which is a new archive, is a new binary.
 //! - Installs are atomic (temp file + rename) and serialized by an exclusive
 //!   flock, double-checked after acquisition. The temp file's name is unique to
 //!   the builder, because that flock does not hold between VMs that share the
@@ -34,49 +37,14 @@ use tracing::{debug, info};
 use crate::paths;
 use crate::setup::rootfs::PastaConfig;
 
-/// Patches applied on top of the pinned upstream commit, in order.
-/// Embedded so the build is independent of the working directory and the
-/// content hash tracks patch edits automatically. The same file is applied by
-/// `scripts/build-passt.sh` (CI, AMI, runners), and both references are pinned
-/// together by `tests/test_pasta_pin.rs`.
-const PATCHES: &[(&str, &str)] = &[
-    (
-        "passt-flow-log-null-flow.patch",
-        include_str!("../../scripts/passt-flow-log-null-flow.patch"),
-    ),
-    (
-        "passt-no-neigh-notify.patch",
-        include_str!("../../scripts/passt-no-neigh-notify.patch"),
-    ),
-    (
-        "passt-control-1-forget-guest.patch",
-        include_str!("../../scripts/passt-control-1-forget-guest.patch"),
-    ),
-    (
-        "passt-control-2-async-conf-socket.patch",
-        include_str!("../../scripts/passt-control-2-async-conf-socket.patch"),
-    ),
-    (
-        "passt-control-3-reset-request.patch",
-        include_str!("../../scripts/passt-control-3-reset-request.patch"),
-    ),
-    (
-        "passt-control-4-reset-test.patch",
-        include_str!("../../scripts/passt-control-4-reset-test.patch"),
-    ),
-];
-
-/// Content hash for the pasta binary: upstream repo + pinned commit + every
-/// carried patch + the host libc (dynamically linked binaries must not be
-/// shared across incompatible C libraries — same rule as firecracker).
+/// Content hash for the pasta binary: upstream repo + pinned commit + the checksum
+/// of the patched source archive + the host libc (dynamically linked binaries must
+/// not be shared across incompatible C libraries — same rule as firecracker).
 fn compute_pasta_sha(config: &PastaConfig) -> String {
     let mut hasher = Sha256::new();
     hasher.update(config.repo.as_bytes());
     hasher.update(config.commit.as_bytes());
-    for (name, content) in PATCHES {
-        hasher.update(name.as_bytes());
-        hasher.update(content.as_bytes());
-    }
+    hasher.update(config.archive_sha256.as_bytes());
     hasher.update(super::kernel::libc_version_tag().as_bytes());
     let result = hasher.finalize();
     hex::encode(&result[..6])
@@ -95,7 +63,7 @@ pub fn pasta_bin_path(config: &PastaConfig) -> PathBuf {
 ///
 /// With a `[pasta]` config section, the content-addressed build is REQUIRED:
 /// a missing binary is an error pointing at `fcvm setup`, not a silent
-/// fallback to a distro pasta without the upstream fix and the carried patch.
+/// fallback to a distro pasta without the upstream fixes and the carried patches.
 /// Without the section, the system pasta from PATH is used unchanged.
 pub fn get_pasta_for_config(config: Option<&PastaConfig>) -> Result<PathBuf> {
     match config {
@@ -142,10 +110,9 @@ pub async fn ensure_pasta(config: Option<&PastaConfig>) -> Result<Option<PathBuf
 
     let sha = compute_pasta_sha(config);
     println!(
-        "  → Building pasta from {} @ {} ({} patch(es), sha: {})...",
+        "  → Building pasta from {} @ {} with fcvm's patches (sha: {})...",
         config.repo,
         &config.commit[..config.commit.len().min(12)],
-        PATCHES.len(),
         sha
     );
 
@@ -200,29 +167,6 @@ async fn build_pasta(config: &PastaConfig, build_dir: &Path, bin_path: &Path) ->
     .context("extracting the pasta source archive")?;
     if !status.success() {
         bail!("failed to extract {}", archive.display());
-    }
-
-    for (name, content) in PATCHES {
-        let patch_path = build_dir.join(name);
-        tokio::fs::write(&patch_path, content)
-            .await
-            .with_context(|| format!("writing carried patch {}", name))?;
-        let status = super::run_build_as_sudo_invoker(
-            Command::new("git")
-                .args(["apply", "--verbose", name])
-                .current_dir(build_dir),
-        )
-        .status()
-        .await
-        .with_context(|| format!("applying pasta patch {}", name))?;
-        if !status.success() {
-            bail!(
-                "pasta patch {} does not apply to {} @ {} — rebase the patch or move the pin",
-                name,
-                config.repo,
-                &config.commit[..config.commit.len().min(12)]
-            );
-        }
     }
 
     let status = super::run_build_as_sudo_invoker(

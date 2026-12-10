@@ -2636,8 +2636,9 @@ m8gd.metal-24xl. The image makes a host the configuration the recorded figures w
 
 - fcvm's arm64 host kernel (`make install-host-kernel`), booted with
   `kvm-arm.mode=nested numa=off arm64.nv2`. The three are `RENDERS_BOOT_PARAMS` in
-  `fleet/ami/renders/renders.conf`, which a test holds equal to the nested arm64 profile's
-  `boot_args`; the build and every validation boot fail on another kernel, on a missing one of the
+  `fleet/ami/renders/renders.conf`, which the build writes to GRUB after `make
+  install-host-kernel`, in place of the host kernel's own `boot_args` (which leave out
+  `numa=off`); the build and every validation boot fail on another kernel, on a missing one of the
   three, or on any parameter other than them and the base image's (`RENDERS_BOOT_BASE_KEYS`: the
   boot loader's and the cloud image's). A test holds every parameter the campaign's host record
   keeps to one of the three or refused, so none can be present without being recorded.

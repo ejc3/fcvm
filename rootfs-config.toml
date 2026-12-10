@@ -44,24 +44,26 @@ allow_seccomp_log = false
 # namespace sent to the guest.
 # It also contains 3f57f0382f6a, the addr_seen fix for issue #661: overheard
 # bridge traffic must not retarget inbound port forwarding away from the guest.
-# `fcvm setup` builds it, plus the carried patches (scripts/passt-*.patch: a
-# fix that keeps flow_log_() from reading the state of a NULL flow, and for
-# the pastas of a namespace pool `--no-neigh-notify` and a reset with a status
-# reply on the control socket), into a content-addressed binary. Rootless VMs
-# require that binary while this section is present.
+# fcvm carries six patches on top of it (scripts/passt-*.patch): a fix that
+# keeps flow_log_() from reading the state of a NULL flow, and for the pastas
+# of a namespace pool `--no-neigh-notify` and a four-patch series that gives
+# the control socket a reset request answered with a status.
+# `fcvm setup` builds pasta into a content-addressed binary. Rootless VMs require
+# that binary while this section is present.
 #
-# The source comes from the commit's snapshot archive, verified by
-# archive_sha256, from the first of `archives` that serves it. passt.top refused
-# TLS handshakes from the runners for hours on 2026-09-24 (#1008), so the first
-# copy is a release asset of this repository, uploaded by
-# scripts/publish-passt-archive.sh when the pin moves.
+# The source is an archive of the commit with those patches applied, made and
+# uploaded as a release asset of this repository by
+# scripts/publish-passt-archive.sh, which names it after the patches' hash.
+# `fcvm setup` and scripts/build-passt.sh verify archive_sha256 and build it with
+# no patch step, so the fcvm binary carries none of passt's code. After a patch
+# changes or the pin moves, run that script with --print, pin what it prints
+# here and in scripts/build-passt.sh, and run it again to upload.
 [pasta]
 repo = "https://passt.top/passt"
 commit = "a39d958da8eb1ca6b582648f328408623f0a04e4"
-archive_sha256 = "156080a3260005ca99f428caa800c52e7e326d49ef55d9d8783992a01715eff3"
+archive_sha256 = "ad4dd35486329105d13e0c89198d76696c34b7c5c25ee1942c024bfaa4a490b8"
 archives = [
-    "https://github.com/ejc3/fcvm/releases/download/passt-a39d958da8eb/passt-a39d958da8eb1ca6b582648f328408623f0a04e4.tar.xz",
-    "https://passt.top/passt/snapshot/passt-a39d958da8eb1ca6b582648f328408623f0a04e4.tar.xz",
+    "https://github.com/ejc3/fcvm/releases/download/passt-a39d958da8eb/passt-a39d958da8eb1ca6b582648f328408623f0a04e4-fcvm-ec4409ff25fb.tar.xz",
 ]
 
 # Pinned libseccomp, linked into every Firecracker that `fcvm setup` builds.
@@ -688,7 +690,8 @@ base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecra
 # .claude/CLAUDE.md "The value is 1, and 2 is a different feature").
 firecracker_args = "--enable-nv2"
 
-# Boot args for nested KVM
+# The nested guest's boot args. numa=off is for the guest only; the host kernel has its
+# own boot_args below.
 boot_args = "kvm-arm.mode=nested numa=off arm64.nv2"
 fuse_readers = 64
 
@@ -706,6 +709,10 @@ patches_dir = "kernel/patches-arm64-host"
 # Kconfig lines set on top of the running kernel's config and checked after olddefconfig:
 # no wireless extensions (#2034).
 config_fragment = "kernel/host-arm64.conf"
+# Written to GRUB by --install-host-kernel. No numa=off: on a two-node host it costs each
+# Firecracker's memory setup about five times the CPU (0.23 to 0.28 CPU-s per start against
+# 0.034 to 0.049, under lru_add_drain_cpu), and the host start rate falls with it.
+boot_args = "kvm-arm.mode=nested arm64.nv2"
 
 # Build inputs for SHA calculation (patches and the config fragment)
 build_inputs = [

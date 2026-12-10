@@ -3,8 +3,10 @@
 //!
 //! All of them describe running processes and nothing else: a VM's state names an fcvm process by
 //! PID and start time, and that process dies with the host. So they are kept apart from
-//! what must outlive a reboot (a VM's disk directory and the owner record that reclaims
-//! it, snapshots and their working sets), which stays in the data directory. A start
+//! what must outlive a reboot (a VM's disk directory, snapshots and their working sets),
+//! which stays in the data directory. A VM start's owner record is here too
+//! (`<runtime>/reclaim`, `crate::reclaim`): after a reboot the sweep finds the disk
+//! directories no record names. A start
 //! rewrites its state several times, and on btrfs each rewrite is three directory
 //! operations that join a transaction of the store's one tree: with a thousand clones
 //! starting together those operations queued behind each other and behind the clone
@@ -908,6 +910,8 @@ fn hold_place(
 
 /// Remove the directories of other boots in `place`. A state in one names a process of a
 /// boot that is over; on tmpfs there is none to remove.
+/// A `PermissionDenied` stops `remove_dir_all` partway, so the rest of that tree stays too
+/// (#2438).
 fn remove_other_boots(place: &Path, this_boot: &std::ffi::OsStr) {
     let Ok(entries) = std::fs::read_dir(place) else {
         return;
@@ -924,6 +928,13 @@ fn remove_other_boots(place: &Path, this_boot: &std::ffi::OsStr) {
             Ok(()) => tracing::info!(
                 dir = %entry.path().display(),
                 "removed the VM states of an earlier boot"
+            ),
+            // Another uid's entry in it: root's owner directory (`crate::reclaim`) can stay in
+            // a boot tree of a user-bound store place until root is a boot's first writer.
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => tracing::debug!(
+                dir = %entry.path().display(),
+                %error,
+                "cannot remove another user's part of an earlier boot's directory; left"
             ),
             Err(error) => tracing::warn!(
                 dir = %entry.path().display(),

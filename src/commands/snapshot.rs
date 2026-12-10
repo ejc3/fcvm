@@ -3491,7 +3491,7 @@ async fn cmd_snapshot_run_inner(
     // clone leaves it to the next sweep to reclaim (crate::reclaim).
     crate::reclaim::reclaim_abandoned_if_due().await;
     let vm_id = generate_vm_id();
-    let reclaim_owner = crate::reclaim::Owner::begin(&vm_id)?;
+    let reclaim_owner = crate::reclaim::Owner::begin_vm(&vm_id)?;
     let vm_dirs = paths::VmDirs::for_start(&vm_id)?;
     reclaim_owner.record(crate::reclaim::Resource::RuntimeDir {
         path: vm_dirs.runtime.clone(),
@@ -6534,7 +6534,7 @@ async fn cmd_snapshot_run_raw(
 
     crate::reclaim::reclaim_abandoned_if_due().await;
     let vm_id = generate_vm_id();
-    let reclaim_owner = crate::reclaim::Owner::begin(&vm_id)?;
+    let reclaim_owner = crate::reclaim::Owner::begin_vm(&vm_id)?;
     let vm_dirs = paths::VmDirs::for_start(&vm_id)?;
     reclaim_owner.record(crate::reclaim::Resource::RuntimeDir {
         path: vm_dirs.runtime.clone(),
