@@ -30,7 +30,8 @@ pub(crate) struct WorkLane<J> {
 
 struct LaneJobs<J> {
     jobs: VecDeque<J>,
-    /// The lane is in the pool's channel (or held by a worker that is about to send it again).
+    /// The lane is in the pool's channel once, or held by one thread that is about to send it
+    /// or take from it ([`WorkQueue`]).
     sent: bool,
 }
 
@@ -47,6 +48,12 @@ impl<J> Default for WorkLane<J> {
 }
 
 impl<J> WorkLane<J> {
+    #[cfg(test)]
+    fn sent_and_queued(&self) -> (bool, usize) {
+        let queue = self.lock();
+        (queue.sent, queue.jobs.len())
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, LaneJobs<J>> {
         self.queue.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -79,37 +86,116 @@ pub(crate) trait HasWorkLane<J> {
     fn work_lane(&self) -> &WorkLane<J>;
 }
 
-/// The channel a pool's threads wait on. `None` stops one thread.
-pub(crate) struct WorkQueue<L> {
+/// The channel a pool's threads wait on. `None` stops one thread. [`LaneChannel`] is
+/// crossbeam's channel; the interleaving test gives it one it can read.
+pub(crate) trait Channel<L> {
+    fn send(&self, lane: Option<Arc<L>>);
+    /// Blocks for the next message. `None` when nothing can send any more.
+    fn recv(&self) -> Option<Option<Arc<L>>>;
+}
+
+pub(crate) struct LaneChannel<L> {
     tx: crossbeam_channel::Sender<Option<Arc<L>>>,
     rx: crossbeam_channel::Receiver<Option<Arc<L>>>,
 }
 
-impl<L> Default for WorkQueue<L> {
+impl<L> Default for LaneChannel<L> {
     fn default() -> Self {
         let (tx, rx) = crossbeam_channel::unbounded();
         Self { tx, rx }
     }
 }
 
-impl<L> WorkQueue<L> {
+impl<L> Channel<L> for LaneChannel<L> {
+    fn send(&self, lane: Option<Arc<L>>) {
+        // The receiver lives as long as the sender, so the send cannot fail.
+        let _ = self.tx.send(lane);
+    }
+
+    fn recv(&self) -> Option<Option<Arc<L>>> {
+        self.rx.recv().ok()
+    }
+}
+
+/// What a push decided under the lane's lock.
+enum Pushed<J> {
+    /// Queued; the lane was already in the channel or held by a worker.
+    Queued,
+    /// Queued on an empty lane, which the pusher now sends.
+    Send,
+    /// The lane holds its cap.
+    Full(J),
+}
+
+/// What a take decided under the lane's lock.
+enum Taken<J> {
+    /// The lane was cleared after it was sent; the worker waits for the next lane.
+    Empty,
+    /// The lane's last job.
+    Last(J),
+    /// A job of a lane that holds more, which the worker sends again.
+    More(J),
+}
+
+/// The pool's channel of lanes, and the rule that keeps each lane with jobs in it once:
+/// a lane that holds a job is either in the channel exactly once or held by exactly one
+/// thread that is about to send it or take from it, and a lane is never in the channel
+/// twice. [`Self::push`] and [`Self::next`] are each two steps, a decision under the lane's
+/// lock and a send outside it; the interleaving test runs the steps one at a time.
+pub(crate) struct WorkQueue<L, C = LaneChannel<L>> {
+    channel: C,
+    lane: std::marker::PhantomData<L>,
+}
+
+impl<L> Default for WorkQueue<L> {
+    fn default() -> Self {
+        Self::with_channel(LaneChannel::default())
+    }
+}
+
+impl<L, C: Channel<L>> WorkQueue<L, C> {
+    fn with_channel(channel: C) -> Self {
+        Self {
+            channel,
+            lane: std::marker::PhantomData,
+        }
+    }
+
     /// Queue `job` on `lane`. `Err(job)` when the lane already holds `cap` jobs.
     pub(crate) fn push<J>(&self, lane: &Arc<L>, job: J, cap: Option<usize>) -> Result<(), J>
     where
         L: HasWorkLane<J>,
     {
+        self.after_push(lane, Self::push_step(lane, job, cap))
+    }
+
+    /// Under the lane's lock: queue the job, and claim the send if the lane was out of the
+    /// channel.
+    fn push_step<J>(lane: &Arc<L>, job: J, cap: Option<usize>) -> Pushed<J>
+    where
+        L: HasWorkLane<J>,
+    {
         let mut queue = lane.work_lane().lock();
         if cap.is_some_and(|cap| queue.jobs.len() >= cap) {
-            return Err(job);
+            return Pushed::Full(job);
         }
         queue.jobs.push_back(job);
-        if !queue.sent {
-            queue.sent = true;
-            drop(queue);
-            // The receiver lives as long as the queue, so the send cannot fail.
-            let _ = self.tx.send(Some(Arc::clone(lane)));
+        if queue.sent {
+            return Pushed::Queued;
         }
-        Ok(())
+        queue.sent = true;
+        Pushed::Send
+    }
+
+    fn after_push<J>(&self, lane: &Arc<L>, pushed: Pushed<J>) -> Result<(), J> {
+        match pushed {
+            Pushed::Queued => Ok(()),
+            Pushed::Send => {
+                self.channel.send(Some(Arc::clone(lane)));
+                Ok(())
+            }
+            Pushed::Full(job) => Err(job),
+        }
     }
 
     /// The next job and its lane, counted busy on the lane; the caller calls
@@ -120,38 +206,59 @@ impl<L> WorkQueue<L> {
         L: HasWorkLane<J>,
     {
         loop {
-            let lane = self.rx.recv().ok()??;
-            let work = lane.work_lane();
-            let mut queue = work.lock();
-            let Some(job) = queue.jobs.pop_front() else {
-                // Cleared since it was sent.
-                queue.sent = false;
-                continue;
-            };
-            work.busy.fetch_add(1, Ordering::AcqRel);
-            let more = !queue.jobs.is_empty();
-            if !more {
-                queue.sent = false;
+            let lane = self.channel.recv()??;
+            let taken = Self::take_step(&lane);
+            if let Some(job) = self.after_take(&lane, taken) {
+                return Some((lane, job));
             }
-            drop(queue);
-            if more {
-                let _ = self.tx.send(Some(Arc::clone(&lane)));
+        }
+    }
+
+    /// Under the lane's lock: take its next job, counted busy, and keep the lane's send if it
+    /// holds more.
+    fn take_step<J>(lane: &Arc<L>) -> Taken<J>
+    where
+        L: HasWorkLane<J>,
+    {
+        let work = lane.work_lane();
+        let mut queue = work.lock();
+        let Some(job) = queue.jobs.pop_front() else {
+            queue.sent = false;
+            return Taken::Empty;
+        };
+        work.busy.fetch_add(1, Ordering::AcqRel);
+        if queue.jobs.is_empty() {
+            queue.sent = false;
+            Taken::Last(job)
+        } else {
+            Taken::More(job)
+        }
+    }
+
+    fn after_take<J>(&self, lane: &Arc<L>, taken: Taken<J>) -> Option<J> {
+        match taken {
+            Taken::Empty => None,
+            Taken::Last(job) => Some(job),
+            Taken::More(job) => {
+                self.channel.send(Some(Arc::clone(lane)));
+                Some(job)
             }
-            return Some((lane, job));
         }
     }
 
     /// Stop `threads` threads: each takes one stop, behind the lanes queued before it.
     pub(crate) fn stop(&self, threads: usize) {
         for _ in 0..threads {
-            let _ = self.tx.send(None);
+            self.channel.send(None);
         }
     }
+}
 
+impl<L> WorkQueue<L> {
     /// Lanes in the channel.
     #[cfg(test)]
     pub(crate) fn sent(&self) -> usize {
-        self.rx.len()
+        self.channel.rx.len()
     }
 }
 
@@ -275,5 +382,285 @@ mod tests {
             thread.join().expect("a worker panicked");
         }
         assert_eq!(first.work.busy(), 0);
+    }
+
+    /// The channel the interleaving test reads: the lanes in it, in order.
+    #[derive(Default)]
+    struct SeenChannel {
+        queue: std::sync::Mutex<VecDeque<Option<Arc<TestLane>>>>,
+    }
+
+    impl Channel<TestLane> for SeenChannel {
+        fn send(&self, lane: Option<Arc<TestLane>>) {
+            self.queue.lock().unwrap().push_back(lane);
+        }
+
+        fn recv(&self) -> Option<Option<Arc<TestLane>>> {
+            Some(
+                self.queue
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("recv only when not empty"),
+            )
+        }
+    }
+
+    impl SeenChannel {
+        fn len(&self) -> usize {
+            self.queue.lock().unwrap().len()
+        }
+
+        fn lanes(&self) -> usize {
+            self.queue
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| m.is_some())
+                .count()
+        }
+    }
+
+    type Seen = WorkQueue<TestLane, SeenChannel>;
+
+    enum Producer {
+        Next(usize),
+        Pushed(usize, Pushed<u32>),
+        Done,
+    }
+
+    enum Worker {
+        Wait,
+        Holding(Arc<TestLane>),
+        Took(Arc<TestLane>, Taken<u32>),
+        Stopped,
+    }
+
+    enum Actor {
+        Producer(Vec<u32>, Producer),
+        Worker(Worker),
+        Clear(bool),
+        Stop(usize),
+    }
+
+    struct World {
+        queue: Seen,
+        lane: Arc<TestLane>,
+        actors: Vec<Actor>,
+        pushed: usize,
+        taken: usize,
+        cleared: usize,
+    }
+
+    impl World {
+        fn new(producers: &[&[u32]], workers: usize, clear: bool, stop: bool) -> Self {
+            let mut actors: Vec<Actor> = producers
+                .iter()
+                .map(|jobs| Actor::Producer(jobs.to_vec(), Producer::Next(0)))
+                .collect();
+            actors.extend((0..workers).map(|_| Actor::Worker(Worker::Wait)));
+            if clear {
+                actors.push(Actor::Clear(false));
+            }
+            if stop {
+                actors.push(Actor::Stop(workers));
+            }
+            Self {
+                queue: Seen::with_channel(SeenChannel::default()),
+                lane: lane("only"),
+                actors,
+                pushed: 0,
+                taken: 0,
+                cleared: 0,
+            }
+        }
+
+        fn enabled(&self) -> Vec<usize> {
+            let waiting = self.queue.channel.len() > 0;
+            (0..self.actors.len())
+                .filter(|&i| match &self.actors[i] {
+                    Actor::Producer(_, Producer::Done) => false,
+                    Actor::Producer(..) => true,
+                    Actor::Worker(Worker::Wait) => waiting,
+                    Actor::Worker(Worker::Stopped) => false,
+                    Actor::Worker(_) => true,
+                    Actor::Clear(done) => !done,
+                    Actor::Stop(left) => *left > 0,
+                })
+                .collect()
+        }
+
+        /// One step of actor `i`: a decision under the lane's lock, or a channel operation.
+        fn step(&mut self, i: usize) {
+            let actor = std::mem::replace(&mut self.actors[i], Actor::Clear(true));
+            self.actors[i] = match actor {
+                Actor::Producer(jobs, Producer::Next(at)) => {
+                    self.pushed += 1;
+                    let pushed = Seen::push_step(&self.lane, jobs[at], None);
+                    Actor::Producer(jobs, Producer::Pushed(at, pushed))
+                }
+                Actor::Producer(jobs, Producer::Pushed(at, pushed)) => {
+                    self.queue.after_push(&self.lane, pushed).expect("no cap");
+                    let next = if at + 1 < jobs.len() {
+                        Producer::Next(at + 1)
+                    } else {
+                        Producer::Done
+                    };
+                    Actor::Producer(jobs, next)
+                }
+                Actor::Producer(jobs, Producer::Done) => Actor::Producer(jobs, Producer::Done),
+                Actor::Worker(Worker::Wait) => match self.queue.channel.recv().unwrap() {
+                    Some(lane) => Actor::Worker(Worker::Holding(lane)),
+                    None => Actor::Worker(Worker::Stopped),
+                },
+                Actor::Worker(Worker::Holding(lane)) => {
+                    let taken = Seen::take_step(&lane);
+                    Actor::Worker(Worker::Took(lane, taken))
+                }
+                Actor::Worker(Worker::Took(lane, taken)) => {
+                    if self.queue.after_take(&lane, taken).is_some() {
+                        self.taken += 1;
+                        lane.work.done();
+                    }
+                    Actor::Worker(Worker::Wait)
+                }
+                Actor::Worker(Worker::Stopped) => Actor::Worker(Worker::Stopped),
+                Actor::Clear(_) => {
+                    self.cleared += self.lane.work.queued();
+                    self.lane.work.clear();
+                    Actor::Clear(true)
+                }
+                Actor::Stop(left) => {
+                    self.queue.stop(1);
+                    Actor::Stop(left - 1)
+                }
+            };
+        }
+
+        /// Everything the next steps depend on, so a state reached by two schedules is
+        /// explored once.
+        fn key(&self) -> String {
+            let (sent, _) = self.lane.work.sent_and_queued();
+            let jobs: Vec<u32> = self.lane.work.lock().jobs.iter().copied().collect();
+            let channel: Vec<bool> = self
+                .queue
+                .channel
+                .queue
+                .lock()
+                .unwrap()
+                .iter()
+                .map(Option::is_some)
+                .collect();
+            let actors: Vec<String> = self
+                .actors
+                .iter()
+                .map(|actor| match actor {
+                    Actor::Producer(_, Producer::Next(at)) => format!("p{at}"),
+                    Actor::Producer(_, Producer::Pushed(at, Pushed::Queued)) => format!("q{at}"),
+                    Actor::Producer(_, Producer::Pushed(at, Pushed::Send)) => format!("s{at}"),
+                    Actor::Producer(_, Producer::Pushed(at, Pushed::Full(_))) => format!("f{at}"),
+                    Actor::Producer(_, Producer::Done) => "pd".into(),
+                    Actor::Worker(Worker::Wait) => "w".into(),
+                    Actor::Worker(Worker::Holding(_)) => "h".into(),
+                    Actor::Worker(Worker::Took(_, Taken::Empty)) => "te".into(),
+                    Actor::Worker(Worker::Took(_, Taken::Last(job))) => format!("tl{job}"),
+                    Actor::Worker(Worker::Took(_, Taken::More(job))) => format!("tm{job}"),
+                    Actor::Worker(Worker::Stopped) => "x".into(),
+                    Actor::Clear(done) => format!("c{done}"),
+                    Actor::Stop(left) => format!("st{left}"),
+                })
+                .collect();
+            format!(
+                "{sent} {jobs:?} {} {channel:?} {actors:?} {} {} {}",
+                self.lane.work.busy(),
+                self.pushed,
+                self.taken,
+                self.cleared
+            )
+        }
+
+        /// The lane is in the channel once, or held by one thread, exactly when it is marked
+        /// sent, and it is marked sent whenever it holds a job.
+        fn check(&self, schedule: &[usize]) {
+            let (sent, queued) = self.lane.work.sent_and_queued();
+            let held = self
+                .actors
+                .iter()
+                .filter(|actor| {
+                    matches!(
+                        actor,
+                        Actor::Producer(_, Producer::Pushed(_, Pushed::Send))
+                            | Actor::Worker(Worker::Holding(_))
+                            | Actor::Worker(Worker::Took(_, Taken::More(_)))
+                    )
+                })
+                .count();
+            let copies = self.queue.channel.lanes() + held;
+            assert_eq!(
+                copies,
+                usize::from(sent),
+                "schedule {schedule:?}: the lane is in the channel or held {copies} times, \
+                 marked sent {sent}, holding {queued} jobs"
+            );
+            assert!(
+                queued == 0 || sent,
+                "schedule {schedule:?}: the lane holds {queued} jobs and is not sent: stranded"
+            );
+        }
+    }
+
+    /// Every interleaving of the steps of `producers`, `workers` workers, and optionally a
+    /// clear and a stop of every worker, on one lane, each state checked once. Returns the
+    /// states explored.
+    fn explore(producers: &[&[u32]], workers: usize, clear: bool, stop: bool) -> usize {
+        let mut seen = std::collections::HashSet::new();
+        let mut pending = vec![Vec::new()];
+        while let Some(schedule) = pending.pop() {
+            let mut world = World::new(producers, workers, clear, stop);
+            for &i in &schedule {
+                world.step(i);
+            }
+            if !seen.insert(world.key()) {
+                continue;
+            }
+            world.check(&schedule);
+            let enabled = world.enabled();
+            if enabled.is_empty() {
+                if !stop {
+                    assert_eq!(
+                        world.taken + world.cleared,
+                        world.pushed,
+                        "schedule {schedule:?}: every worker waits and a job is left"
+                    );
+                }
+                continue;
+            }
+            for i in enabled {
+                let mut next = schedule.clone();
+                next.push(i);
+                pending.push(next);
+            }
+        }
+        seen.len()
+    }
+
+    /// The lane protocol under every interleaving of two producers, two workers, a clear and
+    /// a stop: each step is a decision under the lane's lock or one channel operation, which
+    /// is the granularity at which threads can interleave in it.
+    #[test]
+    fn every_interleaving_keeps_a_lane_with_jobs_in_the_channel_once() {
+        for (producers, clear, stop) in [
+            (&[&[1u32][..], &[2]][..], false, false),
+            (&[&[1u32, 2][..], &[3]][..], false, false),
+            (&[&[1u32][..], &[2]][..], true, false),
+            (&[&[1u32][..], &[2]][..], false, true),
+            (&[&[1u32, 2][..], &[3]][..], true, true),
+        ] {
+            let states = explore(producers, 2, clear, stop);
+            assert!(
+                states > 20,
+                "{states} states for {producers:?} clear={clear} stop={stop}"
+            );
+        }
     }
 }

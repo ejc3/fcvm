@@ -13102,12 +13102,20 @@ mod tests {
             }
         }
         // The queue itself: the only lock is the lane's own.
-        let shared = item(queue, "pub(crate) struct WorkQueue<L> {");
-        for lock in locks {
-            assert!(!shared.contains(lock), "WorkQueue holds {lock}");
+        for start in [
+            "pub(crate) struct WorkQueue<L, C = LaneChannel<L>> {",
+            "pub(crate) struct LaneChannel<L> {",
+        ] {
+            let shared = item(queue, start);
+            for lock in locks {
+                assert!(!shared.contains(lock), "{start} holds {lock}");
+            }
         }
+        let code = &queue[..queue
+            .find("#[cfg(test)]\nmod tests {")
+            .expect("work_queue.rs has its tests")];
         assert_eq!(
-            queue.matches("std::sync::Mutex<").count(),
+            code.matches("std::sync::Mutex<").count(),
             1,
             "a lock other than WorkLane's own appeared in work_queue.rs"
         );
