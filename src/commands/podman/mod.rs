@@ -3441,27 +3441,18 @@ pub async fn run_vm_loop(ctx: &mut VmContext, cancel: CancellationToken) -> Resu
                             return Ok(None);
                         }
                         outcome @ (SnapshotOutcome::Created | SnapshotOutcome::Existing) => {
-                            // NV2 (vEL2) guests: do NOT ack fc-agent and do NOT resume
-                            // into this VM — tear it down and restore the snapshot we just
-                            // produced (or that another process installed under this key
-                            // first), so the miss path runs the exact same restore flow
-                            // as a hit. Resuming the paused VM is the lifecycle that
-                            // intermittently starves Firecracker's device event loop under
-                            // NV2 timer/vsock churn (#630: NETDEV watchdog, stalled FUSE,
-                            // 100x guest slowdowns; create+resume stormed 3/3 under load,
-                            // restore was clean 12/12).
+                            // Do NOT ack fc-agent and do NOT resume into this VM: tear it down
+                            // and restore the snapshot just produced (or that another process
+                            // installed under this key first), so the miss path runs the exact
+                            // same restore flow as a hit, and the VM that runs the workload, and
+                            // the startup snapshot taken of it, are a restored VM's, as on a hit.
+                            // Prototype: measured against the resume flow before it is kept.
                             //
-                            // All other profiles keep the resume flow: the storms were
-                            // never observed outside NV2, resume has long CI mileage
-                            // there, and several flows (RW extra disks, rootless port
-                            // forwarding, NFS shares) historically never restored because
-                            // per-run paths make their cache keys unique — forcing them
-                            // through restore regressed all three classes.
-                            //
-                            // A --gpu run converges too: its devices are attached by the
-                            // restore, so this cold-booted VM has none of them.
-                            if nv2_profile(&ctx.vm_state.config.kernel_profile)
-                                || !ctx.args.gpu.is_empty()
+                            // NV2 (vEL2) guests needed it first: resuming the paused VM is the
+                            // lifecycle that intermittently starves Firecracker's device event
+                            // loop under NV2 timer/vsock churn (#630). A --gpu run needs it too:
+                            // its devices are attached by the restore.
+                            if true
                             {
                                 info!(
                                     snapshot_key = %key,
