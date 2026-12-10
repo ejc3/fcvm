@@ -27,7 +27,10 @@ jobs:
   deploy:
     name: Deploy fcvm-fleet-stage
     if: github.repository == 'ejc3/fcvm' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest moves to ubuntu-26.04, whose 20261207.23 image on some AWS
+    # hosts has an empty /etc/apt/sources.list.d/ubuntu.sources, so apt-get install fails with
+    # "Unable to locate package" (actions/runner-images#15501). Move to 26.04 once fixed.
+    runs-on: ubuntu-24.04
     environment: cloudflare-deploy
     timeout-minutes: 20
     defaults:
@@ -105,7 +108,7 @@ jobs:
     name: Media files served on staging
     needs: deploy
     if: github.repository == 'ejc3/fcvm' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     environment: fleet-stage-deploy
     timeout-minutes: 10
     steps:
