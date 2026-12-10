@@ -3297,6 +3297,14 @@ fn restore_ipv6_prefix(network_mode: FcNetworkMode, given: Option<&String>) -> O
     }
 }
 
+/// Whether a clone takes the claim to record its generation's write set. One that cannot
+/// record must not: the claimer is restored without a set, and a clone that never records
+/// would leave every later restore of the generation on the provisional set. An `--exec`
+/// clone returns before the recording, and under FCVM_STRACE_FC the VMM's PID is strace's.
+fn clone_records_write_set(exec: bool, strace_fc: bool) -> bool {
+    !exec && !strace_fc
+}
+
 /// The write set of the snapshot generation in `snapshot_dir`, whose memory image is
 /// `memory`, for a File-backend restore on a Firecracker of version `firecracker`: None when
 /// that build does not take `write_set_path` (or its version cannot be read), so the clone
@@ -4533,11 +4541,12 @@ async fn cmd_snapshot_run_inner(
                 &paths::snapshot_dir().join(&snapshot_name),
                 &snapshot_config.memory_path,
             );
-            // Under FCVM_STRACE_FC the VMM's PID is strace's, so this clone records nothing.
+            let records = clone_records_write_set(
+                args.exec.is_some(),
+                std::env::var_os("FCVM_STRACE_FC").is_some(),
+            );
             let (claim, write_set) = match &write_set_target {
-                Some(target) if std::env::var_os("FCVM_STRACE_FC").is_none() => {
-                    target.plan_restore()
-                }
+                Some(target) if records => target.plan_restore(),
                 Some(target) => (None, target.for_restore()),
                 None => (None, None),
             };
@@ -7127,6 +7136,30 @@ mod tests {
                 .unwrap()
                 < 1200
         );
+    }
+
+    /// Only a clone that reaches the recording claims it: an `--exec` clone returns before the
+    /// recording, so a claim it took would restore it without a set and leave the generation's
+    /// own set unrecorded for as long as only `--exec` clones run.
+    #[test]
+    fn an_exec_clone_does_not_claim_the_recording() {
+        assert!(clone_records_write_set(false, false));
+        assert!(
+            !clone_records_write_set(true, false),
+            "an --exec clone claims the recording"
+        );
+        assert!(!clone_records_write_set(false, true));
+        let source = include_str!("snapshot.rs");
+        let code = &source[..source.find("#[cfg(test)]").unwrap()];
+        let inner = &code[code.find("async fn cmd_snapshot_run_inner(").unwrap()..];
+        let records = inner
+            .find("let records = clone_records_write_set(\n                args.exec.is_some(),")
+            .expect("the claim is decided by clone_records_write_set with the clone's --exec");
+        let claim = inner
+            .find("Some(target) if records => target.plan_restore(),")
+            .expect("the claim is taken only when the clone records");
+        assert!(records < claim && claim - records < 400);
+        assert_eq!(inner.matches("plan_restore()").count(), 1);
     }
 
     /// A restore on a Firecracker without `write-set` in its version, or whose version cannot
