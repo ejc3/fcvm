@@ -143,9 +143,13 @@ of them can read 0. A held line that went to the serial console carries how long
 
 It also counts which of fc-agent's restore-watcher wakes dispatched each restore, and gives
 resume -> epoch per wake: `reset` (the vsock transport reset Firecracker raises on every restore),
-`nudge` (the host's restore nudge), or `poll` (the watcher's backstop poll). A guest that does not
-run for longer than the poll interval after resume finds both the poll and the reset ready and can
-take the poll, so a long `poll` row is a guest that did not run, not a late notice.
+`nudge` (the host's restore nudge), or `poll` (the watcher's backstop poll). The label says which
+wake the watcher took first, not why a restore was late. Which one wins depends on the snapshot,
+whether the watcher was waiting on its short poll or its long backstop when the snapshot was taken,
+so nearly every cell is all `reset` or all `poll`. Over 109 cells the resume -> epoch p50 was 4.6 ms
+for `reset` cells and 3.3 ms for `poll` cells, with overlapping p90 ranges. A long row in either is
+a delay in the guest after resume: the guest not being scheduled, or the watcher's own fetches,
+retries included.
 
 ```bash
 python3 bench/start-rate/restore_timeline.py /mnt/fcvm-btrfs/sr/run-c128
