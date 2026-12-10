@@ -6,9 +6,10 @@ use super::multiplexer::Multiplexer;
 use crate::protocol::{file_type, FileAttr, VolumeRequest, VolumeResponse};
 use fuser::{
     AccessFlags, BsdFileFlags, CopyFileRangeFlags, Errno, FileHandle, FileType, Filesystem,
-    FopenFlags, Generation, INodeNo, InitFlags, LockOwner, OpenFlags, RenameFlags, ReplyAttr,
-    ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyLock,
-    ReplyLseek, ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr, Request, TimeOrNow, WriteFlags,
+    FopenFlags, Generation, INodeNo, InitFlags, LockOwner, OpenFlags, Owner, RenameFlags,
+    ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry,
+    ReplyLock, ReplyLseek, ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr, Request, TimeOrNow,
+    WriteFlags,
 };
 use std::ffi::OsStr;
 use std::fs;
@@ -17,6 +18,17 @@ use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
+
+/// The uid and gid the request header carries. fuser returns `None` for the header's
+/// `FUSE_INVALID_UIDGID` (`u32::MAX`), which the kernel sends only on an idmapped mount;
+/// fuse-pipe forwards the header value to the server unchanged.
+fn caller_uid(req: &Request) -> u32 {
+    req.uid().unwrap_or(u32::MAX)
+}
+
+fn caller_gid(req: &Request) -> u32 {
+    req.gid().unwrap_or(u32::MAX)
+}
 
 /// Parse supplementary groups from /proc/<pid>/status.
 ///
@@ -328,7 +340,7 @@ impl Filesystem for FuseClient {
         Ok(())
     }
 
-    fn destroy(&mut self) {
+    fn destroy(&self) {
         // Signal to reader threads that this is a clean shutdown.
         // The kernel calls destroy() before closing cloned fds, so reader
         // threads will see this flag when they get ECONNABORTED.
@@ -354,8 +366,8 @@ impl Filesystem for FuseClient {
         let response = self.send_request_sync(VolumeRequest::Lookup {
             parent: parent.into(),
             name: name.as_bytes().to_vec(),
-            uid: req.uid(),
-            gid: req.gid(),
+            uid: caller_uid(req),
+            gid: caller_gid(req),
             pid: req.pid(),
         });
 
@@ -416,6 +428,7 @@ impl Filesystem for FuseClient {
         _chgtime: Option<std::time::SystemTime>,
         _bkuptime: Option<std::time::SystemTime>,
         _flags: Option<BsdFileFlags>,
+        _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
         // Handle atime: UTIME_NOW, specific time, or UTIME_OMIT
@@ -456,8 +469,8 @@ impl Filesystem for FuseClient {
                 mtime_nsecs,
                 mtime_now,
                 fh: fh.map(|h| h.into()),
-                caller_uid: req.uid(),
-                caller_gid: req.gid(),
+                caller_uid: caller_uid(req),
+                caller_gid: caller_gid(req),
                 caller_pid: req.pid(),
             },
             req.pid(),
@@ -481,15 +494,16 @@ impl Filesystem for FuseClient {
         name: &OsStr,
         mode: u32,
         _umask: u32,
+        _owner: Owner,
         reply: ReplyEntry,
     ) {
-        tracing::debug!(target: "fuse-pipe::client", ?parent, ?name, mode, uid = req.uid(), gid = req.gid(), pid = req.pid(), "mkdir request");
+        tracing::debug!(target: "fuse-pipe::client", ?parent, ?name, mode, uid = caller_uid(req), gid = caller_gid(req), pid = req.pid(), "mkdir request");
         let response = self.send_request_sync(VolumeRequest::Mkdir {
             parent: parent.into(),
             name: name.as_bytes().to_vec(),
             mode,
-            uid: req.uid(),
-            gid: req.gid(),
+            uid: caller_uid(req),
+            gid: caller_gid(req),
             pid: req.pid(),
         });
 
@@ -525,6 +539,7 @@ impl Filesystem for FuseClient {
         mode: u32,
         _umask: u32,
         rdev: u32,
+        _owner: Owner,
         reply: ReplyEntry,
     ) {
         let response = self.send_request_sync(VolumeRequest::Mknod {
@@ -532,8 +547,8 @@ impl Filesystem for FuseClient {
             name: name.as_bytes().to_vec(),
             mode,
             rdev,
-            uid: req.uid(),
-            gid: req.gid(),
+            uid: caller_uid(req),
+            gid: caller_gid(req),
             pid: req.pid(),
         });
 
@@ -559,8 +574,8 @@ impl Filesystem for FuseClient {
         let response = self.send_request_sync(VolumeRequest::Rmdir {
             parent: parent.into(),
             name: name.as_bytes().to_vec(),
-            uid: req.uid(),
-            gid: req.gid(),
+            uid: caller_uid(req),
+            gid: caller_gid(req),
             pid: req.pid(),
         });
 
@@ -579,6 +594,8 @@ impl Filesystem for FuseClient {
         mode: u32,
         _umask: u32,
         flags: i32,
+        _kill_suid_gid: bool,
+        _owner: Owner,
         reply: ReplyCreate,
     ) {
         let response = self.send_request_sync(VolumeRequest::Create {
@@ -586,8 +603,8 @@ impl Filesystem for FuseClient {
             name: name.as_bytes().to_vec(),
             mode,
             flags: flags as u32,
-            uid: req.uid(),
-            gid: req.gid(),
+            uid: caller_uid(req),
+            gid: caller_gid(req),
             pid: req.pid(),
         });
 
@@ -613,12 +630,19 @@ impl Filesystem for FuseClient {
         }
     }
 
-    fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+    fn open(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        flags: OpenFlags,
+        _kill_suid_gid: bool,
+        reply: ReplyOpen,
+    ) {
         let response = self.send_request_sync(VolumeRequest::Open {
             ino: ino.into(),
             flags: flags.0 as u32,
-            uid: req.uid(),
-            gid: req.gid(),
+            uid: caller_uid(req),
+            gid: caller_gid(req),
             pid: req.pid(),
         });
 
@@ -647,8 +671,8 @@ impl Filesystem for FuseClient {
             fh: fh.into(),
             offset,
             size,
-            uid: req.uid(),
-            gid: req.gid(),
+            uid: caller_uid(req),
+            gid: caller_gid(req),
             pid: req.pid(),
         });
 
@@ -664,7 +688,7 @@ impl Filesystem for FuseClient {
         req: &Request,
         ino: INodeNo,
         fh: FileHandle,
-        offset: i64,
+        offset: u64,
         data: &[u8],
         _write_flags: WriteFlags,
         _flags: OpenFlags,
@@ -675,10 +699,10 @@ impl Filesystem for FuseClient {
         let response = self.send_request_sync(VolumeRequest::Write {
             ino: ino.into(),
             fh: fh.into(),
-            offset: offset as u64,
+            offset,
             data: data.to_vec(),
-            uid: req.uid(),
-            gid: req.gid(),
+            uid: caller_uid(req),
+            gid: caller_gid(req),
             pid: req.pid(),
         });
 
@@ -756,8 +780,8 @@ impl Filesystem for FuseClient {
         let response = self.send_request_sync(VolumeRequest::Unlink {
             parent: parent.into(),
             name: name.as_bytes().to_vec(),
-            uid: req.uid(),
-            gid: req.gid(),
+            uid: caller_uid(req),
+            gid: caller_gid(req),
             pid: req.pid(),
         });
 
@@ -776,6 +800,7 @@ impl Filesystem for FuseClient {
         newparent: INodeNo,
         newname: &OsStr,
         flags: RenameFlags,
+        _owner: Option<Owner>,
         reply: ReplyEmpty,
     ) {
         let response = self.send_request_sync(VolumeRequest::Rename {
@@ -784,8 +809,8 @@ impl Filesystem for FuseClient {
             newparent: newparent.into(),
             newname: newname.as_bytes().to_vec(),
             flags: flags.bits(),
-            uid: req.uid(),
-            gid: req.gid(),
+            uid: caller_uid(req),
+            gid: caller_gid(req),
             pid: req.pid(),
         });
 
@@ -802,14 +827,15 @@ impl Filesystem for FuseClient {
         parent: INodeNo,
         link_name: &OsStr,
         target: &std::path::Path,
+        _owner: Owner,
         reply: ReplyEntry,
     ) {
         let response = self.send_request_sync(VolumeRequest::Symlink {
             parent: parent.into(),
             name: link_name.as_bytes().to_vec(),
             target: target.as_os_str().as_bytes().to_vec(),
-            uid: req.uid(),
-            gid: req.gid(),
+            uid: caller_uid(req),
+            gid: caller_gid(req),
             pid: req.pid(),
         });
 
@@ -853,8 +879,8 @@ impl Filesystem for FuseClient {
             ino: ino.into(),
             newparent: newparent.into(),
             newname: newname.as_bytes().to_vec(),
-            uid: req.uid(),
-            gid: req.gid(),
+            uid: caller_uid(req),
+            gid: caller_gid(req),
             pid: req.pid(),
         });
         drop(change);
@@ -881,8 +907,8 @@ impl Filesystem for FuseClient {
         let response = self.send_request_sync(VolumeRequest::Access {
             ino: ino.into(),
             mask: mask.bits() as u32,
-            uid: req.uid(),
-            gid: req.gid(),
+            uid: caller_uid(req),
+            gid: caller_gid(req),
             pid: req.pid(),
         });
 
@@ -925,8 +951,8 @@ impl Filesystem for FuseClient {
         let response = self.send_request_sync(VolumeRequest::Readdir {
             ino: ino.into(),
             offset,
-            uid: req.uid(),
-            gid: req.gid(),
+            uid: caller_uid(req),
+            gid: caller_gid(req),
             pid: req.pid(),
         });
 
@@ -964,8 +990,8 @@ impl Filesystem for FuseClient {
             ino: ino.into(),
             fh: fh.into(),
             offset,
-            uid: req.uid(),
-            gid: req.gid(),
+            uid: caller_uid(req),
+            gid: caller_gid(req),
             pid: req.pid(),
         });
 
@@ -1008,8 +1034,8 @@ impl Filesystem for FuseClient {
         let response = self.send_request_sync(VolumeRequest::Opendir {
             ino: ino.into(),
             flags: flags.0 as u32,
-            uid: req.uid(),
-            gid: req.gid(),
+            uid: caller_uid(req),
+            gid: caller_gid(req),
             pid: req.pid(),
         });
 
@@ -1077,8 +1103,8 @@ impl Filesystem for FuseClient {
             name: name.as_bytes().to_vec(),
             value: value.to_vec(),
             flags: flags as u32,
-            uid: req.uid(),
-            gid: req.gid(),
+            uid: caller_uid(req),
+            gid: caller_gid(req),
             pid: req.pid(),
         });
 
@@ -1094,8 +1120,8 @@ impl Filesystem for FuseClient {
             ino: ino.into(),
             name: name.as_bytes().to_vec(),
             size,
-            uid: req.uid(),
-            gid: req.gid(),
+            uid: caller_uid(req),
+            gid: caller_gid(req),
             pid: req.pid(),
         });
 
@@ -1111,8 +1137,8 @@ impl Filesystem for FuseClient {
         let response = self.send_request_sync(VolumeRequest::Listxattr {
             ino: ino.into(),
             size,
-            uid: req.uid(),
-            gid: req.gid(),
+            uid: caller_uid(req),
+            gid: caller_gid(req),
             pid: req.pid(),
         });
 
@@ -1129,8 +1155,8 @@ impl Filesystem for FuseClient {
         let response = self.send_request_sync(VolumeRequest::Removexattr {
             ino: ino.into(),
             name: name.as_bytes().to_vec(),
-            uid: req.uid(),
-            gid: req.gid(),
+            uid: caller_uid(req),
+            gid: caller_gid(req),
             pid: req.pid(),
         });
 
@@ -1260,10 +1286,10 @@ impl Filesystem for FuseClient {
         _req: &Request,
         ino_in: INodeNo,
         fh_in: FileHandle,
-        offset_in: i64,
+        offset_in: u64,
         ino_out: INodeNo,
         fh_out: FileHandle,
-        offset_out: i64,
+        offset_out: u64,
         len: u64,
         flags: CopyFileRangeFlags,
         reply: ReplyWrite,
@@ -1272,10 +1298,10 @@ impl Filesystem for FuseClient {
         let response = self.send_request_sync(VolumeRequest::CopyFileRange {
             ino_in: ino_in.into(),
             fh_in: fh_in.into(),
-            offset_in: offset_in as u64,
+            offset_in,
             ino_out: ino_out.into(),
             fh_out: fh_out.into(),
-            offset_out: offset_out as u64,
+            offset_out,
             len,
             flags: flags.bits() as u32,
         });
@@ -1290,16 +1316,18 @@ impl Filesystem for FuseClient {
     fn remap_file_range(
         &self,
         _req: &Request,
-        ino_in: u64,
-        fh_in: u64,
-        offset_in: i64,
-        ino_out: u64,
-        fh_out: u64,
-        offset_out: i64,
+        ino_in: INodeNo,
+        fh_in: FileHandle,
+        offset_in: u64,
+        ino_out: INodeNo,
+        fh_out: FileHandle,
+        offset_out: u64,
         len: u64,
         remap_flags: u32,
         reply: ReplyWrite,
     ) {
+        let (ino_in, fh_in): (u64, u64) = (ino_in.into(), fh_in.into());
+        let (ino_out, fh_out): (u64, u64) = (ino_out.into(), fh_out.into());
         tracing::info!(
             target: "fuse-pipe::client",
             ino_in, fh_in, offset_in, ino_out, fh_out, offset_out, len, remap_flags,
@@ -1310,10 +1338,10 @@ impl Filesystem for FuseClient {
         let response = self.send_request_sync(VolumeRequest::RemapFileRange {
             ino_in,
             fh_in,
-            offset_in: offset_in as u64,
+            offset_in,
             ino_out,
             fh_out,
-            offset_out: offset_out as u64,
+            offset_out,
             len,
             remap_flags,
         });
