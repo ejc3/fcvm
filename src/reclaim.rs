@@ -46,11 +46,9 @@
 //! cannot be read stops the scan with nothing removed. `.disk-scan-done` in this boot's
 //! owner directory marks the scan done for the boot, and `.disk-scan-left` names the disk
 //! directories it has not removed yet; an attempt that leaves work holds off the next for a
-//! minute. A command that only reads the binding (setup, an import) and finds the store
-//! bound to no runtime directory in this boot scans too, every time, reading the binding
-//! again after it lists the disk directories. The first scan of a boot also removes this
-//! user's owner directories from the runtime directories of other boots beside this boot's,
-//! which the first writer of a later boot could not remove if they are another user's.
+//! minute. A command that does not start a VM (setup, an import) and finds the store bound
+//! to no runtime directory in this boot binds it for writing, as a VM start does, so that
+//! its scan has this boot's records and owner directory.
 //!
 //! [`reclaim_abandoned`] is the sweep. It lists every bucket and takes every owner lock it
 //! can without waiting, so its cost grows with the owners alive. The commands that need the
@@ -1394,39 +1392,21 @@ pub struct Records {
     /// not see a record kept there.
     pub store: Option<PathBuf>,
     /// `<runtime>/reclaim/<this user>`: VM owners ([`Owner::begin_vm`]). None when the store
-    /// has no runtime directory in this boot, so no VM of this boot, or when that could not
-    /// be read.
+    /// cannot be bound to a runtime directory in this boot, and then the disk scan does not
+    /// run.
     pub boot: Option<PathBuf>,
-    /// With no `boot`: whether the store was read as bound to no runtime directory in this
-    /// boot. The disk scan then runs and reads the binding again after it lists the disk
-    /// directories ([`scan_unbound`]). False when the binding could not be read, and then the
-    /// disk scan does not run.
-    pub unbound: bool,
     /// The data directory: the disk directories are in its `vm-disks`.
     pub data_dir: PathBuf,
 }
 
 impl Records {
-    /// This user's records for a command that only reads the runtime binding (setup, an
-    /// import): no boot area when no VM has bound the store in this boot.
+    /// This user's records for a command that does not start a VM (setup, an import, the
+    /// fleet's reap).
     fn for_reader() -> Self {
-        let (boot, unbound) = match crate::paths::bind_runtime_dir(crate::runtime_dir::Access::Read) {
-            Ok(true) => (
-                owner_dir_under(&crate::paths::runtime_dir(), AREA)
-                    .map_err(|error| warn!(error = %format!("{error:#}"), "cannot read this boot's owner records"))
-                    .ok(),
-                false,
-            ),
-            Ok(false) => (None, true),
-            Err(error) => {
-                warn!(error = %format!("{error:#}"), "cannot locate this boot's owner records");
-                (None, false)
-            }
-        };
-        Self {
-            unbound,
-            ..Self::with_boot(boot)
-        }
+        Self::with_boot(reader_boot(|access| {
+            crate::paths::bind_runtime_dir(access)
+                .map(|bound| bound.then(crate::paths::runtime_dir))
+        }))
     }
 
     /// This user's records with this boot's owner directory `boot`.
@@ -1437,7 +1417,6 @@ impl Records {
         Self {
             store,
             boot,
-            unbound: false,
             data_dir: crate::paths::data_dir(),
         }
     }
@@ -1462,6 +1441,29 @@ fn bound_runtime_dir() -> Result<PathBuf> {
 /// This user's owner directory in this boot's runtime directory, for a launch.
 fn boot_owner_dir() -> Result<PathBuf> {
     owner_dir_under(&bound_runtime_dir()?, AREA)
+}
+
+/// This user's owner directory in this boot's runtime directory, for a command that does not
+/// start a VM. `bind` binds the store for an access and returns its runtime directory, or
+/// `None` for a reader when no VM has bound the store in this boot. Then the store is bound
+/// for writing, as a VM start binds it, so that the disk scan reads the records of the one
+/// runtime directory every start of the boot records in, and marks its progress there. None,
+/// with a warning, when the store cannot be bound: then the disk scan does not run.
+fn reader_boot(
+    mut bind: impl FnMut(crate::runtime_dir::Access) -> Result<Option<PathBuf>>,
+) -> Option<PathBuf> {
+    use crate::runtime_dir::Access;
+    let runtime = match bind(Access::Read) {
+        Ok(Some(runtime)) => Ok(runtime),
+        Ok(None) => bind(Access::Write).and_then(|runtime| {
+            runtime.context("binding the data directory for writing bound no runtime directory")
+        }),
+        Err(error) => Err(error),
+    };
+    runtime
+        .and_then(|runtime| owner_dir_under(&runtime, AREA))
+        .map_err(|error| warn!(error = %format!("{error:#}"), "cannot read this boot's owner records; no disk scan"))
+        .ok()
 }
 
 /// Whether `name` is a VM id: `vm-` and 32 lowercase hex digits (`generate_vm_id`).
@@ -1693,42 +1695,7 @@ async fn reclaim_disk_dirs_with(
     };
     match records.boot.as_deref() {
         Some(boot) => scan_in_boot(records, store, boot, scan, between).await,
-        None if records.unbound => scan_unbound(records, store, scan, between).await,
         None => Reclaimed::default(),
-    }
-}
-
-/// The disk scan of a command that found the store bound to no runtime directory in this
-/// boot (setup or an import before any VM of the boot started). A start binds the store
-/// before it creates its lock, and creates its lock before its disk directory, so a listed
-/// disk directory whose VM is of this boot was made after the store was bound: the binding
-/// is read again after the listing, and the records of the runtime directory it names now
-/// are read with the store's. With no owner directory of this boot to keep a mark in, every
-/// such command scans.
-async fn scan_unbound(
-    records: &Records,
-    store: &Path,
-    scan: DiskScan,
-    between: impl FnOnce(),
-) -> Reclaimed {
-    let found = (|| -> Result<Vec<DiskDir>> {
-        let disks = disk_dirs_of(&records.data_dir, scan.euid)?;
-        between();
-        let mut areas = vec![store
-            .parent()
-            .context("an owner directory has a parent")?
-            .to_path_buf()];
-        if let Some(runtime) = crate::runtime_dir::bound_to(&records.data_dir)? {
-            areas.push(runtime.join(AREA));
-        }
-        unrecorded(disks, &areas, scan.euid)
-    })();
-    match found {
-        Ok(orphans) => remove_orphans(orphans, scan, false).await.0,
-        Err(error) => {
-            warn!(error = %format!("{error:#}"), "cannot scan for disk directories of an earlier boot; removing none");
-            Reclaimed::default()
-        }
     }
 }
 
@@ -1789,7 +1756,6 @@ async fn scan_in_boot(
             nix::fcntl::OFlag::O_CREAT | nix::fcntl::OFlag::O_WRONLY,
         )
         .with_context(|| format!("creating {}", dir.display(DISK_SCAN_DONE)))?;
-        remove_records_of_other_boots(boot, scan.euid);
         Ok(Some(Attempt {
             _turn: turn,
             dir,
@@ -1932,145 +1898,6 @@ fn write_left(dir: &OwnerDir, left: &[DiskDir]) -> Result<()> {
         .with_context(|| format!("writing {}", dir.display(&temp)))?;
     nix::fcntl::renameat(&dir.fd, temp.as_str(), &dir.fd, DISK_SCAN_LEFT)
         .with_context(|| format!("renaming {} onto {}", dir.display(&temp), DISK_SCAN_LEFT))
-}
-
-/// Remove this user's owner directories from the runtime directories of other boots beside
-/// this boot's, whose owner directory is `boot`. A record there names what went with that
-/// boot or a disk directory the disk scan finds, so it keeps nothing. The runtime directory
-/// of an earlier boot is removed whole by the first writer of a later boot
-/// (`crate::runtime_dir::remove_other_boots`), which cannot remove another user's owner
-/// directory in it: root's, when root started a VM in a runtime directory a user made in a
-/// place that outlives a reboot. Each user removing its own lets that removal finish at the
-/// next boot. Everything is reached through descriptors opened without following a link, as
-/// root does this in places a user can write. A failure is logged and leaves the directory.
-fn remove_records_of_other_boots(boot: &Path, euid: u32) {
-    let Some(runtime) = boot.parent().and_then(Path::parent) else {
-        return;
-    };
-    let (Some(place), Some(this_boot)) = (runtime.parent(), runtime.file_name()) else {
-        return;
-    };
-    let removed = (|| -> Result<usize> {
-        let place_fd = File::from(
-            nix::fcntl::open(place, DIR_FLAGS, nix::sys::stat::Mode::empty())
-                .with_context(|| format!("opening {}", place.display()))?,
-        );
-        let mut removed = 0;
-        for name in dir_names(&place_fd, place)? {
-            if std::ffi::OsStr::new(&name) == this_boot
-                || !name.starts_with(crate::runtime_dir::BOOT_PREFIX)
-            {
-                continue;
-            }
-            let area = place.join(&name).join(AREA);
-            let Some(other) = open_dir_at(&place_fd, &name, place)? else {
-                continue;
-            };
-            let Some(area_fd) = open_dir_at(&other, AREA, &area)? else {
-                continue;
-            };
-            for owner in dir_names(&area_fd, &area)? {
-                let path = area.join(&owner);
-                let Some(owner_fd) = open_dir_at(&area_fd, &owner, &area)? else {
-                    continue;
-                };
-                let stat = nix::sys::stat::fstat(&owner_fd)
-                    .with_context(|| format!("reading {}", path.display()))?;
-                if stat.st_uid != euid || stat.st_mode & 0o022 != 0 {
-                    continue;
-                }
-                remove_contents(&owner_fd, &path, 0)?;
-                match nix::unistd::unlinkat(
-                    &area_fd,
-                    owner.as_str(),
-                    nix::unistd::UnlinkatFlags::RemoveDir,
-                ) {
-                    Ok(()) | Err(nix::errno::Errno::ENOENT) => removed += 1,
-                    Err(error) => {
-                        return Err(error).with_context(|| format!("removing {}", path.display()))
-                    }
-                }
-            }
-        }
-        Ok(removed)
-    })();
-    match removed {
-        Ok(0) => {}
-        Ok(removed) => info!(
-            removed,
-            "removed this user's owner records of earlier boots"
-        ),
-        Err(error) => {
-            warn!(error = %format!("{error:#}"), "cannot remove this user's owner records of earlier boots")
-        }
-    }
-}
-
-const DIR_FLAGS: nix::fcntl::OFlag = nix::fcntl::OFlag::O_RDONLY
-    .union(nix::fcntl::OFlag::O_DIRECTORY)
-    .union(nix::fcntl::OFlag::O_NOFOLLOW)
-    .union(nix::fcntl::OFlag::O_CLOEXEC);
-
-/// The directory `name` in `parent` (at `parent_path`), opened without following a link, or
-/// `None` when there is none, or it is not a directory.
-fn open_dir_at(parent: &File, name: &str, parent_path: &Path) -> Result<Option<File>> {
-    match nix::fcntl::openat(parent, name, DIR_FLAGS, nix::sys::stat::Mode::empty()) {
-        Ok(fd) => Ok(Some(File::from(fd))),
-        Err(nix::errno::Errno::ENOENT | nix::errno::Errno::ENOTDIR | nix::errno::Errno::ELOOP) => {
-            Ok(None)
-        }
-        Err(error) => {
-            Err(error).with_context(|| format!("opening {}", parent_path.join(name).display()))
-        }
-    }
-}
-
-/// The names in the directory `dir`, at `path`.
-fn dir_names(dir: &File, path: &Path) -> Result<Vec<String>> {
-    let listing = nix::dir::Dir::openat(dir, ".", DIR_FLAGS, nix::sys::stat::Mode::empty())
-        .with_context(|| format!("listing {}", path.display()))?;
-    let mut names = Vec::new();
-    for entry in listing {
-        let entry = entry.with_context(|| format!("listing {}", path.display()))?;
-        if let Ok(name) = entry.file_name().to_str() {
-            if name != "." && name != ".." {
-                names.push(name.to_string());
-            }
-        }
-    }
-    Ok(names)
-}
-
-/// Remove everything in the directory `dir`, at `path`: an owner directory, its buckets and
-/// their files, so a few levels at most.
-fn remove_contents(dir: &File, path: &Path, depth: usize) -> Result<()> {
-    use nix::unistd::{unlinkat, UnlinkatFlags};
-    for name in dir_names(dir, path)? {
-        match unlinkat(dir, name.as_str(), UnlinkatFlags::NoRemoveDir) {
-            Ok(()) | Err(nix::errno::Errno::ENOENT) => continue,
-            Err(nix::errno::Errno::EISDIR) => {}
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("removing {}", path.join(&name).display()))
-            }
-        }
-        anyhow::ensure!(
-            depth < 4,
-            "{} is nested deeper than owner records are",
-            path.display()
-        );
-        if let Some(child) = open_dir_at(dir, &name, path)? {
-            remove_contents(&child, &path.join(&name), depth + 1)?;
-        }
-        match unlinkat(dir, name.as_str(), UnlinkatFlags::RemoveDir) {
-            Ok(()) | Err(nix::errno::Errno::ENOENT) => {}
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("removing {}", path.join(&name).display()))
-            }
-        }
-    }
-    Ok(())
 }
 
 /// A VM's disk directory: its vm id and its path.
@@ -2403,7 +2230,6 @@ mod tests {
         let records = Records {
             store: Some(owner_dir_in(root.path()).unwrap()),
             boot: Some(owner_dir_under(&runtime, AREA).unwrap()),
-            unbound: false,
             data_dir: root.path().to_path_buf(),
         };
         (root, runtime, records)
@@ -2415,7 +2241,6 @@ mod tests {
         Records {
             store: Some(dir.to_path_buf()),
             boot: None,
-            unbound: false,
             data_dir: dir.join("no-data-dir"),
         }
     }
@@ -2834,20 +2659,28 @@ mod tests {
         assert!(!records.boot.as_ref().unwrap().join(DISK_SCAN_LEFT).exists());
     }
 
-    /// Records of a command that read the store as bound to no runtime directory in this
-    /// boot (setup, an import), for the data directory `root` with the store's owner
-    /// directory of `records`.
-    fn unbound(records: &Records) -> Records {
-        Records {
-            boot: None,
-            unbound: true,
-            ..records.clone()
+    /// How a command over the data directory `data` that does not start a VM binds the store,
+    /// as `Records::for_reader` does, with the runtime directory under `data/base`.
+    fn binder(
+        data: &Path,
+    ) -> impl FnMut(crate::runtime_dir::Access) -> Result<Option<PathBuf>> + '_ {
+        let host = crate::runtime_dir::Host::current().unwrap();
+        let located = crate::runtime_dir::locate(
+            Some(data.join("base").into_os_string()),
+            None,
+            data,
+            &data.join("no-run"),
+            &host,
+        );
+        move |access| {
+            Ok(crate::runtime_dir::bind(data, &located, access, &host)?.map(|bound| bound.dir))
         }
     }
 
-    /// After a reboot, a command that only reads the binding (setup, an import) runs before
-    /// any VM start has bound the store: it has no owner directory of this boot, and its
-    /// sweep still removes the disk directories no record names. One the store records stays.
+    /// After a reboot, a command that does not start a VM (setup, an import) can run before
+    /// any VM start has bound the store. It binds the store for writing, as a start does,
+    /// and its sweep removes the disk directories no record names. One the store records
+    /// stays.
     #[tokio::test]
     async fn a_reader_on_an_unbound_store_removes_the_disk_dirs_of_an_earlier_boot() {
         let (root, _runtime, records) = two_areas();
@@ -2860,7 +2693,11 @@ mod tests {
                 path: old_build_disk.clone(),
             })
             .unwrap();
-        let swept = reclaim_records(&unbound(&records)).await;
+        let reader = Records {
+            boot: reader_boot(binder(root.path())),
+            ..records.clone()
+        };
+        let swept = reclaim_records(&reader).await;
         assert!(
             !rebooted.exists(),
             "a disk directory no record names stayed"
@@ -2873,67 +2710,41 @@ mod tests {
         drop(old_build);
     }
 
-    /// A reader that found the store unbound reads the binding again after it lists the disk
-    /// directories: a VM that bound the store, recorded and made its disk directory after the
-    /// reader read the binding keeps it.
+    /// A VM start that binds the store, records its disk directory and makes it after a
+    /// reader found the store unbound is in the runtime directory the reader's own binding
+    /// for writing then finds, so the reader's scan leaves its disk directory alone.
     #[tokio::test]
-    async fn a_reader_reads_the_binding_again_after_listing_the_disk_dirs() {
+    async fn a_reader_on_an_unbound_store_leaves_a_live_vms_disk_dir_alone() {
+        use crate::runtime_dir::Access;
         let (root, _runtime, records) = two_areas();
         let data = root.path();
-        let host = crate::runtime_dir::Host::current().unwrap();
-        let located = crate::runtime_dir::locate(
-            Some(data.join("base").into_os_string()),
-            None,
-            data,
-            &data.join("no-run"),
-            &host,
-        );
-        let runtime =
-            crate::runtime_dir::bind(data, &located, crate::runtime_dir::Access::Write, &host)
-                .unwrap()
-                .unwrap();
-        let started = new_vm_id();
-        let owner = Owner::begin_vm_in(&runtime.dir, &started).unwrap();
-        let disk = crate::paths::vm_disk_dir_under(data, &started);
-        owner
-            .record(Resource::RuntimeDir { path: disk.clone() })
-            .unwrap();
-        disk_of(data, &started);
         let rebooted = disk_of(data, &new_vm_id());
-        reclaim_disk_dirs_with(&unbound(&records), DiskScan::new(), || {}).await;
-        assert!(!rebooted.exists(), "the scan removed nothing");
-        assert!(disk.exists(), "a VM of this boot lost its disk directory");
-        drop(owner);
-    }
-
-    /// The first scan of a boot removes this user's owner directories from the runtime
-    /// directories of earlier boots beside this boot's, so the first writer of a later boot
-    /// can remove those directories whole whichever user it is.
-    #[tokio::test]
-    async fn the_scan_removes_this_users_records_of_earlier_boots() {
-        let (root, runtime, records) = two_areas();
-        let earlier = root.path().join("run").join("boot-earlier");
-        std::fs::create_dir_all(&earlier).unwrap();
-        let dead = Owner::begin_vm_in(&earlier, &new_vm_id()).unwrap();
-        dead.record(Resource::RuntimeDir {
-            path: earlier.join("vm").join("a"),
+        let started = new_vm_id();
+        let live_disk = crate::paths::vm_disk_dir_under(data, &started);
+        let mut live = None;
+        let mut bind = binder(data);
+        let boot = reader_boot(|access| {
+            if access == Access::Write && live.is_none() {
+                // The start, between the reader's read and its binding for writing.
+                let runtime = bind(Access::Write)?.context("the start bound nothing")?;
+                let owner = Owner::begin_vm_in(&runtime, &started)?;
+                owner.record(Resource::RuntimeDir {
+                    path: live_disk.clone(),
+                })?;
+                disk_of(data, &started);
+                live = Some(owner);
+            }
+            bind(access)
+        });
+        assert!(live.is_some(), "the reader read a bound store");
+        reclaim_records(&Records {
+            boot,
+            ..records.clone()
         })
-        .unwrap();
-        drop(dead);
-        let mine = owner_dir_under(&earlier, AREA).unwrap();
-        let other_place_entry = root.path().join("run").join("not-a-boot");
-        std::fs::create_dir_all(other_place_entry.join(AREA)).unwrap();
-        reclaim_disk_dirs(&records).await;
-        assert!(
-            !mine.exists(),
-            "this user's owner directory of an earlier boot stayed"
-        );
-        assert!(earlier.join(AREA).exists());
-        assert!(
-            records.boot.as_ref().unwrap().exists(),
-            "this boot's owner directory was removed"
-        );
-        assert!(runtime.exists() && other_place_entry.join(AREA).exists());
+        .await;
+        assert!(!rebooted.exists(), "the scan removed nothing");
+        assert!(live_disk.exists(), "a live VM's disk directory was removed");
+        drop(live);
     }
 
     /// Every VM start begins its owner in this boot's runtime directory, not on the store.

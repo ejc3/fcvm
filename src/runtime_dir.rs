@@ -89,7 +89,7 @@ pub const TMPFILES_DIR: &str = "/etc/tmpfiles.d";
 /// The directory of a data directory that holds its runtime directories when it has no
 /// base under [`RUN`].
 pub const STORE_PLACE: &str = "run";
-pub(crate) const BOOT_PREFIX: &str = "boot-";
+const BOOT_PREFIX: &str = "boot-";
 /// The directory of a runtime directory that holds the VMs' runtime directories
 /// (`crate::paths::vm_runtime_dir`).
 pub const VM_DIR: &str = "vm";
@@ -926,6 +926,13 @@ fn remove_other_boots(place: &Path, this_boot: &std::ffi::OsStr) {
             Ok(()) => tracing::info!(
                 dir = %entry.path().display(),
                 "removed the VM states of an earlier boot"
+            ),
+            // Another uid's entry in it: root's owner directory (`crate::reclaim`) can stay in
+            // a boot tree of a user-bound store place until root is a boot's first writer.
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => tracing::debug!(
+                dir = %entry.path().display(),
+                %error,
+                "cannot remove another user's part of an earlier boot's directory; left"
             ),
             Err(error) => tracing::warn!(
                 dir = %entry.path().display(),
