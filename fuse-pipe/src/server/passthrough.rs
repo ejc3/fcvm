@@ -598,6 +598,7 @@ impl PassthroughFs {
             gid,
             pid: pid as i32,
             supplementary_groups,
+            supp_gid: None,
         }
     }
 
@@ -668,11 +669,12 @@ impl FilesystemHandler for PassthroughFs {
             .iter()
             .map(|&g| g as libc::gid_t)
             .collect();
-        let groups_opt = if groups.is_empty() {
-            None
-        } else {
-            Some(groups)
-        };
+        // Some even when the caller has no supplementary groups: fuse-backend-rs switches
+        // to the caller's credentials for lookup, open, opendir, unlink, rmdir, rename,
+        // setattr and write only when the context carries a group list, as the fork did
+        // for every request. The mount's default_permissions makes the kernel's check
+        // first; this keeps the server's own check as the caller.
+        let groups_opt = Some(groups);
 
         CURRENT_GROUPS.with(|g| {
             *g.borrow_mut() = groups_opt;

@@ -939,22 +939,77 @@ dependencies = [
 ]
 
 [[package]]
-name = "fuse-backend-rs"
-version = "0.13.1"
-source = "git+https://github.com/ejc3/fuse-backend-rs.git?rev=8c738e751c00f3aa54e31431c341e187bbffcd10#8c738e751c00f3aa54e31431c341e187bbffcd10"
+name = "fuse-backend-core"
+version = "0.14.0"
+source = "git+https://github.com/ejc3/fuse-backend-rs.git?rev=13b29bfedee8bc1b58a8be67a593ead3dd73eb3f#13b29bfedee8bc1b58a8be67a593ead3dd73eb3f"
 dependencies = [
- "arc-swap",
- "bitflags 1.3.2",
- "caps",
- "core-foundation-sys",
- "lazy_static",
+ "bitflags 2.13.2",
+ "libc",
+ "log",
+ "vm-memory",
+]
+
+[[package]]
+name = "fuse-backend-fusedev"
+version = "0.14.0"
+source = "git+https://github.com/ejc3/fuse-backend-rs.git?rev=13b29bfedee8bc1b58a8be67a593ead3dd73eb3f#13b29bfedee8bc1b58a8be67a593ead3dd73eb3f"
+dependencies = [
+ "fuse-backend-core",
  "libc",
  "log",
  "mio 0.8.11",
- "nix 0.24.3",
- "radix_trie",
+ "nix 0.31.4",
  "vm-memory",
  "vmm-sys-util",
+]
+
+[[package]]
+name = "fuse-backend-overlayfs"
+version = "0.14.0"
+source = "git+https://github.com/ejc3/fuse-backend-rs.git?rev=13b29bfedee8bc1b58a8be67a593ead3dd73eb3f#13b29bfedee8bc1b58a8be67a593ead3dd73eb3f"
+dependencies = [
+ "fuse-backend-core",
+ "libc",
+ "log",
+ "radix_trie",
+ "vmm-sys-util",
+]
+
+[[package]]
+name = "fuse-backend-passthrough"
+version = "0.14.0"
+source = "git+https://github.com/ejc3/fuse-backend-rs.git?rev=13b29bfedee8bc1b58a8be67a593ead3dd73eb3f#13b29bfedee8bc1b58a8be67a593ead3dd73eb3f"
+dependencies = [
+ "bitflags 1.3.2",
+ "caps",
+ "fuse-backend-core",
+ "libc",
+ "log",
+ "vm-memory",
+ "vmm-sys-util",
+]
+
+[[package]]
+name = "fuse-backend-rs"
+version = "0.14.0"
+source = "git+https://github.com/ejc3/fuse-backend-rs.git?rev=13b29bfedee8bc1b58a8be67a593ead3dd73eb3f#13b29bfedee8bc1b58a8be67a593ead3dd73eb3f"
+dependencies = [
+ "fuse-backend-core",
+ "fuse-backend-fusedev",
+ "fuse-backend-overlayfs",
+ "fuse-backend-passthrough",
+ "fuse-backend-vfs",
+]
+
+[[package]]
+name = "fuse-backend-vfs"
+version = "0.14.0"
+source = "git+https://github.com/ejc3/fuse-backend-rs.git?rev=13b29bfedee8bc1b58a8be67a593ead3dd73eb3f#13b29bfedee8bc1b58a8be67a593ead3dd73eb3f"
+dependencies = [
+ "arc-swap",
+ "fuse-backend-core",
+ "libc",
+ "log",
 ]
 
 [[package]]
@@ -1667,15 +1722,6 @@ dependencies = [
 
 [[package]]
 name = "memoffset"
-version = "0.6.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5aa361d4faea93603064a027415f07bd8e1d5c88c9fbf68bf56a285428fd79ce"
-dependencies = [
- "autocfg",
-]
-
-[[package]]
-name = "memoffset"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
@@ -1729,18 +1775,6 @@ dependencies = [
 
 [[package]]
 name = "nix"
-version = "0.24.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fa52e972a9a719cecb6864fb88568781eb706bac2cd1d4f04a648542dbf78069"
-dependencies = [
- "bitflags 1.3.2",
- "cfg-if",
- "libc",
- "memoffset 0.6.5",
-]
-
-[[package]]
-name = "nix"
 version = "0.27.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2eb04e9c688eff1c89d72b407f168cf79bb9e867a9d3323ed6c01519eb9cc053"
@@ -1760,7 +1794,20 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
- "memoffset 0.9.1",
+ "memoffset",
+]
+
+[[package]]
+name = "nix"
+version = "0.31.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+ "memoffset",
 ]
 
 [[package]]
@@ -1773,7 +1820,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
- "memoffset 0.9.1",
+ "memoffset",
 ]
 
 [[package]]
@@ -3287,13 +3334,12 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vm-memory"
-version = "0.14.1"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c3aba5064cc5f6f7740cddc8dae34d2d9a311cac69b60d942af7f3ab8fc49f4"
+checksum = "f39348a049689cabd3377cdd9182bf526ec76a6f823b79903896452e9d7a7380"
 dependencies = [
  "libc",
- "thiserror 1.0.69",
- "winapi",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
