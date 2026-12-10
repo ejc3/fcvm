@@ -810,10 +810,10 @@ enum PageSource {
     /// says the clones run with `--enable-nv2`, so every zero answer is a private copy of
     /// zeros ([`VmContext::zero_fill`]).
     Copy {
-        mmap: memmap2::Mmap,
+        mmap: Arc<memmap2::Mmap>,
         fault_around: usize,
-        /// How many threads a clone's working-set replay copies on ([`ReplayThreads`]).
-        replay_threads: usize,
+        /// The threads every clone's working-set replay copies on ([`ReplayThreads`]).
+        replay: ReplayPoolSlot,
         holes: FileHoles,
         nv2: bool,
     },
@@ -1036,8 +1036,9 @@ pub const FAULT_AROUND_ENV: &str = "FCVM_UFFD_FAULT_AROUND";
 /// Env var behind `--uffd-replay-threads`.
 pub const REPLAY_THREADS_ENV: &str = "FCVM_UFFD_REPLAY_THREADS";
 
-/// How many threads a copy-mode clone's working-set replay copies on
-/// (`--uffd-replay-threads`). The recorded set of a large guest is millions of runs a
+/// How many threads a memory server's copy-mode clones replay their working set on
+/// (`--uffd-replay-threads`): one pool per server, shared by its clones ([`ReplayPool`]).
+/// The recorded set of a large guest is millions of runs a
 /// few pages long (one 128 GiB guest: 2.36 M pages in 1.00 M runs, 2.36 pages a run, and
 /// merging runs across gaps of up to 4 pages would have cost 39 percent more pages), so
 /// replay is bound by `UFFDIO_COPY` calls, about 15 us each on one thread: 15.3 s for that
@@ -1082,9 +1083,20 @@ impl ReplayThreads {
     }
 }
 
+impl ReplayThreads {
+    /// The default for `snapshot serve`, whose one pool replays for every clone it serves:
+    /// the host's core count, up to [`Self::MAX`]. sr3 measured a recorded set of 36.6 MB
+    /// per clone, 10.8 GB/s of copies at 296 clones a second, which 512 clones of 8 threads
+    /// each had covered.
+    pub fn serve_default() -> Self {
+        let cores = std::thread::available_parallelism().map_or(Self::DEFAULT, |n| n.get());
+        Self(cores.clamp(1, Self::MAX))
+    }
+}
+
 impl Default for ReplayThreads {
-    /// [`Self::DEFAULT`], or fewer on a host with fewer cores. Clones restored together
-    /// each get their own pool.
+    /// [`Self::DEFAULT`], or fewer on a host with fewer cores: the implicit server of a
+    /// restore, which serves one clone.
     fn default() -> Self {
         let cores = std::thread::available_parallelism().map_or(Self::DEFAULT, |n| n.get());
         Self(Self::DEFAULT.min(cores).max(1))
@@ -1446,9 +1458,9 @@ impl UffdServer {
                 };
                 (
                     PageSource::Copy {
-                        mmap,
+                        mmap: Arc::new(mmap),
                         fault_around: fault_around.bytes(),
-                        replay_threads: replay_threads.count(),
+                        replay: ReplayPoolSlot::new(replay_threads.count()),
                         holes,
                         nv2,
                     },
@@ -2402,16 +2414,12 @@ impl<'a> VmContext<'a> {
         }
     }
 
-    /// The threads this clone's working-set replay copies on, with the snapshot mapping
-    /// they copy from. `None` when the handler copies alone: minor mode, or one thread.
-    fn replay_workers(&self) -> Option<(usize, &'a [u8])> {
+    /// The server's replay pool, started if this is the first clone to replay. `None` when
+    /// the handler copies alone: minor mode, one thread, or a pool that could not start.
+    fn replay_pool(&self) -> Option<Arc<ReplayPool>> {
         match self.source {
-            PageSource::Copy {
-                mmap,
-                replay_threads,
-                ..
-            } if *replay_threads > 1 => Some((*replay_threads, &mmap[..])),
-            _ => None,
+            PageSource::Copy { mmap, replay, .. } => replay.pool(mmap, self.vm_id),
+            PageSource::Minor { .. } => None,
         }
     }
 }
@@ -3698,18 +3706,9 @@ pub(crate) struct ReplayGate {
     generation: std::sync::atomic::AtomicU64,
     reading: std::sync::atomic::AtomicBool,
     copiers: AtomicUsize,
-    /// Test only: the threads of the workers spawned for this gate's clone, so a test reads
-    /// its own workers and not another test's.
-    #[cfg(test)]
-    workers: std::sync::Mutex<Vec<std::thread::ThreadId>>,
 }
 
 impl ReplayGate {
-    #[cfg(test)]
-    fn worker_ids(&self) -> Vec<std::thread::ThreadId> {
-        self.workers.lock().unwrap().clone()
-    }
-
     fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
@@ -3786,6 +3785,7 @@ impl ReplayRun {
 /// A recorded set is millions of runs a few pages long, so a job holds up to
 /// [`ReplayWorkers::RUNS_PER_JOB`] of them, or one chunk of bytes: one queue slot, one wake of
 /// the handler and one outcome per batch, not per run.
+#[derive(Debug)]
 struct ReplayJob {
     runs: Vec<ReplayRun>,
     generation: u64,
@@ -3805,32 +3805,271 @@ enum ReplayOutcome {
     VmGone,
 }
 
-/// The snapshot mapping, as a worker thread may address it. The mapping belongs to the
-/// server's [`PageSource`], which the handler borrows for the whole replay, and the workers
-/// never outlive the replay: [`ReplayWorkers::finish`] joins them on every path out of
-/// [`replay_working_set`], and the Drop backstop joins what a path that did not finish left.
-#[derive(Clone, Copy)]
-struct SnapshotSlice {
-    ptr: usize,
-    len: usize,
+/// Where a memory server's replay pool lives: started the first time a clone replays, then
+/// shared by every clone the server handles ([`ReplayPool`]).
+pub(crate) struct ReplayPoolSlot {
+    threads: usize,
+    pool: std::sync::Mutex<Option<Arc<ReplayPool>>>,
 }
 
-/// The threads a copy-mode clone's working-set replay copies on ([`ReplayThreads`]).
+impl ReplayPoolSlot {
+    pub(crate) fn new(threads: usize) -> Self {
+        Self {
+            threads,
+            pool: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// The pool, started on the first call. `None` for one thread, where the handler copies
+    /// alone, and when the pool could not be started: that is logged, the clone's handler
+    /// copies alone, and the next clone tries again.
+    fn pool(&self, snapshot: &Arc<memmap2::Mmap>, vm_id: &str) -> Option<Arc<ReplayPool>> {
+        if self.threads <= 1 {
+            return None;
+        }
+        let mut slot = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pool) = slot.as_ref() {
+            return Some(Arc::clone(pool));
+        }
+        match ReplayPool::start(self.threads, Arc::clone(snapshot)) {
+            Ok(pool) => {
+                info!(
+                    target: "uffd",
+                    vm_id = %vm_id,
+                    replay_threads = pool.threads(),
+                    "started this server's replay pool"
+                );
+                *slot = Some(Arc::clone(&pool));
+                Some(pool)
+            }
+            Err(error) => {
+                warn!(
+                    target: "uffd",
+                    vm_id = %vm_id,
+                    error = %format!("{error:#}"),
+                    "the replay pool could not start; the handler copies alone"
+                );
+                None
+            }
+        }
+    }
+}
+
+/// A clone's share of a [`ReplayPool`]: its own userfaultfd, its own gate, and where the
+/// outcomes of its jobs go. A job is copied with the lane it was queued on, so it carries its
+/// clone's userfaultfd and is checked against its clone's generation, whatever else the pool
+/// is copying.
+struct Lane {
+    id: u64,
+    /// A duplicate of the clone's userfaultfd, one per clone. It closes when the last holder
+    /// of the lane drops it: the clone's [`ReplayWorkers`], the lane's entry in the pool, or a
+    /// worker in the middle of one of its jobs.
+    uffd: Uffd,
+    gate: Arc<ReplayGate>,
+    vm_id: String,
+    page_size: usize,
+    /// Set when the clone's [`ReplayWorkers`] is dropped, or when a worker found the clone's
+    /// VMM gone: no further copy starts for the lane, and its jobs that come up are discarded.
+    stop: std::sync::atomic::AtomicBool,
+    /// Signalled each time a worker takes one of the lane's jobs: room in its queue.
+    room: tokio::sync::Notify,
+    results: tokio::sync::mpsc::UnboundedSender<ReplayOutcome>,
+}
+
+/// A lane's queued jobs, held in the pool.
+struct LaneQueue {
+    lane: Arc<Lane>,
+    jobs: std::collections::VecDeque<ReplayJob>,
+    /// The lane's id is in the pool's ring.
+    in_ring: bool,
+}
+
+#[derive(Default)]
+struct PoolState {
+    /// The lanes with queued jobs, each once, in the order workers take from them.
+    ring: std::collections::VecDeque<u64>,
+    lanes: std::collections::HashMap<u64, LaneQueue>,
+    next_lane: u64,
+    shutdown: bool,
+}
+
+struct PoolShared {
+    state: std::sync::Mutex<PoolState>,
+    wake: std::sync::Condvar,
+    /// The snapshot mapping, shared with the server, so a worker never copies out of an
+    /// unmapped snapshot whatever order the server, the clones and the pool are dropped in.
+    snapshot: Arc<memmap2::Mmap>,
+    /// Jobs one lane may hold queued: [`ReplayWorkers::QUEUE_PER_WORKER`] per thread, the
+    /// bound one clone's own queue had when each clone had its own threads.
+    lane_jobs: usize,
+}
+
+impl PoolShared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, PoolState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The next job, round-robin between lanes: the front lane gives one job and goes to the
+    /// back of the ring if it has more. `None` once the pool shuts down.
+    fn next_job(&self) -> Option<(Arc<Lane>, ReplayJob)> {
+        let mut state = self.lock();
+        loop {
+            if state.shutdown {
+                return None;
+            }
+            let pool = &mut *state;
+            while let Some(id) = pool.ring.pop_front() {
+                // A lane that left the pool may still be named in the ring.
+                let Some(queue) = pool.lanes.get_mut(&id) else {
+                    continue;
+                };
+                let Some(job) = queue.jobs.pop_front() else {
+                    queue.in_ring = false;
+                    continue;
+                };
+                if queue.jobs.is_empty() {
+                    queue.in_ring = false;
+                } else {
+                    pool.ring.push_back(id);
+                }
+                return Some((Arc::clone(&queue.lane), job));
+            }
+            state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// The threads every copy-mode clone of one memory server replays on ([`ReplayThreads`]).
+///
+/// Started once, the first time a clone replays ([`ReplayPoolSlot`]), and shared by every
+/// clone after it: a clone opens a [`Lane`] and its handler queues jobs on it
+/// ([`ReplayWorkers`]). Starting threads for every clone cost the serve process its
+/// `mmap_lock` (stacks and malloc arenas mapped at spawn and unmapped at exit) and the
+/// host's `tasklist_lock`: 1035 ms of lock wait per clone with 512 clones starting at once.
+///
+/// Workers take jobs round-robin between lanes, so a clone that starts replaying while
+/// others are waits behind one job of each, not behind every job queued. Each lane holds at
+/// most [`PoolShared::lane_jobs`] queued jobs, so one clone alone can keep every thread busy.
+pub(crate) struct ReplayPool {
+    shared: Arc<PoolShared>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl ReplayPool {
+    fn start(threads: usize, snapshot: Arc<memmap2::Mmap>) -> Result<Arc<Self>> {
+        let shared = Arc::new(PoolShared {
+            state: std::sync::Mutex::new(PoolState::default()),
+            wake: std::sync::Condvar::new(),
+            snapshot,
+            lane_jobs: threads * ReplayWorkers::QUEUE_PER_WORKER,
+        });
+        let mut pool = Self {
+            shared,
+            handles: Vec::with_capacity(threads),
+        };
+        for index in 0..threads {
+            let shared = Arc::clone(&pool.shared);
+            let handle = std::thread::Builder::new()
+                .name(format!("fcvm-replay-{index}"))
+                .spawn(move || replay_pool_worker(&shared))
+                .context("spawning a replay pool thread")?;
+            // A failed spawn drops the pool, which stops and joins the threads started.
+            pool.handles.push(handle);
+        }
+        Ok(Arc::new(pool))
+    }
+
+    fn threads(&self) -> usize {
+        self.handles.len()
+    }
+
+    #[cfg(test)]
+    fn thread_ids(&self) -> Vec<std::thread::ThreadId> {
+        self.handles.iter().map(|h| h.thread().id()).collect()
+    }
+
+    /// Open a lane for one clone: a duplicate of its userfaultfd and its gate.
+    fn lane(
+        self: &Arc<Self>,
+        uffd: &Uffd,
+        vm_id: &str,
+        page_size: usize,
+        gate: &Arc<ReplayGate>,
+    ) -> Result<ReplayWorkers> {
+        use std::os::fd::AsFd;
+        // F_DUPFD_CLOEXEC: a child the server spawns meanwhile must not inherit it.
+        let fd = uffd
+            .as_fd()
+            .try_clone_to_owned()
+            .context("duplicating the clone's userfaultfd for the replay pool")?;
+        // SAFETY: `fd` is a userfaultfd this lane now owns.
+        let uffd = unsafe { Uffd::from_raw_fd(fd.into_raw_fd()) };
+        let (results_tx, results) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = self.shared.lock();
+        let id = state.next_lane;
+        state.next_lane += 1;
+        let lane = Arc::new(Lane {
+            id,
+            uffd,
+            gate: Arc::clone(gate),
+            vm_id: vm_id.to_string(),
+            page_size,
+            stop: std::sync::atomic::AtomicBool::new(false),
+            room: tokio::sync::Notify::new(),
+            results: results_tx,
+        });
+        state.lanes.insert(
+            id,
+            LaneQueue {
+                lane: Arc::clone(&lane),
+                jobs: std::collections::VecDeque::new(),
+                in_ring: false,
+            },
+        );
+        drop(state);
+        Ok(ReplayWorkers {
+            pool: Arc::clone(self),
+            lane,
+            results,
+            pending: Vec::with_capacity(ReplayWorkers::RUNS_PER_JOB),
+            pending_bytes: 0,
+            pending_generation: gate.generation(),
+            stale: Vec::new(),
+            dispatched: 0,
+            reported: 0,
+            runs: 0,
+            populated: 0,
+            refused: 0,
+            requeued: 0,
+            vm_gone: false,
+        })
+    }
+}
+
+impl Drop for ReplayPool {
+    /// Stop the threads and join them. Each finishes at most the copy it is in. Nothing waits
+    /// for a job still queued: every clone's handler holds the pool, so none is left.
+    fn drop(&mut self) {
+        self.shared.lock().shutdown = true;
+        self.shared.wake.notify_all();
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// One clone's replay on its server's [`ReplayPool`], on the handler's side.
 ///
 /// The handler plans the segments, steps over the runs replay must not copy (given-back
 /// pages, holes), copies zeros itself, keeps reading events and serving demand faults, and
-/// hands the plain runs here in batches ([`ReplayJob`]). Each worker has its own handle on
-/// the clone's userfaultfd and copies with [`prefetch::populate_chunk_counted`] as the handler
-/// would. The job queue is bounded, and the handler waits for room, or for the last outcomes,
-/// together with the userfaultfd's readability, so a demand fault is served while it waits.
-/// A job planned before a REMOVE the handler has since read comes back and is planned again
-/// ([`ReplayGate`]).
+/// queues the plain runs on its lane in batches ([`ReplayJob`]). The lane's queue is bounded,
+/// and the handler waits for room, or for the last outcomes, together with the userfaultfd's
+/// readability, so a demand fault is served while it waits. A job planned before a REMOVE the
+/// handler has since read comes back and is planned again ([`ReplayGate`]).
 struct ReplayWorkers {
-    jobs: Option<std::sync::mpsc::SyncSender<ReplayJob>>,
-    /// Signalled by a worker each time it takes a job: room in the queue.
-    room: Arc<tokio::sync::Notify>,
+    pool: Arc<ReplayPool>,
+    lane: Arc<Lane>,
     results: tokio::sync::mpsc::UnboundedReceiver<ReplayOutcome>,
-    handles: Vec<std::thread::JoinHandle<()>>,
     /// Runs planned and not yet submitted: the next job, and the generation its first run
     /// was planned under.
     pending: Vec<ReplayRun>,
@@ -3839,14 +4078,13 @@ struct ReplayWorkers {
     /// Jobs that came back stale, for the handler to re-plan.
     stale: Vec<ReplayJob>,
     dispatched: u64,
+    /// Outcomes received: one for every job dispatched, unless the VMM is gone.
+    reported: u64,
     runs: u64,
     populated: u64,
     refused: u64,
     requeued: u64,
     vm_gone: bool,
-    /// Set by the Drop backstop before it joins: a worker takes no further job and starts no
-    /// further copy, so the queued jobs are discarded.
-    stop: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ReplayWorkers {
@@ -3861,120 +4099,35 @@ impl ReplayWorkers {
     /// ([`PlainRuns::piece_cap`]).
     const COPY_BYTES: usize = 64 * 1024;
 
-    fn spawn(
-        count: usize,
-        uffd: &Uffd,
-        mmap: &[u8],
-        page_size: usize,
-        vm_id: &str,
-        gate: &Arc<ReplayGate>,
-    ) -> Result<Self> {
-        use std::os::fd::AsFd;
-        let (jobs, jobs_rx) =
-            std::sync::mpsc::sync_channel::<ReplayJob>(count * Self::QUEUE_PER_WORKER);
-        let jobs_rx = Arc::new(std::sync::Mutex::new(jobs_rx));
-        let room = Arc::new(tokio::sync::Notify::new());
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (results_tx, results) = tokio::sync::mpsc::unbounded_channel();
-        let slice = SnapshotSlice {
-            ptr: mmap.as_ptr() as usize,
-            len: mmap.len(),
-        };
-        let mut handles: Vec<std::thread::JoinHandle<()>> = Vec::with_capacity(count);
-        let join_started = |handles: Vec<std::thread::JoinHandle<()>>| {
-            for handle in handles {
-                let _ = handle.join();
-            }
-        };
-        for index in 0..count {
-            // F_DUPFD_CLOEXEC: a child the server spawns meanwhile must not inherit it.
-            let worker_fd = match uffd.as_fd().try_clone_to_owned() {
-                Ok(fd) => fd,
-                Err(error) => {
-                    drop(jobs);
-                    join_started(handles);
-                    return Err(error)
-                        .context("duplicating the clone's userfaultfd for a replay worker");
-                }
-            };
-            let jobs_rx = Arc::clone(&jobs_rx);
-            let results_tx = results_tx.clone();
-            let room = Arc::clone(&room);
-            let stop = Arc::clone(&stop);
-            let gate = Arc::clone(gate);
-            let vm_id = vm_id.to_string();
-            let spawned = std::thread::Builder::new()
-                .name(format!("fcvm-replay-{index}"))
-                .spawn(move || {
-                    use std::os::fd::IntoRawFd;
-                    // SAFETY: `worker_fd` is a userfaultfd this thread now owns.
-                    let worker_uffd = unsafe { Uffd::from_raw_fd(worker_fd.into_raw_fd()) };
-                    replay_worker(
-                        &worker_uffd,
-                        slice,
-                        page_size,
-                        &vm_id,
-                        &gate,
-                        &jobs_rx,
-                        &room,
-                        &stop,
-                        &results_tx,
-                    );
-                });
-            match spawned {
-                Ok(handle) => handles.push(handle),
-                Err(error) => {
-                    drop(jobs);
-                    join_started(handles);
-                    return Err(error).context("spawning a replay worker thread");
-                }
-            }
-        }
-        #[cfg(test)]
-        {
-            *gate.workers.lock().unwrap() = handles.iter().map(|h| h.thread().id()).collect();
-        }
-        Ok(Self {
-            jobs: Some(jobs),
-            room,
-            results,
-            handles,
-            pending: Vec::with_capacity(Self::RUNS_PER_JOB),
-            pending_bytes: 0,
-            pending_generation: gate.generation(),
-            stale: Vec::new(),
-            dispatched: 0,
-            runs: 0,
-            populated: 0,
-            refused: 0,
-            requeued: 0,
-            vm_gone: false,
-            stop,
-        })
-    }
-
-    /// Queue one job without waiting. `Err(Full(job))` asks the caller to wait for room;
-    /// `Err(Disconnected(job))` says every worker has exited.
-    fn try_submit(
-        &mut self,
-        job: ReplayJob,
-    ) -> std::result::Result<(), std::sync::mpsc::TrySendError<ReplayJob>> {
-        let Some(jobs) = &self.jobs else {
-            return Err(std::sync::mpsc::TrySendError::Disconnected(job));
-        };
+    /// Queue one job without waiting. `Err(job)` says the lane's queue is full: the caller
+    /// waits for room.
+    fn try_submit(&mut self, job: ReplayJob) -> std::result::Result<(), ReplayJob> {
         let runs = job.runs.len() as u64;
-        jobs.try_send(job)?;
+        let mut state = self.pool.shared.lock();
+        let pool = &mut *state;
+        let Some(queue) = pool.lanes.get_mut(&self.lane.id) else {
+            unreachable!("a lane leaves the pool only when its ReplayWorkers is dropped");
+        };
+        if queue.jobs.len() >= self.pool.shared.lane_jobs {
+            return Err(job);
+        }
+        queue.jobs.push_back(job);
+        if !queue.in_ring {
+            queue.in_ring = true;
+            pool.ring.push_back(self.lane.id);
+        }
+        drop(state);
+        self.pool.shared.wake.notify_one();
         self.dispatched += 1;
         self.runs += runs;
         Ok(())
     }
 
-    /// Wait for room in the queue while the handler keeps serving demand faults, parked
-    /// ones included: a fault the kernel refused while a REMOVE was unread is retried here,
-    /// as [`serve_faults`] retries it, not when the wait ends. The workers' outcomes end the
-    /// wait too: a worker that found the VMM gone ends it as `VmExited`, and once every worker
-    /// has exited (the outcome channel closed) it ends so the next submit finds the queue
-    /// disconnected. Neither sends a room signal, and a VMM that has exited sends no event.
+    /// Wait for room in the lane's queue while the handler keeps serving demand faults,
+    /// parked ones included: a fault the kernel refused while a REMOVE was unread is retried
+    /// here, as [`serve_faults`] retries it, not when the wait ends. The lane's outcomes end
+    /// the wait too: a worker that found the VMM gone ends it as `VmExited`, since a VMM that
+    /// has exited sends no event.
     async fn wait_for_room(
         &mut self,
         ctx: &VmContext<'_>,
@@ -3996,7 +4149,7 @@ impl ReplayWorkers {
                 }
                 outcome
             }
-            _ = self.room.notified() => DrainOutcome::QueueDrained,
+            _ = self.lane.room.notified() => DrainOutcome::QueueDrained,
             Some(reply) = worker_returned(state) => {
                 if handle_worker_returns(async_uffd.get_ref(), ctx, state, vec![reply])? {
                     DrainOutcome::QueueDrained
@@ -4004,17 +4157,14 @@ impl ReplayWorkers {
                     DrainOutcome::VmExited
                 }
             }
-            outcome = self.results.recv() => match outcome {
-                Some(outcome) => {
-                    self.tally(outcome);
-                    if self.vm_gone {
-                        DrainOutcome::VmExited
-                    } else {
-                        DrainOutcome::QueueDrained
-                    }
+            Some(outcome) = self.results.recv() => {
+                self.tally(outcome);
+                if self.vm_gone {
+                    DrainOutcome::VmExited
+                } else {
+                    DrainOutcome::QueueDrained
                 }
-                None => DrainOutcome::QueueDrained,
-            },
+            }
             _ = retry_due => DrainOutcome::QueueDrained,
         };
         if outcome != DrainOutcome::VmExited
@@ -4033,6 +4183,7 @@ impl ReplayWorkers {
     }
 
     fn tally(&mut self, outcome: ReplayOutcome) {
+        self.reported += 1;
         match outcome {
             ReplayOutcome::Done { populated } => self.populated += populated as u64,
             ReplayOutcome::Refused { populated } => {
@@ -4050,10 +4201,10 @@ impl ReplayWorkers {
         }
     }
 
-    /// Close the queue, take every outcome while still serving demand faults, and join the
-    /// threads. The runs of a job that came back stale meanwhile are left to demand paging,
-    /// as a refused copy's are: replay is a hint. The runs still pending are submitted first,
-    /// unless the clone is gone.
+    /// Submit the runs still pending, then take an outcome for every job dispatched while
+    /// still serving demand faults. The runs of a job that came back stale meanwhile are left
+    /// to demand paging, as a refused copy's are: replay is a hint. Once the VMM is gone
+    /// nothing is waited for: dropping `self` discards the lane's queued jobs.
     async fn finish(
         mut self,
         ctx: &VmContext<'_>,
@@ -4063,8 +4214,8 @@ impl ReplayWorkers {
         if !self.vm_gone {
             self.flush(ctx, async_uffd, state).await?;
         }
-        self.jobs.take();
-        loop {
+        self.collect();
+        while !self.vm_gone && self.reported < self.dispatched {
             let retry_due = parked_retry_due(state);
             tokio::select! {
                 biased;
@@ -4076,10 +4227,7 @@ impl ReplayWorkers {
                         DrainOutcome::BatchFull => {}
                     }
                 }
-                outcome = self.results.recv() => match outcome {
-                    Some(outcome) => self.tally(outcome),
-                    None => break,
-                },
+                Some(outcome) = self.results.recv() => self.tally(outcome),
                 Some(reply) = worker_returned(state) => {
                     if !handle_worker_returns(async_uffd.get_ref(), ctx, state, vec![reply])? {
                         self.vm_gone = true;
@@ -4090,24 +4238,6 @@ impl ReplayWorkers {
             if !self.vm_gone && !retry_parked_faults(ctx, async_uffd.get_ref(), state)? {
                 self.vm_gone = true;
             }
-        }
-        // Every worker has dropped its outcome sender by now, so each is at its exit and the
-        // joins return at once. They run here, not on a spawned blocking task: the handles
-        // stay owned until the join ends, so a cancellation cannot leave a worker running
-        // past the snapshot mapping it copies from.
-        let joined = self
-            .handles
-            .drain(..)
-            .map(|handle| handle.join().is_err())
-            .filter(|panicked| *panicked)
-            .count();
-        if joined > 0 {
-            warn!(
-                target: "uffd",
-                vm_id = %ctx.vm_id,
-                panicked = joined,
-                "replay worker thread(s) panicked; their jobs fault on demand"
-            );
         }
         let stale = self.stale.len() as u64;
         Ok(ReplayWorkersTally {
@@ -4122,8 +4252,7 @@ impl ReplayWorkers {
 
     /// Plan `[file_offset, file_offset + len)` of the snapshot at `host_addr` onto the pending
     /// job: the pages the guest has given back are left out, the rest is cut into runs of at
-    /// most one chunk, and the job is submitted once it is full. `Ok(false)` says the pool is
-    /// gone and the caller copies the run itself.
+    /// most one chunk, and the job is submitted once it is full.
     async fn dispatch_run(
         &mut self,
         ctx: &VmContext<'_>,
@@ -4132,7 +4261,7 @@ impl ReplayWorkers {
         host_addr: usize,
         file_offset: u64,
         len: usize,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         // The generation these runs are planned under, read before the split and kept across
         // the flushes between them: a flush that waits for room can read a REMOVE, and the
         // pieces still to come were split against the given-back pages before it, so the
@@ -4148,30 +4277,28 @@ impl ReplayWorkers {
             if self.pending.len() >= Self::RUNS_PER_JOB
                 || self.pending_bytes >= prefetch::CHUNK_BYTES
             {
-                if !self.flush(ctx, async_uffd, state).await? {
-                    return Ok(false);
-                }
+                self.flush(ctx, async_uffd, state).await?;
                 if self.vm_gone {
-                    return Ok(true);
+                    return Ok(());
                 }
                 self.pending_generation = planned;
             }
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Submit the pending job, waiting for room while serving demand faults. A job the
     /// handler still holds when the gate's generation moves (a REMOVE was read while it
     /// waited, or while its runs were planned) is planned again against the given-back pages,
-    /// never re-stamped. `Ok(false)` says the pool is gone.
+    /// never re-stamped.
     async fn flush(
         &mut self,
         ctx: &VmContext<'_>,
         async_uffd: &AsyncFd<Uffd>,
         state: &mut VmState,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         if self.pending.is_empty() {
-            return Ok(true);
+            return Ok(());
         }
         let mut job = ReplayJob {
             runs: std::mem::replace(&mut self.pending, Vec::with_capacity(Self::RUNS_PER_JOB)),
@@ -4183,19 +4310,18 @@ impl ReplayWorkers {
                 // A REMOVE was read since these runs were planned: they are planned again.
                 job = split_job_against_removed(ctx, &state.removed, job);
                 if job.runs.is_empty() {
-                    return Ok(true);
+                    return Ok(());
                 }
             }
             match self.try_submit(job) {
-                Ok(()) => return Ok(true),
-                Err(std::sync::mpsc::TrySendError::Full(returned)) => {
+                Ok(()) => return Ok(()),
+                Err(returned) => {
                     job = returned;
                     if self.wait_for_room(ctx, async_uffd, state).await? == DrainOutcome::VmExited {
                         self.vm_gone = true;
-                        return Ok(true);
+                        return Ok(());
                     }
                 }
-                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return Ok(false),
             }
         }
     }
@@ -4211,17 +4337,16 @@ impl ReplayWorkers {
         let stale = std::mem::take(&mut self.stale);
         for job in stale {
             for run in job.runs {
-                if !self
-                    .dispatch_run(
-                        ctx,
-                        async_uffd,
-                        state,
-                        run.host_addr,
-                        run.file_offset,
-                        run.len,
-                    )
-                    .await?
-                {
+                self.dispatch_run(
+                    ctx,
+                    async_uffd,
+                    state,
+                    run.host_addr,
+                    run.file_offset,
+                    run.len,
+                )
+                .await?;
+                if self.vm_gone {
                     return Ok(());
                 }
             }
@@ -4243,110 +4368,110 @@ fn parked_retry_due(state: &VmState) -> impl std::future::Future<Output = ()> {
 }
 
 impl Drop for ReplayWorkers {
-    /// The backstop for a path that did not finish: stop the workers, close the queue and join
-    /// the threads, so no worker outlives the snapshot mapping it copies from. Closing the
-    /// queue alone would leave the jobs it holds to be copied, each waiting MAX_PARKED_WAIT
-    /// for a copy a REMOVE nobody reads now refuses, so the stop flag discards them: the join
-    /// waits for at most one copy per worker.
+    /// Every path out of a clone's replay ends here: the lane leaves the pool, with every job
+    /// still queued on it, and `stop` keeps a worker inside one of its jobs from starting
+    /// another copy. Nothing waits: a queued job would wait MAX_PARKED_WAIT for a copy that a
+    /// REMOVE nobody reads now refuses, and no other clone's job may wait behind it. The
+    /// lane, with the userfaultfd it duplicated, goes when that worker lets go of it.
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        self.jobs.take();
-        for handle in self.handles.drain(..) {
-            let _ = handle.join();
-        }
+        self.lane.stop.store(true, Ordering::Release);
+        let left = self.pool.shared.lock().lanes.remove(&self.lane.id);
+        drop(left);
     }
 }
 
-/// One worker's loop: take a job, copy its runs under the gate, each after a check of the
-/// generation they were planned under, report.
-#[allow(clippy::too_many_arguments)]
-fn replay_worker(
-    uffd: &Uffd,
-    slice: SnapshotSlice,
-    page_size: usize,
-    vm_id: &str,
-    gate: &ReplayGate,
-    jobs: &std::sync::Mutex<std::sync::mpsc::Receiver<ReplayJob>>,
-    room: &tokio::sync::Notify,
-    stop: &std::sync::atomic::AtomicBool,
-    results: &tokio::sync::mpsc::UnboundedSender<ReplayOutcome>,
-) {
-    // SAFETY: see `SnapshotSlice`.
-    let snapshot = unsafe { std::slice::from_raw_parts(slice.ptr as *const u8, slice.len) };
-    let source = prefetch::Source::Copy(snapshot);
-    loop {
-        let job = match jobs.lock() {
-            Ok(rx) => rx.recv(),
-            Err(_) => break,
-        };
-        let Ok(job) = job else { break };
-        if stop.load(Ordering::Acquire) {
-            break;
+/// Test only: a run at this file offset panics in the worker that copies it.
+#[cfg(test)]
+const PANICKING_RUN: u64 = u64::MAX - 0xfff;
+
+/// One pool thread: take the next job, copy it with its lane, report on its lane.
+fn replay_pool_worker(shared: &PoolShared) {
+    let source = prefetch::Source::Copy(&shared.snapshot[..]);
+    while let Some((lane, job)) = shared.next_job() {
+        lane.room.notify_one();
+        if lane.stop.load(Ordering::Acquire) {
+            continue;
         }
-        room.notify_one();
-        let mut populated = 0usize;
-        let mut outcome = ReplayOutcome::Done { populated: 0 };
-        let mut index = 0usize;
-        'runs: while index < job.runs.len() {
-            let run = job.runs[index];
-            let segment = run.segment();
-            let mut done = 0usize;
-            let mut refused_since: Option<std::time::Instant> = None;
-            while done < run.len {
-                // The pool is being dropped: no further copy, refused retries included.
-                if stop.load(Ordering::Acquire) {
-                    outcome = ReplayOutcome::Refused { populated };
-                    break 'runs;
-                }
-                // Held from the check through the copy: the handler reads no event meanwhile,
-                // so a REMOVE cannot be read between the two ([`ReplayGate`]).
-                let copying = gate.copying();
-                // Planned before a REMOVE the handler has since read: the rest of the job
-                // may hold pages the guest gave back. The handler re-plans it.
-                if job.generation != gate.generation() {
-                    drop(copying);
-                    outcome = stale_from(&job, index, done, populated);
-                    break 'runs;
-                }
-                let copied = prefetch::populate_chunk_counted(
-                    uffd, &source, &segment, done, page_size, vm_id,
-                );
+        // A job that panics is reported refused, so its handler is not left waiting for an
+        // outcome and the pool keeps its thread.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            copy_replay_job(&lane, &source, job)
+        }))
+        .unwrap_or_else(|_| {
+            warn!(
+                target: "uffd",
+                vm_id = %lane.vm_id,
+                "a replay job panicked; its runs fault on demand"
+            );
+            ReplayOutcome::Refused { populated: 0 }
+        });
+        if matches!(outcome, ReplayOutcome::VmGone) {
+            lane.stop.store(true, Ordering::Release);
+        }
+        let _ = lane.results.send(outcome);
+    }
+}
+
+/// Copy one job's runs into its lane's clone under that clone's gate, each copy after a check
+/// of the generation the job was planned under.
+fn copy_replay_job(lane: &Lane, source: &prefetch::Source<'_>, job: ReplayJob) -> ReplayOutcome {
+    let mut populated = 0usize;
+    for (index, run) in job.runs.iter().enumerate() {
+        #[cfg(test)]
+        if run.file_offset == PANICKING_RUN {
+            panic!("the test's panicking run");
+        }
+        let segment = run.segment();
+        let mut done = 0usize;
+        let mut refused_since: Option<std::time::Instant> = None;
+        while done < run.len {
+            // The clone's replay ended: no further copy, refused retries included.
+            if lane.stop.load(Ordering::Acquire) {
+                return ReplayOutcome::Refused { populated };
+            }
+            // Held from the check through the copy: the handler reads no event meanwhile,
+            // so a REMOVE cannot be read between the two ([`ReplayGate`]).
+            let copying = lane.gate.copying();
+            // Planned before a REMOVE the handler has since read: the rest of the job
+            // may hold pages the guest gave back. The handler re-plans it.
+            if job.generation != lane.gate.generation() {
                 drop(copying);
-                match copied {
-                    Ok(progress) => {
-                        done += progress.advanced;
-                        populated += progress.populated;
-                        refused_since = None;
+                return stale_from(&job, index, done, populated);
+            }
+            let copied = prefetch::populate_chunk_counted(
+                &lane.uffd,
+                source,
+                &segment,
+                done,
+                lane.page_size,
+                &lane.vm_id,
+            );
+            drop(copying);
+            match copied {
+                Ok(progress) => {
+                    done += progress.advanced;
+                    populated += progress.populated;
+                    refused_since = None;
+                }
+                Err(prefetch::Stop::VmGone) => return ReplayOutcome::VmGone,
+                Err(prefetch::Stop::Refused) => {
+                    // A zero-progress EAGAIN: a REMOVE is queued and unread. Once the
+                    // handler reads it, either the generation moves and this job is stale,
+                    // or the job was planned after the read and the refusal clears when the
+                    // balloon's thread finishes a moment later. So the copy is retried, a
+                    // millisecond apart, until it lands or the generation moves; a refusal
+                    // nothing clears within MAX_PARKED_WAIT leaves the rest of the job to
+                    // demand paging.
+                    let refused_at = *refused_since.get_or_insert_with(std::time::Instant::now);
+                    if refused_at.elapsed() >= MAX_PARKED_WAIT {
+                        return ReplayOutcome::Refused { populated };
                     }
-                    Err(prefetch::Stop::VmGone) => {
-                        outcome = ReplayOutcome::VmGone;
-                        break 'runs;
-                    }
-                    Err(prefetch::Stop::Refused) => {
-                        // A zero-progress EAGAIN: a REMOVE is queued and unread. Once the
-                        // handler reads it, either the generation moves and this job is stale,
-                        // or the job was planned after the read and the refusal clears when the
-                        // balloon's thread finishes a moment later. So the copy is retried, a
-                        // millisecond apart, until it lands or the generation moves; a refusal
-                        // nothing clears within MAX_PARKED_WAIT leaves the rest of the job to
-                        // demand paging.
-                        let refused_at = *refused_since.get_or_insert_with(std::time::Instant::now);
-                        if refused_at.elapsed() >= MAX_PARKED_WAIT {
-                            outcome = ReplayOutcome::Refused { populated };
-                            break 'runs;
-                        }
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
+                    std::thread::sleep(Duration::from_millis(1));
                 }
             }
-            index += 1;
-            outcome = ReplayOutcome::Done { populated };
-        }
-        let gone = matches!(outcome, ReplayOutcome::VmGone);
-        if results.send(outcome).is_err() || gone {
-            break;
         }
     }
+    ReplayOutcome::Done { populated }
 }
 
 /// The stale outcome for a job whose run `index` was copied up to `done` bytes: the rest of
@@ -4403,29 +4528,22 @@ async fn replay_working_set(
     recorded: std::sync::Arc<Vec<PageSet>>,
     state: &mut VmState,
 ) -> Result<Replay> {
-    // The copies of plain runs go to the worker threads when the clone has them. A pool that
-    // cannot be started is logged and the handler copies alone, as every other replay
-    // failure degrades to demand paging. The workers are finished, which joins them, whatever
-    // the loop returns: a worker must not outlive the snapshot mapping it copies from.
-    let mut workers = match ctx.replay_workers() {
-        Some((count, mmap)) => {
-            match ReplayWorkers::spawn(
-                count,
-                async_uffd.get_ref(),
-                mmap,
-                ctx.page_size,
-                ctx.vm_id,
-                ctx.gate,
-            ) {
-                Ok(workers) => Some(workers),
-                Err(error) => {
-                    warn!(target: "uffd", vm_id = %ctx.vm_id, %error, "replay workers could not start; the handler copies alone");
-                    None
-                }
+    // The copies of plain runs go to the server's replay pool when it has one, on a lane of
+    // this clone's. A lane that cannot be opened is logged and the handler copies alone, as
+    // every other replay failure degrades to demand paging. The lane is finished, which waits
+    // for an outcome of every job queued on it, whatever the loop returns, and dropped, which
+    // takes whatever is still queued on it out of the pool.
+    let mut workers = match ctx.replay_pool() {
+        Some(pool) => match pool.lane(async_uffd.get_ref(), ctx.vm_id, ctx.page_size, ctx.gate) {
+            Ok(workers) => Some(workers),
+            Err(error) => {
+                warn!(target: "uffd", vm_id = %ctx.vm_id, error = %format!("{error:#}"), "could not open a lane on the replay pool; the handler copies alone");
+                None
             }
-        }
+        },
         None => None,
     };
+    let replay_threads = workers.as_ref().map_or(1, |workers| workers.pool.threads());
     state.replaying = true;
     /// Tells the warm-up that this replay ended, on every path out.
     struct ReplayRunning(Option<Arc<crate::uffd::warmup::ReplayProgressHandle>>);
@@ -4441,9 +4559,9 @@ async fn replay_working_set(
         progress.begin();
     }
     let ran = replay_segments(ctx, async_uffd, recorded, state, &mut workers).await;
-    // A replay error enters the fail-closed path, which kills the VMM: the workers are
-    // dropped, which closes the queue and joins them, with no flush and no wait for outcomes
-    // ahead of the kill. The normal path finishes them.
+    // A replay error enters the fail-closed path, which kills the VMM: the lane is dropped,
+    // which takes its queued jobs out of the pool, with no flush and no wait for outcomes
+    // ahead of the kill. The normal path finishes it.
     let tally = match workers.take() {
         Some(workers) if ran.is_ok() => workers.finish(ctx, async_uffd, state).await?,
         Some(workers) => {
@@ -4467,7 +4585,7 @@ async fn replay_working_set(
         prefetched_mib = ran.bytes / (1024 * 1024),
         segments = ran.segments,
         refused_segments = ran.refused,
-        replay_threads = ctx.replay_workers().map_or(1, |(count, _)| count),
+        replay_threads,
         worker_jobs = tally.dispatched,
         worker_runs = tally.runs,
         worker_populated_mib = tally.populated / (1024 * 1024),
@@ -4860,50 +4978,35 @@ async fn replay_segments(
                     pool.collect();
                     pool.replan_stale(ctx, async_uffd, state).await?;
                     let handed = (wanted.len - done_in_wanted).min(prefetch::CHUNK_BYTES);
-                    if pool
-                        .dispatch_run(
-                            ctx,
-                            async_uffd,
-                            state,
-                            wanted.host_addr.saturating_add(done_in_wanted),
-                            wanted.file_offset.saturating_add(done_in_wanted as u64),
-                            handed,
-                        )
-                        .await?
-                    {
-                        if pool.vm_gone {
-                            return Ok(ReplayedSegments {
-                                exited: true,
-                                started,
-                                bytes,
-                                segments,
-                                refused,
-                                filled_holes_mapped,
-                                hole_skipped,
-                                hole_zero_filled,
-                                hole_queries_failed,
-                                yields,
-                                hole_map_at_start,
-                                limited,
-                            });
-                        }
-                        Ok(prefetch::Progress {
-                            advanced: handed,
-                            populated: 0,
-                        })
-                    } else {
-                        // Every worker has exited: the handler copies from here on.
-                        warn!(target: "uffd", vm_id = %ctx.vm_id, "replay workers are gone; the handler copies alone");
-                        *workers = None;
-                        prefetch::populate_chunk_counted(
-                            async_uffd.get_ref(),
-                            &from,
-                            &wanted,
-                            done_in_wanted,
-                            ctx.page_size,
-                            ctx.vm_id,
-                        )
+                    pool.dispatch_run(
+                        ctx,
+                        async_uffd,
+                        state,
+                        wanted.host_addr.saturating_add(done_in_wanted),
+                        wanted.file_offset.saturating_add(done_in_wanted as u64),
+                        handed,
+                    )
+                    .await?;
+                    if pool.vm_gone {
+                        return Ok(ReplayedSegments {
+                            exited: true,
+                            started,
+                            bytes,
+                            segments,
+                            refused,
+                            filled_holes_mapped,
+                            hole_skipped,
+                            hole_zero_filled,
+                            hole_queries_failed,
+                            yields,
+                            hole_map_at_start,
+                            limited,
+                        });
                     }
+                    Ok(prefetch::Progress {
+                        advanced: handed,
+                        populated: 0,
+                    })
                 }
                 _ => prefetch::populate_chunk_counted(
                     async_uffd.get_ref(),
@@ -8936,9 +9039,9 @@ mod tests {
         let mem_file = File::open(&snap_path).unwrap();
         let mmap = unsafe { MmapOptions::new().len(mem_size).map(&mem_file).unwrap() };
         let source = Arc::new(PageSource::Copy {
-            mmap,
+            mmap: Arc::new(mmap),
             fault_around: 0,
-            replay_threads: 1,
+            replay: ReplayPoolSlot::new(1),
             holes: FileHoles::default(),
             nv2: false,
         });
@@ -9028,9 +9131,9 @@ mod tests {
         // SAFETY: the temporary snapshot file is immutable for the mapping's lifetime.
         let mmap = unsafe { MmapOptions::new().len(mem_size).map(&mem_file).unwrap() };
         let source = Arc::new(PageSource::Copy {
-            mmap,
+            mmap: Arc::new(mmap),
             fault_around: 0,
-            replay_threads: 1,
+            replay: ReplayPoolSlot::new(1),
             holes: FileHoles::default(),
             nv2: false,
         });
@@ -9506,9 +9609,9 @@ mod tests {
                 base,
                 mem_size,
                 source: PageSource::Copy {
-                    mmap,
+                    mmap: Arc::new(mmap),
                     fault_around: 0,
-                    replay_threads: 1,
+                    replay: ReplayPoolSlot::new(1),
                     holes: FileHoles::default(),
                     nv2: false,
                 },
@@ -10622,9 +10725,9 @@ mod tests {
             .make_read_only()
             .expect("sealing the snapshot");
         let source = PageSource::Copy {
-            mmap,
+            mmap: Arc::new(mmap),
             fault_around: GRANULE,
-            replay_threads: 1,
+            replay: ReplayPoolSlot::new(1),
             holes: FileHoles::default(),
             nv2: false,
         };
@@ -10779,9 +10882,9 @@ mod tests {
                 region_pages,
                 file_pages,
                 source: PageSource::Copy {
-                    mmap,
+                    mmap: Arc::new(mmap),
                     fault_around: granule_pages * Self::PAGE,
-                    replay_threads: 1,
+                    replay: ReplayPoolSlot::new(1),
                     holes: FileHoles::default(),
                     nv2: false,
                 },
@@ -11110,9 +11213,9 @@ mod tests {
             let (guest, uffd) = missing_guest_memory(Self::PAGES * Self::PAGE, features);
             Self {
                 source: Arc::new(PageSource::Copy {
-                    mmap,
+                    mmap: Arc::new(mmap),
                     fault_around: 0,
-                    replay_threads: 1,
+                    replay: ReplayPoolSlot::new(1),
                     holes: FileHoles::default(),
                     nv2: false,
                 }),
@@ -11764,8 +11867,8 @@ mod tests {
         // is reported. Handed over whole, an 8 MiB run reported its start and its end only.
         const PAGES: usize = 4 * prefetch::CHUNK_BYTES / PAGE;
         let (mut clone, uffd) = FaultAroundClone::new(1, 0, PAGES);
-        if let PageSource::Copy { replay_threads, .. } = &mut clone.source {
-            *replay_threads = 4;
+        if let PageSource::Copy { replay, .. } = &mut clone.source {
+            *replay = ReplayPoolSlot::new(4);
         }
         let async_uffd = register_uffd(uffd).expect("registering the userfaultfd");
         let gate = Arc::new(ReplayGate::default());
@@ -11777,7 +11880,7 @@ mod tests {
         let progress = warmer.progress();
         {
             let ctx = clone.ctx_with_gate(&gate);
-            assert_eq!(ctx.replay_workers().map(|(count, _)| count), Some(4));
+            assert_eq!(ctx.replay_pool().map(|pool| pool.threads()), Some(4));
             let mut recorded = PageSet::empty((clone.file_pages * PAGE) as u64);
             recorded.insert_range(0, (PAGES * PAGE) as u64);
             let mut state = clone.state();
@@ -11844,16 +11947,17 @@ mod tests {
         const PAGE: usize = FaultAroundClone::PAGE;
         let (clone, uffd) = FaultAroundClone::new(1, 0, 8);
         let gate = Arc::new(ReplayGate::default());
-        let mmap: &[u8] = match &clone.source {
-            PageSource::Copy { mmap, .. } => &mmap[..],
+        let snapshot = match &clone.source {
+            PageSource::Copy { mmap, .. } => Arc::clone(mmap),
             PageSource::Minor { .. } => unreachable!(),
         };
         let async_uffd = register_uffd(uffd).expect("registering the userfaultfd");
         let ctx = clone.ctx();
         let mut state = clone.state();
-        let mut workers =
-            ReplayWorkers::spawn(2, async_uffd.get_ref(), mmap, PAGE, "stale-job", &gate)
-                .expect("spawning replay workers");
+        let mut workers = ReplayPool::start(2, snapshot)
+            .expect("starting a replay pool")
+            .lane(async_uffd.get_ref(), "stale-job", PAGE, &gate)
+            .expect("opening a lane");
         // The job names region page 3 (file page 3), planned under the current generation;
         // then a REMOVE is recorded before any worker takes it.
         let stale = ReplayJob {
@@ -11897,16 +12001,17 @@ mod tests {
         let (clone, uffd) =
             FaultAroundClone::with_features(0, 0, 16, userfaultfd::FeatureFlags::EVENT_REMOVE);
         let gate = Arc::new(ReplayGate::default());
-        let mmap: &[u8] = match &clone.source {
-            PageSource::Copy { mmap, .. } => &mmap[..],
+        let snapshot = match &clone.source {
+            PageSource::Copy { mmap, .. } => Arc::clone(mmap),
             PageSource::Minor { .. } => unreachable!(),
         };
         let async_uffd = register_uffd(uffd).expect("registering the userfaultfd");
         let ctx = clone.ctx_with_gate(&gate);
         let mut state = clone.state();
-        let mut workers =
-            ReplayWorkers::spawn(1, async_uffd.get_ref(), mmap, PAGE, "held-job", &gate)
-                .expect("spawning replay workers");
+        let mut workers = ReplayPool::start(1, snapshot)
+            .expect("starting a replay pool")
+            .lane(async_uffd.get_ref(), "held-job", PAGE, &gate)
+            .expect("opening a lane");
         let balloon = clone.inflate(async_uffd.get_ref(), 7);
         let job = |page: usize| ReplayJob {
             runs: vec![ReplayRun {
@@ -11922,22 +12027,18 @@ mod tests {
             loop {
                 match workers.try_submit(job(page)) {
                     Ok(()) => break,
-                    Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    Err(_) => {
                         assert!(
                             std::time::Instant::now() < deadline,
                             "the worker never took its first job"
                         );
                         std::thread::sleep(Duration::from_millis(1));
                     }
-                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => panic!("no workers"),
                 }
             }
         }
         assert!(
-            matches!(
-                workers.try_submit(job(5)),
-                Err(std::sync::mpsc::TrySendError::Full(_))
-            ),
+            workers.try_submit(job(5)).is_err(),
             "the queue must be full before the held job is dispatched"
         );
         workers.collect();
@@ -11946,7 +12047,7 @@ mod tests {
             "nothing is copied while the REMOVE is unread"
         );
         // Page 7 is planned onto the pending job, then flushed into the full queue.
-        let planned = workers
+        workers
             .dispatch_run(
                 &ctx,
                 &async_uffd,
@@ -11957,17 +12058,15 @@ mod tests {
             )
             .await
             .expect("planning the held job");
-        assert!(planned, "the pool is alive");
         assert_eq!(
             workers.pending.len(),
             1,
             "the held job is pending, not submitted"
         );
-        let submitted = workers
+        workers
             .flush(&ctx, &async_uffd, &mut state)
             .await
             .expect("flushing the held job");
-        assert!(submitted, "the pool is alive");
         assert_eq!(
             state.given_back.events, 1,
             "the wait for room read the REMOVE"
@@ -12007,16 +12106,17 @@ mod tests {
         let (clone, uffd) =
             FaultAroundClone::with_features(0, 0, 16, userfaultfd::FeatureFlags::EVENT_REMOVE);
         let gate = Arc::new(ReplayGate::default());
-        let mmap: &[u8] = match &clone.source {
-            PageSource::Copy { mmap, .. } => &mmap[..],
+        let snapshot = match &clone.source {
+            PageSource::Copy { mmap, .. } => Arc::clone(mmap),
             PageSource::Minor { .. } => unreachable!(),
         };
         let async_uffd = register_uffd(uffd).expect("registering the userfaultfd");
         let ctx = clone.ctx_with_gate(&gate);
         let mut state = clone.state();
-        let mut workers =
-            ReplayWorkers::spawn(1, async_uffd.get_ref(), mmap, PAGE, "parked-in-wait", &gate)
-                .expect("spawning replay workers");
+        let mut workers = ReplayPool::start(1, snapshot)
+            .expect("starting a replay pool")
+            .lane(async_uffd.get_ref(), "parked-in-wait", PAGE, &gate)
+            .expect("opening a lane");
         // Two REMOVEs with the fault between them: the drain reads the first, then the
         // fault, whose copy the kernel refuses while the second is unread, so the fault is
         // parked; then the second. Each balloon thread sleeps with its event queued.
@@ -12037,26 +12137,22 @@ mod tests {
             loop {
                 match workers.try_submit(job(page)) {
                     Ok(()) => break,
-                    Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    Err(_) => {
                         assert!(
                             std::time::Instant::now() < deadline,
                             "the worker never took its first job"
                         );
                         std::thread::sleep(Duration::from_millis(1));
                     }
-                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => panic!("no workers"),
                 }
             }
         }
         assert!(
-            matches!(
-                workers.try_submit(job(5)),
-                Err(std::sync::mpsc::TrySendError::Full(_))
-            ),
+            workers.try_submit(job(5)).is_err(),
             "the queue must be full before the held job is flushed"
         );
         // Page 8 is held and flushed into the full queue: the wait for room drains.
-        let planned = workers
+        workers
             .dispatch_run(
                 &ctx,
                 &async_uffd,
@@ -12067,12 +12163,10 @@ mod tests {
             )
             .await
             .expect("planning the held job");
-        assert!(planned, "the pool is alive");
-        let submitted = workers
+        workers
             .flush(&ctx, &async_uffd, &mut state)
             .await
             .expect("flushing the held job");
-        assert!(submitted, "the pool is alive");
         assert_eq!(
             state.given_back.events, 2,
             "the wait for room read both REMOVEs"
@@ -12119,16 +12213,17 @@ mod tests {
             userfaultfd::FeatureFlags::EVENT_REMOVE,
         );
         let gate = Arc::new(ReplayGate::default());
-        let mmap: &[u8] = match &clone.source {
-            PageSource::Copy { mmap, .. } => &mmap[..],
+        let snapshot = match &clone.source {
+            PageSource::Copy { mmap, .. } => Arc::clone(mmap),
             PageSource::Minor { .. } => unreachable!(),
         };
         let async_uffd = register_uffd(uffd).expect("registering the userfaultfd");
         let ctx = clone.ctx_with_gate(&gate);
         let mut state = clone.state();
-        let mut workers =
-            ReplayWorkers::spawn(1, async_uffd.get_ref(), mmap, PAGE, "long-run", &gate)
-                .expect("spawning replay workers");
+        let mut workers = ReplayPool::start(1, snapshot)
+            .expect("starting a replay pool")
+            .lane(async_uffd.get_ref(), "long-run", PAGE, &gate)
+            .expect("opening a lane");
         let balloon = clone.inflate_queued(GIVEN_BACK);
         let job = |page: usize| ReplayJob {
             runs: vec![ReplayRun {
@@ -12143,26 +12238,22 @@ mod tests {
             loop {
                 match workers.try_submit(job(page)) {
                     Ok(()) => break,
-                    Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    Err(_) => {
                         assert!(
                             std::time::Instant::now() < deadline,
                             "the worker never took its first job"
                         );
                         std::thread::sleep(Duration::from_millis(1));
                     }
-                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => panic!("no workers"),
                 }
             }
         }
         assert!(
-            matches!(
-                workers.try_submit(job(5)),
-                Err(std::sync::mpsc::TrySendError::Full(_))
-            ),
+            workers.try_submit(job(5)).is_err(),
             "the queue must be full before the long run is dispatched"
         );
         // Pages 8 through 2047: the first job's flush waits for room and reads the REMOVE.
-        let planned = workers
+        workers
             .dispatch_run(
                 &ctx,
                 &async_uffd,
@@ -12173,7 +12264,6 @@ mod tests {
             )
             .await
             .expect("dispatching the long run");
-        assert!(planned, "the pool is alive");
         assert_eq!(state.given_back.events, 1, "the flush read the REMOVE");
         assert!(gate.generation() > 0);
         balloon.join().expect("the balloon thread");
@@ -12211,16 +12301,17 @@ mod tests {
         let (clone, uffd) =
             FaultAroundClone::with_features(0, 0, 16, userfaultfd::FeatureFlags::EVENT_REMOVE);
         let gate = Arc::new(ReplayGate::default());
-        let mmap: &[u8] = match &clone.source {
-            PageSource::Copy { mmap, .. } => &mmap[..],
+        let snapshot = match &clone.source {
+            PageSource::Copy { mmap, .. } => Arc::clone(mmap),
             PageSource::Minor { .. } => unreachable!(),
         };
         let async_uffd = register_uffd(uffd).expect("registering the userfaultfd");
         let ctx = clone.ctx_with_gate(&gate);
         let mut state = clone.state();
-        let mut workers =
-            ReplayWorkers::spawn(1, async_uffd.get_ref(), mmap, PAGE, "refused-retry", &gate)
-                .expect("spawning replay workers");
+        let mut workers = ReplayPool::start(1, snapshot)
+            .expect("starting a replay pool")
+            .lane(async_uffd.get_ref(), "refused-retry", PAGE, &gate)
+            .expect("opening a lane");
         let balloon = clone.inflate_queued(7);
         let started = std::time::Instant::now();
         workers
@@ -12304,137 +12395,492 @@ mod tests {
         clone.unmap();
     }
 
-    /// The wait for room ends when the workers do. A worker that finds the VMM gone reports it
-    /// and exits, and with every worker gone nothing signals room again, a VMM that has exited
-    /// sends no event, and no fault is parked: a wait that watched only those never returned,
-    /// so the clone's task never ended. Here the queue is full and nothing takes from it, and
-    /// the outcome channel holds one VmGone before it closes, or closes empty.
+    /// The wait for room ends when a worker reports the VMM gone. A VMM that has exited sends
+    /// no event and no worker signals room for it again, so a wait that watched only those
+    /// never returned and the clone's task never ended. Here nothing is queued, so nothing
+    /// signals room, and the VmGone arrives while the handler waits.
     #[tokio::test]
-    async fn the_wait_for_room_ends_when_the_workers_exit() {
-        let (clone, uffd) =
-            FaultAroundClone::with_features(0, 0, 16, userfaultfd::FeatureFlags::EVENT_REMOVE);
-        let gate = Arc::new(ReplayGate::default());
-        let async_uffd = register_uffd(uffd).expect("registering the userfaultfd");
-        let ctx = clone.ctx_with_gate(&gate);
-        let mut state = clone.state();
-        for gone in [true, false] {
-            let (jobs, queue) = std::sync::mpsc::sync_channel::<ReplayJob>(1);
-            jobs.try_send(ReplayJob {
-                runs: Vec::new(),
-                generation: 0,
-            })
-            .expect("filling the queue");
-            let (outcomes, results) = tokio::sync::mpsc::unbounded_channel();
-            if gone {
-                outcomes
-                    .send(ReplayOutcome::VmGone)
-                    .expect("reporting the VMM gone");
-            }
-            drop(outcomes);
-            let mut workers = ReplayWorkers {
-                jobs: Some(jobs),
-                room: Arc::new(tokio::sync::Notify::new()),
-                results,
-                handles: Vec::new(),
-                pending: Vec::new(),
-                pending_bytes: 0,
-                pending_generation: 0,
-                stale: Vec::new(),
-                dispatched: 0,
-                runs: 0,
-                populated: 0,
-                refused: 0,
-                requeued: 0,
-                vm_gone: false,
-                stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            };
-            let waited = tokio::time::timeout(
-                Duration::from_secs(5),
-                workers.wait_for_room(&ctx, &async_uffd, &mut state),
-            )
-            .await
-            .expect("the wait for room did not end after every worker exited")
-            .expect("waiting for room");
-            if gone {
-                assert_eq!(
-                    waited,
-                    DrainOutcome::VmExited,
-                    "a worker reported the VMM gone"
-                );
-                assert!(workers.vm_gone);
-            } else {
-                assert_ne!(
-                    waited,
-                    DrainOutcome::VmExited,
-                    "no worker reported the VMM gone"
-                );
-            }
-            drop(queue);
-        }
-        drop(async_uffd);
-        clone.unmap();
-    }
-
-    /// Dropping the pool discards the jobs it queued. On the error and cancellation paths the
-    /// handler drops the pool and joins the workers without reading events, so a queued REMOVE
-    /// stays unread and refuses every copy: a worker that drained the queue waited
-    /// MAX_PARKED_WAIT per job. One worker in a refused copy behind a queued REMOVE, four more
-    /// jobs queued behind it, then the drop: it must return well inside one MAX_PARKED_WAIT.
-    #[tokio::test]
-    async fn dropping_the_pool_discards_the_queued_jobs() {
+    async fn the_wait_for_room_ends_when_a_worker_finds_the_vmm_gone() {
         const PAGE: usize = FaultAroundClone::PAGE;
         let (clone, uffd) =
             FaultAroundClone::with_features(0, 0, 16, userfaultfd::FeatureFlags::EVENT_REMOVE);
         let gate = Arc::new(ReplayGate::default());
-        let mmap: &[u8] = match &clone.source {
-            PageSource::Copy { mmap, .. } => &mmap[..],
+        let snapshot = match &clone.source {
+            PageSource::Copy { mmap, .. } => Arc::clone(mmap),
             PageSource::Minor { .. } => unreachable!(),
         };
         let async_uffd = register_uffd(uffd).expect("registering the userfaultfd");
         let ctx = clone.ctx_with_gate(&gate);
         let mut state = clone.state();
-        let mut workers =
-            ReplayWorkers::spawn(1, async_uffd.get_ref(), mmap, PAGE, "drop-discards", &gate)
-                .expect("spawning replay workers");
-        let balloon = clone.inflate_queued(7);
-        for page in 0..=ReplayWorkers::QUEUE_PER_WORKER {
-            let deadline = std::time::Instant::now() + MAX_PARKED_WAIT / 2;
-            loop {
-                let job = ReplayJob {
-                    runs: vec![ReplayRun {
-                        host_addr: clone.region_addr(page),
-                        file_offset: (page * PAGE) as u64,
-                        len: PAGE,
-                    }],
-                    generation: gate.generation(),
-                };
-                match workers.try_submit(job) {
-                    Ok(()) => break,
-                    Err(std::sync::mpsc::TrySendError::Full(_)) => {
-                        assert!(
-                            std::time::Instant::now() < deadline,
-                            "the worker never took its first job"
-                        );
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => panic!("no workers"),
+        let mut workers = ReplayPool::start(1, snapshot)
+            .expect("starting a replay pool")
+            .lane(async_uffd.get_ref(), "gone-in-wait", PAGE, &gate)
+            .expect("opening a lane");
+        let worker = workers.lane.results.clone();
+        let (waited, ()) = tokio::time::timeout(Duration::from_secs(120), async {
+            tokio::join!(
+                workers.wait_for_room(&ctx, &async_uffd, &mut state),
+                async {
+                    tokio::task::yield_now().await;
+                    worker
+                        .send(ReplayOutcome::VmGone)
+                        .expect("reporting the VMM gone");
+                }
+            )
+        })
+        .await
+        .expect("the wait for room did not end after a worker reported the VMM gone");
+        assert_eq!(
+            waited.expect("waiting for room"),
+            DrainOutcome::VmExited,
+            "a worker reported the VMM gone"
+        );
+        assert!(workers.vm_gone);
+        drop(workers);
+        drop(async_uffd);
+        clone.unmap();
+    }
+
+    /// The snapshot mapping a test clone's pool copies from.
+    fn snapshot_of(clone: &FaultAroundClone) -> Arc<memmap2::Mmap> {
+        match &clone.source {
+            PageSource::Copy { mmap, .. } => Arc::clone(mmap),
+            PageSource::Minor { .. } => unreachable!(),
+        }
+    }
+
+    /// A job of one region page of `clone`, planned under `generation`.
+    fn one_page_job(clone: &FaultAroundClone, page: usize, generation: u64) -> ReplayJob {
+        ReplayJob {
+            runs: vec![ReplayRun {
+                host_addr: clone.region_addr(page),
+                file_offset: (page * FaultAroundClone::PAGE) as u64,
+                len: FaultAroundClone::PAGE,
+            }],
+            generation,
+        }
+    }
+
+    /// Queue `job`, waiting for room while the pool's workers take what is queued.
+    fn submit_when_room(workers: &mut ReplayWorkers, mut job: ReplayJob) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            match workers.try_submit(job) {
+                Ok(()) => return,
+                Err(returned) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the lane's queue never had room"
+                    );
+                    job = returned;
+                    std::thread::sleep(Duration::from_millis(1));
                 }
             }
         }
-        let started = std::time::Instant::now();
-        drop(workers);
-        let took = started.elapsed();
-        drain_if_readable(async_uffd.get_ref(), &ctx, &mut state).expect("reading the REMOVE");
-        balloon.join().expect("the balloon thread");
+    }
+
+    /// A userfaultfd whose address space is gone, and the address of the page it registered: a
+    /// child process makes it over one page of its own memory, sends it here and exits. A copy
+    /// through it fails with ESRCH, as one into a clone whose VMM exited does.
+    fn uffd_of_an_exited_process() -> (Uffd, usize) {
+        use std::os::unix::io::{FromRawFd, IntoRawFd};
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
+        // SAFETY: the child makes the userfaultfd, sends it and leaves with `_exit`; glibc's
+        // fork leaves its allocator usable in the child.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
+        if pid == 0 {
+            let code = std::panic::catch_unwind(|| {
+                let (base, uffd) = missing_guest_memory(
+                    FaultAroundClone::PAGE,
+                    userfaultfd::FeatureFlags::empty(),
+                );
+                let addr = (base as u64).to_le_bytes();
+                i32::from(theirs.send_with_fd(&addr[..], uffd.as_raw_fd()).is_err())
+            })
+            .unwrap_or(2);
+            // SAFETY: leaving the forked child without running the parent's destructors.
+            unsafe { libc::_exit(code) };
+        }
+        drop(theirs);
+        let mut addr = [0u8; 8];
+        let (read, fd) = ours
+            .recv_with_fd(&mut addr)
+            .expect("receiving the userfaultfd");
+        let mut status = 0;
+        // SAFETY: reaping our own child.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "the child failed to send its userfaultfd: status {status}"
+        );
+        assert_eq!(read, 8);
+        let fd = fd.expect("the child's userfaultfd");
+        // SAFETY: the descriptor is the child's userfaultfd, now ours alone.
+        let uffd = unsafe { Uffd::from_raw_fd(fd.into_raw_fd()) };
+        (uffd, u64::from_le_bytes(addr) as usize)
+    }
+
+    /// Two clones of one server replay on one pool: the first clone starts it, the second
+    /// starts no thread of its own, and both clones' copies run on the pool's threads. Each
+    /// clone starting its own threads cost the server 1035 ms of lock wait per clone with
+    /// 512 clones starting at once (sr3).
+    #[tokio::test]
+    async fn two_clones_replay_on_one_pool_and_start_no_threads() {
+        const PAGE: usize = FaultAroundClone::PAGE;
+        const REGION_PAGES: usize = 16 * ReplayWorkers::RUNS_PER_JOB;
+        let (mut first, first_uffd) = FaultAroundClone::new(1, 0, REGION_PAGES);
+        let (second, second_uffd) = FaultAroundClone::new(1, 0, REGION_PAGES);
+        if let PageSource::Copy { replay, .. } = &mut first.source {
+            *replay = ReplayPoolSlot::new(4);
+        }
+        let pool_of = |clone: &FaultAroundClone| match &clone.source {
+            PageSource::Copy { replay, .. } => replay.pool.lock().unwrap().clone(),
+            PageSource::Minor { .. } => unreachable!(),
+        };
+        // Every other page: single-page runs, 8 jobs of RUNS_PER_JOB for each clone.
+        let mut recorded = PageSet::empty((first.file_pages * PAGE) as u64);
+        for page in (0..REGION_PAGES).step_by(2) {
+            recorded.insert_range((page * PAGE) as u64, PAGE as u64);
+        }
+        let recorded = Arc::new(recorded.by_first_touch());
+        assert!(pool_of(&first).is_none(), "nothing has replayed yet");
+        let mut started: Option<Arc<ReplayPool>> = None;
+        for (clone, uffd) in [(&first, first_uffd), (&second, second_uffd)] {
+            let async_uffd = register_uffd(uffd).expect("registering the userfaultfd");
+            let gate = Arc::new(ReplayGate::default());
+            // The second clone is served from the first one's source, as every clone of a
+            // server is: its own memory, its own gate, the server's snapshot and pool.
+            let ctx = VmContext {
+                source: &first.source,
+                ..clone.ctx_with_gate(&gate)
+            };
+            let mut state = clone.state();
+            prefetch::populate_threads_seen().clear();
+            let replayed = replay_working_set(&ctx, &async_uffd, Arc::clone(&recorded), &mut state)
+                .await
+                .expect("replay");
+            assert!(replayed != Replay::Exited, "the clone is alive");
+            assert_eq!(
+                clone.resident_region_pages(),
+                (0..REGION_PAGES).step_by(2).collect::<Vec<_>>(),
+                "replay populated other than the recorded pages"
+            );
+            let pool = pool_of(&first).expect("the first replay started the server's pool");
+            match &started {
+                None => started = Some(Arc::clone(&pool)),
+                Some(first_pool) => assert!(
+                    Arc::ptr_eq(first_pool, &pool),
+                    "the second clone started a pool of its own"
+                ),
+            }
+            let threads = pool.thread_ids();
+            assert_eq!(threads.len(), 4);
+            let seen = prefetch::populate_threads_seen().ids();
+            assert!(
+                !seen.is_empty() && seen.iter().all(|id| threads.contains(id)),
+                "a copy ran off the pool's threads: seen {seen:?}, pool {threads:?}"
+            );
+            drop(async_uffd);
+        }
+        first.unmap();
+        second.unmap();
+    }
+
+    /// A REMOVE read on one clone makes that clone's queued job stale and leaves another
+    /// clone's job on the same pool current: a job is checked against the generation of its
+    /// own clone's gate. One pool thread, a job of each clone planned under generation 0,
+    /// then the first clone's gate moves.
+    #[tokio::test]
+    async fn a_remove_on_one_clone_leaves_the_other_clones_jobs_current() {
+        const PAGE: usize = FaultAroundClone::PAGE;
+        let (moved, moved_uffd) = FaultAroundClone::new(1, 0, 8);
+        let (other, other_uffd) = FaultAroundClone::new(1, 0, 8);
+        let pool = ReplayPool::start(1, snapshot_of(&moved)).expect("starting a replay pool");
+        let moved_uffd = register_uffd(moved_uffd).expect("registering the userfaultfd");
+        let other_uffd = register_uffd(other_uffd).expect("registering the userfaultfd");
+        let (moved_gate, other_gate) = (
+            Arc::new(ReplayGate::default()),
+            Arc::new(ReplayGate::default()),
+        );
+        let mut moved_lane = pool
+            .lane(moved_uffd.get_ref(), "moved", PAGE, &moved_gate)
+            .expect("opening a lane");
+        let mut other_lane = pool
+            .lane(other_uffd.get_ref(), "other", PAGE, &other_gate)
+            .expect("opening a lane");
+        // Hold the moved clone's gate as its handler would while it reads the REMOVE, so the
+        // pool's thread cannot copy either job before the generation has moved.
+        let reading = moved_gate.reading();
+        moved_lane
+            .try_submit(one_page_job(&moved, 3, 0))
+            .expect("room in an empty queue");
+        other_lane
+            .try_submit(one_page_job(&other, 3, 0))
+            .expect("room in an empty queue");
+        moved_gate.removed();
+        drop(reading);
+        let mut moved_state = moved.state();
+        let mut other_state = other.state();
+        let moved_ctx = moved.ctx_with_gate(&moved_gate);
+        let other_ctx = other.ctx_with_gate(&other_gate);
+        let (moved_tally, other_tally) = tokio::time::timeout(Duration::from_secs(120), async {
+            let moved_tally = moved_lane
+                .finish(&moved_ctx, &moved_uffd, &mut moved_state)
+                .await
+                .expect("finishing the moved lane");
+            let other_tally = other_lane
+                .finish(&other_ctx, &other_uffd, &mut other_state)
+                .await
+                .expect("finishing the other lane");
+            (moved_tally, other_tally)
+        })
+        .await
+        .expect("a lane never got an outcome for its job");
+        assert_eq!(
+            (moved_tally.requeued, moved_tally.populated),
+            (1, 0),
+            "the moved clone's job must come back stale and copy nothing"
+        );
+        assert_eq!(moved.resident_region_pages(), Vec::<usize>::new());
+        assert_eq!(
+            (other_tally.requeued, other_tally.populated),
+            (0, PAGE as u64),
+            "the other clone's job was planned under its own current generation"
+        );
+        assert_eq!(other.resident_region_pages(), vec![3]);
+        assert_eq!(other.byte(3), 4);
+        drop((moved_uffd, other_uffd));
+        moved.unmap();
+        other.unmap();
+    }
+
+    /// A clone whose replay ends with jobs still queued (its VMM exited, or its handler
+    /// failed) takes them out of the pool: none of them is copied, its lane and the
+    /// userfaultfd it duplicated go once the worker inside its job lets go, and that worker
+    /// moves on to another clone's job at once. One pool thread held in a refused copy behind
+    /// the first clone's unread REMOVE, its queue full behind it, then its lane is dropped
+    /// and the second clone queues a job.
+    #[tokio::test]
+    async fn a_clone_that_exits_with_jobs_queued_leaves_the_pool_serving_others() {
+        const PAGE: usize = FaultAroundClone::PAGE;
+        let (gone, gone_uffd) =
+            FaultAroundClone::with_features(0, 0, 16, userfaultfd::FeatureFlags::EVENT_REMOVE);
+        let (other, other_uffd) = FaultAroundClone::new(0, 0, 16);
+        let pool = ReplayPool::start(1, snapshot_of(&gone)).expect("starting a replay pool");
+        let gone_uffd = register_uffd(gone_uffd).expect("registering the userfaultfd");
+        let other_uffd = register_uffd(other_uffd).expect("registering the userfaultfd");
+        let gone_gate = Arc::new(ReplayGate::default());
+        let other_gate = Arc::new(ReplayGate::default());
+        let gone_ctx = gone.ctx_with_gate(&gone_gate);
+        let mut gone_state = gone.state();
+        let mut gone_lane = pool
+            .lane(gone_uffd.get_ref(), "gone", PAGE, &gone_gate)
+            .expect("opening a lane");
+        let mut other_lane = pool
+            .lane(other_uffd.get_ref(), "other", PAGE, &other_gate)
+            .expect("opening a lane");
+        let balloon = gone.inflate_queued(7);
+        // The thread takes page 0 and retries its refused copy; pages 1 to 4 fill the queue.
+        for page in 0..=ReplayWorkers::QUEUE_PER_WORKER {
+            submit_when_room(&mut gone_lane, one_page_job(&gone, page, 0));
+        }
+        assert_eq!(
+            pool.shared.lock().lanes[&gone_lane.lane.id].jobs.len(),
+            ReplayWorkers::QUEUE_PER_WORKER,
+            "the queue is full behind the job in the thread"
+        );
+        let lane = Arc::downgrade(&gone_lane.lane);
+        let gone_id = gone_lane.lane.id;
+        let dropped = std::time::Instant::now();
+        drop(gone_lane);
+        {
+            let state = pool.shared.lock();
+            assert!(
+                !state.lanes.contains_key(&gone_id) && state.lanes.len() == 1,
+                "the dropped lane and its queued jobs must leave the pool"
+            );
+        }
+        other_lane
+            .try_submit(one_page_job(&other, 2, 0))
+            .expect("room in an empty queue");
+        let mut other_state = other.state();
+        let other_ctx = other.ctx_with_gate(&other_gate);
+        let tally = tokio::time::timeout(
+            Duration::from_secs(120),
+            other_lane.finish(&other_ctx, &other_uffd, &mut other_state),
+        )
+        .await
+        .expect("the other clone's job was never copied: the pool lost its thread")
+        .expect("finishing the other lane");
+        let took = dropped.elapsed();
+        assert_eq!(tally.populated, PAGE as u64);
+        assert_eq!(other.resident_region_pages(), vec![2]);
         assert!(
             took < MAX_PARKED_WAIT / 2,
-            "dropping the pool took {took:?}: the workers copied the queued jobs instead of discarding them"
+            "the other clone's job waited {took:?}: the thread kept retrying a dropped clone's refused copy"
         );
+        assert!(
+            lane.upgrade().is_none(),
+            "the dropped clone's lane, and its userfaultfd, outlived the job the thread was in"
+        );
+        // Read the REMOVE and let the balloon finish: nothing of the dropped clone's was copied.
+        drain_if_readable(gone_uffd.get_ref(), &gone_ctx, &mut gone_state)
+            .expect("reading the REMOVE");
+        balloon.join().expect("the balloon thread");
         assert_eq!(
-            clone.resident_region_pages(),
+            gone.resident_region_pages(),
             Vec::<usize>::new(),
-            "no queued job was copied"
+            "a dropped clone's job was copied"
         );
+        drop((gone_uffd, other_uffd));
+        gone.unmap();
+        other.unmap();
+    }
+
+    /// A worker that finds one clone's VMM gone reports it on that clone's lane and keeps
+    /// serving: a pool thread that exited there would leave every other clone waiting for a
+    /// copy nobody makes. One pool thread, a job into an exited process, then a live clone's.
+    #[tokio::test]
+    async fn a_vm_gone_does_not_cost_the_pool_a_thread() {
+        const PAGE: usize = FaultAroundClone::PAGE;
+        let (live, live_uffd) = FaultAroundClone::new(0, 0, 8);
+        let (gone_uffd, gone_addr) = uffd_of_an_exited_process();
+        let pool = ReplayPool::start(1, snapshot_of(&live)).expect("starting a replay pool");
+        let gone_uffd = register_uffd(gone_uffd).expect("registering the userfaultfd");
+        let live_uffd = register_uffd(live_uffd).expect("registering the userfaultfd");
+        let (gone_gate, live_gate) = (
+            Arc::new(ReplayGate::default()),
+            Arc::new(ReplayGate::default()),
+        );
+        let mut gone_lane = pool
+            .lane(gone_uffd.get_ref(), "gone", PAGE, &gone_gate)
+            .expect("opening a lane");
+        let mut live_lane = pool
+            .lane(live_uffd.get_ref(), "live", PAGE, &live_gate)
+            .expect("opening a lane");
+        gone_lane
+            .try_submit(ReplayJob {
+                runs: vec![ReplayRun {
+                    host_addr: gone_addr,
+                    file_offset: 0,
+                    len: PAGE,
+                }],
+                generation: 0,
+            })
+            .expect("room in an empty queue");
+        let gone_outcome = tokio::time::timeout(Duration::from_secs(120), gone_lane.results.recv())
+            .await
+            .expect("no outcome for the job into the exited process");
+        assert!(
+            matches!(gone_outcome, Some(ReplayOutcome::VmGone)),
+            "a copy into an exited process is reported VmGone"
+        );
+        live_lane
+            .try_submit(one_page_job(&live, 5, 0))
+            .expect("room in an empty queue");
+        let mut live_state = live.state();
+        let live_ctx = live.ctx_with_gate(&live_gate);
+        let tally = tokio::time::timeout(
+            Duration::from_secs(120),
+            live_lane.finish(&live_ctx, &live_uffd, &mut live_state),
+        )
+        .await
+        .expect("the live clone's job was never copied: the pool lost its thread")
+        .expect("finishing the live lane");
+        assert_eq!(tally.populated, PAGE as u64);
+        assert_eq!(live.resident_region_pages(), vec![5]);
+        drop(gone_lane);
+        drop((gone_uffd, live_uffd));
+        live.unmap();
+    }
+
+    /// Workers take jobs round-robin between clones: a clone that queues one job after
+    /// another clone queued four waits behind one of them, not all four. Taken here straight
+    /// from a pool with no threads, so the order is the pool's alone.
+    #[test]
+    fn the_pool_takes_jobs_round_robin_between_clones() {
+        const PAGE: usize = FaultAroundClone::PAGE;
+        let (first, first_uffd) = FaultAroundClone::new(0, 0, 8);
+        let (second, second_uffd) = FaultAroundClone::new(0, 0, 8);
+        let pool = Arc::new(ReplayPool {
+            shared: Arc::new(PoolShared {
+                state: std::sync::Mutex::new(PoolState::default()),
+                wake: std::sync::Condvar::new(),
+                snapshot: snapshot_of(&first),
+                lane_jobs: 8,
+            }),
+            handles: Vec::new(),
+        });
+        let gate = Arc::new(ReplayGate::default());
+        let mut first_lane = pool
+            .lane(&first_uffd, "first", PAGE, &gate)
+            .expect("opening a lane");
+        let mut second_lane = pool
+            .lane(&second_uffd, "second", PAGE, &gate)
+            .expect("opening a lane");
+        for page in 0..4 {
+            first_lane
+                .try_submit(one_page_job(&first, page, 0))
+                .expect("room");
+        }
+        second_lane
+            .try_submit(one_page_job(&second, 0, 0))
+            .expect("room");
+        let order: Vec<&str> = (0..5)
+            .map(|_| {
+                let (lane, _) = pool.shared.next_job().expect("a queued job");
+                if lane.id == first_lane.lane.id {
+                    "first"
+                } else {
+                    "second"
+                }
+            })
+            .collect();
+        assert_eq!(
+            order,
+            ["first", "second", "first", "first", "first"],
+            "the second clone's job must be taken right after the first clone's first job"
+        );
+        drop((first_lane, second_lane, first_uffd, second_uffd));
+        first.unmap();
+        second.unmap();
+    }
+
+    /// A job that panics is reported refused, its runs left to demand paging, and the thread
+    /// takes the next job: a pool thread lost to a panic would leave every handler waiting for
+    /// outcomes nobody sends.
+    #[tokio::test]
+    async fn a_panicking_job_is_reported_and_the_thread_stays() {
+        const PAGE: usize = FaultAroundClone::PAGE;
+        let (clone, uffd) = FaultAroundClone::new(0, 0, 8);
+        let pool = ReplayPool::start(1, snapshot_of(&clone)).expect("starting a replay pool");
+        let async_uffd = register_uffd(uffd).expect("registering the userfaultfd");
+        let gate = Arc::new(ReplayGate::default());
+        let mut lane = pool
+            .lane(async_uffd.get_ref(), "panics", PAGE, &gate)
+            .expect("opening a lane");
+        lane.try_submit(ReplayJob {
+            runs: vec![ReplayRun {
+                host_addr: clone.region_addr(1),
+                file_offset: PANICKING_RUN,
+                len: PAGE,
+            }],
+            generation: 0,
+        })
+        .expect("room in an empty queue");
+        lane.try_submit(one_page_job(&clone, 4, 0)).expect("room");
+        let mut state = clone.state();
+        let ctx = clone.ctx_with_gate(&gate);
+        let tally = tokio::time::timeout(
+            Duration::from_secs(120),
+            lane.finish(&ctx, &async_uffd, &mut state),
+        )
+        .await
+        .expect("the job after the panic was never copied: the pool lost its thread")
+        .expect("finishing the lane");
+        assert_eq!((tally.refused, tally.populated), (1, PAGE as u64));
+        assert_eq!(clone.resident_region_pages(), vec![4]);
         drop(async_uffd);
         clone.unmap();
     }
@@ -12520,16 +12966,16 @@ mod tests {
             .expect("drain_events reads events");
         assert!(gate < read, "the gate is taken before the read");
         let worker = source
-            .find("fn replay_worker(")
-            .expect("replay_worker was renamed without updating this test");
+            .find("fn copy_replay_job(")
+            .expect("copy_replay_job was renamed without updating this test");
         let worker = &source[worker..];
-        let worker = &worker[..worker.find("\n}\n").expect("replay_worker ends")];
+        let worker = &worker[..worker.find("\n}\n").expect("copy_replay_job ends")];
         let copying = worker
-            .find("gate.copying()")
-            .expect("the worker takes the gate");
+            .find("lane.gate.copying()")
+            .expect("the worker takes the job's clone's gate");
         let check = worker
-            .find("job.generation != gate.generation()")
-            .expect("the worker checks the generation");
+            .find("job.generation != lane.gate.generation()")
+            .expect("the worker checks the generation against the job's clone's gate");
         let copy = worker
             .find("populate_chunk_counted(")
             .expect("the worker copies");
@@ -12556,10 +13002,9 @@ mod tests {
         );
     }
 
-    /// Replay joins its workers on every path out: the loop runs in `replay_segments`, and
-    /// `replay_working_set` finishes the workers whatever that returned, before it propagates
-    /// the result. A worker left behind would copy out of a snapshot mapping the server may
-    /// have dropped. The Drop backstop closes the queue and joins what is left.
+    /// Replay finishes its lane on every path out: the loop runs in `replay_segments`, and
+    /// `replay_working_set` finishes the lane whatever that returned, before it propagates the
+    /// result. The Drop backstop takes whatever is still queued on the lane out of the pool.
     #[test]
     fn replay_finishes_its_workers_on_every_path() {
         let source = include_str!("server.rs");
@@ -12588,22 +13033,10 @@ mod tests {
             "ReplayWorkers has no Drop backstop"
         );
         // A replay error goes to the fail-closed kill without finish's flush and outcome wait:
-        // the workers are dropped, which closes the queue and joins them.
+        // the lane is dropped, which takes its queued jobs out of the pool.
         assert!(
             body.contains("if ran.is_ok()") && body.contains("drop(workers)"),
-            "a replay error must drop the workers instead of finishing them"
-        );
-        // The join holds the thread handles until it ends: a join through a spawned blocking
-        // task, with the handles moved out first, detaches on a cancellation at its await and
-        // leaves the Drop backstop nothing to join.
-        let finish = source
-            .find("    async fn finish(")
-            .expect("ReplayWorkers::finish was renamed without updating this test");
-        let finish = &source[finish..];
-        let finish = &finish[..finish.find("\n    }\n").expect("finish ends")];
-        assert!(
-            !finish.contains("spawn_blocking") && !finish.contains("mem::take(&mut self.handles)"),
-            "finish must join the workers without moving their handles out across an await"
+            "a replay error must drop the lane instead of finishing it"
         );
         // A job the handler holds across a wait is split again against the given-back pages
         // when the generation moved, never re-stamped with the new generation.
@@ -12694,14 +13127,14 @@ mod tests {
         // 2,048 single-page runs: 32 jobs of RUNS_PER_JOB, for 4 workers.
         const REGION_PAGES: usize = 64 * ReplayWorkers::RUNS_PER_JOB;
         let (mut clone, uffd) = FaultAroundClone::new(1, 0, REGION_PAGES);
-        if let PageSource::Copy { replay_threads, .. } = &mut clone.source {
-            *replay_threads = 4;
+        if let PageSource::Copy { replay, .. } = &mut clone.source {
+            *replay = ReplayPoolSlot::new(4);
         }
         let async_uffd = register_uffd(uffd).expect("registering the userfaultfd");
         let gate = Arc::new(ReplayGate::default());
         {
             let ctx = clone.ctx_with_gate(&gate);
-            assert_eq!(ctx.replay_workers().map(|(count, _)| count), Some(4));
+            assert_eq!(ctx.replay_pool().map(|pool| pool.threads()), Some(4));
             let mut state = clone.state();
             // Every other page of the region is recorded: single-page runs.
             let mut recorded = PageSet::empty((clone.file_pages * PAGE) as u64);
@@ -12727,11 +13160,14 @@ mod tests {
             for page in (0..REGION_PAGES).step_by(2) {
                 assert_eq!(clone.byte(page), (page + 1) as u8, "file page {page}");
             }
-            // The record is process-wide; the ids of this clone's own workers, held on its
-            // gate, pick its copies out of it.
+            // The record is process-wide; the ids of this server's pool threads pick its
+            // copies out of it.
             let seen = prefetch::populate_threads_seen().ids();
-            let workers = gate.worker_ids();
-            assert_eq!(workers.len(), 4, "the gate names this replay's workers");
+            let workers = ctx
+                .replay_pool()
+                .expect("the server started its pool")
+                .thread_ids();
+            assert_eq!(workers.len(), 4, "the pool has the threads asked for");
             let on_workers = seen.iter().filter(|id| workers.contains(id)).count();
             assert!(
                 on_workers >= 2,
@@ -13458,9 +13894,9 @@ mod tests {
             .make_read_only()
             .expect("sealing the snapshot");
         let source = PageSource::Copy {
-            mmap,
+            mmap: Arc::new(mmap),
             fault_around: 0,
-            replay_threads: 1,
+            replay: ReplayPoolSlot::new(1),
             holes: FileHoles::default(),
             nv2: false,
         };
@@ -14113,12 +14549,14 @@ mod tests {
     #[test]
     fn a_zero_answer_is_the_zero_page_only_for_a_read_on_ordinary_memory() {
         let source = |nv2: bool| PageSource::Copy {
-            mmap: memmap2::MmapMut::map_anon(HUGE_PAGE_2M)
-                .expect("mapping a snapshot")
-                .make_read_only()
-                .expect("sealing the snapshot"),
+            mmap: Arc::new(
+                memmap2::MmapMut::map_anon(HUGE_PAGE_2M)
+                    .expect("mapping a snapshot")
+                    .make_read_only()
+                    .expect("sealing the snapshot"),
+            ),
             fault_around: 0,
-            replay_threads: 1,
+            replay: ReplayPoolSlot::new(1),
             holes: FileHoles::default(),
             nv2,
         };
@@ -14362,9 +14800,9 @@ mod tests {
         let mmap = unsafe { MmapOptions::new().len(clone.file_pages * PAGE).map(&memfd) }
             .expect("mapping the memfd");
         clone.source = PageSource::Copy {
-            mmap,
+            mmap: Arc::new(mmap),
             fault_around: 0,
-            replay_threads: 1,
+            replay: ReplayPoolSlot::new(1),
             holes: FileHoles::default(),
             nv2: false,
         };
