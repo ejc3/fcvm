@@ -1,6 +1,6 @@
 /*
- * Verbatim line range from Linux v7.3.6 include/kvm/arm_vgic.h:
- * https://raw.githubusercontent.com/gregkh/linux/v7.3.6/include/kvm/arm_vgic.h
+ * Verbatim line range from Linux v7.3.8 include/kvm/arm_vgic.h:
+ * https://raw.githubusercontent.com/gregkh/linux/v7.3.8/include/kvm/arm_vgic.h
  * Complete source SHA256: cb38f38e819a85f3631c15cb8a420f02870742ce9f560a9c712d40f2023c5b19
  * Lines 454-479.
  * tests/test_kernel_patch_invariants.rs applies
