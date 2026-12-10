@@ -5,6 +5,7 @@ mod prefetch;
 mod release;
 mod server;
 pub(crate) mod warmup;
+mod work_queue;
 pub(crate) mod working_set;
 
 pub use handler::UffdHandler;
