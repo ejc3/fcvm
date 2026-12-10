@@ -9628,6 +9628,122 @@ async fn a_file_clone_records_its_write_set_and_the_next_clone_populates_it() ->
     Ok(())
 }
 
+/// The write set of the snapshot `name` and its provisional set's path.
+fn write_set_paths(name: &str) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+    let dir = fcvm::paths::snapshot_dir().join(name);
+    let sidecar = fcvm::storage::write_set::sidecar_path(
+        &dir,
+        &dir.join("memory.bin"),
+        &dir.join("config.json"),
+    )?;
+    let mut provisional = sidecar.clone().into_os_string();
+    provisional.push(".provisional");
+    Ok((sidecar, provisional.into()))
+}
+
+/// Waits for `path` to exist, for at most two minutes.
+async fn await_file(path: &std::path::Path, what: &str) -> Result<()> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    while !path.is_file() {
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            "{what}: no {} in 120 s",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    Ok(())
+}
+
+/// A snapshot of a File clone starts with the set of the snapshot the clone was restored from,
+/// as a provisional one, and the provisional set does not stop the recording: the new
+/// snapshot's first clone is restored without any set, records its own, and the provisional
+/// set is gone. (That a restore during the recording takes the provisional set is
+/// `storage::write_set`'s `a_provisional_set_is_replaced_by_the_first_clones_own`.)
+#[tokio::test]
+async fn a_snapshot_starts_with_its_parents_write_set_until_its_first_clone_records_one(
+) -> Result<()> {
+    let (baseline_name, clone_name, parent_name, _) = common::unique_names("wsinherit");
+    let child_name = format!("{parent_name}-child");
+    let (_baseline, baseline_pid) = common::spawn_fcvm_with_logs(
+        &[
+            "podman",
+            "run",
+            "--name",
+            &baseline_name,
+            "--network",
+            "rootless",
+            common::TEST_IMAGE,
+        ],
+        &baseline_name,
+    )
+    .await?;
+    common::poll_health_by_pid(baseline_pid, 120).await?;
+    common::create_snapshot_by_pid(baseline_pid, &parent_name).await?;
+    common::kill_process(baseline_pid).await;
+
+    let mut clones = Vec::new();
+    let outcome = async {
+        let (parent_set, _) = write_set_paths(&parent_name)?;
+        let run = |name: String, snapshot: String| async move {
+            let (child, pid) = common::spawn_fcvm_with_logs(
+                &["snapshot", "run", "--snapshot", &snapshot, "--name", &name],
+                &name,
+            )
+            .await?;
+            common::poll_health_by_pid(pid, 120).await?;
+            let vm_id = fcvm::state::StateManager::new(fcvm::paths::state_dir())
+                .load_state_by_pid(pid)
+                .await?
+                .vm_id;
+            anyhow::Ok((child, pid, vm_id))
+        };
+        // The parent's own set, recorded by its first clone, which stays up and is snapshotted.
+        let (source, source_pid, _) = run(format!("{clone_name}-src"), parent_name.clone()).await?;
+        clones.push((source, source_pid));
+        await_file(&parent_set, "the parent's first clone").await?;
+        let parent_text = std::fs::read_to_string(&parent_set)?;
+        common::create_snapshot_by_pid(source_pid, &child_name).await?;
+
+        let (sidecar, provisional) = write_set_paths(&child_name)?;
+        anyhow::ensure!(
+            !sidecar.exists(),
+            "the new snapshot has a set of its own already"
+        );
+        anyhow::ensure!(
+            std::fs::read_to_string(&provisional).ok().as_deref() == Some(parent_text.as_str()),
+            "the new snapshot did not start with its parent's set as a provisional one"
+        );
+
+        // Its first clone claims the recording before its restore and gets no set.
+        let (first, first_pid, first_id) =
+            run(format!("{clone_name}-0"), child_name.clone()).await?;
+        clones.push((first, first_pid));
+        await_file(&sidecar, "the new snapshot's first clone").await?;
+        anyhow::ensure!(
+            !provisional.exists(),
+            "the provisional set outlived the first clone's own"
+        );
+        anyhow::Ok(first_id)
+    }
+    .await;
+    for (mut child, pid) in clones {
+        common::kill_process(pid).await;
+        let _ = child.wait().await;
+    }
+    let _ = common::delete_snapshot(&child_name).await;
+    let _ = common::delete_snapshot(&parent_name).await;
+    // Firecracker's log reaches /tmp when its clone is torn down.
+    let first_id = outcome?;
+    let path = format!("/tmp/fcvm-firecracker-{first_id}.log");
+    let log = std::fs::read_to_string(&path).with_context(|| format!("reading {path}"))?;
+    anyhow::ensure!(
+        !log.contains("populated the write set"),
+        "the recording clone was restored with a set: {path}"
+    );
+    Ok(())
+}
+
 /// What a restoring clone's guest shows of its restore, one `key=value` per line: the
 /// snapshot gate's two chains, the socket manifest, the container's freeze, the boundary
 /// lock and the connections to the container's port 80.

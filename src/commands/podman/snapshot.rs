@@ -454,6 +454,17 @@ pub async fn create_podman_snapshot(
         }
     };
 
+    // Before the locks go back, so the parent read is the pinned one and the new
+    // generation's first restore finds the set.
+    if let (Some(_), Some(parent)) = (&published_memory, parent_dir.as_deref()) {
+        crate::commands::snapshot::give_parent_write_set(
+            parent,
+            &snapshot_dir,
+            &snapshot_dir.join("memory.bin"),
+            snapshot_key,
+        );
+    }
+
     // The VM is saved and the snapshot published. Give the locks back before the memory
     // file is measured, so no clone, create or balloon change waits on the walk.
     drop(_vm_lock);
