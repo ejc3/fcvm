@@ -89,7 +89,7 @@ pub const TMPFILES_DIR: &str = "/etc/tmpfiles.d";
 /// The directory of a data directory that holds its runtime directories when it has no
 /// base under [`RUN`].
 pub const STORE_PLACE: &str = "run";
-const BOOT_PREFIX: &str = "boot-";
+pub(crate) const BOOT_PREFIX: &str = "boot-";
 /// The directory of a runtime directory that holds the VMs' runtime directories
 /// (`crate::paths::vm_runtime_dir`).
 pub const VM_DIR: &str = "vm";
