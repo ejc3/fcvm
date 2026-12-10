@@ -282,6 +282,52 @@ async fn a_new_vms_guest_memory_starts_out_of_numa_balancing() -> Result<()> {
     result
 }
 
+/// A drive offers no I/O topology that nothing told Firecracker. Upstream offered
+/// VIRTIO_BLK_F_TOPOLOGY on every drive, with an optimal I/O size of 64 KiB on a plain file,
+/// and the guest kernel sets a queue's readahead to twice the optimal I/O size when there is
+/// one: 128 KiB, where it is 2 x max_sectors_kb (8 MiB) without one. Every fcvm drive is a
+/// plain file, so each must read `optimal_io_size` 0 and keep the larger readahead. In a
+/// nested guest, where a drive read is a FUSE read on the host, the small readahead cost an
+/// L2 podman load several seconds (rootfs-config.toml, `[firecracker]`).
+#[tokio::test]
+async fn a_drive_offers_no_topology_it_was_not_given() -> Result<()> {
+    let (vm_name, _, _, _) = common::unique_names("drive-topology");
+    let (_child, fcvm_pid) =
+        common::spawn_fcvm(&["podman", "run", "--name", &vm_name, common::TEST_IMAGE])
+            .await
+            .context("spawning fcvm podman run")?;
+    let result = async {
+        common::poll_health_by_pid(fcvm_pid, 300).await?;
+        let out = common::exec_in_vm(
+            fcvm_pid,
+            &["for q in /sys/block/vd*/queue; do \
+               echo \"$q $(cat $q/optimal_io_size) $(cat $q/read_ahead_kb) $(cat $q/max_sectors_kb)\"; \
+               done"],
+        )
+        .await?;
+        let mut drives = 0;
+        for line in out.lines().filter(|l| l.starts_with("/sys/block/")) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            anyhow::ensure!(f.len() == 4, "unexpected queue line {line:?} in {out:?}");
+            let (opt, ra, max): (u64, u64, u64) = (f[1].parse()?, f[2].parse()?, f[3].parse()?);
+            anyhow::ensure!(
+                opt == 0 && ra == 2 * max,
+                "{}: optimal_io_size {opt}, read_ahead_kb {ra}, max_sectors_kb {max}: the drive \
+                 offers a topology it was never given, and the guest reads ahead {ra} KiB \
+                 instead of {} KiB",
+                f[0],
+                2 * max
+            );
+            drives += 1;
+        }
+        anyhow::ensure!(drives > 0, "no virtio block queue in the guest: {out:?}");
+        Ok(())
+    }
+    .await;
+    common::kill_process(fcvm_pid).await;
+    result
+}
+
 /// Test that VM exits gracefully when container finishes (PSCI shutdown)
 /// This tests the full shutdown path: container exit → fc-agent poweroff -f → PSCI SYSTEM_OFF → KVM exit
 #[tokio::test]
