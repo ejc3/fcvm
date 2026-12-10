@@ -6066,8 +6066,11 @@ pub fn extra_disks_to_snapshot(vm_state: &VmState) -> Vec<crate::storage::Snapsh
 /// concurrent startup snapshot can reset the KVM dirty bitmap while we hold
 /// a stale parent reference, producing a corrupt merged snapshot).
 ///
-/// disk_path is like `.../vm-disks/{vm_id}/disks/rootfs.raw` — lock is placed
-/// in the vm_id directory.
+/// disk_path is like `.../vm-disks/<bucket>/{vm_id}/disks/rootfs.raw`. The lock is an flock on
+/// that `{vm_id}` directory itself, held open read-only, not on a file in it: a lock file was a
+/// directory entry every restore made in the store's tree when it published its clone, and with
+/// hundreds of clones starting at once each of those creates queued on the same b-tree leaves
+/// as the others' (23 ms of lock wait a clone at 512 starts in flight).
 ///
 /// A snapshot holds it from its read of the VM's balloon to its save, and
 /// `fcvm balloon` takes it to set a target, so the target cannot change in between.
@@ -6115,9 +6118,9 @@ async fn lock_vm_snapshots(
         .parent()
         .and_then(|p| p.parent())
         .ok_or_else(|| anyhow::anyhow!("cannot derive VM directory from disk path"))?;
-    let lock_path = vm_dir.join("snapshot.lock");
-    let lock_file = open_lock_file(&lock_path)
-        .with_context(|| format!("creating snapshot lock: {}", lock_path.display()))?;
+    let lock_path = vm_dir;
+    let lock_file = open_vm_lock_dir(lock_path)
+        .with_context(|| format!("opening the VM directory to lock: {}", lock_path.display()))?;
     let mut noted_wait = false;
     // A holder that is about to let go (a restore publishing its clone holds this for a
     // few milliseconds) is not waited out in 100 ms steps: the wait starts short and
@@ -6148,6 +6151,16 @@ async fn lock_vm_snapshots(
     }
     debug!(lock = %lock_path.display(), "acquired per-VM snapshot lock");
     Ok(Some(lock_file))
+}
+
+/// The VM directory `vm_dir`, opened read-only for the per-VM snapshot lock: an open creates
+/// nothing, so taking the lock adds no entry to the store.
+fn open_vm_lock_dir(vm_dir: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(vm_dir)
 }
 
 /// How long `snapshot create` waits for the per-VM snapshot lock of a restored clone whose
@@ -10824,6 +10837,43 @@ mod tests {
             Err(error) => panic!("reading inotify events: {error}"),
         };
         assert!(modified.is_empty(), "lock files modified: {modified:?}");
+    }
+
+    /// The per-VM snapshot lock adds no entry to the VM's directory (every restore takes it
+    /// when it publishes its clone, so a lock file was one more create in the store's tree a
+    /// clone), and two takers still exclude each other.
+    #[tokio::test]
+    async fn the_vm_snapshot_lock_creates_nothing_and_excludes() {
+        let root = tempfile::tempdir().unwrap();
+        let vm = root.path().join("vm");
+        let disk = vm.join("disks").join("rootfs.raw");
+        std::fs::create_dir_all(disk.parent().unwrap()).unwrap();
+        let held = acquire_vm_snapshot_lock(&disk).await.unwrap();
+        let mut entries: Vec<_> = std::fs::read_dir(&vm)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        entries.sort();
+        assert_eq!(
+            entries,
+            ["disks"],
+            "the lock made an entry in the VM directory"
+        );
+        assert!(
+            acquire_vm_snapshot_lock_within(&disk, std::time::Duration::from_millis(50))
+                .await
+                .unwrap()
+                .is_none(),
+            "a second taker got the lock while the first held it"
+        );
+        drop(held);
+        assert!(
+            acquire_vm_snapshot_lock_within(&disk, std::time::Duration::from_secs(120))
+                .await
+                .unwrap()
+                .is_some(),
+            "the lock was not given back"
+        );
     }
 
     /// `with_extension` would map "app.v1" onto "app.creating", colliding with an

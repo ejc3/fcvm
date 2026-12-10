@@ -4340,8 +4340,8 @@ data_dir (default: /mnt/fcvm-btrfs, override per nesting level)
 │   ├── disks/                    # CoW reflink copies or a subvolume snapshot, extra disks, --disk-dir images
 │   ├── disk-dir-staging/         # a --disk-dir copy while its image is built
 │   ├── ch-restore/               # a Cloud Hypervisor clone's copy of its snapshot's files
-│   ├── firecracker.log, ch-console.log, container.log  # the VMM log (unbounded), the CH console, a prepare's output
-│   └── snapshot.lock             # the per-VM snapshot lock
+│   └── firecracker.log, ch-console.log, container.log  # the VMM log (unbounded), the CH console, a prepare's output
+│                                 # an flock on {vm_id}/ itself is the per-VM snapshot lock
 ├── state/{layout,runtime}        # which runtime directory holds this store's VM states
 ├── reclaim/{euid}/<b>/{id}.json   # what a live fcvm made on the host, in buckets; a dead one's is reclaimed by the first launch 1 s or more after the last sweep began, or the next setup, snapshot import or export (src/reclaim.rs)
 ├── pmem/{sha}.img                # --pmem copies, one per image content and owner, read-only

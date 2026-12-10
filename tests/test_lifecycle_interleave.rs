@@ -3058,10 +3058,10 @@ async fn restore_never_recreates_the_source_dir(prefix: &str, hypervisor: &str) 
 /// Hold `path`'s exclusive flock, as a `fcvm snapshot create` of the same VM does for as long
 /// as its pause and save take. Blocks while another holder has it.
 fn hold_vm_snapshot_lock(path: &Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
         .open(path)
         .with_context(|| format!("opening {}", path.display()))?;
     // SAFETY: `file` is an open descriptor for the whole call.
@@ -3075,12 +3075,13 @@ fn hold_vm_snapshot_lock(path: &Path) -> Result<std::fs::File> {
     Ok(file)
 }
 
-/// The `snapshot.lock` of the VM that `pid` runs, once its state names a VM id.
+/// The directory whose flock is the per-VM snapshot lock of the VM that `pid` runs (its disk
+/// directory), once its state names a VM id.
 async fn vm_snapshot_lock_path(pid: u32) -> Result<PathBuf> {
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         if let Some(state) = ls_vm_by_pid(pid).await? {
-            return Ok(state.vm_disk_dir().join("snapshot.lock"));
+            return Ok(state.vm_disk_dir());
         }
         anyhow::ensure!(
             Instant::now() < deadline,
