@@ -2821,7 +2821,7 @@ mod tests {
         let reaper = at("reap::Reaper::start(");
         assert!(usable < swept && swept < claimed && claimed < reaper);
         // and before anything is made in the records' directory, which may sit in the path
-        let made = at("std::fs::create_dir_all(&args.out)?;");
+        let made = at("crate::paths::ensure_dir(&args.out)?;");
         assert!(claimed < made && made < reaper);
     }
 
