@@ -2316,7 +2316,11 @@ mod tests {
     /// this boot's owner directory, and an empty `vm-disks`.
     fn two_areas() -> (tempfile::TempDir, PathBuf, Records) {
         let root = tempfile::tempdir().unwrap();
-        let runtime = root.path().join("run").join("boot-test");
+        // This boot's name: root's sweep removes every other boot's directory in the place.
+        let runtime = root
+            .path()
+            .join("run")
+            .join(crate::runtime_dir::Host::current().unwrap().boot_name());
         std::fs::create_dir_all(&runtime).unwrap();
         // Bound after a reboot: its binding replaced one of an earlier boot.
         std::fs::write(
@@ -3015,6 +3019,25 @@ mod tests {
         assert_eq!(scans, 0, "a command scanned a store bound in this boot");
         assert!(unrecorded.exists());
         drop(old_build);
+    }
+
+    /// The fixture's runtime directory is this boot's, as a bound one is: root's sweep removes
+    /// every other boot's directory in the place, and a unit suite run as root would lose it.
+    #[tokio::test]
+    async fn roots_sweep_keeps_the_fixtures_runtime_directory() {
+        let (_root, runtime, records) = two_areas();
+        reclaim_records_as(
+            &records,
+            DiskScan {
+                euid: 0,
+                ..DiskScan::new()
+            },
+        )
+        .await;
+        assert!(
+            runtime.exists(),
+            "root's sweep removed the fixture's runtime directory"
+        );
     }
 
     /// #2438: with no base, a user's start binds the store to its own place, and root's

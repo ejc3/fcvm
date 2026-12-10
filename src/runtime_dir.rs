@@ -184,7 +184,7 @@ impl Host {
 
     /// The name of this boot's directory in a place: `boot-` and 16 characters of the
     /// boot id.
-    fn boot_name(&self) -> String {
+    pub(crate) fn boot_name(&self) -> String {
         let boot: String = self
             .boot_id
             .chars()
