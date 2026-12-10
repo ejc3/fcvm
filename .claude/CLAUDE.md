@@ -1609,7 +1609,8 @@ test result: ok. 4 passed                                     <- summary_fails n
 Red/green verification is worthless under these conditions: "it went red" and "it went green"
 may both be reports about code you are not editing. Use the appropriate Make target. Before
 believing a result, confirm `readlink -f target` resolves to this worktree's unique target
-directory and the `Running .../deps/<binary>` line points beneath it.
+directory and the `Running` line of the test binary points beneath it (`.../deps/<binary>` before
+Cargo 1.100, `.../build/<package>/<hash>/out/<binary>` from 1.100 on).
 
 ### Chromium bench harness is make-driven (bench/chromium)
 

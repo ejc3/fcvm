@@ -1805,12 +1805,14 @@ async fn a_start_under_umask_077_makes_nothing_with_the_umasks_mode() {
 }
 
 /// A VM id whose state bucket is `bucket`, so two launches can be put in one bucket.
+/// Bounded, so a `bucket` that is not a bucket's name fails here instead of searching
+/// until nextest kills the test.
 #[cfg(feature = "privileged-tests")]
 fn vm_id_in_bucket(prefix: &str, bucket: &str) -> String {
-    (0..)
+    (0..100_000)
         .map(|n| format!("{prefix}-{n}"))
         .find(|id| fcvm::state::manager::bucket_of(id) == bucket)
-        .unwrap()
+        .unwrap_or_else(|| panic!("no id {prefix}-<n> falls in the state bucket {bucket:?}"))
 }
 
 /// `root_and_the_stores_owner_each_start_on_a_runtime_directory_the_other_made`, run as
@@ -1936,10 +1938,12 @@ async fn root_and_the_stores_owner_each_start_on_a_runtime_directory_the_other_m
             std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
             nix::unistd::chown(&base, nobody, nogroup).unwrap();
         }
+        // Whatever the bucket count of the layout, a bucket that holds a real id.
+        let bucket = fcvm::state::manager::bucket_of("vm-root-0");
         let (root_vm, owner_vm, owner_again) = (
-            vm_id_in_bucket("vm-root", "a"),
-            vm_id_in_bucket("vm-owner", "a"),
-            vm_id_in_bucket("vm-again", "a"),
+            vm_id_in_bucket("vm-root", &bucket),
+            vm_id_in_bucket("vm-owner", &bucket),
+            vm_id_in_bucket("vm-again", &bucket),
         );
 
         if !root_first {

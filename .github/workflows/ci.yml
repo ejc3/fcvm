@@ -64,8 +64,8 @@ env:
   FUSE_BACKEND_RS: ${{ github.workspace }}/fuse-backend-rs
   FUSER: ${{ github.workspace }}/fuser
   # Cache keys for cargo tools (update versions here when bumping)
-  CACHE_KEY_LINT: cargo-tools-audit-0.22.0-deny-0.18.9
-  CACHE_KEY_HOST: cargo-tools-nextest-0.9.115-audit-0.22.0-deny-0.18.9
+  CACHE_KEY_LINT: cargo-tools-audit-0.23.0-deny-0.22.3
+  CACHE_KEY_HOST: cargo-tools-nextest-0.9.152-audit-0.23.0-deny-0.22.3
 
 jobs:
   # Which paths make the expensive matrix meaningful. A PR touching only these
@@ -657,7 +657,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@48b64ba94bc1a6fe819fd9afc0799a7647efdc65 # 1.93.0
         with:
-          toolchain: 1.93.0
+          toolchain: 1.100.1
       - name: Get dependency SHAs
         id: deps
         run: |
@@ -676,8 +676,8 @@ jobs:
           key: ${{ env.CACHE_KEY_LINT }}-${{ runner.os }}-${{ runner.arch }}
       - name: Install cargo tools
         run: |
-          which cargo-audit || cargo install cargo-audit@0.22.0 --locked
-          which cargo-deny || cargo install cargo-deny@0.18.9 --locked
+          which cargo-audit || cargo install cargo-audit@0.23.0 --locked
+          which cargo-deny || cargo install cargo-deny@0.22.3 --locked
       - name: Check formatting
         working-directory: fcvm
         run: cargo fmt -p fcvm -p fuse-pipe -p fc-agent -p failpoint -p fleet-core -p fleet-potato -p start-pieces --check
@@ -706,7 +706,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@48b64ba94bc1a6fe819fd9afc0799a7647efdc65 # 1.93.0
         with:
-          toolchain: 1.93.0
+          toolchain: 1.100.1
       - name: Get dependency SHAs
         id: deps
         run: |
@@ -746,7 +746,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@48b64ba94bc1a6fe819fd9afc0799a7647efdc65 # 1.93.0
         with:
-          toolchain: 1.93.0
+          toolchain: 1.100.1
       - name: Get dependency SHAs
         id: deps
         run: |
@@ -767,9 +767,9 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cargo/bin
-          key: cargo-nextest-0.9.115-${{ runner.os }}-${{ runner.arch }}
+          key: cargo-nextest-0.9.152-${{ runner.os }}-${{ runner.arch }}
       - name: Install cargo-nextest
-        run: which cargo-nextest || cargo install cargo-nextest@0.9.115 --locked
+        run: which cargo-nextest || cargo install cargo-nextest@0.9.152 --locked
       - name: Build fc-mock
         working-directory: fcvm
         run: |
@@ -979,9 +979,9 @@ jobs:
         # Skip if already cached
         # Create symlinks in /usr/local/bin so sudo can find cargo tools
         run: |
-          which cargo-nextest || cargo install cargo-nextest@0.9.115 --locked
-          which cargo-audit || cargo install cargo-audit@0.22.0 --locked
-          which cargo-deny || cargo install cargo-deny@0.18.9 --locked
+          which cargo-nextest || cargo install cargo-nextest@0.9.152 --locked
+          which cargo-audit || cargo install cargo-audit@0.23.0 --locked
+          which cargo-deny || cargo install cargo-deny@0.22.3 --locked
           sudo ln -sf $HOME/.cargo/bin/cargo /usr/local/bin/
           sudo ln -sf $HOME/.cargo/bin/rustc /usr/local/bin/
           sudo ln -sf $HOME/.cargo/bin/cargo-nextest /usr/local/bin/
@@ -1372,7 +1372,7 @@ jobs:
           key: ${{ env.CACHE_KEY_HOST }}-${{ runner.os }}-${{ runner.arch }}
       - name: Install cargo tools
         run: |
-          which cargo-nextest || cargo install cargo-nextest@0.9.115 --locked
+          which cargo-nextest || cargo install cargo-nextest@0.9.152 --locked
           sudo ln -sf $HOME/.cargo/bin/cargo /usr/local/bin/
           sudo ln -sf $HOME/.cargo/bin/rustc /usr/local/bin/
           sudo ln -sf $HOME/.cargo/bin/cargo-nextest /usr/local/bin/

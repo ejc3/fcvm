@@ -1732,42 +1732,29 @@ pub async fn ensure_rootfs(allow_create: bool, rootfs_type: Option<&str>) -> Res
 /// injected per-VM at boot time via initrd. This function is used to locate
 /// the binary for that injection.
 ///
-/// Both fcvm and fc-agent are workspace members built together.
-/// Search order:
-/// 1. Same directory as current exe
-/// 2. Parent directory (for tests in target/release/deps/)
-/// 3. FC_AGENT_PATH environment variable
+/// `make build` puts fc-agent beside fcvm in the build's profile directory, and an
+/// install puts them side by side too. Search order:
+/// 1. The fc-agent of this process's build ([`crate::cargo_layout::find_build_binary`]):
+///    beside this executable, or, for a test binary, in the profile directory Cargo
+///    built it in
+/// 2. FC_AGENT_PATH environment variable
 pub fn find_fc_agent_binary() -> Result<PathBuf> {
-    let exe_path = std::env::current_exe().context("getting current executable path")?;
-    let exe_dir = exe_path.parent().context("getting executable directory")?;
+    let exe = std::env::current_exe().context("getting current executable path")?;
+    find_fc_agent_binary_for(&exe, std::env::var_os("FC_AGENT_PATH").map(PathBuf::from))
+}
 
-    // Check same directory
-    let fc_agent = exe_dir.join("fc-agent");
-    if fc_agent.exists() {
-        return Ok(fc_agent);
-    }
-
-    // Check parent directory (test case)
-    if let Some(parent) = exe_dir.parent() {
-        let fc_agent_parent = parent.join("fc-agent");
-        if fc_agent_parent.exists() {
-            return Ok(fc_agent_parent);
+pub(crate) fn find_fc_agent_binary_for(exe: &Path, from_env: Option<PathBuf>) -> Result<PathBuf> {
+    let build = match crate::cargo_layout::find_build_binary(exe, "fc-agent") {
+        Ok(path) => return Ok(path),
+        Err(error) => error,
+    };
+    if let Some(path) = from_env {
+        if path.exists() {
+            return Ok(path);
         }
     }
-
-    // Fallback: environment variable
-    if let Ok(path) = std::env::var("FC_AGENT_PATH") {
-        let p = PathBuf::from(&path);
-        if p.exists() {
-            return Ok(p);
-        }
-    }
-
-    bail!(
-        "fc-agent binary not found at {} or via FC_AGENT_PATH env var.\n\
-         Build with: cargo build --release",
-        fc_agent.display()
-    )
+    Err(build
+        .context("fc-agent binary not found, and FC_AGENT_PATH names none. Build with: make build"))
 }
 
 // ============================================================================
