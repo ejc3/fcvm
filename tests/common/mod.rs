@@ -790,7 +790,8 @@ async fn spawn_fcvm_with_env_and_log_path_inner(
     cmd.args(&final_args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .env("RUST_LOG", "debug");
+        .env("RUST_LOG", "debug")
+        .env("FCVM_KEEP_FIRECRACKER_LOG", "1");
 
     // Set additional environment variables
     for (key, value) in env_vars {
@@ -889,7 +890,8 @@ async fn spawn_fcvm_with_log_path_inner(
     cmd.args(&final_args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .env("RUST_LOG", "debug");
+        .env("RUST_LOG", "debug")
+        .env("FCVM_KEEP_FIRECRACKER_LOG", "1");
     set_test_pdeathsig(&mut cmd);
 
     let mut child = cmd
