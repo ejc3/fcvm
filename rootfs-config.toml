@@ -115,13 +115,17 @@ archives = [
 #   NFS, which keeps the host's readahead: there every read asks a server, and
 #   a nested guest's drive is such a file (a three-level launch took 193.1 s
 #   with the advice on such files and 183.8 s without it);
-# - a drive offers VIRTIO_BLK_F_TOPOLOGY only with a topology the drive config
-#   gives or a host block device reports. Upstream offers it on every drive,
-#   with an optimal I/O size of 64 KiB on a plain file, and a Linux guest reads
-#   ahead twice that: 128 KiB instead of 8 MiB. An L2 guest read a 512 MiB file
-#   from its drive in 2129 to 2131 requests and 270 to 609 ms with the feature,
-#   against 474 to 539 requests and 90 to 124 ms without it, and a three-level
-#   launch took 93.0 s from L2 to L3 without it against 98.9 s (medians of 4);
+# - a drive on a plain file on FUSE or NFS offers no VIRTIO_BLK_F_TOPOLOGY, so
+#   a Linux guest reads ahead twice its largest request (8 MiB) on it. A drive
+#   on a local file is offered the default topology, as upstream offers every
+#   plain file, and the guest reads ahead twice its 64 KiB optimal I/O size
+#   (128 KiB). A nested guest's drive is a file on FUSE: an L2 guest read a
+#   512 MiB file from its drive in 2129 to 2131 requests and 270 to 609 ms with
+#   the topology, against 474 to 539 requests and 90 to 124 ms without it, and
+#   a three-level launch took 93.0 s from L2 to L3 without it against 98.9 s
+#   (medians of 4). On a local file the 8 MiB window reads past what the guest
+#   needs, and in a small guest the extra pages push out pages it uses, which
+#   every clone of its snapshot then reads back from the host;
 # - `block-queues` in --version: the build takes a drive's queue count
 #   (upstream's `num_queues`), and fcvm asks for one queue on a worker thread
 #   of its own for every drive. Without it a drive's queue is served by the VMM
@@ -207,8 +211,8 @@ archives = [
 # Kernel profiles can override with their own firecracker_repo/branch/commit.
 [firecracker]
 repo = "ejc3/firecracker"
-branch = "fcvm/base-topology-known"
-commit = "df3407483ba849c81eca59fcd119c1956f4fbb1b"
+branch = "fcvm/base-topology-local"
+commit = "1acbd05f6c3cd5813f3055307a1fb314846e351c"
 
 # Cloud Hypervisor backend (#632), optional VMM selected via --hypervisor cloud-hypervisor.
 # Built on demand with `fcvm setup --cloud-hypervisor`. This is upstream's main branch at

@@ -282,15 +282,16 @@ async fn a_new_vms_guest_memory_starts_out_of_numa_balancing() -> Result<()> {
     result
 }
 
-/// A drive offers no I/O topology that nothing told Firecracker. Upstream offered
-/// VIRTIO_BLK_F_TOPOLOGY on every drive, with an optimal I/O size of 64 KiB on a plain file,
-/// and the guest kernel sets a queue's readahead to twice the optimal I/O size when there is
-/// one: 128 KiB, where it is 2 x max_sectors_kb (8 MiB) without one. Every fcvm drive is a
-/// plain file, so each must read `optimal_io_size` 0 and keep the larger readahead. In a
-/// nested guest, where a drive read is a FUSE read on the host, the small readahead cost an
-/// L2 podman load several seconds (rootfs-config.toml, `[firecracker]`).
+/// A drive on a local file reads ahead 128 KiB in the guest. Firecracker offers such a drive
+/// the default I/O topology, whose optimal I/O size is 64 KiB, and the guest kernel sets a
+/// queue's readahead to twice the optimal I/O size when there is one. Without a topology the
+/// guest reads ahead 2 x max_sectors_kb (8 MiB), and in a small guest a fault on a mapped file
+/// then reads up to 8 MiB around itself and pushes out pages the guest uses, which every clone
+/// of its snapshot reads back from the host. Every drive of this VM is a file on the host's
+/// local store. A drive on FUSE or NFS (a nested guest's) is offered no topology and keeps the
+/// 8 MiB readahead (rootfs-config.toml, `[firecracker]`).
 #[tokio::test]
-async fn a_drive_offers_no_topology_it_was_not_given() -> Result<()> {
+async fn a_drive_on_a_local_file_reads_ahead_128_kib() -> Result<()> {
     let (vm_name, _, _, _) = common::unique_names("drive-topology");
     let (_child, fcvm_pid) =
         common::spawn_fcvm(&["podman", "run", "--name", &vm_name, common::TEST_IMAGE])
@@ -311,12 +312,11 @@ async fn a_drive_offers_no_topology_it_was_not_given() -> Result<()> {
             anyhow::ensure!(f.len() == 4, "unexpected queue line {line:?} in {out:?}");
             let (opt, ra, max): (u64, u64, u64) = (f[1].parse()?, f[2].parse()?, f[3].parse()?);
             anyhow::ensure!(
-                opt == 0 && ra == 2 * max,
-                "{}: optimal_io_size {opt}, read_ahead_kb {ra}, max_sectors_kb {max}: the drive \
-                 offers a topology it was never given, and the guest reads ahead {ra} KiB \
-                 instead of {} KiB",
-                f[0],
-                2 * max
+                opt == 65536 && ra == 128,
+                "{}: optimal_io_size {opt}, read_ahead_kb {ra}, max_sectors_kb {max}: a drive on a \
+                 local file should be offered the default topology (optimal_io_size 65536) and \
+                 read ahead 128 KiB",
+                f[0]
             );
             drives += 1;
         }
