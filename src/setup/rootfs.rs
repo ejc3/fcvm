@@ -1884,7 +1884,7 @@ esac
 
 # Mount the real root filesystem
 echo "Mounting $ROOT as real root..."
-mount -o rw "$ROOT" /newroot
+mount -o rw,noatime "$ROOT" /newroot
 
 if [ ! -d /newroot/usr ]; then
     echo "ERROR: Failed to mount root filesystem"
