@@ -288,8 +288,8 @@ fn written_runs(
             let chunk = &mut entries[..count * 8];
             pagemap.seek(SeekFrom::Start((start / PAGE + done) * 8))?;
             pagemap.read_exact(chunk)?;
-            for (index, entry) in chunk.chunks_exact(8).enumerate() {
-                let entry = u64::from_ne_bytes(entry.try_into().unwrap());
+            for (index, entry) in chunk.as_chunks::<8>().0.iter().enumerate() {
+                let entry = u64::from_ne_bytes(*entry);
                 let present = entry >> 63 & 1 == 1;
                 let file_page = entry >> 61 & 1 == 1;
                 if !present || file_page {

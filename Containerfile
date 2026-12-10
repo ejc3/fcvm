@@ -10,7 +10,7 @@ RUN RUST_VERSION=$(grep 'channel' /tmp/rust-toolchain.toml | cut -d'"' -f2) && \
 
 # Install cargo tools, at the versions the workflows install
 # (tests/test_ci_workflow_coverage.rs holds the two together).
-RUN cargo install cargo-nextest@0.9.115 cargo-audit@0.22.0 cargo-deny@0.18.9 --locked
+RUN cargo install cargo-nextest@0.9.152 cargo-audit@0.23.0 cargo-deny@0.22.3 --locked
 
 # Install system dependencies (including kernel build tools: flex, bison, bc, libelf-dev, libssl-dev)
 RUN apt-get update && apt-get install -y \

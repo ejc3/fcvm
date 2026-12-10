@@ -395,18 +395,28 @@ const PACING_RESERVE_DIVISOR: u64 = 16;
 /// recorded bytes each has passed place both in it. The position is the furthest any running
 /// replay has reached since the first of them began. Overlapping replays form one group,
 /// numbered so a warm-up can tell a new group from the one it paced with. One lock holds
-/// all of it, so a reader never sees a new group's count with the last group's position;
-/// replay takes it once per chunk it copies.
+/// the count and the group, and the reset of the position when a group begins, so a reader
+/// never sees a new group's count with the last group's position.
+///
+/// The position itself is an atomic outside the lock: every copy-mode clone reports it once
+/// per chunk it copies, and with the report behind the lock the memory server's runtime
+/// workers queued on the lock's futex (59 ms per clone of hash-bucket lock wait at 512 clones
+/// restoring at once, and in the slow runs most of 61 cores spinning in `futex_wait`). A
+/// report needs no lock to stay in its group: a replay reports only between its `begin` and
+/// its `end`, and a group begins only once every replay of the last one has ended, so every
+/// report of the last group happens before the reset, under the lock.
 #[derive(Debug, Default)]
 pub(crate) struct ReplayProgress {
     state: std::sync::Mutex<ReplayState>,
+    /// The furthest position reported since the group began.
+    bytes: std::sync::atomic::AtomicU64,
     /// Test only: every position reported, in order.
     #[cfg(test)]
     reported: std::sync::Mutex<Vec<u64>>,
 }
 
 /// What [`ReplayProgress`] holds: the replays running, the group they are, how far they have
-/// got. A warm-up reads a copy.
+/// got. A warm-up reads a copy. `bytes` is filled in from the atomic when the copy is read.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct ReplayState {
     active: usize,
@@ -430,17 +440,17 @@ impl ReplayProgress {
     pub(crate) fn begin(&self) {
         let mut state = self.lock();
         if state.active == 0 {
-            state.bytes = 0;
+            self.bytes.store(0, Ordering::Relaxed);
             state.group += 1;
         }
         state.active += 1;
     }
 
-    /// The replay that has passed `bytes` of the recorded set reports it.
+    /// The replay that has passed `bytes` of the recorded set reports it, without the lock.
     pub(crate) fn passed(&self, bytes: u64) {
-        let mut state = self.lock();
-        state.bytes = state.bytes.max(bytes);
-        drop(state);
+        if self.bytes.load(Ordering::Relaxed) < bytes {
+            self.bytes.fetch_max(bytes, Ordering::Relaxed);
+        }
         #[cfg(test)]
         self.reported
             .lock()
@@ -454,7 +464,11 @@ impl ReplayProgress {
     }
 
     fn state(&self) -> ReplayState {
-        *self.lock()
+        let state = self.lock();
+        ReplayState {
+            bytes: self.bytes.load(Ordering::Relaxed),
+            ..*state
+        }
     }
 
     /// Where replay is, or `None` while none runs.
@@ -1066,7 +1080,7 @@ pub(crate) mod testing {
         let mut block = vec![0u8; MIB as usize];
         let mut written = 0u64;
         while written < len {
-            for word in block.chunks_exact_mut(8) {
+            for word in block.as_chunks_mut::<8>().0 {
                 state ^= state << 13;
                 state ^= state >> 7;
                 state ^= state << 17;
@@ -1468,6 +1482,35 @@ mod tests {
             Some(0),
             "a new replay starts at the beginning"
         );
+    }
+
+    /// A replay reports its position without waiting for the lock a warm-up or another clone
+    /// holds. Every copy-mode clone reports once per chunk it copies, from the server's runtime
+    /// workers, and with the report behind one mutex the server's 192 workers queued on that
+    /// mutex's futex: tokio workers waited on it 570 times and woke it 645 times per clone,
+    /// 59 ms per clone of futex hash-bucket lock wait, at 512 clones restoring at once.
+    #[test]
+    fn a_replay_reports_its_position_while_the_lock_is_held() {
+        use std::time::Duration;
+        let progress = Arc::new(ReplayProgress::default());
+        progress.begin();
+        let held = progress.lock();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let reporter = {
+            let progress = Arc::clone(&progress);
+            std::thread::spawn(move || {
+                progress.passed(9);
+                done_tx.send(()).unwrap();
+            })
+        };
+        let reported = done_rx.recv_timeout(Duration::from_secs(120));
+        drop(held);
+        reporter.join().unwrap();
+        assert!(
+            reported.is_ok(),
+            "the position was reported only once the lock was released"
+        );
+        assert_eq!(progress.position(), Some(9));
     }
 
     /// A warm-up told to wait asks for nothing more until it may go on, and a stop while it
