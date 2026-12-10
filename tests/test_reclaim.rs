@@ -292,8 +292,21 @@ async fn a_launch_inside_the_interval_leaves_a_killed_vm_to_the_launch_after_it(
         Ok(())
     }
     .await;
-    let _ = tokio::fs::remove_dir_all(&data_dir).await;
+    remove_data_dir(&data_dir);
     result
+}
+
+/// Remove a test's own data directory and its runtime directory's place. The owner records
+/// and the sweep stamp are in the runtime directory, which is outside the data directory
+/// when a base is set (FCVM_RUNTIME_DIR, or `/run/fcvm-<uid>`); its place, `<base>/<key>`,
+/// is this data directory's alone.
+fn remove_data_dir(data_dir: &Path) {
+    if let Ok(Some(runtime)) = fcvm::runtime_dir::bound_to(data_dir) {
+        if let Some(place) = runtime.parent() {
+            let _ = std::fs::remove_dir_all(place);
+        }
+    }
+    let _ = std::fs::remove_dir_all(data_dir);
 }
 
 /// The first `.reached` file under a park directory: a process parked at the point.
@@ -1423,7 +1436,7 @@ async fn a_sigkilled_image_export_leaves_its_temporaries_to_the_next_launch() ->
         .args(["rmi", "-f", &image])
         .output()
         .await;
-    let _ = std::fs::remove_dir_all(&data_dir);
+    remove_data_dir(&data_dir);
     // The image's cache entries: no other test uses this digest.
     for entry in std::fs::read_dir(fcvm::paths::image_cache_dir())?.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();

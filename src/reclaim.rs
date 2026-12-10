@@ -46,9 +46,23 @@
 //! cannot be read stops the scan with nothing removed. `.disk-scan-done` in this boot's
 //! owner directory marks the scan done for the boot, and `.disk-scan-left` names the disk
 //! directories it has not removed yet; an attempt that leaves work holds off the next for a
-//! minute. A command that does not start a VM (setup, an import) never binds the store: on
-//! a store no VM has bound in this boot it has no owner directory of this boot and runs no
-//! disk scan, which the first VM start's sweep runs.
+//! minute. The scan runs only in a runtime directory whose binding replaced the binding of
+//! an earlier boot (`crate::runtime_dir::follows_an_earlier_boot`): a binding made with none
+//! to replace may follow one removed by hand while VMs ran, whose records are in another
+//! runtime directory (#2441). It is then left to the next boot.
+//!
+//! A command that does not start a VM (setup, an import) never binds the store. On a store
+//! no command has bound in this boot it has no owner directory of this boot, and it scans
+//! while it holds the store's binding lock shared and the binding is of an earlier boot
+//! (`crate::runtime_dir::hold_unbound_since_an_earlier_boot`): every VM start binds the
+//! store first, under that lock held exclusively, so none of this boot has a disk directory
+//! during the two listings (#2439). On a store with no binding, or one bound in this boot,
+//! it scans nothing.
+//!
+//! Root's owner directory in a boot directory of a user's place (`<data_dir>/run` with no
+//! base) is one the user cannot remove when the user binds the store in a later boot, so
+//! root's sweep removes earlier boots' directories in its places as the first writer does
+//! (`crate::runtime_dir::remove_earlier_boots_as_root`, #2438).
 //!
 //! [`reclaim_abandoned`] is the sweep. It lists every bucket and takes every owner lock it
 //! can without waiting, so its cost grows with the owners alive. The commands that need the
@@ -1498,12 +1512,45 @@ pub async fn reclaim_abandoned() -> Reclaimed {
 
 /// The sweep of `records`: both owner directories, then the disk scan.
 pub async fn reclaim_records(records: &Records) -> Reclaimed {
+    reclaim_records_as(records, DiskScan::new()).await
+}
+
+/// [`reclaim_records`] as `scan` says: for root, the earlier boots' directories root's owner
+/// directories kept in a user's places go too.
+async fn reclaim_records_as(records: &Records, scan: DiskScan) -> Reclaimed {
     let mut done = Reclaimed::default();
     for dir in [&records.store, &records.boot].into_iter().flatten() {
         done.add(reclaim_abandoned_in(dir).await);
     }
-    done.add(reclaim_disk_dirs(records).await);
+    remove_earlier_boots_as(records, scan.euid);
+    done.add(reclaim_disk_dirs_with(records, scan, || {}).await);
     done
+}
+
+/// The runtime directory this boot's owner directory `boot` (`<runtime>/reclaim/<user>`) is
+/// in.
+fn runtime_of(boot: &Path) -> Option<&Path> {
+    boot.parent().and_then(Path::parent)
+}
+
+/// [`crate::runtime_dir::remove_earlier_boots_as_root`] for the sweep of `records` run as
+/// `euid`.
+fn remove_earlier_boots_as(records: &Records, euid: u32) {
+    if euid != 0 {
+        return;
+    }
+    let host = match crate::runtime_dir::Host::current() {
+        Ok(host) => crate::runtime_dir::Host { euid, ..host },
+        Err(error) => {
+            debug!(error = %format!("{error:#}"), "cannot read the boot id; earlier boots' directories left");
+            return;
+        }
+    };
+    crate::runtime_dir::remove_earlier_boots_as_root(
+        &records.data_dir,
+        records.boot.as_deref().and_then(runtime_of),
+        &host,
+    );
 }
 
 /// The pmem store keeps its own record of who is using `tmp/`: its lock.
@@ -1677,6 +1724,7 @@ fn remove_disk_dir(path: &Path) -> std::io::Result<()> {
 /// an earlier boot left, whose records went with that boot's runtime directory. Once a boot
 /// per user, because a VM of this boot always has a record from before its disk directory
 /// exists until after it is gone (see the module documentation).
+#[cfg(test)]
 async fn reclaim_disk_dirs(records: &Records) -> Reclaimed {
     reclaim_disk_dirs_with(records, DiskScan::new(), || {}).await
 }
@@ -1692,8 +1740,50 @@ async fn reclaim_disk_dirs_with(
         return Reclaimed::default();
     };
     match records.boot.as_deref() {
-        Some(boot) => scan_in_boot(records, store, boot, scan, between).await,
-        None => Reclaimed::default(),
+        // Only where the binding replaced one of an earlier boot is every VM of this boot's
+        // record in this boot's owner directories (#2441).
+        Some(boot) if runtime_of(boot).is_some_and(crate::runtime_dir::follows_an_earlier_boot) => {
+            scan_in_boot(records, store, boot, scan, between).await
+        }
+        Some(_) => Reclaimed::default(),
+        None => scan_before_any_start(records, store, scan, between).await,
+    }
+}
+
+/// The disk scan of a command that does not start a VM, on a store no command has bound in
+/// this boot (#2439): while the store's binding is of an earlier boot, under the binding
+/// lock that keeps it so, every disk directory of this user is an earlier boot's VM's, or
+/// one an older build recorded on the store. The two listings are made under the lock, in
+/// the scan's order; the removals after it, since a VM's id is never used again. Nothing
+/// is marked: the first VM start's scan of the boot lists again and finds what is left.
+async fn scan_before_any_start(
+    records: &Records,
+    store: &Path,
+    scan: DiskScan,
+    between: impl FnOnce(),
+) -> Reclaimed {
+    let listed = (|| -> Result<Option<Vec<DiskDir>>> {
+        let host = crate::runtime_dir::Host::current()?;
+        let Some(_unbound) =
+            crate::runtime_dir::hold_unbound_since_an_earlier_boot(&records.data_dir, &host)?
+        else {
+            return Ok(None);
+        };
+        let disks = disk_dirs_of(&records.data_dir, scan.euid)?;
+        between();
+        let area = store
+            .parent()
+            .context("an owner directory has a parent")?
+            .to_path_buf();
+        unrecorded(disks, &[area], scan.euid).map(Some)
+    })();
+    match listed {
+        Ok(Some(orphans)) => remove_orphans(orphans, scan, false).await.0,
+        Ok(None) => Reclaimed::default(),
+        Err(error) => {
+            warn!(error = %format!("{error:#}"), "cannot scan for disk directories of an earlier boot; removing none");
+            Reclaimed::default()
+        }
     }
 }
 
@@ -1918,6 +2008,10 @@ fn disk_dirs_of(data_dir: &Path, euid: u32) -> Result<Vec<DiskDir>> {
             .to_str()
             .is_some_and(crate::store_buckets::is_name)
         {
+            continue;
+        }
+        // A link at a bucket names directories elsewhere, none a VM's.
+        if !bucket.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
         let entries = match std::fs::read_dir(bucket.path()) {
@@ -2222,8 +2316,18 @@ mod tests {
     /// this boot's owner directory, and an empty `vm-disks`.
     fn two_areas() -> (tempfile::TempDir, PathBuf, Records) {
         let root = tempfile::tempdir().unwrap();
-        let runtime = root.path().join("run").join("boot-test");
+        // This boot's name: root's sweep removes every other boot's directory in the place.
+        let runtime = root
+            .path()
+            .join("run")
+            .join(crate::runtime_dir::Host::current().unwrap().boot_name());
         std::fs::create_dir_all(&runtime).unwrap();
+        // Bound after a reboot: its binding replaced one of an earlier boot.
+        std::fs::write(
+            runtime.join(crate::runtime_dir::EARLIER_BOOT_FILE),
+            b"boot-earlier\n",
+        )
+        .unwrap();
         std::fs::create_dir_all(root.path().join("vm-disks")).unwrap();
         let records = Records {
             store: Some(owner_dir_in(root.path()).unwrap()),
@@ -2736,6 +2840,313 @@ mod tests {
             "a running VM's disk directory was removed"
         );
         drop(live);
+    }
+
+    /// Where a command with `FCVM_RUNTIME_DIR` set to `data/<base>` locates the runtime
+    /// directory of `data` in the boot of `host`.
+    fn located_at(
+        data: &Path,
+        base: &str,
+        host: &crate::runtime_dir::Host,
+    ) -> crate::runtime_dir::RuntimeDir {
+        crate::runtime_dir::locate(
+            Some(data.join(base).into_os_string()),
+            None,
+            data,
+            &data.join("no-run"),
+            host,
+        )
+    }
+
+    /// This host, and a boot before this one.
+    fn this_and_an_earlier_boot() -> (crate::runtime_dir::Host, crate::runtime_dir::Host) {
+        let host = crate::runtime_dir::Host::current().unwrap();
+        let earlier = crate::runtime_dir::Host {
+            boot_id: "0123456789abcdef-earlier".into(),
+            ..host.clone()
+        };
+        (host, earlier)
+    }
+
+    /// `records` with this boot's owner directory in the runtime directory `runtime`.
+    fn in_runtime(records: &Records, runtime: &Path) -> Records {
+        Records {
+            boot: Some(owner_dir_under(runtime, AREA).unwrap()),
+            ..records.clone()
+        }
+    }
+
+    /// #2441: the disk scan runs only in a runtime directory whose binding replaced one of an
+    /// earlier boot. The first start after a reboot binds so, and its scan removes what the
+    /// earlier boot left. If the binding is then removed by hand while a VM runs, and the next
+    /// start binds another place, that binding replaced none: a scan there would see none of
+    /// the running VM's records and remove its disk directory, so none runs this boot.
+    #[tokio::test]
+    async fn a_binding_that_replaced_no_earlier_boots_runs_no_disk_scan() {
+        use crate::runtime_dir::{bind, Access};
+        let (root, _runtime, records) = two_areas();
+        let data = root.path();
+        let (host, earlier) = this_and_an_earlier_boot();
+        bind(
+            data,
+            &located_at(data, "a", &earlier),
+            Access::Write,
+            &earlier,
+        )
+        .unwrap();
+        let first = bind(data, &located_at(data, "a", &host), Access::Write, &host)
+            .unwrap()
+            .unwrap()
+            .dir;
+        let rebooted = disk_of(data, &new_vm_id());
+        let started = new_vm_id();
+        let live = Owner::begin_vm_in(&first, &started).unwrap();
+        let live_disk = crate::paths::vm_disk_dir_under(data, &started);
+        live.record(Resource::RuntimeDir {
+            path: live_disk.clone(),
+        })
+        .unwrap();
+        disk_of(data, &started);
+        reclaim_disk_dirs(&in_runtime(&records, &first)).await;
+        assert!(!rebooted.exists(), "the first start's scan removed nothing");
+        assert!(live_disk.exists(), "a live VM's disk directory was removed");
+
+        std::fs::remove_file(data.join("state").join("runtime")).unwrap();
+        let second = bind(data, &located_at(data, "b", &host), Access::Write, &host)
+            .unwrap()
+            .unwrap()
+            .dir;
+        assert_ne!(second, first);
+        let unrecorded = disk_of(data, &new_vm_id());
+        reclaim_disk_dirs(&in_runtime(&records, &second)).await;
+        assert!(
+            live_disk.exists(),
+            "a scan in a runtime directory bound with no earlier binding removed a running VM's disk directory"
+        );
+        assert!(
+            unrecorded.exists(),
+            "a scan ran in a runtime directory bound with no earlier binding"
+        );
+        drop(live);
+    }
+
+    /// #2441: a runtime directory bound again in this boot with no binding to replace runs no
+    /// disk scan, though its first binding of the boot replaced an earlier boot's. Bound
+    /// after a reboot to A, the binding removed, a VM started bound to B, the binding removed
+    /// again and the store bound to A again: a scan in A sees none of the VM's records in B.
+    #[tokio::test]
+    async fn a_runtime_directory_bound_again_with_no_binding_to_replace_runs_no_disk_scan() {
+        use crate::runtime_dir::{bind, Access};
+        let (root, _runtime, records) = two_areas();
+        let data = root.path();
+        let (host, earlier) = this_and_an_earlier_boot();
+        let binding = data.join("state").join("runtime");
+        bind(
+            data,
+            &located_at(data, "a", &earlier),
+            Access::Write,
+            &earlier,
+        )
+        .unwrap();
+        let first = bind(data, &located_at(data, "a", &host), Access::Write, &host)
+            .unwrap()
+            .unwrap()
+            .dir;
+        std::fs::remove_file(&binding).unwrap();
+        let other = bind(data, &located_at(data, "b", &host), Access::Write, &host)
+            .unwrap()
+            .unwrap()
+            .dir;
+        let started = new_vm_id();
+        let live = Owner::begin_vm_in(&other, &started).unwrap();
+        let live_disk = crate::paths::vm_disk_dir_under(data, &started);
+        live.record(Resource::RuntimeDir {
+            path: live_disk.clone(),
+        })
+        .unwrap();
+        disk_of(data, &started);
+        std::fs::remove_file(&binding).unwrap();
+        let again = bind(data, &located_at(data, "a", &host), Access::Write, &host)
+            .unwrap()
+            .unwrap()
+            .dir;
+        assert_eq!(again, first);
+        reclaim_disk_dirs(&in_runtime(&records, &again)).await;
+        assert!(
+            live_disk.exists(),
+            "a scan in a runtime directory bound again with no earlier binding removed a running VM's disk directory"
+        );
+        drop(live);
+    }
+
+    /// #2441: a bucket of `vm-disks` that is a link names directories elsewhere, and the scan
+    /// leaves them.
+    #[tokio::test]
+    async fn a_bucket_that_is_a_link_is_not_scanned() {
+        let (root, _runtime, records) = two_areas();
+        let id = new_vm_id();
+        let elsewhere = root.path().join("elsewhere");
+        let target = elsewhere.join(&id);
+        std::fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(
+            &elsewhere,
+            root.path()
+                .join("vm-disks")
+                .join(crate::store_buckets::name(&id)),
+        )
+        .unwrap();
+        reclaim_disk_dirs(&records).await;
+        assert!(
+            target.exists(),
+            "the scan removed a directory through a link at a bucket"
+        );
+    }
+
+    /// #2439: a command that does not start a VM, run after a reboot before any start, finds
+    /// the store's binding of an earlier boot and removes the disk directories no record
+    /// names, while it holds the binding lock that a start's binding takes exclusively. A
+    /// disk directory an older build recorded on the store stays. Once a start has bound the
+    /// store in this boot, such a command scans nothing.
+    #[tokio::test]
+    async fn a_command_before_the_boots_first_start_removes_an_earlier_boots_disk_dir() {
+        use crate::runtime_dir::{bind, Access};
+        let (root, _runtime, records) = two_areas();
+        let data = root.path();
+        let (host, earlier) = this_and_an_earlier_boot();
+        bind(
+            data,
+            &located_at(data, "a", &earlier),
+            Access::Write,
+            &earlier,
+        )
+        .unwrap();
+        let rebooted = disk_of(data, &new_vm_id());
+        let old_build_id = new_vm_id();
+        let old_build = Owner::begin_in(records.store.as_ref().unwrap(), &old_build_id).unwrap();
+        let old_build_disk = crate::paths::vm_disk_dir_under(data, &old_build_id);
+        old_build
+            .record(Resource::RuntimeDir {
+                path: old_build_disk.clone(),
+            })
+            .unwrap();
+        disk_of(data, &old_build_id);
+
+        let reader = Records {
+            boot: None,
+            ..records.clone()
+        };
+        let lock = data.join("state").join("runtime.lock");
+        let mut a_start_could_bind = None;
+        let swept = reclaim_disk_dirs_with(&reader, DiskScan::new(), || {
+            let file = std::fs::File::open(&lock).unwrap();
+            a_start_could_bind = Some(Flock::lock(file, FlockArg::LockExclusiveNonblock).is_ok());
+        })
+        .await;
+        assert_eq!(
+            a_start_could_bind,
+            Some(false),
+            "the scan listed without holding the binding lock"
+        );
+        assert!(
+            !rebooted.exists(),
+            "an earlier boot's disk directory stayed"
+        );
+        assert!(
+            old_build_disk.exists(),
+            "a disk directory recorded on the store was removed"
+        );
+        assert_eq!(swept.resources, 1, "{swept:?}");
+        assert!(
+            !located_at(data, "a", &host).dir.exists(),
+            "the command made a runtime directory"
+        );
+
+        bind(data, &located_at(data, "a", &host), Access::Write, &host).unwrap();
+        let unrecorded = disk_of(data, &new_vm_id());
+        let mut scans = 0;
+        reclaim_disk_dirs_with(&reader, DiskScan::new(), || scans += 1).await;
+        assert_eq!(scans, 0, "a command scanned a store bound in this boot");
+        assert!(unrecorded.exists());
+        drop(old_build);
+    }
+
+    /// The fixture's runtime directory is this boot's, as a bound one is: root's sweep removes
+    /// every other boot's directory in the place, and a unit suite run as root would lose it.
+    #[tokio::test]
+    async fn roots_sweep_keeps_the_fixtures_runtime_directory() {
+        let (_root, runtime, records) = two_areas();
+        reclaim_records_as(
+            &records,
+            DiskScan {
+                euid: 0,
+                ..DiskScan::new()
+            },
+        )
+        .await;
+        assert!(
+            runtime.exists(),
+            "root's sweep removed the fixture's runtime directory"
+        );
+    }
+
+    /// #2438: with no base, a user's start binds the store to its own place, and root's
+    /// start in the same boot makes root's owner directory in that boot's directory. In a
+    /// later boot the user's binding cannot remove it, and root's sweep does: root removes
+    /// earlier boots' directories in its places, under the place's lock. A user's sweep
+    /// leaves them to the user's next first binding.
+    #[tokio::test]
+    async fn roots_sweep_removes_an_earlier_boots_directory_in_a_users_place() {
+        use crate::runtime_dir::{bind, locate, Access, Place};
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let records = Records {
+            store: Some(owner_dir_in(data).unwrap()),
+            boot: None,
+            data_dir: data.to_path_buf(),
+        };
+        let (host, _) = this_and_an_earlier_boot();
+        let user = crate::runtime_dir::Host {
+            euid: 54321,
+            ..host.clone()
+        };
+        let located = locate(None, None, data, &data.join("no-run"), &user);
+        assert_eq!(located.place, Place::Store);
+        let runtime = bind(data, &located, Access::Write, &host)
+            .unwrap()
+            .unwrap()
+            .dir;
+        let left = data.join("run").join("boot-0123456789abcdef");
+        std::fs::create_dir_all(left.join("reclaim").join("0").join("ab")).unwrap();
+        let records = in_runtime(&records, &runtime);
+
+        reclaim_records_as(
+            &records,
+            DiskScan {
+                euid: user.euid,
+                ..DiskScan::new()
+            },
+        )
+        .await;
+        assert!(
+            left.exists(),
+            "a user's sweep removed an earlier boot's directory"
+        );
+        reclaim_records_as(
+            &records,
+            DiskScan {
+                euid: 0,
+                ..DiskScan::new()
+            },
+        )
+        .await;
+        assert!(
+            !left.exists(),
+            "root's sweep left an earlier boot's directory in the store's place"
+        );
+        assert!(
+            runtime.exists(),
+            "root's sweep removed this boot's directory"
+        );
     }
 
     /// Every VM start begins its owner in this boot's runtime directory, not on the store.
