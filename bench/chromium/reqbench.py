@@ -1181,13 +1181,14 @@ def fcvm_state_dir(fcvm: str, env=None, run=subprocess.run) -> str:
     return fcvm_paths(fcvm, env, run)["state_dir"]
 
 
-STATE_LAYOUT = "2"
-_BUCKET_NAME = re.compile(r"^[0-9a-f]$")
+STATE_LAYOUT = "3"
+_BUCKET_NAME = re.compile(r"^[0-9a-f]{2}$")
 
 
 def bucket_of(key: str) -> str:
-    """fcvm's state bucket: the first byte of SHA-256 of the key (src/state/manager.rs)."""
-    return hashlib.sha256(key.encode()).hexdigest()[:1]
+    """fcvm's state bucket: the first byte of SHA-256 of the key as two hex digits
+    (src/state/manager.rs)."""
+    return hashlib.sha256(key.encode()).hexdigest()[:2]
 
 
 def vm_state_path(state_dir: str, vm_id: str) -> str:
@@ -1213,9 +1214,9 @@ def pid_bucket_dir(state_dir: str, pid: int) -> str:
 
 
 def require_state_layout(state_dir: str) -> None:
-    """Raise unless ``state_dir`` is empty or holds fcvm state layout 2.
+    """Raise unless ``state_dir`` is empty or holds fcvm state layout 3.
 
-    Layout 2 keeps a VM's state in ``vms/<bucket>/<vm_id>.json`` and marks the store
+    Layout 3 keeps a VM's state in ``vms/<bucket>/<vm_id>.json`` and marks the store
     with a ``layout`` file.  A store without that file and with layout 1 entries
     (``<vm_id>.json``, ``name/``, ``pid/`` in the directory itself) would read as "no
     VM" here, so it is refused.  A store that does not exist yet, or is empty, is fine:
@@ -1240,6 +1241,12 @@ def require_state_layout(state_dir: str) -> None:
                 "(states in vms/<bucket>/) and need an fcvm that writes it"
             )
         return
+    if layout == "2":
+        raise RuntimeError(
+            f"{state_dir} holds fcvm state layout '2'; these harnesses read layout "
+            f"{STATE_LAYOUT}. If a VM of layout 2 is running, stop it with the fcvm that "
+            "started it; then start any VM with an fcvm of layout 3, which converts the store"
+        )
     if layout != STATE_LAYOUT:
         raise RuntimeError(
             f"{state_dir} holds fcvm state layout {layout!r}; these harnesses read "
@@ -1309,7 +1316,7 @@ def candidate_state_paths(state_dir: str, pid: int = 0) -> list[str]:
 
 
 class StateWatch(DirWatch):
-    """inotify watch over a layout 2 store: the root, ``vms/``, ``pids/`` and each bucket.
+    """inotify watch over a layout 3 store: the root, ``vms/``, ``pids/`` and each bucket.
 
     A bucket directory is made by the first write that needs it, so ``drain()`` adds a
     watch for every bucket that exists by then.  Scan after ``drain()``: a bucket made

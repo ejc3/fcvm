@@ -514,8 +514,13 @@ assert_vm_artifacts_absent() {
     local vm_id="$1" left=0 path bucket disks_bucket
     [[ "$vm_id" =~ ^vm-[0-9a-f]{32}$ ]] \
         || { log "refusing artifact check for invalid vm_id $vm_id"; return 1; }
-    # State layout 2: vms/<bucket>/<vm_id>.json, bucket = first hex digit of sha256(vm_id).
-    bucket=$(printf %s "$vm_id" | sha256sum | cut -c1-1)
+    # State layout 3: vms/<bucket>/<vm_id>.json, bucket = first two hex digits of sha256(vm_id).
+    # A store of any other layout keeps its files elsewhere, so it cannot be reported clean.
+    if [ "$(cat "$STATE_DIR/layout" 2>/dev/null)" != 3 ]; then
+        log "refusing artifact check: $STATE_DIR is not marked as state layout 3"
+        return 1
+    fi
+    bucket=$(printf %s "$vm_id" | sha256sum | cut -c1-2)
     # vm-disks/<bucket>/<vm_id>, bucket = first two hex digits of sha256(vm_id): the disk
     # directory. The runtime directory, which holds the state directory, also holds each VM's
     # own: vm/<16 hex digits of the id> (sockets, pid files, markers).

@@ -2629,6 +2629,10 @@ mod start {
     /// Whose the fcvm processes of one run are: the test's own user, or `user`.
     struct Runner {
         user: Option<User>,
+        /// The user's starts are given no runtime base, so they keep their states in the
+        /// runtime directory's fallback place, `<data>/run` on the store: where a user
+        /// with no `/run/fcvm-<uid>` keeps them.
+        fallback: bool,
     }
 
     impl Runner {
@@ -2872,21 +2876,13 @@ mod start {
         if !fallback {
             return Vec::new();
         }
-        // The 16 state buckets, on the store only in the fallback place: production and the
-        // rate measurements keep states under /run/fcvm-<uid> or a named base, on tmpfs, and
-        // changing their count is a layout change the runtime directory's upgrade refusal
-        // would have to cover for running VMs, which is not worth it for a fallback the
-        // binding already tells the operator to replace (`sudo fcvm setup --runtime-dir`).
-        // The directory the VMs' runtime directories are in is one plain directory for the
-        // same reason, made on tmpfs everywhere but here.
-        [
-            "<data>/run/boot-<id>/state/vms/<b16>",
-            "<data>/run/boot-<id>/state/names/<b16>",
-            "<data>/run/boot-<id>/state/pids/<b16>",
-            "<data>/run/boot-<id>/vm",
-        ]
-        .map(|dir| CreateAllowance { dir, issue: 2240 })
-        .into()
+        // The directory the VMs' runtime directories are in is one plain directory, made on
+        // tmpfs everywhere but here. A bucket in it lengthens every VM socket path, which
+        // under a container lane's data directory has under 2 bytes of room (#2457).
+        vec![CreateAllowance {
+            dir: "<data>/run/boot-<id>/vm",
+            issue: 2457,
+        }]
     }
 
     /// Remove the scopes' parent the starts made, with whatever empty scopes are left in it.
@@ -2953,6 +2949,8 @@ mod start {
                 .with_context(|| format!("creating {}", data_dir.display()))?;
             std::os::unix::fs::chown(&data_dir, Some(user.uid), Some(user.gid))
                 .with_context(|| format!("giving {} to {}", data_dir.display(), user.name))?;
+        }
+        if let Some(user) = runner.user.as_ref().filter(|_| !runner.fallback) {
             use std::os::unix::fs::DirBuilderExt;
             // As long as a four-digit uid's base, so the socket paths measure the same, and
             // never a uid's name: a user's starts would otherwise bind under it, and the
@@ -2998,6 +2996,10 @@ mod start {
         ];
         if let Some(base) = &runtime_base_str {
             env.push(("FCVM_RUNTIME_DIR", base.as_str()));
+        }
+        if runner.fallback {
+            // An empty setting is no setting, whatever base the test's own lane names.
+            env.push(("FCVM_RUNTIME_DIR", ""));
         }
         env.extend(runner.env());
         let untraced = runner.untraced();
@@ -3157,6 +3159,12 @@ mod start {
             let fallback = creates
                 .iter()
                 .any(|start| start.keys().any(|dir| dir.starts_with("<data>/run/")));
+            ensure!(
+                fallback || !runner.fallback,
+                "the starts by {who} kept no state under <data>/run, the runtime directory's \
+                 fallback place; a /run/fcvm-<uid> of that user, or a paths.runtime_dir in its \
+                 config, moves them out of it"
+            );
             let allowances = create_allowances(fallback);
             for allowance in &allowances {
                 println!(
@@ -3227,19 +3235,40 @@ mod start {
     /// Root's own start with rootless networking: the path that enters a cgroup scope.
     #[tokio::test]
     async fn a_start_lists_no_directory_that_grows_with_the_vms_alive_rootless() -> Result<()> {
-        the_entries_a_start_lists_do_not_grow("rootless", Runner { user: None }).await
+        the_entries_a_start_lists_do_not_grow(
+            "rootless",
+            Runner {
+                user: None,
+                fallback: false,
+            },
+        )
+        .await
     }
 
     /// Root's own start with bridged networking.
     #[tokio::test]
     async fn a_start_lists_no_directory_that_grows_with_the_vms_alive_bridged() -> Result<()> {
-        the_entries_a_start_lists_do_not_grow("bridged", Runner { user: None }).await
+        the_entries_a_start_lists_do_not_grow(
+            "bridged",
+            Runner {
+                user: None,
+                fallback: false,
+            },
+        )
+        .await
     }
 
     /// Root's own start with routed networking.
     #[tokio::test]
     async fn a_start_lists_no_directory_that_grows_with_the_vms_alive_routed() -> Result<()> {
-        the_entries_a_start_lists_do_not_grow("routed", Runner { user: None }).await
+        the_entries_a_start_lists_do_not_grow(
+            "routed",
+            Runner {
+                user: None,
+                fallback: false,
+            },
+        )
+        .await
     }
 
     /// An unprivileged user's start, traced by root's strace: the user's `newuidmap` and
@@ -3247,6 +3276,29 @@ mod start {
     #[tokio::test]
     async fn a_start_lists_no_directory_that_grows_with_the_vms_alive_unprivileged() -> Result<()> {
         let user = User::invoker()?;
-        the_entries_a_start_lists_do_not_grow("rootless", Runner { user: Some(user) }).await
+        the_entries_a_start_lists_do_not_grow(
+            "rootless",
+            Runner {
+                user: Some(user),
+                fallback: false,
+            },
+        )
+        .await
+    }
+
+    /// An unprivileged user's start with no runtime base: its states are in the runtime
+    /// directory's fallback place on the store, where every directory it creates an entry
+    /// in is a store directory (#2240).
+    #[tokio::test]
+    async fn a_start_lists_no_directory_that_grows_with_the_vms_alive_fallback() -> Result<()> {
+        let user = User::invoker()?;
+        the_entries_a_start_lists_do_not_grow(
+            "rootless",
+            Runner {
+                user: Some(user),
+                fallback: true,
+            },
+        )
+        .await
     }
 }
