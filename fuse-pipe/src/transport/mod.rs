@@ -24,5 +24,5 @@ mod vsock;
 pub use traits::{AsyncReadHalf, AsyncTransport, AsyncWriteHalf, Transport, TransportError};
 pub use unix::{UnixListener, UnixTransport};
 #[cfg(target_os = "linux")]
-pub use vsock::{VsockListener, VsockTransport};
+pub use vsock::{VsockListener, VsockTransport, CONNECT_PATIENCE};
 pub use vsock::{HOST_CID, LOCAL_CID};

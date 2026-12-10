@@ -48,7 +48,7 @@ mod linux {
     /// tells it is AF_VSOCK's own: `SO_SNDTIMEO`, which this code set to 10 s before, is
     /// not read by a vsock connect. In an L3 guest the answer took 61 ms to 3.7 s over 14
     /// boots (1 of 14 over 2 s), and a connect that gives up at 2 s fails the volume's
-    /// mount (#2281).
+    /// mount (#2281). fc-agent's boot-plan reads wait the same (`read_vsock_doc`).
     pub const CONNECT_PATIENCE: Duration = Duration::from_secs(10);
 
     /// `SO_VM_SOCKETS_CONNECT_TIMEOUT` (linux/vm_sockets.h): the connect timeout of an
@@ -383,7 +383,7 @@ mod linux {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::{VsockListener, VsockTransport};
+pub use linux::{VsockListener, VsockTransport, CONNECT_PATIENCE};
 
 #[cfg(test)]
 mod tests {

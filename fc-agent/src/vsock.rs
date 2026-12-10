@@ -117,7 +117,8 @@ const _: () = assert!(
 /// (Firecracker connects to the host's listener, then answers the guest) for at most
 /// Linux's default of 2 s, and blocks the calling thread meanwhile. Every other fc-agent
 /// connection keeps that default. The restore ACK, which fails closed, uses
-/// [`connect_blocking_within`] on a blocking thread instead (#1080).
+/// [`connect_blocking_within`] on a blocking thread instead (#1080), and the boot-plan
+/// reads use it through [`VsockStream::connect_within`].
 pub fn connect_blocking(cid: u32, port: u32) -> Result<OwnedFd> {
     let fd = vsock_socket(None)?;
     connect_vsock(&fd, cid, port).context("connecting vsock")?;
@@ -233,6 +234,21 @@ impl VsockStream {
     /// AsyncFd.
     pub fn connect(cid: u32, port: u32) -> Result<Self> {
         Self::from_connected(connect_blocking(cid, port)?)
+    }
+
+    /// Connect to `cid` on `port`, waiting up to `timeout` for the answer on a blocking
+    /// thread ([`connect_blocking_within`]), and return the stream with how long its connect
+    /// syscalls blocked.
+    pub async fn connect_within(
+        cid: u32,
+        port: u32,
+        timeout: std::time::Duration,
+    ) -> Result<(Self, std::time::Duration)> {
+        let (fd, blocked) =
+            tokio::task::spawn_blocking(move || connect_blocking_within(cid, port, timeout))
+                .await
+                .context("joining the vsock connect thread")??;
+        Ok((Self::from_connected(fd)?, blocked))
     }
 
     /// Wrap a connected blocking vsock socket for async I/O.

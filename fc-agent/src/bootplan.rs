@@ -19,6 +19,7 @@ use tokio::io::AsyncReadExt;
 
 use crate::types::{LatestMetadata, Plan};
 use crate::vsock::{VsockStream, HOST_CID};
+use fuse_pipe::transport::CONNECT_PATIENCE;
 
 /// Vsock port the host serves the boot plan on (guest connects to host CID 2).
 /// Distinct from 4996 (tty) / 4997 (output) / 4998 (exec) / 4999 (status) / 5000+ (volumes).
@@ -53,9 +54,16 @@ pub fn detect_transport() -> Transport {
 }
 
 /// Read the full boot-plan document (the `latest` object) from the host over vsock.
+///
+/// The connect waits fuse-pipe's [`CONNECT_PATIENCE`] for the host's answer, as a
+/// volume's connect does, not Linux's 2 s default. In an L3 guest that answer can take
+/// longer than 2 s (#2281), and a clock sync whose connect gave up at 2 s left the guest
+/// on its RTC clock, which can be 0.5 s off the host's.
 async fn read_vsock_doc() -> Result<serde_json::Value> {
-    let mut stream = VsockStream::connect(HOST_CID, BOOTPLAN_VSOCK_PORT)
-        .context("connecting to host boot-plan vsock port")?;
+    let (mut stream, _) =
+        VsockStream::connect_within(HOST_CID, BOOTPLAN_VSOCK_PORT, CONNECT_PATIENCE)
+            .await
+            .context("connecting to host boot-plan vsock port")?;
     let mut buf = Vec::new();
     // Bounded read: if the host accepts but never closes (a regressed listener/proxy),
     // don't hang the boot fetch forever — time out so the caller's retry loop recovers.
@@ -509,5 +517,34 @@ mod tests {
             std::time::Duration::from_secs(27),
         );
         assert!(back.is_empty(), "{back:?}");
+    }
+
+    /// Every boot-plan read (the plan, the metadata and the host clock) connects with
+    /// [`CONNECT_PATIENCE`], not Linux's 2 s default, which a late answer in an L3 guest
+    /// outlasted. Only the code above the test modules is searched, and comment lines are
+    /// skipped, so neither this test's text nor a comment can satisfy it.
+    #[test]
+    fn the_boot_plan_connect_waits_the_volume_connect_patience() {
+        let source = include_str!("bootplan.rs");
+        let code = &source[..source
+            .find("\n#[cfg(test)]\nmod ")
+            .expect("bootplan.rs has no test module")];
+        let start = code
+            .find("async fn read_vsock_doc(")
+            .expect("read_vsock_doc is gone");
+        let end = code[start..]
+            .find("\n}\n")
+            .expect("read_vsock_doc has no end");
+        let squeezed: String = code[start..start + end]
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(|line| line.split_whitespace())
+            .collect();
+        assert!(
+            squeezed.contains(
+                "VsockStream::connect_within(HOST_CID,BOOTPLAN_VSOCK_PORT,CONNECT_PATIENCE)"
+            ),
+            "read_vsock_doc no longer connects with CONNECT_PATIENCE"
+        );
     }
 }
