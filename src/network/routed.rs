@@ -1757,7 +1757,7 @@ async fn iface_holds_ipv6_address(iface: &str, address: &str) -> Result<bool> {
 /// `nodad`, so fcvm has to compute it rather than read it back.
 /// The EUI-64 link-local of a MAC written `aa:bb:cc:dd:ee:ff`: bit 1 of the first byte
 /// flipped, ff:fe in the middle.
-fn link_local_from_mac(mac: &str) -> Option<String> {
+pub(crate) fn link_local_from_mac(mac: &str) -> Option<String> {
     let bytes: Vec<u8> = mac
         .split(':')
         .filter_map(|h| u8::from_str_radix(h, 16).ok())

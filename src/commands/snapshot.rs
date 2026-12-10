@@ -4083,6 +4083,10 @@ async fn cmd_snapshot_run_inner(
                     vmm_takes_a_tap_queue,
                     vm_state.confinement.is_some(),
                 ));
+            let net = match args.rootless_stack {
+                crate::cli::RootlessStack::Pasta => net,
+                crate::cli::RootlessStack::Tun => net.with_tun_stack(),
+            };
             Box::new(net)
         }
     };
@@ -6331,6 +6335,7 @@ fn run_args_from_snapshot_metadata(
         balloon: balloon.map(|device| device.target_mib),
         free_page_reporting: balloon.is_some_and(|device| device.free_page_reporting),
         network,
+        rootless_stack: crate::cli::RootlessStack::Pasta,
         // Cold-boot the clone/reboot under the SAME backend that created the snapshot —
         // a CH disk-only/reboot clone must not be launched under Firecracker (and would
         // fail outright on a CH-only host). meta.hypervisor is recorded at snapshot create.
@@ -6801,6 +6806,9 @@ async fn cmd_snapshot_run_disk_only(
         // these arguments.
         confine: args.confine,
         publish_limit_per_source: args.publish_limit_per_source,
+        // The request's stack: a snapshot's metadata does not name one, and either
+        // restores it.
+        rootless_stack: args.rootless_stack,
         ..run_args
     };
 
@@ -8996,6 +9004,7 @@ mod tests {
             pid: None,
             snapshot: Some("snap".to_string()),
             name: Some("clone".to_string()),
+            rootless_stack: crate::cli::RootlessStack::Pasta,
             exec: None,
             startup_snapshot_base_key: None,
             cpu: None,
@@ -9725,6 +9734,7 @@ mod tests {
             pid: None,
             snapshot: Some("snap".to_string()),
             name: Some("clone".to_string()),
+            rootless_stack: crate::cli::RootlessStack::Pasta,
             exec: None,
             startup_snapshot_base_key: None,
             cpu: None,

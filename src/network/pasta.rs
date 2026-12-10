@@ -71,6 +71,13 @@ pub const GUEST_MTU: u32 = 65520;
 /// TAP device name for pasta
 const PASTA_DEVICE_NAME: &str = "pasta0";
 
+/// The TUN device that is the namespace's way out with the TUN stack.
+const TUN_DEVICE_NAME: &str = "tun0";
+
+/// The bridge's IPv6 address with the TUN stack, where [`NAMESPACE_IP`] is its IPv4 one: the
+/// namespace's own address, which fc-agent's egress redirect leaves alone.
+const NAMESPACE_IPV6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
+
 /// What a VM in a pooled namespace reports when the pool ends its lease.
 const LEASE_ENDED: &str = "the namespace pool ended this VM's lease: the pool exited, or the \
      holder or pasta of the VM's namespace did";
@@ -923,6 +930,12 @@ pub struct PastaNetwork {
     // The pooled namespace this VM runs in, when it claimed one (`crate::netpool`). The pool
     // owns that namespace's holder and pasta; this network starts and stops neither.
     lease: Option<crate::netpool::client::Lease>,
+    // No pasta: the namespace's way out is a TUN device fcvm's forwarder reads
+    // (`with_tun_stack`, `--rootless-stack tun`).
+    tun: bool,
+    // The forwarder task over the TUN, from `post_start` until cleanup, and what stops it.
+    forwarder: Option<tokio::task::JoinHandle<Result<()>>>,
+    forwarder_cancel: Option<tokio_util::sync::CancellationToken>,
 }
 
 impl PastaNetwork {
@@ -1041,7 +1054,25 @@ impl PastaNetwork {
             attached_tap: false,
             pooling: false,
             lease: None,
+            tun: false,
+            forwarder: None,
+            forwarder_cancel: None,
         }
+    }
+
+    /// Run with no pasta (`--rootless-stack tun`). The namespace's way out is a TUN device
+    /// ([`super::netns_agent::TunShape`]): guest TCP goes over vsock to the egress proxy,
+    /// as it does under pasta, and every other packet the guest sends beyond the namespace
+    /// reaches fcvm's forwarder ([`super::tun_forward`]), which sends it from a host
+    /// socket. The guest's addresses, gateways and MTU are the ones pasta gives it.
+    pub fn with_tun_stack(mut self) -> Self {
+        self.tun = true;
+        self
+    }
+
+    /// Whether this namespace's way out is a TUN device ([`Self::with_tun_stack`]).
+    pub fn is_tun(&self) -> bool {
+        self.tun
     }
 
     /// Start pasta with a control socket beside its PID file (`pasta -c`), over which
@@ -1174,7 +1205,11 @@ impl PastaNetwork {
     /// ([`Self::with_pooling`]), and it is a restored VM with pasta and no published port.
     /// A pooled pasta has no forwards, and a cold boot keeps its own namespace.
     fn poolable(&self) -> bool {
-        self.pooling && self.restore_mode && !self.isolated && self.port_mappings.is_empty()
+        self.pooling
+            && self.restore_mode
+            && !self.isolated
+            && !self.tun
+            && self.port_mappings.is_empty()
     }
 
     /// A namespace with no way out, for a raw VM (`fcvm vm run`): the holder's user and
@@ -1245,18 +1280,34 @@ impl PastaNetwork {
     /// The links of this VM's namespace: its TAP and, unless isolated, pasta's TAP on `br0`,
     /// which holds 10.0.2.1/24 under the pinned [`NAMESPACE_MAC`]. An isolated namespace
     /// ([`Self::isolated`]) has no pasta TAP and the kernel's default MTU.
+    ///
+    /// With the TUN stack ([`Self::with_tun_stack`]) there is no pasta TAP: the bridge holds
+    /// 10.0.2.1 as a /32 and the TUN is the namespace's way out ([`super::netns_agent::TunShape`]).
     pub fn shape(&self) -> super::netns_agent::Shape {
         super::netns_agent::Shape {
             tap: self.tap_device.clone(),
-            pasta_tap: (!self.isolated).then(|| self.pasta_device.clone()),
+            pasta_tap: (!self.isolated && !self.tun).then(|| self.pasta_device.clone()),
             bridge: BRIDGE_DEVICE.to_string(),
             bridge_mac: namespace_mac(),
             bridge_address: NAMESPACE_IP
                 .parse()
                 .expect("NAMESPACE_IP is an IPv4 address"),
-            bridge_prefix: 24,
+            bridge_prefix: if self.tun { 32 } else { 24 },
             mtu: self.links_mtu(),
             tap_attached: self.attached_tap,
+            tun: self.tun.then(|| super::netns_agent::TunShape {
+                name: TUN_DEVICE_NAME.to_string(),
+                guest_v4: GUEST_IP.parse().expect("GUEST_IP is an IPv4 address"),
+                guest_v6: GUEST_IPV6.parse().expect("GUEST_IPV6 is an IPv6 address"),
+                bridge_v6: NAMESPACE_IPV6,
+                // The address the kernel would generate from the bridge's MAC, installed
+                // without duplicate detection as routed mode installs its own: the same in
+                // every namespace, so a clone's inherited neighbour entry for it stays right.
+                bridge_link_local: super::routed::link_local_from_mac(NAMESPACE_MAC)
+                    .and_then(|address| address.parse().ok())
+                    .expect("NAMESPACE_MAC has an EUI-64 link-local address"),
+                gateway_v6: GUEST_GATEWAY_V6,
+            }),
         }
     }
 
@@ -1963,6 +2014,55 @@ impl PastaNetwork {
         }
     }
 
+    /// Start the forwarder over the namespace's TUN, which the holder made in
+    /// [`Self::build_namespace`] and hands over as a copy.
+    async fn start_forwarder(&mut self, holder_pid: u32) -> Result<()> {
+        let agent = super::netns_agent::client(holder_pid).with_context(|| {
+            format!("this process holds no channel to the namespace holder (PID {holder_pid})")
+        })?;
+        let tun = agent
+            .tun()
+            .await
+            .context("getting the namespace's TUN from its holder")?;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let config = super::tun_forward::ForwarderConfig::default();
+        self.forwarder = Some(tokio::spawn(super::tun_forward::run(
+            tun,
+            config,
+            cancel.clone(),
+        )));
+        self.forwarder_cancel = Some(cancel);
+        info!(
+            holder_pid = holder_pid,
+            "TUN forwarder + bridge setup complete"
+        );
+        Ok(())
+    }
+
+    /// Stop the forwarder and wait for it, bounded: the task owns host sockets the guest's
+    /// flows were sent from, and a cleanup that returned Ok while it ran would leave them.
+    async fn stop_forwarder(&mut self) -> Result<()> {
+        if let Some(cancel) = self.forwarder_cancel.take() {
+            cancel.cancel();
+        }
+        let Some(mut forwarder) = self.forwarder.take() else {
+            return Ok(());
+        };
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(5), &mut forwarder).await;
+        if waited.is_err() {
+            forwarder.abort();
+        }
+        match waited {
+            Ok(Ok(Ok(()))) => {
+                info!(vm_id = %self.vm_id, "TUN forwarder stopped");
+                Ok(())
+            }
+            Ok(Ok(Err(error))) => Err(error.context("the TUN forwarder failed")),
+            Ok(Err(error)) => Err(anyhow::anyhow!("the TUN forwarder's task ended: {error}")),
+            Err(_) => anyhow::bail!("the TUN forwarder did not stop within 5 s of its cancel"),
+        }
+    }
+
     /// Render the captured pasta stderr tail for error messages.
     fn stderr_tail_message(&self) -> String {
         self.stderr_tail.render("pasta")
@@ -2145,6 +2245,17 @@ impl NetworkManager for PastaNetwork {
             lease.ended().await;
             return Err(std::io::Error::other(LEASE_ENDED));
         }
+        if let Some(forwarder) = self.forwarder.as_mut() {
+            // Awaiting the handle through a reference is cancel-safe: a select that drops
+            // this future leaves the task and its handle as they were.
+            let outcome = forwarder.await;
+            self.forwarder = None;
+            return Err(std::io::Error::other(match outcome {
+                Ok(Ok(())) => "the TUN forwarder stopped".to_string(),
+                Ok(Err(error)) => format!("the TUN forwarder failed: {error:#}"),
+                Err(error) => format!("the TUN forwarder's task ended: {error}"),
+            }));
+        }
         let Some(child) = self.pasta_process.as_mut() else {
             return std::future::pending().await;
         };
@@ -2172,7 +2283,7 @@ impl NetworkManager for PastaNetwork {
                     &self.stderr_tail,
                 )
             }
-            Err(error) if self.lease.is_some() => error.to_string(),
+            Err(error) if self.lease.is_some() || self.tun => error.to_string(),
             Err(error) => format!("pasta could not be watched: {error}"),
         }
     }
@@ -2187,7 +2298,17 @@ impl NetworkManager for PastaNetwork {
                 ..Default::default()
             });
         }
-        info!(vm_id = %self.vm_id, "setting up rootless networking with pasta (bridge mode)");
+        if self.tun && !self.port_mappings.is_empty() {
+            anyhow::bail!(
+                "--publish is not supported with --rootless-stack tun yet; use the default \
+                 stack (pasta) for a VM with published ports"
+            );
+        }
+        if self.tun {
+            info!(vm_id = %self.vm_id, "setting up rootless networking with fcvm's TUN forwarder (no pasta)");
+        } else {
+            info!(vm_id = %self.vm_id, "setting up rootless networking with pasta (bridge mode)");
+        }
 
         let mut tap_fd = None;
         // A namespace from the pool, when one serves this data directory and has a free
@@ -2277,7 +2398,7 @@ impl NetworkManager for PastaNetwork {
             https_proxy,
             namespace_name: None,
             guest_mtu: self.links_mtu(),
-            gateway_through_egress_proxy: Some(false),
+            gateway_through_egress_proxy: Some(self.tun),
         })
     }
 
@@ -2294,6 +2415,9 @@ impl NetworkManager for PastaNetwork {
             // An isolated namespace is its links, which the holder has built
             // (`build_namespace`); there is no pasta to start.
             return Ok(());
+        }
+        if self.tun {
+            return self.start_forwarder(holder_pid).await;
         }
 
         info!(
@@ -2369,6 +2493,9 @@ impl NetworkManager for PastaNetwork {
     }
 
     fn start_kill_processes(&mut self) {
+        if let Some(cancel) = &self.forwarder_cancel {
+            cancel.cancel();
+        }
         if let Some(process) = self.pasta_process.as_mut() {
             if let Err(e) = process.start_kill() {
                 warn!(vm_id = %self.vm_id, error = %e, "failed to signal pasta");
@@ -2383,6 +2510,9 @@ impl NetworkManager for PastaNetwork {
             super::netns_agent::forget(lease.grant.holder_pid);
             info!(vm_id = %self.vm_id, slot = lease.grant.slot, "returned the pooled namespace");
             return Ok(());
+        }
+        if self.tun {
+            return self.stop_forwarder().await;
         }
         info!(vm_id = %self.vm_id, "cleaning up pasta resources");
         let mut errors = Vec::new();
@@ -4417,7 +4547,33 @@ mod tests {
                 bridge_prefix: 24,
                 mtu: Some(GUEST_MTU),
                 tap_attached: false,
+                tun: None,
             }
+        );
+    }
+
+    /// With the TUN stack the namespace has no pasta TAP: the bridge holds 10.0.2.1 as a /32
+    /// so that the gateways route to the TUN, and the TUN shape names the guest's and the
+    /// gateway's addresses pasta would have given it.
+    #[test]
+    fn the_tun_stack_shape_has_no_pasta_tap_and_routes_out_through_the_tun() {
+        let net = PastaNetwork::new("vm-test123".to_string(), "tap-fc".to_string(), vec![])
+            .with_tun_stack();
+        let shape = net.shape();
+        assert_eq!(shape.pasta_tap, None);
+        assert_eq!(shape.bridge_prefix, 32);
+        assert_eq!(shape.mtu, Some(GUEST_MTU));
+        assert_eq!(shape.bridge_mac, [0x02, 0xfc, 0x00, 0x00, 0x02, 0x01]);
+        assert_eq!(
+            shape.tun,
+            Some(crate::network::netns_agent::TunShape {
+                name: "tun0".to_string(),
+                guest_v4: "10.0.2.100".parse().unwrap(),
+                guest_v6: "fd00::100".parse().unwrap(),
+                bridge_v6: "fd00::1".parse().unwrap(),
+                bridge_link_local: "fe80::fc:ff:fe00:201".parse().unwrap(),
+                gateway_v6: "fd00::2".parse().unwrap(),
+            })
         );
     }
 
@@ -4427,6 +4583,34 @@ mod tests {
     fn the_gateway_addresses_agree_with_the_guest_configuration() {
         assert_eq!(GUEST_GATEWAY_V4.to_string(), GUEST_GATEWAY);
         assert_eq!(GUEST_GATEWAY_V6.to_string(), GUEST_IPV6_GATEWAY);
+    }
+
+    /// A pool keeps namespaces with pasta in them, so a TUN-stack clone never asks one.
+    #[test]
+    fn a_tun_stack_clone_is_never_pooled() {
+        let net = PastaNetwork::new("vm-test123".to_string(), "tap-fc".to_string(), vec![])
+            .with_restore_mode()
+            .with_pooling(true);
+        assert!(net.poolable());
+        assert!(!net.with_tun_stack().poolable());
+    }
+
+    /// Published ports come in a later change; until then the TUN stack refuses them
+    /// before it builds anything.
+    #[tokio::test]
+    async fn the_tun_stack_refuses_published_ports() {
+        let mapping = PortMapping::parse("8080:80").unwrap();
+        let mut net = PastaNetwork::new(
+            "vm-test123".to_string(),
+            "tap-fc".to_string(),
+            vec![mapping],
+        )
+        .with_tun_stack();
+        let error = net.setup().await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("--publish is not supported with --rootless-stack tun"),
+            "{error:#}"
+        );
     }
 
     /// An isolated namespace (a raw VM) has the VM's TAP on the bridge with the pinned MAC
@@ -4473,6 +4657,26 @@ mod tests {
         let mut net = PastaNetwork::new("vm-test123".to_string(), "tap-fc".to_string(), vec![]);
         assert_eq!(net.setup().await.unwrap().guest_mtu, Some(GUEST_MTU));
         assert_eq!(net.shape().mtu, Some(GUEST_MTU));
+    }
+
+    /// The guest routes gateway TCP through the egress proxy with the TUN stack, which has
+    /// no pasta to carry it, and through pasta with pasta.
+    #[tokio::test]
+    async fn only_the_tun_stack_routes_gateway_tcp_through_the_egress_proxy() {
+        let net = || PastaNetwork::new("vm-test123".to_string(), "tap-fc".to_string(), vec![]);
+        assert_eq!(
+            net().setup().await.unwrap().gateway_through_egress_proxy,
+            Some(false)
+        );
+        assert_eq!(
+            net()
+                .with_tun_stack()
+                .setup()
+                .await
+                .unwrap()
+                .gateway_through_egress_proxy,
+            Some(true)
+        );
     }
 
     /// The host address pasta sends IPv6 from is the first global one that is not unique
