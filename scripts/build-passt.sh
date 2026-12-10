@@ -11,9 +11,12 @@
 #     output, unchanged.
 #   - passt-no-neigh-notify.patch: --no-neigh-notify, for the pastas of a namespace
 #     pool (fcvm netpool serve).
-#   - passt-control-reset-status.patch: a reset over the control socket and a status
-#     reply (upstream's status byte, sent after the flows are closed), for the same
-#     pastas (src/network/pesto.rs).
+#   - passt-control-1..4-*.patch: a reset over the control socket, for the same
+#     pastas (src/network/pesto.rs), as a series prepared for upstream (git
+#     format-patch output, unchanged): forgetting the guest (every flow closed,
+#     the guest addresses as at start), an asynchronous control socket, a request
+#     code with a reset request answered by a status byte (protocol version 4),
+#     and tests for them in passt's test/ framework.
 set -euo pipefail
 
 PASST_COMMIT="a39d958da8eb1ca6b582648f328408623f0a04e4"
@@ -28,7 +31,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PASST_PATCHES=(
     "$SCRIPT_DIR/passt-flow-log-null-flow.patch"
     "$SCRIPT_DIR/passt-no-neigh-notify.patch"
-    "$SCRIPT_DIR/passt-control-reset-status.patch"
+    "$SCRIPT_DIR/passt-control-1-forget-guest.patch"
+    "$SCRIPT_DIR/passt-control-2-async-conf-socket.patch"
+    "$SCRIPT_DIR/passt-control-3-reset-request.patch"
+    "$SCRIPT_DIR/passt-control-4-reset-test.patch"
 )
 # Key the kept source on the tarball and patch contents so a tree from an older
 # pin or patch set is never picked up.

@@ -1,0 +1,350 @@
+From 0220d38e1a47156589c7251ffd156028bcca3372 Mon Sep 17 00:00:00 2001
+From: EJ Campbell <ejc3@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 01:46:23 +0000
+Subject: [PATCH] pesto, conf: Add a request code, and a reset request
+
+A pesto client can only send new forwarding rules. To ask passt or pasta
+to forget its guest (tap_guest_forget()) from the outside, for instance
+when the same pasta instance and namespace are about to be handed to an
+unrelated workload, we need a request that's not a rules update.
+
+Bump the protocol version to 4. The client now sends a request code
+(enum pesto_request) after reading the server's tables and before
+anything else: PESTO_REQ_RULES, followed by the tables as before, or
+PESTO_REQ_RESET, with no payload.
+
+On a reset request, the server calls tap_guest_forget(), and sends the
+status byte (always PESTO_STATUS_OK) from the new conf_defer_handler(),
+which runs after flow_defer_handler() and tap_defer_handler(): once the
+status is there, every flow is closed and the guest addresses are back
+to what we started with.
+
+Add --reset (-R) to pesto, which sends that request instead of rules,
+and refuses to run with options changing rules, with --show, or against
+a server older than version 4. pesto keeps talking version 3 to version
+3 servers for rule updates.
+
+Signed-off-by: EJ Campbell <ejc3@users.noreply.github.com>
+---
+ conf.c  | 55 +++++++++++++++++++++++++++++++++++++++++++++++++++----
+ conf.h  |  1 +
+ passt.c |  1 +
+ pesto.1 | 10 ++++++++++
+ pesto.c | 31 +++++++++++++++++++++++++++++--
+ pesto.h | 25 +++++++++++++++++++++++--
+ 6 files changed, 115 insertions(+), 8 deletions(-)
+
+diff --git a/conf.c b/conf.c
+index d309561..4c60dc2 100644
+--- a/conf.c
++++ b/conf.c
+@@ -2355,12 +2355,14 @@ void conf(struct ctx *c, int argc, char **argv)
+ 
+ /**
+  * enum conf_in_state - What we expect next from the configuration client
++ * @CONF_IN_REQUEST:	Request code, see enum pesto_request
+  * @CONF_IN_PIF:	pif id of the next table, or PIF_NONE
+  * @CONF_IN_COUNT:	Number of rules in the table
+  * @CONF_IN_RULE:	A rule of the table
+  * @CONF_IN_DONE:	Nothing: the request is complete
+  */
+ enum conf_in_state {
++	CONF_IN_REQUEST,
+ 	CONF_IN_PIF,
+ 	CONF_IN_COUNT,
+ 	CONF_IN_RULE,
+@@ -2377,6 +2379,7 @@ enum conf_in_state {
+  * @state:	What we expect next from the client
+  * @pif:	pif of the table being received
+  * @count:	Rules of the table still to be received
++ * @reset:	Reset requested, status not queued yet
+  */
+ static struct conf_client {
+ 	char out[CONF_OUT_SIZE];
+@@ -2387,6 +2390,7 @@ static struct conf_client {
+ 	enum conf_in_state state;
+ 	uint8_t pif;
+ 	uint32_t count;
++	bool reset;
+ } conf_client;
+ 
+ static void conf_accept(struct ctx *c);
+@@ -2539,8 +2543,9 @@ static int conf_parse(struct ctx *c)
+ 		size_t need;
+ 
+ 		switch (cl->state) {
++		case CONF_IN_REQUEST:
+ 		case CONF_IN_PIF:
+-			need = sizeof(cl->pif);
++			need = sizeof(uint8_t);
+ 			break;
+ 		case CONF_IN_COUNT:
+ 			need = sizeof(count);
+@@ -2556,6 +2561,23 @@ static int conf_parse(struct ctx *c)
+ 			break;	/* Wait for the rest */
+ 
+ 		switch (cl->state) {
++		case CONF_IN_REQUEST:
++			switch (*(const uint8_t *)p) {
++			case PESTO_REQ_RULES:
++				cl->state = CONF_IN_PIF;
++				break;
++			case PESTO_REQ_RESET:
++				info("Configuration client requested a reset");
++				tap_guest_forget();
++				cl->reset = true;
++				cl->state = CONF_IN_DONE;
++				break;
++			default:
++				err("Unknown configuration request %"PRIu8,
++				    *(const uint8_t *)p);
++				return -1;
++			}
++			break;
+ 		case CONF_IN_PIF:
+ 			cl->pif = *(const uint8_t *)p;
+ 			if (cl->pif == PIF_NONE) {
+@@ -2612,7 +2634,8 @@ static int conf_parse(struct ctx *c)
+ 	memmove(cl->in, p, left);
+ 	cl->in_len = left;
+ 
+-	if (cl->state == CONF_IN_DONE)
++	/* A reset is answered by conf_defer_handler(), once flows are closed */
++	if (cl->state == CONF_IN_DONE && !cl->reset)
+ 		conf_apply(c);
+ 
+ 	return 0;
+@@ -2737,7 +2760,7 @@ retry:
+ 	}
+ 
+ 	memset(&conf_client, 0, sizeof(conf_client));
+-	conf_client.state = CONF_IN_PIF;
++	conf_client.state = CONF_IN_REQUEST;
+ 
+ 	/* Clear pending tables */
+ 	for (pif = 0; pif < PIF_NUM_TYPES; pif++)
+@@ -2777,7 +2800,8 @@ void conf_handler(struct ctx *c, uint32_t events)
+ 	if (conf_flush(c) < 0)
+ 		goto close;
+ 
+-	if (cl->state == CONF_IN_DONE && cl->out_sent == cl->out_len)
++	if (cl->state == CONF_IN_DONE && !cl->reset &&
++	    cl->out_sent == cl->out_len)
+ 		goto close;	/* Reply sent, transaction complete */
+ 
+ 	if (events & (EPOLLHUP | EPOLLERR)) {
+@@ -2793,3 +2817,26 @@ close:
+ 	/* Check if any other clients are waiting to connect */
+ 	conf_accept(c);
+ }
++
++/**
++ * conf_defer_handler() - Answer a reset request once every flow is closed
++ * @c:		Execution context
++ *
++ * Must run after flow_defer_handler() and tap_defer_handler(), which close
++ * the flows and restore the guest addresses for tap_guest_forget()
++ */
++void conf_defer_handler(struct ctx *c)
++{
++	struct conf_client *cl = &conf_client;
++
++	if (c->fd_control < 0 || !cl->reset)
++		return;
++
++	cl->reset = false;
++	conf_out_u8(PESTO_STATUS_OK);
++
++	if (conf_flush(c) < 0 || cl->out_sent == cl->out_len) {
++		conf_close(c);
++		conf_accept(c);
++	}
++}
+diff --git a/conf.h b/conf.h
+index 5dc4aa2..ecdb312 100644
+--- a/conf.h
++++ b/conf.h
+@@ -11,6 +11,7 @@ void conf_fds(struct ctx *c, int argc, char **argv);
+ void conf(struct ctx *c, int argc, char **argv);
+ void conf_listen_handler(struct ctx *c, uint32_t events);
+ void conf_handler(struct ctx *c, uint32_t events);
++void conf_defer_handler(struct ctx *c);
+ void conf_resolv_watch(struct ctx *c);
+ void conf_resolv_handler(struct ctx *c, int fd);
+ 
+diff --git a/passt.c b/passt.c
+index f920ed9..c28b99e 100644
+--- a/passt.c
++++ b/passt.c
+@@ -118,6 +118,7 @@ static void post_handler(struct ctx *c, const struct timespec *now)
+ 
+ 	flow_defer_handler(c, now);
+ 	tap_defer_handler(c);
++	conf_defer_handler(c);
+ 	fwd_scan_ports_timer(c, now);
+ 
+ 	if (!c->no_ndp)
+diff --git a/pesto.1 b/pesto.1
+index 3650957..90a2ac4 100644
+--- a/pesto.1
++++ b/pesto.1
+@@ -35,6 +35,16 @@ Display a help message and exit.
+ .BR \-s ", " \-\-show
+ Show the forwarding configuration before and after changes are applied.
+ 
++.TP
++.BR \-R ", " \-\-reset
++Instead of changing forwarding rules, ask \fBpasst\fR or \fBpasta\fR to
++forget its guest: close every flow without sending anything to the guest,
++resetting the host side of TCP connections, and go back to the guest MAC and
++addresses it started with, rather than the ones it learnt from the guest's
++traffic. The server answers once every flow is closed. This can't be combined
++with other options changing rules, or with \fB-s\fR, and needs a server
++supporting protocol version 4 or later.
++
+ .TP
+ .BR \-A ", " \-\-add
+ Add the port forwarding specifiers following this option to the current
+diff --git a/pesto.c b/pesto.c
+index fe5a536..2877d62 100644
+--- a/pesto.c
++++ b/pesto.c
+@@ -94,6 +94,8 @@ static void usage(const char *name, FILE *f, int status)
+ 		"    SPEC is as described above\n"
+ 		"  -U, --udp-ns SPEC	UDP port forwarding to init namespace\n"
+ 		"    SPEC is as described above\n"
++		"  -R, --reset		Close every flow and forget the guest's\n"
++		"			addresses, without changing rules\n"
+ 		"  -s, --show		Show configuration before and after\n"
+ 		"  -d, --debug		Print debugging messages\n"
+ 		"  -h, --help		Display this help message and exit\n"
+@@ -309,15 +311,16 @@ int main(int argc, char **argv)
+ 		{"tcp-ns",	required_argument,	NULL,		'T' },
+ 		{"udp-ns",	required_argument,	NULL,		'U' },
+ 		{"show",	no_argument,		NULL,		's' },
++		{"reset",	no_argument,		NULL,		'R' },
+ 		{ 0 },
+ 	};
+ 	enum { MODE_CLEAR, MODE_ADD, MODE_DEL } mode = MODE_CLEAR;
+ 	bool inbound_cleared = false, outbound_cleared = false;
+ 	struct pif_configuration *inbound, *outbound;
+-	const char *optstring = "dhADC:t:u:T:U:s";
++	const char *optstring = "dhADC:t:u:T:U:sR";
+ 	struct sockaddr_un a = { AF_UNIX, "" };
+ 	struct configuration conf = { 0 };
+-	bool update = false, show = false;
++	bool update = false, show = false, reset = false;
+ 	uint8_t status = PESTO_STATUS_OK;
+ 	struct pesto_hello hello;
+ 	struct sock_fprog prog;
+@@ -363,6 +366,9 @@ int main(int argc, char **argv)
+ 		case 's':
+ 			show = true;
+ 			break;
++		case 'R':
++			reset = true;
++			break;
+ 		case 'h':
+ 			usage(argv[0], stdout, EXIT_SUCCESS);
+ 			break;
+@@ -381,6 +387,9 @@ int main(int argc, char **argv)
+ 	if (argc - optind != 1)
+ 		usage(argv[0], stderr, EXIT_FAILURE);
+ 
++	if (reset && (update || show))
++		die("--reset can't be combined with rule changes or --show");
++
+ 	debug("debug_flag=%d, path=\"%s\"", debug_flag, argv[optind]);
+ 
+ 	if ((s = socket(AF_UNIX, SOCK_STREAM, 0)) < 0)
+@@ -433,6 +442,18 @@ int main(int argc, char **argv)
+ 	while (read_pif_conf(s, &conf))
+ 		;
+ 
++	if (reset) {
++		if (s_version < PESTO_VERSION_REQUEST) {
++			die("Server protocol version %"PRIu32" can't reset",
++			    s_version);
++		}
++
++		if (write_u8(s, PESTO_REQ_RESET) < 0)
++			die_perror("Error writing to control socket");
++
++		goto status;
++	}
++
+ 	if (!update) {
+ 		printf("passt/pasta configuration (%s)\n", a.sun_path);
+ 		show_conf(&conf);
+@@ -512,8 +533,13 @@ int main(int argc, char **argv)
+ 		show_conf(&conf);
+ 	}
+ 
++	if (s_version >= PESTO_VERSION_REQUEST &&
++	    write_u8(s, PESTO_REQ_RULES) < 0)
++		die_perror("Error writing to control socket");
++
+ 	send_conf(s, &conf);
+ 
++status:
+ 	if (s_version >= PESTO_VERSION_STATUS) {
+ 		if (read_u8(s, &status) < 0)
+ 			die_perror("Couldn't read configuration status");
+@@ -522,6 +548,7 @@ int main(int argc, char **argv)
+ 		case PESTO_STATUS_OK:
+ 			break;
+ 		case PESTO_STATUS_ROLLBACK:
++			/* Not sent for a reset */
+ 			warn("Failed to apply new rules, old rules restored");
+ 			break;
+ 		case PESTO_STATUS_FAILED:
+diff --git a/pesto.h b/pesto.h
+index 794a9d8..35aa708 100644
+--- a/pesto.h
++++ b/pesto.h
+@@ -23,19 +23,40 @@
+  * new rules (see enum pesto_status)
+  */
+ #define PESTO_VERSION_STATUS	3
+-#define PESTO_PROTOCOL_VERSION	3
++
++/* Version 4 added a request code, sent by the client before anything else
++ * (see enum pesto_request)
++ */
++#define PESTO_VERSION_REQUEST	4
++
++#define PESTO_PROTOCOL_VERSION	4
+ 
+ /* Maximum size of a pif name, including \0 */
+ #define	PIF_NAME_SIZE	(128)
+ #define PIF_NONE	0
+ 
++/**
++ * enum pesto_request - Request from the client (protocol version 4+)
++ * @PESTO_REQ_RULES:	Replace forwarding rules, with the new tables following
++ * @PESTO_REQ_RESET:	Forget the guest: close every flow, and go back to the
++ *			guest MAC and addresses we started with
++ *
++ * Sent by the client as a single byte, once it has read the server's tables.
++ * The server answers either request with a status byte (enum pesto_status).
++ */
++enum pesto_request {
++	PESTO_REQ_RULES = 1,
++	PESTO_REQ_RESET = 2,
++};
++
+ /**
+  * enum pesto_status - Result of a configuration update (protocol version 3+)
+  * @PESTO_STATUS_OK:		New rules applied
+  * @PESTO_STATUS_ROLLBACK:	New rules failed, old rules restored
+  * @PESTO_STATUS_FAILED:	New rules failed, couldn't restore old ones
+  *
+- * Sent by the server as a single byte after trying to apply the new rules.
++ * Sent by the server as a single byte after trying to apply the new rules, or,
++ * for PESTO_REQ_RESET, once every flow is closed: that's always PESTO_STATUS_OK.
+  */
+ enum pesto_status {
+ 	PESTO_STATUS_OK = 0,
+-- 
+2.43.0
+

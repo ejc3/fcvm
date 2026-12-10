@@ -1,7 +1,7 @@
 //! Both pasta builds pin the same upstream commit, the same verified archive,
-//! and the same carried patch. `fcvm setup` (src/setup/pasta.rs) and
+//! and the same carried patches. `fcvm setup` (src/setup/pasta.rs) and
 //! scripts/build-passt.sh must agree on all three, or a host builds a pasta that
-//! differs from CI's. The patch is dropped once the pin moves past its upstream
+//! differs from CI's. A patch is dropped once the pin moves past its upstream
 //! merge.
 //!
 //! The last four tests run `fill_build_dir()` from scripts/build-passt.sh, the
@@ -30,10 +30,11 @@ const ARCHIVE_SHA256: &str = "156080a3260005ca99f428caa800c52e7e326d49ef55d9d878
 const PATCH_FILE: &str = "scripts/passt-flow-log-null-flow.patch";
 const PATCH_SHA256: &str = "b3301e2cbc804afa1a00bc362a9867fb900c0c9439cbe5869a35bb82b8fde31e";
 
-/// Every carried patch, in the order both builds apply them, pinned by content. The last
-/// two serve the pastas of a namespace pool (`fcvm netpool serve`): an option to run
-/// without the neighbour listener, and a reset and a status reply on the control socket
-/// (`src/network/pesto.rs` is the client).
+/// Every carried patch, in the order both builds apply them, pinned by content.
+/// The first is the NULL-flow fix above; the rest serve the pastas of a
+/// namespace pool (`fcvm netpool serve`): an option to run without the
+/// neighbour listener, and four that give the control socket a reset answered
+/// with a status (`src/network/pesto.rs` is the client).
 const PATCHES: &[(&str, &str)] = &[
     (PATCH_FILE, PATCH_SHA256),
     (
@@ -41,8 +42,20 @@ const PATCHES: &[(&str, &str)] = &[
         "cdeb7aac1a12cd0c665a8e0de7ea7984f1d83e1d66a7310049470129343f2490",
     ),
     (
-        "scripts/passt-control-reset-status.patch",
-        "8de4ab90ab3805e0cd2ba203bee8a63e0ca2023f263c4114431c56300aeb2397",
+        "scripts/passt-control-1-forget-guest.patch",
+        "f4ddcf3659fcefc9d28ca5a5bb99658551dedac55bf5efb6aa31d29b71183622",
+    ),
+    (
+        "scripts/passt-control-2-async-conf-socket.patch",
+        "66bd54ea5720b68473d209db2f8f71a0dd3712024c92b34163d4a443a4b2afb1",
+    ),
+    (
+        "scripts/passt-control-3-reset-request.patch",
+        "6c3b5c7c49af290f18f257393c9a60b4fe124240d501ec990171a54ce0e5f7fc",
+    ),
+    (
+        "scripts/passt-control-4-reset-test.patch",
+        "91399ce945e196f81d885f2adc700ba3a2fa58690b27eff80f1e9839890f184d",
     ),
 ];
 

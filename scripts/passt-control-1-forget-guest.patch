@@ -1,0 +1,406 @@
+From 9e18b87b5850a19c291cfdcd9dc78eb37e28c845 Mon Sep 17 00:00:00 2001
+From: EJ Campbell <ejc3@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 01:37:43 +0000
+Subject: [PATCH] tap, flow: Forget the guest when the client connection is
+ reset
+
+In passt mode and with vhost-user, a client connection that goes away
+often means that the guest went away too, and the next client might be
+a different guest. However, we keep all the flows of the previous guest,
+and the guest MAC and addresses we learnt from its traffic. The next
+guest then gets frames for connections it never opened, and inbound
+forwarded connections go to the old guest's MAC and address until the
+new guest sends something.
+
+Add tap_guest_forget(), which closes every flow (TCP, spliced TCP, UDP,
+ping) without sending anything to the tap, resetting sockets with a
+peer, and restores guest_mac, ip4.addr_seen, ip6.addr_seen and
+ip6.addr_ll_seen to the values we had once the tap backend was set up.
+
+Flows are closed by flow_defer_handler(), via flow_reset(), and not
+right away, because an event later in the same epoll cycle might still
+refer to one of them. Addresses are restored by the new
+tap_defer_handler(), right after flow_defer_handler(), so that frames
+processed later in the same cycle can't bring back those of the old
+guest either.
+
+Call it from tap_sock_reset(). pasta mode is unaffected: the tap device
+doesn't go away. Skip it once after a completed outgoing migration, so that the migrated
+sockets still linger when the source client disconnects, as they do now.
+With --migrate-no-linger those sockets are closed already, but their
+flows still hold the descriptors, so leave them alone in that case too.
+
+Signed-off-by: EJ Campbell <ejc3@users.noreply.github.com>
+---
+ flow.c       | 54 ++++++++++++++++++++++++++++++++++
+ flow.h       |  1 +
+ icmp.c       |  3 +-
+ icmp_flow.h  |  1 +
+ passt.c      |  1 +
+ passt.h      |  2 ++
+ tap.c        | 82 ++++++++++++++++++++++++++++++++++++++++++++++++++++
+ tap.h        |  2 ++
+ tcp.c        | 17 +++++++++++
+ tcp_conn.h   |  3 ++
+ tcp_splice.c |  2 +-
+ vhost_user.c |  1 +
+ 12 files changed, 166 insertions(+), 3 deletions(-)
+
+diff --git a/flow.c b/flow.c
+index 91cabfc..3578f94 100644
+--- a/flow.c
++++ b/flow.c
+@@ -145,6 +145,9 @@ static_assert(ARRAY_SIZE(flow_hashtab) >= 2 * FLOW_MAX,
+ /* Last time the flow timers ran */
+ static struct timespec flow_timer_run;
+ 
++/* Set by flow_reset(): the next flow_defer_handler() closes every flow */
++static bool flow_reset_pending;
++
+ /** flowside_from_af() - Initialise flowside from addresses
+  * @side:	flowside to initialise
+  * @af:		Address family (AF_INET or AF_INET6)
+@@ -894,6 +897,51 @@ flow_sidx_t flow_lookup_sa(const struct ctx *c, uint8_t proto, uint8_t pif,
+ 	return flowside_lookup(c, proto, pif, &side);
+ }
+ 
++/**
++ * flow_reset() - Close every flow, without telling the guest
++ *
++ * The flows are closed by the next flow_defer_handler(), at the end of this
++ * epoll cycle, not here: an event later in the same cycle may still refer to
++ * one of them.
++ */
++void flow_reset(void)
++{
++	flow_reset_pending = true;
++}
++
++/**
++ * flow_reset_one() - Close a flow for flow_reset(), sending nothing to the tap
++ * @c:		Execution context
++ * @flow:	Flow to close
++ * @now:	Current timestamp
++ *
++ * Return: true if the flow is closed and can be freed now, false if the usual
++ *	   deferred handler for its type will find it closed
++ */
++static bool flow_reset_one(const struct ctx *c, union flow *flow,
++			   const struct timespec *now)
++{
++	switch (flow->f.type) {
++	case FLOW_TCP:
++		tcp_flow_reset(c, &flow->tcp, now);
++		return false;
++	case FLOW_TCP_SPLICE:
++		tcp_splice_rst(&flow->tcp_splice);
++		return false;
++	case FLOW_PING4:
++	case FLOW_PING6:
++		icmp_ping_close(c, &flow->ping);
++		return true;
++	case FLOW_UDP:
++		udp_flow_close(c, &flow->udp);
++		/* Nothing left to flush: the sockets are gone */
++		flow->udp.flush0 = flow->udp.flush1 = false;
++		return false;
++	default:
++		return false;
++	}
++}
++
+ /**
+  * flow_defer_handler() - Handler for per-flow deferred and timed tasks
+  * @c:		Execution context
+@@ -920,6 +968,11 @@ void flow_defer_handler(const struct ctx *c, const struct timespec *now)
+ 	flow_foreach(flow) {
+ 		bool closed = false;
+ 
++		if (flow_reset_pending && flow_reset_one(c, flow, now)) {
++			to_free[FLOW_IDX(flow)] = true;
++			continue;
++		}
++
+ 		switch (flow->f.type) {
+ 		case FLOW_TYPE_NONE:
+ 			assert(false);
+@@ -949,6 +1002,7 @@ void flow_defer_handler(const struct ctx *c, const struct timespec *now)
+ 
+ 		to_free[FLOW_IDX(flow)] = closed;
+ 	}
++	flow_reset_pending = false;
+ 
+ 	/* Second step: actually free the flows */
+ 	flow_foreach_slot(flow) {
+diff --git a/flow.h b/flow.h
+index 26677c0..70746d0 100644
+--- a/flow.h
++++ b/flow.h
+@@ -270,6 +270,7 @@ void flow_epollid_set(struct flow_common *f, int epollid);
+ int flow_epoll_set(const struct flow_common *f, int command, uint32_t events,
+ 		   int fd, unsigned int sidei);
+ void flow_epollid_register(int epollid, int epollfd);
++void flow_reset(void);
+ void flow_defer_handler(const struct ctx *c, const struct timespec *now);
+ int flow_migrate_source_early(struct ctx *c, const struct migrate_stage *stage,
+ 			      int fd);
+diff --git a/icmp.c b/icmp.c
+index aeeb039..a9b8372 100644
+--- a/icmp.c
++++ b/icmp.c
+@@ -154,8 +154,7 @@ unexpected:
+  * @c:		Execution context
+  * @pingf:	ping flow entry to close
+  */
+-static void icmp_ping_close(const struct ctx *c,
+-			    const struct icmp_ping_flow *pingf)
++void icmp_ping_close(const struct ctx *c, const struct icmp_ping_flow *pingf)
+ {
+ 	epoll_del(flow_epollfd(&pingf->f), pingf->sock);
+ 	close(pingf->sock);
+diff --git a/icmp_flow.h b/icmp_flow.h
+index 3af98be..7172db7 100644
+--- a/icmp_flow.h
++++ b/icmp_flow.h
+@@ -25,6 +25,7 @@ struct icmp_ping_flow {
+ 	time_t ts;
+ };
+ 
++void icmp_ping_close(const struct ctx *c, const struct icmp_ping_flow *pingf);
+ bool icmp_ping_timer(const struct ctx *c, const struct icmp_ping_flow *pingf,
+ 		     const struct timespec *now);
+ 
+diff --git a/passt.c b/passt.c
+index ef804ff..f920ed9 100644
+--- a/passt.c
++++ b/passt.c
+@@ -117,6 +117,7 @@ static void post_handler(struct ctx *c, const struct timespec *now)
+ 		tcp_defer_handler(c, now);
+ 
+ 	flow_defer_handler(c, now);
++	tap_defer_handler(c);
+ 	fwd_scan_ports_timer(c, now);
+ 
+ 	if (!c->no_ndp)
+diff --git a/passt.h b/passt.h
+index 8fd4921..b2acf20 100644
+--- a/passt.h
++++ b/passt.h
+@@ -251,6 +251,7 @@ struct ip6_ctx {
+  * @migrate_target:	Are we the target, on the next migration request?
+  * @migrate_no_linger:	Close sockets as we migrate them
+  * @migrate_exit:	Exit (on source) once migration is complete
++ * @migrated:		Migrated (as source), until the client goes away
+  */
+ struct ctx {
+ 	enum passt_modes mode;
+@@ -348,6 +349,7 @@ struct ctx {
+ 	bool migrate_target;
+ 	bool migrate_no_linger;
+ 	bool migrate_exit;
++	bool migrated;
+ };
+ 
+ extern struct ctx passt_ctx;
+diff --git a/tap.c b/tap.c
+index 235b2f5..70979b6 100644
+--- a/tap.c
++++ b/tap.c
+@@ -1244,6 +1244,76 @@ void tap_add_packet(struct ctx *c, struct iov_tail *data,
+ 	}
+ }
+ 
++/**
++ * struct tap_guest - What we know about the guest before it sends anything
++ * @mac:	MAC address, see guest_mac in struct ctx
++ * @addr4:	IPv4 address, see addr_seen in struct ip4_ctx
++ * @addr6:	IPv6 address, see addr_seen in struct ip6_ctx
++ * @addr6_ll:	IPv6 link-local address, see addr_ll_seen in struct ip6_ctx
++ */
++struct tap_guest {
++	unsigned char mac[ETH_ALEN];
++	struct in_addr addr4;
++	struct in6_addr addr6;
++	struct in6_addr addr6_ll;
++};
++
++/* Guest addresses as configured at start, see tap_guest_forget() */
++static struct tap_guest tap_guest_start;
++
++/* Set by tap_guest_forget(), cleared by tap_defer_handler() */
++static bool tap_guest_forget_pending;
++
++/**
++ * tap_guest_save() - Record the guest addresses we start with
++ * @c:		Execution context
++ */
++static void tap_guest_save(const struct ctx *c)
++{
++	memcpy(tap_guest_start.mac, c->guest_mac, ETH_ALEN);
++	tap_guest_start.addr4 = c->ip4.addr_seen;
++	tap_guest_start.addr6 = c->ip6.addr_seen;
++	tap_guest_start.addr6_ll = c->ip6.addr_ll_seen;
++}
++
++/**
++ * tap_guest_forget() - Forget the guest, at the end of this epoll cycle
++ *
++ * Close every flow without sending anything to the tap, and go back to the
++ * guest MAC and addresses we started with, instead of the ones we learnt from
++ * the guest's traffic. Flows are closed by flow_defer_handler(), and addresses
++ * reset by tap_defer_handler() right after it, so that nothing later in the
++ * current epoll cycle can bring back flows or addresses of the old guest.
++ */
++void tap_guest_forget(void)
++{
++	flow_reset();
++	tap_guest_forget_pending = true;
++}
++
++/**
++ * tap_defer_handler() - Deferred tasks for the tap: finish forgetting the guest
++ * @c:		Execution context
++ *
++ * Must run after flow_defer_handler()
++ */
++void tap_defer_handler(struct ctx *c)
++{
++	if (!tap_guest_forget_pending)
++		return;
++
++	memcpy(c->guest_mac, tap_guest_start.mac, ETH_ALEN);
++	if (!c->splice_only)
++		proto_update_l2_buf(c->guest_mac);
++
++	c->ip4.addr_seen = tap_guest_start.addr4;
++	c->ip6.addr_seen = tap_guest_start.addr6;
++	c->ip6.addr_ll_seen = tap_guest_start.addr6_ll;
++
++	tap_guest_forget_pending = false;
++	info("Closed all flows, guest addresses back to initial ones");
++}
++
+ /**
+  * tap_sock_reset() - Handle closing or failure of connect AF_UNIX socket
+  * @c:		Execution context
+@@ -1261,6 +1331,16 @@ void tap_sock_reset(struct ctx *c)
+ 	c->fd_tap = -1;
+ 	if (c->mode == MODE_VU)
+ 		vu_cleanup(c->vdev);
++
++	/* The next client might be a different guest: don't hand it the flows
++	 * and addresses of this one. If this client was the source of a
++	 * completed migration, though, leave flows and addresses alone this
++	 * time: the migrated sockets linger on purpose, or, with
++	 * --migrate-no-linger, are closed already
++	 */
++	if (!c->migrated)
++		tap_guest_forget();
++	c->migrated = false;
+ }
+ 
+ /**
+@@ -1648,6 +1728,7 @@ void tap_backend_init(struct ctx *c)
+ 	if (c->fd_tap != -1) { /* Passed as --fd */
+ 		assert(c->one_off);
+ 		tap_start_connection(c);
++		tap_guest_save(c);
+ 		return;
+ 	}
+ 
+@@ -1669,5 +1750,6 @@ void tap_backend_init(struct ctx *c)
+ 		break;
+ 	}
+ 
++	tap_guest_save(c);
+ 	tap_backend_show_hints(c);
+ }
+diff --git a/tap.h b/tap.h
+index b335933..eaf0f42 100644
+--- a/tap.h
++++ b/tap.h
+@@ -118,6 +118,8 @@ void tap_handler_pasta(struct ctx *c, uint32_t events,
+ void tap_handler_passt(struct ctx *c, uint32_t events,
+ 		       const struct timespec *now);
+ int tap_sock_unix_open(char *sock_path);
++void tap_guest_forget(void);
++void tap_defer_handler(struct ctx *c);
+ void tap_sock_reset(struct ctx *c);
+ void tap_backend_init(struct ctx *c);
+ void tap_flush_pools(void);
+diff --git a/tcp.c b/tcp.c
+index 5dca2b1..7ed0699 100644
+--- a/tcp.c
++++ b/tcp.c
+@@ -1447,6 +1447,23 @@ static void tcp_sock_rst(const struct ctx *c, struct tcp_tap_conn *conn,
+ 	conn_event(c, conn, CLOSED, now);
+ }
+ 
++/**
++ * tcp_flow_reset() - Reset a connection on its socket side only
++ * @c:		Execution context
++ * @conn:	Connection pointer
++ * @now:	Current timestamp
++ *
++ * Nothing is sent to the tap: this is for a guest that's gone.
++ */
++void tcp_flow_reset(const struct ctx *c, struct tcp_tap_conn *conn,
++		    const struct timespec *now)
++{
++	if (conn->events == CLOSED)
++		return;
++
++	tcp_sock_rst(c, conn, now);
++}
++
+ /**
+  * tcp_rst_do() - Reset a tap connection: send RST segment on both sides, close
+  * @c:		Execution context
+diff --git a/tcp_conn.h b/tcp_conn.h
+index 8999453..3b94f2b 100644
+--- a/tcp_conn.h
++++ b/tcp_conn.h
+@@ -248,6 +248,8 @@ extern int init_sock_pool6	[TCP_SOCK_POOL_SIZE];
+ void tcp_linger0_(const struct flow_common *f, int s);
+ #define tcp_linger0(flow_, s_)	tcp_linger0_(&(flow_)->f, (s_))
+ 
++void tcp_flow_reset(const struct ctx *c, struct tcp_tap_conn *conn,
++		    const struct timespec *now);
+ bool tcp_flow_defer(const struct tcp_tap_conn *conn);
+ 
+ int tcp_flow_repair_on(struct ctx *c, const struct tcp_tap_conn *conn);
+@@ -264,6 +266,7 @@ int tcp_flow_migrate_target_ext(struct ctx *c, struct tcp_tap_conn *conn,
+ 
+ bool tcp_flow_is_established(const struct tcp_tap_conn *conn);
+ 
++void tcp_splice_rst(struct tcp_splice_conn *conn);
+ bool tcp_splice_flow_defer(struct tcp_splice_conn *conn);
+ void tcp_splice_timer(struct tcp_splice_conn *conn);
+ int tcp_conn_pool_sock(int pool[]);
+diff --git a/tcp_splice.c b/tcp_splice.c
+index f7a3913..c98f902 100644
+--- a/tcp_splice.c
++++ b/tcp_splice.c
+@@ -242,7 +242,7 @@ static void conn_event_do(struct tcp_splice_conn *conn, unsigned long event,
+  * tcp_splice_rst() - Close spliced connection forcing RST on each side
+  * @conn:	Connection pointer
+  */
+-static void tcp_splice_rst(struct tcp_splice_conn *conn)
++void tcp_splice_rst(struct tcp_splice_conn *conn)
+ {
+ 	unsigned sidei;
+ 
+diff --git a/vhost_user.c b/vhost_user.c
+index 627bbee..6f9f90b 100644
+--- a/vhost_user.c
++++ b/vhost_user.c
+@@ -1239,5 +1239,6 @@ void vu_control_handler(struct vu_dev *vdev, int fd, uint32_t events)
+ 
+ 		info("Migration complete");
+ 		vdev->context->one_off = false;
++		vdev->context->migrated = true;
+ 	}
+ }
+-- 
+2.43.0
+
