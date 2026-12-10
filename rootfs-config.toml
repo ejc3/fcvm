@@ -224,74 +224,60 @@ commit = "5353bd4e43f9c0cec197d44980a460d8ae70ca07"
 repo = "ejc3/fcvm"
 
 [[vmm_artifacts.files]]
-name = "cloud-hypervisor-0d3432785091.bin"
-commit = "65e8301c5c79577b5de49cac640194e954e718ff"
-arch = "x86_64"
-libc = "libc-2.36"
-sha256 = "45749bacb1529308d289a6e28da645ced24532a2da7a800f31f2aba95a8cb34b"
-
-[[vmm_artifacts.files]]
-name = "cloud-hypervisor-76b9972d1812.bin"
-commit = "65e8301c5c79577b5de49cac640194e954e718ff"
-arch = "x86_64"
-libc = "libc-2.39"
-sha256 = "ef1133bc274443db215ac9adad19ad46b26b7b583d571136987ddd6410ae510e"
-
-[[vmm_artifacts.files]]
-name = "cloud-hypervisor-8667f6d9f138.bin"
-commit = "65e8301c5c79577b5de49cac640194e954e718ff"
+name = "cloud-hypervisor-9548c27403f3.bin"
+commit = "5353bd4e43f9c0cec197d44980a460d8ae70ca07"
 arch = "aarch64"
 libc = "libc-2.36"
-sha256 = "c7b286d7a04bc002739014c5a2dc36a4860522865b46a0ca74a1926e367718ef"
+sha256 = "8d9e4052e5453f08df953ecc7f84f3c18feb7a62b16b2a79e194d38492d73e1b"
 
 [[vmm_artifacts.files]]
-name = "cloud-hypervisor-f48503b41b12.bin"
-commit = "65e8301c5c79577b5de49cac640194e954e718ff"
+name = "cloud-hypervisor-c7e3cd2dba07.bin"
+commit = "5353bd4e43f9c0cec197d44980a460d8ae70ca07"
 arch = "aarch64"
 libc = "libc-2.39"
-sha256 = "685b997ee9a530661503851ab1cbc184b112e7f4c4a25f3036c7e6e5eaa75da7"
+sha256 = "b800498d89cc7cec189b05768e669f8d8b64de052cf4d0c3e498cb7f730b3474"
 
 [[vmm_artifacts.files]]
-name = "firecracker-default-399057fe8580.bin"
-commit = "091b3d9c811b1dab9cabafdea0119e9388c3c474"
-arch = "x86_64"
-libc = "libc-2.36"
-sha256 = "97d13db686eca05038e339e02facd6f61e59b71d583d879d12c6a1c57248d77a"
-
-[[vmm_artifacts.files]]
-name = "firecracker-default-7db7fe6c4ea6.bin"
-commit = "091b3d9c811b1dab9cabafdea0119e9388c3c474"
+name = "cloud-hypervisor-ce7ee94013de.bin"
+commit = "5353bd4e43f9c0cec197d44980a460d8ae70ca07"
 arch = "x86_64"
 libc = "libc-2.39"
-sha256 = "fedc9b00fe502dd2d315826f82af437f221b9e0729aafadb80960a8af34a7fa8"
+sha256 = "1c38b9c595c386a6e29e6cd7c4fc20a74a17d5db85f1e1b24dabb7a2bb48df5e"
 
 [[vmm_artifacts.files]]
-name = "firecracker-default-ca996c559ce0.bin"
-commit = "091b3d9c811b1dab9cabafdea0119e9388c3c474"
+name = "cloud-hypervisor-f1e99a04278b.bin"
+commit = "5353bd4e43f9c0cec197d44980a460d8ae70ca07"
+arch = "x86_64"
+libc = "libc-2.36"
+sha256 = "1fdc0217e7b124b9dbb0e6070b2268af3efa0961c043018aabde2177aac52f51"
+
+[[vmm_artifacts.files]]
+name = "firecracker-default-67f2378468c1.bin"
+commit = "b13ec9cfe23bec73c84c1b9848e714d3611e92a0"
+arch = "x86_64"
+libc = "libc-2.39"
+sha256 = "39ae03e34e2b1df4d85be508cbb5cd548b7d67fbb1f947cdee06f34f27525a1e"
+
+[[vmm_artifacts.files]]
+name = "firecracker-default-b9169bce5823.bin"
+commit = "b13ec9cfe23bec73c84c1b9848e714d3611e92a0"
 arch = "aarch64"
 libc = "libc-2.39"
-sha256 = "9fa27912ba0fa6a2a00a3c6f32fd9d5dd62ccae2ff9cfb141f9b952135033ac7"
+sha256 = "25fcbc4f778594f26b4e5875a318b953ae5a1f434dca8e9a75b15c14ae03b4e0"
 
 [[vmm_artifacts.files]]
-name = "firecracker-default-d8f15e717612.bin"
-commit = "091b3d9c811b1dab9cabafdea0119e9388c3c474"
+name = "firecracker-default-d8cd5c3dde18.bin"
+commit = "b13ec9cfe23bec73c84c1b9848e714d3611e92a0"
+arch = "x86_64"
+libc = "libc-2.36"
+sha256 = "a102123bc64b836f7717f9b8f6e01bb968c6c851d7bf9c9cbfd8cf5f9a8f710f"
+
+[[vmm_artifacts.files]]
+name = "firecracker-default-de922ab5fa78.bin"
+commit = "b13ec9cfe23bec73c84c1b9848e714d3611e92a0"
 arch = "aarch64"
 libc = "libc-2.36"
-sha256 = "81bdf96eb78810baf21b3857641807689574b274aebae74a0a79e999568cf271"
-
-[[vmm_artifacts.files]]
-name = "firecracker-nested-32142642e8b2.bin"
-commit = "af888e7aec38fe4727fd75878aaed017a3113028"
-arch = "x86_64"
-libc = "libc-2.36"
-sha256 = "814abae267fddad546677ec23731bb71dc73bf0a079a234c178411bc94d05d89"
-
-[[vmm_artifacts.files]]
-name = "firecracker-nested-a419eeec6fe9.bin"
-commit = "af888e7aec38fe4727fd75878aaed017a3113028"
-arch = "x86_64"
-libc = "libc-2.39"
-sha256 = "fa0383038131ab113bc029720cf0580624fed5663fbd3800443d4140d0a549eb"
+sha256 = "4f7770ac1aef7886aa8adf1dc16be08e9d7ef5e8b9140965d7677730625dfac9"
 
 # Rootfs Modification Plan
 #
