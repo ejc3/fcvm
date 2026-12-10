@@ -3793,8 +3793,14 @@ fcvm snapshot run --pid <serve_pid> --name clone1
     minor fault is resolved with `UFFDIO_CONTINUE`, which maps the shared page
     read-only. Clean pages have one physical copy across all clones; a page a clone
     writes becomes private to it.
-  - Copy mode answers demand faults on fault workers (`FCVM_UFFD_FAULT_WORKERS`, default
-    16 per clone, 0 for none; #1050). The handler reads events up to 64 at a time with one
+  - Copy mode answers demand faults on fault workers (`FCVM_UFFD_FAULT_WORKERS`, 0 for
+    none; #1050): one pool per memory server, started when its first copy-mode clone
+    connects and shared by every clone, the host's core count (at least 16, at most 256) by
+    default. Each clone queues on a lane of its own (its userfaultfd, its gate, where its
+    returns go), and a clone that ends stops its lane, waits for the fills a worker is in, and
+    leaves its queued faults to be skipped unread. Sixteen threads started and joined for
+    every clone cost the serve its `mmap_lock` and the host's `tasklist_lock` with hundreds
+    of clones restoring at once. The handler reads events up to 64 at a time with one
     `read()` and decides each fault's answer; a free worker reads the source page, which is
     where a page that is not in the host page cache waits on the disk, and fills it. A read
     held up by the disk holds up one worker instead of every fault behind it, and the

@@ -814,6 +814,8 @@ enum PageSource {
         fault_around: usize,
         /// The threads every clone's working-set replay copies on ([`ReplayThreads`]).
         replay: ReplayPoolSlot,
+        /// The threads that answer every clone's demand faults ([`FaultPoolSlot`]).
+        faults: FaultPoolSlot,
         holes: FileHoles,
         nv2: bool,
     },
@@ -1461,6 +1463,7 @@ impl UffdServer {
                         mmap: Arc::new(mmap),
                         fault_around: fault_around.bytes(),
                         replay: ReplayPoolSlot::new(replay_threads.count()),
+                        faults: FaultPoolSlot::default(),
                         holes,
                         nv2,
                     },
@@ -2741,27 +2744,35 @@ impl RemovedPages {
     }
 }
 
-/// Fault workers per copy-mode clone, unless [`FAULT_WORKERS_ENV`] says otherwise.
+/// The fewest fault workers a server starts by default: what one clone had to itself when
+/// each clone started its own.
 const DEFAULT_FAULT_WORKERS: usize = 16;
 
-/// The most fault workers one clone gets, whatever [`FAULT_WORKERS_ENV`] asks for. Each is a
-/// thread per clone, and `fcvm-fault-63` is the longest name that fits /proc's comm.
-const MAX_FAULT_WORKERS: usize = 64;
+/// The most fault workers one server starts, whatever [`FAULT_WORKERS_ENV`] asks for.
+/// `fcvm-fault-255` fits /proc's comm.
+const MAX_FAULT_WORKERS: usize = 256;
 
-/// Overrides [`DEFAULT_FAULT_WORKERS`]: a whole number of threads, 0 to answer every fault on
-/// the handler as before.
+/// Overrides the fault workers a memory server starts, shared by all its copy-mode clones
+/// ([`FaultPoolSlot`]): a whole number of threads, 0 to answer every fault on the handler.
+/// The default is the host's core count, at least [`DEFAULT_FAULT_WORKERS`].
 pub const FAULT_WORKERS_ENV: &str = "FCVM_UFFD_FAULT_WORKERS";
+
+fn default_fault_workers() -> usize {
+    std::thread::available_parallelism()
+        .map_or(DEFAULT_FAULT_WORKERS, |n| n.get())
+        .clamp(DEFAULT_FAULT_WORKERS, MAX_FAULT_WORKERS)
+}
 
 fn fault_worker_count(raw: Option<&str>) -> usize {
     let count = match raw.map(str::trim) {
-        None => DEFAULT_FAULT_WORKERS,
+        None => default_fault_workers(),
         Some(raw) => raw.parse().unwrap_or_else(|_| {
             warn!(
                 target: "uffd",
                 value = raw,
-                "{FAULT_WORKERS_ENV} is not a whole number; using {DEFAULT_FAULT_WORKERS}"
+                "{FAULT_WORKERS_ENV} is not a whole number; using the default"
             );
-            DEFAULT_FAULT_WORKERS
+            default_fault_workers()
         }),
     };
     if count > MAX_FAULT_WORKERS {
@@ -2815,7 +2826,8 @@ enum WorkerReturn {
     Failed(String),
 }
 
-/// The threads that answer a copy-mode clone's demand faults (#1050).
+/// The threads that answer a memory server's copy-mode demand faults (#1050), one pool per
+/// server, shared by its clones.
 ///
 /// The handler reads the events, decides each fault's answer (the snapshot's bytes, or zeros
 /// for a hole) and queues it; any free worker takes it, reads its source page, which is where
@@ -2826,49 +2838,56 @@ enum WorkerReturn {
 ///
 /// What stays on the handler: reading events, REMOVEs and every fault on a page the balloon
 /// gave back, parked faults, fault-around, minor mode, and every fault while working-set
-/// replay runs (#1694). A worker holds the [`ReplayGate`]
-/// from its generation check through one fill, as a replay worker does, so a REMOVE the
-/// handler reads after deciding a fault's answer makes the job stale and it comes back.
-/// The source read happens before the gate is taken, so the handler never waits on the disk
-/// to read an event.
-struct FaultWorkers {
-    jobs: Option<std::sync::mpsc::Sender<FaultJob>>,
-    back: tokio::sync::mpsc::UnboundedReceiver<WorkerReturn>,
-    handles: Vec<std::thread::JoinHandle<()>>,
-    /// Faults handed to the workers.
-    handed: u64,
-    /// Faults the workers answered, and of those how many were holes they filled with zeros.
-    answered: Arc<std::sync::atomic::AtomicU64>,
-    holes: Arc<std::sync::atomic::AtomicU64>,
-    stale: u64,
-    /// Set when the workers are dropped or one finds the clone gone. A worker reads it
-    /// before each job's source read, so jobs still queued then are not read.
-    stop: Arc<std::sync::atomic::AtomicBool>,
+/// replay runs (#1694). A worker holds the clone's [`ReplayGate`] from its generation check
+/// through one fill, as a replay worker does, so a REMOVE the handler reads after deciding a
+/// fault's answer makes the job stale and it comes back. The source read happens before the
+/// gate is taken, so the handler never waits on the disk to read an event.
+///
+/// The pool is started when the server's first copy-mode clone connects ([`FaultPoolSlot`])
+/// and each clone queues on a [`FaultLane`] of its own: its userfaultfd, its gate, where its
+/// returns go. Sixteen threads started and joined for every clone cost the serve its
+/// `mmap_lock` and the host's `tasklist_lock` with hundreds of clones starting at once.
+/// Faults are taken in the order they were queued, whichever clone queued them.
+pub(crate) struct FaultPoolSlot {
+    pool: std::sync::Mutex<Option<Arc<FaultPool>>>,
 }
 
-impl FaultWorkers {
-    /// Start the workers for a copy-mode clone, or `None` when there are none to start
-    /// (minor mode, fault-around on, [`FAULT_WORKERS_ENV`] at 0, or a failed spawn, which is
-    /// logged and leaves every fault on the handler).
-    fn start(
-        uffd: &Uffd,
-        source: &Arc<PageSource>,
-        ctx: &VmContext<'_>,
-        trace_origin: Option<std::time::Instant>,
-    ) -> Option<Self> {
-        if !matches!(**source, PageSource::Copy { .. }) || ctx.fault_around().is_some() {
-            return None;
+impl Default for FaultPoolSlot {
+    fn default() -> Self {
+        Self {
+            pool: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+impl FaultPoolSlot {
+    /// The pool, started on the first call with [`fault_worker_count`] threads. `None` when
+    /// that is 0, or when the pool could not start: logged, and the clone's handler answers
+    /// every fault; the next clone tries again.
+    fn pool(&self, snapshot: &Arc<memmap2::Mmap>, vm_id: &str) -> Option<Arc<FaultPool>> {
+        let mut slot = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pool) = slot.as_ref() {
+            return Some(Arc::clone(pool));
         }
         let count = fault_worker_count(std::env::var(FAULT_WORKERS_ENV).ok().as_deref());
         if count == 0 {
             return None;
         }
-        match Self::spawn(count, uffd, source, ctx, trace_origin) {
-            Ok(workers) => Some(workers),
+        match FaultPool::start(count, Arc::clone(snapshot)) {
+            Ok(pool) => {
+                info!(
+                    target: "uffd",
+                    vm_id = %vm_id,
+                    fault_workers = count,
+                    "started this server's fault workers"
+                );
+                *slot = Some(Arc::clone(&pool));
+                Some(pool)
+            }
             Err(error) => {
                 warn!(
                     target: "uffd",
-                    vm_id = %ctx.vm_id,
+                    vm_id = %vm_id,
                     error = %format!("{error:#}"),
                     "fault workers could not start; the handler answers every fault"
                 );
@@ -2876,72 +2895,205 @@ impl FaultWorkers {
             }
         }
     }
+}
 
-    fn spawn(
-        count: usize,
+/// One clone's share of the [`FaultPool`].
+struct FaultLane {
+    /// A duplicate of the clone's userfaultfd. It closes when the last holder drops the
+    /// lane: the clone's [`FaultWorkers`], a job still queued, or a worker filling one.
+    uffd: Uffd,
+    gate: Arc<ReplayGate>,
+    vm_id: String,
+    page_size: usize,
+    trace_origin: Option<std::time::Instant>,
+    back: tokio::sync::mpsc::UnboundedSender<WorkerReturn>,
+    /// Faults the workers answered, and of those how many were holes they filled with zeros.
+    answered: std::sync::atomic::AtomicU64,
+    holes: std::sync::atomic::AtomicU64,
+    /// Set when the clone's [`FaultWorkers`] is dropped or a worker finds the clone gone. A
+    /// worker reads it before each job's source read, so the clone's jobs still queued then
+    /// are not read.
+    stop: std::sync::atomic::AtomicBool,
+    /// Jobs of this lane a worker has taken and not finished, so dropping the clone's
+    /// [`FaultWorkers`] can wait for them and read exact counters.
+    busy: std::sync::atomic::AtomicUsize,
+}
+
+struct FaultQueue {
+    jobs: std::collections::VecDeque<(Arc<FaultLane>, FaultJob)>,
+    shutdown: bool,
+}
+
+struct FaultShared {
+    queue: std::sync::Mutex<FaultQueue>,
+    wake: std::sync::Condvar,
+    /// Shared with the server, so a worker never reads an unmapped snapshot.
+    snapshot: Arc<memmap2::Mmap>,
+}
+
+impl FaultShared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, FaultQueue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The next job, its lane marked busy under the queue's lock. `None` once the pool shuts
+    /// down.
+    fn next_job(&self) -> Option<(Arc<FaultLane>, FaultJob)> {
+        let mut queue = self.lock();
+        loop {
+            if queue.shutdown {
+                return None;
+            }
+            if let Some((lane, job)) = queue.jobs.pop_front() {
+                lane.busy.fetch_add(1, Ordering::AcqRel);
+                return Some((lane, job));
+            }
+            queue = self.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+pub(crate) struct FaultPool {
+    shared: Arc<FaultShared>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl FaultPool {
+    fn start(threads: usize, snapshot: Arc<memmap2::Mmap>) -> Result<Arc<Self>> {
+        let shared = Arc::new(FaultShared {
+            queue: std::sync::Mutex::new(FaultQueue {
+                jobs: std::collections::VecDeque::new(),
+                shutdown: false,
+            }),
+            wake: std::sync::Condvar::new(),
+            snapshot,
+        });
+        let mut pool = Self {
+            shared,
+            handles: Vec::with_capacity(threads),
+        };
+        for index in 0..threads {
+            let shared = Arc::clone(&pool.shared);
+            let handle = std::thread::Builder::new()
+                .name(format!("fcvm-fault-{index}"))
+                .spawn(move || fault_pool_worker(&shared))
+                .context("spawning a fault worker thread")?;
+            // A failed spawn drops the pool, which stops and joins the threads started.
+            pool.handles.push(handle);
+        }
+        Ok(Arc::new(pool))
+    }
+
+    #[cfg(test)]
+    fn thread_ids(&self) -> Vec<std::thread::ThreadId> {
+        self.handles.iter().map(|h| h.thread().id()).collect()
+    }
+}
+
+impl Drop for FaultPool {
+    fn drop(&mut self) {
+        self.shared.lock().shutdown = true;
+        self.shared.wake.notify_all();
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// One clone's fault workers: its lane on the server's [`FaultPool`].
+struct FaultWorkers {
+    pool: Arc<FaultPool>,
+    lane: Arc<FaultLane>,
+    back: tokio::sync::mpsc::UnboundedReceiver<WorkerReturn>,
+    /// Faults handed to the workers.
+    handed: u64,
+    stale: u64,
+}
+
+impl FaultWorkers {
+    /// A lane on the server's fault pool for a copy-mode clone, or `None` when there are no
+    /// workers (minor mode, fault-around on, [`FAULT_WORKERS_ENV`] at 0, or a pool or lane
+    /// that could not start, which is logged and leaves every fault on the handler).
+    fn start(
         uffd: &Uffd,
         source: &Arc<PageSource>,
         ctx: &VmContext<'_>,
         trace_origin: Option<std::time::Instant>,
+    ) -> Option<Self> {
+        let PageSource::Copy { mmap, faults, .. } = &**source else {
+            return None;
+        };
+        if ctx.fault_around().is_some() {
+            return None;
+        }
+        let pool = faults.pool(mmap, ctx.vm_id)?;
+        match Self::lane(pool, uffd, ctx, trace_origin) {
+            Ok(workers) => Some(workers),
+            Err(error) => {
+                warn!(
+                    target: "uffd",
+                    vm_id = %ctx.vm_id,
+                    error = %format!("{error:#}"),
+                    "could not open a lane on the fault workers; the handler answers every fault"
+                );
+                None
+            }
+        }
+    }
+
+    fn lane(
+        pool: Arc<FaultPool>,
+        uffd: &Uffd,
+        ctx: &VmContext<'_>,
+        trace_origin: Option<std::time::Instant>,
     ) -> Result<Self> {
         use std::os::fd::AsFd;
-        let (jobs, queue) = std::sync::mpsc::channel::<FaultJob>();
-        let queue = Arc::new(std::sync::Mutex::new(queue));
+        // F_DUPFD_CLOEXEC: a child the server spawns meanwhile must not inherit it.
+        let fd = uffd
+            .as_fd()
+            .try_clone_to_owned()
+            .context("duplicating the clone's userfaultfd for the fault workers")?;
+        // SAFETY: `fd` is a userfaultfd this lane now owns.
+        let uffd = unsafe { Uffd::from_raw_fd(fd.into_raw_fd()) };
         let (back_tx, back) = tokio::sync::mpsc::unbounded_channel();
-        let answered = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let holes = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut workers = Self {
-            jobs: Some(jobs),
-            back,
-            handles: Vec::with_capacity(count),
-            handed: 0,
-            answered: Arc::clone(&answered),
-            holes: Arc::clone(&holes),
-            stale: 0,
-            stop: Arc::clone(&stop),
-        };
-        for index in 0..count {
-            // F_DUPFD_CLOEXEC: a child the server spawns meanwhile must not inherit it.
-            let fd = uffd
-                .as_fd()
-                .try_clone_to_owned()
-                .context("duplicating the clone's userfaultfd for a fault worker")?;
-            let worker = FaultWorker {
-                fd,
-                source: Arc::clone(source),
+        Ok(Self {
+            pool,
+            lane: Arc::new(FaultLane {
+                uffd,
                 gate: Arc::clone(ctx.gate),
                 vm_id: ctx.vm_id.to_string(),
                 page_size: ctx.page_size,
                 trace_origin,
-                queue: Arc::clone(&queue),
-                back: back_tx.clone(),
-                answered: Arc::clone(&answered),
-                holes: Arc::clone(&holes),
-                stop: Arc::clone(&stop),
-            };
-            let handle = std::thread::Builder::new()
-                .name(format!("fcvm-fault-{index}"))
-                .spawn(move || worker.run())
-                .context("spawning a fault worker thread")?;
-            workers.handles.push(handle);
-        }
-        Ok(workers)
+                back: back_tx,
+                answered: std::sync::atomic::AtomicU64::new(0),
+                holes: std::sync::atomic::AtomicU64::new(0),
+                stop: std::sync::atomic::AtomicBool::new(false),
+                busy: std::sync::atomic::AtomicUsize::new(0),
+            }),
+            back,
+            handed: 0,
+            stale: 0,
+        })
     }
 
-    /// Queue `job` for the next free worker. `false` when every worker has exited, which
-    /// leaves the fault to the handler.
+    /// Queue `job` for the next free worker. `false` when the clone's lane is stopped (a
+    /// worker found the clone gone), which leaves the fault to the handler.
     fn submit(&mut self, job: FaultJob) -> bool {
-        let sent = self
+        if self.lane.stop.load(Ordering::Acquire) {
+            return false;
+        }
+        self.pool
+            .shared
+            .lock()
             .jobs
-            .as_ref()
-            .is_some_and(|jobs| jobs.send(job).is_ok());
-        self.handed += u64::from(sent);
-        sent
+            .push_back((Arc::clone(&self.lane), job));
+        self.pool.shared.wake.notify_one();
+        self.handed += 1;
+        true
     }
 }
 
-/// What a clone's fault workers did, read after they were joined.
+/// What a clone's fault workers did, read once none of its jobs was in a worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RetiredWorkers {
     count: usize,
@@ -2952,126 +3104,112 @@ struct RetiredWorkers {
 }
 
 impl FaultWorkers {
-    /// Stop and join the workers (`Drop`), then read their counters.
+    /// Stop the clone's lane and wait for the jobs a worker holds (`Drop`), then read its
+    /// counters.
     fn retire(self) -> RetiredWorkers {
-        let (count, handed, stale) = (self.handles.len(), self.handed, self.stale);
-        let (answered, holes) = (Arc::clone(&self.answered), Arc::clone(&self.holes));
+        let (count, handed, stale) = (self.pool.handles.len(), self.handed, self.stale);
+        let lane = Arc::clone(&self.lane);
         drop(self);
         RetiredWorkers {
             count,
             handed,
-            answered: answered.load(Ordering::Relaxed),
-            holes: holes.load(Ordering::Relaxed),
+            answered: lane.answered.load(Ordering::Relaxed),
+            holes: lane.holes.load(Ordering::Relaxed),
             stale,
         }
     }
 }
 
 impl Drop for FaultWorkers {
-    /// Stop the workers, close the queue and join them. A worker finishes the fault it
-    /// holds, if any: one source read and one fill, which with the clone gone fails at once.
-    /// The jobs still queued are dropped unread.
+    /// Stop the clone's lane and wait until no worker holds one of its jobs. A worker finishes
+    /// the fault it holds, if any: one source read and one fill, which with the clone gone
+    /// fails at once. The lane's jobs still queued are skipped unread when they come up. The
+    /// wait is what lets [`Self::retire`] count every fill: a worker can fill a page, wake the
+    /// guest and only then count it, and the clone can exit in between.
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        self.jobs.take();
-        for handle in self.handles.drain(..) {
-            let _ = handle.join();
+        self.lane.stop.store(true, Ordering::Release);
+        // A worker marks a job's lane busy under the queue's lock when it takes the job, so
+        // once the lock has been taken here every job taken before the stop is counted.
+        drop(self.pool.shared.lock());
+        while self.lane.busy.load(Ordering::Acquire) > 0 {
+            std::thread::yield_now();
         }
     }
 }
 
-/// One fault worker thread's share of [`FaultWorkers`].
-struct FaultWorker {
-    fd: OwnedFd,
-    /// Keeps the snapshot mapping alive while the worker reads it.
-    source: Arc<PageSource>,
-    gate: Arc<ReplayGate>,
-    vm_id: String,
-    page_size: usize,
-    trace_origin: Option<std::time::Instant>,
-    queue: Arc<std::sync::Mutex<std::sync::mpsc::Receiver<FaultJob>>>,
-    back: tokio::sync::mpsc::UnboundedSender<WorkerReturn>,
-    answered: Arc<std::sync::atomic::AtomicU64>,
-    holes: Arc<std::sync::atomic::AtomicU64>,
-    stop: Arc<std::sync::atomic::AtomicBool>,
-}
+/// Test only: a fault at this file offset panics in the worker that answers it.
+#[cfg(test)]
+const PANICKING_FAULT: usize = usize::MAX - 0xfff;
 
-impl FaultWorker {
-    fn run(self) {
-        use std::os::fd::IntoRawFd;
-        let Self {
-            fd,
-            source,
-            gate,
-            vm_id,
-            page_size,
-            trace_origin,
-            queue,
-            back,
-            answered,
-            holes,
-            stop,
-        } = self;
-        // SAFETY: `fd` is a userfaultfd this thread now owns.
-        let uffd = unsafe { Uffd::from_raw_fd(fd.into_raw_fd()) };
-        let PageSource::Copy { mmap, .. } = &*source else {
-            return;
-        };
-        loop {
-            // One worker waits for a job and the rest wait for the lock, which is released
-            // before the fault is answered.
-            let job = queue.lock().unwrap_or_else(|e| e.into_inner()).recv();
-            let Ok(job) = job else { return };
-            if stop.load(Ordering::Acquire) {
-                return;
-            }
-            if job.answer == WorkerAnswer::Snapshot {
-                read_source_range(mmap, job.offset, page_size);
-            }
-            let filled = {
-                let _copying = gate.copying();
-                if gate.generation() != job.generation {
-                    None
-                } else {
-                    Some(fill_on_worker(&uffd, &vm_id, mmap, &job, page_size))
-                }
-            };
-            let reply = match filled {
-                None => Some(WorkerReturn::Stale(job)),
-                Some(Ok((
-                    outcome @ (FaultOutcome::Resolved | FaultOutcome::AlreadyPresent),
-                    refused,
-                ))) => {
-                    answered.fetch_add(1, Ordering::Relaxed);
-                    // Counted as the handler counts its own: only a fill that installed the
-                    // page. One another populator got to first installed nothing.
-                    if matches!(job.answer, WorkerAnswer::Hole(_))
-                        && matches!(outcome, FaultOutcome::Resolved)
-                    {
-                        holes.fetch_add(1, Ordering::Relaxed);
-                    }
-                    if refused {
-                        let _ = back.send(WorkerReturn::ZeroPageRefused);
-                    }
-                    trace_origin.map(|origin| WorkerReturn::Traced {
-                        offset: job.offset,
-                        t0: job.trace_t0,
-                        t1: origin.elapsed().as_nanos() as u64,
-                    })
-                }
-                Some(Ok((FaultOutcome::Retry, _))) => Some(WorkerReturn::Retry(job)),
-                Some(Ok((FaultOutcome::VmGone, _))) => {
-                    stop.store(true, Ordering::Release);
-                    Some(WorkerReturn::VmGone)
-                }
-                Some(Err(error)) => Some(WorkerReturn::Failed(format!("{error:#}"))),
-            };
+/// One pool thread: take the next fault, answer it with its lane's userfaultfd under its
+/// lane's gate, send what the handler needs back on its lane.
+fn fault_pool_worker(shared: &FaultShared) {
+    let mmap = &shared.snapshot[..];
+    while let Some((lane, job)) = shared.next_job() {
+        if !lane.stop.load(Ordering::Acquire) {
+            // A fault that panics is reported failed, which takes the clone down the
+            // fail-closed path, and the pool keeps its thread.
+            let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                answer_fault(&lane, mmap, job)
+            }))
+            .unwrap_or_else(|_| Some(WorkerReturn::Failed("a fault worker panicked".into())));
             if let Some(reply) = reply {
-                if back.send(reply).is_err() {
-                    return;
-                }
+                let _ = lane.back.send(reply);
             }
         }
+        lane.busy.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Answer one fault for `lane`: what goes back to its handler, if anything.
+fn answer_fault(lane: &FaultLane, mmap: &[u8], job: FaultJob) -> Option<WorkerReturn> {
+    #[cfg(test)]
+    if job.offset == PANICKING_FAULT {
+        panic!("the test's panicking fault");
+    }
+    if job.answer == WorkerAnswer::Snapshot {
+        read_source_range(mmap, job.offset, lane.page_size);
+    }
+    let filled = {
+        let _copying = lane.gate.copying();
+        if lane.gate.generation() != job.generation {
+            None
+        } else {
+            Some(fill_on_worker(
+                &lane.uffd,
+                &lane.vm_id,
+                mmap,
+                &job,
+                lane.page_size,
+            ))
+        }
+    };
+    match filled {
+        None => Some(WorkerReturn::Stale(job)),
+        Some(Ok((outcome @ (FaultOutcome::Resolved | FaultOutcome::AlreadyPresent), refused))) => {
+            lane.answered.fetch_add(1, Ordering::Relaxed);
+            // Counted as the handler counts its own: only a fill that installed the page. One
+            // another populator got to first installed nothing.
+            if matches!(job.answer, WorkerAnswer::Hole(_))
+                && matches!(outcome, FaultOutcome::Resolved)
+            {
+                lane.holes.fetch_add(1, Ordering::Relaxed);
+            }
+            if refused {
+                let _ = lane.back.send(WorkerReturn::ZeroPageRefused);
+            }
+            lane.trace_origin.map(|origin| WorkerReturn::Traced {
+                offset: job.offset,
+                t0: job.trace_t0,
+                t1: origin.elapsed().as_nanos() as u64,
+            })
+        }
+        Some(Ok((FaultOutcome::Retry, _))) => Some(WorkerReturn::Retry(job)),
+        Some(Ok((FaultOutcome::VmGone, _))) => {
+            lane.stop.store(true, Ordering::Release);
+            Some(WorkerReturn::VmGone)
+        }
+        Some(Err(error)) => Some(WorkerReturn::Failed(format!("{error:#}"))),
     }
 }
 
@@ -9042,6 +9180,7 @@ mod tests {
             mmap: Arc::new(mmap),
             fault_around: 0,
             replay: ReplayPoolSlot::new(1),
+            faults: FaultPoolSlot::default(),
             holes: FileHoles::default(),
             nv2: false,
         });
@@ -9134,6 +9273,7 @@ mod tests {
             mmap: Arc::new(mmap),
             fault_around: 0,
             replay: ReplayPoolSlot::new(1),
+            faults: FaultPoolSlot::default(),
             holes: FileHoles::default(),
             nv2: false,
         });
@@ -9612,6 +9752,7 @@ mod tests {
                     mmap: Arc::new(mmap),
                     fault_around: 0,
                     replay: ReplayPoolSlot::new(1),
+                    faults: FaultPoolSlot::default(),
                     holes: FileHoles::default(),
                     nv2: false,
                 },
@@ -10728,6 +10869,7 @@ mod tests {
             mmap: Arc::new(mmap),
             fault_around: GRANULE,
             replay: ReplayPoolSlot::new(1),
+            faults: FaultPoolSlot::default(),
             holes: FileHoles::default(),
             nv2: false,
         };
@@ -10885,6 +11027,7 @@ mod tests {
                     mmap: Arc::new(mmap),
                     fault_around: granule_pages * Self::PAGE,
                     replay: ReplayPoolSlot::new(1),
+                    faults: FaultPoolSlot::default(),
                     holes: FileHoles::default(),
                     nv2: false,
                 },
@@ -11216,6 +11359,7 @@ mod tests {
                     mmap: Arc::new(mmap),
                     fault_around: 0,
                     replay: ReplayPoolSlot::new(1),
+                    faults: FaultPoolSlot::default(),
                     holes: FileHoles::default(),
                     nv2: false,
                 }),
@@ -11284,6 +11428,15 @@ mod tests {
 
         fn guest_addr(&self, page: usize) -> usize {
             self.guest + page * Self::PAGE
+        }
+
+        /// A lane for this clone on a fault pool of its own with one thread.
+        fn one_worker(&self, ctx: &VmContext<'_>) -> FaultWorkers {
+            let PageSource::Copy { mmap, .. } = &*self.source else {
+                unreachable!()
+            };
+            let pool = FaultPool::start(1, Arc::clone(mmap)).expect("one fault worker");
+            FaultWorkers::lane(pool, &self.uffd, ctx, None).expect("a lane")
         }
 
         /// Answer returned source reads until `vcpu` wakes, or panic after five seconds.
@@ -11359,6 +11512,7 @@ mod tests {
             .fault_workers
             .as_ref()
             .expect("a copy-mode clone has fault workers")
+            .lane
             .holes
             .store(3, Ordering::Relaxed);
         let retired = state
@@ -11366,7 +11520,7 @@ mod tests {
             .expect("the workers were running");
         assert_eq!(retired.holes, 3);
         assert_eq!(state.hole_zero_filled, 5);
-        assert!(state.fault_workers.is_none(), "the workers are joined");
+        assert!(state.fault_workers.is_none(), "the lane is retired");
         assert_eq!(state.retire_fault_workers(), None);
         let source = include_str!("server.rs");
         let log = &source[source.find(concat!("fn log_clone_", "finished(")).unwrap()..];
@@ -11381,20 +11535,191 @@ mod tests {
             "the exit line is logged before the workers are joined"
         );
         assert!(log[..exit].contains("hole_zero_filled = state.hole_zero_filled,"));
-        // The counters are read after the join: `retire` drops (joins) the workers first.
+        // The counters are read after the drop, which waits for the lane's jobs in a worker.
         let retire_fn = &source[source.find(concat!("fn re", "tire(self)")).unwrap()..];
         let retire_fn = &retire_fn[..retire_fn.find("\n    }\n").unwrap()];
         assert!(
             retire_fn.find("drop(self);").unwrap() < retire_fn.find(".load(").unwrap(),
-            "the workers' counters are read before they are joined"
+            "the lane's counters are read before its jobs in a worker have finished"
         );
         // A worker counts a hole only when its fill installed the page.
-        let worker = &source[source.find(concat!("impl Fault", "Worker {")).unwrap()..];
-        let counted = &worker[..worker.find("holes.fetch_add(1").unwrap()];
+        let worker = &source[source.find(concat!("fn answer", "_fault(")).unwrap()..];
+        let counted = &worker[..worker.find("lane.holes.fetch_add(1").unwrap()];
         let condition = &counted[counted.rfind("if matches!(job.answer").unwrap()..];
         assert!(
             condition.contains("matches!(outcome, FaultOutcome::Resolved)"),
             "a worker counts a hole another populator filled"
+        );
+    }
+
+    /// The next thing `workers`' lane sent back, waiting for it.
+    fn next_return(workers: &mut FaultWorkers) -> WorkerReturn {
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            if let Ok(reply) = workers.back.try_recv() {
+                return reply;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the lane got nothing back"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Wait until `workers`' lane has `n` faults answered.
+    fn wait_answered(workers: &FaultWorkers, n: u64, what: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        while workers.lane.answered.load(Ordering::Acquire) < n {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn snapshot_fault(addr: usize, page: usize, generation: u64) -> FaultJob {
+        FaultJob {
+            page: addr,
+            offset: page * HeldSourceClone::PAGE,
+            write: false,
+            trace_t0: 0,
+            answer: WorkerAnswer::Snapshot,
+            generation,
+        }
+    }
+
+    /// Every copy-mode clone of one server answers its faults on the server's one fault pool:
+    /// the second clone starts no thread. Each clone starting sixteen fault worker threads of
+    /// its own put the serve's mmap_lock and the host's tasklist_lock on every restore.
+    #[test]
+    fn two_clones_answer_faults_on_one_fault_pool() {
+        let clone = HeldSourceClone::new(userfaultfd::FeatureFlags::empty());
+        let ctx = clone.ctx();
+        let first = FaultWorkers::start(&clone.uffd, &clone.source, &ctx, None)
+            .expect("the first clone's lane");
+        let second = FaultWorkers::start(&clone.uffd, &clone.source, &ctx, None)
+            .expect("the second clone's lane");
+        assert!(
+            Arc::ptr_eq(&first.pool, &second.pool),
+            "the second clone started fault workers of its own"
+        );
+        assert_eq!(
+            first.pool.thread_ids().len(),
+            fault_worker_count(std::env::var(FAULT_WORKERS_ENV).ok().as_deref()),
+            "the pool holds the configured number of fault workers"
+        );
+    }
+
+    /// A REMOVE read on one clone makes that clone's queued fault stale and leaves another
+    /// clone's fault on the same pool to be answered: each is checked against its own
+    /// clone's gate. One pool thread, a fault of each clone decided under generation 0, then
+    /// the first clone's gate moves.
+    #[test]
+    fn a_remove_on_one_clone_leaves_the_other_clones_faults_current() {
+        let clone = HeldSourceClone::new(userfaultfd::FeatureFlags::empty());
+        clone.serve_source(1);
+        let (other_base, other_uffd) = missing_guest_memory(
+            HeldSourceClone::PAGES * HeldSourceClone::PAGE,
+            userfaultfd::FeatureFlags::empty(),
+        );
+        let PageSource::Copy { mmap, .. } = &*clone.source else {
+            unreachable!()
+        };
+        let pool = FaultPool::start(1, Arc::clone(mmap)).expect("one fault worker");
+        let (moved_gate, other_gate) = (
+            Arc::new(ReplayGate::default()),
+            Arc::new(ReplayGate::default()),
+        );
+        let moved_ctx = VmContext {
+            gate: &moved_gate,
+            ..clone.ctx()
+        };
+        let other_ctx = VmContext {
+            gate: &other_gate,
+            ..clone.ctx()
+        };
+        let mut moved =
+            FaultWorkers::lane(Arc::clone(&pool), &clone.uffd, &moved_ctx, None).expect("lane");
+        let mut other =
+            FaultWorkers::lane(Arc::clone(&pool), &other_uffd, &other_ctx, None).expect("lane");
+        // Held as the moved clone's handler holds it while it reads the REMOVE, so the pool's
+        // thread copies neither fault before the generation has moved.
+        let reading = moved_gate.reading();
+        assert!(moved.submit(snapshot_fault(clone.guest_addr(1), 1, 0)));
+        assert!(other.submit(snapshot_fault(other_base + HeldSourceClone::PAGE, 1, 0)));
+        moved_gate.removed();
+        drop(reading);
+        assert!(
+            matches!(next_return(&mut moved), WorkerReturn::Stale(job) if job.offset == HeldSourceClone::PAGE),
+            "the moved clone's fault must come back stale"
+        );
+        wait_answered(&other, 1, "the other clone's fault was never answered");
+        assert_eq!(moved.lane.answered.load(Ordering::Acquire), 0);
+        // SAFETY: the page was just filled through the other clone's userfaultfd.
+        let byte =
+            unsafe { std::ptr::read_volatile((other_base + HeldSourceClone::PAGE) as *const u8) };
+        assert_eq!(byte, 2, "the other clone's page holds source page 1");
+    }
+
+    /// A worker that finds one clone's VMM gone reports it on that clone's lane and keeps
+    /// serving the pool: a thread that exited there would leave every other clone's faults
+    /// queued with nobody to answer them.
+    #[test]
+    fn a_vm_gone_does_not_cost_the_fault_pool_a_thread() {
+        let clone = HeldSourceClone::new(userfaultfd::FeatureFlags::empty());
+        clone.serve_source(0);
+        clone.serve_source(3);
+        let ctx = clone.ctx();
+        let (gone_uffd, gone_addr) = uffd_of_an_exited_process();
+        let PageSource::Copy { mmap, .. } = &*clone.source else {
+            unreachable!()
+        };
+        let pool = FaultPool::start(1, Arc::clone(mmap)).expect("one fault worker");
+        let mut gone = FaultWorkers::lane(Arc::clone(&pool), &gone_uffd, &ctx, None).expect("lane");
+        let mut live =
+            FaultWorkers::lane(Arc::clone(&pool), &clone.uffd, &ctx, None).expect("lane");
+        assert!(gone.submit(snapshot_fault(gone_addr, 0, ctx.gate.generation())));
+        assert!(
+            matches!(next_return(&mut gone), WorkerReturn::VmGone),
+            "a fill into an exited process is reported VmGone"
+        );
+        assert!(!gone.submit(snapshot_fault(gone_addr, 0, ctx.gate.generation())));
+        assert!(live.submit(snapshot_fault(
+            clone.guest_addr(3),
+            3,
+            ctx.gate.generation()
+        )));
+        wait_answered(
+            &live,
+            1,
+            "the live clone's fault was never answered: the pool lost its thread",
+        );
+    }
+
+    /// A fault whose answer panics goes back to its handler as a failure, which takes that
+    /// clone down the fail-closed path, and the pool keeps its thread for the next fault.
+    #[test]
+    fn a_panicking_fault_is_reported_and_the_fault_thread_stays() {
+        let clone = HeldSourceClone::new(userfaultfd::FeatureFlags::empty());
+        clone.serve_source(5);
+        let ctx = clone.ctx();
+        let mut workers = clone.one_worker(&ctx);
+        let mut panics = snapshot_fault(clone.guest_addr(5), 5, ctx.gate.generation());
+        panics.offset = PANICKING_FAULT;
+        panics.answer = WorkerAnswer::Hole(ZeroFill::PrivateCopy);
+        assert!(workers.submit(panics));
+        assert!(
+            matches!(next_return(&mut workers), WorkerReturn::Failed(_)),
+            "a panicking fault is reported failed"
+        );
+        assert!(workers.submit(snapshot_fault(
+            clone.guest_addr(5),
+            5,
+            ctx.gate.generation()
+        )));
+        wait_answered(
+            &workers,
+            1,
+            "the fault after the panic was never answered: the pool lost its thread",
         );
     }
 
@@ -11405,8 +11730,7 @@ mod tests {
     fn dropped_fault_workers_read_no_queued_source_page() {
         let clone = HeldSourceClone::new(userfaultfd::FeatureFlags::empty());
         let ctx = clone.ctx();
-        let mut workers =
-            FaultWorkers::spawn(1, &clone.uffd, &clone.source, &ctx, None).expect("one worker");
+        let mut workers = clone.one_worker(&ctx);
         let job = |page: usize| FaultJob {
             page: clone.guest_addr(page),
             offset: page * HeldSourceClone::PAGE,
@@ -11418,9 +11742,14 @@ mod tests {
         assert!(workers.submit(job(2)));
         wait_for_uffd_event(&clone.source_uffd, "page 2's source read");
         assert!(workers.submit(job(4)));
-        let stop = Arc::clone(&workers.stop);
+        let lane = Arc::clone(&workers.lane);
         let dropper = std::thread::spawn(move || drop(workers));
-        while !stop.load(Ordering::Acquire) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        while !lane.stop.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "dropping the workers never stopped their lane"
+            );
             std::thread::yield_now();
         }
         clone.serve_source(2);
@@ -11544,10 +11873,10 @@ mod tests {
     /// is not a number.
     #[test]
     fn the_fault_worker_count_reads_its_environment_value() {
-        assert_eq!(fault_worker_count(None), DEFAULT_FAULT_WORKERS);
+        assert_eq!(fault_worker_count(None), default_fault_workers());
         assert_eq!(fault_worker_count(Some(" 4\n")), 4);
         assert_eq!(fault_worker_count(Some("0")), 0);
-        assert_eq!(fault_worker_count(Some("many")), DEFAULT_FAULT_WORKERS);
+        assert_eq!(fault_worker_count(Some("many")), default_fault_workers());
         assert_eq!(fault_worker_count(Some("100000")), MAX_FAULT_WORKERS);
     }
 
@@ -13897,6 +14226,7 @@ mod tests {
             mmap: Arc::new(mmap),
             fault_around: 0,
             replay: ReplayPoolSlot::new(1),
+            faults: FaultPoolSlot::default(),
             holes: FileHoles::default(),
             nv2: false,
         };
@@ -14557,6 +14887,7 @@ mod tests {
             ),
             fault_around: 0,
             replay: ReplayPoolSlot::new(1),
+            faults: FaultPoolSlot::default(),
             holes: FileHoles::default(),
             nv2,
         };
@@ -14803,6 +15134,7 @@ mod tests {
             mmap: Arc::new(mmap),
             fault_around: 0,
             replay: ReplayPoolSlot::new(1),
+            faults: FaultPoolSlot::default(),
             holes: FileHoles::default(),
             nv2: false,
         };
