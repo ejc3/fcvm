@@ -167,7 +167,7 @@ async fn grab(
     codec: &dyn Codec,
     at: f64,
 ) -> Result<(Header, Picture)> {
-    let (mut ws, _) = tokio_tungstenite::connect_async(url)
+    let (mut ws, _) = crate::tls_provider::ws_connect(url)
         .await
         .with_context(|| format!("connecting to {url}"))?;
     if let Some(token) = admit {
