@@ -9663,9 +9663,11 @@ async fn await_file(path: &std::path::Path, what: &str) -> Result<()> {
 
 /// A snapshot of a File clone starts with the set of the snapshot the clone was restored from,
 /// as a provisional one, and the provisional set does not stop the recording: the new
-/// snapshot's first clone is restored without any set, records its own, and the provisional
-/// set is gone. (That a restore during the recording takes the provisional set is
-/// `storage::write_set`'s `a_provisional_set_is_replaced_by_the_first_clones_own`.)
+/// snapshot's first clone is restored without any set and records its own, which every later
+/// restore takes. (That a restore during the recording takes the provisional set, and still
+/// finds it at its load, is `storage::write_set`'s
+/// `a_provisional_set_is_replaced_by_the_first_clones_own` and
+/// `a_restore_planned_during_the_recording_finds_its_set_at_its_load`.)
 #[tokio::test]
 async fn a_snapshot_starts_with_its_parents_write_set_until_its_first_clone_records_one(
 ) -> Result<()> {
@@ -9726,10 +9728,6 @@ async fn a_snapshot_starts_with_its_parents_write_set_until_its_first_clone_reco
             run(format!("{clone_name}-0"), child_name.clone()).await?;
         clones.push((first, first_pid));
         await_file(&sidecar, "the new snapshot's first clone").await?;
-        anyhow::ensure!(
-            !provisional.exists(),
-            "the provisional set outlived the first clone's own"
-        );
         // The clone's own Firecracker log, read while it runs: its restore is over once the
         // clone is healthy, so a populate would be in it by now.
         let path = fcvm::paths::vm_disk_dir(&first_id).join("firecracker.log");

@@ -50,10 +50,13 @@
 //! restored from a snapshot whose image is the same size. A restore uses the generation's own
 //! set when there is one, and the provisional one otherwise. The provisional set does not stop
 //! the recording: the clone that claims it is restored without any set, so the pages it
-//! reports written are its own, and its set replaces the provisional one. Like any set it is a
-//! hint: a page the parent's set lacks costs the copy-on-write fault the clone takes without a
-//! set, and a page the child does not write costs each clone one private page until the
-//! generation's own set replaces it.
+//! reports written are its own, and its set takes the provisional one's place. The provisional
+//! file is left where it is: a restore picks its set before its VMM loads the snapshot (half a
+//! second apart at 512 restores at once), and a restore that picked the provisional set must
+//! still find it at its load, or it runs without a set. Like any set it is a hint: a page the
+//! parent's set lacks costs the copy-on-write fault the clone takes without a set, and a page
+//! the child does not write costs each clone one private page until the generation's own set
+//! takes its place.
 
 use anyhow::{Context, Result};
 use std::io::{Read, Seek, SeekFrom};
@@ -297,7 +300,8 @@ impl Recording {
             let _ = std::fs::remove_file(&temporary);
             format!("installing {}", self.target.sidecar.display())
         })?;
-        remove_if_present(&self.target.provisional());
+        // The provisional set stays: a restore that picked it before this publish loads it
+        // after (the module doc), and every restore planned from now on takes the own set.
         Ok(runs.len())
     }
 }
@@ -540,14 +544,37 @@ mod tests {
             std::fs::read_to_string(child.sidecar()).unwrap(),
             format!("{} {}\n{} {}\n", 4 * PAGE, 2 * PAGE, 12 * PAGE, PAGE)
         );
-        assert!(
-            !child.provisional().exists(),
-            "the provisional set outlived the recording"
-        );
         assert_eq!(child.for_restore(), Some(child.sidecar().to_path_buf()));
         let (claim, set) = child.plan_restore();
         assert!(claim.is_none());
         assert_eq!(set, Some(child.sidecar().to_path_buf()));
+        // SAFETY: the mapping made above.
+        unsafe { libc::munmap(bytes.cast(), 16 * PAGE as usize) };
+    }
+
+    /// A restore picks its set before its VMM loads the snapshot. One that picked the
+    /// provisional set while the first clone recorded must still find that file at its load
+    /// after the recording publishes, or it is restored without a set: 175 of 2000 restores of
+    /// one burst at 512 at once were.
+    #[test]
+    fn a_restore_planned_during_the_recording_finds_its_set_at_its_load() {
+        let (_dir, snapshot, memory, config) = generation(16);
+        let child = Target::at_restore(&snapshot, &memory, &config).unwrap();
+        inherit(&format!("0 {}\n", 2 * PAGE), 16 * PAGE, &child).unwrap();
+        let (claim, _) = child.plan_restore();
+        let (_, planned) = child.plan_restore();
+        let planned = planned.expect("a restore during the recording took no set");
+        let bytes = map(&memory, 0, 16, &[3], &[]);
+        claim
+            .unwrap()
+            .open(std::process::id())
+            .unwrap()
+            .record()
+            .unwrap();
+        assert!(
+            planned.is_file(),
+            "the set a restore picked during the recording was gone before its load"
+        );
         // SAFETY: the mapping made above.
         unsafe { libc::munmap(bytes.cast(), 16 * PAGE as usize) };
     }
