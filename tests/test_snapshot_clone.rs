@@ -3780,6 +3780,118 @@ async fn snapshot_run_direct_test_impl(network: &str) -> Result<()> {
     }
 }
 
+/// The `Dirty:` line of a guest's /proc/meminfo, in MiB.
+fn guest_dirty_mib(meminfo: &str) -> Result<u64> {
+    meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("Dirty:"))
+        .and_then(|rest| rest.trim().strip_suffix("kB"))
+        .and_then(|kib| kib.trim().parse::<u64>().ok())
+        .map(|kib| kib / 1024)
+        .with_context(|| format!("no Dirty line in the guest's /proc/meminfo: {meminfo:?}"))
+}
+
+/// A snapshot holds no dirty page cache: the prepare writes the guest's page cache to its
+/// disks before the pause. A snapshot that held dirty pages made every clone write them
+/// back to its own disk once they aged past the guest's dirty expiry, 2000 times over in a
+/// ramp of 2000 clones. The source writes 32 MiB without syncing, under the guest's
+/// background write-back threshold (10 percent of its 1 GiB) and well inside its 30 s dirty
+/// expiry, and the clone restored from the snapshot taken right after must not hold them
+/// dirty.
+#[tokio::test]
+async fn test_a_clone_inherits_no_dirty_page_cache() -> Result<()> {
+    let (baseline_name, clone_name, snapshot_name, _) = common::unique_names("dirty-cache");
+    let fcvm_path = common::find_fcvm_binary()?;
+
+    let (_baseline_child, baseline_pid) = common::spawn_fcvm_with_logs(
+        &[
+            "podman",
+            "run",
+            "--name",
+            &baseline_name,
+            "--network",
+            "rootless",
+            "--mem",
+            "1024",
+            common::TEST_IMAGE,
+        ],
+        &baseline_name,
+    )
+    .await
+    .context("spawning baseline VM")?;
+    common::poll_health_by_pid(baseline_pid, 120).await?;
+
+    let written = common::exec_in_vm(
+        baseline_pid,
+        &[
+            "dd if=/dev/urandom of=/var/lib/fcvm-dirty-cache-test bs=1M count=32 2>/dev/null \
+           && cat /proc/meminfo",
+        ],
+    )
+    .await
+    .context("writing 32 MiB in the source")?;
+    let source_dirty = guest_dirty_mib(&written)?;
+    println!("source: Dirty {source_dirty} MiB after writing 32 MiB");
+    // The instrument: the pages the check is about are dirty in the source before the
+    // snapshot. Below 24 MiB, the guest wrote most of them back on its own and the
+    // clone's reading below would say little about the prepare.
+    anyhow::ensure!(
+        source_dirty >= 24,
+        "the source holds {source_dirty} MiB dirty after writing 32 MiB; expected at least 24"
+    );
+
+    let output = tokio::process::Command::new(&fcvm_path)
+        .args([
+            "snapshot",
+            "create",
+            "--pid",
+            &baseline_pid.to_string(),
+            "--tag",
+            &snapshot_name,
+        ])
+        .output()
+        .await
+        .context("running snapshot create")?;
+    common::kill_process(baseline_pid).await;
+    anyhow::ensure!(
+        output.status.success(),
+        "snapshot create failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let (_clone_child, clone_pid) = common::spawn_fcvm_with_logs(
+        &[
+            "snapshot",
+            "run",
+            "--snapshot",
+            &snapshot_name,
+            "--name",
+            &clone_name,
+        ],
+        &clone_name,
+    )
+    .await
+    .context("spawning the clone")?;
+    let result = async {
+        common::poll_health_by_pid(clone_pid, 120).await?;
+        let meminfo = common::exec_in_vm(clone_pid, &["cat", "/proc/meminfo"])
+            .await
+            .context("reading the clone's /proc/meminfo")?;
+        let clone_dirty = guest_dirty_mib(&meminfo)?;
+        println!("clone: Dirty {clone_dirty} MiB right after its restore");
+        anyhow::ensure!(
+            clone_dirty < 16,
+            "the clone holds {clone_dirty} MiB dirty right after its restore: the snapshot \
+             kept the source's {source_dirty} MiB of dirty page cache, which every clone \
+             writes back to its own disk"
+        );
+        Ok(())
+    }
+    .await;
+    common::kill_process(clone_pid).await;
+    result
+}
+
 /// The regular files of a snapshot's directory with their lengths, by path relative to it.
 fn snapshot_files(dir: &std::path::Path) -> Result<Vec<(std::path::PathBuf, u64)>> {
     let mut files = Vec::new();

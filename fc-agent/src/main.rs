@@ -33,6 +33,7 @@ mod relay_socket;
 mod restore;
 mod restore_nudge;
 mod retired_address;
+mod snapshot_flush;
 mod snapshot_network;
 mod system;
 mod thp;
