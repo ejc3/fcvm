@@ -1,4 +1,4 @@
-From a6d90da684e505e4b1b56c0aa1d26606bdc15658 Mon Sep 17 00:00:00 2001
+From 8b952a1f36131ddbb0401ffc1b0510035004f2f4 Mon Sep 17 00:00:00 2001
 From: EJ Campbell <ejc3@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 01:18:20 +0000
 Subject: [PATCH] flow: Don't read the state of a NULL flow in flow_log_()

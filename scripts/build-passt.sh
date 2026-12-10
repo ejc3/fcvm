@@ -7,10 +7,10 @@
 # neighbour-sync fix, and the fix that keeps -a, -g and -n on a host without IPv4.
 set -euo pipefail
 
-PASST_COMMIT="a39d958da8eb1ca6b582648f328408623f0a04e4"
+PASST_COMMIT="3fb600a18e75c2635328e5bbd21a1ba95fe770f6"
 # A release asset of this repository: passt.top serves only the unpatched snapshot.
-PASST_TARBALL_URLS="https://github.com/ejc3/fcvm/releases/download/passt-${PASST_COMMIT:0:12}/passt-${PASST_COMMIT}-fcvm-ec4409ff25fb.tar.xz"
-PASST_TARBALL_SHA256="ad4dd35486329105d13e0c89198d76696c34b7c5c25ee1942c024bfaa4a490b8"
+PASST_TARBALL_URLS="https://github.com/ejc3/fcvm/releases/download/passt-${PASST_COMMIT:0:12}/passt-${PASST_COMMIT}-fcvm-c84ebce41194.tar.xz"
+PASST_TARBALL_SHA256="17c532f549c56a725ac636c1fb5c6ad8b919eb431721fa595252d1d5b49576d7"
 # Key the kept source on the archive so a tree from an older pin or patch set is
 # never picked up.
 BUILD_DIR="${BUILD_DIR:-/tmp/passt-build-${PASST_TARBALL_SHA256:0:12}}"

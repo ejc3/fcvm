@@ -1,4 +1,4 @@
-From f391ea7f16e3ea5f92309af4771ef280515ae3e5 Mon Sep 17 00:00:00 2001
+From 41b9712567ab6c561445afb4f6e259464825d44e Mon Sep 17 00:00:00 2001
 From: EJ Campbell <ejc3@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 01:41:12 +0000
 Subject: [PATCH] conf: Make the configuration socket transaction asynchronous
@@ -43,10 +43,10 @@ Signed-off-by: EJ Campbell <ejc3@users.noreply.github.com>
  4 files changed, 309 insertions(+), 97 deletions(-)
 
 diff --git a/conf.c b/conf.c
-index 3adb79b..d309561 100644
+index af8d016..ff62bb1 100644
 --- a/conf.c
 +++ b/conf.c
-@@ -2344,18 +2344,83 @@ void conf(struct ctx *c, int argc, char **argv)
+@@ -2335,18 +2335,83 @@ void conf(struct ctx *c, int argc, char **argv)
  		conf_print(c);
  }
  
@@ -135,7 +135,7 @@ index 3adb79b..d309561 100644
  {
  	unsigned pif;
  
-@@ -2375,63 +2440,152 @@ static int conf_send_rules(const struct ctx *c, int fd)
+@@ -2366,63 +2431,152 @@ static int conf_send_rules(const struct ctx *c, int fd)
  		info.caps = htonl(fwd->caps);
  		info.count = htonl(fwd->count);
  
@@ -321,7 +321,7 @@ index 3adb79b..d309561 100644
  
  			if (r.ifname[sizeof(r.ifname) - 1]) {
  				err("Interface name was not NULL terminated");
-@@ -2440,9 +2594,68 @@ static int conf_recv_rules(const struct ctx *c, int fd)
+@@ -2431,9 +2585,68 @@ static int conf_recv_rules(const struct ctx *c, int fd)
  			/* Redundant, to make static checkers happy */
  			r.ifname[sizeof(r.ifname) - 1] = '\0';
  
@@ -390,7 +390,7 @@ index 3adb79b..d309561 100644
  	}
  
  	return 0;
-@@ -2497,17 +2710,16 @@ static void conf_accept(struct ctx *c)
+@@ -2488,17 +2701,16 @@ static void conf_accept(struct ctx *c)
  	union epoll_ref ref = { .type = EPOLL_TYPE_CONF };
  	struct ucred uc = { 0 };
  	socklen_t len = sizeof(uc);
@@ -414,7 +414,7 @@ index 3adb79b..d309561 100644
  	if (fd < 0) {
  		if (errno != EAGAIN)
  			warn_perror("accept4() on configuration listening socket");
-@@ -2518,17 +2730,18 @@ retry:
+@@ -2509,17 +2721,18 @@ retry:
  		warn_perror("Can't get configuration client credentials");
  
  	c->fd_control = ref.fd = fd;
@@ -439,7 +439,7 @@ index 3adb79b..d309561 100644
  
  	info("Accepted configuration client, PID %i", uc.pid);
  	if (!PESTO_PROTOCOL_VERSION) {
-@@ -2536,7 +2749,10 @@ retry:
+@@ -2527,7 +2740,10 @@ retry:
  "Warning: Using experimental unsupported configuration protocol");
  	}
  
@@ -451,7 +451,7 @@ index 3adb79b..d309561 100644
  		goto fail;
  
  	return;
-@@ -2553,50 +2769,24 @@ fail:
+@@ -2544,50 +2760,24 @@ fail:
   */
  void conf_handler(struct ctx *c, uint32_t events)
  {

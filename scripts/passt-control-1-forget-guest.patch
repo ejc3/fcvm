@@ -1,4 +1,4 @@
-From 9e18b87b5850a19c291cfdcd9dc78eb37e28c845 Mon Sep 17 00:00:00 2001
+From da786595aa017204a211de62b9249a32ec6359a2 Mon Sep 17 00:00:00 2001
 From: EJ Campbell <ejc3@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 01:37:43 +0000
 Subject: [PATCH] tap, flow: Forget the guest when the client connection is
@@ -183,10 +183,10 @@ index ef804ff..f920ed9 100644
  
  	if (!c->no_ndp)
 diff --git a/passt.h b/passt.h
-index 8fd4921..b2acf20 100644
+index 8665564..ccfb5cf 100644
 --- a/passt.h
 +++ b/passt.h
-@@ -251,6 +251,7 @@ struct ip6_ctx {
+@@ -245,6 +245,7 @@ struct ip6_ctx {
   * @migrate_target:	Are we the target, on the next migration request?
   * @migrate_no_linger:	Close sockets as we migrate them
   * @migrate_exit:	Exit (on source) once migration is complete
@@ -194,7 +194,7 @@ index 8fd4921..b2acf20 100644
   */
  struct ctx {
  	enum passt_modes mode;
-@@ -348,6 +349,7 @@ struct ctx {
+@@ -342,6 +343,7 @@ struct ctx {
  	bool migrate_target;
  	bool migrate_no_linger;
  	bool migrate_exit;
@@ -203,7 +203,7 @@ index 8fd4921..b2acf20 100644
  
  extern struct ctx passt_ctx;
 diff --git a/tap.c b/tap.c
-index 235b2f5..70979b6 100644
+index ec5e546..49461f0 100644
 --- a/tap.c
 +++ b/tap.c
 @@ -1244,6 +1244,76 @@ void tap_add_packet(struct ctx *c, struct iov_tail *data,
@@ -300,15 +300,15 @@ index 235b2f5..70979b6 100644
  }
  
  /**
-@@ -1648,6 +1728,7 @@ void tap_backend_init(struct ctx *c)
- 	if (c->fd_tap != -1) { /* Passed as --fd */
- 		assert(c->one_off);
+@@ -1667,6 +1747,7 @@ void tap_backend_init(struct ctx *c)
+ 			tap_sock_set_bufs(c);
+ 
  		tap_start_connection(c);
 +		tap_guest_save(c);
  		return;
  	}
  
-@@ -1669,5 +1750,6 @@ void tap_backend_init(struct ctx *c)
+@@ -1688,5 +1769,6 @@ void tap_backend_init(struct ctx *c)
  		break;
  	}
  
@@ -329,7 +329,7 @@ index b335933..eaf0f42 100644
  void tap_backend_init(struct ctx *c);
  void tap_flush_pools(void);
 diff --git a/tcp.c b/tcp.c
-index 5dca2b1..7ed0699 100644
+index 674b619..7586817 100644
 --- a/tcp.c
 +++ b/tcp.c
 @@ -1447,6 +1447,23 @@ static void tcp_sock_rst(const struct ctx *c, struct tcp_tap_conn *conn,

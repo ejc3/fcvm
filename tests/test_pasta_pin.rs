@@ -16,17 +16,17 @@ use std::process::{Command, Output};
 /// without IPv4 (4e8aa70379a3). It also contains 3f57f0382f6a, the upstream
 /// merge of the addr_seen fix for issue #661 that this repo used to carry as a
 /// patch (stable patch-id 340576aef02fa19411e69e3587566f3c4950057a):
-/// `git merge-base --is-ancestor 3f57f0382f6a a39d958da8eb` holds upstream.
+/// `git merge-base --is-ancestor 3f57f0382f6a 3fb600a18e75` holds upstream.
 /// Nothing here checks that ancestry, so a later pin has to be checked the same
 /// way.
-const PINNED_COMMIT: &str = "a39d958da8eb1ca6b582648f328408623f0a04e4";
+const PINNED_COMMIT: &str = "3fb600a18e75c2635328e5bbd21a1ba95fe770f6";
 /// passt.top's snapshot archive of the pin, which scripts/publish-passt-archive.sh
 /// patches.
 const UPSTREAM_ARCHIVE_SHA256: &str =
-    "156080a3260005ca99f428caa800c52e7e326d49ef55d9d8783992a01715eff3";
+    "b6e3854f960a65641109c04f1d47576287c2e36ca829d181629ce18f102fa2a6";
 /// The archive both builds build: the pin with the patches below applied, as
 /// scripts/publish-passt-archive.sh packs it, uploaded as a release asset.
-const ARCHIVE_SHA256: &str = "ad4dd35486329105d13e0c89198d76696c34b7c5c25ee1942c024bfaa4a490b8";
+const ARCHIVE_SHA256: &str = "17c532f549c56a725ac636c1fb5c6ad8b919eb431721fa595252d1d5b49576d7";
 
 /// `scripts/passt-flow-log-null-flow.patch`, the first carried patch. It is the
 /// fix prepared for upstream, as `git format-patch` wrote it.
@@ -43,27 +43,27 @@ const PATCH_FILE: &str = "scripts/passt-flow-log-null-flow.patch";
 const PATCHES: &[(&str, &str)] = &[
     (
         PATCH_FILE,
-        "b3301e2cbc804afa1a00bc362a9867fb900c0c9439cbe5869a35bb82b8fde31e",
+        "d638a6771377fec551e27122b61efbf830177ec518b4daabfb07eaddcfb82d59",
     ),
     (
         "scripts/passt-no-neigh-notify.patch",
-        "cdeb7aac1a12cd0c665a8e0de7ea7984f1d83e1d66a7310049470129343f2490",
+        "2de3d6f7879db82d397e8b99b462dbed6b6947bfb02202c4784d3edeabb25242",
     ),
     (
         "scripts/passt-control-1-forget-guest.patch",
-        "f4ddcf3659fcefc9d28ca5a5bb99658551dedac55bf5efb6aa31d29b71183622",
+        "859f3c402c6aa886414d1e52bfcbd083e6317ec955018f22e6c15f9c5b965963",
     ),
     (
         "scripts/passt-control-2-async-conf-socket.patch",
-        "66bd54ea5720b68473d209db2f8f71a0dd3712024c92b34163d4a443a4b2afb1",
+        "684e0501192e92134f96eb5f2cf279f7851f5fb7d1370438028f319ecb24b993",
     ),
     (
         "scripts/passt-control-3-reset-request.patch",
-        "6c3b5c7c49af290f18f257393c9a60b4fe124240d501ec990171a54ce0e5f7fc",
+        "7ad449cec21acd3fc5746b9ea8c36da3a02eea3f2163528286e2422d2268529b",
     ),
     (
         "scripts/passt-control-4-reset-test.patch",
-        "91399ce945e196f81d885f2adc700ba3a2fa58690b27eff80f1e9839890f184d",
+        "6f90a93055df2387be9b0636abb14bf155a71856c4d06ed58d76284c2a46fcb9",
     ),
 ];
 
