@@ -624,7 +624,7 @@ async fn a_block_read_names_a_failed_read_a_short_read_and_lost_output() {
             .await
             .unwrap_err()
     );
-    assert!(error.contains("read 0 bytes"), "a short read: {error}");
+    assert!(error.contains("dd read 0 bytes"), "a short read: {error}");
 
     // The exec exits 0 and nothing it printed arrives.
     let error = format!(
@@ -633,7 +633,10 @@ async fn a_block_read_names_a_failed_read_a_short_read_and_lost_output() {
             .await
             .unwrap_err()
     );
-    assert!(error.contains("no output"), "lost output: {error}");
+    assert!(
+        error.contains("no output of its own"),
+        "lost output: {error}"
+    );
 }
 
 /// A notify hold's check names must never repeat: a clone restored from a snapshot runs
@@ -1764,16 +1767,40 @@ async fn wait_for_startup_snapshot(log: &Path) -> Result<()> {
 /// Read the first byte of 4 KiB block `block` of `path` with `run`, which runs a shell
 /// script where the file is (the clone's container in a scenario, the host in the test
 /// of this function) and returns its stdout, or fails when the script exits non-zero.
+///
+/// dd's exit status and stderr fail the script, and the script reports how many bytes dd
+/// read and ends with a marker, so a read that failed, a read that came back short and an
+/// exec whose output did not arrive each say which they are. The read used to be
+/// `dd 2>/dev/null | head -c 1`: the pipeline's status is head's, so all three came back
+/// as an empty string from a command that exited 0.
 async fn first_byte_of_block<F, Fut>(run: F, path: &str, block: usize) -> Result<String>
 where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<String>>,
 {
-    let got = run(format!(
-        "dd if={path} bs=4096 count=1 skip={block} 2>/dev/null | head -c 1"
-    ))
-    .await?;
-    Ok(got.trim().to_string())
+    let script = format!(
+        "t=$(mktemp) && dd if={path} of=\"$t\" bs=4096 count=1 skip={block} 2>\"$t.err\" \
+         || {{ rc=$?; cat \"$t.err\" >&2; rm -f \"$t\" \"$t.err\"; exit \"$rc\"; }}; \
+         printf 'read=%s first=%s;end' \"$(wc -c < \"$t\")\" \"$(head -c 1 \"$t\")\"; \
+         rm -f \"$t\" \"$t.err\""
+    );
+    let out = run(script).await?;
+    let report = out
+        .strip_suffix(";end")
+        .with_context(|| format!("the read printed no output of its own: {out:?}"))?;
+    let (bytes, first) = report
+        .strip_prefix("read=")
+        .and_then(|rest| rest.split_once(" first="))
+        .with_context(|| format!("the read printed {out:?}"))?;
+    let bytes: usize = bytes
+        .trim()
+        .parse()
+        .with_context(|| format!("the read printed {out:?}"))?;
+    ensure!(
+        bytes == 4096,
+        "dd read {bytes} bytes of block {block} of {path}, want 4096"
+    );
+    Ok(first.to_string())
 }
 
 /// The changes every scenario makes in the clone, each checked: new opens on the
