@@ -236,7 +236,7 @@ async fn tiles_are_joined_at_one_t_without_their_margins() {
     let s2 = shared.clone();
     tokio::spawn(async move { axum::serve(l, router(s2)).await.unwrap() });
 
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/frames"))
+    let (mut ws, _) = fcvm::tls_provider::ws_connect(format!("ws://{addr}/frames"))
         .await
         .unwrap();
     let h: serde_json::Value = match next_msg(&mut ws).await {
@@ -333,7 +333,7 @@ async fn tiles_are_joined_at_one_t_without_their_margins() {
     }
 
     // A viewer joining later starts with the header and a keyframe.
-    let (mut late, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/frames"))
+    let (mut late, _) = fcvm::tls_provider::ws_connect(format!("ws://{addr}/frames"))
         .await
         .unwrap();
     assert!(matches!(next_msg(&mut late).await, Message::Text(_)));
@@ -396,7 +396,7 @@ async fn a_region_with_no_tiles_streams_black() {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(l, router(shared)).await.unwrap() });
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/frames"))
+    let (mut ws, _) = fcvm::tls_provider::ws_connect(format!("ws://{addr}/frames"))
         .await
         .unwrap();
     let h: serde_json::Value = match next_msg(&mut ws).await {
@@ -497,7 +497,7 @@ async fn a_new_generation_replaces_the_old_composite_all_at_once() {
     let addr = l.local_addr().unwrap();
     let s2 = shared.clone();
     tokio::spawn(async move { axum::serve(l, router(s2)).await.unwrap() });
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/frames"))
+    let (mut ws, _) = fcvm::tls_provider::ws_connect(format!("ws://{addr}/frames"))
         .await
         .unwrap();
     let header = |m: Message| -> serde_json::Value {
@@ -664,7 +664,7 @@ async fn a_re_tile_of_streaming_tiles_skips_no_slot() {
     let addr = l.local_addr().unwrap();
     let s2 = shared.clone();
     tokio::spawn(async move { axum::serve(l, router(s2)).await.unwrap() });
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/frames"))
+    let (mut ws, _) = fcvm::tls_provider::ws_connect(format!("ws://{addr}/frames"))
         .await
         .unwrap();
     assert!(matches!(next_msg(&mut ws).await, Message::Text(_)));
@@ -726,7 +726,9 @@ fn trusting(pem: &str) -> Arc<rustls::ClientConfig> {
     )
 }
 
-/// Open `/frames` at `addr` over TLS as `wss://<name>/frames`, trusting only `pem`.
+/// Open `/frames` at `addr` over TLS as `wss://<name>/frames`, trusting only `pem`. It
+/// passes its own connector, so it calls tokio-tungstenite directly.
+#[allow(clippy::disallowed_methods)]
 async fn open_wss(addr: std::net::SocketAddr, name: &str, pem: &str) -> anyhow::Result<Ws> {
     let tcp = tokio::net::TcpStream::connect(addr).await?;
     let (ws, _) = tokio_tungstenite::client_async_tls_with_config(
@@ -1131,7 +1133,7 @@ async fn with_admission_keys_frames_need_a_direct_token_and_tiles_get_one() {
             Some(r#"{"h":540}"#.to_string()),
         ),
     ] {
-        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        let (mut ws, _) = fcvm::tls_provider::ws_connect(&url).await.unwrap();
         if let Some(m) = &msg {
             ws.send(Message::Text(m.clone().into())).await.unwrap();
         }
@@ -1142,7 +1144,7 @@ async fn with_admission_keys_frames_need_a_direct_token_and_tiles_get_one() {
             other => panic!("{url} {msg:?}: not closed with 1008: {other:?}"),
         }
     }
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/frames"))
+    let (mut ws, _) = fcvm::tls_provider::ws_connect(format!("ws://{addr}/frames"))
         .await
         .unwrap();
     ws.send(Message::Text(first(Some(good)).unwrap().into()))
@@ -1274,7 +1276,7 @@ async fn the_public_listener_serves_nothing_before_the_first_layout() {
         _ => false,
     };
     assert!(refused(
-        tokio_tungstenite::connect_async(format!("ws://{addr}/frames")).await
+        fcvm::tls_provider::ws_connect(format!("ws://{addr}/frames")).await
     ));
     let whole = Rect {
         x: 0.0,
@@ -1292,7 +1294,7 @@ async fn the_public_listener_serves_nothing_before_the_first_layout() {
         admit_keys: Vec::new(),
     });
     assert!(
-        tokio_tungstenite::connect_async(format!("ws://{addr}/frames"))
+        fcvm::tls_provider::ws_connect(format!("ws://{addr}/frames"))
             .await
             .is_ok()
     );
@@ -1332,7 +1334,7 @@ async fn the_public_listener_streams_once_per_viewer_and_up_to_its_cap() {
         addr
     };
     async fn open(addr: std::net::SocketAddr, token: Option<String>) -> Ws {
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/frames"))
+        let (mut ws, _) = fcvm::tls_provider::ws_connect(format!("ws://{addr}/frames"))
             .await
             .unwrap();
         if let Some(t) = token {

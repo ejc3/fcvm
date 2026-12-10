@@ -191,7 +191,7 @@ fn request(cfg: &DialCfg) -> Result<tokio_tungstenite::tungstenite::handshake::c
 }
 
 /// Resolve the URL's host and try each address in turn, each within the deadlines; the
-/// first that completes the handshake is the connection. `tokio_tungstenite::connect_async`
+/// first that completes the handshake is the connection. A plain `connect_async`
 /// tries the addresses with no deadline, so one that drops SYNs costs the kernel's 127 s.
 async fn connect(cfg: &DialCfg) -> Result<Ws> {
     let req = request(cfg)?;
@@ -239,7 +239,7 @@ async fn connect(cfg: &DialCfg) -> Result<Ws> {
         let _ = tcp.set_nodelay(true);
         match tokio::time::timeout(
             cfg.handshake_timeout,
-            tokio_tungstenite::client_async_tls(request(cfg)?, tcp),
+            crate::tls_provider::ws_client_tls(request(cfg)?, tcp),
         )
         .await
         {

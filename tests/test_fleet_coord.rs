@@ -245,7 +245,7 @@ impl Viewer {
                     .unwrap();
             req.headers_mut().insert(name, value.parse().unwrap());
         }
-        let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        let (ws, _) = fcvm::tls_provider::ws_connect(req).await.unwrap();
         Viewer {
             ws,
             snapshots: BTreeMap::new(),
@@ -700,7 +700,7 @@ async fn try_live(url: &str, ip: &str) -> Result<Ws, (u16, Option<String>)> {
     let mut req = url.into_client_request().unwrap();
     req.headers_mut()
         .insert("cf-connecting-ip", ip.parse().unwrap());
-    match tokio_tungstenite::connect_async(req).await {
+    match fcvm::tls_provider::ws_connect(req).await {
         Ok((ws, _)) => Ok(ws),
         Err(tokio_tungstenite::tungstenite::Error::Http(r)) => Err((
             r.status().as_u16(),
@@ -1314,7 +1314,7 @@ async fn agent_status(url: &str, headers: &[(&str, &str)]) -> u16 {
             tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(name.as_bytes()).unwrap();
         req.headers_mut().insert(name, value.parse().unwrap());
     }
-    match tokio_tungstenite::connect_async(req).await {
+    match fcvm::tls_provider::ws_connect(req).await {
         Ok(_) => 101,
         Err(tokio_tungstenite::tungstenite::Error::Http(r)) => r.status().as_u16(),
         Err(e) => panic!("{e}"),
@@ -1423,7 +1423,7 @@ async fn an_agent_on_a_host_that_is_not_this_fleets_is_refused() {
     let dial = |host: &'static str| {
         let url = url.clone();
         async move {
-            let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+            let (mut ws, _) = fcvm::tls_provider::ws_connect(url).await.unwrap();
             ws.send(Message::Text(
                 serde_json::to_string(&bare_hello(host)).unwrap().into(),
             ))
@@ -1452,7 +1452,7 @@ async fn an_agent_on_a_host_that_is_not_this_fleets_is_refused() {
         let mut req = url.as_str().into_client_request().unwrap();
         req.headers_mut()
             .insert("cf-connecting-ip", elsewhere.parse().unwrap());
-        let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        let (mut ws, _) = fcvm::tls_provider::ws_connect(req).await.unwrap();
         ws.send(Message::Text(
             serde_json::to_string(&bare_hello("i-0aaaaaaaaaaaaaaa1"))
                 .unwrap()
@@ -1470,7 +1470,7 @@ async fn an_agent_on_a_host_that_is_not_this_fleets_is_refused() {
     let dial_msg = |msg: AgentMsg| {
         let url = url.clone();
         async move {
-            let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+            let (mut ws, _) = fcvm::tls_provider::ws_connect(url).await.unwrap();
             ws.send(Message::Text(serde_json::to_string(&msg).unwrap().into()))
                 .await
                 .unwrap();
@@ -1496,7 +1496,7 @@ async fn an_agent_on_a_host_that_is_not_this_fleets_is_refused() {
     let mut req = url.as_str().into_client_request().unwrap();
     req.headers_mut()
         .insert("cf-connecting-ip", "2001:db8:7:7::42".parse().unwrap());
-    let (mut ok6, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    let (mut ok6, _) = fcvm::tls_provider::ws_connect(req).await.unwrap();
     ok6.send(Message::Text(
         serde_json::to_string(&bare_hello("i-0aaaaaaaaaaaaaaa1"))
             .unwrap()
@@ -1580,7 +1580,7 @@ async fn an_agent_registers_from_each_of_its_hosts_sources_on_its_own() {
                     req.headers_mut()
                         .insert("cf-connecting-ip", ip.parse().unwrap());
                 }
-                let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+                let (mut ws, _) = fcvm::tls_provider::ws_connect(req).await.unwrap();
                 ws.send(Message::Text(
                     serde_json::to_string(&bare_hello("i-0aaaaaaaaaaaaaaa1"))
                         .unwrap()
@@ -1646,7 +1646,7 @@ async fn pings_get_the_server_clock_and_garbage_gets_an_error() {
 async fn the_agent_socket_answers_pings() {
     let c = coordinator_with(Opts::default()).await;
     let url = c.url.replace("/live", "/agent");
-    let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let (mut ws, _) = fcvm::tls_provider::ws_connect(url).await.unwrap();
     let hello = AgentMsg::Hello {
         host: "gpu-a".into(),
         arch: "x86_64".into(),
@@ -2644,7 +2644,7 @@ async fn live_refuses_origins_it_was_not_given() {
         r.headers_mut().insert("origin", o.parse().unwrap());
         r
     };
-    match tokio_tungstenite::connect_async(with_origin("https://evil.example")).await {
+    match fcvm::tls_provider::ws_connect(with_origin("https://evil.example")).await {
         Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
             assert_eq!(resp.status(), 403)
         }
@@ -2652,18 +2652,16 @@ async fn live_refuses_origins_it_was_not_given() {
         Ok(_) => panic!("a foreign origin must get 403, got a socket"),
     }
     let tricky =
-        tokio_tungstenite::connect_async(with_origin(&format!("http://{host}.evil.example"))).await;
+        fcvm::tls_provider::ws_connect(with_origin(&format!("http://{host}.evil.example"))).await;
     assert!(tricky.is_err(), "a look-alike origin must be refused");
     for ok in ["https://wall.example".to_string(), format!("http://{host}")] {
-        let (mut ws, _) = tokio_tungstenite::connect_async(with_origin(&ok))
+        let (mut ws, _) = fcvm::tls_provider::ws_connect(with_origin(&ok))
             .await
             .unwrap_or_else(|e| panic!("{ok} must be allowed: {e}"));
         let first = ws.next().await.unwrap().unwrap();
         assert!(first.to_text().unwrap().contains("hello"));
     }
-    let (mut ws, _) = tokio_tungstenite::connect_async(url.as_str())
-        .await
-        .unwrap();
+    let (mut ws, _) = fcvm::tls_provider::ws_connect(url.as_str()).await.unwrap();
     assert!(ws.next().await.unwrap().is_ok());
 }
 
@@ -5493,7 +5491,7 @@ async fn a_notice_reaches_only_the_launcher_of_its_instance() {
     let renders_id = renders.present("us-east-1")[0].id.clone();
     let gpu_id = gpu.present("us-east-1")[0].id.clone();
     let mut pages = dial_pages_agent_on(&url, &renders_id).await;
-    let (mut wall, _) = tokio_tungstenite::connect_async(url.replace("/live", "/agent").as_str())
+    let (mut wall, _) = fcvm::tls_provider::ws_connect(url.replace("/live", "/agent").as_str())
         .await
         .unwrap();
     let hello = json!({"type": "hello", "host": gpu_id, "arch": "x86_64", "capacity": 1,
@@ -6262,7 +6260,7 @@ async fn a_poster_plan_names_only_placed_aggregators() {
 async fn an_agent_can_dial_the_agent_websocket() {
     let c = coordinator_with(Opts::default()).await;
     let agent_url = c.url.replace("/live", "/agent");
-    let (mut ws, _) = tokio_tungstenite::connect_async(agent_url.as_str())
+    let (mut ws, _) = fcvm::tls_provider::ws_connect(agent_url.as_str())
         .await
         .unwrap();
     let hello = json!({"type": "hello", "host": "gpu-dial", "arch": "x86_64",
@@ -7151,7 +7149,7 @@ async fn coord_process(state: &std::path::Path) -> CoordProcess {
 /// An agent on the coordinator's `/agent` socket with two GPUs: with one tile on the wall, the
 /// second is the standby GPU a claim takes.
 async fn dial_agent(live: &str) -> Ws {
-    let (mut ws, _) = tokio_tungstenite::connect_async(live.replace("/live", "/agent").as_str())
+    let (mut ws, _) = fcvm::tls_provider::ws_connect(live.replace("/live", "/agent").as_str())
         .await
         .unwrap();
     let hello = json!({"type": "hello", "host": "gpu-a", "arch": "x86_64", "capacity": 2,
@@ -7255,7 +7253,7 @@ async fn dial_pages_agent(live: &str) -> Ws {
 
 /// [`dial_pages_agent`] for the host named `host`.
 async fn dial_pages_agent_on(live: &str, host: &str) -> Ws {
-    let (mut ws, _) = tokio_tungstenite::connect_async(live.replace("/live", "/agent").as_str())
+    let (mut ws, _) = fcvm::tls_provider::ws_connect(live.replace("/live", "/agent").as_str())
         .await
         .unwrap();
     let hello = json!({"type": "hello", "host": host, "arch": "aarch64", "capacity": 0,

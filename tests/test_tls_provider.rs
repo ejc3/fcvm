@@ -1,9 +1,9 @@
-//! Ring is the only rustls CryptoProvider compiled into fcvm. tokio-tungstenite's
-//! `ClientConfig::builder()` picks it without a process default (and panics when ring and
-//! aws-lc-rs are both compiled in); reqwest, built with `rustls-no-provider`, needs ring
-//! installed first, which `fcvm::tls_provider::client_builder` does. These tests drive the
-//! same entry points as `src/fleet/agent/dial.rs` (`client_async_tls`) and the reqwest
-//! clients against a local TLS server with a test certificate.
+//! Ring is the only rustls CryptoProvider compiled into fcvm's Cargo build. reqwest, built
+//! with `rustls-no-provider`, needs ring installed first, which
+//! `fcvm::tls_provider::client_builder` does. WebSocket dials pass the same rustls config
+//! through `fcvm::tls_provider::ws_client_tls` and `ws_connect`. These tests drive the agent's
+//! dial path (`src/fleet/agent/dial.rs`) and the reqwest clients against a local TLS server
+//! with a test certificate.
 
 use std::sync::Arc;
 
@@ -57,9 +57,9 @@ async fn tls_server(serve_http: bool) -> TestServer {
     TestServer { port, cert }
 }
 
-/// The agent's dial path: `client_async_tls` over a connected TCP stream. The test
-/// certificate is not in the bundled web roots, so the handshake must reach the server and
-/// be refused for the certificate, not panic while building the client config.
+/// The agent's dial path: `ws_client_tls` over a connected TCP stream. The test certificate is
+/// not in the bundled web roots, so the handshake must reach the server and be refused for the
+/// certificate, not panic while building the client config.
 #[tokio::test]
 async fn the_agents_wss_dial_builds_its_tls_config_without_a_default_provider() {
     assert!(
@@ -74,7 +74,7 @@ async fn the_agents_wss_dial_builds_its_tls_config_without_a_default_provider() 
         format!("wss://localhost:{}/", server.port),
     )
     .unwrap();
-    let err = tokio_tungstenite::client_async_tls(request, tcp)
+    let err = fcvm::tls_provider::ws_client_tls(request, tcp)
         .await
         .expect_err("a certificate outside the web roots must be refused");
     let text = err.to_string().to_lowercase();

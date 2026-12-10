@@ -55,7 +55,7 @@ async fn stream(
     fps: u32,
     events: &mpsc::Sender<TileEvent>,
 ) -> anyhow::Result<()> {
-    let (mut ws, _) = tokio_tungstenite::connect_async(url).await?;
+    let (mut ws, _) = crate::tls_provider::ws_connect(url).await?;
     if let Some(token) = admit {
         use futures_util::SinkExt;
         ws.send(Message::Text(super::admit_first_message(token).into()))
