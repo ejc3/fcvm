@@ -3849,6 +3849,7 @@ async fn test_a_clone_inherits_no_dirty_page_cache() -> Result<()> {
             "--tag",
             &snapshot_name,
         ])
+        .env("RUST_LOG", "warn,fcvm=info")
         .output()
         .await
         .context("running snapshot create")?;
@@ -3857,6 +3858,13 @@ async fn test_a_clone_inherits_no_dirty_page_cache() -> Result<()> {
         output.status.success(),
         "snapshot create failed: {}",
         String::from_utf8_lossy(&output.stderr)
+    );
+    // The prepare's report reaches the create's log, so a host can see what the
+    // write-back cost.
+    let create_log = String::from_utf8_lossy(&output.stderr);
+    anyhow::ensure!(
+        create_log.contains("snapshot prepare wrote the page cache back"),
+        "the snapshot create's log does not carry the prepare's write-back report:\n{create_log}"
     );
 
     let (_clone_child, clone_pid) = common::spawn_fcvm_with_logs(
