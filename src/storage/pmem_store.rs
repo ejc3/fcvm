@@ -1994,11 +1994,8 @@ impl StreamDigest {
 
 /// Whether `bytes` are all zero, 16 at a time where it can.
 fn is_zero(bytes: &[u8]) -> bool {
-    let mut words = bytes.chunks_exact(16);
-    words
-        .by_ref()
-        .all(|word| u128::from_ne_bytes(word.try_into().unwrap()) == 0)
-        && words.remainder().iter().all(|byte| *byte == 0)
+    let (words, rest) = bytes.as_chunks::<16>();
+    words.iter().all(|word| u128::from_ne_bytes(*word) == 0) && rest.iter().all(|byte| *byte == 0)
 }
 
 /// Call `each` with the start and end of every data run of `file` in `start..end`, clipped to

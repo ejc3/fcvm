@@ -624,8 +624,9 @@ pub fn main_if_agent() -> Option<Result<()>> {
 }
 
 /// The executable to start an agent from: this process's own when its `main` begins with
-/// [`main_if_agent`], otherwise the `fcvm` beside it or one directory up (a test binary in
-/// `target/<profile>/deps`).
+/// [`main_if_agent`], otherwise the `fcvm` of this process's build
+/// ([`crate::cargo_layout::find_build_binary`]): beside it, or, for a test binary, in the
+/// profile directory Cargo built it in.
 pub fn executable() -> Result<std::path::PathBuf> {
     executable_for(
         CAN_BE_AGENT.load(std::sync::atomic::Ordering::Relaxed),
@@ -633,7 +634,7 @@ pub fn executable() -> Result<std::path::PathBuf> {
     )
 }
 
-fn executable_for(
+pub(crate) fn executable_for(
     can_be_agent: bool,
     current: impl FnOnce() -> Result<std::path::PathBuf>,
 ) -> Result<std::path::PathBuf> {
@@ -644,20 +645,13 @@ fn executable_for(
         return Ok("/proc/self/exe".into());
     }
     let current = current()?;
-    let mut tried = Vec::new();
-    for dir in current.ancestors().skip(1).take(2) {
-        let candidate = dir.join("fcvm");
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-        tried.push(candidate.display().to_string());
-    }
-    bail!(
-        "no fcvm binary to start the namespace agent from: {} does not run one itself, and \
-         none of {} exists (build fcvm first)",
-        current.display(),
-        tried.join(", ")
-    )
+    crate::cargo_layout::find_build_binary(&current, "fcvm").with_context(|| {
+        format!(
+            "no fcvm binary to start the namespace agent from: {} does not run one itself \
+             (build fcvm first)",
+            current.display()
+        )
+    })
 }
 
 /// `fcvm __netns-agent <channel fd> <owner pid>`: create the namespaces, hold them, serve

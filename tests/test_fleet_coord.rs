@@ -91,6 +91,21 @@ struct Coord {
     handle: Handle,
 }
 
+/// Takes one from `n` unless it is zero, and says whether it did. A compare-exchange loop, because
+/// `fetch_update` is deprecated in Rust 1.100 and its replacement `try_update` is newer than the crate's
+/// rust-version.
+fn take_one(n: &std::sync::atomic::AtomicU32) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut cur = n.load(SeqCst);
+    while cur > 0 {
+        match n.compare_exchange_weak(cur, cur - 1, SeqCst, SeqCst) {
+            Ok(_) => return true,
+            Err(now) => cur = now,
+        }
+    }
+    false
+}
+
 async fn coordinator_with(o: Opts) -> Coord {
     let (handle, _actor) = start(
         State::new(o.config, now_ms()),
@@ -7509,10 +7524,7 @@ async fn fake_ec2_api(api: FakeEc2Api) -> String {
                 match action {
                     "RunInstances" => {
                         tokio::time::sleep(api.run_delay).await;
-                        let throttled = api
-                            .throttle_runs
-                            .fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |n| n.checked_sub(1))
-                            .is_ok();
+                        let throttled = take_one(&api.throttle_runs);
                         if throttled {
                             return (
                                 StatusCode::SERVICE_UNAVAILABLE,
@@ -7584,10 +7596,7 @@ async fn fake_ec2_api(api: FakeEc2Api) -> String {
                                 }
                             }
                         }
-                        let lost = api
-                            .lose_fleet_answers
-                            .fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |n| n.checked_sub(1))
-                            .is_ok();
+                        let lost = take_one(&api.lose_fleet_answers);
                         if lost {
                             return (
                                 StatusCode::SERVICE_UNAVAILABLE,
