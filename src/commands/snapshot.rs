@@ -4317,10 +4317,6 @@ async fn cmd_snapshot_run_inner(
     // `--restore`, so the Firecracker MemoryBackend below is unused for it.
     let is_ch = snapshot_config.metadata.hypervisor == crate::hypervisor::Backend::CloudHypervisor;
 
-    // The generation's write set (storage::write_set), for a File-backend restore on a
-    // Firecracker that takes one: earlier builds refuse `write_set_path`, so a clone on one
-    // neither records a set nor sends one.
-    let mut write_set_target: Option<crate::storage::write_set::Target> = None;
     // The recording's claim, taken before the restore by the one clone that records the
     // generation's set: that clone is restored without a set, provisional or recorded.
     let mut write_set_claim: Option<crate::storage::write_set::Claim> = None;
@@ -4526,8 +4522,11 @@ async fn cmd_snapshot_run_inner(
                 },
             }
         } else {
-            // Taken now, while the generation this clone restores is the one on disk.
-            write_set_target = write_set_for_restore(
+            // The generation's write set (storage::write_set), for a File-backend restore on a
+            // Firecracker that takes one: earlier builds refuse `write_set_path`, so a clone
+            // on one neither records a set nor sends one. Taken now, while the generation this
+            // clone restores is the one on disk.
+            let write_set_target = write_set_for_restore(
                 super::common::find_firecracker_with_version(&runtime_config)
                     .ok()
                     .map(|(_, version)| version),

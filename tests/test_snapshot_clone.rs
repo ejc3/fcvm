@@ -3943,13 +3943,19 @@ async fn test_snapshot_export_delete_import_restores() -> Result<()> {
         );
         let imported_files = snapshot_files(&snapshot_dir)?;
         // The config is rewritten, and the working set's lock file belongs to the host: an
-        // archive does not carry it and an import makes none.
+        // archive does not carry it and an import makes none. Nor does it carry a write set
+        // (the snapshot's own, its claim, or the provisional one a snapshot of a restored VM
+        // starts with): each is named for this host's generation key, and the imported
+        // snapshot's first File-backend clone records its own.
         let without_config = |files: &[(std::path::PathBuf, u64)]| {
             files
                 .iter()
                 .filter(|(name, _)| {
                     name != std::path::Path::new("config.json")
                         && name != std::path::Path::new("memory.bin.working-set.lock")
+                        && !name
+                            .to_string_lossy()
+                            .contains(fcvm::storage::write_set::SIDECAR_MARK)
                 })
                 .cloned()
                 .collect::<Vec<_>>()
