@@ -2047,7 +2047,7 @@ fn no_workflow_run_consumer_names_a_workflow_that_runs_on_a_schedule() {
 fn assert_runs_the_release_check(file: &str, name: &str, job: &YamlValue) {
     assert_eq!(
         job["runs-on"].as_str(),
-        Some("ubuntu-latest"),
+        Some("ubuntu-24.04"),
         "{file}: `{name}` needs no self-hosted runner"
     );
     let minutes = job["timeout-minutes"]
