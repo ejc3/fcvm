@@ -7,16 +7,44 @@
 //! teardown. The kernel ends the child processes (pdeathsig) and releases locks; every
 //! other resource stays.
 //!
-//! An owner record makes each of them reclaimable. Its files live in
-//! `<data_dir>/reclaim/<euid>/<b>/`, where `<b>` is the bucket of the owner's id
+//! An owner record makes each of them reclaimable. Its files live in an owner directory,
+//! `<area>/reclaim/<euid>/<b>/`, where `<b>` is the bucket of the owner's id
 //! (`crate::store_buckets`, 256 buckets, each made by the first launch that needs it), so that owners
-//! beginning and completing together share each directory's lock with one start in 256:
+//! beginning and completing together share each directory's lock with one start in 256.
+//! There are two areas:
+//!
+//! - **This boot's runtime directory** (`crate::paths::runtime_dir`, a tmpfs under `/run`
+//!   where root has made one): VM starts ([`Owner::begin_vm`]). Every record operation is a
+//!   create, rename or unlink in the owner directory, and on the store each of those waited
+//!   out the btrfs commit that every clone's subvolume snapshot forces. Measured per clone at
+//!   512 starts in flight on an m8gd.metal-48xl: 452 ms p50 from the loaded snapshot
+//!   configuration to the memory load with the records on the store, 67 ms on tmpfs. Such a
+//!   record goes with the boot, so it names only what goes with the boot (kernel objects,
+//!   directories in the runtime directory) and the VM's own disk directory, which the disk
+//!   scan below finds without it; anything else is refused when it is recorded.
+//! - **The store**, `<data_dir>/reclaim/`: every other owner ([`Owner::begin`]), whose files
+//!   (temporaries, staging directories, memory files) outlive a reboot under names nothing
+//!   can enumerate.
 //!
 //! | step | what the owner does |
 //! |------|----------------------|
-//! | [`Owner::begin`] | creates `<id>.lock` and holds an exclusive flock on it until it completes or exits |
+//! | [`Owner::begin`], [`Owner::begin_vm`] | creates `<id>.lock` and holds an exclusive flock on it until it completes or exits |
 //! | [`record`] | adds the resource to `<id>.json` (written under a temporary name and renamed) before creating it |
 //! | [`complete`] | at the end of teardown, undoes what is still recorded and deletes both files |
+//!
+//! The disk scan: after a reboot the runtime directory is empty, and the disk directory of a
+//! VM the reboot killed (`vm-disks/<b>/<vm_id>` on the store) has no record. Once a boot, the
+//! sweep lists this user's disk directories, then the records in every owner directory of
+//! this user in both areas, and removes each listed disk directory no record names. A VM's
+//! `<id>.lock` exists from before its disk directory is made until after it is removed (a
+//! VM owner never discards its record), so a disk directory listed first and found without
+//! a record second was either removed in between or belongs to a VM of an earlier boot; in
+//! the other order a start between the two listings would lose its directory. A disk
+//! directory is made with the uid of the process that made its owner directory, so this
+//! user's disk directories can only have records in this user's owner directories, which it
+//! can read; another user's are left to that user. An owner directory of this user that
+//! cannot be read stops the scan with nothing removed. `.disk-scan-done` in this boot's
+//! owner directory marks the scan done for the boot.
 //!
 //! [`reclaim_abandoned`] is the sweep. It lists every bucket and takes every owner lock it
 //! can without waiting, so its cost grows with the owners alive. The commands that need the
@@ -46,10 +74,9 @@
 //! random UUID.
 //!
 //! A VM's two directories are two [`Resource::RuntimeDir`] records, each undone on its own.
-//! A reboot empties the runtime directory's tmpfs, so a sweep after one finds that record's
-//! directory gone, which counts as undone, and still removes the disk directory on the
-//! store. A new kind would be dropped as [`Resource::Unknown`] by an fcvm before it, which
-//! would delete the record with the disk directory still there.
+//! A reboot takes the runtime directory with the record; the disk directory on the store is
+//! the disk scan's. A new kind would be dropped as [`Resource::Unknown`] by an fcvm before it,
+//! which would delete the record with the resource still there.
 //!
 //! A snapshot create's staging directory (`<tag>.creating`) is the exception: every create
 //! of one tag stages under that name, so a killed create's record names a directory that a
@@ -74,8 +101,9 @@
 //!
 //! Each user reclaims only the records in its own directory, which it creates mode 0700
 //! and refuses when anyone else can write it, so root never acts on a record another user
-//! wrote. Records stay per data_dir, like the VMs they describe: flock is authoritative
-//! within one kernel, and a data_dir is not shared across nesting levels.
+//! wrote. Records stay per data_dir (and its runtime directory), like the VMs they describe:
+//! flock is authoritative within one kernel, and a data_dir is not shared across nesting
+//! levels.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -305,7 +333,7 @@ fn pick_owner_dir(
 
 /// [`owner_dir`] under an explicit data directory.
 pub fn owner_dir_in(data_dir: &Path) -> Result<PathBuf> {
-    owner_dir_under(data_dir, "reclaim")
+    owner_dir_under(data_dir, AREA)
 }
 
 /// This user's directory under `<data_dir>/<area>/`, made and checked as the owner records'
@@ -671,6 +699,10 @@ struct OwnerState {
 struct Inner {
     id: String,
     dir: OwnerDir,
+    /// For an owner whose record is in this boot's runtime directory ([`Owner::begin_vm`]):
+    /// that runtime directory. Such a record is gone after a reboot, so it may name only
+    /// what goes with the boot or what the disk scan finds ([`Inner::check_boot_record`]).
+    boot_runtime: Option<PathBuf>,
     state: Mutex<OwnerState>,
 }
 
@@ -694,6 +726,28 @@ impl Owner {
 
     /// [`Owner::begin`] in an explicit directory.
     pub fn begin_in(dir: &Path, id: &str) -> Result<Owner> {
+        Self::begin_with(dir, id, None)
+    }
+
+    /// Begin owning the resources of the VM `vm_id`, with the record in this boot's runtime
+    /// directory (`crate::paths::runtime_dir`, bound for writing first) instead of the
+    /// store: a VM start then writes no record on the store, whose directory operations wait
+    /// out the btrfs commits of the clones' subvolume snapshots. The record goes with the
+    /// boot, so it may name only the VM's kernel objects, directories in the runtime
+    /// directory, and its disk directory, which the disk scan finds after a reboot
+    /// ([`reclaim_abandoned`]).
+    pub fn begin_vm(vm_id: &str) -> Result<Owner> {
+        Self::begin_vm_in(&bound_runtime_dir()?, vm_id)
+    }
+
+    /// [`Owner::begin_vm`] for the runtime directory `runtime_dir`: the record is in
+    /// `<runtime_dir>/reclaim/<this user>/`.
+    pub fn begin_vm_in(runtime_dir: &Path, vm_id: &str) -> Result<Owner> {
+        let dir = owner_dir_under(runtime_dir, AREA)?;
+        Self::begin_with(&dir, vm_id, Some(runtime_dir.to_path_buf()))
+    }
+
+    fn begin_with(dir: &Path, id: &str, boot_runtime: Option<PathBuf>) -> Result<Owner> {
         anyhow::ensure!(
             !id.is_empty() && !id.starts_with('.') && !id.contains('/'),
             "invalid owner id {id:?}"
@@ -714,6 +768,7 @@ impl Owner {
         let inner = Arc::new(Inner {
             id: id.to_string(),
             dir: owner_dir,
+            boot_runtime,
             state: Mutex::new(OwnerState {
                 lock: Some(lock),
                 resources: Vec::new(),
@@ -823,7 +878,32 @@ impl Drop for Owner {
 }
 
 impl Inner {
+    /// Refuse, for an owner whose record goes with the boot, a resource that outlives the
+    /// boot and that no sweep of a later boot would find without the record.
+    fn check_boot_record(&self, resource: &Resource) -> Result<()> {
+        let Some(runtime) = &self.boot_runtime else {
+            return Ok(());
+        };
+        let allowed = match resource {
+            Resource::RuntimeDir { path } => {
+                path.starts_with(runtime) || is_vm_disk_dir_of(path, &self.id)
+            }
+            other => other.is_kernel_object(),
+        };
+        if !allowed {
+            bail!(
+                "the owner {} keeps its record in the runtime directory {}, which a reboot \
+                 empties, and {resource} would outlive the record; record it with an owner \
+                 on the store (Owner::begin)",
+                self.id,
+                runtime.display()
+            );
+        }
+        Ok(())
+    }
+
     fn record(&self, resource: Resource) -> Result<()> {
+        self.check_boot_record(&resource)?;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.completed {
             bail!(
@@ -1291,20 +1371,120 @@ pub struct Reclaimed {
     pub remaining: usize,
 }
 
+impl Reclaimed {
+    fn add(&mut self, other: Reclaimed) {
+        self.owners += other.owners;
+        self.resources += other.resources;
+        self.remaining += other.remaining;
+    }
+}
+
+/// One user's owner records: the store's directory and this boot's, and the data directory
+/// whose VM disk directories the disk scan looks at.
+#[derive(Debug, Clone)]
+pub struct Records {
+    /// `<data_dir>/reclaim/<this user>`: owners of files no enumeration finds ([`Owner::begin`]).
+    /// None when it cannot be made or read, and then the disk scan does not run: it could
+    /// not see a record kept there.
+    pub store: Option<PathBuf>,
+    /// `<runtime>/reclaim/<this user>`: VM owners ([`Owner::begin_vm`]). None when the store
+    /// has no runtime directory in this boot, so no VM of this boot.
+    pub boot: Option<PathBuf>,
+    /// The data directory: the disk directories are in its `vm-disks`.
+    pub data_dir: PathBuf,
+}
+
+impl Records {
+    /// This user's records for a command that only reads the runtime binding (setup, an
+    /// import): no boot area when no VM has bound the store in this boot.
+    fn for_reader() -> Self {
+        let boot = match crate::paths::bind_runtime_dir(crate::runtime_dir::Access::Read) {
+            Ok(true) => owner_dir_under(&crate::paths::runtime_dir(), AREA)
+                .map_err(|error| warn!(error = %format!("{error:#}"), "cannot read this boot's owner records"))
+                .ok(),
+            Ok(false) => None,
+            Err(error) => {
+                warn!(error = %format!("{error:#}"), "cannot locate this boot's owner records");
+                None
+            }
+        };
+        Self::with_boot(boot)
+    }
+
+    /// This user's records with this boot's owner directory `boot`.
+    fn with_boot(boot: Option<PathBuf>) -> Self {
+        let store = owner_dir()
+            .map_err(|error| warn!(error = %format!("{error:#}"), "cannot read the store's owner records"))
+            .ok();
+        Self {
+            store,
+            boot,
+            data_dir: crate::paths::data_dir(),
+        }
+    }
+
+    /// Where a launch takes its turn to sweep: this boot's directory, so that a launch that
+    /// does not sweep reads one file off the store.
+    fn turn_dir(&self) -> Option<&Path> {
+        self.boot.as_deref().or(self.store.as_deref())
+    }
+}
+
+/// The area of a data directory, and of a runtime directory, that holds owner records.
+const AREA: &str = "reclaim";
+
+/// The runtime directory, bound for writing: where a VM start keeps its owner record.
+fn bound_runtime_dir() -> Result<PathBuf> {
+    crate::paths::bind_runtime_dir(crate::runtime_dir::Access::Write)
+        .context("binding the runtime directory for the VM's owner record")?;
+    Ok(crate::paths::runtime_dir())
+}
+
+/// This user's owner directory in this boot's runtime directory, for a launch.
+fn boot_owner_dir() -> Result<PathBuf> {
+    owner_dir_under(&bound_runtime_dir()?, AREA)
+}
+
+/// Whether `name` is a VM id: `vm-` and 32 lowercase hex digits (`generate_vm_id`).
+fn is_vm_id(name: &str) -> bool {
+    name.strip_prefix("vm-").is_some_and(|hex| {
+        hex.len() == 32
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// Whether `path` is the disk directory of the VM `id`, `.../vm-disks/<bucket>/<id>`
+/// (`crate::paths::vm_disk_dir`): what the disk scan finds without a record.
+fn is_vm_disk_dir_of(path: &Path, id: &str) -> bool {
+    let bucket = path.parent();
+    is_vm_id(id)
+        && path.file_name() == Some(std::ffi::OsStr::new(id))
+        && bucket.and_then(Path::file_name)
+            == Some(std::ffi::OsStr::new(&crate::store_buckets::name(id)))
+        && bucket.and_then(Path::parent).and_then(Path::file_name)
+            == Some(std::ffi::OsStr::new("vm-disks"))
+}
+
 /// Reclaim what every owner that exited without completing recorded, in this user's
-/// owner directory: the sweep. Called when a command that needs the room starts, and by a
+/// owner directories, the store's and this boot's, and remove the disk directories an
+/// earlier boot left: the sweep. Called when a command that needs the room starts, and by a
 /// VM launch through [`reclaim_abandoned_if_due`]. Never waits on a live owner, and never
 /// fails its caller: what it cannot undo is logged and left for the next sweep.
 pub async fn reclaim_abandoned() -> Reclaimed {
     collect_pmem_temps().await;
-    let dir = match owner_dir() {
-        Ok(dir) => dir,
-        Err(error) => {
-            warn!(error = %format!("{error:#}"), "cannot reclaim resources of exited fcvm processes");
-            return Reclaimed::default();
-        }
-    };
-    reclaim_abandoned_in(&dir).await
+    reclaim_records(&Records::for_reader()).await
+}
+
+/// The sweep of `records`: both owner directories, then the disk scan.
+pub async fn reclaim_records(records: &Records) -> Reclaimed {
+    let mut done = Reclaimed::default();
+    for dir in [&records.store, &records.boot].into_iter().flatten() {
+        done.add(reclaim_abandoned_in(dir).await);
+    }
+    done.add(reclaim_disk_dirs(records).await);
+    done
 }
 
 /// The pmem store keeps its own record of who is using `tmp/`: its lock.
@@ -1324,33 +1504,54 @@ async fn collect_pmem_temps() {
 
 /// [`reclaim_abandoned`] for a VM launch: the sweep, unless one began in this boot less
 /// than [`RECLAIM_EVERY`] ago or another launch is sweeping now. A launch that does not
-/// sweep opens and reads one stamp, whatever the number of VMs running.
+/// sweep opens and reads one stamp, in this boot's runtime directory, whatever the number of
+/// VMs running.
 pub async fn reclaim_abandoned_if_due() -> Reclaimed {
-    let dir = match owner_dir() {
+    let boot = match boot_owner_dir() {
         Ok(dir) => dir,
         Err(error) => {
             warn!(error = %format!("{error:#}"), "cannot reclaim resources of exited fcvm processes");
             return Reclaimed::default();
         }
     };
-    reclaim_abandoned_if_due_in(&dir, crate::sweep::RECLAIM.interval()).await
-}
-
-/// [`reclaim_abandoned_if_due`] in an explicit owner directory, with an explicit interval.
-/// The pmem store's temps are collected with the sweep, as [`reclaim_abandoned`] does.
-pub async fn reclaim_abandoned_if_due_in(path: &Path, every: std::time::Duration) -> Reclaimed {
-    // With a zero interval every launch has a turn, beside whichever launch is sweeping.
-    let _sweeping = match take_sweep(path, every) {
-        Ok(Some(turn)) => Some(turn),
-        // Swept lately, or being swept by another launch.
-        Ok(None) => return Reclaimed::default(),
-        Err(error) => {
-            warn!(dir = %path.display(), error = %format!("{error:#}"), "cannot tell whether a sweep is due; sweeping");
-            None
-        }
+    // Only a launch that sweeps reads the store's owner directory.
+    let Some(_sweeping) = take_turn(&boot, crate::sweep::RECLAIM.interval()) else {
+        return Reclaimed::default();
     };
     collect_pmem_temps().await;
-    reclaim_abandoned_in(path).await
+    reclaim_records(&Records::with_boot(Some(boot))).await
+}
+
+/// [`reclaim_abandoned_if_due`] for explicit records, with an explicit interval: the turn
+/// is taken in [`Records::turn_dir`]. The pmem store's temps are collected with the sweep,
+/// as [`reclaim_abandoned`] does.
+pub async fn reclaim_abandoned_if_due_in(
+    records: &Records,
+    every: std::time::Duration,
+) -> Reclaimed {
+    let Some(turn_dir) = records.turn_dir() else {
+        return Reclaimed::default();
+    };
+    let Some(_sweeping) = take_turn(turn_dir, every) else {
+        return Reclaimed::default();
+    };
+    collect_pmem_temps().await;
+    reclaim_records(records).await
+}
+
+/// Whether this launch sweeps: `Some` holds the turn (or nothing, when the turn could not be
+/// read and the launch sweeps anyway); `None` when another launch swept lately or sweeps now.
+fn take_turn(path: &Path, every: std::time::Duration) -> Option<Option<crate::sweep::Turn>> {
+    // With a zero interval every launch has a turn, beside whichever launch is sweeping.
+    match take_sweep(path, every) {
+        Ok(Some(turn)) => Some(Some(turn)),
+        // Swept lately, or being swept by another launch.
+        Ok(None) => None,
+        Err(error) => {
+            warn!(dir = %path.display(), error = %format!("{error:#}"), "cannot tell whether a sweep is due; sweeping");
+            Some(None)
+        }
+    }
 }
 
 /// Set the stamp of the owner directory `path` to a sweep that began `ago` before now, for
@@ -1379,21 +1580,24 @@ const CONTENTION_SWEEP_WAIT: std::time::Duration = std::time::Duration::from_sec
 /// freeing what the launch needs and two sweeps at once undo the same records no faster;
 /// then it sweeps itself, since the other listed the records before this launch was refused.
 pub async fn reclaim_abandoned_on_contention() -> Reclaimed {
-    let dir = match owner_dir() {
+    let boot = match boot_owner_dir() {
         Ok(dir) => dir,
         Err(error) => {
             warn!(error = %format!("{error:#}"), "cannot reclaim resources of exited fcvm processes");
             return Reclaimed::default();
         }
     };
-    reclaim_abandoned_on_contention_in(&dir, CONTENTION_SWEEP_WAIT).await
+    reclaim_abandoned_on_contention_in(&Records::with_boot(Some(boot)), CONTENTION_SWEEP_WAIT).await
 }
 
-/// [`reclaim_abandoned_on_contention`] in an explicit owner directory, with an explicit wait.
+/// [`reclaim_abandoned_on_contention`] for explicit records, with an explicit wait.
 pub async fn reclaim_abandoned_on_contention_in(
-    path: &Path,
+    records: &Records,
     wait: std::time::Duration,
 ) -> Reclaimed {
+    let Some(path) = records.turn_dir() else {
+        return reclaim_records(records).await;
+    };
     let deadline = tokio::time::Instant::now() + wait;
     let _sweeping = loop {
         let taken = OwnerDir::open(path).and_then(|dir| crate::sweep::turn_now(&dir.sweep_place()));
@@ -1410,7 +1614,200 @@ pub async fn reclaim_abandoned_on_contention_in(
             }
         }
     };
-    reclaim_abandoned_in(path).await
+    reclaim_records(records).await
+}
+
+/// In this boot's owner directory: set once the disk scan has run in this boot and left
+/// nothing behind, and the lock a scan holds. Dotted, and ending in neither `.lock` nor
+/// `.json`, so no sweep takes them for an owner's.
+const DISK_SCAN_DONE: &str = ".disk-scan-done";
+const DISK_SCAN_LOCK: &str = ".disk-scan-lock";
+
+/// Remove the disk directories of this user's VMs that no owner record names: what VMs of
+/// an earlier boot left, whose records went with that boot's runtime directory. Once a boot
+/// per user, because a VM of this boot always has a record from before its disk directory
+/// exists until after it is gone (see the module documentation).
+async fn reclaim_disk_dirs(records: &Records) -> Reclaimed {
+    reclaim_disk_dirs_with(records, nix::unistd::geteuid().as_raw(), || {}).await
+}
+
+/// [`reclaim_disk_dirs`] as the uid `euid`, running `between` after the disk directories are
+/// listed and before the records are: the tests' hook into the window the order closes.
+async fn reclaim_disk_dirs_with(records: &Records, euid: u32, between: impl FnOnce()) -> Reclaimed {
+    let mut done = Reclaimed::default();
+    let (Some(boot), Some(store)) = (&records.boot, &records.store) else {
+        return done;
+    };
+    let scan = || -> Result<Option<(Flock<File>, Vec<DiskDir>)>> {
+        let boot = OwnerDir::open(boot)?;
+        if boot.identity(DISK_SCAN_DONE)?.is_some() {
+            return Ok(None);
+        }
+        let lock = boot
+            .open_file(
+                DISK_SCAN_LOCK,
+                nix::fcntl::OFlag::O_CREAT | nix::fcntl::OFlag::O_WRONLY,
+            )
+            .with_context(|| format!("opening {}", boot.display(DISK_SCAN_LOCK)))?;
+        let lock = match Flock::lock(lock, FlockArg::LockExclusiveNonblock) {
+            Ok(lock) => lock,
+            // Another sweep is scanning.
+            Err((_, nix::errno::Errno::EWOULDBLOCK)) => return Ok(None),
+            Err((_, error)) => {
+                return Err(error)
+                    .with_context(|| format!("locking {}", boot.display(DISK_SCAN_LOCK)))
+            }
+        };
+        if boot.identity(DISK_SCAN_DONE)?.is_some() {
+            return Ok(None);
+        }
+        // The disk directories first, the records after: see the module documentation.
+        let disks = disk_dirs_of(&records.data_dir, euid)?;
+        between();
+        let mut recorded = std::collections::HashSet::new();
+        for area in [store.as_path(), boot.path.as_path()] {
+            let area = area.parent().context("an owner directory has a parent")?;
+            recorded.extend(recorded_ids(area, euid)?);
+        }
+        let orphans = disks
+            .into_iter()
+            .filter(|(id, _)| !recorded.contains(id))
+            .collect();
+        Ok(Some((lock, orphans)))
+    };
+    let (lock, orphans) = match scan() {
+        Ok(Some(found)) => found,
+        Ok(None) => return done,
+        Err(error) => {
+            warn!(error = %format!("{error:#}"), "cannot scan for disk directories of an earlier boot; removing none");
+            return done;
+        }
+    };
+    for (id, path) in orphans {
+        match remove_tree(&path).await {
+            Undo::Done => {
+                info!(vm_id = %id, dir = %path.display(), "removed a disk directory no owner records, left by a VM of an earlier boot");
+                done.resources += 1;
+            }
+            Undo::Kept(why) | Undo::InUse(why) => {
+                warn!(vm_id = %id, dir = %path.display(), reason = %why, "cannot remove a disk directory of an earlier boot yet");
+                done.remaining += 1;
+            }
+        }
+    }
+    if done.remaining == 0 {
+        let marked = OwnerDir::open(boot).and_then(|boot| {
+            boot.open_file(
+                DISK_SCAN_DONE,
+                nix::fcntl::OFlag::O_CREAT | nix::fcntl::OFlag::O_WRONLY,
+            )
+            .with_context(|| format!("creating {}", boot.display(DISK_SCAN_DONE)))
+        });
+        if let Err(error) = marked {
+            warn!(error = %format!("{error:#}"), "cannot mark the disk scan done; the next sweep scans again");
+        }
+    }
+    drop(lock);
+    done
+}
+
+/// A VM's disk directory: its vm id and its path.
+type DiskDir = (String, PathBuf);
+
+/// The disk directories in `<data_dir>/vm-disks/<bucket>/` that are directories owned by
+/// `euid`.
+fn disk_dirs_of(data_dir: &Path, euid: u32) -> Result<Vec<DiskDir>> {
+    let vm_disks = data_dir.join("vm-disks");
+    let mut found = Vec::new();
+    let buckets = match std::fs::read_dir(&vm_disks) {
+        Ok(buckets) => buckets,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(found),
+        Err(error) => return Err(error).with_context(|| format!("listing {}", vm_disks.display())),
+    };
+    for bucket in buckets {
+        let bucket = bucket.with_context(|| format!("listing {}", vm_disks.display()))?;
+        if !bucket
+            .file_name()
+            .to_str()
+            .is_some_and(crate::store_buckets::is_name)
+        {
+            continue;
+        }
+        let entries = match std::fs::read_dir(bucket.path()) {
+            Ok(entries) => entries,
+            // A file, or a bucket that went: nothing of ours.
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::ENOTDIR) | Some(libc::ENOENT)
+                ) =>
+            {
+                continue
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("listing {}", bucket.path().display()))
+            }
+        };
+        for entry in entries {
+            let entry = entry.with_context(|| format!("listing {}", bucket.path().display()))?;
+            let Some(id) = entry
+                .file_name()
+                .to_str()
+                .filter(|n| is_vm_id(n))
+                .map(String::from)
+            else {
+                continue;
+            };
+            let path = entry.path();
+            match std::fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.is_dir() && metadata.uid() == euid => {
+                    found.push((id, path))
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| format!("reading {}", path.display()))
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The ids of every owner record in every owner directory owned by `euid` under `area`
+/// (`<data_dir>/reclaim` or `<runtime>/reclaim`). A disk directory owned by `euid` was made
+/// by a process of that uid, whose owner directory has the same owner, so these are all the
+/// records that can name it. An owner directory of `euid` that cannot be opened is an error:
+/// a record in it cannot be ruled out.
+fn recorded_ids(area: &Path, euid: u32) -> Result<Vec<String>> {
+    let mut ids = Vec::new();
+    let owners = match std::fs::read_dir(area) {
+        Ok(owners) => owners,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(ids),
+        Err(error) => return Err(error).with_context(|| format!("listing {}", area.display())),
+    };
+    for owner in owners {
+        let owner = owner.with_context(|| format!("listing {}", area.display()))?;
+        let path = owner.path();
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() && metadata.uid() == euid => {}
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+        }
+        for dir in OwnerDir::open(&path)?.record_dirs()? {
+            for name in dir.names()? {
+                if let Some(id) = name
+                    .strip_suffix(".lock")
+                    .or_else(|| name.strip_suffix(".json"))
+                    .or_else(|| name.strip_suffix(".json.tmp"))
+                {
+                    ids.push(id.to_string());
+                }
+            }
+        }
+    }
+    Ok(ids)
 }
 
 /// [`reclaim_abandoned`] in an explicit owner directory: every bucket of it, and the
@@ -1542,21 +1939,45 @@ mod tests {
     use super::*;
     use crate::sweep::{Sweep, LOCK as SWEEP_LOCK, STAMP as SWEEP_STAMP};
 
-    /// The owner records as a caller of the sweep (`crate::sweep::testing`): an owner
-    /// directory, owners that ended without completing, and what a launch does.
+    /// The owner records as a caller of the sweep (`crate::sweep::testing`): a data
+    /// directory with the store's owner directory and a runtime directory with this boot's,
+    /// owners of both kinds that ended without completing, and what a launch does. The turn
+    /// is taken in this boot's directory.
     struct RecordsOfALaunch {
         root: tempfile::TempDir,
-        dir: PathBuf,
+        runtime: PathBuf,
+        records: Records,
     }
 
     impl RecordsOfALaunch {
-        /// Begin an owner that has recorded one temporary file.
-        fn owner(&self, name: &str) -> (PathBuf, Owner) {
-            let temp = self.root.path().join(format!("{name}.tmp"));
+        /// Begin an owner that has recorded one resource: for an even `n` a VM owner in
+        /// this boot's directory with a directory in the runtime directory, for an odd one
+        /// an owner on the store with a temporary file.
+        fn owner(&self, kind: &str, n: usize) -> (PathBuf, Owner) {
+            if n.is_multiple_of(2) {
+                let vm_id = format!("vm-{}", uuid::Uuid::new_v4().simple());
+                let dir = self.runtime.join("vm").join(&vm_id);
+                let owner = Owner::begin_vm_in(&self.runtime, &vm_id).unwrap();
+                owner
+                    .record(Resource::RuntimeDir { path: dir.clone() })
+                    .unwrap();
+                std::fs::create_dir_all(&dir).unwrap();
+                return (dir, owner);
+            }
+            let temp = self.root.path().join(format!("{kind}-{n}.tmp"));
             std::fs::write(&temp, b"x").unwrap();
-            let owner = Owner::begin_in(&self.dir, name).unwrap();
+            let store = self.records.store.as_ref().unwrap();
+            let owner = Owner::begin_in(
+                store,
+                &format!("{kind}-{n}-{}", uuid::Uuid::new_v4().simple()),
+            )
+            .unwrap();
             owner.record(Resource::Temp { path: temp.clone() }).unwrap();
             (temp, owner)
+        }
+
+        fn boot(&self) -> &Path {
+            self.records.boot.as_deref().unwrap()
         }
     }
 
@@ -1564,18 +1985,22 @@ mod tests {
         const SWEEP: &'static Sweep = &crate::sweep::RECLAIM;
 
         fn new() -> Self {
-            let (root, dir) = test_dir();
-            Self { root, dir }
+            let (root, runtime, records) = two_areas();
+            Self {
+                root,
+                runtime,
+                records,
+            }
         }
 
         fn abandon(&self, n: usize) -> PathBuf {
             // Dropped without completing, as a killed fcvm leaves it.
-            self.owner(&format!("vm-dead-{n}")).0
+            self.owner("dead", n).0
         }
 
         fn live(&self, n: usize) -> (PathBuf, Box<dyn std::any::Any>) {
-            let (temp, owner) = self.owner(&format!("vm-live-{n}"));
-            (temp, Box::new(owner))
+            let (path, owner) = self.owner("live", n);
+            (path, Box::new(owner))
         }
 
         fn start(&self, every: std::time::Duration) {
@@ -1583,26 +2008,406 @@ mod tests {
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(reclaim_abandoned_if_due_in(&self.dir, every));
+                .block_on(reclaim_abandoned_if_due_in(&self.records, every));
         }
 
         fn with_place<R>(&self, f: impl FnOnce(&crate::sweep::Place) -> R) -> R {
-            f(&OwnerDir::open(&self.dir).unwrap().sweep_place())
+            f(&OwnerDir::open(self.boot()).unwrap().sweep_place())
         }
 
         fn listed(&self) -> Vec<PathBuf> {
-            let mut dirs = vec![self.dir.clone()];
-            dirs.extend(
-                crate::store_buckets::names()
-                    .chain(OLD_BUCKETS.chars().map(String::from))
-                    .map(|bucket| self.dir.join(bucket))
-                    .filter(|bucket| bucket.is_dir()),
-            );
+            let vm_disks = self.records.data_dir.join("vm-disks");
+            let mut dirs = vec![vm_disks.clone()];
+            for owners in [self.records.store.as_deref().unwrap(), self.boot()] {
+                dirs.push(owners.to_path_buf());
+                dirs.extend(
+                    crate::store_buckets::names()
+                        .chain(OLD_BUCKETS.chars().map(String::from))
+                        .map(|bucket| owners.join(bucket))
+                        .filter(|bucket| bucket.is_dir()),
+                );
+            }
             dirs
         }
     }
 
+    /// A data directory whose store owner directory exists, a runtime directory in it with
+    /// this boot's owner directory, and an empty `vm-disks`.
+    fn two_areas() -> (tempfile::TempDir, PathBuf, Records) {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = root.path().join("run").join("boot-test");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::create_dir_all(root.path().join("vm-disks")).unwrap();
+        let records = Records {
+            store: Some(owner_dir_in(root.path()).unwrap()),
+            boot: Some(owner_dir_under(&runtime, AREA).unwrap()),
+            data_dir: root.path().to_path_buf(),
+        };
+        (root, runtime, records)
+    }
+
+    /// Records with the one owner directory `dir`, on the store: no boot area, so no disk
+    /// scan, and the turn is taken in `dir`.
+    fn only(dir: &Path) -> Records {
+        Records {
+            store: Some(dir.to_path_buf()),
+            boot: None,
+            data_dir: dir.join("no-data-dir"),
+        }
+    }
+
     crate::sweep::testing::caller_matrix!(RecordsOfALaunch);
+
+    /// Every file and directory under `root`, but the runtime directory `run/` in it.
+    fn store_tree(root: &Path) -> Vec<PathBuf> {
+        fn walk(dir: &Path, skip: &Path, out: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path == skip {
+                    continue;
+                }
+                out.push(path.clone());
+                if entry.file_type().unwrap().is_dir() {
+                    walk(&path, skip, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, &root.join("run"), &mut out);
+        out.sort();
+        out
+    }
+
+    /// A VM start's owner, from its first record to its completion, makes, renames and
+    /// removes nothing on the store: its record is in this boot's runtime directory. On
+    /// btrfs every such directory operation waited out the commit of the clones' subvolume
+    /// snapshots (`.scratch/design.md`).
+    #[tokio::test]
+    async fn a_vm_owner_writes_nothing_on_the_store() {
+        let (root, runtime, _records) = two_areas();
+        let before = store_tree(root.path());
+        let vm_id = format!("vm-{}", uuid::Uuid::new_v4().simple());
+        let owner = Owner::begin_vm_in(&runtime, &vm_id).unwrap();
+        owner
+            .record(Resource::RuntimeDir {
+                path: runtime.join("vm").join(&vm_id),
+            })
+            .unwrap();
+        owner
+            .record(Resource::RuntimeDir {
+                path: crate::paths::vm_disk_dir_under(root.path(), &vm_id),
+            })
+            .unwrap();
+        owner
+            .record(Resource::Netns {
+                name: "fcvm-none".into(),
+            })
+            .unwrap();
+        assert_eq!(
+            store_tree(root.path()),
+            before,
+            "a VM owner wrote on the store"
+        );
+        assert!(
+            !record_files(&owner_dir_under(&runtime, AREA).unwrap()).is_empty(),
+            "the VM owner's record is not in the runtime directory"
+        );
+        forget(&vm_id, Resource::is_network).unwrap();
+        owner.complete().await.unwrap();
+        assert_eq!(
+            store_tree(root.path()),
+            before,
+            "completing wrote on the store"
+        );
+    }
+
+    /// A record in the runtime directory goes with the boot, so it names only what goes
+    /// with the boot too (kernel objects, directories in the runtime directory) and the VM's
+    /// own disk directory, which the disk scan finds without a record. Anything else on the
+    /// store would outlive its record after a reboot, and is refused.
+    #[test]
+    fn a_boot_owner_refuses_what_would_outlive_its_record() {
+        let (root, runtime, records) = two_areas();
+        let vm_id = format!("vm-{}", uuid::Uuid::new_v4().simple());
+        let other = format!("vm-{}", uuid::Uuid::new_v4().simple());
+        let owner = Owner::begin_vm_in(&runtime, &vm_id).unwrap();
+        let elsewhere = root.path().join("elsewhere");
+        for refused in [
+            Resource::Temp {
+                path: elsewhere.clone(),
+            },
+            Resource::LinkedMemory {
+                path: elsewhere.clone(),
+                link: root.path().join("snapshots/s/memory.bin"),
+            },
+            Resource::SnapshotStaging {
+                path: elsewhere.clone(),
+                lock: root.path().join("s.lock"),
+            },
+            Resource::RuntimeDir {
+                path: elsewhere.clone(),
+            },
+            Resource::RuntimeDir {
+                path: crate::paths::vm_disk_dir_under(root.path(), &other),
+            },
+            Resource::RuntimeDir {
+                path: root.path().join("vm-disks").join("zz").join(&vm_id),
+            },
+        ] {
+            assert!(
+                owner.record(refused.clone()).is_err(),
+                "a VM owner recorded {refused} in the runtime directory"
+            );
+        }
+        for allowed in [
+            Resource::RuntimeDir {
+                path: runtime.join("vm").join(&vm_id),
+            },
+            Resource::RuntimeDir {
+                path: crate::paths::vm_disk_dir_under(root.path(), &vm_id),
+            },
+            Resource::Netns {
+                name: "fcvm-none".into(),
+            },
+            Resource::GlobalNat,
+        ] {
+            owner.record(allowed).unwrap();
+        }
+        drop(owner);
+        // An owner on the store records what it likes.
+        let store = Owner::begin_in(records.store.as_ref().unwrap(), "store-temp").unwrap();
+        store.record(Resource::Temp { path: elsewhere }).unwrap();
+    }
+
+    /// A VM owner killed in this boot leaves its record in this boot's directory, and an
+    /// owner of temporaries on the store leaves its record there: one sweep of the launch
+    /// removes what each recorded and both records.
+    #[tokio::test]
+    async fn a_killed_vm_owners_boot_record_is_reclaimed() {
+        let (root, runtime, records) = two_areas();
+        let vm_id = format!("vm-{}", uuid::Uuid::new_v4().simple());
+        let vm_runtime = runtime.join("vm").join(&vm_id);
+        let disk = crate::paths::vm_disk_dir_under(root.path(), &vm_id);
+        let owner = Owner::begin_vm_in(&runtime, &vm_id).unwrap();
+        owner
+            .record(Resource::RuntimeDir {
+                path: vm_runtime.clone(),
+            })
+            .unwrap();
+        owner
+            .record(Resource::RuntimeDir { path: disk.clone() })
+            .unwrap();
+        std::fs::create_dir_all(&vm_runtime).unwrap();
+        std::fs::create_dir_all(disk.join("disks")).unwrap();
+        let temp = root.path().join("image.tmp");
+        let store = Owner::begin_in(records.store.as_ref().unwrap(), "image-temp-k").unwrap();
+        store.record(Resource::Temp { path: temp.clone() }).unwrap();
+        std::fs::write(&temp, b"x").unwrap();
+        // As a SIGKILL leaves them: the locks go, the records stay.
+        drop(owner);
+        drop(store);
+        let swept = reclaim_records(&records).await;
+        assert_eq!(swept.owners, 2, "{swept:?}");
+        assert!(!vm_runtime.exists() && !disk.exists() && !temp.exists());
+        for dir in [
+            records.store.as_ref().unwrap(),
+            records.boot.as_ref().unwrap(),
+        ] {
+            assert_eq!(record_file_names(dir), Vec::<String>::new());
+        }
+    }
+
+    /// Make a disk directory of the VM `vm_id` under the data directory `root`, with a file
+    /// in it.
+    fn disk_of(root: &Path, vm_id: &str) -> PathBuf {
+        let disk = crate::paths::vm_disk_dir_under(root, vm_id);
+        std::fs::create_dir_all(disk.join("disks")).unwrap();
+        std::fs::write(disk.join("disks").join("rootfs.raw"), b"x").unwrap();
+        disk
+    }
+
+    fn new_vm_id() -> String {
+        format!("vm-{}", uuid::Uuid::new_v4().simple())
+    }
+
+    /// After a reboot the runtime directory is empty, and the disk directory of a VM the
+    /// reboot killed has no record. The first sweep of the boot removes every disk directory
+    /// no record names: none in this boot's directory, none on the store. A record of an
+    /// earlier boot's runtime directory (the store place outlives a reboot until the boot's
+    /// first writer removes it) names a dead VM and keeps nothing. A disk directory a live
+    /// VM of this boot recorded stays, and so does one a VM of an older build recorded on
+    /// the store. The scan runs once a boot: a later sweep lists no disk directories.
+    #[tokio::test]
+    async fn a_disk_dir_left_by_an_earlier_boot_is_removed_once() {
+        let (root, runtime, records) = two_areas();
+        let data = root.path();
+        let rebooted = disk_of(data, &new_vm_id());
+
+        let earlier_runtime = data.join("run").join("boot-earlier");
+        std::fs::create_dir_all(&earlier_runtime).unwrap();
+        let earlier_id = new_vm_id();
+        let earlier = Owner::begin_vm_in(&earlier_runtime, &earlier_id).unwrap();
+        let earlier_disk = crate::paths::vm_disk_dir_under(data, &earlier_id);
+        earlier
+            .record(Resource::RuntimeDir {
+                path: earlier_disk.clone(),
+            })
+            .unwrap();
+        disk_of(data, &earlier_id);
+        drop(earlier);
+
+        let live_id = new_vm_id();
+        let live = Owner::begin_vm_in(&runtime, &live_id).unwrap();
+        let live_disk = crate::paths::vm_disk_dir_under(data, &live_id);
+        live.record(Resource::RuntimeDir {
+            path: live_disk.clone(),
+        })
+        .unwrap();
+        disk_of(data, &live_id);
+
+        let old_build_id = new_vm_id();
+        let old_build = Owner::begin_in(records.store.as_ref().unwrap(), &old_build_id).unwrap();
+        let old_build_disk = crate::paths::vm_disk_dir_under(data, &old_build_id);
+        old_build
+            .record(Resource::RuntimeDir {
+                path: old_build_disk.clone(),
+            })
+            .unwrap();
+        disk_of(data, &old_build_id);
+
+        let swept = reclaim_records(&records).await;
+        assert!(
+            !rebooted.exists(),
+            "a disk directory no record names stayed"
+        );
+        assert!(
+            !earlier_disk.exists(),
+            "a record of an earlier boot kept its disk"
+        );
+        assert!(
+            live_disk.exists(),
+            "a live VM's recorded disk directory was removed"
+        );
+        assert!(
+            old_build_disk.exists(),
+            "a disk directory recorded on the store was removed"
+        );
+        assert_eq!(swept.resources, 2, "{swept:?}");
+        let boot = records.boot.as_ref().unwrap();
+        assert!(
+            boot.join(DISK_SCAN_DONE).exists(),
+            "the scan was not marked done"
+        );
+
+        // Done for this boot: the next sweep does not list the disk directories again.
+        let unrecorded = disk_of(data, &new_vm_id());
+        reclaim_records(&records).await;
+        assert!(unrecorded.exists(), "the disk scan ran twice in one boot");
+        drop((live, old_build));
+    }
+
+    /// The scan lists the disk directories before the records. A start that records its
+    /// disk directory and makes it between the two listings is not in the first, so its
+    /// directory stays; listed the other way round, it would be in the second listing
+    /// without its record in the first, and be removed from under the running VM.
+    #[tokio::test]
+    async fn a_start_between_the_scans_two_listings_keeps_its_disk_dir() {
+        let (root, runtime, records) = two_areas();
+        let data = root.path().to_path_buf();
+        let rebooted = disk_of(&data, &new_vm_id());
+        let started = new_vm_id();
+        let mut owner = None;
+        reclaim_disk_dirs_with(&records, nix::unistd::geteuid().as_raw(), || {
+            let begun = Owner::begin_vm_in(&runtime, &started).unwrap();
+            begun
+                .record(Resource::RuntimeDir {
+                    path: crate::paths::vm_disk_dir_under(&data, &started),
+                })
+                .unwrap();
+            disk_of(&data, &started);
+            owner = Some(begun);
+        })
+        .await;
+        assert!(!rebooted.exists(), "the scan removed nothing");
+        assert!(
+            crate::paths::vm_disk_dir_under(&data, &started).exists(),
+            "a start's disk directory, recorded and made during the scan, was removed"
+        );
+        drop(owner);
+    }
+
+    /// Only this user's disk directories are scanned. Another user's records are in an
+    /// owner directory this one may not read, so its disk directories are left to its scan.
+    #[tokio::test]
+    async fn another_users_disk_dirs_are_left_alone() {
+        let (root, _runtime, records) = two_areas();
+        let theirs = disk_of(root.path(), &new_vm_id());
+        let other_uid = nix::unistd::geteuid().as_raw() + 1;
+        reclaim_disk_dirs_with(&records, other_uid, || {}).await;
+        assert!(theirs.exists(), "another user's disk directory was removed");
+        // The same directory as this user's own: removed. The scan as the other uid found
+        // nothing of its own and marked the boot done, which this user's scan would read.
+        std::fs::remove_file(records.boot.as_ref().unwrap().join(DISK_SCAN_DONE)).unwrap();
+        reclaim_disk_dirs(&records).await;
+        assert!(!theirs.exists());
+    }
+
+    /// An owner directory of this user that cannot be opened may hold the record of a disk
+    /// directory, so the scan removes nothing and does not mark itself done.
+    #[tokio::test]
+    async fn the_scan_removes_nothing_when_an_owner_dir_cannot_be_read() {
+        let (root, _runtime, records) = two_areas();
+        let disk = disk_of(root.path(), &new_vm_id());
+        let store = records.store.as_ref().unwrap();
+        let unreadable = store.with_file_name(format!(
+            "{}.7",
+            store.file_name().unwrap().to_str().unwrap()
+        ));
+        std::fs::create_dir(&unreadable).unwrap();
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o770)).unwrap();
+        reclaim_disk_dirs(&records).await;
+        assert!(disk.exists(), "removed with an owner directory unread");
+        let boot = records.boot.as_ref().unwrap();
+        assert!(
+            !boot.join(DISK_SCAN_DONE).exists(),
+            "marked done with an owner directory unread"
+        );
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        reclaim_disk_dirs(&records).await;
+        assert!(!disk.exists());
+    }
+
+    /// Every VM start begins its owner in this boot's runtime directory, not on the store.
+    #[test]
+    fn every_vm_start_records_off_the_store() {
+        for (file, source, starts) in [
+            (
+                "commands/snapshot.rs",
+                include_str!("commands/snapshot.rs"),
+                2,
+            ),
+            (
+                "commands/podman/mod.rs",
+                include_str!("commands/podman/mod.rs"),
+                1,
+            ),
+            ("commands/vm.rs", include_str!("commands/vm.rs"), 1),
+        ] {
+            let code = &source[..source
+                .find("\n#[cfg(test)]\nmod tests {")
+                .unwrap_or(source.len())];
+            assert_eq!(
+                code.matches("let reclaim_owner = crate::reclaim::Owner::begin_vm(&vm_id)?;")
+                    .count(),
+                starts,
+                "{file}: a VM start that does not begin its owner with Owner::begin_vm"
+            );
+            assert!(
+                !code.contains("Owner::begin(&vm_id)"),
+                "{file}: a VM owner on the store"
+            );
+        }
+    }
 
     /// A memory file of a create that did not finish is removed; one the published snapshot's
     /// memory.bin names (a create killed after publishing, before it discarded its record) is
@@ -2733,7 +3538,8 @@ mod tests {
         std::fs::write(old_bucket.join("vm-one-digit.lock"), b"").unwrap();
 
         // A launch's sweep, which leaves its lock and stamp in the owner directory.
-        let swept = reclaim_abandoned_if_due_in(&dir, std::time::Duration::from_secs(3600)).await;
+        let swept =
+            reclaim_abandoned_if_due_in(&only(&dir), std::time::Duration::from_secs(3600)).await;
         assert_eq!(
             (swept.owners, swept.resources, swept.remaining),
             (66, 66, 0)
@@ -2775,7 +3581,10 @@ mod tests {
 
         // No stamp: due. The sweep stamps this boot and a time not after now.
         let first = abandon("vm-first");
-        assert_eq!(reclaim_abandoned_if_due_in(&dir, hour).await.owners, 1);
+        assert_eq!(
+            reclaim_abandoned_if_due_in(&only(&dir), hour).await.owners,
+            1
+        );
         assert!(!first.exists());
         let written = std::fs::read_to_string(&stamp).unwrap();
         let (boot, began) = written.split_once(' ').unwrap();
@@ -2785,7 +3594,7 @@ mod tests {
         // Swept within the interval: not due, and the record stays whole.
         let second = abandon("vm-second");
         assert_eq!(
-            reclaim_abandoned_if_due_in(&dir, hour).await,
+            reclaim_abandoned_if_due_in(&only(&dir), hour).await,
             Reclaimed::default()
         );
         assert!(second.exists() && record_path(&dir, "vm-second").exists());
@@ -2793,7 +3602,7 @@ mod tests {
         // The interval has passed: due. The stamp is a few milliseconds old at most, so the
         // interval is a nanosecond: an hour ago may be before this host booted.
         assert_eq!(
-            reclaim_abandoned_if_due_in(&dir, std::time::Duration::from_nanos(1))
+            reclaim_abandoned_if_due_in(&only(&dir), std::time::Duration::from_nanos(1))
                 .await
                 .owners,
             1
@@ -2806,18 +3615,21 @@ mod tests {
         assert!(std::fs::read_to_string(&stamp)
             .unwrap()
             .starts_with("the-boot-before "));
-        assert_eq!(reclaim_abandoned_if_due_in(&dir, hour).await.owners, 1);
+        assert_eq!(
+            reclaim_abandoned_if_due_in(&only(&dir), hour).await.owners,
+            1
+        );
         assert!(!before_boot.exists());
         // One that began this instant is this boot's and fresh.
         set_sweep_stamp(&dir, std::time::Duration::ZERO).unwrap();
         let kept = abandon("vm-kept");
         assert_eq!(
-            reclaim_abandoned_if_due_in(&dir, hour).await,
+            reclaim_abandoned_if_due_in(&only(&dir), hour).await,
             Reclaimed::default()
         );
         assert!(kept.exists());
         assert_eq!(
-            reclaim_abandoned_if_due_in(&dir, std::time::Duration::from_nanos(1))
+            reclaim_abandoned_if_due_in(&only(&dir), std::time::Duration::from_nanos(1))
                 .await
                 .owners,
             1
@@ -2841,7 +3653,7 @@ mod tests {
             let temp = abandon(id);
             std::fs::write(&stamp, text).unwrap();
             assert_eq!(
-                reclaim_abandoned_if_due_in(&dir, hour).await.owners,
+                reclaim_abandoned_if_due_in(&only(&dir), hour).await.owners,
                 1,
                 "{id}"
             );
@@ -2877,7 +3689,7 @@ mod tests {
         // Any interval finds a sweep due: nothing has stamped.
         let hour = std::time::Duration::from_secs(3600);
         assert_eq!(
-            reclaim_abandoned_if_due_in(&dir, hour).await,
+            reclaim_abandoned_if_due_in(&only(&dir), hour).await,
             Reclaimed::default()
         );
         assert!(temp.exists(), "swept beside the launch that holds the lock");
@@ -2889,7 +3701,10 @@ mod tests {
         )
         .unwrap();
         sweeper.wait().unwrap();
-        assert_eq!(reclaim_abandoned_if_due_in(&dir, hour).await.owners, 1);
+        assert_eq!(
+            reclaim_abandoned_if_due_in(&only(&dir), hour).await.owners,
+            1
+        );
         assert!(!temp.exists());
 
         // With the interval set to nothing a launch sweeps whatever the lock and the stamp.
@@ -2906,11 +3721,14 @@ mod tests {
             .unwrap()
             .expect("the sweep lock");
         assert_eq!(
-            reclaim_abandoned_if_due_in(&dir, hour).await,
+            reclaim_abandoned_if_due_in(&only(&dir), hour).await,
             Reclaimed::default()
         );
         let zero = std::time::Duration::ZERO;
-        assert_eq!(reclaim_abandoned_if_due_in(&dir, zero).await.owners, 1);
+        assert_eq!(
+            reclaim_abandoned_if_due_in(&only(&dir), zero).await.owners,
+            1
+        );
         assert!(!again.exists());
         // The interval a launch uses is the reclaim sweep's, a second unless
         // FCVM_SWEEP_EVERY_MS names it.
@@ -2941,11 +3759,13 @@ mod tests {
         set_sweep_stamp(&dir, std::time::Duration::ZERO).unwrap();
         let first = abandon("vm-first");
         assert_eq!(
-            reclaim_abandoned_if_due_in(&dir, hour).await,
+            reclaim_abandoned_if_due_in(&only(&dir), hour).await,
             Reclaimed::default()
         );
         assert_eq!(
-            reclaim_abandoned_on_contention_in(&dir, hour).await.owners,
+            reclaim_abandoned_on_contention_in(&only(&dir), hour)
+                .await
+                .owners,
             1
         );
         assert!(!first.exists());
@@ -2962,7 +3782,9 @@ mod tests {
         });
         let started = std::time::Instant::now();
         assert_eq!(
-            reclaim_abandoned_on_contention_in(&dir, hour).await.owners,
+            reclaim_abandoned_on_contention_in(&only(&dir), hour)
+                .await
+                .owners,
             1
         );
         assert!(started.elapsed() >= std::time::Duration::from_millis(90));
@@ -2977,7 +3799,9 @@ mod tests {
         let wait = std::time::Duration::from_millis(50);
         let started = std::time::Instant::now();
         assert_eq!(
-            reclaim_abandoned_on_contention_in(&dir, wait).await.owners,
+            reclaim_abandoned_on_contention_in(&only(&dir), wait)
+                .await
+                .owners,
             1
         );
         assert!(started.elapsed() >= wait);

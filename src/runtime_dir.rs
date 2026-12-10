@@ -3,8 +3,10 @@
 //!
 //! All of them describe running processes and nothing else: a VM's state names an fcvm process by
 //! PID and start time, and that process dies with the host. So they are kept apart from
-//! what must outlive a reboot (a VM's disk directory and the owner record that reclaims
-//! it, snapshots and their working sets), which stays in the data directory. A start
+//! what must outlive a reboot (a VM's disk directory, snapshots and their working sets),
+//! which stays in the data directory. A VM start's owner record is here too
+//! (`<runtime>/reclaim`, `crate::reclaim`): after a reboot the sweep finds the disk
+//! directories no record names. A start
 //! rewrites its state several times, and on btrfs each rewrite is three directory
 //! operations that join a transaction of the store's one tree: with a thousand clones
 //! starting together those operations queued behind each other and behind the clone
