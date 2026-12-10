@@ -23,7 +23,10 @@ UPSTREAM_SHA256="156080a3260005ca99f428caa800c52e7e326d49ef55d9d8783992a01715eff
 PATCHES=(
     scripts/passt-flow-log-null-flow.patch
     scripts/passt-no-neigh-notify.patch
-    scripts/passt-control-reset-status.patch
+    scripts/passt-control-1-forget-guest.patch
+    scripts/passt-control-2-async-conf-socket.patch
+    scripts/passt-control-3-reset-request.patch
+    scripts/passt-control-4-reset-test.patch
 )
 
 # pack_tree <parent> <name> <out>

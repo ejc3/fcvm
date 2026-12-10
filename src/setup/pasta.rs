@@ -1,15 +1,16 @@
-//! Build pasta (passt) from a pinned upstream commit with fcvm's carried patches.
+//! Build pasta (passt) from a pinned upstream commit plus six carried patches.
 //!
 //! The pin contains the upstream addr_seen fix for issue #661, and the fix
 //! that keeps `-a`, `-g` and `-n` on a host without IPv4. On top of it fcvm
-//! carries three patches (`scripts/passt-*.patch`). The first keeps the
+//! carries six patches (`scripts/passt-*.patch`). The first keeps the
 //! `flow_log_()` macro from reading the state of a NULL flow, so a published
 //! UDP port's listening socket cannot crash pasta on a socket error: upstream's
 //! `flow_log__()` accepts a NULL flow, but the macro read the flow's state
-//! before calling it. It is the fix prepared for upstream, as `git
-//! format-patch` wrote it. The other two serve the pastas of a namespace pool:
-//! `--no-neigh-notify`, and a reset with a status reply on the control socket
-//! (`crate::network::pesto`). fcvm builds pasta on demand into the
+//! before calling it. The rest serve the pastas of a namespace pool:
+//! `--no-neigh-notify`, and a four-patch series that gives the control socket
+//! a reset request answered with a status (`crate::network::pesto`). The
+//! NULL-flow fix and the series are prepared for upstream, as `git
+//! format-patch` wrote them. fcvm builds pasta on demand into the
 //! content-addressed shared assets directory, so rootless networking does not
 //! depend on the host's distro pasta version.
 //!

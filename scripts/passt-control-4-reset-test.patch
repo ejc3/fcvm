@@ -1,0 +1,165 @@
+From 3622b25467c7ab4c22deb9a5f94f3f5068e59fa4 Mon Sep 17 00:00:00 2001
+From: EJ Campbell <ejc3@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 01:49:57 +0000
+Subject: [PATCH] test: Add tests for the configuration socket and reset
+ requests
+
+Give the pasta instance in the pasta test setup a configuration
+socket, and add test/pasta/reset, run after the pasta UDP tests, which
+checks that:
+
+- a configuration client that stops halfway through a request doesn't
+  stop forwarding
+
+- after pesto --reset, a TCP connection via tap and a spliced one are
+  reset on the host side, and a UDP flow via tap is gone
+
+- after pesto --reset, an inbound datagram reaches a namespace that
+  went back to the address and MAC address it started with, but sent
+  nothing since, instead of going to the address or MAC address it used
+  before the reset
+
+The MAC address test disables IPv6 on the namespace interface while it
+runs: otherwise, changing the MAC address makes the namespace send
+frames from the new one, and pasta learns it without any reset.
+
+Signed-off-by: EJ Campbell <ejc3@users.noreply.github.com>
+---
+ test/lib/setup   |  2 +-
+ test/pasta/reset | 98 ++++++++++++++++++++++++++++++++++++++++++++++++
+ test/run         |  1 +
+ 3 files changed, 100 insertions(+), 1 deletion(-)
+ create mode 100644 test/pasta/reset
+
+diff --git a/test/lib/setup b/test/lib/setup
+index 5994598..2778334 100755
+--- a/test/lib/setup
++++ b/test/lib/setup
+@@ -107,7 +107,7 @@ setup_pasta() {
+ 	[ ${DEBUG} -eq 1 ] && __opts="${__opts} -d"
+ 	[ ${TRACE} -eq 1 ] && __opts="${__opts} --trace"
+ 
+-	context_run_bg passt "./pasta ${__opts} -f -t 10002 -T 10003 -u 10002 -U 10003 -P ${STATESETUP}/passt.pid $(${NSTOOL} info -pw ${STATESETUP}/ns.hold)"
++	context_run_bg passt "./pasta ${__opts} -f -t 10002 -T 10003 -u 10002 -U 10003 -c ${STATESETUP}/pasta.conf -P ${STATESETUP}/passt.pid $(${NSTOOL} info -pw ${STATESETUP}/ns.hold)"
+ 
+ 	# pidfile isn't created until pasta is ready
+ 	wait_for [ -f "${STATESETUP}/passt.pid" ]
+diff --git a/test/pasta/reset b/test/pasta/reset
+new file mode 100644
+index 0000000..321817a
+--- /dev/null
++++ b/test/pasta/reset
+@@ -0,0 +1,98 @@
++# SPDX-License-Identifier: GPL-2.0-or-later
++#
++# PASST - Plug A Simple Socket Transport
++#  for qemu/UNIX domain socket mode
++#
++# PASTA - Pack A Subtle Tap Abstraction
++#  for network namespace/tap device mode
++#
++# test/pasta/reset - Check configuration socket handling and reset requests
++
++htools	socat ip jq ss timeout
++nstools	socat ip jq sysctl timeout
++
++set	CONF __STATESETUP__/pasta.conf
++set	TEMP_NS __STATEDIR__/test_ns_reset.out
++
++test	Stalled configuration client doesn't block forwarding
++hostb	(printf '\001\001\000'; sleep 6) | socat -u STDIN UNIX-CONNECT:__CONF__
++sleep	1
++nsb	timeout 3 socat -u TCP4-LISTEN:10002 OPEN:__TEMP_NS__,create,trunc
++sleep	1
++host	echo stalled | socat -u STDIN TCP4:127.0.0.1:10002
++nsw
++check	grep -qx stalled __TEMP_NS__
++hostw
++
++test	Reset: TCP connection via tap is reset on the host side
++hostb	socat -u TCP4-LISTEN:10003 OPEN:/dev/null; :
++nsout	GW ip -j -4 route show|jq -rM '.[] | select(.dst == "default").gateway'
++nsb	socat -u SYSTEM:'sleep 5' TCP4:__GW__:10003; :
++sleep	1
++hout	CONNS ss -Htn state established '( sport = :10003 )' | wc -l
++check	[ __CONNS__ -eq 1 ]
++host	./pesto --reset __CONF__
++hout	CONNS ss -Htn state established '( sport = :10003 )' | wc -l
++check	[ __CONNS__ -eq 0 ]
++hostw
++nsw
++
++test	Reset: spliced TCP connection is reset
++hostb	socat -u TCP4-LISTEN:10003,bind=127.0.0.1 OPEN:/dev/null; :
++sleep	1
++nsb	socat -u SYSTEM:'sleep 5' TCP4:127.0.0.1:10003; :
++sleep	1
++hout	CONNS ss -Htn state established '( sport = :10003 )' | wc -l
++check	[ __CONNS__ -eq 1 ]
++host	./pesto --reset __CONF__
++hout	CONNS ss -Htn state established '( sport = :10003 )' | wc -l
++check	[ __CONNS__ -eq 0 ]
++hostw
++nsw
++
++test	Reset: UDP flow via tap is closed
++hostb	socat -u UDP4-RECVFROM:10003 OPEN:/dev/null
++sleep	1
++nsout	GW ip -j -4 route show|jq -rM '.[] | select(.dst == "default").gateway'
++ns	echo reset | socat -u STDIN UDP4:__GW__:10003
++hostw
++hout	SOCKS ss -Hun '( dport = :10003 )' | wc -l
++check	[ __SOCKS__ -ge 1 ]
++host	./pesto --reset __CONF__
++hout	SOCKS ss -Hun '( dport = :10003 )' | wc -l
++check	[ __SOCKS__ -eq 0 ]
++
++# In the next two tests, the namespace sends nothing between restoring its
++# address and receiving the datagram, so pasta can only use that address if
++# the reset made it forget the one it learnt
++test	Reset: guest IPv4 address is learnt again
++nsout	IFNAME ip -j link show | jq -rM '.[] | select(.link_type == "ether").ifname'
++nsout	GW ip -j -4 route show|jq -rM '.[] | select(.dst == "default").gateway'
++hout	HOST_ADDR ip -j -4 addr show|jq -rM '.[] | select(.ifname == "__IFNAME__").addr_info[0].local'
++ns	ip addr add 192.0.2.1/32 dev __IFNAME__
++ns	echo old | socat -u STDIN UDP4:__GW__:10003,bind=192.0.2.1
++ns	ip addr del 192.0.2.1/32 dev __IFNAME__
++host	./pesto --reset __CONF__
++nsb	timeout 3 socat -u UDP4-RECVFROM:10002 OPEN:__TEMP_NS__,create,trunc
++sleep	1
++host	echo new | socat -u STDIN UDP4:__HOST_ADDR__:10002
++nsw
++check	grep -qx new __TEMP_NS__
++
++test	Reset: guest MAC address is learnt again
++nsout	IFNAME ip -j link show | jq -rM '.[] | select(.link_type == "ether").ifname'
++nsout	GW ip -j -4 route show|jq -rM '.[] | select(.dst == "default").gateway'
++nsout	MAC ip -j link show dev __IFNAME__ | jq -rM '.[0].address'
++hout	HOST_ADDR ip -j -4 addr show|jq -rM '.[] | select(.ifname == "__IFNAME__").addr_info[0].local'
++# With IPv6 on, changing the MAC address makes the namespace send frames
++# from the new address, so pasta would learn it without a reset
++ns	sysctl -qw net.ipv6.conf.__IFNAME__.disable_ipv6=1
++ns	ip link set dev __IFNAME__ address 02:00:00:00:00:01
++ns	echo old | socat -u STDIN UDP4:__GW__:10003
++ns	ip link set dev __IFNAME__ address __MAC__
++host	./pesto --reset __CONF__
++nsb	timeout 3 socat -u UDP4-RECVFROM:10002 OPEN:__TEMP_NS__,create,trunc; rc=$?; sysctl -qw net.ipv6.conf.__IFNAME__.disable_ipv6=0; exit $rc
++sleep	1
++host	echo new | socat -u STDIN UDP4:__HOST_ADDR__:10002
++nsw
++check	grep -qx new __TEMP_NS__
+diff --git a/test/run b/test/run
+index fe9f177..041857b 100755
+--- a/test/run
++++ b/test/run
+@@ -80,6 +80,7 @@ run() {
+ 	test pasta/dhcp
+ 	test pasta/tcp
+ 	test pasta/udp
++	test pasta/reset
+ 	test passt/shutdown
+ 	teardown pasta
+ 
+-- 
+2.43.0
+
