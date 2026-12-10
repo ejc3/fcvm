@@ -1066,7 +1066,7 @@ pub(crate) mod testing {
         let mut block = vec![0u8; MIB as usize];
         let mut written = 0u64;
         while written < len {
-            for word in block.chunks_exact_mut(8) {
+            for word in block.as_chunks_mut::<8>().0 {
                 state ^= state << 13;
                 state ^= state >> 7;
                 state ^= state << 17;

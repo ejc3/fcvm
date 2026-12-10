@@ -6497,7 +6497,9 @@ mod tests {
 
         // Decode exactly as faultanalyze.py does.
         let decoded: Vec<[u64; 3]> = raw
-            .chunks_exact(RECORD_BYTES)
+            .as_chunks::<RECORD_BYTES>()
+            .0
+            .iter()
             .map(|rec| {
                 let field = |i: usize| {
                     u64::from_le_bytes(rec[i * 8..i * 8 + 8].try_into().expect("8-byte field"))
@@ -8034,11 +8036,11 @@ mod tests {
             .read_exact_at(&mut entries, (base / 4096 * 8) as u64)
             .expect("reading /proc/self/pagemap");
         entries
-            .chunks_exact(8)
+            .as_chunks::<8>()
+            .0
+            .iter()
             .enumerate()
-            .filter(|(_, entry)| {
-                u64::from_le_bytes((*entry).try_into().expect("an 8-byte entry")) & (1 << 63) != 0
-            })
+            .filter(|(_, entry)| u64::from_le_bytes(**entry) & (1 << 63) != 0)
             .map(|(index, _)| index)
             .collect()
     }
@@ -9599,7 +9601,12 @@ mod tests {
         fn new(pages: usize) -> (Self, Uffd) {
             let mem_size = pages * Self::PAGE;
             let mut snapshot = memmap2::MmapMut::map_anon(mem_size).expect("mapping a snapshot");
-            for (index, page) in snapshot.chunks_exact_mut(Self::PAGE).enumerate() {
+            for (index, page) in snapshot
+                .as_chunks_mut::<{ Self::PAGE }>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
                 page.fill((index + 1) as u8);
             }
             let mmap = snapshot.make_read_only().expect("sealing the snapshot");
@@ -10814,7 +10821,12 @@ mod tests {
             let file_pages = Self::file_pages(granule_pages, first_file_page, region_pages);
             let mut snapshot =
                 memmap2::MmapMut::map_anon(file_pages * Self::PAGE).expect("mapping a snapshot");
-            for (index, page) in snapshot.chunks_exact_mut(Self::PAGE).enumerate() {
+            for (index, page) in snapshot
+                .as_chunks_mut::<{ Self::PAGE }>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
                 page.fill((index + 1) as u8);
             }
             let mmap = snapshot.make_read_only().expect("sealing the snapshot");
@@ -10840,7 +10852,7 @@ mod tests {
             let mut state = 0x9e37_79b9_7f4a_7c15u64;
             for index in 0..file_pages {
                 let mut page = vec![0u8; Self::PAGE];
-                for word in page.chunks_exact_mut(8) {
+                for word in page.as_chunks_mut::<8>().0 {
                     state ^= state << 13;
                     state ^= state >> 7;
                     state ^= state << 17;
@@ -11932,7 +11944,9 @@ mod tests {
         }
         let bytes = std::fs::read(&path).unwrap();
         let offsets: Vec<u64> = bytes
-            .chunks_exact(24)
+            .as_chunks::<24>()
+            .0
+            .iter()
             .map(|record| u64::from_le_bytes(record[..8].try_into().unwrap()))
             .collect();
         assert_eq!(offsets, [0, 4096, 8192]);

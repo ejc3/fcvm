@@ -541,16 +541,17 @@ mod tests {
         let mut now = 0;
         pair.step(now, [Some(0), Some(0)]);
         for _ in 0..200 {
-            for side in 0..2 {
-                let level = pair.sides[side].in_flight();
+            for side in &mut pair.sides {
+                let level = side.in_flight();
                 for page in 0..2 {
                     for _ in 0..3 {
-                        pair.sides[side].render(Render {
+                        let epoch = side.epoch();
+                        side.render(Render {
                             page,
                             ms: 100.0,
                             ok: true,
                             level,
-                            epoch: pair.sides[side].epoch(),
+                            epoch,
                         });
                     }
                 }
