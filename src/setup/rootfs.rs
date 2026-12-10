@@ -293,6 +293,11 @@ pub struct HostKernelConfig {
     /// pinned here. List the file in `build_inputs` too, so a change rebuilds the kernel.
     #[serde(default)]
     pub config_fragment: Option<String>,
+
+    /// Kernel parameters `--install-host-kernel` writes to GRUB for this host kernel. The
+    /// profile's own `boot_args` are the guest's, and do not reach the host.
+    #[serde(default)]
+    pub boot_args: Option<String>,
 }
 
 impl KernelProfile {

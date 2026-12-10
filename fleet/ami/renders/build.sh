@@ -161,9 +161,9 @@ X
     dpkg-db-backup.timer)
   mapfile -t unused < <(systemctl list-unit-files --no-legend --plain "${unused[@]}" | awk '{print $1}')
   [ "${#unused[@]}" = 0 ] || systemctl disable "${unused[@]}"
-  # fcvm's host kernel ([kernel_profiles.nested.arm64.host_kernel]), installed as GRUB's default
-  # with the profile's boot_args, which are renders.conf's RENDERS_BOOT_PARAMS (test_pipeline.py).
-  # Built on the instance store, booted by the reboot after prep.
+  # fcvm's host kernel ([kernel_profiles.nested.arm64.host_kernel]), installed as GRUB's default,
+  # booted with renders.conf's RENDERS_BOOT_PARAMS, the recorded campaign's line, in place of the
+  # host kernel's own boot_args. Built on the instance store, booted by the reboot after prep.
   $APT install -y libdw-dev debhelper kmod cpio patch
   store_settled
   [ -x "$UH/.cargo/bin/cargo" ] || as_user 'curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal'
@@ -171,6 +171,9 @@ X
   as_user "cd $SRC && git fetch -q origin && git checkout -q -f --detach $FCVM_COMMIT && git clean -q -fd && git log --oneline -1"
   as_user "cd $SRC && make setup-btrfs"
   as_user "cd $SRC && make install-host-kernel"
+  printf '# fcvm renders host: the recorded campaign'"'"'s boot line (renders.conf)\nGRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT %s"\n' \
+    "$RENDERS_BOOT_PARAMS" > /etc/default/grub.d/99-fcvm.cfg
+  update-grub
   # The release GRUB boots next, which the build phase and every check compare the running kernel to.
   release=$(sed -n 's/^GRUB_DEFAULT="Advanced options for Ubuntu>Ubuntu, with Linux \(.*\)"$/\1/p' /etc/default/grub)
   case "$release" in *-fcvm-*) ;; *) echo "GRUB's default is not fcvm's host kernel: '$release'"; exit 1 ;; esac
