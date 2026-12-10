@@ -1370,6 +1370,10 @@ async fn test_nested_l4() -> Result<()> {
 /// `counter_check.py` runs in each level's container, and here on the host, and prints
 /// one line. This asserts each level printed it, that it says ok, and that no guest's
 /// kernel detected FEAT_NV2p1 when the host's did not. No L3: 17 to 110 s.
+///
+/// It also checks each level's drive topology (`drive_topology_failures`): L1's drives,
+/// files on the host's local store, read ahead 128 KiB, and L2's, files on L1's
+/// FUSE-mapped store, are offered no topology. CI runs this test on its nested arm64 lanes.
 #[cfg(target_arch = "aarch64")]
 #[tokio::test]
 async fn test_nested_l2_user_space_reads_the_kernels_counter() -> Result<()> {
@@ -1444,7 +1448,68 @@ async fn test_nested_l2_user_space_reads_the_kernels_counter() -> Result<()> {
         "user space does not read the kernel's counter at every level:\n{}",
         failures.join("\n")
     );
+    let topology = drive_topology_failures(&log);
+    assert!(
+        topology.is_empty(),
+        "a drive's I/O topology does not match where its backing file lives:\n{}",
+        topology.join("\n")
+    );
     Ok(())
+}
+
+/// The QUEUE_L<level> lines of a nested run's log (basic_script), checked against where
+/// each level's drives live. L1's drives are files on the host's local store, which
+/// Firecracker offers the default I/O topology: optimal_io_size 65536, and the guest reads
+/// ahead twice that, 128 KiB. L2's drives are files on L1's store, which L1 sees through
+/// the FUSE map of the host's: Firecracker offers no topology on a file on FUSE or NFS, so
+/// optimal_io_size is 0 and the guest reads ahead twice its largest request
+/// (read_ahead_kb = 2 x max_sectors_kb, 8 MiB with a 4 MiB maximum). Each read of an L2
+/// drive is a request to a server, and with the 128 KiB readahead a three-level launch
+/// took 98.9 s from L2 to L3 against 93.0 s (rootfs-config.toml, `[firecracker]`).
+fn drive_topology_failures(log: &str) -> Vec<String> {
+    let mut failures = Vec::new();
+    for level in 1..=2 {
+        let tag = format!("QUEUE_L{level} ");
+        let mut drives = 0;
+        for line in log.lines().filter_map(|l| l.find(&tag).map(|at| &l[at..])) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let parsed = (f.len() == 5)
+                .then(|| {
+                    Some((
+                        f[2].parse::<u64>().ok()?,
+                        f[3].parse::<u64>().ok()?,
+                        f[4].parse::<u64>().ok()?,
+                    ))
+                })
+                .flatten();
+            let Some((opt, ra, max)) = parsed else {
+                failures.push(format!("L{level}: unexpected queue line {line:?}"));
+                continue;
+            };
+            drives += 1;
+            let ok = if level == 1 {
+                opt == 65536 && ra == 128
+            } else {
+                opt == 0 && ra == 2 * max
+            };
+            if !ok {
+                failures.push(format!(
+                    "L{level} {}: optimal_io_size {opt}, read_ahead_kb {ra}, max_sectors_kb {max}; \
+                     expected {}",
+                    f[1],
+                    if level == 1 {
+                        "65536 and 128 (a file on the host's local store)".to_string()
+                    } else {
+                        format!("0 and {} (a file on L1's FUSE-mapped store)", 2 * max)
+                    }
+                ));
+            }
+        }
+        if drives == 0 {
+            failures.push(format!("L{level} printed no QUEUE_L{level} line"));
+        }
+    }
+    failures
 }
 
 /// Benchmark mode for nested tests
@@ -1468,6 +1533,11 @@ LEVEL=${1:-unknown}
 echo "=== L${LEVEL} BASIC CHECK ==="
 echo "Kernel: $(uname -r)"
 echo "Memory: $(grep MemAvailable /proc/meminfo | awk '{print $2/1024 " MB"}')"
+# One QUEUE_L<level> line per virtio block device: its optimal_io_size, read_ahead_kb and
+# max_sectors_kb. test_nested_l2_user_space_reads_the_kernels_counter asserts on them.
+for q in /sys/block/vd*/queue; do
+    [ -e "$q" ] && echo "QUEUE_L${LEVEL} ${q%/queue} $(cat $q/optimal_io_size) $(cat $q/read_ahead_kb) $(cat $q/max_sectors_kb)"
+done
 # One COUNTER_L<level> line: whether this level's user space reads the counter its
 # kernel keeps time with (tests/nested/counter_check.py). It never fails the level;
 # test_nested_l2_user_space_reads_the_kernels_counter asserts on the lines.
