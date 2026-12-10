@@ -852,11 +852,13 @@ def cr_recent_res:
   , "^Reviewing files that changed from the base of the PR and between [0-9a-f]{40} and [0-9a-f]{40}\\.$"
   , "^\\*\\*Included review availability:\\*\\* This review used your included allowance\\. Your plan provides up to [0-9]+ included reviews? per hour; [0-9]+ remain after this review\\.$"
   ];
+# The unit-tests fold has been titled with and without "(beta)": without it from #2437 and
+# #2442 (2026-12-10).
 def cr_finishing_res:
   [ "^</?details( open)?>$"
   , "^</?(dl|dd)>$"
   , "^<br>$"
-  , "^<summary><strong>(Finishing Touches(: 💡 [0-9]+)?|(📝 )?Generate docstrings(: 💡)?|(🧪 )?Generate unit tests \\(beta\\))</strong></summary>$"
+  , "^<summary><strong>(Finishing Touches(: 💡 [0-9]+)?|(📝 )?Generate docstrings(: 💡)?|(🧪 )?Generate unit tests( \\(beta\\))?)</strong></summary>$"
   , "^<!-- finishing_touch_suggestion:[a-z_]+ -->$"
   , "^- \\[ \\] <!-- \\{\"checkboxId\": ?\"[0-9a-f-]+\"(, \"radioGroupId\": \"[A-Za-z0-9_-]+\")?\\} --> (Commit to this branch|Create a new PR)$"
   ];
