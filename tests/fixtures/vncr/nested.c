@@ -3,8 +3,8 @@
  * Author: Jintack Lim <jintack.lim@linaro.org>
  */
 /*
- * Verbatim function excerpts from Linux v7.3.6 arch/arm64/kvm/nested.c:
- * https://raw.githubusercontent.com/gregkh/linux/v7.3.6/arch/arm64/kvm/nested.c
+ * Verbatim function excerpts from Linux v7.3.8 arch/arm64/kvm/nested.c:
+ * https://raw.githubusercontent.com/gregkh/linux/v7.3.8/arch/arm64/kvm/nested.c
  * Complete source SHA256: 579ee0f507258d3c8acc9a3e0f7f551763181aebf5633b0478dc2dedff430154
  * kvm_vcpu_load_hw_mmu is retained as context. unmap_l1_vncr,
  * this_cpu_reset_vncr_fixmap and invalidate_vncr are what the put and

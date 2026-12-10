@@ -1,5 +1,7 @@
 /*
- * Verbatim line ranges from Linux v7.3.6 arch/arm64/kvm/nested.c:
+ * Verbatim line ranges from Linux v7.3.8 arch/arm64/kvm/nested.c:
+ * https://raw.githubusercontent.com/gregkh/linux/v7.3.8/arch/arm64/kvm/nested.c
+ * The file is the same in Linux v7.3.6 arch/arm64/kvm/nested.c, which the arm64 host kernel pins:
  * https://raw.githubusercontent.com/gregkh/linux/v7.3.6/arch/arm64/kvm/nested.c
  * Complete source SHA256: 579ee0f507258d3c8acc9a3e0f7f551763181aebf5633b0478dc2dedff430154
  * Lines 5-10, 44-139, 870-879, 1265-1274, 1292-1312, 1331-1340, each range separated by one blank line.
