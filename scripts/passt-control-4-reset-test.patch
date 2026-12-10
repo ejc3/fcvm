@@ -1,4 +1,4 @@
-From 3622b25467c7ab4c22deb9a5f94f3f5068e59fa4 Mon Sep 17 00:00:00 2001
+From d24106729f8c4f57d254b2e19651a00e9b293ae3 Mon Sep 17 00:00:00 2001
 From: EJ Campbell <ejc3@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 01:49:57 +0000
 Subject: [PATCH] test: Add tests for the configuration socket and reset

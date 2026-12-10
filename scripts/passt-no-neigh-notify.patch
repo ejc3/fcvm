@@ -17,10 +17,10 @@ sent before it had the table.
 Carried by fcvm for its pooled namespaces. Not submitted upstream yet.
 
 diff --git a/conf.c b/conf.c
-index 51bfb5a..3adb79b 100644
+index a846a84..af8d016 100644
 --- a/conf.c
 +++ b/conf.c
-@@ -944,6 +944,7 @@ static void usage(const char *name, FILE *f, int status)
+@@ -938,6 +938,7 @@ static void usage(const char *name, FILE *f, int status)
  		"  --no-icmp		Disable ICMP/ICMPv6 protocol handler\n"
  		"  --no-dhcp		Disable DHCP server\n"
  		"  --no-ndp		Disable NDP responses\n"
@@ -28,7 +28,7 @@ index 51bfb5a..3adb79b 100644
  		"  --no-dhcpv6		Disable DHCPv6 server\n"
  		"  --no-ra		Disable router advertisements\n"
  		"  --freebind		Bind to any address for forwarding\n"
-@@ -1569,6 +1570,7 @@ void conf(struct ctx *c, int argc, char **argv)
+@@ -1560,6 +1561,7 @@ void conf(struct ctx *c, int argc, char **argv)
  		{"no-dhcp",	no_argument,		&c->no_dhcp,	1 },
  		{"no-dhcpv6",	no_argument,		&c->no_dhcpv6,	1 },
  		{"no-ndp",	no_argument,		&c->no_ndp,	1 },
@@ -37,10 +37,10 @@ index 51bfb5a..3adb79b 100644
  		{"no-splice",	no_argument,		&c->no_splice,	1 },
  		{"splice-only",	no_argument,		&c->splice_only, 1 },
 diff --git a/passt.1 b/passt.1
-index e64ae94..7842c91 100644
+index 2e2d012..f133e62 100644
 --- a/passt.1
 +++ b/passt.1
-@@ -355,6 +355,14 @@ selected IPv4 default route.
+@@ -353,6 +353,14 @@ selected IPv4 default route.
  Disable Neighbor Discovery. NDP messages coming from guest or target
  namespace will be ignored. No initial NDP message will be sent.
  
@@ -70,10 +70,10 @@ index 65a8419..ef804ff 100644
  	if (isolate_prefork(c))
  		die("Failed to sandbox process, exiting");
 diff --git a/passt.h b/passt.h
-index f98daca..8fd4921 100644
+index 97972ef..8665564 100644
 --- a/passt.h
 +++ b/passt.h
-@@ -234,6 +234,7 @@ struct ip6_ctx {
+@@ -228,6 +228,7 @@ struct ip6_ctx {
   * @no_dhcp:		Disable DHCP server
   * @no_dhcpv6:		Disable DHCPv6 server
   * @no_ndp:		Disable NDP handler altogether
@@ -81,7 +81,7 @@ index f98daca..8fd4921 100644
   * @no_ra:		Disable router advertisements
   * @no_splice:		Disable socket splicing for inbound traffic
   * @splice_only:	Only enable loopback forwarding
-@@ -326,6 +327,7 @@ struct ctx {
+@@ -320,6 +321,7 @@ struct ctx {
  	int no_dhcp;
  	int no_dhcpv6;
  	int no_ndp;
