@@ -2020,6 +2020,9 @@ class RendersRecipeTests(unittest.TestCase):
         _, phases = renders_phases()
         prep = phases["prep"]
         write = prep.index('"$RENDERS_BOOT_PARAMS" > /etc/default/grub.d/99-fcvm.cfg')
+        # The cloud image's line plus exactly these, as install-host-kernel writes its own.
+        self.assertIn('\\nGRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT %s"\\n\' \\\n'
+                      '    "$RENDERS_BOOT_PARAMS" > /etc/default/grub.d/99-fcvm.cfg', prep)
         self.assertLess(prep.index('make install-host-kernel"'), write)
         self.assertLess(write, prep.index("update-grub", write))
         self.assertLess(prep.index("update-grub", write), prep.index("renders-kernel"))

@@ -790,6 +790,15 @@ mod host_kernel_boot_args_tests {
             .any(|a| a == "numa=off"));
         let host: Vec<&str> = host_kernel_boot_args(nested).unwrap().split(' ').collect();
         assert_eq!(host, ["kvm-arm.mode=nested", "arm64.nv2"]);
+        // The install passes these, not the profile's own.
+        let source = include_str!("setup.rs");
+        assert!(source.contains(
+            "crate::setup::install_host_kernel(&profile, host_kernel_boot_args(&profile))"
+        ));
+        assert!(!source.contains(&format!(
+            "install_host_kernel(&profile, {}",
+            "profile.boot_args"
+        )));
         for (name, by_arch) in &plan.kernel_profiles {
             for (arch, profile) in by_arch {
                 if let Some(args) = host_kernel_boot_args(profile) {
