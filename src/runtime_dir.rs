@@ -105,6 +105,10 @@ const BINDING_FILE: &str = "runtime";
 const BINDING_LOCK: &str = "runtime.lock";
 /// The file in a runtime directory that says which store it serves.
 const RECORD_FILE: &str = "store";
+/// The file in a runtime directory whose binding replaced the binding of an earlier boot:
+/// it holds that boot's id. Only then can the disk scan (`crate::reclaim`) tell a VM of
+/// this boot by its record here (#2441).
+pub(crate) const EARLIER_BOOT_FILE: &str = "earlier-boot";
 const STAGING_PREFIX: &str = ".runtime-staging.";
 /// The directories a launch of an older layout makes in the store before or with its
 /// state: layout 1's `name/` and `pid/`, written before its `<vm_id>.json`, and layout 2's
@@ -910,8 +914,8 @@ fn hold_place(
 
 /// Remove the directories of other boots in `place`. A state in one names a process of a
 /// boot that is over; on tmpfs there is none to remove.
-/// A `PermissionDenied` stops `remove_dir_all` partway, so the rest of that tree stays too
-/// (#2438).
+/// A `PermissionDenied` stops `remove_dir_all` partway, so the rest of that tree stays too,
+/// until root's sweep removes it (#2438).
 fn remove_other_boots(place: &Path, this_boot: &std::ffi::OsStr) {
     let Ok(entries) = std::fs::read_dir(place) else {
         return;
@@ -929,8 +933,9 @@ fn remove_other_boots(place: &Path, this_boot: &std::ffi::OsStr) {
                 dir = %entry.path().display(),
                 "removed the VM states of an earlier boot"
             ),
-            // Another uid's entry in it: root's owner directory (`crate::reclaim`) can stay in
-            // a boot tree of a user-bound store place until root is a boot's first writer.
+            // Another uid's entry in it: root's owner directory (`crate::reclaim`) in a boot
+            // directory of a user-bound place stays until root's next sweep
+            // (`remove_earlier_boots_as_root`).
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => tracing::debug!(
                 dir = %entry.path().display(),
                 %error,
@@ -940,6 +945,70 @@ fn remove_other_boots(place: &Path, this_boot: &std::ffi::OsStr) {
                 dir = %entry.path().display(),
                 %error,
                 "cannot remove the VM states of an earlier boot; nothing reads them"
+            ),
+        }
+    }
+}
+
+/// Whether the binding that made the runtime directory `runtime` replaced the binding of an
+/// earlier boot ([`EARLIER_BOOT_FILE`]). Then every VM start of this boot followed that
+/// binding to `runtime`, unless the binding was removed by hand while VMs ran; and a binding
+/// made after such a removal, which may be in another directory, replaced none.
+pub fn follows_an_earlier_boot(runtime: &Path) -> bool {
+    std::fs::symlink_metadata(runtime.join(EARLIER_BOOT_FILE))
+        .is_ok_and(|metadata| metadata.is_file())
+}
+
+/// The store's binding lock, held shared, while the store's binding is of an earlier boot:
+/// no command has bound the store in this boot, so no VM of this boot has a disk directory,
+/// and none can start (a start binds the store under this lock held exclusively, or follows
+/// a binding of this boot) until the guard is dropped. `None` when the store is bound in this
+/// boot, has no binding, or its binding cannot be read: a binding removed by hand may have
+/// been this boot's (#2441). For a command that does not start a VM (#2439).
+pub fn hold_unbound_since_an_earlier_boot(
+    data_dir: &Path,
+    host: &Host,
+) -> Result<Option<Flock<std::fs::File>>> {
+    let path = data_dir.join(STORE_MARKERS).join(BINDING_LOCK);
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        // Every binding is made under this lock, so with no lock there is no binding.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("opening {}", path.display())),
+    };
+    let held = Flock::lock(file, FlockArg::LockShared)
+        .map_err(|(_, error)| error)
+        .with_context(|| format!("locking {}", path.display()))?;
+    let earlier = read_binding(data_dir).is_some_and(|binding| binding.boot_id != host.boot_id);
+    Ok(earlier.then_some(held))
+}
+
+/// For root: remove the directories of earlier boots in `data_dir`'s own place and in the
+/// place of `runtime`, this boot's runtime directory when the store is bound. A boot's first
+/// writer does this when it binds, but a user cannot remove the owner directory root made in
+/// a boot directory of the user's (`crate::reclaim`), and root may never be a boot's first
+/// writer again (#2438). Each place is removed from only under its lock, taken without
+/// waiting, as a binding holds it while it fills the place; a place a binding holds is left
+/// to that binding.
+pub fn remove_earlier_boots_as_root(data_dir: &Path, runtime: Option<&Path>, host: &Host) {
+    if host.euid != 0 {
+        return;
+    }
+    let this_boot = host.boot_name();
+    let mut places = vec![data_dir.join(STORE_PLACE)];
+    if let Some(place) = runtime.and_then(Path::parent) {
+        if !places.iter().any(|known| known == place) {
+            places.push(place.to_path_buf());
+        }
+    }
+    for place in places {
+        match lock_place(&place, false) {
+            Ok(Some(_held)) => remove_other_boots(&place, std::ffi::OsStr::new(&this_boot)),
+            Ok(None) => {}
+            Err(error) => tracing::debug!(
+                place = %place.display(),
+                error = %format!("{error:#}"),
+                "cannot lock a place to remove earlier boots' directories"
             ),
         }
     }
@@ -1203,6 +1272,19 @@ pub fn bind(
         }
     };
     make_dir(&runtime.dir.join("state"), 0o755, owner, host)?;
+    // Before the binding: a command that follows it can trust what this says. With no
+    // binding to replace (a first binding, or one removed by hand while VMs may run), a VM
+    // of this boot may keep its record in another runtime directory, so none is written.
+    if let Some(earlier) = scan
+        .binding
+        .as_ref()
+        .filter(|binding| binding.boot_id != host.boot_id)
+    {
+        publish(
+            &runtime.dir.join(EARLIER_BOOT_FILE),
+            format!("{}\n", earlier.boot_id).as_bytes(),
+        )?;
+    }
     let binding = Binding {
         runtime_dir: runtime.dir.clone(),
         place: runtime.place,
