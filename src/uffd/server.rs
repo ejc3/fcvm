@@ -11602,7 +11602,11 @@ mod tests {
             Arc::ptr_eq(&first.pool, &second.pool),
             "the second clone started fault workers of its own"
         );
-        assert_eq!(first.pool.thread_ids().len(), default_fault_workers());
+        assert_eq!(
+            first.pool.thread_ids().len(),
+            fault_worker_count(std::env::var(FAULT_WORKERS_ENV).ok().as_deref()),
+            "the pool holds the configured number of fault workers"
+        );
     }
 
     /// A REMOVE read on one clone makes that clone's queued fault stale and leaves another
