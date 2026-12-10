@@ -15,20 +15,29 @@ const LAYOUT_FILE: &str = "layout";
 ///
 /// ```text
 /// layout                                      this number
-/// vms/<b>/<vm_id>.json  .json.tmp  .json.lock
-/// names/<b>/<sha256(name)>/<pid>.<start>.<vm_id>     a name slot and its one token
-/// names/<b>/.claim.<pid>.<start>.<vm_id>/            a claim being built
-/// pids/<b>/<pid>.<vm_id>
+/// vms/<bb>/<vm_id>.json  .json.tmp  .json.lock
+/// names/<bb>/<sha256(name)>/<pid>.<start>.<vm_id>    a name slot and its one token
+/// names/<bb>/.claim.<pid>.<start>.<vm_id>/           a claim being built
+/// pids/<bb>/<pid>.<vm_id>
 /// sweep.lock  sweep.stamp
 /// ```
 ///
-/// `<b>` is a bucket (`bucket_of`), so no directory takes every VM's writes: a create or a
+/// `<bb>` is a bucket (`bucket_of`), so no directory takes every VM's writes: a create or a
 /// rename holds its directory's lock exclusively, and with every VM's state in one directory
-/// that lock was what a thousand clones starting together waited on. Layout 1 kept
-/// `<vm_id>.json` in the state directory itself, with `name/`, `pid/` and a host-wide
-/// `names.lock`; `StateManager::check_layout` refuses a store that still has running VMs
-/// of it.
-const LAYOUT: &str = "2";
+/// that lock was what a thousand clones starting together waited on. Layout 2 had the same
+/// families with 16 buckets, `<b>` one hex digit (`LAYOUT_2`); layout 1 kept `<vm_id>.json`
+/// in the state directory itself, with `name/`, `pid/` and a host-wide `names.lock`.
+/// `StateManager::refuse_other_layouts` refuses a store that still has running VMs of
+/// either, and a writer converts one that has none (`check_layout_for_write`).
+const LAYOUT: &str = "3";
+
+/// The marker of layout 2, which this build converts: the families of this layout, each in
+/// 16 buckets named by one hex digit (`LAYOUT_2_BUCKETS`).
+const LAYOUT_2: &str = "2";
+
+/// Layout 2's bucket names, `0` to `f`. Looked up by name, never listed: a start lists no
+/// directory that grows with the VMs alive.
+const LAYOUT_2_BUCKETS: &str = "0123456789abcdef";
 
 /// The VMs' states, under the state directory, in buckets.
 const VMS_DIR: &str = "vms";
@@ -48,26 +57,25 @@ const CLAIM_PREFIX: &str = ".claim.";
 /// retry means another claimer took the slot in between, and that one is live.
 const CLAIM_ATTEMPTS: usize = 16;
 
-/// The bucket of `key`: one hex digit, the first of its SHA-256. The same in every process
-/// and every build, which a hasher keyed per process would not be: two fcvm processes must
-/// look for one VM in one directory.
+/// The bucket of `key`: the first byte of its SHA-256 as two hex digits
+/// (`crate::store_buckets::name`). The same in every process and every build, which a
+/// hasher keyed per process would not be: two fcvm processes must look for one VM in one
+/// directory.
 ///
-/// Sixteen buckets, between two costs. A start's creates and renames lock its bucket, so
-/// more buckets mean less waiting between starts. A listing opens every bucket, and that
-/// cost is paid by every `fcvm ls` whatever the number of VMs: on an empty store a listing
-/// of 256 buckets was 281 `openat` calls, more than half of the command's time, and took
-/// several times as long as a listing of one directory, while 16 buckets cost no more
-/// than one. With 16, the wait for a bucket's lock with 128 or 512 clones starting at once
-/// was a small fraction of what one directory and the host-wide name lock cost. The count
-/// is due for another look when the start rate is several times higher.
+/// 256 buckets, so a bucket's lock is shared by one start in 256 (#2240). Where the state
+/// directory is on btrfs (the runtime directory's fallback place, `<data_dir>/run`), a
+/// create holds that lock across whatever transaction commit another start's subvolume
+/// snapshot forced, and with 16 buckets each was shared by one start in 16. A listing opens
+/// only the buckets that exist, each made by the first state that needs it, so an empty
+/// store costs a listing nothing and a store that has held every bucket costs it 256 opens
+/// on up to `LIST_THREADS` threads.
 pub fn bucket_of(key: &str) -> String {
-    use sha2::Digest;
-    format!("{:x}", sha2::Sha256::digest(key.as_bytes())[0] >> 4)
+    crate::store_buckets::name(key)
 }
 
 /// Whether `name` is a bucket directory's name.
 fn is_bucket(name: &str) -> bool {
-    name.len() == 1 && name.bytes().all(|b| b.is_ascii_hexdigit())
+    crate::store_buckets::is_name(name)
 }
 
 /// How often a claim sweeps the state directory for what SIGKILLed VMs left
@@ -718,11 +726,27 @@ struct LayoutScan {
     old_files: Vec<PathBuf>,
     /// Layout 1: `name/` and `pid/`.
     old_dirs: Vec<PathBuf>,
+    /// Layout 2: the states in its buckets of `vms/`, and a bucket that cannot be listed
+    /// as itself, which `refuse_other_layouts` then cannot read and so takes for running.
+    layout_2_states: Vec<PathBuf>,
+    /// Layout 2: its buckets of `vms/`, `names/` and `pids/` that are there.
+    layout_2_buckets: Vec<PathBuf>,
 }
 
 impl LayoutScan {
-    fn has_old_entries(&self) -> bool {
+    fn has_layout_1(&self) -> bool {
         !(self.old_states.is_empty() && self.old_files.is_empty() && self.old_dirs.is_empty())
+    }
+
+    fn has_old_entries(&self) -> bool {
+        self.has_layout_1() || !self.layout_2_buckets.is_empty()
+    }
+
+    /// The marker's layout, without the newline it is written with.
+    fn marked(&self) -> Option<&str> {
+        self.marker
+            .as_deref()
+            .map(|marker| marker.trim_end_matches('\n'))
     }
 }
 
@@ -956,7 +980,13 @@ impl StateManager {
     }
 
     /// The state directory's own entries, sorted into this layout's marker and what
-    /// layout 1 keeps there. `Ok(None)` when there is no state directory.
+    /// layout 1 keeps there, and layout 2's buckets. `Ok(None)` when there is no state
+    /// directory.
+    ///
+    /// Layout 2's buckets of `vms/` are looked up by name (16 lookups), so a VM a layout 2
+    /// launch started after this store was converted is found by the next command, which
+    /// refuses the store while it runs. Its buckets of `names/` and `pids/` are looked up
+    /// only when there is something of layout 2 to convert.
     fn scan_layout(&self) -> Result<Option<LayoutScan>> {
         let entries = match std::fs::read_dir(self.dir()) {
             Ok(entries) => entries,
@@ -986,12 +1016,37 @@ impl StateManager {
                 scan.old_dirs.push(entry.path());
             }
         }
+        let layout_2_buckets = |kind: &str| {
+            LAYOUT_2_BUCKETS
+                .chars()
+                .map(|bucket| self.dir().join(kind).join(bucket.to_string()))
+                .filter(|bucket| std::fs::symlink_metadata(bucket).is_ok())
+                .collect::<Vec<_>>()
+        };
+        let vms = layout_2_buckets(VMS_DIR);
+        for bucket in &vms {
+            match std::fs::read_dir(bucket) {
+                Ok(entries) => scan.layout_2_states.extend(
+                    entries
+                        .flatten()
+                        .map(|entry| entry.path())
+                        .filter(|path| path.extension().is_some_and(|ext| ext == "json")),
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => scan.layout_2_states.push(bucket.clone()),
+            }
+        }
+        if scan.marked() == Some(LAYOUT_2) || !vms.is_empty() {
+            scan.layout_2_buckets = vms;
+            scan.layout_2_buckets.extend(layout_2_buckets(NAMES_DIR));
+            scan.layout_2_buckets.extend(layout_2_buckets(PIDS_DIR));
+        }
         Ok(Some(scan))
     }
 
     /// Fail when the state directory is not one this build may use as `scan` found it: its
-    /// marker names another layout (or is empty or cut short), or a VM of layout 1 is
-    /// running in it.
+    /// marker names a layout other than this one and layout 2 (or is empty or cut short),
+    /// or a VM of layout 1 or 2 is running in it.
     ///
     /// A layout 1 store keeps each VM's state as `<vm_id>.json` in the state directory. The
     /// fcvm process that owns such a VM keeps writing that path, and claims names under
@@ -1000,17 +1055,17 @@ impl StateManager {
     /// store is refused, and the error names them. An older build pointed at this layout
     /// sees no VMs and cannot tell.
     fn refuse_other_layouts(&self, scan: &LayoutScan) -> Result<()> {
-        if let Some(marker) = &scan.marker {
-            let marked = marker.trim_end_matches('\n');
-            if marked != LAYOUT && marked.parse::<u32>().is_ok() {
+        if let (Some(marker), Some(marked)) = (&scan.marker, scan.marked()) {
+            if marked != LAYOUT && marked != LAYOUT_2 && marked.parse::<u32>().is_ok() {
                 bail!(
                     "the state directory {} is marked as layout {:?}, and this fcvm reads and \
-                     writes layout {LAYOUT:?} only; use the fcvm that wrote it",
+                     writes layout {LAYOUT:?} (converting one of layout {LAYOUT_2:?}) only; use \
+                     the fcvm that wrote it",
                     self.dir().display(),
                     marked
                 );
             }
-            if marked != LAYOUT {
+            if marked != LAYOUT && marked != LAYOUT_2 {
                 // Not a layout number at all. The marker is synced when it is first
                 // written, so this is not what a host crash leaves, but a store must
                 // not be refused for ever with advice to use another fcvm.
@@ -1024,7 +1079,7 @@ impl StateManager {
             }
         }
         let mut running = Vec::new();
-        for path in &scan.old_states {
+        for path in scan.old_states.iter().chain(&scan.layout_2_states) {
             // A state whose liveness cannot be established is not skipped: a running
             // older VM's state is whole, so a file that cannot be read or parsed is
             // either a leftover of a host crash (written before this boot) or a state
@@ -1119,8 +1174,15 @@ impl StateManager {
 
     /// The layout check of everything that creates a state (`init`, `save_state`,
     /// `claim_name`): refuse as a reader does, then leave the state directory marked with
-    /// this layout and free of layout 1's files. Once per manager, and one read of the
-    /// directory's own entries when it is already so.
+    /// this layout and free of layout 1's files and layout 2's buckets. Once per manager,
+    /// and one read of the directory's own entries and 16 lookups when it is already so.
+    ///
+    /// The marker is written before anything is removed, so a build of layout 2 refuses the
+    /// store from then on and does not write again into what is removed next. A launch of that build that
+    /// checked the marker before can still write a state afterwards: it makes one of
+    /// layout 2's buckets of `vms/` again, which the next command finds, and refuses the
+    /// store while that VM runs. Converters of this build remove only layout 2's
+    /// one-digit buckets, never one of this layout's, so two of them at once need no lock.
     ///
     /// Layout 1's files are removed only under layout 1's own `names.lock`, held
     /// exclusively across a second scan and the removal. A launch of the older build holds
@@ -1140,30 +1202,36 @@ impl StateManager {
         self.refuse_other_layouts(&scan)?;
         let mut _names = None;
         if scan.has_old_entries() {
-            _names = Some(self.lock_old_names().await?);
-            // What an older launch that held the lock wrote meanwhile.
+            if scan.has_layout_1() {
+                _names = Some(self.lock_old_names().await?);
+            }
+            // What an older launch wrote meanwhile.
             scan = self
                 .scan_layout()?
                 .context("the state directory vanished during the layout check")?;
             self.refuse_other_layouts(&scan)?;
+        }
+        if scan.marked() != Some(LAYOUT) {
+            write_layout_marker(self.dir())
+                .with_context(|| format!("marking the layout of {}", self.dir().display()))?;
+        }
+        if scan.has_old_entries() {
             for path in scan.old_states.iter().chain(&scan.old_files) {
                 remove_if_exists(path)
                     .with_context(|| format!("removing {} of an older layout", path.display()))?;
             }
-            for path in &scan.old_dirs {
+            for path in scan.old_dirs.iter().chain(&scan.layout_2_buckets) {
                 match std::fs::remove_dir_all(path) {
-                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    // Another converter of this build removed it at the same time.
+                    Err(_) if std::fs::symlink_metadata(path).is_err() => {}
+                    Err(error) => {
                         return Err(error).with_context(|| {
                             format!("removing {} of an older layout", path.display())
                         })
                     }
-                    _ => {}
+                    Ok(()) => {}
                 }
             }
-        }
-        if scan.marker.is_none() {
-            write_layout_marker(self.dir())
-                .with_context(|| format!("marking the layout of {}", self.dir().display()))?;
         }
         let _ = self.layout_written.set(());
         let _ = self.layout_readable.set(());
@@ -2949,7 +3017,7 @@ mod tests {
         // A store this build refuses (another layout's marker), and one whose marker cannot
         // be read: an error for every VM, missing or not.
         let other = tempfile::tempdir().unwrap();
-        std::fs::write(other.path().join(LAYOUT_FILE), "3\n").unwrap();
+        std::fs::write(other.path().join(LAYOUT_FILE), "4\n").unwrap();
         let refused = StateManager::new(other.path().to_path_buf())
             .load_state("vm-absent")
             .await
@@ -3077,37 +3145,37 @@ mod tests {
         }
     }
 
-    /// The bucket of a key is the first hex digit of its SHA-256, in every process and every
-    /// build. A hasher keyed per process would send two fcvm processes to two directories
+    /// The bucket of a key is the first byte of its SHA-256 as two hex digits, in every
+    /// process and every build. A hasher keyed per process would send two fcvm processes to two directories
     /// for one VM.
     #[test]
     fn a_key_has_one_bucket_in_every_process() {
         for (key, bucket) in [
-            ("vm-1", "2"),
-            ("vm-0123456789abcdef0123456789abcdef", "a"),
-            ("web", "4"),
-            ("4242", "0"),
-            ("", "e"),
+            ("vm-1", "2d"),
+            ("vm-0123456789abcdef0123456789abcdef", "ae"),
+            ("web", "4b"),
+            ("4242", "03"),
+            ("", "e3"),
         ] {
             assert_eq!(bucket_of(key), bucket, "bucket of {key:?}");
         }
         let manager = StateManager::new(PathBuf::from("/s"));
         assert_eq!(
             manager.state_file("vm-1"),
-            PathBuf::from("/s/vms/2/vm-1.json")
+            PathBuf::from("/s/vms/2d/vm-1.json")
         );
         assert_eq!(
             manager.lock_file("vm-1"),
-            PathBuf::from("/s/vms/2/vm-1.json.lock")
+            PathBuf::from("/s/vms/2d/vm-1.json.lock")
         );
         assert_eq!(
             manager.pid_entry(4242, "vm-1"),
-            PathBuf::from("/s/pids/0/4242.vm-1")
+            PathBuf::from("/s/pids/03/4242.vm-1")
         );
         assert_eq!(
             manager.name_slot("web"),
             PathBuf::from(
-                "/s/names/4/4b5e57f6eb2f42b9039b3d1e13929295f231749c510cbe341cd68036d9af97e2"
+                "/s/names/4b/4b5e57f6eb2f42b9039b3d1e13929295f231749c510cbe341cd68036d9af97e2"
             )
         );
     }
@@ -4326,7 +4394,7 @@ mod tests {
     /// layout's number and an empty or cut-short file included.
     #[tokio::test]
     async fn a_marker_that_is_not_this_layouts_is_refused() {
-        for other in ["3\n", "", "\n", "2x\n", "22", " 2\n", "1\n"] {
+        for other in ["4\n", "", "\n", "3x\n", "33", " 3\n", "1\n"] {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join(LAYOUT_FILE), other).unwrap();
             let refusals = [
@@ -4355,7 +4423,8 @@ mod tests {
             // Another layout's number: use the fcvm that wrote it. Anything else is a
             // damaged marker, and the refusal says how to get the store back.
             let expected = if other.trim_end_matches('\n').parse::<u32>().is_ok() {
-                "writes layout \"2\" only; use the fcvm that wrote it"
+                "writes layout \"3\" (converting one of layout \"2\") only; use the fcvm that \
+                 wrote it"
             } else {
                 "is empty or damaged"
             };
@@ -4374,7 +4443,7 @@ mod tests {
             );
             assert_eq!(top_level(dir.path()), [LAYOUT_FILE]);
         }
-        for this in ["2\n", "2"] {
+        for this in ["3\n", "3"] {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join(LAYOUT_FILE), this).unwrap();
             let manager = StateManager::new(dir.path().to_path_buf());
@@ -4385,6 +4454,179 @@ mod tests {
                 this
             );
         }
+    }
+
+    /// Every start creates entries in one bucket of each of `vms/`, `names/` and `pids/`,
+    /// and a create holds its bucket's lock: on btrfs, across whatever transaction commit
+    /// another start forced. So each family is spread over 256 buckets, a bucket shared by
+    /// one start in 256, and the buckets are the store's shared ones (`crate::store_buckets`).
+    /// RED with 16 buckets (#2240).
+    #[test]
+    fn a_family_of_state_buckets_spreads_starts_over_256() {
+        let buckets: std::collections::BTreeSet<String> =
+            (0..20_000).map(|n| bucket_of(&format!("vm-{n}"))).collect();
+        assert_eq!(buckets.len(), crate::store_buckets::COUNT, "{buckets:?}");
+        assert!(buckets.iter().all(|bucket| is_bucket(bucket)));
+        assert!(buckets
+            .iter()
+            .eq(crate::store_buckets::names().collect::<Vec<_>>().iter()));
+        assert!(
+            !is_bucket("a"),
+            "a bucket of layout 2 is not one of this layout"
+        );
+    }
+
+    /// A store of layout 2 (16 buckets named by one hex digit, marked `2`) with a VM of it
+    /// still running is refused by every command, and the refusal names the VM. With none
+    /// running, a reader lists nothing and changes nothing, and a launch converts it: the
+    /// marker first, then layout 2's buckets go, and the launch's own state is in a bucket
+    /// of this layout.
+    #[tokio::test]
+    async fn a_store_of_layout_2_is_refused_while_its_vm_runs_and_converted_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = std::process::id();
+        let mut running = named_state("vm-two-running", "two-web");
+        running.pid = Some(me);
+        running.pid_start_time = process_start_time(me);
+        let mut exited = named_state("vm-two-exited", "two-db");
+        exited.pid = Some(4_000_000_000);
+        exited.pid_start_time = Some(1);
+        std::fs::write(dir.path().join(LAYOUT_FILE), "2\n").unwrap();
+        for (state, bucket) in [(&running, "a"), (&exited, "3")] {
+            let vms = dir.path().join(VMS_DIR).join(bucket);
+            std::fs::create_dir_all(&vms).unwrap();
+            std::fs::write(
+                vms.join(format!("{}.json", state.vm_id)),
+                serde_json::to_string(state).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(vms.join(format!("{}.json.lock", state.vm_id)), "").unwrap();
+        }
+        std::fs::create_dir_all(dir.path().join(NAMES_DIR).join("7").join("slot")).unwrap();
+        std::fs::create_dir_all(dir.path().join(PIDS_DIR).join("0")).unwrap();
+        std::fs::write(
+            dir.path()
+                .join(PIDS_DIR)
+                .join("0")
+                .join(format!("{me}.vm-two-running")),
+            "",
+        )
+        .unwrap();
+        let before = tree(dir.path());
+
+        let refusals = [
+            format!(
+                "{:#}",
+                StateManager::new(dir.path().to_path_buf())
+                    .list_vms()
+                    .await
+                    .unwrap_err()
+            ),
+            format!(
+                "{:#}",
+                StateManager::new(dir.path().to_path_buf())
+                    .init()
+                    .await
+                    .unwrap_err()
+            ),
+            format!(
+                "{:#}",
+                StateManager::new(dir.path().to_path_buf())
+                    .claim_name(&mut named_state("vm-new", "new"))
+                    .await
+                    .unwrap_err()
+            ),
+        ];
+        for refusal in &refusals {
+            assert!(
+                refusal.contains("'two-web'")
+                    && refusal.contains(&format!("pid {me}"))
+                    && refusal.contains("older fcvm")
+                    && !refusal.contains("two-db"),
+                "{refusal}"
+            );
+        }
+        assert_eq!(
+            tree(dir.path()),
+            before,
+            "a refused store must be left as it was"
+        );
+
+        std::fs::remove_file(
+            dir.path()
+                .join(VMS_DIR)
+                .join("a")
+                .join("vm-two-running.json"),
+        )
+        .unwrap();
+        let before = tree(dir.path());
+        let manager = StateManager::new(dir.path().to_path_buf());
+        assert!(manager.list_vms().await.unwrap().is_empty());
+        assert_eq!(tree(dir.path()), before, "a listing changed the store");
+
+        let mut new = named_state("vm-new", "two-web");
+        manager.claim_name(&mut new).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(LAYOUT_FILE)).unwrap(),
+            format!("{LAYOUT}\n")
+        );
+        for kind in [VMS_DIR, NAMES_DIR, PIDS_DIR] {
+            let left: Vec<String> = top_level(&dir.path().join(kind))
+                .into_iter()
+                .filter(|bucket| !is_bucket(bucket))
+                .collect();
+            assert!(
+                left.is_empty(),
+                "layout 2's buckets of {kind} stay: {left:?}"
+            );
+        }
+        assert!(manager.state_file("vm-new").exists());
+        assert_eq!(manager.list_vms().await.unwrap().len(), 1);
+    }
+
+    /// A launch of layout 2 that checked the marker before the store was converted can
+    /// still write its state afterwards, into a bucket of layout 2 it makes again. The next
+    /// command finds it and refuses the store while that VM runs; once it has stopped, a
+    /// launch removes what it left.
+    #[tokio::test]
+    async fn a_layout_2_launch_that_lands_after_the_conversion_refuses_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        StateManager::new(dir.path().to_path_buf())
+            .init()
+            .await
+            .unwrap();
+        let me = std::process::id();
+        let mut late = named_state("vm-two-late", "late");
+        late.pid = Some(me);
+        late.pid_start_time = process_start_time(me);
+        let bucket = dir.path().join(VMS_DIR).join("c");
+        std::fs::create_dir_all(&bucket).unwrap();
+        std::fs::write(
+            bucket.join("vm-two-late.json"),
+            serde_json::to_string(&late).unwrap(),
+        )
+        .unwrap();
+        let refusal = format!(
+            "{:#}",
+            StateManager::new(dir.path().to_path_buf())
+                .claim_name(&mut named_state("vm-new", "late"))
+                .await
+                .unwrap_err()
+        );
+        assert!(
+            refusal.contains("'late'") && refusal.contains("older fcvm"),
+            "{refusal}"
+        );
+
+        std::fs::remove_file(bucket.join("vm-two-late.json")).unwrap();
+        StateManager::new(dir.path().to_path_buf())
+            .claim_name(&mut named_state("vm-new", "late"))
+            .await
+            .unwrap();
+        assert!(
+            !bucket.exists(),
+            "the late launch's bucket of layout 2 stays"
+        );
     }
 
     /// The marker is readable by every user whatever umask its first writer had: every

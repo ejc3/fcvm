@@ -2872,21 +2872,13 @@ mod start {
         if !fallback {
             return Vec::new();
         }
-        // The 16 state buckets, on the store only in the fallback place: production and the
-        // rate measurements keep states under /run/fcvm-<uid> or a named base, on tmpfs, and
-        // changing their count is a layout change the runtime directory's upgrade refusal
-        // would have to cover for running VMs, which is not worth it for a fallback the
-        // binding already tells the operator to replace (`sudo fcvm setup --runtime-dir`).
-        // The directory the VMs' runtime directories are in is one plain directory for the
-        // same reason, made on tmpfs everywhere but here.
-        [
-            "<data>/run/boot-<id>/state/vms/<b16>",
-            "<data>/run/boot-<id>/state/names/<b16>",
-            "<data>/run/boot-<id>/state/pids/<b16>",
-            "<data>/run/boot-<id>/vm",
-        ]
-        .map(|dir| CreateAllowance { dir, issue: 2240 })
-        .into()
+        // The directory the VMs' runtime directories are in is one plain directory, made on
+        // tmpfs everywhere but here. A bucket in it lengthens every VM socket path, which
+        // under a container lane's data directory has under 2 bytes of room (#2457).
+        vec![CreateAllowance {
+            dir: "<data>/run/boot-<id>/vm",
+            issue: 2457,
+        }]
     }
 
     /// Remove the scopes' parent the starts made, with whatever empty scopes are left in it.

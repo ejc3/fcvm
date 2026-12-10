@@ -1,4 +1,4 @@
-"""Builds fcvm state layout 2 stores, and fake fcvm binaries that name them, for the
+"""Builds fcvm state layout 3 stores, and fake fcvm binaries that name them, for the
 harness unit tests.
 
 Every fixture goes through reqbench's own path functions, so a test store and the
@@ -45,7 +45,7 @@ def write_fake_fcvm(path, state_dir, data_dir=None, rest="exit 0\n"):
 # directory and prints the state path, the way fcvm's first write does.
 SH_STATE_PATH = r'''fixture_state_path() {
     local b
-    b=$(printf %s "$2" | sha256sum | cut -c1-1)
+    b=$(printf %s "$2" | sha256sum | cut -c1-2)
     mkdir -p "$1/vms/$b"
     printf '%s/vms/%s/%s.json' "$1" "$b" "$2"
 }
