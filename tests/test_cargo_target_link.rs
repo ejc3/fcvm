@@ -5476,3 +5476,30 @@ fn scratch_checkouts_still_run_the_targets_that_stage_no_scripts() {
         "make build-host-tools needs a script this checkout does not stage:\n{text}"
     );
 }
+
+/// Cargo's own record of where this build's fcvm is (`CARGO_BIN_EXE_fcvm`, which Cargo
+/// sets for an integration test) and fcvm's reading of this test binary's place in the
+/// build directory (`fcvm::cargo_layout`) name the same profile directory. The library
+/// code that runs inside a test binary has no `CARGO_BIN_EXE_*` of its own, so it reads
+/// the layout, and a Cargo that moves test binaries again fails here.
+#[test]
+fn cargo_layout_agrees_with_cargo_on_this_builds_profile_directory() {
+    let exe = std::env::current_exe().expect("this test binary");
+    let profile = fcvm::cargo_layout::test_binary_profile_dir(&exe).unwrap_or_else(|| {
+        panic!(
+            "{} is in no build directory layout fcvm::cargo_layout knows",
+            exe.display()
+        )
+    });
+    let fcvm = Path::new(env!("CARGO_BIN_EXE_fcvm"));
+    assert_eq!(
+        profile.canonicalize().expect("the profile directory"),
+        fcvm.parent()
+            .expect("fcvm's directory")
+            .canonicalize()
+            .expect("fcvm's directory"),
+        "fcvm::cargo_layout places {} in another profile directory than Cargo's fcvm, {}",
+        exe.display(),
+        fcvm.display()
+    );
+}
