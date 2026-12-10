@@ -214,9 +214,15 @@ mod tests {
 
     /// The constants above are passt's, from the carried patch that defines them: a pasta
     /// built with fcvm's patches and this client must agree on the version and the code.
+    /// The patch is read at run time, not embedded: it is passt's code
+    /// (`no_source_embeds_a_passt_patch` in tests/test_pasta_pin.rs).
     #[test]
     fn the_version_and_request_code_are_the_carried_patchs() {
-        let patch = include_str!("../../scripts/passt-control-3-reset-request.patch");
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/scripts/passt-control-3-reset-request.patch"
+        );
+        let patch = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"));
         let added = |line: String| patch.lines().any(|l| l == format!("+{line}"));
         assert!(added(format!("#define PESTO_PROTOCOL_VERSION\t{VERSION}")));
         assert!(added(format!("\tPESTO_REQ_RESET = {REQ_RESET},")));
