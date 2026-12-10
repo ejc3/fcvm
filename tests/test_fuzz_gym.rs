@@ -576,6 +576,69 @@ async fn gymhold_binary() -> Result<PathBuf> {
         .cloned()
 }
 
+/// Run a script with the host's sh the way the exec helpers run one in a guest: its
+/// stdout when it exits 0, an error with its stderr otherwise.
+async fn host_sh(script: String) -> Result<String> {
+    let out = tokio::process::Command::new("sh")
+        .args(["-c", &script])
+        .output()
+        .await?;
+    ensure!(
+        out.status.success(),
+        "exec failed ({}): {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The block read of a file opened after the restore tells a read that failed, a read
+/// that came back short and an exec whose output never arrived apart from each other and
+/// from data. With dd's status lost in a pipeline and its stderr sent to /dev/null, all
+/// three came back as "" and exit 0 (gym_pairs_08, CI run 48456245090).
+#[tokio::test]
+async fn a_block_read_names_a_failed_read_a_short_read_and_lost_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("other");
+    std::fs::write(&file, patterned(salt_of("other"))).unwrap();
+    let path = file.display().to_string();
+    let want = (block_byte(84, salt_of("other")) as char).to_string();
+    assert_eq!(first_byte_of_block(host_sh, &path, 84).await.unwrap(), want);
+
+    // dd cannot open the file.
+    let missing = dir.path().join("missing").display().to_string();
+    let error = format!(
+        "{:#}",
+        first_byte_of_block(host_sh, &missing, 84)
+            .await
+            .unwrap_err()
+    );
+    assert!(error.contains("missing"), "a failed read: {error}");
+
+    // dd reads nothing: the file ends before the block.
+    let short = dir.path().join("short");
+    std::fs::write(&short, vec![b'x'; 84 * 4096]).unwrap();
+    let error = format!(
+        "{:#}",
+        first_byte_of_block(host_sh, &short.display().to_string(), 84)
+            .await
+            .unwrap_err()
+    );
+    assert!(error.contains("dd read 0 bytes"), "a short read: {error}");
+
+    // The exec exits 0 and nothing it printed arrives.
+    let error = format!(
+        "{:#}",
+        first_byte_of_block(|_| async { Ok(String::new()) }, &path, 84)
+            .await
+            .unwrap_err()
+    );
+    assert!(
+        error.contains("no output of its own"),
+        "lost output: {error}"
+    );
+}
+
 /// A notify hold's check names must never repeat: a clone restored from a snapshot runs
 /// the same check numbers again, and a name a killed later generation left on the shared
 /// host directory makes the create find the file and raise no IN_CREATE. Here the files
@@ -1701,6 +1764,45 @@ async fn wait_for_startup_snapshot(log: &Path) -> Result<()> {
     }
 }
 
+/// Read the first byte of 4 KiB block `block` of `path` with `run`, which runs a shell
+/// script where the file is (the clone's container in a scenario, the host in the test
+/// of this function) and returns its stdout, or fails when the script exits non-zero.
+///
+/// dd's exit status and stderr fail the script, and the script reports how many bytes dd
+/// read and ends with a marker, so a read that failed, a read that came back short and an
+/// exec whose output did not arrive each say which they are. The read used to be
+/// `dd 2>/dev/null | head -c 1`: the pipeline's status is head's, so all three came back
+/// as an empty string from a command that exited 0.
+async fn first_byte_of_block<F, Fut>(run: F, path: &str, block: usize) -> Result<String>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<String>>,
+{
+    let script = format!(
+        "t=$(mktemp) && dd if={path} of=\"$t\" bs=4096 count=1 skip={block} 2>\"$t.err\" \
+         || {{ rc=$?; cat \"$t.err\" >&2; rm -f \"$t\" \"$t.err\"; exit \"$rc\"; }}; \
+         printf 'read=%s first=%s;end' \"$(wc -c < \"$t\")\" \"$(head -c 1 \"$t\")\"; \
+         rm -f \"$t\" \"$t.err\""
+    );
+    let out = run(script).await?;
+    let report = out
+        .strip_suffix(";end")
+        .with_context(|| format!("the read printed no output of its own: {out:?}"))?;
+    let (bytes, first) = report
+        .strip_prefix("read=")
+        .and_then(|rest| rest.split_once(" first="))
+        .with_context(|| format!("the read printed {out:?}"))?;
+    let bytes: usize = bytes
+        .trim()
+        .parse()
+        .with_context(|| format!("the read printed {out:?}"))?;
+    ensure!(
+        bytes == 4096,
+        "dd read {bytes} bytes of block {block} of {path}, want 4096"
+    );
+    Ok(first.to_string())
+}
+
 /// The changes every scenario makes in the clone, each checked: new opens on the
 /// volume, a fresh exec of a program on it, and where the storage allows them a guest
 /// write, a guest rename, a write the host makes and a write the host reads.
@@ -1708,16 +1810,17 @@ async fn common_afters(clone: u32, s: &Scenario, layout: &Layout) -> Result<()> 
     let g = s.storage.guest_dir();
     for i in 0..6 {
         let block = 10 + i * 37;
-        let got = common::exec_in_container(
-            clone,
-            &[&format!(
-                "dd if={g}/other bs=4096 count=1 skip={block} 2>/dev/null | head -c 1"
-            )],
+        let path = format!("{g}/other");
+        let got = first_byte_of_block(
+            |script| async move { common::exec_in_container(clone, &[&script]).await },
+            &path,
+            block,
         )
-        .await?;
+        .await
+        .with_context(|| format!("a file opened after the restore, block {block}"))?;
         let want = block_byte(block, salt_of("other")) as char;
         ensure!(
-            got.trim() == want.to_string(),
+            got == want.to_string(),
             "a file opened after the restore read {got:?} at block {block}, want {want:?}"
         );
     }
