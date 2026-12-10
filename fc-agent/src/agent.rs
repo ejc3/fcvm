@@ -222,7 +222,13 @@ pub async fn run() -> Result<()> {
         network::setup_localhost_forwarding(&plan.forward_localhost);
     }
 
-    let egress_gen_rx = start_egress_proxy(plan.egress_proxy).await?;
+    let egress_gen_rx = start_egress_proxy(
+        plan.egress_proxy,
+        proxy::GatewayAtStart::Route {
+            through_proxy: plan.gateway_through_egress_proxy,
+        },
+    )
+    .await?;
 
     if let Err(e) = bootplan::sync_clock_from_host().await {
         eprintln!("{}", crate::console::warning("clock sync failed", &e));
@@ -929,7 +935,15 @@ async fn take_over(
     if !plan.forward_localhost.is_empty() {
         network::setup_localhost_forwarding(&plan.forward_localhost);
     }
-    start_egress_proxy(plan.egress_proxy).await?;
+    // The gateway route the kernel holds stays: a restore since the boot may have set it
+    // for the restoring namespace's stack, and this plan is the boot's.
+    start_egress_proxy(
+        plan.egress_proxy,
+        proxy::GatewayAtStart::Keep {
+            plan_through_proxy: plan.gateway_through_egress_proxy,
+        },
+    )
+    .await?;
     let (output, _vsock_reset) = start_output(plan.tty)?;
     // No restore is pending: the output may go out now.
     crate::restore::RestoreStatus::new(output.clone())
@@ -962,11 +976,14 @@ async fn take_over(
 // Waiters use wait_for(|&v| v > captured) to detect reconnection.
 // No Notify needed: the proxy detects transport reset natively via Interest::ERROR
 // on the vsock fd (EPOLLERR fires instantly after snapshot restore).
-async fn start_egress_proxy(enabled: bool) -> Result<Option<tokio::sync::watch::Receiver<u64>>> {
+async fn start_egress_proxy(
+    enabled: bool,
+    gateway: proxy::GatewayAtStart,
+) -> Result<Option<tokio::sync::watch::Receiver<u64>>> {
     Ok(if enabled {
         let (gen_tx, gen_rx) = tokio::sync::watch::channel(0u64);
         eprintln!("[fc-agent] starting vsock egress proxy");
-        tokio::spawn(proxy::run_egress_proxy(gen_tx));
+        tokio::spawn(proxy::run_egress_proxy(gen_tx, gateway));
 
         // Wait for initial vsock connection — ensures egress path is operational
         // before the container starts and health check reports "healthy".

@@ -4578,6 +4578,12 @@ async fn cmd_snapshot_run_inner(
     if let Some(mtu) = network_config.guest_mtu {
         restore_latest["guest-mtu"] = serde_json::json!(mtu);
     }
+    // Whether guest TCP to the gateway goes through the egress proxy: this namespace's
+    // stack's answer, so a snapshot made under one rootless stack restores under the
+    // other (fc-agent `proxy::route_gateway`).
+    if let Some(through_proxy) = network_config.gateway_through_egress_proxy {
+        restore_latest["gateway-through-egress-proxy"] = serde_json::json!(through_proxy);
+    }
     // The command the guest runs in the container before this clone is published
     // (`--on-restore`, recorded in the snapshot's metadata). Carried here, per
     // restore, so it is no part of the snapshot's cache key.
@@ -9329,6 +9335,31 @@ mod tests {
         let mirrored = common
             .find("mmds_latest[\"guest-mtu\"] = serde_json::json!(mtu);")
             .expect("the MMDS mirror no longer carries the guest MTU");
+        assert!(common[mirrored..]
+            .contains(".put_mmds(serde_json::json!({ \"latest\": mmds_latest }))"));
+    }
+
+    /// Both restore transports carry the gateway route under the key fc-agent's
+    /// `LatestMetadata` reads, so a restore under either rootless stack routes gateway TCP
+    /// as its namespace needs.
+    #[test]
+    fn both_restore_documents_carry_the_gateway_route_under_the_agents_key() {
+        let agent = include_str!("../../fc-agent/src/types.rs");
+        assert!(agent.contains("#[serde(rename = \"gateway-through-egress-proxy\", default)]"));
+        let snapshot = include_str!("snapshot.rs");
+        let written = snapshot
+            .find("restore_latest[\"gateway-through-egress-proxy\"] = serde_json::json!(through_proxy);")
+            .expect("the vsock restore document no longer carries the gateway route");
+        let served = snapshot
+            .find("super::podman::spawn_bootplan_listener(\n        &bootplan_socket,\n        &restore_latest")
+            .expect("the restore boot-plan listener is no longer spawned");
+        assert!(written < served, "written={written} served={served}");
+        let common = include_str!("common.rs");
+        let mirrored = common
+            .find(
+                "mmds_latest[\"gateway-through-egress-proxy\"] = serde_json::json!(through_proxy);",
+            )
+            .expect("the MMDS mirror no longer carries the gateway route");
         assert!(common[mirrored..]
             .contains(".put_mmds(serde_json::json!({ \"latest\": mmds_latest }))"));
     }

@@ -135,6 +135,7 @@ async fn test_health_monitor_behaviors() {
             https_proxy: None,
             namespace_name: None,
             guest_mtu: None,
+            gateway_through_egress_proxy: None,
         },
         "http://localhost/health",
     );

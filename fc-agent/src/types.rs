@@ -78,6 +78,10 @@ pub struct Plan {
     /// the TAP/bridge/pasta data path for outbound connections.
     #[serde(default)]
     pub egress_proxy: bool,
+    /// Whether guest TCP to the gateway (10.0.2.2, fd00::2) goes through the egress proxy
+    /// (`proxy::route_gateway`): true with fcvm's TUN stack, which has no pasta to carry it.
+    #[serde(default)]
+    pub gateway_through_egress_proxy: bool,
     /// The host's NTP servers, already resolved to addresses by fcvm. Configured
     /// into the guest's chronyd at boot; empty means the host had none to give.
     #[serde(default)]
@@ -179,6 +183,11 @@ pub struct LatestMetadata {
     /// (`Plan::guest_mtu`); none keeps what the snapshot's guest had.
     #[serde(rename = "guest-mtu", default)]
     pub guest_mtu: Option<u32>,
+    /// Whether guest TCP to the gateway goes through the egress proxy, as the restoring
+    /// namespace's stack needs it (`Plan::gateway_through_egress_proxy`); none keeps what
+    /// the snapshot's guest had.
+    #[serde(rename = "gateway-through-egress-proxy", default)]
+    pub gateway_through_egress_proxy: Option<bool>,
     /// The restoring fcvm takes fc-agent's own lines on the output connection (the `agent`
     /// stream) and logs them. Absent, as from an fcvm older than the stream, means the
     /// host would print them as the container's stderr, so this restore's lines all go
@@ -248,6 +257,26 @@ mod tests {
         assert_eq!(metadata.guest_mtu, Some(65520));
         let metadata: LatestMetadata = serde_json::from_str(r#"{"host-time-ns": "1"}"#).unwrap();
         assert_eq!(metadata.guest_mtu, None);
+    }
+
+    /// The gateway route in both documents fcvm writes: the boot plan's
+    /// `gateway_through_egress_proxy` and the restore document's
+    /// `gateway-through-egress-proxy` (absent outside rootless networking).
+    #[test]
+    fn the_boot_plan_and_the_restore_document_name_the_gateway_route() {
+        let plan: Plan =
+            serde_json::from_str(r#"{"image": "i", "gateway_through_egress_proxy": true}"#)
+                .unwrap();
+        assert!(plan.gateway_through_egress_proxy);
+        let plan: Plan = serde_json::from_str(r#"{"image": "i"}"#).unwrap();
+        assert!(!plan.gateway_through_egress_proxy);
+
+        let metadata: LatestMetadata =
+            serde_json::from_str(r#"{"host-time-ns": "1", "gateway-through-egress-proxy": false}"#)
+                .unwrap();
+        assert_eq!(metadata.gateway_through_egress_proxy, Some(false));
+        let metadata: LatestMetadata = serde_json::from_str(r#"{"host-time-ns": "1"}"#).unwrap();
+        assert_eq!(metadata.gateway_through_egress_proxy, None);
     }
 
     /// `agent-log` as fcvm's `RestoreIdentity::write_into` writes it, and absent, which is

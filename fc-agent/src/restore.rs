@@ -505,6 +505,17 @@ pub async fn handle_clone_restore(
         .await?;
     }
 
+    // Guest TCP to the gateway goes as the restoring namespace's stack needs: through the
+    // egress proxy with the TUN stack, through pasta with pasta. Set before the boundary
+    // opens egress, so no connection to the gateway is made under the snapshot's route.
+    if let Some(through_proxy) = metadata.gateway_through_egress_proxy {
+        network::off_the_runtime("the gateway route", move || {
+            crate::proxy::route_gateway(through_proxy)
+        })
+        .await
+        .context("restore phase gateway-route")?;
+    }
+
     // Take the restoring host's identity: its host identity address on lo, and
     // its resolvers. The guest booted with the preparing host's, and on another
     // host both are wrong. Done here, before the boundary opens the gate's egress

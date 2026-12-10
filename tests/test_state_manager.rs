@@ -56,6 +56,7 @@ async fn test_state_persistence() {
                 https_proxy: None,
                 namespace_name: None,
                 guest_mtu: None,
+                gateway_through_egress_proxy: None,
             },
             volumes: vec![],
             extra_disks: vec![],

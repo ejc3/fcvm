@@ -1490,6 +1490,7 @@ impl NetworkManager for RoutedNetwork {
             https_proxy: proxies.https_url,
             namespace_name: self.namespace_id.clone(),
             guest_mtu: None,
+            gateway_through_egress_proxy: None,
         })
     }
 

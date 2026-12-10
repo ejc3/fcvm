@@ -45,6 +45,11 @@ fn namespace_mac() -> [u8; 6] {
 const GUEST_IPV6: &str = "fd00::100";
 const GUEST_IPV6_GATEWAY: &str = "fd00::2";
 
+/// [`GUEST_GATEWAY`] and [`GUEST_IPV6_GATEWAY`] as addresses: the gateway the guest
+/// reaches the host's loopback through.
+pub const GUEST_GATEWAY_V4: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
+pub const GUEST_GATEWAY_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
+
 /// Bridge device name
 const BRIDGE_DEVICE: &str = "br0";
 
@@ -2272,6 +2277,7 @@ impl NetworkManager for PastaNetwork {
             https_proxy,
             namespace_name: None,
             guest_mtu: self.links_mtu(),
+            gateway_through_egress_proxy: Some(false),
         })
     }
 
@@ -4413,6 +4419,14 @@ mod tests {
                 tap_attached: false,
             }
         );
+    }
+
+    /// The gateway constants the egress proxy and the TUN forwarder map to host loopback
+    /// are the addresses the guest is given.
+    #[test]
+    fn the_gateway_addresses_agree_with_the_guest_configuration() {
+        assert_eq!(GUEST_GATEWAY_V4.to_string(), GUEST_GATEWAY);
+        assert_eq!(GUEST_GATEWAY_V6.to_string(), GUEST_IPV6_GATEWAY);
     }
 
     /// An isolated namespace (a raw VM) has the VM's TAP on the bridge with the pinned MAC
