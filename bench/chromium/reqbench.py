@@ -1241,6 +1241,12 @@ def require_state_layout(state_dir: str) -> None:
                 "(states in vms/<bucket>/) and need an fcvm that writes it"
             )
         return
+    if layout == "2":
+        raise RuntimeError(
+            f"{state_dir} holds fcvm state layout '2'; these harnesses read layout "
+            f"{STATE_LAYOUT}. If a VM of layout 2 is running, stop it with the fcvm that "
+            "started it; then start any VM with an fcvm of layout 3, which converts the store"
+        )
     if layout != STATE_LAYOUT:
         raise RuntimeError(
             f"{state_dir} holds fcvm state layout {layout!r}; these harnesses read "

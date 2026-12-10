@@ -10733,8 +10733,11 @@ class StateLayoutReaders(unittest.TestCase):
         d = self.store()
         with open(os.path.join(d, "layout"), "w") as f:
             f.write("2\n")
-        with self.assertRaisesRegex(RuntimeError, "layout '2'"):
+        with self.assertRaisesRegex(RuntimeError, "layout '2'") as refusal:
             reqbench.require_state_layout(d)
+        # A matching binary does not change the marker: the refusal says what converts it.
+        self.assertIn("stop it with the fcvm that started it", str(refusal.exception))
+        self.assertIn("converts the store", str(refusal.exception))
         os.remove(os.path.join(d, "layout"))
         reqbench.require_state_layout(d)
         reqbench.require_state_layout(os.path.join(d, "absent"))
@@ -10891,6 +10894,21 @@ class AssertVmArtifactsAbsent(unittest.TestCase):
                     os.remove(path + suffix)
             os.makedirs(reqbench.vm_disk_dir(d, self.VM))
             self.assertEqual(self.run_check(state_dir, d).returncode, 1)
+
+    def test_a_store_of_another_layout_is_not_reported_clean(self):
+        with tempfile.TemporaryDirectory() as d:
+            state_dir = state_fixture.make_store(os.path.join(d, "state"))
+            for marker in ("2\n", None):
+                with self.subTest(marker=marker):
+                    layout = os.path.join(state_dir, "layout")
+                    if marker is None:
+                        os.remove(layout)
+                    else:
+                        with open(layout, "w") as f:
+                            f.write(marker)
+                    result = self.run_check(state_dir, d)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn("layout", result.stderr)
 
 
 

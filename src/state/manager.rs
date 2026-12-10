@@ -1188,21 +1188,36 @@ impl StateManager {
                 scan.old_dirs.push(entry.path());
             }
         }
-        let layout_2_buckets = |kind: &str| {
-            LAYOUT_2_BUCKETS
-                .chars()
-                .map(|bucket| self.dir().join(kind).join(bucket.to_string()))
-                .filter(|bucket| std::fs::symlink_metadata(bucket).is_ok())
-                .collect::<Vec<_>>()
+        // Only "no such file" means a bucket is absent: any other error could hide a
+        // layout 2 VM from the refusal, and the launch would then mark the store converted.
+        let layout_2_buckets = |kind: &str| -> Result<Vec<PathBuf>> {
+            let mut found = Vec::new();
+            for bucket in LAYOUT_2_BUCKETS.chars() {
+                let bucket = self.dir().join(kind).join(bucket.to_string());
+                match std::fs::symlink_metadata(&bucket) {
+                    Ok(_) => found.push(bucket),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!("looking for the layout 2 bucket {}", bucket.display())
+                        })
+                    }
+                }
+            }
+            Ok(found)
         };
-        let vms = layout_2_buckets(VMS_DIR);
+        let vms = layout_2_buckets(VMS_DIR)?;
         for bucket in &vms {
             match std::fs::read_dir(bucket) {
-                Ok(entries) => scan.layout_2_states.extend(
-                    entries
-                        .flatten()
-                        .filter_map(|entry| layout_2_state_named_by(bucket, &entry.file_name())),
-                ),
+                Ok(entries) => {
+                    for entry in entries {
+                        let entry = entry.with_context(|| {
+                            format!("listing the layout 2 bucket {}", bucket.display())
+                        })?;
+                        scan.layout_2_states
+                            .extend(layout_2_state_named_by(bucket, &entry.file_name()));
+                    }
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(_) => scan.layout_2_states.push(bucket.clone()),
             }
@@ -1211,8 +1226,8 @@ impl StateManager {
         scan.layout_2_states.dedup();
         if scan.marked() == Some(LAYOUT_2) || !vms.is_empty() {
             scan.layout_2_buckets = vms;
-            scan.layout_2_buckets.extend(layout_2_buckets(NAMES_DIR));
-            scan.layout_2_buckets.extend(layout_2_buckets(PIDS_DIR));
+            scan.layout_2_buckets.extend(layout_2_buckets(NAMES_DIR)?);
+            scan.layout_2_buckets.extend(layout_2_buckets(PIDS_DIR)?);
         }
         Ok(Some(scan))
     }
@@ -4623,7 +4638,9 @@ mod tests {
     #[tokio::test]
     async fn a_listing_holds_at_most_one_bucket_open_per_thread() {
         let dir = tempfile::tempdir().unwrap();
-        let vms = dir.path().join(VMS_DIR);
+        // /proc/self/fd names the resolved path, so compare against one (TMPDIR can be a
+        // symlink).
+        let vms = dir.path().canonicalize().unwrap().join(VMS_DIR);
         for bucket in crate::store_buckets::names() {
             std::fs::create_dir_all(vms.join(&bucket)).unwrap();
             std::fs::write(vms.join(&bucket).join(format!("vm-{bucket}.json.lock")), "").unwrap();
@@ -4884,6 +4901,27 @@ mod tests {
         assert!(
             refusal.contains("'hidden'") && refusal.contains("older fcvm"),
             "{refusal}"
+        );
+    }
+
+    /// Only "no such file" says a bucket of layout 2 is absent. Any other error looking for
+    /// one (here `vms` is a file, so every lookup fails with ENOTDIR; a `vms` the caller
+    /// cannot search fails with EACCES) fails the scan, so a launch does not mark the store
+    /// as converted over a layout 2 VM it could not see.
+    #[tokio::test]
+    async fn a_layout_2_bucket_that_cannot_be_looked_up_fails_the_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(LAYOUT_FILE), "2\n").unwrap();
+        std::fs::write(dir.path().join(VMS_DIR), "").unwrap();
+        let manager = StateManager::new(dir.path().to_path_buf());
+        let Err(error) = manager.scan_layout() else {
+            panic!("the scan took a store whose layout 2 buckets it could not look up");
+        };
+        let error = format!("{error:#}");
+        assert!(error.contains(VMS_DIR), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(LAYOUT_FILE)).unwrap(),
+            "2\n"
         );
     }
 
