@@ -86,7 +86,8 @@ pub struct PastaConfig {
     /// Pinned upstream commit (full SHA). A commit — not a branch — so the
     /// content-addressed binary path is computable offline.
     pub commit: String,
-    /// SHA-256 of the pinned commit's source archive (passt.top's snapshot).
+    /// SHA-256 of the source archive fcvm builds: the pinned commit with fcvm's
+    /// carried patches applied, made by `scripts/publish-passt-archive.sh`.
     pub archive_sha256: String,
     /// Where that archive can be downloaded, tried in order. Any copy that
     /// matches `archive_sha256` is the same source.

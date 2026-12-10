@@ -475,7 +475,7 @@ sudo -u ubuntu env HOME=/home/ubuntu bash -c \
 cd /tmp/fcvm
 
 # Build pasta/passt from the repo's pinned source so the AMI matches CI
-# (scripts/build-passt.sh owns the pin and the local patch).
+# (scripts/build-passt.sh owns the pin).
 ./scripts/build-passt.sh
 
 # Use repo's config which has nested profile defined
