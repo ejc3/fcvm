@@ -71,7 +71,9 @@ archives = [
 # that compiles the binary's seccomp policy, and upstream Firecracker now calls
 # seccomp_export_bpf_mem(), which libseccomp has from 2.6.0 on. Ubuntu 24.04
 # ships 2.5.5, so a Firecracker with that call does not link against the host's
-# library.
+# library. 2.6.2 fixes four advisories that 2.6.1 has, two of which generate a
+# filter that allows what its rules deny; tests/test_libseccomp_pin.rs reproduces
+# each against this pin.
 # `fcvm setup` builds this release as a static archive into a content-addressed
 # directory, and the Firecracker build is given that directory as a library
 # search path. Nothing is installed on the host. The build needs make and a C compiler. The archive's
@@ -85,10 +87,10 @@ archives = [
 # (https://github.com/ejc3/fcvm/releases/download/libseccomp-<version>/libseccomp-<version>.tar.gz);
 # once that release exists, listing it first here is a one-line change.
 [libseccomp]
-version = "2.6.1"
-archive_sha256 = "501f66c667225d53791b97e1d7cf85ab764c297d04881f60f38f451c4b0ee1be"
+version = "2.6.2"
+archive_sha256 = "6b845d352c6d7887d8d134c43d86850d40f5dcee11ad1675c18197ae4d869d42"
 archives = [
-    "https://github.com/seccomp/libseccomp/releases/download/v2.6.1/libseccomp-2.6.1.tar.gz",
+    "https://github.com/seccomp/libseccomp/releases/download/v2.6.2/libseccomp-2.6.2.tar.gz",
 ]
 
 # Default Firecracker binary, for every kernel profile that does not set its
