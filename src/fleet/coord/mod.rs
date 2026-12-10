@@ -105,7 +105,7 @@ pub enum Cmd {
         viewer: String,
         reply: oneshot::Sender<Option<ClaimMsg>>,
     },
-    /// The current camera hold and the aggregators to take its poster from.
+    /// The current camera hold and the streams to take its poster from.
     PosterPlan {
         reply: oneshot::Sender<Option<poster::Plan>>,
     },
@@ -778,30 +778,49 @@ impl Actor {
                     return;
                 }
                 let d = &f.director;
-                // Only aggregators with a region: one without (a host whose GPUs are all
-                // on standby, the EC2 side with no tile) never sends a frame, and the
-                // capture waits for every source. A host aggregator is read at its
-                // published name when it has one (IPv4 first): the URL its agent reported
-                // can be an address only that host reaches.
-                let mut sources: Vec<String> = f
-                    .hosts
-                    .values()
-                    .filter(|h| h.region.is_some())
-                    .filter_map(|h| {
-                        let (v6, v4) = fleet_core::view::host_aggregate_urls(&self.state, h);
-                        v4.or(v6).or_else(|| h.aggregate_url.clone())
-                    })
-                    .collect();
-                if let Some(u) = self
-                    .ec2_aggregate_local
-                    .clone()
-                    .or_else(|| self.state.config.ec2_aggregate_url.clone())
-                    .filter(|_| f.layout.ec2.is_some())
-                {
-                    sources.push(u);
+                // Only regions of the image: a host without one (its GPUs all on standby)
+                // and the EC2 side with no tile never send a frame, and the capture waits
+                // for every source. A host aggregator is read at its published name when
+                // it has one (IPv4 first): the URL its agent reported can be an address
+                // only that host reaches. A region with no aggregator (a fleet that streams
+                // direct runs none) is read from its placed tiles, at their published IPv6
+                // names first, as the broadcast reads them; a lent tile is left black.
+                let tile = |s: &fleet_core::state::Slot| {
+                    let rect = s.rect?;
+                    if s.claim.is_some() {
+                        return None;
+                    }
+                    let (v6, v4) = fleet_core::view::frame_urls(&self.state, s);
+                    Some(poster::tile_source(&v6.or(v4)?, rect))
+                };
+                let mut sources: Vec<String> = Vec::new();
+                for h in f.hosts.values().filter(|h| h.region.is_some()) {
+                    let (v6, v4) = fleet_core::view::host_aggregate_urls(&self.state, h);
+                    match v4.or(v6).or_else(|| h.aggregate_url.clone()) {
+                        Some(u) => sources.push(u),
+                        None => sources.extend(
+                            f.slots
+                                .values()
+                                .filter(|s| s.host.as_deref() == Some(h.name.as_str()))
+                                .filter_map(tile),
+                        ),
+                    }
                 }
-                // The poster reads the aggregators' public streams: with admission keys, as
-                // a holder of a direct token, sent as each stream's first message.
+                if f.layout.ec2.is_some() {
+                    match self
+                        .ec2_aggregate_local
+                        .clone()
+                        .or_else(|| self.state.config.ec2_aggregate_url.clone())
+                    {
+                        Some(u) => sources.push(u),
+                        None => {
+                            sources.extend(f.ec2.values().chain(f.lambda.values()).filter_map(tile))
+                        }
+                    }
+                }
+                // The poster reads public streams (aggregators' and renderers'): with
+                // admission keys, as a holder of a direct token, sent as each stream's
+                // first message.
                 let admit = self
                     .admit_keys
                     .first()

@@ -711,10 +711,14 @@ tiles rounded up, whichever is smaller), and a claim when no tile can be lent.
 ### `GET /poster.jpg`
 
 The latest converged still of the whole image, for link previews and the page's first
-paint. Once per camera stop, 5.5 s into it, the coordinator subscribes to every aggregator
-(each host's band and the EC2 half), decodes the first frame at or after that scene time
-(every aggregator draws the same frame times, so the regions are one frame),
-places each region in the whole image and encodes one JPEG (through the `ffmpeg` CLI).
+paint. Once per camera stop, 5.5 s into it, the coordinator subscribes to every region's
+aggregator (each host's band and the EC2 half), or, for a region with no aggregator (a fleet
+that streams direct runs none), to each of its placed tiles' renderers at its height in a
+1080-line image and the standard stream (`h=<lines>&q=std`, as the broadcast reads them). It
+decodes the first frame at or after that scene time (every stream draws the same frame
+times, so the parts are one frame), places each in the whole image and encodes one JPEG
+(through the `ffmpeg` CLI). A stop that gets no capture says why in the coordinator's log
+(`poster skipped` with its `reason`), once each time the reason changes.
 Served with `Cache-Control: public, max-age=10` and `Access-Control-Allow-Origin: *` (the
 page reads it from its own origin); `404` with `no-store` until the first poster exists. A stop whose capture does not finish before the flight keeps the previous
 poster, and so does a stop while a race runs or any placed tile is starting or

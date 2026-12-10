@@ -2645,6 +2645,149 @@ async fn the_poster_is_the_whole_image_at_a_hold() {
     drop(agent);
 }
 
+/// A tile's renderer, read directly: a raw stream whose header places the tile at `x0` in
+/// an 8 x 2 whole image. Records each request's path and query.
+async fn fake_renderer(
+    epoch: u64,
+    x0: u32,
+    yuv: [u8; 3],
+    asked: Arc<std::sync::Mutex<Vec<String>>>,
+) -> String {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/frames", l.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = l.accept().await else {
+                return;
+            };
+            let asked = asked.clone();
+            tokio::spawn(async move {
+                let record = |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                              resp| {
+                    asked.lock().unwrap().push(req.uri().to_string());
+                    Ok(resp)
+                };
+                let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(tcp, record).await else {
+                    return;
+                };
+                let h = json!({"codec": "raw", "width": 4, "height": 2, "full_width": 8,
+                    "full_height": 2, "x0": x0, "y0": 0, "fps": 30});
+                if ws.send(Message::Text(h.to_string().into())).await.is_err() {
+                    return;
+                }
+                let mut au = Vec::new();
+                for v in yuv {
+                    au.extend(std::iter::repeat_n(v, 8));
+                }
+                for number in 0u32.. {
+                    let t = (now_ms() - epoch) as f64 / 1000.0;
+                    let f = Frame {
+                        key: true,
+                        width: 4,
+                        height: 2,
+                        t,
+                        number,
+                        au: au.clone(),
+                    };
+                    if ws.send(Message::Binary(f.encode().into())).await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(33)).await;
+                }
+            });
+        }
+    });
+    url
+}
+
+/// Without region aggregators (the deployed fleets run direct streams only: no host
+/// aggregator and no EC2 aggregator) the poster reads every placed tile's renderer and
+/// places each at its spot. Before this it had no source at all, skipped every stop without
+/// a word, and `/poster.jpg` answered "no poster yet" for as long as the fleet ran (#2449).
+#[tokio::test]
+async fn the_poster_reads_the_tiles_when_no_aggregator_runs() {
+    let epoch = now_ms();
+    let red = [63, 102, 240];
+    let blue = [32, 240, 118];
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let left = fake_renderer(epoch, 0, red, asked.clone()).await;
+    let right = fake_renderer(epoch, 4, blue, asked.clone()).await;
+    let config = Config {
+        max_tiles: 2,
+        fcvm_tiles: 2,
+        ..Config::default()
+    };
+    let (handle, _actor) = start(State::new(config, epoch), None, None, None, None, None);
+    let poster = Arc::new(poster::Poster::default());
+    tokio::spawn(poster::run(
+        handle.clone(),
+        poster.clone(),
+        Arc::new(Raw),
+        poster::StillEncoder::Ppm,
+    ));
+    let mut agent = FakeAgent::connect(&handle, "gpu-a", 2);
+    agent.assign().await;
+    // No AgentMsg::Aggregate: this host runs no aggregator.
+    for (id, url) in [("slot-1", &left), ("slot-2", &right)] {
+        agent
+            .to_coord
+            .send(AgentMsg::Slot(SlotReport {
+                id: id.into(),
+                phase: "running".into(),
+                generation: 1,
+                vm: Some(format!("fleet-{id}")),
+                frame_url: Some(url.clone()),
+                timings: BTreeMap::new(),
+                error: None,
+                retry_in_ms: None,
+                ipv6: None,
+                ipv4: None,
+                v4_port: None,
+                place: None,
+                desktop_at: None,
+                first_chunk_at: None,
+            }))
+            .unwrap();
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let still = loop {
+        if let Some(s) = poster.latest() {
+            break s;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no poster after 20 s with every tile running and no aggregator"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let header = b"P6\n8 2\n255\n";
+    let body = &still.bytes;
+    assert!(
+        body.starts_with(header),
+        "{:?}",
+        &body[..12.min(body.len())]
+    );
+    let px = |x: usize, y: usize| {
+        let i = header.len() + (y * 8 + x) * 3;
+        [body[i], body[i + 1], body[i + 2]]
+    };
+    let near = |got: [u8; 3], want: [u8; 3]| got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 3);
+    let (l, r) = (px(0, 0), px(7, 1));
+    let colors = [l, r];
+    assert!(
+        colors.iter().any(|c| near(*c, [255, 0, 0]))
+            && colors.iter().any(|c| near(*c, [0, 0, 255])),
+        "both tiles are in the poster: left {l:?}, right {r:?}"
+    );
+    // Each tile is asked for its height in the poster's image and the standard stream.
+    let asked = asked.lock().unwrap().clone();
+    assert!(!asked.is_empty());
+    for q in &asked {
+        assert!(q.contains("h=") && q.contains("q=std"), "{q}");
+    }
+    drop(agent);
+}
+
 /// A cross-origin browser is refused unless its origin is configured; same-origin pages
 /// and clients that send no Origin (not browsers) are served.
 #[tokio::test]

@@ -2,19 +2,26 @@
 //! `/poster.jpg` for link previews and the page's first paint.
 //!
 //! Once per camera stop, after the picture has had [`CONVERGE_SECS`] to settle, the
-//! coordinator subscribes to every aggregator (each fcvm host's band and the EC2 half),
-//! decodes the first frame at or after that scene time, places each region at its spot in
-//! the whole image and encodes one JPEG. Every aggregator draws the same frame times, so
-//! the regions are one frame; the camera moves slowly at a stop, so a region that skipped
-//! that frame and gave the next one is off by one frame of a slow move. A stop whose
-//! capture does not finish before the flight starts keeps the previous poster.
+//! coordinator subscribes to every region's aggregator (each fcvm host's band and the EC2
+//! half), or, for a region with no aggregator, to each of its placed tiles' renderers
+//! ([`tile_source`]); the deployed fleets stream direct and run no aggregator. It decodes
+//! the first frame at or after that scene time, places each part at its spot in the whole
+//! image and encodes one JPEG. Every stream draws the same frame times, so the parts are one
+//! frame; the camera moves slowly at a stop, so a part that skipped that frame and gave the
+//! next one is off by one frame of a slow move. A stop whose capture does not finish before
+//! the flight starts keeps the previous poster.
+//!
+//! A stop that gets no capture says why (`poster skipped`), once each time the reason
+//! changes ([`Skips`]): every skip was silent while the poster had no source on any deployed
+//! fleet (#2449).
 
 use super::Handle;
 use crate::fleet::aggregate::codec::{Codec, DecoderIo};
-use crate::fleet::aggregate::compose::{blit, Geometry, Picture, BLACK};
+use crate::fleet::aggregate::compose::{blit, tile_height, Geometry, Picture, BLACK};
 use crate::fleet::aggregate::frame::{Frame, Header};
 use crate::fleet::now_ms;
 use anyhow::{bail, Context, Result};
+use fleet_core::tiling::Rect;
 use futures_util::StreamExt;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -29,6 +36,52 @@ pub const CONVERGE_SECS: f64 = 5.5;
 /// after it are decoded by then.
 const LEAD_SECS: f64 = 1.5;
 
+/// The height of the whole image a poster read from the tiles is taken at.
+pub const TILE_IMAGE_HEIGHT: u32 = 1080;
+/// The renderer stream a poster reads: the standard quality, as the broadcast reads it.
+const TILE_QUERY: &str = "q=std";
+
+/// A tile renderer's stream for the poster: the tile at its height in a
+/// [`TILE_IMAGE_HEIGHT`]-line image, so every tile's grid is the same whole image.
+pub fn tile_source(url: &str, rect: Rect) -> String {
+    let sep = if url.contains('?') { '&' } else { '?' };
+    format!(
+        "{url}{sep}h={}&{TILE_QUERY}",
+        tile_height(rect, TILE_IMAGE_HEIGHT)
+    )
+}
+
+/// Why stops get no poster, logged once each time it changes: a reason that holds for
+/// many ticks or many stops (a sleeping fleet has no source at every stop) is one line,
+/// not one every 250 ms.
+#[derive(Debug, Default)]
+pub struct Skips {
+    last: Option<String>,
+}
+
+impl Skips {
+    /// Records `reason`; true when it differs from the last one recorded (log it).
+    pub fn note(&mut self, reason: &str) -> bool {
+        if self.last.as_deref() == Some(reason) {
+            return false;
+        }
+        self.last = Some(reason.to_string());
+        true
+    }
+
+    /// Logs `reason` when [`Skips::note`] says it is new.
+    fn say(&mut self, reason: String) {
+        if self.note(&reason) {
+            tracing::info!(%reason, "poster skipped");
+        }
+    }
+
+    /// A capture was tried (its outcome is logged): the next skip is news whatever it is.
+    pub fn clear(&mut self) {
+        self.last = None;
+    }
+}
+
 /// What the coordinator says about the current stop.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Plan {
@@ -38,9 +91,10 @@ pub struct Plan {
     pub hold_until_t: f64,
     pub viewpoint: String,
     pub epoch_unix_ms: u64,
-    /// Aggregator frame WebSockets, reachable from the coordinator.
+    /// Frame WebSockets reachable from the coordinator: each region's aggregator, or the
+    /// tile renderers of a region with none ([`tile_source`]).
     pub sources: Vec<String>,
-    /// A direct token each source is sent as its first message, when the aggregators hold
+    /// A direct token each source is sent as its first message, when the coordinator holds
     /// admission keys (never in the URL).
     pub admit: Option<String>,
 }
@@ -260,6 +314,7 @@ pub async fn run(
     encoder: StillEncoder,
 ) {
     let mut done: Option<(u64, u64)> = None;
+    let mut skips = Skips::default();
     let mut every = tokio::time::interval(Duration::from_millis(250));
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -268,10 +323,18 @@ pub async fn run(
             if handle.cmds.is_closed() {
                 return;
             }
+            skips.say("the image is not settled: a race runs or a placed tile is starting".into());
             continue;
         };
         let key = (plan.step, plan.arrive_t.to_bits());
-        if done == Some(key) || plan.sources.is_empty() {
+        // A stop already handled logged its outcome or its skip.
+        if done == Some(key) {
+            continue;
+        }
+        if plan.sources.is_empty() {
+            skips.say(
+                "nothing to read: no region has an aggregator or a tile with a frame URL".into(),
+            );
             continue;
         }
         let at = plan.arrive_t + CONVERGE_SECS;
@@ -281,8 +344,13 @@ pub async fn run(
         }
         done = Some(key);
         if now_t >= plan.hold_until_t {
+            skips.say(format!(
+                "stop {} at {} ended (t={:.1}) before its capture time t={at:.1}",
+                plan.step, plan.viewpoint, plan.hold_until_t
+            ));
             continue;
         }
+        skips.clear();
         let budget = Duration::from_secs_f64((plan.hold_until_t - now_t).max(0.0) + 0.5);
         let started = now_ms();
         let r = tokio::time::timeout(budget, async {
@@ -322,6 +390,35 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_skip_is_logged_once_until_its_reason_changes() {
+        let mut s = Skips::default();
+        assert!(s.note("no source"));
+        assert!(!s.note("no source"), "the same reason a tick later");
+        assert!(s.note("not settled"));
+        assert!(s.note("no source"), "the reason changed back");
+        s.clear();
+        assert!(s.note("no source"), "a capture was tried in between");
+    }
+
+    #[test]
+    fn a_tile_is_asked_for_its_height_in_the_posters_image() {
+        let half = Rect {
+            x: 0.0,
+            y: 0.5,
+            w: 0.5,
+            h: 0.5,
+        };
+        assert_eq!(
+            tile_source("wss://slot-1.example/frames", half),
+            "wss://slot-1.example/frames?h=540&q=std"
+        );
+        assert_eq!(
+            tile_source("ws://h/frames?a=1", half),
+            "ws://h/frames?a=1&h=540&q=std"
+        );
+    }
 
     #[test]
     fn limited_range_extremes_map_to_full_range_rgb() {
