@@ -5458,6 +5458,20 @@ fn populate_around_fault(
     vm_alive
 }
 
+/// Whether every host page of `[offset, offset + len)` of a copy-mode snapshot is in the host
+/// page cache, so copying it out waits on no read. One `mincore` call: measured at 0.26 to
+/// 0.43 us a page, against 0.9 us for `preadv2(RWF_NOWAIT)` of the page, which also copies it
+/// out. Not cached, a range `mincore` does not answer for, and minor mode all say no.
+fn source_cached(source: &PageSource, offset: usize, len: usize) -> bool {
+    match source {
+        PageSource::Copy { mmap, .. } => {
+            let (cached, run) = source_residency_run(mmap, offset, len);
+            cached && run >= len
+        }
+        PageSource::Minor { .. } => false,
+    }
+}
+
 /// Whether the memory file's bytes from `offset` are in the host page cache, and how many
 /// bytes from there, up to `max_len`, get the same answer, in whole host pages. `offset` is
 /// host-page aligned and `max_len` is a positive multiple of the host page size.
@@ -5865,10 +5879,14 @@ fn drain_events(uffd: &Uffd, ctx: &VmContext<'_>, state: &mut VmState) -> Result
 
                     let fill = zero.map(|_| ctx.zero_fill(write, state.zero_page_refused));
 
-                    // A fault answered with the snapshot's bytes or with zeros for a hole
-                    // goes to a fault worker, so a source read held up by the disk holds up
-                    // one worker and the copies run on several threads (#1050). A fault on a
-                    // page the balloon gave back stays here, with the given-back pages.
+                    // A fault whose answer is the snapshot's bytes goes to a fault worker
+                    // only when its source page is not in the host page cache, so a source
+                    // read held up by the disk holds up one worker and not every fault behind
+                    // it (#1050). One whose source is cached is copied here: handing it over
+                    // cost more than the copy. With every fault handed over, a burst of 2000
+                    // one-vCPU clones at 512 ran at 83 to 87 clones/s; answering every fault
+                    // here ran it at 143. A fault answered with zeros for a hole goes to a
+                    // worker as before, and one on a page the balloon gave back stays here.
                     let answer = match (zero, fill) {
                         (None, _) => Some(WorkerAnswer::Snapshot),
                         (Some(ZeroReason::Hole), Some(fill)) => Some(WorkerAnswer::Hole(fill)),
@@ -5880,7 +5898,11 @@ fn drain_events(uffd: &Uffd, ctx: &VmContext<'_>, state: &mut VmState) -> Result
                     // reads. Measured: a restore under page cache pressure reached healthy in
                     // 7.5 to 8.0 s against 91.8 s, and an allocation during replay took 8.4 to
                     // 8.5 s against 9.8 to 10.0 s. Once replay is over the workers take them.
-                    let answer = answer.filter(|_| !state.replaying);
+                    let answer = answer.filter(|_| !state.replaying).filter(|answer| {
+                        *answer != WorkerAnswer::Snapshot
+                            || state.fault_workers.is_none()
+                            || !source_cached(source, offset_in_file, page_size)
+                    });
                     if let (Some(answer), Some(workers)) = (answer, state.fault_workers.as_mut()) {
                         let job = FaultJob {
                             page: fault_page,
@@ -11372,8 +11394,10 @@ mod tests {
         }
     }
 
-    /// A fault whose source page is cached is answered while another fault's source read is
-    /// held. Before #1050 the handler copied the uncached page itself and every fault behind
+    /// A fault whose source page is cached is copied on the handler, and answered while another
+    /// fault's source read is held on a worker. Handing the cached one over as well ran a
+    /// cached burst of 2000 clones at 83 to 87 clones/s, against 143 with every fault copied on
+    /// the handler. Before #1050 the handler copied the uncached page itself and every fault behind
     /// it waited for that read: 1.9 percent of faults took 1 ms and over, and they were 82
     /// percent of the time inside a copy.
     #[test]
@@ -11403,7 +11427,11 @@ mod tests {
         });
         assert_eq!(got, 7);
         assert_eq!(drained.unwrap(), DrainOutcome::QueueDrained);
-        assert_eq!(state.fault_workers.as_ref().unwrap().handed, 2);
+        assert_eq!(
+            state.fault_workers.as_ref().unwrap().handed,
+            1,
+            "the fault whose source page is cached was handed to a worker, not copied here"
+        );
 
         let (got, _) = clone.finish_reads_until(&mut state, held);
         assert_eq!(
@@ -11683,13 +11711,12 @@ mod tests {
     }
 
     /// While replay runs the handler answers every fault itself, ahead of replay; once replay
-    /// is over the fault workers take them (#1694). Handed to the workers during replay, a
+    /// is over the fault workers take the ones whose source page is not cached (#1694). Handed to the workers during replay, a
     /// restore under page cache pressure reached healthy in 91.8 s against 7.5 s.
     #[test]
     fn the_handler_answers_the_faults_that_arrive_while_replay_runs() {
         let clone = HeldSourceClone::new(userfaultfd::FeatureFlags::empty());
         clone.serve_source(2);
-        clone.serve_source(4);
         let mut state = clone.state();
         state.replaying = true;
         let vcpu = FaultingReader::spawn(clone.guest_addr(2));
@@ -11714,6 +11741,8 @@ mod tests {
             DrainOutcome::QueueDrained
         );
         assert_eq!(state.fault_workers.as_ref().unwrap().handed, 1);
+        wait_for_uffd_event(&clone.source_uffd, "the read of source page 4");
+        clone.serve_source(4);
         let (got, _) = clone.finish_reads_until(&mut state, vcpu);
         assert_eq!(got, 5);
     }
