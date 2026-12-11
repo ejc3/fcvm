@@ -24,14 +24,15 @@
 //! | `tcp4`, `tcp6` | `ok` with a non-blocking, unconnected TCP socket made in the namespace |
 //! | `udp4`, `udp6` | `ok` with a non-blocking, unbound UDP socket made in the namespace |
 //! | `build` and a [`Shape`] as JSON | `ok` once the namespace's links exist as the shape says |
-//! | `adopt` with a socket | `ok`: the agent now also serves `tcp4`, `tcp6`, `udp4` and `udp6` on that socket |
+//! | `adopt` with a socket | `ok`: the agent now also serves `tcp4`, `tcp6`, `udp4`, `udp6` and `tun` on that socket |
 //! | `queue` | `ok` with the queue the VMM's TAP is attached by, when the shape made it attached |
+//! | `tun` | `ok` with the namespace's TUN, when the shape has one |
 //! | `reset` | `ok` once nothing a VM's use of the namespace left is in it ([`reset`]) |
 //! | `fingerprint` and the VMM's TAP | `ok` and the namespace's [`fingerprint`](super::fingerprint) |
 //!
 //! An adopted socket is a second channel, for a process the owner lends the namespace to
-//! (the pool's lessee): it gets sockets and nothing else, so it cannot rebuild or reset a
-//! namespace it does not own. The agent drops an adopted channel when its peer closes it and
+//! (the pool's lessee): it gets sockets and the TUN its forwarder reads, and nothing else,
+//! so it cannot rebuild or reset a namespace it does not own. The agent drops an adopted channel when its peer closes it and
 //! at every `reset`.
 //!
 //! A socket belongs to the network namespace it was made in for its whole life, so the
@@ -371,8 +372,9 @@ pub fn build(shape: &Shape) -> Result<Built> {
 /// routes to the guest through the bridge and the default routes through the TUN.
 ///
 /// The settings with no netlink request are written under `/proc/sys/net`, which is this
-/// namespace's; a namespace with a TUN is never pooled, so the cost of those lookups on a
-/// host with many namespaces is paid once per VM.
+/// namespace's. The seven writes took 0.25 ms together with 0, 250 or 1000 other network
+/// namespaces alive, each with a bridge (measured on a 192-CPU host), so a pool that
+/// builds TUN namespaces pays the same for each.
 fn build_tun(
     rtnl: &mut super::rtnl::Rtnl,
     shape: &Shape,
@@ -454,7 +456,10 @@ fn build_tun(
 /// Not reset: the namespace's TCP metrics (the round-trip time and congestion window the
 /// kernel remembers per destination). Deleting them takes `CAP_NET_ADMIN` in the initial
 /// user namespace, and they are not sent to a guest.
-pub fn reset(lessees: &mut Vec<UnixStream>) -> Result<()> {
+pub fn reset(
+    lessees: &mut Vec<UnixStream>,
+    tun_route: Option<&(std::net::Ipv4Addr, String)>,
+) -> Result<()> {
     use super::rtnl::{Rtnl, RTM_GETNEIGH};
     const NDA_DST: u16 = 1;
     const NUD_NOARP: u16 = 0x40;
@@ -521,6 +526,14 @@ pub fn reset(lessees: &mut Vec<UnixStream>) -> Result<()> {
     }
     rtnl.renew_addresses()
         .context("renewing the namespace's addresses")?;
+    // Removing a device's last IPv4 address removes every IPv4 route through it, so a TUN
+    // namespace's host route to the guest through the bridge went with the bridge's
+    // address, and is made again, with nothing kept on it.
+    if let Some((guest, bridge)) = tun_route {
+        let index = super::rtnl::link_index(bridge).with_context(|| format!("finding {bridge}"))?;
+        rtnl.add_device_route(std::net::IpAddr::V4(*guest), 32, index)
+            .with_context(|| format!("routing {guest}/32 through bridge {bridge} again"))?;
+    }
     Ok(())
 }
 
@@ -560,10 +573,15 @@ fn refuse(channel: &UnixStream, reason: &str) -> std::io::Result<()> {
     send(channel, &fitted(format!("err {reason}").into_bytes()))
 }
 
-/// Answer a request for a socket (`tcp4`, `tcp6`, `udp4`, `udp6`); anything else is
-/// refused.
-fn serve_socket(channel: &UnixStream, request: &[u8]) -> std::io::Result<()> {
+/// Answer a request for a socket (`tcp4`, `tcp6`, `udp4`, `udp6`) or for the TUN (`tun`);
+/// anything else is refused.
+fn serve_socket(
+    channel: &UnixStream,
+    request: &[u8],
+    tun: Option<&OwnedFd>,
+) -> std::io::Result<()> {
     let (family, kind) = match request {
+        TUN => return send_tun(channel, tun),
         TCP4 => (libc::AF_INET, libc::SOCK_STREAM),
         TCP6 => (libc::AF_INET6, libc::SOCK_STREAM),
         UDP4 => (libc::AF_INET, libc::SOCK_DGRAM),
@@ -584,7 +602,18 @@ fn serve_socket(channel: &UnixStream, request: &[u8]) -> std::io::Result<()> {
     }
 }
 
-/// Answer the owner's requests, and the socket requests of the channels it had adopted,
+/// Send the namespace's TUN on `channel`, or say there is none.
+fn send_tun(channel: &UnixStream, tun: Option<&OwnedFd>) -> std::io::Result<()> {
+    match tun {
+        Some(tun) => channel
+            .send_with_fd(OK, tun.as_raw_fd())
+            .map(drop)
+            .map_err(|error| std::io::Error::from_raw_os_error(error.errno())),
+        None => send(channel, b"err the namespace was not built with a TUN"),
+    }
+}
+
+/// Answer the owner's requests, and the socket and TUN requests of the channels it had adopted,
 /// until the owner's end of its channel closes.
 ///
 /// A request the agent cannot serve is answered with `err <reason>` and the agent keeps
@@ -595,6 +624,8 @@ pub fn serve(owner: &UnixStream) -> Result<()> {
     // The queue of the VMM's TAP, when the namespace was built with it attached.
     let mut queue: Option<OwnedFd> = None;
     let mut tun: Option<OwnedFd> = None;
+    // With a TUN: the guest's IPv4 address and the bridge its host route goes through.
+    let mut tun_route: Option<(std::net::Ipv4Addr, String)> = None;
     loop {
         let mut fds: Vec<libc::pollfd> = std::iter::once(owner)
             .chain(lessees.iter())
@@ -619,7 +650,9 @@ pub fn serve(owner: &UnixStream) -> Result<()> {
                 continue;
             }
             let served = match receive(&lessees[at]) {
-                Ok(Some((request, _))) => serve_socket(&lessees[at], &request).is_ok(),
+                Ok(Some((request, _))) => {
+                    serve_socket(&lessees[at], &request, tun.as_ref()).is_ok()
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
                     refuse(&lessees[at], &error.to_string()).is_ok()
                 }
@@ -650,10 +683,11 @@ pub fn serve(owner: &UnixStream) -> Result<()> {
             request if request.starts_with(BUILD) => {
                 let built = serde_json::from_slice::<Shape>(&request[BUILD.len()..])
                     .context("reading the shape")
-                    .and_then(|shape| build(&shape))
-                    .map(|made| {
+                    .and_then(|shape| build(&shape).map(|made| (shape, made)))
+                    .map(|(shape, made)| {
                         queue = made.queue;
                         tun = made.tun;
+                        tun_route = shape.tun.map(|tun| (tun.guest_v4, shape.bridge));
                     });
                 answer(owner, built.map(|()| Vec::new())).context("answering a build")?;
             }
@@ -669,15 +703,7 @@ pub fn serve(owner: &UnixStream) -> Result<()> {
                 )
                 .context("answering a queue request")?,
             },
-            TUN => match &tun {
-                Some(tun) => owner
-                    .send_with_fd(OK, tun.as_raw_fd())
-                    .map(drop)
-                    .map_err(|error| std::io::Error::from_raw_os_error(error.errno()))
-                    .context("sending the TUN")?,
-                None => send(owner, b"err the namespace was not built with a TUN")
-                    .context("answering a TUN request")?,
-            },
+            TUN => send_tun(owner, tun.as_ref()).context("answering a TUN request")?,
             ADOPT => {
                 // A lessee's channel is non-blocking on this side: a lessee that asks and
                 // never reads would otherwise fill its queue and hold the holder in a send,
@@ -686,12 +712,17 @@ pub fn serve(owner: &UnixStream) -> Result<()> {
                 //
                 // A new lessee starts with an empty TAP queue. Whatever the namespace sent
                 // towards a VMM since the last one read it is still there: the kernel
-                // purges a queue when it is closed, and this one stays open.
+                // purges a queue when it is closed, and this one stays open. The same holds
+                // for the TUN: what the last guest sent towards the host after its lessee's
+                // forwarder stopped reading would otherwise go out from the next lessee's.
                 let adopted = passed
                     .context("the request carried no socket")
                     .and_then(|socket| {
                         if let Some(queue) = &queue {
-                            super::rtnl::drain_tap(queue).context("emptying the TAP's queue")?;
+                            super::rtnl::drain_queue(queue).context("emptying the TAP's queue")?;
+                        }
+                        if let Some(tun) = &tun {
+                            super::rtnl::drain_queue(tun).context("emptying the TUN's queue")?;
                         }
                         let socket = UnixStream::from(socket);
                         socket
@@ -703,8 +734,11 @@ pub fn serve(owner: &UnixStream) -> Result<()> {
                 answer(owner, adopted.map(|()| Vec::new())).context("answering an adopt")?;
             }
             RESET => {
-                answer(owner, reset(&mut lessees).map(|()| Vec::new()))
-                    .context("answering a reset")?;
+                answer(
+                    owner,
+                    reset(&mut lessees, tun_route.as_ref()).map(|()| Vec::new()),
+                )
+                .context("answering a reset")?;
             }
             request if request.starts_with(FINGERPRINT) => {
                 let tap = String::from_utf8_lossy(&request[FINGERPRINT.len()..]).into_owned();
@@ -715,7 +749,9 @@ pub fn serve(owner: &UnixStream) -> Result<()> {
                 });
                 answer(owner, text).context("answering a fingerprint")?;
             }
-            other => serve_socket(owner, other).context("answering a socket request")?,
+            other => {
+                serve_socket(owner, other, tun.as_ref()).context("answering a socket request")?
+            }
         }
     }
 }
@@ -1121,12 +1157,10 @@ mod tests {
     use super::*;
 
     /// Nothing the agent or its netlink code runs opens a path under /proc/sys, except
-    /// [`build_tun`]: a lookup there costs time in proportion to the network namespaces
-    /// alive, under one global lock, and the agent runs once per namespace on the start
-    /// path. IPv6 forwarding and `proxy_ndp` have no netlink request, so a namespace with a
-    /// TUN pays for its few writes; such a namespace is never pooled
-    /// (`a_tun_stack_clone_is_never_pooled` in pasta.rs), so the pool's start path, where
-    /// thousands of namespaces are built, opens nothing there.
+    /// [`build_tun`]: the agent runs once per namespace on the start path, where a pool
+    /// builds thousands, and every setting it can make over netlink is made there. IPv6
+    /// forwarding and `proxy_ndp` have no netlink request, so a namespace with a TUN pays
+    /// for its few writes, which do not grow with the namespaces alive (see `build_tun`).
     #[test]
     fn the_agent_opens_nothing_under_proc_sys() {
         // The lines of `build_tun`, by number: a line elsewhere that copies one of them is

@@ -393,7 +393,7 @@ Host services are reachable from VMs via pasta gateways: `10.0.2.2` (IPv4) and `
 - The guest's addresses, routes and MTU are the same under both stacks, so a snapshot made under one restores under the other, and the stack is not part of the snapshot key.
 - The guest's echo requests go out through unprivileged ping sockets, which the host's `net.ipv4.ping_group_range` must allow for the user running fcvm (it covers IPv6 too). A host whose range excludes that user drops them, and fcvm logs one warning naming the sysctl; `sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"` allows every group.
 - `--publish` works as under pasta, with fcvm forwarding the ports instead of pasta. fcvm listens on the mapping's host address (the VM's loopback address when it names none) and reaches the guest through sockets the namespace holder makes in the namespace: a connection per TCP client connection, and for UDP a socket per client address, which closes after 180 s with no datagram either way (at most 4,096 a port). The guest sees each client come from the bridge, `10.0.2.1`, or `fd00::1` for a mapping on an IPv6 address. `--publish-limit-per-source` applies to the TCP mappings, as in routed mode.
-- Not yet supported with `tun`: the namespace pool (a TUN namespace is never pooled).
+- The namespace pool (below) lends TUN namespaces when it is started with `--rootless-stack tun` (or `FCVM_ROOTLESS_STACK=tun`). A clone in a pooled namespace runs its own forwarder, as one that built its namespace does.
 
 #### Recycled namespaces (`fcvm netpool serve`)
 
@@ -408,6 +408,7 @@ fcvm netpool stats                    # {"ready":1999,"leased":1,"grants":1,"rec
 - A restored clone with no published port takes a pooled namespace when a pool runs and one is free, and gives it back when its VMM has exited. The pool has the namespace's pasta drop the VM's flows, removes what the VM left, and checks the namespace against a fingerprint taken when it was built; one that differs is destroyed and built again.
 - A pooled namespace's TAP stays attached by the pool, and the clone's Firecracker uses it through a descriptor it inherits, so a start and a stop change no link. That takes the Firecracker `fcvm setup` builds; a snapshot that restores with an older binary, and a Cloud Hypervisor clone, are not pooled.
 - A clone with `--publish`, a cold boot (`podman run`), and any clone when no pool runs or none is free build their own namespace, as before.
+- `fcvm netpool serve --rootless-stack tun` keeps TUN-stack namespaces, for clones run with `--rootless-stack tun`. The pool runs no forwarder: each clone runs its own over the namespace's TUN and stops it before giving the namespace back. A clone takes a namespace only from a pool on its own stack.
 - Every holder and pasta of a pool is the pool's child. If the pool dies they die with it, and the clones in its namespaces exit with an error.
 - A clone's state records its namespace as `netpool: {slot, generation}`; a generation of 2 or more is a recycled namespace.
 

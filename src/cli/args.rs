@@ -70,10 +70,18 @@ pub enum NetpoolCommands {
 
 #[derive(Args, Debug)]
 pub struct NetpoolServeArgs {
-    /// Namespaces the pool keeps. Each is a holder process, a pasta process and a network
-    /// namespace with a bridge and two TAPs, whether lent or not
+    /// Namespaces the pool keeps. Each is a holder process and a network namespace with a
+    /// bridge and the VMM's TAP, whether lent or not, and its way out: a pasta process and
+    /// its TAP, or with --rootless-stack tun a TUN device, whose forwarder the clone a
+    /// namespace is lent to runs.
     #[arg(long)]
     pub slots: usize,
+
+    /// What carries the pool's namespaces out (`RootlessStack`). A clone takes a pooled
+    /// namespace only when it runs on the same stack: under `fcvm snapshot run
+    /// --rootless-stack tun`, a pool started with tun.
+    #[arg(long, value_enum, default_value_t = RootlessStack::Pasta, env = "FCVM_ROOTLESS_STACK")]
+    pub rootless_stack: RootlessStack,
 }
 
 // ============================================================================
