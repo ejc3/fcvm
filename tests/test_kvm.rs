@@ -787,6 +787,11 @@ except OSError as e:
     "#
     );
 
+    // A healthy inner run takes about a minute. In about 1 in 10 SnapshotEnabled CI jobs
+    // L2 stops making progress while the host's copy of L1 keeps two cores busy (#2476),
+    // so a run still going after 180 s leaves the host's view of it in the test logs.
+    let stall_probe =
+        common::stall_probe::arm(&vm_name, outer_pid, std::time::Duration::from_secs(180));
     let output = tokio::process::Command::new(&fcvm_path)
         .args([
             "exec",
@@ -803,6 +808,7 @@ except OSError as e:
         .output()
         .await
         .context("running fcvm inside outer VM")?;
+    drop(stall_probe);
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);

@@ -400,6 +400,9 @@ fn pdeathsig_hook() -> impl FnMut() -> std::io::Result<()> + Send + Sync + 'stat
 /// One budget for a test's waits, under the test runner's own kill.
 pub mod hang_guard;
 
+/// Host-side evidence for a VM that has stopped making progress (#2476).
+pub mod stall_probe;
+
 /// The guard for a helper process that a test starts for itself (a `sleep`, never fcvm):
 /// `test_child::spawn_sleep`, `test_child::spawn_sleep_std`, and
 /// `test_child::die_with_the_spawning_thread` for a child that the test hands to the code
