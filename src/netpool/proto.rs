@@ -98,8 +98,9 @@ pub struct Stats {
     /// Resets that ended with a matching fingerprint.
     pub resets: u64,
     /// How long those resets took, from the lease's end to the namespace being ready: the
-    /// sum in microseconds, and a histogram whose bucket `i` counts the resets that took
-    /// from 2^i to 2^(i+1) microseconds (the last bucket takes everything longer).
+    /// sum in microseconds (saturating at `u64::MAX`), and a histogram whose bucket `i`
+    /// counts the resets that took from 2^i to 2^(i+1) microseconds (the last bucket takes
+    /// everything longer).
     pub reset_us_total: u64,
     pub reset_us_log2: [u64; RESET_BUCKETS],
 }
@@ -111,7 +112,7 @@ impl Stats {
     /// Count one reset that took `micros`.
     pub fn record_reset(&mut self, micros: u64) {
         self.resets += 1;
-        self.reset_us_total += micros;
+        self.reset_us_total = self.reset_us_total.saturating_add(micros);
         let bucket = (63 - micros.max(1).leading_zeros() as usize).min(RESET_BUCKETS - 1);
         self.reset_us_log2[bucket] += 1;
     }
@@ -233,6 +234,11 @@ mod tests {
         assert_eq!(stats.reset_us_quantile(0.99), Some(131_072));
         stats.record_reset(u64::MAX);
         assert_eq!(stats.reset_us_log2[RESET_BUCKETS - 1], 1);
+        assert_eq!(
+            stats.reset_us_total,
+            u64::MAX,
+            "the total saturates rather than wrapping"
+        );
     }
 
     #[test]
