@@ -826,6 +826,10 @@ enum PageSource {
         /// The threads that answer every clone's demand faults ([`FaultPoolSlot`]).
         faults: FaultPoolSlot,
         holes: FileHoles,
+        /// The memory file, for asking its page cache with `cachestat(2)` ([`file_cached`]),
+        /// which takes no lock of this process's address space. `None` asks `mincore` of the
+        /// mapping instead: on a kernel without `cachestat`, and in tests.
+        cache_file: Option<Arc<File>>,
         nv2: bool,
         /// `mincore` answers for this file's page cache: the server owns it, may write it, or
         /// runs as root (`storage::inherit::may_ask_residency`). For another user's file it
@@ -1472,8 +1476,10 @@ impl UffdServer {
                     }
                 };
                 // Asked once: whether a fault may be copied on the handler because its page
-                // is cached rests on mincore answering for this file.
+                // is cached rests on the page cache answering for this file. It is asked with
+                // cachestat where the kernel has it, else with mincore.
                 let residency = crate::storage::inherit::may_ask_residency(mem_file_path);
+                let cache_file = cachestat_answers(&mem_file).then(|| Arc::clone(&mem_file));
                 (
                     PageSource::Copy {
                         mmap: Arc::new(mmap),
@@ -1481,6 +1487,7 @@ impl UffdServer {
                         replay: ReplayPoolSlot::new(replay_threads.count()),
                         faults: FaultPoolSlot::default(),
                         holes,
+                        cache_file,
                         nv2,
                         residency,
                     },
@@ -5609,24 +5616,98 @@ fn populate_around_fault(
 }
 
 /// Whether every host page of `[offset, offset + len)` of a copy-mode snapshot is in the host
-/// page cache, so copying it out waits on no read. One `mincore` call: measured at 0.26 to
+/// page cache, so copying it out waits on no read. One `cachestat` call ([`file_cached`]), or
+/// one `mincore` call where the kernel has no `cachestat`: `mincore` measured at 0.26 to
 /// 0.43 us a page, against 0.9 us for `preadv2(RWF_NOWAIT)` of the page, which also copies it
-/// out. Not cached, a range `mincore` does not answer for, a file it does not answer for
+/// out. Not cached, a range the call does not answer for, a file it does not answer for
 /// (`residency`), and minor mode all say no.
 fn source_cached(source: &PageSource, offset: usize, len: usize) -> bool {
     match source {
         PageSource::Copy {
             mmap,
             residency: true,
+            cache_file,
             ..
-        } => {
-            let (cached, run) = source_residency_run(mmap, offset, len);
-            cached && run >= len
-        }
+        } => match cache_file {
+            Some(file) => file_cached(file, offset, len),
+            None => {
+                let (cached, run) = source_residency_run(mmap, offset, len);
+                cached && run >= len
+            }
+        },
         PageSource::Copy {
             residency: false, ..
         }
         | PageSource::Minor { .. } => false,
+    }
+}
+
+/// Whether `cachestat(2)` answers for the memory file. Asked once when the serve starts, of
+/// its first page. A kernel before 6.5 has no `cachestat`; the serve then asks `mincore` of
+/// the mapping, as it did before, and says so once.
+fn cachestat_answers(file: &File) -> bool {
+    match cachestat(file, 0, host_page_size() as usize) {
+        Ok(_) => true,
+        Err(error) => {
+            warn!(
+                target: "uffd",
+                %error,
+                "cachestat is not available for the memory file; residency is asked with \
+                 mincore, which waits on the serve's mmap lock"
+            );
+            false
+        }
+    }
+}
+
+/// Whether every page of the memory file's `[offset, offset + len)` is in the host page cache,
+/// asked with `cachestat(2)` through the file. `mincore` takes this process's `mmap_lock` for
+/// reading, so it waits behind every `mmap` and `munmap` in the serve (thread stacks, malloc
+/// arenas) and contends with the serve's own page faults; `cachestat` reads the file's page
+/// cache and takes no lock of the address space. An error counts as not cached.
+fn file_cached(file: &File, offset: usize, len: usize) -> bool {
+    cachestat(file, offset, len)
+        .is_ok_and(|cached| cached.saturating_mul(host_page_size()) >= len as u64)
+}
+
+/// The number of pages of the file's `[offset, offset + len)` in the page cache, from
+/// `cachestat(2)`.
+fn cachestat(file: &File, offset: usize, len: usize) -> std::io::Result<u64> {
+    #[repr(C)]
+    struct CachestatRange {
+        off: u64,
+        len: u64,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Cachestat {
+        nr_cache: u64,
+        nr_dirty: u64,
+        nr_writeback: u64,
+        nr_evicted: u64,
+        nr_recently_evicted: u64,
+    }
+    /// `__NR_cachestat`, the same on every architecture (Linux 6.5).
+    const SYS_CACHESTAT: libc::c_long = 451;
+    let range = CachestatRange {
+        off: offset as u64,
+        len: len as u64,
+    };
+    let mut stat = Cachestat::default();
+    // SAFETY: the descriptor is open for the call, and both structs are the kernel's layout.
+    let rc = unsafe {
+        libc::syscall(
+            SYS_CACHESTAT,
+            file.as_raw_fd(),
+            &range as *const CachestatRange,
+            &mut stat as *mut Cachestat,
+            0 as libc::c_uint,
+        )
+    };
+    if rc == 0 {
+        Ok(stat.nr_cache)
+    } else {
+        Err(std::io::Error::last_os_error())
     }
 }
 
@@ -9286,6 +9367,8 @@ mod tests {
             replay: ReplayPoolSlot::new(1),
             faults: FaultPoolSlot::default(),
             holes: FileHoles::default(),
+
+            cache_file: None,
             nv2: false,
             residency: true,
         });
@@ -9380,6 +9463,8 @@ mod tests {
             replay: ReplayPoolSlot::new(1),
             faults: FaultPoolSlot::default(),
             holes: FileHoles::default(),
+
+            cache_file: None,
             nv2: false,
             residency: true,
         });
@@ -9865,6 +9950,8 @@ mod tests {
                     replay: ReplayPoolSlot::new(1),
                     faults: FaultPoolSlot::default(),
                     holes: FileHoles::default(),
+
+                    cache_file: None,
                     nv2: false,
                     residency: true,
                 },
@@ -10984,6 +11071,8 @@ mod tests {
             replay: ReplayPoolSlot::new(1),
             faults: FaultPoolSlot::default(),
             holes: FileHoles::default(),
+
+            cache_file: None,
             nv2: false,
             residency: true,
         };
@@ -11148,6 +11237,8 @@ mod tests {
                     replay: ReplayPoolSlot::new(1),
                     faults: FaultPoolSlot::default(),
                     holes: FileHoles::default(),
+
+                    cache_file: None,
                     nv2: false,
                     residency: true,
                 },
@@ -11408,6 +11499,29 @@ mod tests {
         clone.unmap();
     }
 
+    /// `cachestat` answers for a file the serve opens, and says a page is cached after a read of
+    /// it and not after the cache dropped it.
+    #[test]
+    fn file_cached_follows_the_page_cache() {
+        use std::io::Write;
+        use std::os::unix::fs::FileExt;
+        const PAGE: usize = 4096;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mem");
+        let mut file = File::create(&path).unwrap();
+        file.write_all(&vec![7u8; 4 * PAGE]).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let file = File::open(&path).unwrap();
+        assert!(cachestat_answers(&file), "this kernel answers cachestat");
+        // SAFETY: a valid descriptor; DONTNEED on clean pages only drops them.
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        assert!(!file_cached(&file, PAGE, PAGE));
+        let mut page = vec![0u8; PAGE];
+        file.read_exact_at(&mut page, PAGE as u64).unwrap();
+        assert!(file_cached(&file, PAGE, PAGE));
+    }
+
     /// The residency answer splits a range at every change, and a range `mincore` cannot
     /// answer for counts as not cached.
     #[test]
@@ -11482,6 +11596,8 @@ mod tests {
                     replay: ReplayPoolSlot::new(1),
                     faults: FaultPoolSlot::default(),
                     holes: FileHoles::default(),
+
+                    cache_file: None,
                     nv2: false,
                     residency: true,
                 }),
@@ -14457,6 +14573,8 @@ mod tests {
             replay: ReplayPoolSlot::new(1),
             faults: FaultPoolSlot::default(),
             holes: FileHoles::default(),
+
+            cache_file: None,
             nv2: false,
             residency: true,
         };
@@ -15119,6 +15237,7 @@ mod tests {
             replay: ReplayPoolSlot::new(1),
             faults: FaultPoolSlot::default(),
             holes: FileHoles::default(),
+            cache_file: None,
             nv2,
             residency: true,
         };
@@ -15367,6 +15486,8 @@ mod tests {
             replay: ReplayPoolSlot::new(1),
             faults: FaultPoolSlot::default(),
             holes: FileHoles::default(),
+
+            cache_file: None,
             nv2: false,
             residency: true,
         };
