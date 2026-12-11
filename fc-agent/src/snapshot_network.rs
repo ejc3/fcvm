@@ -3445,6 +3445,7 @@ pub async fn prepare_snapshot_network(
     token: Option<&str>,
     freeze: impl FnOnce(),
 ) -> std::result::Result<(), PrepareFailure> {
+    crate::snapshot_flush::flush_dirty_page_cache(crate::snapshot_flush::FLUSH_BUDGET).await;
     prepare_snapshot_network_in(
         &BoundaryMarks::system(),
         Path::new(BOUNDARY_LOCK_PATH),

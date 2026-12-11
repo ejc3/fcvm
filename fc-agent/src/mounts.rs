@@ -478,6 +478,33 @@ fn mountinfo_entry(mountinfo: &str, id: u64) -> Option<String> {
     })
 }
 
+/// The mount point of each block-device filesystem in a /proc/self/mountinfo listing, one
+/// per device (the first mount of it listed). A block-device filesystem is one whose
+/// source is a /dev node: the root disk, the extra disks and the pmem mounts. FUSE, NFS,
+/// overlay, tmpfs and the other filesystems without a /dev source are left out.
+pub fn block_filesystem_mount_points(mountinfo: &str) -> Vec<String> {
+    let mut devices = Vec::new();
+    let mut points = Vec::new();
+    for line in mountinfo.lines() {
+        let Some((mount, filesystem)) = line.split_once(" - ") else {
+            continue;
+        };
+        let mut fields = mount.split_whitespace();
+        let (Some(device), Some(point)) = (fields.nth(2), fields.nth(1)) else {
+            continue;
+        };
+        let Some(source) = filesystem.split_whitespace().nth(1) else {
+            continue;
+        };
+        if !source.starts_with("/dev/") || devices.contains(&device) {
+            continue;
+        }
+        devices.push(device);
+        points.push(unescape_mount_field(point));
+    }
+    points
+}
+
 /// The filesystem type and mount point of mount `id` in `mountinfo`.
 fn mountinfo_type_and_point(mountinfo: &str, id: u64) -> Option<(String, String)> {
     mountinfo.lines().find_map(|line| {
@@ -1013,6 +1040,30 @@ pub fn unmount_disks(paths: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The root disk, an extra disk and a pmem mount are listed once each, by their first
+    /// mount; a bind mount of the root disk, FUSE, NFS, overlay and tmpfs are not.
+    #[test]
+    fn block_filesystems_are_listed_once_per_device() {
+        let mountinfo = "\
+22 1 254:0 / / rw,relatime shared:1 - ext4 /dev/vda rw
+23 22 0:21 / /proc rw,nosuid - proc proc rw
+24 22 0:5 / /dev rw,nosuid - devtmpfs udev rw
+25 22 0:24 / /run rw,nosuid - tmpfs tmpfs rw
+40 22 254:16 / /mnt/data\\040disk rw,relatime - ext4 /dev/vdb rw
+41 22 259:1 / /run/cache rw,relatime - ext4 /dev/pmem1 rw,dax=always
+42 22 254:0 /var/lib/x /srv/x rw,relatime - ext4 /dev/vda rw
+43 22 0:40 / /mnt/vol rw,relatime - fuse fuse-pipe rw,user_id=0
+44 22 0:41 / /mnt/nfs rw,relatime - nfs4 10.0.2.2:/srv rw
+45 22 0:42 / /var/lib/containers/storage/overlay/abc/merged rw - overlay overlay rw
+";
+        assert_eq!(
+            block_filesystem_mount_points(mountinfo),
+            ["/", "/mnt/data disk", "/run/cache"]
+        );
+        assert!(block_filesystem_mount_points("").is_empty());
+        assert!(block_filesystem_mount_points("garbage without a separator\n").is_empty());
+    }
 
     /// #1009: the container's copy of a share is found by its mount point and NFS type,
     /// and nothing else at that path or of that type matches.

@@ -34,6 +34,7 @@ mod relay_socket;
 mod restore;
 mod restore_nudge;
 mod retired_address;
+mod snapshot_flush;
 mod snapshot_network;
 mod system;
 mod thp;
@@ -145,6 +146,18 @@ async fn main() {
     if std::env::args().any(|a| a == "--notify-reboot") {
         let ok = vsock::notify_reboot();
         std::process::exit(if ok { 0 } else { 1 });
+    }
+
+    // `fc-agent --sync-filesystems <mount point>...`: the snapshot prepare's page cache
+    // write-back, run as a child the prepare can leave behind past its budget
+    // (snapshot_flush). Prints what it did and exits.
+    if std::env::args().nth(1).as_deref() == Some(snapshot_flush::SYNC_FILESYSTEMS_ARG) {
+        let points: Vec<String> = std::env::args().skip(2).collect();
+        let report = snapshot_flush::print_flushed(&snapshot_flush::sync_filesystems(&points));
+        let mut stdout = std::io::stdout().lock();
+        let written = std::io::Write::write_all(&mut stdout, report.as_bytes())
+            .and_then(|()| std::io::Write::flush(&mut stdout));
+        std::process::exit(if written.is_ok() { 0 } else { 1 });
     }
 
     // Snapshot network boundary one-shots are invoked by the host immediately

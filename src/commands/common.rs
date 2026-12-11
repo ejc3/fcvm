@@ -7301,9 +7301,16 @@ async fn run_snapshot_network_command(vsock_socket: &Path, vm_id: &str, flag: &s
     if let Some(token) = &token {
         args.extend(["--boundary", token]);
     }
-    run_fc_agent_command(vsock_socket, vm_id, &args)
-        .await
-        .map(|_| ())
+    let output = run_fc_agent_command(vsock_socket, vm_id, &args).await?;
+    // The one-shot's own report (the prepare's page cache write-back, with its timing)
+    // reaches no other log: the exec channel returns it here, and only a failure carried it
+    // before.
+    for line in output.stderr.lines().chain(output.stdout.lines()) {
+        if !line.trim().is_empty() {
+            info!(vm_id, step = flag, "{line}");
+        }
+    }
+    Ok(())
 }
 
 /// Give a snapshot create's boundary its token and write it on the VM's state.
