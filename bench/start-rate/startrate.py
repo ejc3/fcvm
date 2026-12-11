@@ -173,7 +173,6 @@ def cmd_prep(a):
         "podman", "run", "--name", base, "--network", a.network,
         "--cpu", str(a.cpu), "--mem", str(a.mem),
         "--health-check", "http://localhost/",
-        "--no-snapshot",
     ] + (["--ipv6-prefix", a.ipv6_prefix] if a.ipv6_prefix else []) + [a.image]
     with ChildOwner(a.sudo) as own:
         log = open(out / "baseline.log", "w")

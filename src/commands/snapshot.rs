@@ -1458,6 +1458,64 @@ fn inherit_working_set(
     Ok((inherited.len(), inherited.bytes()))
 }
 
+/// Gives the new generation in `snapshot_dir`, whose memory image is `memory`, the write set
+/// of its parent generation in `parent_dir` (`storage::write_set`) as a provisional set: the
+/// parent's own set, else its provisional one. Called by a create while it still holds the new
+/// generation's lock exclusively and the parent's shared, so the set read is the pinned
+/// parent's and the new generation's first restore finds it. Not a flag: a set is a hint whose
+/// cost is bounded, and the new generation's first clone records its own in its place. Any
+/// failure leaves the new generation without a set, as before.
+pub(crate) fn give_parent_write_set(
+    parent_dir: &Path,
+    snapshot_dir: &Path,
+    memory: &Path,
+    snapshot_name: &str,
+) {
+    if parent_dir == snapshot_dir {
+        return;
+    }
+    let given = (|| -> Result<Option<usize>> {
+        let config_path = parent_dir.join("config.json");
+        let config: crate::storage::snapshot::SnapshotConfig = serde_json::from_slice(
+            &std::fs::read(&config_path)
+                .with_context(|| format!("reading {}", config_path.display()))?,
+        )
+        .with_context(|| format!("parsing {}", config_path.display()))?;
+        let parent = crate::storage::write_set::Target::at_restore(
+            parent_dir,
+            &config.memory_path,
+            &config_path,
+        )?;
+        let Some(text) = crate::storage::write_set::parent_set(&parent)? else {
+            return Ok(None);
+        };
+        let child = crate::storage::write_set::Target::at_restore(
+            snapshot_dir,
+            memory,
+            &snapshot_dir.join("config.json"),
+        )?;
+        crate::storage::write_set::inherit(
+            &text,
+            crate::storage::write_set::image_len(&parent)?,
+            &child,
+        )
+        .map(Some)
+    })();
+    match given {
+        Ok(Some(ranges)) => info!(
+            snapshot = %snapshot_name,
+            ranges,
+            "gave the snapshot its parent's write set until its first clone records its own"
+        ),
+        Ok(None) => debug!(snapshot = %snapshot_name, "the parent snapshot has no write set"),
+        Err(error) => warn!(
+            snapshot = %snapshot_name,
+            error = %format!("{error:#}"),
+            "the new snapshot starts without a write set"
+        ),
+    }
+}
+
 /// How long `snapshot create --stop` waits for the VM's fcvm to exit after SIGTERM before
 /// it sends SIGKILL.
 const STOP_GRACE: Duration = Duration::from_secs(30);
@@ -2071,6 +2129,17 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                 error = %format!("{error:#}"),
                 "--inherit-working-set: the new snapshot has no working set"
             ),
+        }
+    }
+
+    if published_memory.is_some() {
+        if let Some(parent) = parent_dir.as_deref() {
+            give_parent_write_set(
+                parent,
+                &snapshot_dir,
+                &snapshot_config.memory_path,
+                &snapshot_name,
+            );
         }
     }
 
@@ -3228,6 +3297,14 @@ fn restore_ipv6_prefix(network_mode: FcNetworkMode, given: Option<&String>) -> O
     }
 }
 
+/// Whether a clone takes the claim to record its generation's write set. One that cannot
+/// record must not: the claimer is restored without a set, and a clone that never records
+/// would leave every later restore of the generation on the provisional set. An `--exec`
+/// clone returns before the recording, and under FCVM_STRACE_FC the VMM's PID is strace's.
+fn clone_records_write_set(exec: bool, strace_fc: bool) -> bool {
+    !exec && !strace_fc
+}
+
 /// The write set of the snapshot generation in `snapshot_dir`, whose memory image is
 /// `memory`, for a File-backend restore on a Firecracker of version `firecracker`: None when
 /// that build does not take `write_set_path` (or its version cannot be read), so the clone
@@ -4248,10 +4325,9 @@ async fn cmd_snapshot_run_inner(
     // `--restore`, so the Firecracker MemoryBackend below is unused for it.
     let is_ch = snapshot_config.metadata.hypervisor == crate::hypervisor::Backend::CloudHypervisor;
 
-    // The generation's write set (storage::write_set), for a File-backend restore on a
-    // Firecracker that takes one: earlier builds refuse `write_set_path`, so a clone on one
-    // neither records a set nor sends one.
-    let mut write_set_target: Option<crate::storage::write_set::Target> = None;
+    // The recording's claim, taken before the restore by the one clone that records the
+    // generation's set: that clone is restored without a set, provisional or recorded.
+    let mut write_set_claim: Option<crate::storage::write_set::Claim> = None;
     let memory_backend = if is_ch {
         // Unused by the CH restore path (it reads ch/memory-ranges via --restore); a
         // placeholder so the shared RestoreParams shape is satisfied.
@@ -4454,19 +4530,30 @@ async fn cmd_snapshot_run_inner(
                 },
             }
         } else {
-            // Taken now, while the generation this clone restores is the one on disk.
-            write_set_target = write_set_for_restore(
+            // The generation's write set (storage::write_set), for a File-backend restore on a
+            // Firecracker that takes one: earlier builds refuse `write_set_path`, so a clone
+            // on one neither records a set nor sends one. Taken now, while the generation this
+            // clone restores is the one on disk.
+            let write_set_target = write_set_for_restore(
                 super::common::find_firecracker_with_version(&runtime_config)
                     .ok()
                     .map(|(_, version)| version),
                 &paths::snapshot_dir().join(&snapshot_name),
                 &snapshot_config.memory_path,
             );
+            let records = clone_records_write_set(
+                args.exec.is_some(),
+                std::env::var_os("FCVM_STRACE_FC").is_some(),
+            );
+            let (claim, write_set) = match &write_set_target {
+                Some(target) if records => target.plan_restore(),
+                Some(target) => (None, target.for_restore()),
+                None => (None, None),
+            };
+            write_set_claim = claim;
             MemoryBackend::File {
                 memory_path: snapshot_config.memory_path.clone(),
-                write_set: write_set_target
-                    .as_ref()
-                    .and_then(|target| target.recorded().map(Path::to_path_buf)),
+                write_set,
             }
         }
     };
@@ -5133,17 +5220,21 @@ async fn cmd_snapshot_run_inner(
     // mystery test failures. The mid-TX-UART diagnosis is Firecracker-only
     // (8250 on ttyS0); Cloud Hypervisor restores use the hvc0 virtio
     // console, so they get a backend-neutral missing-console error.
+    // A clone whose output never connected gives the recording's claim up here, so another
+    // clone of the generation records.
+    let write_set_claim = write_set_claim.take().filter(|_| output_connected);
     if output_connected {
-        // One clone per generation records its write set: it claims the recording and opens
-        // its VMM's maps and pagemap now, then reads them RECORD_AFTER later. Under
-        // FCVM_STRACE_FC the VMM's PID is strace's, so nothing is recorded.
-        let claimed = match (&write_set_target, vm_manager.pid()) {
-            (Some(target), Ok(vmm_pid)) if std::env::var_os("FCVM_STRACE_FC").is_none() => {
-                target.claim(vmm_pid).unwrap_or_else(|error| {
+        // One clone per generation records its write set: the one that claimed the recording
+        // before its restore opens its VMM's maps and pagemap now, then reads them
+        // RECORD_AFTER later.
+        let claimed = match (write_set_claim, vm_manager.pid()) {
+            (Some(claim), Ok(vmm_pid)) => claim.open(vmm_pid).map_or_else(
+                |error| {
                     debug!(error = %format!("{error:#}"), "not recording the write set");
                     None
-                })
-            }
+                },
+                Some,
+            ),
             _ => None,
         };
         if let Some(recording) = claimed {
@@ -7026,7 +7117,9 @@ mod tests {
         let implicit = inner
             .find("UffdBacking::Minor { .. } => MemoryBackend::UffdMinor")
             .unwrap();
-        let file = inner.find("MemoryBackend::File {\n                memory_path: snapshot_config.memory_path.clone(),\n                write_set: write_set_target").unwrap();
+        let file = inner
+            .find("MemoryBackend::File {\n                memory_path: snapshot_config.memory_path.clone(),\n                write_set,\n")
+            .unwrap();
         assert!(
             implicit < named && named < file,
             "the write set is taken outside the File branch"
@@ -7043,6 +7136,30 @@ mod tests {
                 .unwrap()
                 < 1200
         );
+    }
+
+    /// Only a clone that reaches the recording claims it: an `--exec` clone returns before the
+    /// recording, so a claim it took would restore it without a set and leave the generation's
+    /// own set unrecorded for as long as only `--exec` clones run.
+    #[test]
+    fn an_exec_clone_does_not_claim_the_recording() {
+        assert!(clone_records_write_set(false, false));
+        assert!(
+            !clone_records_write_set(true, false),
+            "an --exec clone claims the recording"
+        );
+        assert!(!clone_records_write_set(false, true));
+        let source = include_str!("snapshot.rs");
+        let code = &source[..source.find("#[cfg(test)]").unwrap()];
+        let inner = &code[code.find("async fn cmd_snapshot_run_inner(").unwrap()..];
+        let records = inner
+            .find("let records = clone_records_write_set(\n                args.exec.is_some(),")
+            .expect("the claim is decided by clone_records_write_set with the clone's --exec");
+        let claim = inner
+            .find("Some(target) if records => target.plan_restore(),")
+            .expect("the claim is taken only when the clone records");
+        assert!(records < claim && claim - records < 400);
+        assert_eq!(inner.matches("plan_restore()").count(), 1);
     }
 
     /// A restore on a Firecracker without `write-set` in its version, or whose version cannot

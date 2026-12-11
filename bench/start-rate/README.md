@@ -27,6 +27,11 @@ make bench-start-rate-teardown PREP=/mnt/fcvm-btrfs/sr/prep/prep.json
   (`--snapshot`).
 - `NETWORK=bridged` or `routed` runs fcvm under sudo; routed may need `IPV6_PREFIX=`.
 - `CPU=` and `MEM=` size the baseline VM (default 1 vCPU, 256 MiB); `IMAGE=` defaults to nginx:alpine.
+- The baseline starts as `fcvm podman run` starts any VM, through the podman snapshot cache: on a
+  host without the cache entry the first prep boots and creates it, and later preps restore from it.
+  The snapshot is then a child of the cache's startup snapshot, and starts with that snapshot's write
+  set, when it has one, as a provisional set (`storage::write_set`), so the first burst of clones
+  measures what a user's first burst gets.
 - `LAUNCHERS=` is the number of harness threads spawning clones (default 4); `popen_ms` in the summary
   shows whether spawning itself limits the rate.
 

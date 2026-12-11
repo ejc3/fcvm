@@ -41,6 +41,22 @@
 //! rename. An outcome that would repeat for every clone (a set over the bound, an empty set)
 //! marks the generation `<sidecar>.unrecordable`, once, and no clone of it records again.
 //! Nothing is published when no mapping matched or the set is empty.
+//!
+//! A new generation starts with no set, and a burst of clones that all start within
+//! [`RECORD_AFTER`] of the first restore runs without one: at 512 File restores at once on a
+//! 256 MiB guest that burst ran at 367 clones a second against 998 with a set, with
+//! resume-to-agent p99 3.6 s against 0.2 s. A snapshot create therefore gives the new generation
+//! its parent generation's set as a provisional one ([`inherit`]), when the VM it snapshots was
+//! restored from a snapshot whose image is the same size. A restore uses the generation's own
+//! set when there is one, and the provisional one otherwise. The provisional set does not stop
+//! the recording: the clone that claims it is restored without any set, so the pages it
+//! reports written are its own, and its set takes the provisional one's place. The provisional
+//! file is left where it is: a restore picks its set before its VMM loads the snapshot (half a
+//! second apart at 512 restores at once), and a restore that picked the provisional set must
+//! still find it at its load, or it runs without a set. Like any set it is a hint: a page the
+//! parent's set lacks costs the copy-on-write fault the clone takes without a set, and a page
+//! the child does not write costs each clone one private page until the generation's own set
+//! takes its place.
 
 use anyhow::{Context, Result};
 use std::io::{Read, Seek, SeekFrom};
@@ -100,10 +116,49 @@ impl Target {
         self.sidecar.is_file().then_some(self.sidecar.as_path())
     }
 
+    /// The provisional set a snapshot create gave this generation from its parent's.
+    pub fn provisional(&self) -> PathBuf {
+        self.with_suffix(PROVISIONAL)
+    }
+
+    /// The set a restore populates: the generation's own when recorded, else the provisional
+    /// one, else none. None for a generation marked as getting no set.
+    pub fn for_restore(&self) -> Option<PathBuf> {
+        if let Some(recorded) = self.recorded() {
+            return Some(recorded.to_path_buf());
+        }
+        let provisional = self.provisional();
+        (provisional.is_file() && !self.marked_unrecordable()).then_some(provisional)
+    }
+
+    /// What one restore of this generation does about its set, decided before the restore:
+    /// a restore that claims the recording takes no set, so the pages it writes are its own,
+    /// and every other restore takes [`Self::for_restore`].
+    pub fn plan_restore(&self) -> (Option<Claim>, Option<PathBuf>) {
+        match self.reserve() {
+            Ok(Some(claim)) => (Some(claim), None),
+            Ok(None) => (None, self.for_restore()),
+            Err(error) => {
+                tracing::debug!(error = %format!("{error:#}"), "not recording the write set");
+                (None, self.for_restore())
+            }
+        }
+    }
+
     /// Claims the recording for this clone, whose VMM is `vmm_pid`, and opens that process's
     /// `maps` and `pagemap` now, before the wait. None when a set is recorded, another clone
     /// claimed it, or the claim cannot be made (a directory this clone cannot write).
     pub fn claim(&self, vmm_pid: u32) -> Result<Option<Recording>> {
+        match self.reserve()? {
+            Some(claim) => claim.open(vmm_pid).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Takes the recording's claim without waiting, before the restore. None when the
+    /// generation has its own set, is marked as getting none, or another clone holds the claim.
+    /// A provisional set does not stop it.
+    pub fn reserve(&self) -> Result<Option<Claim>> {
         use std::os::fd::AsRawFd;
         if self.recorded().is_some() || self.marked_unrecordable() {
             return Ok(None);
@@ -123,15 +178,9 @@ impl Target {
         if self.recorded().is_some() || self.marked_unrecordable() {
             return Ok(None);
         }
-        let maps = std::fs::File::open(format!("/proc/{vmm_pid}/maps"))
-            .with_context(|| format!("opening the memory map of {vmm_pid}"))?;
-        let pagemap = std::fs::File::open(format!("/proc/{vmm_pid}/pagemap"))
-            .with_context(|| format!("opening the page map of {vmm_pid}"))?;
-        Ok(Some(Recording {
+        Ok(Some(Claim {
             target: self.clone(),
-            _claim: claim,
-            maps,
-            pagemap,
+            lock: claim,
         }))
     }
 
@@ -149,6 +198,7 @@ impl Target {
     /// Marks the generation as one no clone records, saying why, once.
     fn mark_unrecordable(&self, why: &str) {
         let path = self.with_suffix(".unrecordable");
+        remove_if_present(&self.provisional());
         match std::fs::write(&path, format!("{why}\n")) {
             Ok(()) => tracing::info!(
                 sidecar = %self.sidecar.display(),
@@ -161,6 +211,30 @@ impl Target {
                 "could not mark the snapshot generation as getting no write set"
             ),
         }
+    }
+}
+
+/// The recording's claim, taken before the restore: the lock, held until the recording ends or
+/// this is dropped.
+pub struct Claim {
+    target: Target,
+    lock: std::fs::File,
+}
+
+impl Claim {
+    /// Opens the `maps` and `pagemap` of the restored VMM, `vmm_pid`, when its restore
+    /// completes, before the wait.
+    pub fn open(self, vmm_pid: u32) -> Result<Recording> {
+        let maps = std::fs::File::open(format!("/proc/{vmm_pid}/maps"))
+            .with_context(|| format!("opening the memory map of {vmm_pid}"))?;
+        let pagemap = std::fs::File::open(format!("/proc/{vmm_pid}/pagemap"))
+            .with_context(|| format!("opening the page map of {vmm_pid}"))?;
+        Ok(Recording {
+            target: self.target,
+            _claim: self.lock,
+            maps,
+            pagemap,
+        })
     }
 }
 
@@ -226,6 +300,8 @@ impl Recording {
             let _ = std::fs::remove_file(&temporary);
             format!("installing {}", self.target.sidecar.display())
         })?;
+        // The provisional set stays: a restore that picked it before this publish loads it
+        // after (the module doc), and every restore planned from now on takes the own set.
         Ok(runs.len())
     }
 }
@@ -235,6 +311,77 @@ impl Recording {
 pub fn sidecar_path(snapshot_dir: &Path, memory: &Path, config: &Path) -> Result<PathBuf> {
     let key = crate::uffd::ImageKey::of_generation(memory, config)?;
     Ok(snapshot_dir.join(format!("memory.bin{SIDECAR_MARK}{key:?}")))
+}
+
+/// The suffix of a generation's provisional set beside its sidecar.
+const PROVISIONAL: &str = ".provisional";
+
+fn remove_if_present(path: &Path) {
+    if let Err(error) = std::fs::remove_file(path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(path = %path.display(), %error, "could not remove a provisional write set");
+        }
+    }
+}
+
+/// The set a snapshot create can give its new generation: the parent generation's own set,
+/// else the parent's provisional one. Read while the create pins the parent's generation.
+/// None when the parent has neither.
+pub fn parent_set(parent: &Target) -> Result<Option<String>> {
+    let Some(path) = parent.for_restore() else {
+        return Ok(None);
+    };
+    let text =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    Ok(Some(text))
+}
+
+/// Gives the new generation `child` the set `parent_text` of its parent, whose memory image is
+/// `parent_len` bytes, as its provisional set. Written while the create still holds the new
+/// generation's lock exclusively, so no restore of it starts before the set is there. Returns
+/// the number of ranges. Refused when the images differ in size, since the parent's offsets
+/// then do not name the same guest pages, or when a range lies outside the child's image.
+pub fn inherit(parent_text: &str, parent_len: u64, child: &Target) -> Result<usize> {
+    let child_len = std::fs::metadata(&child.canonical)?.len();
+    anyhow::ensure!(
+        child_len == parent_len,
+        "the new memory image is {child_len} bytes and the parent's is {parent_len}, so the \
+         parent's offsets do not name the same guest pages"
+    );
+    let mut ranges = 0;
+    for line in parent_text.lines() {
+        let range = line.split_once(' ').and_then(|(offset, length)| {
+            Some((offset.parse::<u64>().ok()?, length.parse::<u64>().ok()?))
+        });
+        let (offset, length) = range
+            .with_context(|| format!("the parent's write set has a malformed line {line:?}"))?;
+        anyhow::ensure!(
+            offset % PAGE == 0
+                && length % PAGE == 0
+                && length > 0
+                && offset
+                    .checked_add(length)
+                    .is_some_and(|end| end <= child_len),
+            "the parent's write set holds a range {offset}+{length} outside the image"
+        );
+        ranges += 1;
+    }
+    let provisional = child.provisional();
+    let mut temporary = provisional.clone().into_os_string();
+    temporary.push(format!(".{}.tmp", uuid::Uuid::new_v4()));
+    let temporary = PathBuf::from(temporary);
+    std::fs::write(&temporary, parent_text)
+        .with_context(|| format!("writing {}", temporary.display()))?;
+    std::fs::rename(&temporary, &provisional).with_context(|| {
+        let _ = std::fs::remove_file(&temporary);
+        format!("installing {}", provisional.display())
+    })?;
+    Ok(ranges)
+}
+
+/// The length of the generation's memory image.
+pub fn image_len(target: &Target) -> Result<u64> {
+    Ok(std::fs::metadata(&target.canonical)?.len())
 }
 
 /// One line of `/proc/<pid>/maps`: the range, permissions, offset, inode and path (the rest of
@@ -354,6 +501,117 @@ mod tests {
             }
         }
         bytes
+    }
+
+    /// A new generation given its parent's set restores with it, but the set is provisional:
+    /// the first restore claims the recording and is restored without any set, every restore
+    /// while it records gets the provisional set, and its recording replaces the provisional
+    /// set with the generation's own. A tree on which any set stops the recording fails here.
+    #[test]
+    fn a_provisional_set_is_replaced_by_the_first_clones_own() {
+        let (_parent_dir, parent_snapshot, parent_memory, parent_config) = generation(16);
+        let parent = Target::at_restore(&parent_snapshot, &parent_memory, &parent_config).unwrap();
+        std::fs::write(
+            parent.sidecar(),
+            format!("0 {}\n{} {}\n", 2 * PAGE, 9 * PAGE, PAGE),
+        )
+        .unwrap();
+        let (_dir, snapshot, memory, config) = generation(16);
+        let child = Target::at_restore(&snapshot, &memory, &config).unwrap();
+
+        let text = parent_set(&parent).unwrap().unwrap();
+        assert_eq!(
+            inherit(&text, image_len(&parent).unwrap(), &child).unwrap(),
+            2
+        );
+        assert_eq!(
+            child.recorded(),
+            None,
+            "the provisional set is not the generation's own"
+        );
+        assert_eq!(child.for_restore(), Some(child.provisional()));
+
+        let (claim, set) = child.plan_restore();
+        let claim = claim.expect("a provisional set stopped the recording");
+        assert_eq!(set, None, "the recording clone was given a set");
+        let (other, set) = child.plan_restore();
+        assert!(other.is_none(), "two clones claimed the recording");
+        assert_eq!(set, Some(child.provisional()));
+
+        let bytes = map(&memory, 0, 16, &[4, 5, 12], &[0, 9]);
+        assert_eq!(claim.open(std::process::id()).unwrap().record().unwrap(), 2);
+        assert_eq!(
+            std::fs::read_to_string(child.sidecar()).unwrap(),
+            format!("{} {}\n{} {}\n", 4 * PAGE, 2 * PAGE, 12 * PAGE, PAGE)
+        );
+        assert_eq!(child.for_restore(), Some(child.sidecar().to_path_buf()));
+        let (claim, set) = child.plan_restore();
+        assert!(claim.is_none());
+        assert_eq!(set, Some(child.sidecar().to_path_buf()));
+        // SAFETY: the mapping made above.
+        unsafe { libc::munmap(bytes.cast(), 16 * PAGE as usize) };
+    }
+
+    /// A restore picks its set before its VMM loads the snapshot. One that picked the
+    /// provisional set while the first clone recorded must still find that file at its load
+    /// after the recording publishes, or it is restored without a set: 175 of 2000 restores of
+    /// one burst at 512 at once were.
+    #[test]
+    fn a_restore_planned_during_the_recording_finds_its_set_at_its_load() {
+        let (_dir, snapshot, memory, config) = generation(16);
+        let child = Target::at_restore(&snapshot, &memory, &config).unwrap();
+        inherit(&format!("0 {}\n", 2 * PAGE), 16 * PAGE, &child).unwrap();
+        let (claim, _) = child.plan_restore();
+        let (_, planned) = child.plan_restore();
+        let planned = planned.expect("a restore during the recording took no set");
+        let bytes = map(&memory, 0, 16, &[3], &[]);
+        claim
+            .unwrap()
+            .open(std::process::id())
+            .unwrap()
+            .record()
+            .unwrap();
+        assert!(
+            planned.is_file(),
+            "the set a restore picked during the recording was gone before its load"
+        );
+        // SAFETY: the mapping made above.
+        unsafe { libc::munmap(bytes.cast(), 16 * PAGE as usize) };
+    }
+
+    /// A parent whose image is another size, or whose set names a range outside the image,
+    /// gives the new generation nothing.
+    #[test]
+    fn inherit_refuses_a_set_that_does_not_fit_the_image() {
+        let (_dir, snapshot, memory, config) = generation(8);
+        let child = Target::at_restore(&snapshot, &memory, &config).unwrap();
+        assert!(inherit("0 4096\n", 16 * PAGE, &child).is_err());
+        assert!(inherit(&format!("{} {}\n", 7 * PAGE, 2 * PAGE), 8 * PAGE, &child).is_err());
+        assert!(inherit("4096 x\n", 8 * PAGE, &child).is_err());
+        assert!(!child.provisional().exists());
+        assert_eq!(child.for_restore(), None);
+    }
+
+    /// A generation whose own recording finds the set over the bound gets no set at all: the
+    /// provisional one goes with the mark.
+    #[test]
+    fn a_generation_marked_unrecordable_drops_its_provisional_set() {
+        let (_dir, snapshot, memory, config) = generation(8);
+        let child = Target::at_restore(&snapshot, &memory, &config).unwrap();
+        inherit("0 4096\n", 8 * PAGE, &child).unwrap();
+        let (claim, _) = child.plan_restore();
+        let bytes = map(&memory, 0, 8, &[0, 1, 2], &[]);
+        assert!(claim
+            .unwrap()
+            .open(std::process::id())
+            .unwrap()
+            .record()
+            .is_err());
+        assert!(child.marked_unrecordable());
+        assert!(!child.provisional().exists());
+        assert_eq!(child.for_restore(), None);
+        // SAFETY: the mapping made above.
+        unsafe { libc::munmap(bytes.cast(), 8 * PAGE as usize) };
     }
 
     /// A private mapping of a file in this process, three of whose pages are then written and
