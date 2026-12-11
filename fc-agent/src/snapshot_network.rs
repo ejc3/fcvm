@@ -193,7 +193,7 @@ struct FileManifestStore {
     path: PathBuf,
 }
 
-fn acquire_boundary_lock_at(path: &Path) -> Result<std::fs::File> {
+fn acquire_boundary_lock_at(path: &Path) -> Result<crate::flock::Held> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let parent = path
@@ -213,19 +213,18 @@ fn acquire_boundary_lock_at(path: &Path) -> Result<std::fs::File> {
         .mode(0o600)
         .open(path)
         .with_context(|| format!("opening snapshot network lock {}", path.display()))?;
-    file.lock()
-        .with_context(|| format!("locking snapshot network transaction {}", path.display()))?;
-    Ok(file)
+    crate::flock::exclusive(file)
+        .with_context(|| format!("locking snapshot network transaction {}", path.display()))
 }
 
-fn acquire_boundary_lock() -> Result<std::fs::File> {
+fn acquire_boundary_lock() -> Result<crate::flock::Held> {
     acquire_boundary_lock_at(Path::new(BOUNDARY_LOCK_PATH))
 }
 
 /// What a try at the boundary lock found.
 enum BoundaryLock {
     /// Nobody held it; it is held here until the file is dropped.
-    Free(#[allow(dead_code)] std::fs::File),
+    Free(#[allow(dead_code)] crate::flock::Held),
     /// A prepare, a resume or a restore is inside its boundary.
     Held,
     /// The lock could not be opened or asked. Not "held": a caller that waits for the
@@ -251,9 +250,9 @@ fn try_boundary_lock_at(path: &Path) -> BoundaryLock {
     let Ok(file) = opened else {
         return BoundaryLock::Unknown;
     };
-    match file.try_lock().map_err(std::io::Error::from) {
-        Ok(()) => BoundaryLock::Free(file),
-        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => BoundaryLock::Held,
+    match crate::flock::try_exclusive(file) {
+        Ok(Some(held)) => BoundaryLock::Free(held),
+        Ok(None) => BoundaryLock::Held,
         Err(_) => BoundaryLock::Unknown,
     }
 }
@@ -3354,12 +3353,12 @@ async fn restore_boundary_with<
 /// `tcp_cleanup_ms` and outside the boundary's own sub-timers, so each is timed
 /// into the report (#1090). The lock is returned still held.
 async fn restore_locked_boundary_with<G, B, D, S, F, Fut>(
-    acquire_lock: impl FnOnce() -> Result<std::fs::File>,
+    acquire_lock: impl FnOnce() -> Result<crate::flock::Held>,
     construct: impl FnOnce() -> (G, B, D, S),
     budget: std::time::Duration,
     before_egress: F,
     announce: impl FnOnce(&RestoreNetworkReport),
-) -> Result<(std::fs::File, G, RestoreNetworkReport)>
+) -> Result<(crate::flock::Held, G, RestoreNetworkReport)>
 where
     G: FirewallGate,
     B: PacketReceiveBarrier,
@@ -4646,7 +4645,7 @@ impl RestoreHook for ContainerRestoreHook {
 /// the exec and egress-proxy waits) in between, so
 /// the hook runs with everything a workload may need already restored.
 pub struct RestoredNetwork {
-    _transaction_lock: std::fs::File,
+    _transaction_lock: crate::flock::Held,
     gate: IptablesGate<SystemCommandRunner>,
     report: RestoreNetworkReport,
 }
@@ -7931,7 +7930,7 @@ mod tests {
                 .contains("Path::new(BOUNDARY_LOCK_PATH),")
         );
         let restored = function_body(source, "pub struct RestoredNetwork {");
-        assert!(restored.contains("_transaction_lock: std::fs::File,"));
+        assert!(restored.contains("_transaction_lock: crate::flock::Held,"));
         assert!(restored.contains("gate: IptablesGate<SystemCommandRunner>,"));
         // A clone whose restore or publication failed keeps the 0 and is powered off:
         // both steps are inside `handle_clone_restore`, and its failure shuts the VM down.
@@ -10234,7 +10233,7 @@ mod tests {
         // later snapshot create's prepare): the count starts again, so the hold is not
         // abandoned inside that create's boundary.
         let cap = crate::payload_freeze::UNCOUNTED_LOOKS_CAP;
-        let working: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+        let working: std::sync::Mutex<Option<crate::flock::Held>> = std::sync::Mutex::new(None);
         looks.store(0, Ordering::SeqCst);
         let end = hold_the_container_start_with(
             &marks,

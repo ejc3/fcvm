@@ -510,10 +510,9 @@ fn load_journal(path: &Path) -> Result<Option<Done>> {
     }
 }
 
-/// An exclusive `flock` on `path`, ended when the returned file is dropped or its holder
+/// An exclusive `flock` on `path`, ended when the returned guard is dropped or its holder
 /// dies. Without `wait`, a lock held elsewhere is an error.
-fn lock_exclusive(path: &Path, wait: bool) -> Result<std::fs::File> {
-    use std::os::fd::AsRawFd;
+fn lock_exclusive(path: &Path, wait: bool) -> Result<crate::flock::Held> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
@@ -523,13 +522,16 @@ fn lock_exclusive(path: &Path, wait: bool) -> Result<std::fs::File> {
         .write(true)
         .open(path)
         .with_context(|| format!("opening {}", path.display()))?;
-    let flags = libc::LOCK_EX | if wait { 0 } else { libc::LOCK_NB };
-    // SAFETY: flock on a descriptor this function owns; the lock ends with the descriptor.
-    if unsafe { libc::flock(file.as_raw_fd(), flags) } != 0 {
-        return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("locking {}", path.display()));
+    let held = if wait {
+        Some(crate::flock::exclusive(file))
+    } else {
+        crate::flock::try_exclusive(file).transpose()
+    };
+    match held {
+        Some(held) => held.with_context(|| format!("locking {}", path.display())),
+        None => Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+            .with_context(|| format!("locking {}", path.display())),
     }
-    Ok(file)
 }
 
 /// What `--gpu-unpark` finds in the guest.
@@ -624,7 +626,7 @@ pub fn check_token(token: &str) -> Result<()> {
 /// Everything a park does before its first step, under the park lock: a park whose
 /// create's unpark already ran (its cancel mark is there) is refused, as is a park over a
 /// record or a journal. Returns the lock, held until the park ends, and the new journal.
-fn begin_park(files: &ParkFiles, token: Option<&str>) -> Result<(std::fs::File, Journal)> {
+fn begin_park(files: &ParkFiles, token: Option<&str>) -> Result<(crate::flock::Held, Journal)> {
     let lock = lock_exclusive(&files.lock, false)
         .context("another park or unpark of the GPUs is running")?;
     if let Some(token) = token {
