@@ -413,8 +413,16 @@ pub(crate) fn mkdir_exact_at(
     mode: u32,
     between: impl FnOnce(),
 ) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
     let fd = mkdir_at(dirfd, name, mode, between)?;
-    nix::sys::stat::fchmod(&fd, nix::sys::stat::Mode::from_bits_truncate(mode))?;
+    // An O_PATH descriptor takes no fchmod, and the directory may have lost owner-read to
+    // the umask, so it cannot be opened for reading. A chmod of /proc/self/fd/N acts on the
+    // inode the descriptor holds, with no lookup of `name`.
+    std::fs::set_permissions(
+        format!("/proc/self/fd/{}", fd.as_raw_fd()),
+        std::fs::Permissions::from_mode(mode),
+    )?;
     Ok(fd)
 }
 
@@ -434,7 +442,7 @@ fn mkdir_at(
     Ok(openat(
         dirfd,
         name,
-        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
         Mode::empty(),
     )?)
 }
@@ -1260,6 +1268,25 @@ mod data_dir_creation_tests {
             std::fs::metadata(&data).unwrap().permissions().mode() & 0o7777,
             0o750
         );
+        assert_eq!(
+            std::fs::metadata(data.join("reclaim"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o1777
+        );
+    }
+
+    /// A umask that clears owner-read still gets the shared directory its exact mode.
+    #[test]
+    fn make_dir_holding_sets_the_exact_mode_under_a_umask_that_clears_owner_read() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let old = nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o477));
+        let made = ensure_data_dir(&data);
+        nix::sys::stat::umask(old);
+        made.unwrap();
         assert_eq!(
             std::fs::metadata(data.join("reclaim"))
                 .unwrap()
