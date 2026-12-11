@@ -8,12 +8,14 @@
 //! take jobs round-robin between lanes, and a clone that queues one job behind another clone's
 //! four waits behind one of them.
 //!
-//! The channel is `crossbeam_channel`'s. A send wakes a waiting worker only when one is
-//! waiting (its waker keeps an `is_empty` flag and takes its own lock only when it is clear),
-//! and a worker blocked on it parks on its own thread. So a job wakes at most one worker,
-//! and none when every worker is busy. The convoy this replaces, one `Mutex` and `Condvar`
-//! taken for every fault by every handler and every worker, cost 2.7 CPU-seconds of the serve
-//! per clone in a burst of 512 clones, three quarters of it in futex calls.
+//! The channel ([`LaneChannel`]) hands a lane straight to one waiting worker, which parks on
+//! its own thread, or queues it when every worker is busy. So a job wakes at most one worker,
+//! no worker spins, and no two workers race for one lane. The convoy it replaces, one `Mutex`
+//! and `Condvar` taken for every fault by every handler and every worker, cost 2.7 CPU-seconds
+//! of the serve per clone in a burst of 512 clones, three quarters of it in futex calls.
+//! crossbeam's channel, tried in its place, cost as much in user time: its 192 receivers race
+//! with compare-and-swap on the channel's head for every lane and back off by spinning, so
+//! they seldom park.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -86,8 +88,8 @@ pub(crate) trait HasWorkLane<J> {
     fn work_lane(&self) -> &WorkLane<J>;
 }
 
-/// The channel a pool's threads wait on. `None` stops one thread. [`LaneChannel`] is
-/// crossbeam's channel; the interleaving test gives it one it can read.
+/// The channel a pool's threads wait on. `None` stops one thread. [`LaneChannel`] parks each
+/// waiting thread on its own; the interleaving test gives it one it can read.
 pub(crate) trait Channel<L> {
     fn send(&self, lane: Option<Arc<L>>);
     /// Blocks for the next message. `None` when nothing can send any more.
@@ -95,25 +97,79 @@ pub(crate) trait Channel<L> {
 }
 
 pub(crate) struct LaneChannel<L> {
-    tx: crossbeam_channel::Sender<Option<Arc<L>>>,
-    rx: crossbeam_channel::Receiver<Option<Arc<L>>>,
+    state: std::sync::Mutex<ParkState<Option<Arc<L>>>>,
+}
+
+/// Messages no thread has taken yet, and the threads waiting with none. At most one of the
+/// two is non-empty.
+struct ParkState<T> {
+    queued: VecDeque<T>,
+    idle: Vec<Arc<Waiter<T>>>,
+}
+
+/// One waiting thread: a send hands it its message here and unparks it.
+struct Waiter<T> {
+    thread: std::thread::Thread,
+    message: std::sync::Mutex<Option<T>>,
 }
 
 impl<L> Default for LaneChannel<L> {
     fn default() -> Self {
-        let (tx, rx) = crossbeam_channel::unbounded();
-        Self { tx, rx }
+        Self {
+            state: std::sync::Mutex::new(ParkState {
+                queued: VecDeque::new(),
+                idle: Vec::new(),
+            }),
+        }
+    }
+}
+
+impl<L> LaneChannel<L> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, ParkState<Option<Arc<L>>>> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
 impl<L> Channel<L> for LaneChannel<L> {
+    /// Hands the message to the thread that waited last, or queues it when none waits. The
+    /// last waiter is the one most likely still on a CPU, and the threads that wait longest
+    /// stay asleep, so a pool larger than its load keeps its surplus parked.
     fn send(&self, lane: Option<Arc<L>>) {
-        // The receiver lives as long as the sender, so the send cannot fail.
-        let _ = self.tx.send(lane);
+        let mut state = self.lock();
+        let Some(waiter) = state.idle.pop() else {
+            state.queued.push_back(lane);
+            return;
+        };
+        drop(state);
+        *waiter.message.lock().unwrap_or_else(|e| e.into_inner()) = Some(lane);
+        waiter.thread.unpark();
     }
 
+    /// Takes a queued message, or waits on this thread's own park for one handed to it. No
+    /// thread spins and no two contend for one message: a send picks its receiver under the
+    /// channel's lock.
     fn recv(&self) -> Option<Option<Arc<L>>> {
-        self.rx.recv().ok()
+        let mut state = self.lock();
+        if let Some(lane) = state.queued.pop_front() {
+            return Some(lane);
+        }
+        let waiter = Arc::new(Waiter {
+            thread: std::thread::current(),
+            message: std::sync::Mutex::new(None),
+        });
+        state.idle.push(Arc::clone(&waiter));
+        drop(state);
+        loop {
+            if let Some(lane) = waiter
+                .message
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                return Some(lane);
+            }
+            std::thread::park();
+        }
     }
 }
 
@@ -258,7 +314,7 @@ impl<L> WorkQueue<L> {
     /// Lanes in the channel.
     #[cfg(test)]
     pub(crate) fn sent(&self) -> usize {
-        self.channel.rx.len()
+        self.channel.lock().queued.len()
     }
 }
 
@@ -282,6 +338,55 @@ mod tests {
             name,
             work: WorkLane::default(),
         })
+    }
+
+    /// Every message reaches exactly one receiver, whether it was queued or handed to a
+    /// waiting thread, with more receivers than messages in flight.
+    #[test]
+    fn each_message_reaches_one_receiver() {
+        const RECEIVERS: usize = 16;
+        const SENDERS: u32 = 4;
+        const PER_SENDER: u32 = 20_000;
+        let channel = Arc::new(LaneChannel::<TestLane>::default());
+        let lanes: Vec<_> = (0..SENDERS * PER_SENDER).map(|_| lane("m")).collect();
+        let receivers: Vec<_> = (0..RECEIVERS)
+            .map(|_| {
+                let channel = Arc::clone(&channel);
+                std::thread::spawn(move || {
+                    let mut got = Vec::new();
+                    while let Some(Some(lane)) = channel.recv() {
+                        got.push(Arc::as_ptr(&lane) as usize);
+                    }
+                    got
+                })
+            })
+            .collect();
+        let senders: Vec<_> = (0..SENDERS as usize)
+            .map(|s| {
+                let channel = Arc::clone(&channel);
+                let mine: Vec<_> =
+                    lanes[s * PER_SENDER as usize..(s + 1) * PER_SENDER as usize].to_vec();
+                std::thread::spawn(move || {
+                    for lane in mine {
+                        channel.send(Some(lane));
+                    }
+                })
+            })
+            .collect();
+        for sender in senders {
+            sender.join().unwrap();
+        }
+        for _ in 0..RECEIVERS {
+            channel.send(None);
+        }
+        let mut got: Vec<usize> = receivers
+            .into_iter()
+            .flat_map(|r| r.join().unwrap())
+            .collect();
+        got.sort_unstable();
+        let mut want: Vec<usize> = lanes.iter().map(|l| Arc::as_ptr(l) as usize).collect();
+        want.sort_unstable();
+        assert_eq!(got, want);
     }
 
     /// A lane is in the channel once however many jobs it holds, so the channel never holds

@@ -13104,23 +13104,32 @@ mod tests {
                 assert!(!body.contains(lock), "{start} takes {lock}:\n{body}");
             }
         }
-        // The queue itself: the only lock is the lane's own.
-        for start in [
+        // The queue itself holds no lock; the channel holds one, taken for one send or
+        // receive at a time, and no condition variable: a waiting worker parks on its own.
+        let shared = item(
+            queue,
             "pub(crate) struct WorkQueue<L, C = LaneChannel<L>> {",
-            "pub(crate) struct LaneChannel<L> {",
-        ] {
-            let shared = item(queue, start);
-            for lock in locks {
-                assert!(!shared.contains(lock), "{start} holds {lock}");
-            }
+        );
+        for lock in locks {
+            assert!(!shared.contains(lock), "WorkQueue holds {lock}");
         }
+        assert!(
+            !queue.contains("Condvar"),
+            "a condition variable appeared in work_queue.rs"
+        );
+        let channel = item(queue, "pub(crate) struct LaneChannel<L> {");
+        assert_eq!(
+            channel.matches("Mutex").count(),
+            1,
+            "LaneChannel holds one lock"
+        );
         let code = &queue[..queue
             .find("#[cfg(test)]\nmod tests {")
             .expect("work_queue.rs has its tests")];
         assert_eq!(
             code.matches("std::sync::Mutex<").count(),
-            1,
-            "a lock other than WorkLane's own appeared in work_queue.rs"
+            3,
+            "a lock other than WorkLane's, the channel's and a waiter's own appeared in work_queue.rs"
         );
     }
 

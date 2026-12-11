@@ -835,7 +835,6 @@ dependencies = [
  "clap",
  "clap_complete",
  "criterion",
- "crossbeam-channel",
  "dirs 7.0.0",
  "exec-proto",
  "failpoint",

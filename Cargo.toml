@@ -37,7 +37,6 @@ codegen-units = 1
 
 [dependencies]
 anyhow = "1"
-crossbeam-channel = "0.5.17"
 clap = { version = "4", features = ["derive", "env"] }
 clap_complete = "4"
 serde = { version = "1", features = ["derive"] }
