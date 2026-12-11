@@ -734,7 +734,7 @@ impl VmManager {
         // Traces ioctl, mmap, and signal syscalls by default.
         // Set FCVM_STRACE_FC=all for full trace.
         if let Ok(trace_filter) = std::env::var("FCVM_STRACE_FC") {
-            let strace_log = format!("/tmp/fcvm-strace-fc-{}.log", &self.vm_id);
+            let strace_log = format!("/tmp/fcvm-strace-fc-{}.log", self.vm_id);
             let filter = if trace_filter == "all" {
                 String::new()
             } else if trace_filter.contains('=') || trace_filter.contains(',') {

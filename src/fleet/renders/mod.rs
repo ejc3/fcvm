@@ -1831,9 +1831,9 @@ pub async fn session(
     );
     // The path is this run's from here; the sweep that removes its directory ends that.
     lock.claim(&args.run_dir)?;
-    std::fs::create_dir_all(&args.out)?;
+    crate::paths::ensure_dir(&args.out)?;
     let logs = args.out.join("logs");
-    std::fs::create_dir_all(logs.join("clones"))?;
+    crate::paths::ensure_dir(logs.join("clones"))?;
     let reaper = reap::Reaper::start(exe, &target, Some(&args.out.join("teardown.json")), &lock)?;
     // Nothing is made before this line but the records' directory, and from it on the
     // reaper removes what is.
@@ -2057,7 +2057,7 @@ async fn start(
 ) -> Result<Started> {
     let [cpus_fcvm, cpus_engines, cpus_harness] = cpus;
     let run_dir = &args.run_dir;
-    std::fs::create_dir_all(run_dir)?;
+    crate::paths::ensure_dir(run_dir)?;
 
     // The cgroups. Memory is counted for each side and each engine.
     unit.enable("memory").map_err(anyhow::Error::msg)?;
@@ -2091,7 +2091,7 @@ async fn start(
     for side in 0..2 {
         let name = SIDES[side];
         let certs = run_dir.join(format!("certs-{name}"));
-        std::fs::create_dir_all(&certs)?;
+        crate::paths::ensure_dir(&certs)?;
         let inject = run_dir.join(format!("inject-{name}.html"));
         std::fs::write(&inject, "")?;
         let join = replay_groups[side].join(None).map_err(anyhow::Error::msg)?;
@@ -2268,7 +2268,7 @@ async fn start(
         let dist = std::fs::canonicalize(&dist)
             .with_context(|| format!("the bundle {}", dist.display()))?;
         let ns = run_dir.join("ns");
-        std::fs::create_dir_all(&ns)?;
+        crate::paths::ensure_dir(&ns)?;
         let mut hosts = String::from("127.0.0.1 localhost\n::1 localhost\n");
         for host in corpus_hosts(&args.corpus)? {
             hosts.push_str(&format!("{} {host}\n", addrs[KITE]));
@@ -2821,7 +2821,7 @@ mod tests {
         let reaper = at("reap::Reaper::start(");
         assert!(usable < swept && swept < claimed && claimed < reaper);
         // and before anything is made in the records' directory, which may sit in the path
-        let made = at("std::fs::create_dir_all(&args.out)?;");
+        let made = at("crate::paths::ensure_dir(&args.out)?;");
         assert!(claimed < made && made < reaper);
     }
 

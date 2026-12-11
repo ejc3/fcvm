@@ -3780,6 +3780,126 @@ async fn snapshot_run_direct_test_impl(network: &str) -> Result<()> {
     }
 }
 
+/// The `Dirty:` line of a guest's /proc/meminfo, in MiB.
+fn guest_dirty_mib(meminfo: &str) -> Result<u64> {
+    meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("Dirty:"))
+        .and_then(|rest| rest.trim().strip_suffix("kB"))
+        .and_then(|kib| kib.trim().parse::<u64>().ok())
+        .map(|kib| kib / 1024)
+        .with_context(|| format!("no Dirty line in the guest's /proc/meminfo: {meminfo:?}"))
+}
+
+/// A snapshot holds no dirty page cache: the prepare writes the guest's page cache to its
+/// disks before the pause. A snapshot that held dirty pages made every clone write them
+/// back to its own disk once they aged past the guest's dirty expiry, 2000 times over in a
+/// ramp of 2000 clones. The source writes 32 MiB without syncing, under the guest's
+/// background write-back threshold (10 percent of its 1 GiB) and well inside its 30 s dirty
+/// expiry, and the clone restored from the snapshot taken right after must not hold them
+/// dirty.
+#[tokio::test]
+async fn test_a_clone_inherits_no_dirty_page_cache() -> Result<()> {
+    let (baseline_name, clone_name, snapshot_name, _) = common::unique_names("dirty-cache");
+    let fcvm_path = common::find_fcvm_binary()?;
+
+    let (_baseline_child, baseline_pid) = common::spawn_fcvm_with_logs(
+        &[
+            "podman",
+            "run",
+            "--name",
+            &baseline_name,
+            "--network",
+            "rootless",
+            "--mem",
+            "1024",
+            common::TEST_IMAGE,
+        ],
+        &baseline_name,
+    )
+    .await
+    .context("spawning baseline VM")?;
+    common::poll_health_by_pid(baseline_pid, 120).await?;
+
+    let written = common::exec_in_vm(
+        baseline_pid,
+        &[
+            "dd if=/dev/urandom of=/var/lib/fcvm-dirty-cache-test bs=1M count=32 2>/dev/null \
+           && cat /proc/meminfo",
+        ],
+    )
+    .await
+    .context("writing 32 MiB in the source")?;
+    let source_dirty = guest_dirty_mib(&written)?;
+    println!("source: Dirty {source_dirty} MiB after writing 32 MiB");
+    // The instrument: the pages the check is about are dirty in the source before the
+    // snapshot. Below 24 MiB, the guest wrote most of them back on its own and the
+    // clone's reading below would say little about the prepare.
+    anyhow::ensure!(
+        source_dirty >= 24,
+        "the source holds {source_dirty} MiB dirty after writing 32 MiB; expected at least 24"
+    );
+
+    let output = tokio::process::Command::new(&fcvm_path)
+        .args([
+            "snapshot",
+            "create",
+            "--pid",
+            &baseline_pid.to_string(),
+            "--tag",
+            &snapshot_name,
+        ])
+        .env("RUST_LOG", "warn,fcvm=info")
+        .output()
+        .await
+        .context("running snapshot create")?;
+    common::kill_process(baseline_pid).await;
+    anyhow::ensure!(
+        output.status.success(),
+        "snapshot create failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // The prepare's report reaches the create's log, so a host can see what the
+    // write-back cost.
+    let create_log = String::from_utf8_lossy(&output.stderr);
+    anyhow::ensure!(
+        create_log.contains("snapshot prepare wrote the page cache back"),
+        "the snapshot create's log does not carry the prepare's write-back report:\n{create_log}"
+    );
+
+    let (_clone_child, clone_pid) = common::spawn_fcvm_with_logs(
+        &[
+            "snapshot",
+            "run",
+            "--snapshot",
+            &snapshot_name,
+            "--name",
+            &clone_name,
+        ],
+        &clone_name,
+    )
+    .await
+    .context("spawning the clone")?;
+    let result = async {
+        common::poll_health_by_pid(clone_pid, 120).await?;
+        let meminfo = common::exec_in_vm(clone_pid, &["cat", "/proc/meminfo"])
+            .await
+            .context("reading the clone's /proc/meminfo")?;
+        let clone_dirty = guest_dirty_mib(&meminfo)?;
+        println!("clone: Dirty {clone_dirty} MiB right after its restore");
+        anyhow::ensure!(
+            clone_dirty < 16,
+            "the clone holds {clone_dirty} MiB dirty right after its restore: the snapshot \
+             kept the source's {source_dirty} MiB of dirty page cache, which every clone \
+             writes back to its own disk"
+        );
+        Ok(())
+    }
+    .await;
+    common::kill_process(clone_pid).await;
+    result
+}
+
 /// The regular files of a snapshot's directory with their lengths, by path relative to it.
 fn snapshot_files(dir: &std::path::Path) -> Result<Vec<(std::path::PathBuf, u64)>> {
     let mut files = Vec::new();
@@ -4126,7 +4246,8 @@ async fn test_snapshot_create_stop_never_resumes_the_source() -> Result<()> {
         "the VM's fcvm {baseline_pid} is still running (state {state:?}) after snapshot create --stop returned"
     );
 
-    // The source's Firecracker log, copied when its fcvm tore it down.
+    // The source's Firecracker log, copied when its fcvm tore it down (the test helpers set
+    // FCVM_KEEP_FIRECRACKER_LOG). The VM is gone by now, so its own log is too.
     let log_path = format!("/tmp/fcvm-firecracker-{vm_id}.log");
     let log = std::fs::read_to_string(&log_path).with_context(|| format!("reading {log_path}"))?;
     let lines: Vec<&str> = log.lines().collect();
@@ -4134,6 +4255,10 @@ async fn test_snapshot_create_stop_never_resumes_the_source() -> Result<()> {
         .iter()
         .rposition(|l| l.contains("snapshot' API request took"))
         .context("the Firecracker log has no snapshot request, so the check cannot fire")?;
+    anyhow::ensure!(
+        log.contains("API request took"),
+        "the Firecracker log holds no API request: {log_path}"
+    );
     let resumed: Vec<&&str> = lines[saved..]
         .iter()
         .filter(|l| l.contains("'resume vm' API request took"))
@@ -9597,32 +9722,43 @@ async fn a_file_clone_records_its_write_set_and_the_next_clone_populates_it() ->
                     anyhow::ensure!(ranges > 0, "the recorded write set is empty");
                     recorded = Some(ranges);
                 }
-                anyhow::Ok(vm_id)
+                if round > 0 {
+                    // The clone's own log, read while it runs: teardown copies nothing to
+                    // /tmp unless asked, and removes this directory.
+                    let log_path = fcvm::paths::vm_disk_dir(&vm_id).join("firecracker.log");
+                    let log = std::fs::read_to_string(&log_path)
+                        .with_context(|| format!("reading {}", log_path.display()))?;
+                    anyhow::ensure!(
+                        log.contains("API request took"),
+                        "the Firecracker log holds no API request, so the check cannot fire: {}",
+                        log_path.display()
+                    );
+                    if round == 1 {
+                        let line = log
+                            .lines()
+                            .find(|l| l.contains("populated the write set"))
+                            .with_context(|| {
+                                format!(
+                                    "the second clone populated no write set: {}",
+                                    log_path.display()
+                                )
+                            })?;
+                        let wanted = format!("{} ranges", recorded.unwrap());
+                        anyhow::ensure!(line.contains(&wanted), "{line} (wanted {wanted})");
+                    } else {
+                        anyhow::ensure!(
+                            log.contains("did not populate the write set"),
+                            "a garbage write set was not reported: {}",
+                            log_path.display()
+                        );
+                    }
+                }
+                anyhow::Ok(())
             }
             .await;
             common::kill_process(clone_pid).await;
             let _ = clone.wait().await;
-            let vm_id = result?;
-            if round > 0 {
-                let log_path = format!("/tmp/fcvm-firecracker-{vm_id}.log");
-                let log = std::fs::read_to_string(&log_path)
-                    .with_context(|| format!("reading {log_path}"))?;
-                if round == 1 {
-                    let line = log
-                        .lines()
-                        .find(|l| l.contains("populated the write set"))
-                        .with_context(|| {
-                            format!("the second clone populated no write set: {log_path}")
-                        })?;
-                    let wanted = format!("{} ranges", recorded.unwrap());
-                    anyhow::ensure!(line.contains(&wanted), "{line} (wanted {wanted})");
-                } else {
-                    anyhow::ensure!(
-                        log.contains("did not populate the write set"),
-                        "a garbage write set was not reported: {log_path}"
-                    );
-                }
-            }
+            result?;
         }
         anyhow::Ok(())
     }

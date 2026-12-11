@@ -33,6 +33,9 @@ jobs:
       fail-fast: false
       matrix:
         libc: [host, container]
+    # Pinned: ubuntu-latest moves to ubuntu-26.04, whose 20261207.23 image on some AWS
+    # hosts has an empty /etc/apt/sources.list.d/ubuntu.sources, so apt-get install fails with
+    # "Unable to locate package" (actions/runner-images#15501). Move to 26.04 once fixed.
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -82,7 +85,7 @@ jobs:
     needs: [build-x86_64, build-aarch64]
     # Only main's pins are published: a dispatch on another branch builds and stops here.
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     timeout-minutes: 30

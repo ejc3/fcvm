@@ -43,7 +43,10 @@ jobs:
        (github.event_name == 'workflow_run' &&
         github.event.workflow_run.head_repository.full_name == github.repository &&
         contains(fromJSON('["push","pull_request","workflow_dispatch"]'), github.event.workflow_run.event)))
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest moves to ubuntu-26.04, whose 20261207.23 image on some AWS
+    # hosts has an empty /etc/apt/sources.list.d/ubuntu.sources, so apt-get install fails with
+    # "Unable to locate package" (actions/runner-images#15501). Move to 26.04 once fixed.
+    runs-on: ubuntu-24.04
     outputs:
       safe: ${{ steps.check.outputs.safe }}
       pr_number: ${{ steps.get-pr.outputs.number }}
@@ -264,7 +267,7 @@ jobs:
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.conclusion == 'failure' &&
       github.event.workflow_run.name == 'CI'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       actions: write
@@ -331,7 +334,7 @@ jobs:
       needs.safety-check.outputs.eligible == 'true' &&
       github.event_name == 'pull_request' &&
       !startsWith(github.event.pull_request.head.ref, 'claude/fix-')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     concurrency:
       group: claude-review-${{ github.event.pull_request.number }}
@@ -403,7 +406,7 @@ jobs:
       github.event_name == 'issue_comment' &&
       github.event.issue.pull_request &&
       contains(github.event.comment.body, '/claude-review')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     concurrency:
       group: claude-manual-${{ github.event.issue.number }}
@@ -488,7 +491,7 @@ jobs:
       !contains(github.event.comment.body, '/claude-review') &&
       ((github.event_name == 'issue_comment' && github.event.issue.pull_request && contains(github.event.comment.body, '@claude')) ||
        (github.event_name == 'pull_request_review_comment' && contains(github.event.comment.body, '@claude')))
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     concurrency:
       group: claude-respond-${{ github.event.comment.id }}
@@ -581,7 +584,7 @@ jobs:
       github.event.workflow_run.conclusion == 'failure' &&
       !startsWith(github.event.workflow_run.head_branch, 'claude/fix-') &&
       github.event.workflow_run.name == 'CI'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     concurrency:
       group: claude-cifix-${{ github.event.workflow_run.head_branch }}

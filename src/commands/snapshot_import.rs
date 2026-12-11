@@ -359,7 +359,7 @@ where
 {
     let tag = archive.manifest.tag.clone();
     let dir = host.snapshots_dir.join(&tag);
-    tokio::fs::create_dir_all(&host.snapshots_dir)
+    crate::paths::ensure_dir_async(&host.snapshots_dir)
         .await
         .context("creating snapshot directory")?;
     // Exclusive, as a create holds it: a restore takes the lock shared before it reads the
@@ -977,7 +977,7 @@ fn stage_external<'a, R: Read>(
         ExternalRole::ImageDisk => {
             // A host that never ran a local image has no image cache yet.
             if let Some(cache) = path.parent().filter(|cache| !cache.exists()) {
-                std::fs::create_dir_all(cache)
+                crate::paths::ensure_dir(cache)
                     .with_context(|| format!("creating the image cache {}", cache.display()))?;
                 crate::setup::give_store_entry_to_invoker(cache);
             }
@@ -1276,7 +1276,7 @@ fn stage_files<R: Read>(
         }
         let path = staging.join(relative);
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
+            crate::paths::ensure_dir(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
         let mut options = std::fs::OpenOptions::new();

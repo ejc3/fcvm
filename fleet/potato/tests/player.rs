@@ -153,12 +153,7 @@ fn send_ball(port: u16, ball: &Ball) {
 
 fn hello_of(r: Report) -> (u32, u32, u64, String) {
     match r {
-        Report::Hello {
-            player,
-            proof,
-            connections: _,
-            ..
-        } => (player, proof.colour, proof.counter, proof.chain),
+        Report::Hello { player, proof, .. } => (player, proof.colour, proof.counter, proof.chain),
         other => panic!("expected a hello, got {other:?}"),
     }
 }

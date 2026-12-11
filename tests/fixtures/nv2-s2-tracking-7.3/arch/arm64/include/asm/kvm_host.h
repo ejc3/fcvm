@@ -1,5 +1,7 @@
 /*
- * Verbatim line ranges from Linux v7.3.6 arch/arm64/include/asm/kvm_host.h:
+ * Verbatim line ranges from Linux v7.3.8 arch/arm64/include/asm/kvm_host.h:
+ * https://raw.githubusercontent.com/gregkh/linux/v7.3.8/arch/arm64/include/asm/kvm_host.h
+ * The file is the same in Linux v7.3.6 arch/arm64/include/asm/kvm_host.h, which the arm64 host kernel pins:
  * https://raw.githubusercontent.com/gregkh/linux/v7.3.6/arch/arm64/include/asm/kvm_host.h
  * Complete source SHA256: 6a27377e1103c3ae13914bece4ac85f928cc03aee6ac5a057f6ad624953e10b6
  * Lines 14-19, 150-155, 211-237, 326-331, each range separated by one blank line.

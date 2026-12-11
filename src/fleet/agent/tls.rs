@@ -97,7 +97,7 @@ pub async fn refresh(source: &Source, dir: &Path, token: &SceneToken) -> Result<
         doc["scene_token"] = t.into();
     }
     let body = serde_json::to_vec(&doc)?;
-    std::fs::create_dir_all(dir)?;
+    crate::paths::ensure_dir(dir)?;
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     let path = dir.join(FILE);
     let changed = std::fs::read(&path).ok().as_deref() != Some(body.as_slice());

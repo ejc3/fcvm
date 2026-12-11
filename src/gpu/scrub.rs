@@ -469,7 +469,7 @@ fn lock_path(state_dir: &Path, sbdf: &str) -> PathBuf {
 /// and needs only to open it for reading to take a shared `flock`.
 fn create_lock_file(state_dir: &Path, sbdf: &str) -> Result<std::fs::File> {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::create_dir_all(state_dir)
+    crate::paths::ensure_dir(state_dir)
         .with_context(|| format!("creating {}", state_dir.display()))?;
     // Root writes the records and rootless launches read them, whatever
     // root's umask.

@@ -43,7 +43,10 @@ concurrency:
 jobs:
   lean:
     name: Lean
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest moves to ubuntu-26.04, whose 20261207.23 image on some AWS
+    # hosts has an empty /etc/apt/sources.list.d/ubuntu.sources, so apt-get install fails with
+    # "Unable to locate package" (actions/runner-images#15501). Move to 26.04 once fixed.
+    runs-on: ubuntu-24.04
     # Measured on an arm64 dev box, toolchain installed: a cold build 3 min 37 s, then the
     # other five steps 2 min 48 s together (the 19 small searches are 2 min of it).
     timeout-minutes: 15
@@ -132,7 +135,7 @@ jobs:
   search:
     name: Lean search (all 76)
     if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
