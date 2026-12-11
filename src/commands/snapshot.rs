@@ -1089,8 +1089,9 @@ fn spawn_refill(refill: &PrefillRefill) {
 const WRITE_SET_PROBE_GUARD: Duration = Duration::from_secs(300);
 
 /// Whether `snapshot create` records the new snapshot's write set with a probe before it
-/// returns: only for a Firecracker memory image that got no set from its parent. Never for
-/// hugepage memory (its restores page in through UFFD and take no write set, which covers GPU
+/// returns: only for a Firecracker memory image that got no set from its parent. Never for a
+/// TTY snapshot (its restores make no output handshake, and a clone records only after
+/// one), hugepage memory (its restores page in through UFFD and take no write set, which covers GPU
 /// snapshots), a GPU-warm snapshot, or a create whose GPU recovery failed.
 /// A snapshot whose parent had a set inherits it instead ([`give_parent_write_set`]), at no
 /// cost to the create. The podman snapshot cache's creates (`commands::podman::snapshot`)
@@ -1100,10 +1101,44 @@ fn create_records_write_set(
     memory_published: bool,
     inherited: bool,
     hugepages: bool,
+    tty: bool,
     gpu_warm: bool,
     gpu_recovery_failed: bool,
 ) -> bool {
-    memory_published && !inherited && !hugepages && !gpu_warm && !gpu_recovery_failed
+    memory_published && !inherited && !hugepages && !tty && !gpu_warm && !gpu_recovery_failed
+}
+
+/// `snapshot create`'s write-set probe: `snapshot run --snapshot <tag> --write-set-probe` of
+/// the binary `exe`. It publishes no host port, because the source still holds its listeners,
+/// and it is confined when the source is (`confine`).
+fn write_set_probe_command(
+    exe: &Path,
+    snapshot_name: &str,
+    name: &str,
+    confine: bool,
+) -> tokio::process::Command {
+    let mut command = super::podman::restore_probe_command(exe, snapshot_name, name);
+    command
+        .args(["--write-set-probe", "--publish", PUBLISH_NONE])
+        .args(confine.then_some("--confine"));
+    command
+}
+
+/// Refuses `snapshot run --write-set-probe` for a snapshot the probe cannot record: a
+/// disk-only snapshot cold-boots, and a raw guest restores on a path with no recording.
+fn refuse_write_set_probe(
+    write_set_probe: bool,
+    kind: crate::storage::SnapshotKind,
+    runs_fc_agent: bool,
+    snapshot_name: &str,
+) -> Result<()> {
+    if write_set_probe && (kind == crate::storage::SnapshotKind::DiskOnly || !runs_fc_agent) {
+        bail!(
+            "a write-set probe has nothing to record: '{snapshot_name}' is a disk-only \
+             snapshot or a raw guest's, which restore on no File backend"
+        );
+    }
+    Ok(())
 }
 
 /// Restore the snapshot just created once, with a probe clone (`snapshot run
@@ -1111,16 +1146,21 @@ fn create_records_write_set(
 /// itself, so the snapshot's first clones start with a set. The first clone after it records
 /// the generation's own set, which replaces the probe's. A probe that records nothing is
 /// logged and the snapshot stands: the set is a hint.
-async fn record_write_set_by_probe(snapshot_name: &str, snapshot_dir: &Path, memory: &Path) {
+async fn record_write_set_by_probe(
+    snapshot_name: &str,
+    snapshot_dir: &Path,
+    memory: &Path,
+    confine: bool,
+) {
     let started = std::time::Instant::now();
     let probe = async {
         let exe = std::env::current_exe().context("locating the fcvm binary")?;
-        let mut command = super::podman::restore_probe_command(
+        let mut command = write_set_probe_command(
             &exe,
             snapshot_name,
             &format!("write-set-{}", std::process::id()),
+            confine,
         );
-        command.arg("--write-set-probe");
         // The probe stops itself; an error here names a probe that exited unrecorded or ran
         // past the guard, and the sidecar below is what decides.
         let ran = super::podman::run_recording(
@@ -2296,11 +2336,17 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
         memory_published,
         inherited,
         snapshot_config.metadata.hugepages,
+        snapshot_config.metadata.tty,
         args.gpu_warm,
         gpu_recovery_failure.is_some(),
     ) {
-        record_write_set_by_probe(&snapshot_name, &snapshot_dir, &snapshot_config.memory_path)
-            .await;
+        record_write_set_by_probe(
+            &snapshot_name,
+            &snapshot_dir,
+            &snapshot_config.memory_path,
+            vm_state.confinement.is_some(),
+        )
+        .await;
     }
 
     match gpu_recovery_failure {
@@ -3600,6 +3646,12 @@ async fn cmd_snapshot_run_inner(
         info!(snapshot = %snapshot_name, "shutdown requested before the restore began");
         bail!("interrupted by signal before snapshot restore");
     }
+    refuse_write_set_probe(
+        args.write_set_probe,
+        snapshot_config.kind,
+        snapshot_config.metadata.guest.runs_fc_agent(),
+        &snapshot_name,
+    )?;
     // The --pid (UFFD) and --snapshot (direct memory restore) paths both resume
     // from a memory image; a disk-only tag has none — it cold-boots a fresh VM
     // from the captured disk instead. Dispatch to that path before any
@@ -8017,12 +8069,81 @@ mod tests {
     /// GPU-warm snapshot, or a create whose GPU recovery failed.
     #[test]
     fn the_create_records_a_write_set_only_without_a_parent_set() {
-        assert!(create_records_write_set(true, false, false, false, false));
-        assert!(!create_records_write_set(true, true, false, false, false));
-        assert!(!create_records_write_set(false, false, false, false, false));
-        assert!(!create_records_write_set(true, false, true, false, false));
-        assert!(!create_records_write_set(true, false, false, true, false));
-        assert!(!create_records_write_set(true, false, false, false, true));
+        assert!(create_records_write_set(
+            true, false, false, false, false, false
+        ));
+        assert!(!create_records_write_set(
+            true, true, false, false, false, false
+        ));
+        assert!(!create_records_write_set(
+            false, false, false, false, false, false
+        ));
+        assert!(!create_records_write_set(
+            true, false, true, false, false, false
+        ));
+        assert!(!create_records_write_set(
+            true, false, false, false, true, false
+        ));
+        assert!(!create_records_write_set(
+            true, false, false, false, false, true
+        ));
+    }
+
+    /// A TTY snapshot's restore never makes the output handshake, and a clone whose output
+    /// never connected records nothing, so a probe of one would restore a VM for nothing.
+    #[test]
+    fn the_create_runs_no_write_set_probe_for_a_tty_snapshot() {
+        assert!(!create_records_write_set(
+            true, false, false, true, false, false
+        ));
+    }
+
+    /// The probe keeps the source's confinement and publishes no host port: the source still
+    /// holds its listeners, and a probe that inherited them would fail to bind.
+    #[test]
+    fn the_write_set_probe_is_confined_like_its_source_and_publishes_nothing() {
+        for confine in [false, true] {
+            let command = write_set_probe_command(Path::new("/fcvm"), "tag", "probe", confine);
+            let args: Vec<_> = command
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_str().unwrap().to_string())
+                .collect();
+            assert!(args.contains(&"--write-set-probe".to_string()), "{args:?}");
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair == ["--publish", PUBLISH_NONE]),
+                "the probe inherits the source's host ports: {args:?}"
+            );
+            assert_eq!(
+                args.contains(&"--confine".to_string()),
+                confine,
+                "confine={confine}: {args:?}"
+            );
+        }
+    }
+
+    /// A disk-only or raw snapshot cannot be recorded by the probe; `snapshot run` refuses the
+    /// flag for them before either dispatch, so neither runs an ordinary workload.
+    #[test]
+    fn the_write_set_probe_is_refused_before_the_disk_only_and_raw_dispatches() {
+        use crate::storage::SnapshotKind;
+        assert!(refuse_write_set_probe(true, SnapshotKind::DiskOnly, true, "t").is_err());
+        assert!(refuse_write_set_probe(true, SnapshotKind::Full, false, "t").is_err());
+        assert!(refuse_write_set_probe(true, SnapshotKind::Full, true, "t").is_ok());
+        assert!(refuse_write_set_probe(false, SnapshotKind::DiskOnly, false, "t").is_ok());
+        let source = include_str!("snapshot.rs");
+        let code = &source[..source.find("#[cfg(test)]").unwrap()];
+        let inner = &code[code.find("async fn cmd_snapshot_run_inner(").unwrap()..];
+        let refused = inner
+            .find("refuse_write_set_probe(")
+            .expect("cmd_snapshot_run_inner does not refuse the probe");
+        for dispatch in ["cmd_snapshot_run_disk_only(", "cmd_snapshot_run_raw("] {
+            assert!(
+                refused < inner.find(dispatch).unwrap(),
+                "the probe is refused after {dispatch}"
+            );
+        }
     }
 
     /// The podman snapshot cache's creates never run the write-set probe: its 2 s would land on
