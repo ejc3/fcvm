@@ -2914,7 +2914,8 @@ class KernelPurgeTests(unittest.TestCase):
                 "Reading package lists...\n"
                 "Purg linux-image-7.0.0-1014-aws [7.0.0-1014.14~24.04.1]\n"
                 "Purg linux-modules-7.0.0-1014-aws [7.0.0-1014.14~24.04.1]\n"
-                "Purg libunused1 [1.0]\n")
+                "Purg libunused1 [1.0]\n"
+                "Purg linux-firmware [20240318.git3b128b60-0ubuntu2]\n")
             fcvm = top / "fcvm"
             fcvm.write_text(f"ii |linux-image-{self.KEEP}\nii |linux-image-{self.OLD_FCVM[0]}\n"
                             f"rc |linux-image-{self.OLD_FCVM[1]}\nun |linux-image-7.3.6-fcvm-dddddddddddd\n")

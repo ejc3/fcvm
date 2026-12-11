@@ -10,7 +10,7 @@
 #
 # KEEP is the version of the kernel the builder runs (uname -r), the one the image boots
 # until prep installs another; it is never removed. With --packages, Ubuntu's kernel
-# packages apt no longer needs (apt-get autoremove's list, linux-* only) and every fcvm
+# packages apt no longer needs (apt-get autoremove's list, versioned linux-* only) and every fcvm
 # kernel package other than KEEP's are purged. Then the files of fcvm kernels (*-fcvm-*)
 # other than KEEP that no package removed are deleted from ROOT/boot and ROOT/lib/modules.
 # Nothing to remove is not an error. Free space is printed before and after.
@@ -36,7 +36,8 @@ if [ -n "$packages" ]; then
   autoremove=$($APT -s autoremove --purge)
   while read -r verb name _; do
     case "$verb" in Purg|Remv) ;; *) continue ;; esac
-    case "$name" in linux-*) ;; *) continue ;; esac
+    # A kernel's own packages carry its version; linux-firmware and the like do not.
+    [[ "$name" =~ ^linux-.*[0-9]+\.[0-9]+\.[0-9]+-[0-9]+ ]] || continue
     case "$name" in *"$keep"*) continue ;; esac
     purge+=("$name")
   done <<< "$autoremove"
