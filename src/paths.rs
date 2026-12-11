@@ -348,7 +348,8 @@ pub(crate) fn make_dir_holding(
     let inner = staged.join(child);
     // Everything below the parent is made and changed through descriptors, never by path,
     // so a directory another user swaps in for `staged` or `child` is never followed.
-    let staged_fd = mkdir_exact_at(&parent_fd, std::ffi::OsStr::new(&staged_name), mode, || {})
+    // The outer directory keeps the umask's bits, as a mkdir does; only `child` is exact.
+    let staged_fd = mkdir_at(&parent_fd, std::ffi::OsStr::new(&staged_name), mode, || {})
         .map_err(|error| context(error, format!("creating {}", staged.display())))?;
     let renamed = std::cell::Cell::new(false);
     let made = (|| -> std::io::Result<()> {
@@ -412,18 +413,30 @@ pub(crate) fn mkdir_exact_at(
     mode: u32,
     between: impl FnOnce(),
 ) -> std::io::Result<std::os::fd::OwnedFd> {
+    let fd = mkdir_at(dirfd, name, mode, between)?;
+    nix::sys::stat::fchmod(&fd, nix::sys::stat::Mode::from_bits_truncate(mode))?;
+    Ok(fd)
+}
+
+/// [`mkdir_exact_at`] without the mode change: the directory has the bits `mode` less the
+/// umask, as after a mkdir, and is returned as a descriptor opened without following a
+/// symlink.
+fn mkdir_at(
+    dirfd: &impl std::os::fd::AsFd,
+    name: &std::ffi::OsStr,
+    mode: u32,
+    between: impl FnOnce(),
+) -> std::io::Result<std::os::fd::OwnedFd> {
     use nix::fcntl::{openat, OFlag};
-    use nix::sys::stat::{fchmod, mkdirat, Mode};
+    use nix::sys::stat::{mkdirat, Mode};
     mkdirat(dirfd, name, Mode::from_bits_truncate(mode))?;
     between();
-    let fd = openat(
+    Ok(openat(
         dirfd,
         name,
         OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
         Mode::empty(),
-    )?;
-    fchmod(&fd, Mode::from_bits_truncate(mode))?;
-    Ok(fd)
+    )?)
 }
 
 /// Test seam: runs between the mkdir of `<staged>/<child>` and the open of it.
@@ -1231,6 +1244,31 @@ mod data_dir_override_tests {
 mod data_dir_creation_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    /// The data directory keeps the umask's bits, as it did when made with a mkdir; only the
+    /// shared directory inside it gets an exact mode. A chmod of the outer directory would
+    /// make it 0777 under umask 0022.
+    #[test]
+    fn a_data_directory_made_holding_an_entry_keeps_the_umask() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let old = nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o027));
+        let made = ensure_data_dir(&data);
+        nix::sys::stat::umask(old);
+        made.unwrap();
+        assert_eq!(
+            std::fs::metadata(&data).unwrap().permissions().mode() & 0o7777,
+            0o750
+        );
+        assert_eq!(
+            std::fs::metadata(data.join("reclaim"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o1777
+        );
+    }
 
     /// Swaps the directory a maker just made for a symlink to `target`.
     fn swap_in_symlink_to(root: &Path, target: &Path) {
