@@ -156,6 +156,8 @@ X
   # kernel's default since 4.20, set here so a host never depends on it).
   echo 'options kvm_intel nested=1' > /etc/modprobe.d/fcvm-fleet-nested.conf
   echo vfio-pci > /etc/modules-load.d/vfio-pci.conf
+  # The base image holds the kernels of earlier builds; they filled /boot (ejc3/aws#1315).
+  bash "$HERE/../common/purge-old-kernels.sh" --packages / "$(uname -r)"
   update-initramfs -u
   update-grub
   install -d /usr/local/lib/fcvm-fleet /var/lib/fcvm-fleet /etc/fcvm-fleet
