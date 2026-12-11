@@ -4240,7 +4240,8 @@ async fn test_snapshot_create_stop_never_resumes_the_source() -> Result<()> {
         "the VM's fcvm {baseline_pid} is still running (state {state:?}) after snapshot create --stop returned"
     );
 
-    // The source's Firecracker log, copied when its fcvm tore it down.
+    // The source's Firecracker log, copied when its fcvm tore it down (the test helpers set
+    // FCVM_KEEP_FIRECRACKER_LOG). The VM is gone by now, so its own log is too.
     let log_path = format!("/tmp/fcvm-firecracker-{vm_id}.log");
     let log = std::fs::read_to_string(&log_path).with_context(|| format!("reading {log_path}"))?;
     let lines: Vec<&str> = log.lines().collect();
@@ -4248,6 +4249,10 @@ async fn test_snapshot_create_stop_never_resumes_the_source() -> Result<()> {
         .iter()
         .rposition(|l| l.contains("snapshot' API request took"))
         .context("the Firecracker log has no snapshot request, so the check cannot fire")?;
+    anyhow::ensure!(
+        log.contains("API request took"),
+        "the Firecracker log holds no API request: {log_path}"
+    );
     let resumed: Vec<&&str> = lines[saved..]
         .iter()
         .filter(|l| l.contains("'resume vm' API request took"))
@@ -9711,32 +9716,43 @@ async fn a_file_clone_records_its_write_set_and_the_next_clone_populates_it() ->
                     anyhow::ensure!(ranges > 0, "the recorded write set is empty");
                     recorded = Some(ranges);
                 }
-                anyhow::Ok(vm_id)
+                if round > 0 {
+                    // The clone's own log, read while it runs: teardown copies nothing to
+                    // /tmp unless asked, and removes this directory.
+                    let log_path = fcvm::paths::vm_disk_dir(&vm_id).join("firecracker.log");
+                    let log = std::fs::read_to_string(&log_path)
+                        .with_context(|| format!("reading {}", log_path.display()))?;
+                    anyhow::ensure!(
+                        log.contains("API request took"),
+                        "the Firecracker log holds no API request, so the check cannot fire: {}",
+                        log_path.display()
+                    );
+                    if round == 1 {
+                        let line = log
+                            .lines()
+                            .find(|l| l.contains("populated the write set"))
+                            .with_context(|| {
+                                format!(
+                                    "the second clone populated no write set: {}",
+                                    log_path.display()
+                                )
+                            })?;
+                        let wanted = format!("{} ranges", recorded.unwrap());
+                        anyhow::ensure!(line.contains(&wanted), "{line} (wanted {wanted})");
+                    } else {
+                        anyhow::ensure!(
+                            log.contains("did not populate the write set"),
+                            "a garbage write set was not reported: {}",
+                            log_path.display()
+                        );
+                    }
+                }
+                anyhow::Ok(())
             }
             .await;
             common::kill_process(clone_pid).await;
             let _ = clone.wait().await;
-            let vm_id = result?;
-            if round > 0 {
-                let log_path = format!("/tmp/fcvm-firecracker-{vm_id}.log");
-                let log = std::fs::read_to_string(&log_path)
-                    .with_context(|| format!("reading {log_path}"))?;
-                if round == 1 {
-                    let line = log
-                        .lines()
-                        .find(|l| l.contains("populated the write set"))
-                        .with_context(|| {
-                            format!("the second clone populated no write set: {log_path}")
-                        })?;
-                    let wanted = format!("{} ranges", recorded.unwrap());
-                    anyhow::ensure!(line.contains(&wanted), "{line} (wanted {wanted})");
-                } else {
-                    anyhow::ensure!(
-                        log.contains("did not populate the write set"),
-                        "a garbage write set was not reported: {log_path}"
-                    );
-                }
-            }
+            result?;
         }
         anyhow::Ok(())
     }

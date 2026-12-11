@@ -1808,13 +1808,13 @@ Recursive nesting (Host → L1 → L2 → ...) is enabled via the `arm64.nv2` ke
 
 **Install host kernel**: `make install-host-kernel` (builds kernel, installs to /boot, updates GRUB).
 Patches from `kernel/patches-arm64-host/` are applied automatically during the build: the
-patches it shares with the 7.3.6 nested guest, linked from `kernel/patches-arm64/`, and the
+patches it shares with the 7.3.8 nested guest, linked from `kernel/patches-arm64/`, and the
 host-only KVM exit patches.
 
 **Current patches**:
 - `nv2-targeted-shadow-s2-unmap.patch`: upstream e6084aecaeef and its series, so an
   MMU notifier invalidation unmaps only the shadow stage-2 mappings of the invalidated range
-  (#1274): the v7.4-rc1 series ported onto 7.3.6, plus one record per shadow block
+  (#1274): the v7.4-rc1 series ported onto 7.3.8, plus one record per shadow block
 - `mmfr4-override.vm.patch`: ID register override for recursive nesting (guest only)
 
 **VM Graceful Shutdown (PSCI)**:
@@ -2092,7 +2092,7 @@ userfaultfd, of file-backed memory, and of a memory file it overwrites in place.
 zero-page pages across one snapshot.
 
 **Targeted shadow stage-2 unmap (#1274).** `kernel/patches-arm64/nv2-targeted-shadow-s2-unmap.patch`
-carries upstream e6084aecaeef and its series (v7.4-rc1) on the 7.3.6 host and nested
+carries upstream e6084aecaeef and its series (v7.4-rc1) on the 7.3.6 host and 7.3.8 nested
 kernels: KVM records
 each shadow mapping's canonical and nested IPA ranges, and an MMU-notifier invalidation unmaps
 only the shadow mappings that overlap the invalidated canonical range. With the host compacting
@@ -2216,8 +2216,10 @@ How it works:
 - Path printed at end: `📋 Debug log: /tmp/fcvm-test-logs/{name}-{timestamp}.log`
 - CI uploads `/tmp/fcvm-test-logs/` as artifacts (7 day retention)
 - Tests add `--setup` flag automatically, so missing initrd auto-creates
-- Firecracker's own log (`firecracker.log` in the VM's data directory, its last 16 MiB copied
-  to `/tmp/fcvm-firecracker-<vm_id>.log` at teardown) is written at `Info`.
+- Firecracker's own log (`firecracker.log` in the VM's data directory) is written at `Info`.
+  Teardown copies its last 16 MiB to `/tmp/fcvm-firecracker-<vm_id>.log` only when
+  `FCVM_KEEP_FIRECRACKER_LOG` is set (the test helpers set it); otherwise every exit would add
+  a file to one flat directory, 150,196 files (1.3 GB) on a start-rate host.
   `FCVM_FIRECRACKER_LOG_LEVEL=Debug` raises it, and then the vsock muxer logs one line per
   packet: 311 MiB for a 75 s FUSE workload in a small VM, and 9.99 GiB in the first 84 minutes
   of a 128 GiB guest whose volumes are FUSE over vsock.

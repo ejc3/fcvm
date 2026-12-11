@@ -7,7 +7,7 @@ fcvm supports running VMs inside VMs using ARM64 FEAT_NV2. Host → L1 → L2 ne
 | Requirement | Details |
 |-------------|---------|
 | **Hardware** | ARM64 with FEAT_NV2 (Graviton3+: c7g.metal, c7gn.metal, r7g.metal) |
-| **Host kernel** | Not older than the nested guest kernel (7.3.6), with `kvm-arm.mode=nested` boot parameter. An arm64 guest newer than its host wedges L2 (#659) |
+| **Host kernel** | The nested guest kernel's Linux series (7.3; fcvm's host kernel is 7.3.6), with `kvm-arm.mode=nested` boot parameter. An arm64 guest of a newer series than its host wedges L2 (#659) |
 | **Nested kernel** | Pre-built from releases or `fcvm setup --kernel-profile nested --build-kernels` |
 | **Hypervisor** | Firecracker fork with NV2 support, configured via kernel profile (Cloud Hypervisor does not support nested ARM64) |
 
@@ -67,10 +67,10 @@ sudo update-grub && sudo reboot
 
 ## Getting the Nested Kernel
 
-If you already have a host with nested KVM enabled, first check that its kernel is not older than the nested guest kernel (7.3.6). If it is older, install fcvm's host kernel and reboot before installing the nested kernel:
+If you already have a host with nested KVM enabled, first check that its kernel runs the nested guest kernel's series (7.3). If it is older, install fcvm's host kernel and reboot before installing the nested kernel:
 
 ```bash
-uname -r   # must be 7.3.6 or later
+uname -r   # must be 7.3.6 or a later 7.3 release
 sudo ./fcvm setup --kernel-profile nested --install-host-kernel   # only if older; then reboot
 
 # Download pre-built kernel (~20MB)
@@ -80,7 +80,7 @@ sudo ./fcvm setup --kernel-profile nested --install-host-kernel   # only if olde
 ./fcvm setup --kernel-profile nested --build-kernels
 ```
 
-The nested kernel (7.3.6) includes CONFIG_KVM=y, EL2 support, the MMFR4 patch that lets `arm64.nv2` tell the guest it has NV2 (ID_AA64MMFR4_EL1.NV_frac = 1, NV2_ONLY; 2 would claim FEAT_NV2p1), FUSE, and TUN/VETH/netfilter for nested networking.
+The nested kernel (7.3.8) includes CONFIG_KVM=y, EL2 support, the MMFR4 patch that lets `arm64.nv2` tell the guest it has NV2 (ID_AA64MMFR4_EL1.NV_frac = 1, NV2_ONLY; 2 would claim FEAT_NV2p1), FUSE, and TUN/VETH/netfilter for nested networking.
 
 ## Running Nested VMs
 

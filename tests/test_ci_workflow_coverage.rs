@@ -843,6 +843,28 @@ fn runner_kernel_check_finding(job: &Value, workflow_shell: Option<&Value>) -> O
 /// soft lockup about once in several lanes (#2125). Every job on a runner of ours therefore runs
 /// scripts/check-runner-kernel.py first, or is listed above with the reason it does not.
 #[test]
+fn hosted_jobs_pin_an_image_instead_of_ubuntu_latest() {
+    // ubuntu-latest moved to 26.04 mid-PR, and a 26.04 image on some hosts came up with an
+    // empty ubuntu.sources (actions/runner-images#15501), so a job's result depended on
+    // which image it landed on.
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".github/workflows");
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("yml") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        for (n, line) in text.lines().enumerate() {
+            if line.trim_start().starts_with("runs-on:") && line.contains("ubuntu-latest") {
+                found.push(format!("{}:{}", path.display(), n + 1));
+            }
+        }
+    }
+    assert!(found.is_empty(), "jobs on ubuntu-latest: {found:?}");
+}
+
+#[test]
 fn every_self_hosted_job_checks_the_runner_kernel() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".github/workflows");
     let mut checked = BTreeSet::new();
@@ -2031,7 +2053,7 @@ fn ci_runs_infrastructure_classifier_fixtures_on_ubuntu() {
 
     assert_eq!(
         lint.get("runs-on").and_then(Value::as_str),
-        Some("ubuntu-latest"),
+        Some("ubuntu-24.04"),
         "the classifier fixtures must run on a GitHub-hosted Ubuntu runner"
     );
 
@@ -2939,7 +2961,7 @@ fn a_renderer_change_runs_the_fleet_renderer_job_and_not_the_matrix() {
     );
     assert_eq!(
         job.get("runs-on").and_then(Value::as_str),
-        Some("ubuntu-latest"),
+        Some("ubuntu-24.04"),
         "`fleet-renderer` needs no KVM and must not take a self-hosted runner"
     );
     let script = format!("{:?}", job.get("steps"));
