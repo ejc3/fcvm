@@ -1,4 +1,4 @@
-import { expect, type Page } from "@playwright/test";
+import { expect, type Locator, type Page } from "@playwright/test";
 import { frameCtx, expectedRgb, type PatternScene } from "../mock/pattern.ts";
 import { SEAM_STOP, seamPoints, smoothAt } from "../mock/seam-pairs.ts";
 import { cameraAt } from "../core/scene.ts";
@@ -356,4 +356,19 @@ export async function expectLanding(page: Page, o: { stage?: string | null; phon
   // a point outside the panel, on the page
   await page.mouse.click(pb.y + pb.height / 2 > vp.height / 2 ? 2 : vp.width - 2, pb.y + pb.height / 2 > vp.height / 2 ? 2 : vp.height - 2);
   await expect(panel).toHaveCount(0);
+}
+
+export type Box = { x: number; y: number; width: number; height: number };
+
+/**
+ * The element's box once it is visible. `Locator.boundingBox()` returns null for an element that
+ * is not laid out yet, so a bare `boundingBox()!` turns a page that has not drawn it into a
+ * TypeError. This waits for the element itself, then reads the rectangle in one task of the page.
+ */
+export async function visibleBox(locator: Locator): Promise<Box> {
+  await expect(locator).toBeVisible();
+  return locator.evaluate((e) => {
+    const r = e.getBoundingClientRect();
+    return { x: r.x, y: r.y, width: r.width, height: r.height };
+  });
 }

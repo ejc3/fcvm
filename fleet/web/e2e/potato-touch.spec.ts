@@ -2,7 +2,7 @@
 // a long press shows a tile's readout wholly inside the stage, a plain tap does not.
 
 import { expect, test, type Page } from "@playwright/test";
-import { admin, mockState } from "./helpers.ts";
+import { admin, mockState, visibleBox } from "./helpers.ts";
 
 async function open(page: Page): Promise<void> {
   await admin("/mock/potato", { cpus: 0, players: 8, size: 8, next_in_ms: 500 });
@@ -19,7 +19,7 @@ const touch = (page: Page, index: number, type: "pointerdown" | "pointerup") =>
 
 test("a long press on a tile on each side of the ring shows its readout inside the stage; a tap shows none", async ({ page }) => {
   await open(page);
-  const stage = (await page.getByTestId("potato-stage").boundingBox())!;
+  const stage = await visibleBox(page.getByTestId("potato-stage"));
   const readout = page.getByTestId("potato-readout");
   await page.getByTestId("potato-tile").nth(0).tap();
   await page.waitForTimeout(500);
@@ -28,8 +28,8 @@ test("a long press on a tile on each side of the ring shows its readout inside t
   for (const i of [0, 2, 4, 6, 1, 7]) {
     await touch(page, i, "pointerdown");
     await expect(readout).toBeVisible({ timeout: 3000 });
-    const r = (await readout.boundingBox())!;
-    const t = (await page.getByTestId("potato-tile").nth(i).boundingBox())!;
+    const r = await visibleBox(readout);
+    const t = await visibleBox(page.getByTestId("potato-tile").nth(i));
     expect(r.x, `tile ${i} left`).toBeGreaterThanOrEqual(stage.x - 1);
     expect(r.y, `tile ${i} top`).toBeGreaterThanOrEqual(stage.y - 1);
     expect(r.x + r.width, `tile ${i} right`).toBeLessThanOrEqual(stage.x + stage.width + 1);
