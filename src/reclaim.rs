@@ -125,7 +125,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
@@ -369,19 +369,28 @@ pub fn owner_dir_under(data_dir: &Path, area: &str) -> Result<PathBuf> {
             .with_context(|| format!("creating data directory {}", data_dir.display()))?;
     }
     let shared = data_dir.join(area);
-    let made = if present(&shared) {
-        Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
-    } else {
-        std::fs::DirBuilder::new().mode(0o1777).create(&shared)
-    };
-    match made {
+    if !present(&shared) {
+        // Made and given its mode through a descriptor of the data directory, so a
+        // directory another user moves in place of `data_dir` or `area` after the mkdir is
+        // never the one changed.
+        let data_fd = nix::fcntl::open(
+            data_dir,
+            nix::fcntl::OFlag::O_RDONLY
+                | nix::fcntl::OFlag::O_DIRECTORY
+                | nix::fcntl::OFlag::O_CLOEXEC,
+            nix::sys::stat::Mode::empty(),
+        )
+        .with_context(|| format!("opening {}", data_dir.display()))?;
         // Like /tmp: every user makes a directory of its own here, and the sticky bit
-        // keeps users from removing each other's. The umask cleared some of the bits.
-        Ok(()) => std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o1777))
-            .with_context(|| format!("setting the mode of {}", shared.display()))?,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => {
-            return Err(error).with_context(|| format!("creating {}", shared.display()));
+        // keeps users from removing each other's.
+        match crate::paths::mkdir_exact_at(&data_fd, std::ffi::OsStr::new(area), 0o1777, || {
+            crate::paths::between_mkdir_and_chmod_at(&shared)
+        }) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("creating {}", shared.display()));
+            }
         }
     }
     let euid = nix::unistd::geteuid().as_raw();
@@ -2221,6 +2230,7 @@ async fn reclaim_dir(dir: &OwnerDir, done: &mut Reclaimed) -> usize {
 mod tests {
     use super::*;
     use crate::sweep::{Sweep, LOCK as SWEEP_LOCK, STAMP as SWEEP_STAMP};
+    use std::os::unix::fs::PermissionsExt;
 
     /// The owner records as a caller of the sweep (`crate::sweep::testing`): a data
     /// directory with the store's owner directory and a runtime directory with this boot's,
@@ -4636,6 +4646,41 @@ mod tests {
         assert!(
             victim.exists(),
             "a record read through a symlink removed its path"
+        );
+    }
+}
+
+#[cfg(test)]
+mod owner_dir_chmod_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// The shared directory's mode is set through a descriptor: a symlink put where it was
+    /// made, between the mkdir and the mode change, must not have its target chmodded
+    /// (#2471).
+    #[test]
+    fn owner_dir_under_does_not_chmod_through_a_symlink_swapped_in_after_the_mkdir() {
+        let root = tempfile::tempdir().unwrap();
+        let victim = root.path().join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let data = root.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let (watch, target) = (data.clone(), victim.clone());
+        crate::paths::tests_seam::HOOKS
+            .lock()
+            .unwrap()
+            .push(Box::new(move |made| {
+                if made.starts_with(&watch) {
+                    std::fs::remove_dir(made).unwrap();
+                    std::os::unix::fs::symlink(&target, made).unwrap();
+                }
+            }));
+        let result = owner_dir_under(&data, "owners-test");
+        assert!(result.is_err(), "the swapped entry must be refused");
+        assert_eq!(
+            std::fs::metadata(&victim).unwrap().permissions().mode() & 0o7777,
+            0o700
         );
     }
 }
