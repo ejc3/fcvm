@@ -2776,7 +2776,7 @@ def reap_disk(
         if not safe:
             out.setdefault("disk_errors", []).append(
                 f"{runtime_dir}: refusing to remove: not the exact runtime directory "
-                f"<runtime>/vm/<16 hex digits> of the clone whose state is {state_path}"
+                f"<runtime>/vm/<bucket>/<12 hex digits> of the clone whose state is {state_path}"
             )
             if state_lock is not None:
                 fcntl.flock(state_lock, fcntl.LOCK_UN)
