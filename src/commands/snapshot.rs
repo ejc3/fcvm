@@ -8033,7 +8033,11 @@ mod tests {
         let flat = |source: &str| source.split_whitespace().collect::<String>();
         let cache = flat(include_str!("podman/snapshot.rs"));
         let podman = flat(include_str!("podman/mod.rs"));
-        for probe in ["record_write_set_by_probe", "--write-set-probe", "write_set_probe:true"] {
+        for probe in [
+            "record_write_set_by_probe",
+            "--write-set-probe",
+            "write_set_probe:true",
+        ] {
             assert!(
                 !cache.contains(probe) && !podman.contains(probe),
                 "the podman snapshot cache runs the write-set probe ({probe})"
