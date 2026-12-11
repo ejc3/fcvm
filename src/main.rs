@@ -116,7 +116,6 @@ async fn run(cli: cli::Cli) -> Result<()> {
     match &cli.cmd {
         Commands::Setup(_) => {
             // Setup handles its own path initialization after loading config
-            // Don't pre-initialize here since setup may create storage first
         }
         Commands::Completions(_)
         | Commands::Fleet(_)

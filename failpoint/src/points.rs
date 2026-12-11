@@ -14,6 +14,7 @@ pub const HOST_POINTS: &[&str] = &[
     "fleet.agent.slot_running",
     "health.pre_persist_healthy",
     "lifecycle.before_ready_claim",
+    "paths.dir_holding.pre_rename",
     "pool.post_claim",
     "pool.pre_reset",
     "restore.acked_pre_verify",

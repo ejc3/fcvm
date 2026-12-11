@@ -236,7 +236,7 @@ async fn ensure_url_kernel(profile: &KernelProfile, allow_create: bool) -> Resul
     info!(url = %url, path_in_archive = %archive_path, "downloading kernel");
 
     let cache_dir = paths::cache_dir();
-    tokio::fs::create_dir_all(&cache_dir).await?;
+    crate::paths::ensure_dir_async(&cache_dir).await?;
     super::give_store_entry_to_invoker(&cache_dir);
 
     let tarball_path = cache_dir.join(format!("kernel-{}.tar.zst", url_hash));
@@ -273,7 +273,7 @@ async fn ensure_url_kernel(profile: &KernelProfile, allow_create: bool) -> Resul
     println!("  → Extracting kernel...");
     let extract_dir = super::StoreTemp::new(&cache_dir.join(format!("kernel-{}", url_hash)))?;
     let extract_temp = extract_dir.path();
-    tokio::fs::create_dir_all(extract_temp).await?;
+    crate::paths::ensure_dir_async(extract_temp).await?;
     // A killed root run leaves this directory behind; hand it to the invoker so
     // a rootless operator can remove it.
     super::give_store_entry_to_invoker(extract_temp);
@@ -2259,7 +2259,7 @@ pub async fn install_host_kernel(profile: &KernelProfile, boot_args: Option<&str
 
     // Reclaim the trees of installs killed part way, on every path, the installed one too.
     let build_base = host_kernel_build_dir();
-    std::fs::create_dir_all(&build_base)
+    crate::paths::ensure_dir(&build_base)
         .with_context(|| format!("creating {}", build_base.display()))?;
     reclaim_abandoned_build_trees(&build_base);
     // A publish killed part way runs after its package was installed, so the next install
@@ -2876,7 +2876,7 @@ fn write_json_atomic<T: serde::Serialize>(final_path: &Path, value: &T) -> Resul
     let dir = final_path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("no parent directory for {}", final_path.display()))?;
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    crate::paths::ensure_dir(dir).with_context(|| format!("creating {}", dir.display()))?;
     let tmp = dir.join(format!(
         ".{}.{}.tmp",
         final_path
@@ -5961,6 +5961,108 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
         assert!(!other.exists());
         assert_eq!(std::fs::read_dir(&store).unwrap().count(), 1);
         assert_eq!(crate::reclaim::record_files(&owners).len(), 0);
+    }
+
+    /// One publisher stopped while it makes the data directory, and a second publisher that
+    /// runs its whole publish meanwhile: the second never sees a data directory that is made
+    /// but empty, which it would refuse as a mount point with nothing mounted. Both store the
+    /// package. The stop is the `paths.dir_holding.pre_rename` failpoint, parked, so the
+    /// interleaving is the same every run.
+    #[test]
+    fn publishing_a_host_kernel_package_never_sees_a_data_directory_another_publish_is_making() {
+        let t = test_store();
+        let deb = t.root.join("built.deb");
+        std::fs::write(&deb, b"deb").unwrap();
+        let park = t.root.join("park");
+        std::fs::create_dir(&park).unwrap();
+        failpoint::arm_from_str(&format!(
+            "paths.dir_holding.pre_rename:park:{}",
+            park.display()
+        ));
+
+        let publish = |deb: PathBuf, stored: PathBuf, data: PathBuf, digests: PathBuf| {
+            let (done, result) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                let published = runtime
+                    .block_on(publish_host_kernel_package(&deb, &stored, &data, &digests))
+                    .map_err(|e| format!("{e:#}"));
+                let _ = done.send(published);
+            });
+            result
+        };
+        // The park directory this process announces its stops in, and a stop's files in it.
+        let actor = || {
+            std::fs::read_dir(&park)
+                .unwrap()
+                .next()
+                .map(|entry| entry.unwrap().path())
+        };
+        let stop = |seq: u32, kind: &str| actor().map(|dir| dir.join(format!("{seq:06}.{kind}")));
+        let guard = std::time::Instant::now() + std::time::Duration::from_secs(120);
+
+        let first = publish(
+            deb.clone(),
+            t.stored.clone(),
+            t.data.clone(),
+            t.digests.clone(),
+        );
+        while !stop(0, "reached").is_some_and(|path| path.exists()) {
+            assert!(
+                first.try_recv().is_err(),
+                "the first publish ended without stopping while it made the data directory"
+            );
+            assert!(
+                std::time::Instant::now() < guard,
+                "the first publish never stopped while it made the data directory"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // The second publish runs to its end. If it makes the data directory itself, it stops
+        // at the same point and is let through at once.
+        let second = publish(
+            deb.clone(),
+            t.stored.clone(),
+            t.data.clone(),
+            t.digests.clone(),
+        );
+        let second = loop {
+            match second.recv_timeout(std::time::Duration::from_millis(5)) {
+                Ok(published) => break published,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(e) => panic!("the second publish's thread ended without a result: {e}"),
+            }
+            if let Some(reached) = stop(1, "reached").filter(|path| path.exists()) {
+                let go = reached.with_extension("go");
+                if !go.exists() {
+                    std::fs::write(go, b"").unwrap();
+                }
+            }
+            assert!(
+                std::time::Instant::now() < guard,
+                "the second publish did not finish"
+            );
+        };
+        std::fs::write(stop(0, "go").unwrap(), b"").unwrap();
+        let first = first
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .expect("the first publish did not finish once let go");
+
+        assert_eq!(second, Ok(()), "the second publish failed");
+        assert_eq!(first, Ok(()), "the first publish failed");
+        assert_eq!(std::fs::read(&t.stored).unwrap(), b"deb");
+        let owners = crate::reclaim::owner_dir_in(&t.data).unwrap();
+        assert_eq!(crate::reclaim::record_files(&owners).len(), 0);
+        // Nothing staged is left beside the data directory.
+        let mut beside: Vec<_> = std::fs::read_dir(&t.root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        beside.sort();
+        assert_eq!(beside, ["assets", "built.deb", "data", "digests", "park"]);
     }
 
     /// #2400, 5: the store is in the configured assets directory, which can be a mount point

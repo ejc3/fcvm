@@ -338,7 +338,7 @@ impl RunLock {
         );
         let path = lock_path(run_dir)?;
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            crate::paths::ensure_dir(parent)?;
         }
         // A holder that refused its start removes the empty file it made ([`Self::usable`]),
         // so a file locked here may already be unlinked: it is then another file than the
