@@ -416,6 +416,10 @@ pub async fn create_podman_snapshot(
     let parent_dir = parent_snapshot_key
         .as_deref()
         .map(|key| paths::snapshot_dir().join(key));
+    // Read before the new generation is published, which replaces a parent of the same key.
+    let parent_write_set = parent_dir
+        .as_deref()
+        .and_then(|parent| crate::commands::snapshot::read_parent_write_set(parent, snapshot_key));
     let published_memory = match client {
         Some(client) => Some(
             crate::commands::common::create_snapshot_core(
@@ -454,11 +458,10 @@ pub async fn create_podman_snapshot(
         }
     };
 
-    // Before the locks go back, so the parent read is the pinned one and the new
-    // generation's first restore finds the set.
-    if let (Some(_), Some(parent)) = (&published_memory, parent_dir.as_deref()) {
+    // Before the locks go back, so the new generation's first restore finds the set.
+    if published_memory.is_some() {
         crate::commands::snapshot::give_parent_write_set(
-            parent,
+            parent_write_set.as_ref(),
             &snapshot_dir,
             &snapshot_dir.join("memory.bin"),
             snapshot_key,
