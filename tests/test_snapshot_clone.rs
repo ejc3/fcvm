@@ -9901,6 +9901,79 @@ async fn a_snapshot_starts_with_its_parents_write_set_until_its_first_clone_reco
     outcome
 }
 
+/// A snapshot of a File clone into the tag it was restored from (a potato player's sleep)
+/// replaces the generation it inherits from. The new generation still starts with that
+/// generation's set as a provisional one, and the create runs no write-set probe (#2482).
+#[tokio::test]
+async fn a_snapshot_into_the_tag_its_clone_was_restored_from_keeps_the_tags_write_set() -> Result<()>
+{
+    let (baseline_name, clone_name, tag, _) = common::unique_names("wssametag");
+    let (_baseline, baseline_pid) = common::spawn_fcvm_with_logs(
+        &[
+            "podman",
+            "run",
+            "--name",
+            &baseline_name,
+            "--network",
+            "rootless",
+            common::TEST_IMAGE,
+        ],
+        &baseline_name,
+    )
+    .await?;
+    common::poll_health_by_pid(baseline_pid, 120).await?;
+    common::create_snapshot_by_pid(baseline_pid, &tag).await?;
+    common::kill_process(baseline_pid).await;
+
+    let mut clones = Vec::new();
+    let outcome = async {
+        let (parent_set, _) = write_set_paths(&tag)?;
+        let (child, pid) = common::spawn_fcvm_with_logs(
+            &["snapshot", "run", "--snapshot", &tag, "--name", &clone_name],
+            &clone_name,
+        )
+        .await?;
+        clones.push((child, pid));
+        common::poll_health_by_pid(pid, 120).await?;
+        // The tag's own set, recorded by this clone.
+        await_file(&parent_set, "the tag's first clone").await?;
+        let parent_text = std::fs::read_to_string(&parent_set)?;
+
+        let (status, said) = snapshot_create_said(pid, &tag, &[]).await?;
+        anyhow::ensure!(status.success(), "snapshot create failed: {said}");
+        anyhow::ensure!(
+            !said.contains("recorded a provisional write set"),
+            "the create ran a write-set probe although the generation it replaced had a set: \
+             {said}"
+        );
+        anyhow::ensure!(
+            said.contains("gave the snapshot its parent's write set"),
+            "the create did not report the inherited set: {said}"
+        );
+        let (sidecar, provisional) = write_set_paths(&tag)?;
+        anyhow::ensure!(
+            sidecar != parent_set,
+            "the create did not replace the tag's generation"
+        );
+        anyhow::ensure!(
+            !sidecar.exists(),
+            "the new generation has a set of its own already"
+        );
+        anyhow::ensure!(
+            std::fs::read_to_string(&provisional).ok().as_deref() == Some(parent_text.as_str()),
+            "the new generation did not start with the replaced generation's set"
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    for (mut child, pid) in clones {
+        common::kill_process(pid).await;
+        let _ = child.wait().await;
+    }
+    let _ = common::delete_snapshot(&tag).await;
+    outcome
+}
+
 /// `snapshot create` of a cold-booted source, which has no parent set to inherit, returns with
 /// a provisional write set recorded by a probe clone of its own, with no flag asked. The probe
 /// stops itself once it has recorded, well inside its hang guard, and leaves no VM behind. Its

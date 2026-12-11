@@ -1579,23 +1579,24 @@ fn inherit_working_set(
     Ok((inherited.len(), inherited.bytes()))
 }
 
-/// Gives the new generation in `snapshot_dir`, whose memory image is `memory`, the write set
-/// of its parent generation in `parent_dir` (`storage::write_set`) as a provisional set: the
-/// parent's own set, else its provisional one. Called by a create while it still holds the new
-/// generation's lock exclusively and the parent's shared, so the set read is the pinned
-/// parent's and the new generation's first restore finds it. Not a flag: a set is a hint whose
-/// cost is bounded, and the new generation's first clone records its own in its place. Any
-/// failure leaves the new generation without a set, as before. Returns whether it gave one.
-pub(crate) fn give_parent_write_set(
+/// A parent generation's write set (`storage::write_set`): its own set, else its provisional
+/// one, with the length of its memory image.
+pub(crate) struct ParentWriteSet {
+    text: String,
+    image_len: u64,
+}
+
+/// Reads the write set of the parent generation in `parent_dir`, for
+/// [`give_parent_write_set`]. Called by a create while it holds the parent's generation lock
+/// and before the new generation is published: a create into the tag its VM was restored
+/// from replaces its parent, and the parent's set goes with the replaced generation. None
+/// when the parent has no set or it cannot be read; the new generation then starts without
+/// one.
+pub(crate) fn read_parent_write_set(
     parent_dir: &Path,
-    snapshot_dir: &Path,
-    memory: &Path,
     snapshot_name: &str,
-) -> bool {
-    if parent_dir == snapshot_dir {
-        return false;
-    }
-    let given = (|| -> Result<Option<usize>> {
+) -> Option<ParentWriteSet> {
+    let read = (|| -> Result<Option<ParentWriteSet>> {
         let config_path = parent_dir.join("config.json");
         let config: crate::storage::snapshot::SnapshotConfig = serde_json::from_slice(
             &std::fs::read(&config_path)
@@ -1610,30 +1611,59 @@ pub(crate) fn give_parent_write_set(
         let Some(text) = crate::storage::write_set::parent_set(&parent)? else {
             return Ok(None);
         };
+        Ok(Some(ParentWriteSet {
+            text,
+            image_len: crate::storage::write_set::image_len(&parent)?,
+        }))
+    })();
+    match read {
+        Ok(Some(set)) => Some(set),
+        Ok(None) => {
+            debug!(snapshot = %snapshot_name, "the parent snapshot has no write set");
+            None
+        }
+        Err(error) => {
+            warn!(
+                snapshot = %snapshot_name,
+                error = %format!("{error:#}"),
+                "could not read the parent snapshot's write set; the new snapshot starts without one"
+            );
+            None
+        }
+    }
+}
+
+/// Gives the new generation in `snapshot_dir`, whose memory image is `memory`, its parent
+/// generation's write set (`parent`, read by [`read_parent_write_set`]) as a provisional set.
+/// Called by a create while it still holds the new generation's lock exclusively, so the new
+/// generation's first restore finds it. Not a flag: a set is a hint whose cost is bounded,
+/// and the new generation's first clone records its own in its place. Any failure leaves the
+/// new generation without a set, as before. Returns whether it gave one.
+pub(crate) fn give_parent_write_set(
+    parent: Option<&ParentWriteSet>,
+    snapshot_dir: &Path,
+    memory: &Path,
+    snapshot_name: &str,
+) -> bool {
+    let Some(parent) = parent else {
+        return false;
+    };
+    let given = (|| -> Result<usize> {
         let child = crate::storage::write_set::Target::at_restore(
             snapshot_dir,
             memory,
             &snapshot_dir.join("config.json"),
         )?;
-        crate::storage::write_set::inherit(
-            &text,
-            crate::storage::write_set::image_len(&parent)?,
-            &child,
-        )
-        .map(Some)
+        crate::storage::write_set::inherit(&parent.text, parent.image_len, &child)
     })();
     match given {
-        Ok(Some(ranges)) => {
+        Ok(ranges) => {
             info!(
                 snapshot = %snapshot_name,
                 ranges,
                 "gave the snapshot its parent's write set until its first clone records its own"
             );
             true
-        }
-        Ok(None) => {
-            debug!(snapshot = %snapshot_name, "the parent snapshot has no write set");
-            false
         }
         Err(error) => {
             warn!(
@@ -1963,6 +1993,13 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
         );
     };
 
+    // The parent generation's write set, read now, while this create pins that generation:
+    // a create into the tag its VM was restored from replaces its parent when it publishes.
+    let parent_write_set = parent_dir
+        .as_deref()
+        .filter(|_| !args.disk_only)
+        .and_then(|parent| read_parent_write_set(parent, &snapshot_name));
+
     // A warm GPU snapshot that was published although the source did not get its GPUs
     // back. Returned only after the snapshot is recorded as the VM's diff parent: the VMM
     // reset its dirty pages against this snapshot, so a later diff on the older parent
@@ -2263,14 +2300,12 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
     }
 
     let inherited = published_memory.is_some()
-        && parent_dir.as_deref().is_some_and(|parent| {
-            give_parent_write_set(
-                parent,
-                &snapshot_dir,
-                &snapshot_config.memory_path,
-                &snapshot_name,
-            )
-        });
+        && give_parent_write_set(
+            parent_write_set.as_ref(),
+            &snapshot_dir,
+            &snapshot_config.memory_path,
+            &snapshot_name,
+        );
 
     // Give the generation lock back before the memory file is measured, so no clone, create
     // or balloon change waits on the walk.
@@ -8110,6 +8145,117 @@ mod tests {
         assert!(!create_records_write_set(
             true, false, false, false, false, true
         ));
+    }
+
+    /// One generation of the snapshot `tag` in `dir`: a 16-page memory image and a config
+    /// naming it, with a generation id of its own.
+    fn write_set_generation(dir: &Path, tag: &str, fill: u8) {
+        std::fs::create_dir_all(dir).unwrap();
+        let memory = dir.join("memory.bin");
+        std::fs::write(&memory, vec![fill; 16 * 4096]).unwrap();
+        let config: crate::storage::snapshot::SnapshotConfig =
+            serde_json::from_value(serde_json::json!({
+                "name": tag,
+                "vm_id": "vm",
+                "generation_id": uuid::Uuid::new_v4(),
+                "network_boundary_version": crate::storage::snapshot::SNAPSHOT_NETWORK_BOUNDARY_VERSION,
+                "container_start_version": crate::storage::snapshot::SNAPSHOT_CONTAINER_START_VERSION,
+                "source_vsock_socket_path": "/source/vsock.sock",
+                "memory_path": memory,
+                "vmstate_path": dir.join("vmstate.bin"),
+                "disk_path": dir.join("disk.raw"),
+                "created_at": "2026-12-11T00:00:00Z",
+                "snapshot_type": "User",
+                "kind": "Full",
+                "metadata": {
+                    "image": "alpine",
+                    "vcpu": 1,
+                    "memory_mib": 256,
+                    "network_config": {"tap_device": "tap", "guest_mac": "00:00:00:00:00:00"}
+                }
+            }))
+            .unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::to_vec_pretty(&config).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// A create into the tag its VM was restored from (a potato player's sleep) replaces the
+    /// generation it reads its parent's write set from. The create reads that set before it
+    /// publishes and gives it to the new generation after, so the new generation starts with
+    /// it and the create runs no write-set probe (#2482). A parent with no set still leaves the
+    /// create to probe.
+    #[test]
+    fn a_create_into_the_tag_it_was_restored_from_gives_the_parents_write_set() {
+        use crate::storage::write_set::Target;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let tag = tmp.path().join("potato-0");
+        let target = |dir: &Path| {
+            Target::at_restore(dir, &dir.join("memory.bin"), &dir.join("config.json")).unwrap()
+        };
+
+        for parent_has_a_set in [true, false] {
+            let _ = std::fs::remove_dir_all(&tag);
+            write_set_generation(&tag, "potato-0", 1);
+            let text = format!("0 {}\n{} {}\n", 2 * 4096, 9 * 4096, 4096);
+            if parent_has_a_set {
+                std::fs::write(target(&tag).sidecar(), &text).unwrap();
+            }
+
+            // The create: the parent's set is read while the parent generation is the one at
+            // the tag, then the new generation replaces it as `atomic_replace_dir` does.
+            let parent = read_parent_write_set(&tag, "potato-0");
+            let creating = crate::commands::common::snapshot_sibling(&tag, "creating");
+            write_set_generation(&creating, "potato-0", 2);
+            let old = crate::commands::common::snapshot_sibling(&tag, "old");
+            std::fs::rename(&tag, &old).unwrap();
+            std::fs::rename(&creating, &tag).unwrap();
+            std::fs::remove_dir_all(&old).unwrap();
+            let inherited =
+                give_parent_write_set(parent.as_ref(), &tag, &tag.join("memory.bin"), "potato-0");
+
+            let child = target(&tag);
+            assert_eq!(inherited, parent_has_a_set);
+            assert_eq!(
+                create_records_write_set(true, inherited, false, false, false, false),
+                !parent_has_a_set,
+                "parent_has_a_set={parent_has_a_set}"
+            );
+            assert_eq!(child.recorded(), None);
+            assert_eq!(
+                std::fs::read_to_string(child.provisional()).ok(),
+                parent_has_a_set.then(|| text.clone()),
+                "parent_has_a_set={parent_has_a_set}"
+            );
+        }
+
+        // Both creates read the parent's set before the core that publishes the new generation
+        // and give it after; a read after the publish reads the generation it replaced.
+        let create = include_str!("snapshot.rs");
+        let create = &create[create.find("async fn cmd_snapshot_create(").unwrap()..];
+        let cache = include_str!("podman/snapshot.rs");
+        for (name, body, core) in [
+            (
+                "snapshot create",
+                create,
+                "super::common::create_snapshot_core(",
+            ),
+            (
+                "the podman cache",
+                cache,
+                "crate::commands::common::create_snapshot_core(",
+            ),
+        ] {
+            let read = body.find("read_parent_write_set(").unwrap_or(usize::MAX);
+            let core = body.find(core).unwrap();
+            let give = body.find("give_parent_write_set(").unwrap();
+            assert!(
+                read < core && core < give,
+                "{name} reads the parent's write set after the new generation is published"
+            );
+        }
     }
 
     /// A TTY snapshot's restore never makes the output handshake, and a clone whose output

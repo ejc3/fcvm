@@ -43,20 +43,21 @@
 //! Nothing is published when no mapping matched or the set is empty.
 //!
 //! A new generation starts with no set, and a burst of clones that all start within
-//! [`RECORD_AFTER`] of the first restore runs without one: at 512 File restores at once on a
-//! 256 MiB guest that burst ran at 367 clones a second against 998 with a set, with
-//! resume-to-agent p99 3.6 s against 0.2 s. A snapshot create therefore gives the new generation
-//! its parent generation's set as a provisional one ([`inherit`]), when the VM it snapshots was
-//! restored from a snapshot whose image is the same size. A restore uses the generation's own
-//! set when there is one, and the provisional one otherwise. The provisional set does not stop
-//! the recording: the clone that claims it is restored without any set, so the pages it
-//! reports written are its own, and its set takes the provisional one's place. The provisional
-//! file is left where it is: a restore picks its set before its VMM loads the snapshot (half a
-//! second apart at 512 restores at once), and a restore that picked the provisional set must
-//! still find it at its load, or it runs without a set. Like any set it is a hint: a page the
-//! parent's set lacks costs the copy-on-write fault the clone takes without a set, and a page
-//! the child does not write costs each clone one private page until the generation's own set
-//! takes its place.
+//! [`RECORD_AFTER`] of the first restore runs without one: at 512 File restores at once on a 256
+//! MiB guest that burst ran at 367 clones a second against 998 with a set, with resume-to-agent p99
+//! 3.6 s against 0.2 s. A snapshot create therefore gives the new generation its parent
+//! generation's set as a provisional one ([`inherit`]), when the VM it snapshots was restored from
+//! a snapshot whose image is the same size. That includes a create into the tag the VM was restored
+//! from, which replaces its parent: the create reads the parent's set before it publishes. A
+//! restore uses the generation's own set when there is one, and the provisional one otherwise. The
+//! provisional set does not stop the recording: the clone that claims it is restored without any
+//! set, so the pages it reports written are its own, and its set takes the provisional one's place.
+//! The provisional file is left where it is: a restore picks its set before its VMM loads the
+//! snapshot (half a second apart at 512 restores at once), and a restore that picked the
+//! provisional set must still find it at its load, or it runs without a set. Like any set it is a
+//! hint: a page the parent's set lacks costs the copy-on-write fault the clone takes without a set,
+//! and a page the child does not write costs each clone one private page until the generation's own
+//! set takes its place.
 //!
 //! A snapshot of a VM that has no parent (a cold boot), or whose parent has no set, has nothing
 //! to inherit. `snapshot create` then gives it a provisional set before it returns, with a probe
