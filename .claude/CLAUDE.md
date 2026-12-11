@@ -3807,7 +3807,10 @@ fcvm snapshot run --pid <serve_pid> --name clone1
     `read()` and decides each fault's answer. A fault whose answer is the snapshot's bytes,
     whose source page is in the host page cache (one `mincore`), and whose read held at most
     4 events (`HANDLER_COPY_MAX_READ`) is copied on the handler: handing it over cost more
-    than the copy. A burst of 2000 one-vCPU clones at 512 ran at 61 to 63 clones/s with every
+    than the copy. That needs `mincore` to answer for the memory file, which it does only
+    when the server owns the file, may write it, or is root (`may_ask_residency`); for
+    another user's snapshot it reports every page cached, so there every fault is handed
+    over. A burst of 2000 one-vCPU clones at 512 ran at 61 to 63 clones/s with every
     fault handed over and 153 to 157 with cached faults copied on the handler, and none of
     its reads held more than 4 events. From a larger read a cached fault goes to a worker, so
     a guest with many faulting vCPUs has its copies made in parallel. With every cached fault

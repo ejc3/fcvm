@@ -827,6 +827,10 @@ enum PageSource {
         faults: FaultPoolSlot,
         holes: FileHoles,
         nv2: bool,
+        /// `mincore` answers for this file's page cache: the server owns it, may write it, or
+        /// runs as root (`storage::inherit::may_ask_residency`). For another user's file it
+        /// reports every page resident, so a fault is not copied on the handler on its word.
+        residency: bool,
     },
     /// A memfd holding the whole snapshot image. Handed to each Firecracker over
     /// `SCM_RIGHTS`; faults are resolved in place with `UFFDIO_CONTINUE`. `holes` lists the
@@ -1467,6 +1471,9 @@ impl UffdServer {
                         None
                     }
                 };
+                // Asked once: whether a fault may be copied on the handler because its page
+                // is cached rests on mincore answering for this file.
+                let residency = crate::storage::inherit::may_ask_residency(&mem_file_path);
                 (
                     PageSource::Copy {
                         mmap: Arc::new(mmap),
@@ -1475,6 +1482,7 @@ impl UffdServer {
                         faults: FaultPoolSlot::default(),
                         holes,
                         nv2,
+                        residency,
                     },
                     Some(Arc::clone(&mem_file)),
                     hole_walk,
@@ -5603,14 +5611,22 @@ fn populate_around_fault(
 /// Whether every host page of `[offset, offset + len)` of a copy-mode snapshot is in the host
 /// page cache, so copying it out waits on no read. One `mincore` call: measured at 0.26 to
 /// 0.43 us a page, against 0.9 us for `preadv2(RWF_NOWAIT)` of the page, which also copies it
-/// out. Not cached, a range `mincore` does not answer for, and minor mode all say no.
+/// out. Not cached, a range `mincore` does not answer for, a file it does not answer for
+/// (`residency`), and minor mode all say no.
 fn source_cached(source: &PageSource, offset: usize, len: usize) -> bool {
     match source {
-        PageSource::Copy { mmap, .. } => {
+        PageSource::Copy {
+            mmap,
+            residency: true,
+            ..
+        } => {
             let (cached, run) = source_residency_run(mmap, offset, len);
             cached && run >= len
         }
-        PageSource::Minor { .. } => false,
+        PageSource::Copy {
+            residency: false, ..
+        }
+        | PageSource::Minor { .. } => false,
     }
 }
 
@@ -9271,6 +9287,7 @@ mod tests {
             faults: FaultPoolSlot::default(),
             holes: FileHoles::default(),
             nv2: false,
+            residency: true,
         });
         std::fs::remove_file(&snap_path).ok();
 
@@ -9364,6 +9381,7 @@ mod tests {
             faults: FaultPoolSlot::default(),
             holes: FileHoles::default(),
             nv2: false,
+            residency: true,
         });
         std::fs::remove_file(&snap_path).ok();
 
@@ -9848,6 +9866,7 @@ mod tests {
                     faults: FaultPoolSlot::default(),
                     holes: FileHoles::default(),
                     nv2: false,
+                    residency: true,
                 },
                 mappings: [GuestRegionUffdMapping {
                     base_host_virt_addr: base as u64,
@@ -10966,6 +10985,7 @@ mod tests {
             faults: FaultPoolSlot::default(),
             holes: FileHoles::default(),
             nv2: false,
+            residency: true,
         };
         let ctx = |page_size: usize| VmContext {
             vm_id: "fault-around-page-size",
@@ -11129,6 +11149,7 @@ mod tests {
                     faults: FaultPoolSlot::default(),
                     holes: FileHoles::default(),
                     nv2: false,
+                    residency: true,
                 },
                 mappings: [GuestRegionUffdMapping {
                     base_host_virt_addr: (base + guard_pages * Self::PAGE) as u64,
@@ -11462,6 +11483,7 @@ mod tests {
                     faults: FaultPoolSlot::default(),
                     holes: FileHoles::default(),
                     nv2: false,
+                    residency: true,
                 }),
                 source_uffd,
                 source_base,
@@ -11619,6 +11641,42 @@ mod tests {
             .map(FaultRouting::bucket)
             .collect();
         assert_eq!(buckets, [0, 0, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6]);
+    }
+
+    /// A file `mincore` does not answer for (another user's snapshot, which the server may
+    /// read and not write) reports every page resident, cached or not. Its faults go to the
+    /// fault workers, as on main: the source page here is resident, and with `residency` off
+    /// that verdict must not put the fault on the handler.
+    #[test]
+    fn a_source_mincore_does_not_answer_for_sends_every_fault_to_the_workers() {
+        let mut clone = HeldSourceClone::new(userfaultfd::FeatureFlags::empty());
+        match Arc::get_mut(&mut clone.source).expect("the clone holds the only reference") {
+            PageSource::Copy { residency, .. } => *residency = false,
+            PageSource::Minor { .. } => unreachable!(),
+        }
+        clone.serve_source(6);
+        let PageSource::Copy { mmap, .. } = &*clone.source else {
+            unreachable!()
+        };
+        assert!(
+            source_residency_run(&mmap[..], 6 * HeldSourceClone::PAGE, HeldSourceClone::PAGE).0,
+            "mincore says the source page is cached"
+        );
+        let mut state = clone.state();
+        let reader = FaultingReader::spawn(clone.guest_addr(6));
+        reader.wait_until_asleep();
+        assert_eq!(
+            drain_events(&clone.uffd, &clone.ctx(), &mut state).unwrap(),
+            DrainOutcome::QueueDrained
+        );
+        let (got, _) = clone.finish_reads_until(&mut state, reader);
+        assert_eq!(got, 7);
+        assert_eq!(
+            state.routing.handler_cached.iter().sum::<u64>(),
+            0,
+            "a fault was copied on the handler on mincore's word for a file it does not answer for"
+        );
+        assert_eq!(state.routing.handed.iter().sum::<u64>(), 1);
     }
 
     /// Cached faults from a read of more than [`HANDLER_COPY_MAX_READ`] events go to the fault
@@ -14400,6 +14458,7 @@ mod tests {
             faults: FaultPoolSlot::default(),
             holes: FileHoles::default(),
             nv2: false,
+            residency: true,
         };
         // Region A is four pages that hold file pages 8 to 11. Region B follows it in the
         // address space and holds file pages 40 to 43. Only the arithmetic is under test:
@@ -15061,6 +15120,7 @@ mod tests {
             faults: FaultPoolSlot::default(),
             holes: FileHoles::default(),
             nv2,
+            residency: true,
         };
         let (plain, nv2) = (source(false), source(true));
         let base = usize::try_from(host_page_size()).expect("a host page size");
@@ -15308,6 +15368,7 @@ mod tests {
             faults: FaultPoolSlot::default(),
             holes: FileHoles::default(),
             nv2: false,
+            residency: true,
         };
         let mut state = clone.state();
 
