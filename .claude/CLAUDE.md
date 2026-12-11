@@ -3804,8 +3804,21 @@ fcvm snapshot run --pid <serve_pid> --name clone1
     leaves its queued faults to be skipped unread. Sixteen threads started and joined for
     every clone cost the serve its `mmap_lock` and the host's `tasklist_lock` with hundreds
     of clones restoring at once. The handler reads events up to 64 at a time with one
-    `read()` and decides each fault's answer; a free worker reads the source page, which is
-    where a page that is not in the host page cache waits on the disk, and fills it. A read
+    `read()` and decides each fault's answer. A fault whose answer is the snapshot's bytes,
+    whose source page is in the host page cache (one `mincore`), and whose read held at most
+    4 events (`HANDLER_COPY_MAX_READ`) is copied on the handler: handing it over cost more
+    than the copy. A burst of 2000 one-vCPU clones at 512 ran at 61 to 63 clones/s with every
+    fault handed over and 153 to 157 with cached faults copied on the handler, and none of
+    its reads held more than 4 events. From a larger read a cached fault goes to a worker, so
+    a guest with many faulting vCPUs has its copies made in parallel. With every cached fault
+    copied on the handler, a 32-vCPU guest faulting 6.5 M pages from an evicted memory file
+    queued 3.29 M copies behind it, 97 percent from reads of 9 to 32 events, and took 17.3
+    to 19.1 s against 14.1 to 15.1 s with every fault handed over; with the read-size limit
+    it took 14.3 to 15.8 s against 14.5 to 14.9 s (another session). Each clone's exit
+    logs a `fault routing` line: the faults copied on the handler, the faults handed to a
+    worker, and every fault, each by the size of the read that returned it. Every other
+    fault a free worker answers: it reads the source page, which is where a page that is
+    not in the host page cache waits on the disk, and fills it. A read
     held up by the disk holds up one worker instead of every fault behind it, and the
     copies run on several threads. A worker takes the replay gate from its generation check
     through one fill, after the source read, so a REMOVE read after the answer was decided

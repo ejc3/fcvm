@@ -69,6 +69,15 @@ const MAX_EVENTS_PER_BATCH: usize = 128;
 /// Events one read of the userfaultfd returns at most.
 const READ_BATCH: usize = 64;
 
+/// A fault whose source page is cached is copied on the handler only when the read that
+/// returned it held at most this many events; from a larger read it goes to a fault worker
+/// like any other, so a clone with many faulting vCPUs does not queue them all behind its
+/// one handler. Measured by `fault routing` on one box: in a burst of 2000 one-vCPU clones
+/// every read held at most 4 events (16.1 M of the 17.6 M handler copies came from reads of
+/// one), and on a 32-vCPU guest faulting 6.5 M pages 97 percent of the handler copies came
+/// from reads of 9 to 32 events.
+const HANDLER_COPY_MAX_READ: usize = 4;
+
 /// How long a connecting VMM has to complete the UFFD handshake.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -2499,6 +2508,27 @@ impl<'a> VmContext<'a> {
     }
 }
 
+/// Which path answered a clone's demand faults, logged when the clone ends (`fault routing`).
+/// Faults are counted by the number of events the userfaultfd read that returned them held,
+/// in buckets 1, 2, 3-4, 5-8, 9-16, 17-32 and 33-64 ([`READ_BATCH`]): how many faults a
+/// handler had queued is what decides whether copying one here holds up the others.
+#[derive(Default, Debug)]
+struct FaultRouting {
+    /// Faults whose answer is the snapshot's bytes and whose source page was in the host page
+    /// cache, copied on the handler, by read size.
+    handler_cached: [u64; 7],
+    /// Faults handed to a fault worker, by read size.
+    handed: [u64; 7],
+    /// Every demand fault, by read size.
+    faults: [u64; 7],
+}
+
+impl FaultRouting {
+    fn bucket(read_len: usize) -> usize {
+        (usize::BITS - read_len.max(1).saturating_sub(1).leading_zeros()).min(6) as usize
+    }
+}
+
 /// What fault-around added to one clone, logged when its handler exits.
 #[derive(Default)]
 struct FaultAroundStats {
@@ -3444,6 +3474,8 @@ fn remember_removed(
 
 struct VmState {
     fault_count: u64,
+    /// Which path answered this clone's demand faults, for the exit line.
+    routing: FaultRouting,
     /// What fault-around populated beyond the demanded pages.
     fault_around: FaultAroundStats,
     parked_faults: ParkedFaults,
@@ -3731,6 +3763,7 @@ async fn handle_vm_page_faults(
     let started = std::time::Instant::now();
     let mut state = VmState {
         fault_count: 0,
+        routing: FaultRouting::default(),
         fault_around: FaultAroundStats::default(),
         parked_faults: ParkedFaults::default(),
         removed: RemovedPages::default(),
@@ -5395,6 +5428,17 @@ fn log_clone_finished(ctx: &VmContext<'_>, state: &mut VmState, reason: &str) {
             "the balloon gave pages back; faults on them were answered with zeros"
         );
     }
+    let routing = &state.routing;
+    info!(
+        target: "uffd",
+        vm_id = %ctx.vm_id,
+        handler_cached = routing.handler_cached.iter().sum::<u64>(),
+        handed_to_workers = routing.handed.iter().sum::<u64>(),
+        faults_by_read_size = ?routing.faults,
+        handler_cached_by_read_size = ?routing.handler_cached,
+        handed_by_read_size = ?routing.handed,
+        "fault routing"
+    );
     info!(
         target: "uffd",
         vm_id = %ctx.vm_id,
@@ -5554,6 +5598,20 @@ fn populate_around_fault(
         stats.extra_bytes += populated as u64;
     }
     vm_alive
+}
+
+/// Whether every host page of `[offset, offset + len)` of a copy-mode snapshot is in the host
+/// page cache, so copying it out waits on no read. One `mincore` call: measured at 0.26 to
+/// 0.43 us a page, against 0.9 us for `preadv2(RWF_NOWAIT)` of the page, which also copies it
+/// out. Not cached, a range `mincore` does not answer for, and minor mode all say no.
+fn source_cached(source: &PageSource, offset: usize, len: usize) -> bool {
+    match source {
+        PageSource::Copy { mmap, .. } => {
+            let (cached, run) = source_residency_run(mmap, offset, len);
+            cached && run >= len
+        }
+        PageSource::Minor { .. } => false,
+    }
 }
 
 /// Whether the memory file's bytes from `offset` are in the host page cache, and how many
@@ -5834,6 +5892,8 @@ fn drain_events(uffd: &Uffd, ctx: &VmContext<'_>, state: &mut VmState) -> Result
         // no replay or fault worker is between its check and its copy while a REMOVE is read
         // ([`ReplayGate`]).
         let mut gate: Option<ReadingGuard<'_>> = None;
+        // How many events the read that returned the current batch held.
+        let mut read_len = 0usize;
         // Read available events (non-blocking), bounded by the batch size
         loop {
             if handled >= MAX_EVENTS_PER_BATCH {
@@ -5864,6 +5924,7 @@ fn drain_events(uffd: &Uffd, ctx: &VmContext<'_>, state: &mut VmState) -> Result
                 if batch.is_empty() {
                     break; // No more events ready
                 }
+                read_len = batch.len();
                 for event in &batch {
                     if let Event::Remove { start, end } = event {
                         record_remove(ctx, state, *start as usize, *end as usize);
@@ -5879,6 +5940,8 @@ fn drain_events(uffd: &Uffd, ctx: &VmContext<'_>, state: &mut VmState) -> Result
             match event {
                 Event::Pagefault { addr, kind, rw, .. } => {
                     state.fault_count += 1;
+                    let read_bucket = FaultRouting::bucket(read_len);
+                    state.routing.faults[read_bucket] += 1;
                     let write = matches!(rw, ReadWrite::Write);
 
                     // Find which memory region this address belongs to
@@ -5963,10 +6026,17 @@ fn drain_events(uffd: &Uffd, ctx: &VmContext<'_>, state: &mut VmState) -> Result
 
                     let fill = zero.map(|_| ctx.zero_fill(write, state.zero_page_refused));
 
-                    // A fault answered with the snapshot's bytes or with zeros for a hole
-                    // goes to a fault worker, so a source read held up by the disk holds up
-                    // one worker and the copies run on several threads (#1050). A fault on a
-                    // page the balloon gave back stays here, with the given-back pages.
+                    // A fault whose answer is the snapshot's bytes goes to a fault worker
+                    // when its source page is not in the host page cache, so a source read
+                    // held up by the disk holds up one worker and not every fault behind it
+                    // (#1050). One whose source is cached, from a read of at most
+                    // HANDLER_COPY_MAX_READ events, is copied here: handing it over cost more
+                    // than the copy. With every fault handed over, a burst of 2000 one-vCPU
+                    // clones at 512 ran at 56 to 66 clones/s; with no workers it ran at 151
+                    // to 164. From a larger read it goes to a worker too, so many vCPUs'
+                    // faults are copied in parallel. A fault answered with zeros for a hole
+                    // goes to a worker as before, and one on a page the balloon gave back
+                    // stays here.
                     let answer = match (zero, fill) {
                         (None, _) => Some(WorkerAnswer::Snapshot),
                         (Some(ZeroReason::Hole), Some(fill)) => Some(WorkerAnswer::Hole(fill)),
@@ -5979,6 +6049,14 @@ fn drain_events(uffd: &Uffd, ctx: &VmContext<'_>, state: &mut VmState) -> Result
                     // 7.5 to 8.0 s against 91.8 s, and an allocation during replay took 8.4 to
                     // 8.5 s against 9.8 to 10.0 s. Once replay is over the workers take them.
                     let answer = answer.filter(|_| !state.replaying);
+                    let cached_here = answer == Some(WorkerAnswer::Snapshot)
+                        && state.fault_workers.is_some()
+                        && read_len <= HANDLER_COPY_MAX_READ
+                        && source_cached(source, offset_in_file, page_size);
+                    let answer = answer.filter(|_| !cached_here);
+                    if cached_here {
+                        state.routing.handler_cached[read_bucket] += 1;
+                    }
                     if let (Some(answer), Some(workers)) = (answer, state.fault_workers.as_mut()) {
                         let job = FaultJob {
                             page: fault_page,
@@ -5989,6 +6067,7 @@ fn drain_events(uffd: &Uffd, ctx: &VmContext<'_>, state: &mut VmState) -> Result
                             generation: ctx.gate.generation(),
                         };
                         if workers.submit(job) {
+                            state.routing.handed[read_bucket] += 1;
                             continue;
                         }
                     }
@@ -6663,6 +6742,7 @@ mod tests {
         let origin = std::time::Instant::now();
         let mut state = VmState {
             fault_count: 0,
+            routing: FaultRouting::default(),
             fault_around: FaultAroundStats::default(),
             parked_faults: ParkedFaults::default(),
             removed: RemovedPages::default(),
@@ -6865,6 +6945,7 @@ mod tests {
 
         let mut past_window = VmState {
             fault_count: 0,
+            routing: FaultRouting::default(),
             fault_around: FaultAroundStats::default(),
             parked_faults: ParkedFaults::default(),
             removed: RemovedPages::default(),
@@ -6895,6 +6976,7 @@ mod tests {
         // above cannot pass by never recording anything.
         let mut in_window = VmState {
             fault_count: 0,
+            routing: FaultRouting::default(),
             fault_around: FaultAroundStats::default(),
             parked_faults: ParkedFaults::default(),
             removed: RemovedPages::default(),
@@ -6944,6 +7026,7 @@ mod tests {
         let fault_time = started + Duration::from_secs(1);
         let clone_state = |window: Duration| VmState {
             fault_count: 0,
+            routing: FaultRouting::default(),
             fault_around: FaultAroundStats::default(),
             parked_faults: ParkedFaults::default(),
             removed: RemovedPages::default(),
@@ -7013,6 +7096,7 @@ mod tests {
         let window = Duration::from_secs(1);
         let mut clone = VmState {
             fault_count: 0,
+            routing: FaultRouting::default(),
             fault_around: FaultAroundStats::default(),
             parked_faults: ParkedFaults::default(),
             removed: RemovedPages::default(),
@@ -7082,6 +7166,7 @@ mod tests {
         let window = Duration::from_secs(1);
         let mut clone = VmState {
             fault_count: 0,
+            routing: FaultRouting::default(),
             fault_around: FaultAroundStats::default(),
             parked_faults: ParkedFaults::default(),
             removed: RemovedPages::default(),
@@ -8252,6 +8337,7 @@ mod tests {
         fn state(&self) -> VmState {
             VmState {
                 fault_count: 0,
+                routing: FaultRouting::default(),
                 fault_around: FaultAroundStats::default(),
                 parked_faults: ParkedFaults::default(),
                 removed: RemovedPages::default(),
@@ -9792,6 +9878,7 @@ mod tests {
         fn state() -> VmState {
             VmState {
                 fault_count: 0,
+                routing: FaultRouting::default(),
                 fault_around: FaultAroundStats::default(),
                 parked_faults: ParkedFaults::default(),
                 removed: RemovedPages::default(),
@@ -11078,6 +11165,7 @@ mod tests {
         fn state(&self) -> VmState {
             VmState {
                 fault_count: 0,
+                routing: FaultRouting::default(),
                 fault_around: FaultAroundStats::default(),
                 parked_faults: ParkedFaults::default(),
                 removed: RemovedPages::default(),
@@ -11419,6 +11507,7 @@ mod tests {
         fn state(&self) -> VmState {
             VmState {
                 fault_count: 0,
+                routing: FaultRouting::default(),
                 fault_around: FaultAroundStats::default(),
                 parked_faults: ParkedFaults::default(),
                 removed: RemovedPages::default(),
@@ -11470,10 +11559,12 @@ mod tests {
         }
     }
 
-    /// A fault whose source page is cached is answered while another fault's source read is
-    /// held. Before #1050 the handler copied the uncached page itself and every fault behind
-    /// it waited for that read: 1.9 percent of faults took 1 ms and over, and they were 82
-    /// percent of the time inside a copy.
+    /// A fault whose source page is cached is copied on the handler, and answered while another
+    /// fault's source read is held on a worker. Handing the cached one over as well ran a
+    /// cached burst of 2000 clones at 56 to 66 clones/s, against 147 to 157 with cached faults
+    /// copied on the handler. Before #1050 the handler copied the uncached page itself and
+    /// every fault behind it waited for that read: 1.9 percent of faults took 1 ms and over,
+    /// and they were 82 percent of the time inside a copy.
     #[test]
     fn a_cached_fault_is_answered_while_another_faults_source_read_is_held() {
         let clone = HeldSourceClone::new(userfaultfd::FeatureFlags::empty());
@@ -11501,7 +11592,16 @@ mod tests {
         });
         assert_eq!(got, 7);
         assert_eq!(drained.unwrap(), DrainOutcome::QueueDrained);
-        assert_eq!(state.fault_workers.as_ref().unwrap().handed, 2);
+        assert_eq!(
+            state.fault_workers.as_ref().unwrap().handed,
+            1,
+            "the fault whose source page is cached was handed to a worker, not copied here"
+        );
+        // The exit line's `fault routing` counts say which path answered each fault.
+        let routing = &state.routing;
+        assert_eq!(routing.handler_cached.iter().sum::<u64>(), 1);
+        assert_eq!(routing.handed.iter().sum::<u64>(), 1);
+        assert_eq!(routing.faults.iter().sum::<u64>(), 2);
 
         let (got, _) = clone.finish_reads_until(&mut state, held);
         assert_eq!(
@@ -11509,6 +11609,61 @@ mod tests {
             "the held fault gets the snapshot's bytes once its read is back"
         );
         assert_eq!(state.fault_count, 2);
+    }
+
+    /// A fault's read-size bucket: 1, 2, 3-4, 5-8, 9-16, 17-32, 33 and up.
+    #[test]
+    fn fault_routing_buckets_faults_by_the_size_of_their_read() {
+        let buckets: Vec<usize> = [0, 1, 2, 3, 4, 5, 8, 9, 16, 17, 32, 33, READ_BATCH]
+            .into_iter()
+            .map(FaultRouting::bucket)
+            .collect();
+        assert_eq!(buckets, [0, 0, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6]);
+    }
+
+    /// Cached faults from a read of more than [`HANDLER_COPY_MAX_READ`] events go to the fault
+    /// workers. Copied on the handler, a 32-vCPU guest faulting 6.5 M pages from an evicted
+    /// memory file took 17.3 to 19.1 s against 14.1 to 15.1 s with every fault handed over:
+    /// 3.29 M copies were queued behind the one handler, 97 percent from reads of 9 to 32.
+    #[test]
+    fn cached_faults_from_a_large_read_go_to_the_fault_workers() {
+        let clone = HeldSourceClone::new(userfaultfd::FeatureFlags::empty());
+        let pages = HANDLER_COPY_MAX_READ + 1;
+        for page in 0..pages {
+            clone.serve_source(page);
+        }
+        let mut state = clone.state();
+        let readers: Vec<_> = (0..pages)
+            .map(|page| {
+                let reader = FaultingReader::spawn(clone.guest_addr(page));
+                reader.wait_until_asleep();
+                reader
+            })
+            .collect();
+        assert_eq!(
+            drain_events(&clone.uffd, &clone.ctx(), &mut state).unwrap(),
+            DrainOutcome::QueueDrained
+        );
+        for (page, reader) in readers.into_iter().enumerate() {
+            let (got, _) = clone.finish_reads_until(&mut state, reader);
+            assert_eq!(
+                got as usize,
+                page + 1,
+                "page {page} got the snapshot's bytes"
+            );
+        }
+        let routing = &state.routing;
+        assert_eq!(
+            routing.faults[FaultRouting::bucket(pages)],
+            pages as u64,
+            "the faults arrived in one read"
+        );
+        assert_eq!(
+            routing.handler_cached.iter().sum::<u64>(),
+            0,
+            "a cached fault from a read of {pages} events was copied on the handler"
+        );
+        assert_eq!(routing.handed.iter().sum::<u64>(), pages as u64);
     }
 
     /// The exit line's `hole_zero_filled` counts the holes the fault workers answered as well
@@ -11781,13 +11936,13 @@ mod tests {
     }
 
     /// While replay runs the handler answers every fault itself, ahead of replay; once replay
-    /// is over the fault workers take them (#1694). Handed to the workers during replay, a
-    /// restore under page cache pressure reached healthy in 91.8 s against 7.5 s.
+    /// is over the fault workers take the ones whose source page is not cached (#1694).
+    /// Handed to the workers during replay, a restore under page cache pressure reached
+    /// healthy in 91.8 s against 7.5 s.
     #[test]
     fn the_handler_answers_the_faults_that_arrive_while_replay_runs() {
         let clone = HeldSourceClone::new(userfaultfd::FeatureFlags::empty());
         clone.serve_source(2);
-        clone.serve_source(4);
         let mut state = clone.state();
         state.replaying = true;
         let vcpu = FaultingReader::spawn(clone.guest_addr(2));
@@ -11812,6 +11967,8 @@ mod tests {
             DrainOutcome::QueueDrained
         );
         assert_eq!(state.fault_workers.as_ref().unwrap().handed, 1);
+        wait_for_uffd_event(&clone.source_uffd, "the read of source page 4");
+        clone.serve_source(4);
         let (got, _) = clone.finish_reads_until(&mut state, vcpu);
         assert_eq!(got, 5);
     }
