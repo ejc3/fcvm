@@ -35,6 +35,7 @@ fn test_run_args(name: &str) -> RunArgs {
         balloon: None,
         free_page_reporting: false,
         network: NetworkMode::Rootless,
+        rootless_stack: fcvm::cli::RootlessStack::Pasta,
         hypervisor: fcvm::cli::args::Hypervisor::Firecracker,
         health_check: None,
         startup_snapshot: false,

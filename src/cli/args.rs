@@ -1622,6 +1622,13 @@ pub struct RunArgs {
     #[arg(long, value_enum, default_value_t = NetworkMode::Rootless)]
     pub network: NetworkMode,
 
+    /// What carries a rootless VM's traffic out of its namespace: pasta (default), or tun,
+    /// fcvm's own forwarder with no pasta (see `RootlessStack`). Only --network rootless
+    /// reads it. Not part of the snapshot key: the guest's addresses, routes and MTU are
+    /// the same under both, so a snapshot made under one restores under the other.
+    #[arg(long, value_enum, default_value_t = RootlessStack::Pasta, env = "FCVM_ROOTLESS_STACK")]
+    pub rootless_stack: RootlessStack,
+
     /// VMM backend: firecracker (default) or cloud-hypervisor (#632).
     #[arg(long, value_enum, default_value_t = Hypervisor::Firecracker)]
     pub hypervisor: Hypervisor,
@@ -2143,6 +2150,12 @@ pub struct SnapshotRunArgs {
     #[arg(long)]
     pub name: Option<String>,
 
+    /// What carries a rootless clone's traffic out of its namespace (`RootlessStack`):
+    /// pasta (default) or tun. A snapshot restores under either, whichever it was made
+    /// under. Ignored for a snapshot that is not rootless.
+    #[arg(long, value_enum, default_value_t = RootlessStack::Pasta, env = "FCVM_ROOTLESS_STACK")]
+    pub rootless_stack: RootlessStack,
+
     /// Execute command in container after clone is healthy (like fcvm exec -c)
     #[arg(long)]
     pub exec: Option<String>,
@@ -2517,6 +2530,19 @@ pub enum NetworkMode {
     Rootless,
     /// Routed networking using veth + IPv6 routing (requires sudo, no NAT needed)
     Routed,
+}
+
+/// What carries a rootless VM's traffic out of its user and network namespace.
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default, ValueEnum)]
+pub enum RootlessStack {
+    /// pasta, from the passt project, ends the guest's connections and opens its own on
+    /// the host.
+    #[default]
+    Pasta,
+    /// No pasta. Guest TCP goes over vsock to fcvm's egress proxy, as it does under pasta;
+    /// every other packet the guest sends beyond its namespace (UDP, ICMP echo) is routed
+    /// to a TUN device fcvm reads, and fcvm sends it from a socket on the host.
+    Tun,
 }
 
 /// VMM backend selection (#632). Maps to [`crate::hypervisor::Backend`].

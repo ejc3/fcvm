@@ -1027,6 +1027,8 @@ jobs:
           fi
           sudo chmod 666 /dev/userfaultfd
           sudo sysctl -w vm.unprivileged_userfaultfd=1
+          # Unprivileged ping sockets, through which the TUN forwarder (--rootless-stack tun) sends guest echo requests
+          sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
           # Disable AppArmor restriction on unprivileged user namespaces (needed for rootless networking on newer Ubuntu)
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 2>/dev/null || true
           # Enable IP forwarding for all interfaces (including future ones like podman0)
@@ -1388,6 +1390,8 @@ jobs:
           fi
           sudo chmod 666 /dev/userfaultfd
           sudo sysctl -w vm.unprivileged_userfaultfd=1
+          # Unprivileged ping sockets, through which the TUN forwarder (--rootless-stack tun) sends guest echo requests
+          sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
           # Disable AppArmor restriction on unprivileged user namespaces (needed for rootless networking on newer Ubuntu)
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 2>/dev/null || true
           # Enable IP forwarding for all interfaces (including future ones like podman0)
@@ -1658,6 +1662,8 @@ jobs:
           sudo chmod 666 /dev/kvm
           # Enable userfaultfd syscall for snapshot cloning
           sudo sysctl -w vm.unprivileged_userfaultfd=1
+          # Unprivileged ping sockets, through which the TUN forwarder (--rootless-stack tun) sends guest echo requests
+          sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
           # Disable AppArmor restriction on unprivileged user namespaces (needed for rootless networking on newer Ubuntu)
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 2>/dev/null || true
           # Enable IP forwarding for all interfaces (including future ones like podman0)

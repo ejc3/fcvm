@@ -535,7 +535,7 @@ pub fn start_port_forwards(
 /// host side cannot mirror the address family: it dials 127.0.0.1, and ::1 when
 /// 127.0.0.1 refuses the connection. A refusal is the one error that says nothing
 /// listens there. Any other error is of a service that is there, and is returned.
-async fn connect_host_loopback(port: u16) -> Result<tokio::net::TcpStream> {
+pub(crate) async fn connect_host_loopback(port: u16) -> Result<tokio::net::TcpStream> {
     let v4 = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
     let v4_error = match tokio::net::TcpStream::connect(v4).await {
         Ok(stream) => return Ok(stream),

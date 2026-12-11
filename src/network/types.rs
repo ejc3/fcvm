@@ -62,6 +62,14 @@ pub struct NetworkConfig {
     /// one is byte-identical to what fcvm wrote before the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_mtu: Option<u32>,
+    /// Whether guest TCP to the gateway (10.0.2.2, fd00::2) goes through the egress proxy,
+    /// at boot (boot plan) and on every restore (restore document). Rootless mode sets it:
+    /// true with the TUN stack, which has no pasta to carry it, and false with pasta, which
+    /// carries it as it did before the egress proxy existed (a connection pasta carries
+    /// survives `snapshot create`'s vsock reset, and sees the host refuse a closed port).
+    /// None in the other modes, whose guests run no egress proxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_through_egress_proxy: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

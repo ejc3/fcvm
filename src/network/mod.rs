@@ -13,6 +13,7 @@ pub mod rtnl;
 pub mod sock_destroy;
 pub mod source_limit;
 pub mod tcp_proxy;
+pub mod tun_forward;
 pub mod types;
 pub mod udp_gate;
 pub mod veth;

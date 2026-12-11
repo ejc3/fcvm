@@ -997,6 +997,20 @@ fn validate_nfs_network(args: &RunArgs) -> Result<()> {
     Ok(())
 }
 
+/// The TUN stack refuses published ports when it sets the namespace up. The stack is not
+/// in the snapshot key, so a cache hit would skip that refusal; this one runs before the
+/// lookup, so a hit and a cold boot refuse the same runs.
+fn validate_rootless_stack_publish(args: &RunArgs, port_mappings: &[PortMapping]) -> Result<()> {
+    anyhow::ensure!(
+        !(matches!(args.network, NetworkMode::Rootless)
+            && args.rootless_stack == crate::cli::RootlessStack::Tun
+            && !port_mappings.is_empty()),
+        "--publish is not supported with --rootless-stack tun yet; use the default stack \
+         (pasta) for a VM with published ports"
+    );
+    Ok(())
+}
+
 /// `--gpu` devices are attached when fcvm restores the pre-start snapshot, which is
 /// taken without them. A run that never restores that snapshot would run without them.
 fn validate_gpu_run(args: &RunArgs, lifecycle: &PodmanLifecycle, no_snapshot: bool) -> Result<()> {
@@ -1102,6 +1116,7 @@ fn snapshot_restore_args(
         pid: None,
         snapshot: Some(snapshot_key.to_string()),
         name: Some(args.name.clone()),
+        rootless_stack: args.rootless_stack,
         exec: None,
         no_dirty_tracking: false, // podman needs dirty tracking for later snapshots
         no_swap: args.no_swap,
@@ -1727,6 +1742,7 @@ async fn prepare_vm_for_lifecycle(
     }
 
     let port_mappings = publish_mappings(&args)?;
+    validate_rootless_stack_publish(&args, &port_mappings)?;
 
     // Parse the volume mappings (HOST:GUEST[:ro]) and refuse a mount point
     // inside a read-only map that does not have it. Done before the kernel,
@@ -2482,11 +2498,14 @@ async fn prepare_vm_for_lifecycle(
                 // gateway as the resolver means "the service on host
                 // 127.0.0.1:53", and pasta must be told not to claim port 53 for
                 // the host's own resolver instead (see resolver_is_pasta_gateway).
-                Box::new(
+                let net =
                     PastaNetwork::new(vm_id.clone(), tap_device.clone(), port_mappings.clone())
                         .with_loopback_ip(loopback_ip)
-                        .with_dns_server(args.dns.clone()),
-                )
+                        .with_dns_server(args.dns.clone());
+                Box::new(match args.rootless_stack {
+                    crate::cli::RootlessStack::Pasta => net,
+                    crate::cli::RootlessStack::Tun => net.with_tun_stack(),
+                })
             }
         };
         Ok(network)
@@ -4192,6 +4211,7 @@ pub async fn cmd_podman_prepare(args: crate::cli::PrepareArgs) -> Result<()> {
     let recording = Recording {
         timeout: ready_timeout,
         confine: args.run.confine,
+        rootless_stack: args.run.rootless_stack,
     };
     let lifecycle = PodmanLifecycle::Prepare(PrepareOptions {
         tag: args.tag,
@@ -4260,10 +4280,16 @@ struct Recording {
     timeout: std::time::Duration,
     /// The prepare's --confine, which the clone, another VMM start, asks for too.
     confine: bool,
+    /// The prepare's --rootless-stack, which the clone restores under too.
+    rootless_stack: crate::cli::RootlessStack,
 }
 
 async fn record_working_set(snapshot_key: &str, recording: &Recording, cancel: &CancellationToken) {
-    let Recording { timeout, confine } = *recording;
+    let Recording {
+        timeout,
+        confine,
+        rootless_stack,
+    } = *recording;
     let snapshot_dir = paths::snapshot_dir().join(snapshot_key);
     if recorded_pages(&snapshot_dir) > 0 {
         info!(
@@ -4273,7 +4299,7 @@ async fn record_working_set(snapshot_key: &str, recording: &Recording, cancel: &
         return;
     }
     let started = std::time::Instant::now();
-    match recording_restore(snapshot_key, timeout, confine, cancel).await {
+    match recording_restore(snapshot_key, timeout, confine, rootless_stack, cancel).await {
         Ok(()) if recorded_pages(&snapshot_dir) > 0 => info!(
             snapshot_key,
             elapsed_ms = started.elapsed().as_millis() as u64,
@@ -4300,10 +4326,17 @@ async fn recording_restore(
     snapshot_key: &str,
     timeout: std::time::Duration,
     confine: bool,
+    rootless_stack: crate::cli::RootlessStack,
     cancel: &CancellationToken,
 ) -> Result<()> {
     let exe = std::env::current_exe().context("locating the fcvm binary")?;
-    let mut command = recording_restore_command(&exe, snapshot_key, &recording_vm_name(), confine);
+    let mut command = recording_restore_command(
+        &exe,
+        snapshot_key,
+        &recording_vm_name(),
+        confine,
+        rootless_stack,
+    );
     run_recording(&mut command, timeout, cancel).await
 }
 
@@ -4359,9 +4392,15 @@ fn recording_restore_command(
     snapshot_key: &str,
     name: &str,
     confine: bool,
+    rootless_stack: crate::cli::RootlessStack,
 ) -> tokio::process::Command {
+    let stack = match rootless_stack {
+        crate::cli::RootlessStack::Pasta => "pasta",
+        crate::cli::RootlessStack::Tun => "tun",
+    };
     let mut command = restore_probe_command(exe, snapshot_key, name);
     command
+        .args(["--rootless-stack", stack])
         .args(["--exec", "true"])
         .args(confine.then_some("--confine"))
         .env("FCVM_FORCE_UFFD", "1");
@@ -4466,11 +4505,17 @@ mod tests {
     #[test]
     fn a_confined_prepare_records_with_a_confined_clone() {
         let args = |confine| -> Vec<String> {
-            recording_restore_command(Path::new("/bin/fcvm"), "snap", "record-1-snap", confine)
-                .as_std()
-                .get_args()
-                .map(|a| a.to_string_lossy().into_owned())
-                .collect()
+            recording_restore_command(
+                Path::new("/bin/fcvm"),
+                "snap",
+                "record-1-snap",
+                confine,
+                crate::cli::RootlessStack::Pasta,
+            )
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
         };
         assert_eq!(args(true).last().map(String::as_str), Some("--confine"));
         assert!(!args(false).iter().any(|a| a == "--confine"));
@@ -4486,14 +4531,50 @@ mod tests {
         );
     }
 
+    /// A prepare's working-set recording clone restores under the prepare's rootless stack,
+    /// whether --rootless-stack or FCVM_ROOTLESS_STACK chose it.
+    #[test]
+    fn the_recording_clone_restores_under_the_prepares_rootless_stack() {
+        for (stack, name) in [
+            (crate::cli::RootlessStack::Pasta, "pasta"),
+            (crate::cli::RootlessStack::Tun, "tun"),
+        ] {
+            let command = recording_restore_command(
+                Path::new("/bin/fcvm"),
+                "snap",
+                "record-1-snap",
+                false,
+                stack,
+            );
+            let args: Vec<_> = command
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                args.windows(2).any(|w| w == ["--rootless-stack", name]),
+                "{args:?}"
+            );
+        }
+        let source = include_str!("mod.rs");
+        let prepare = &source[source.find("pub async fn cmd_podman_prepare(").unwrap()..];
+        let prepare = &prepare[..prepare.find("\n}\n").unwrap()];
+        assert!(prepare.contains("rootless_stack: args.run.rootless_stack,"));
+    }
+
     /// The recording restore is `snapshot run --snapshot <key> --exec true` of this binary
     /// through a memory server, with its stdout discarded, and a prepare runs it before it
     /// publishes, on a cache hit and after a cold or restored boot alike, unless told not
     /// to (#955).
     #[test]
     fn a_prepare_records_its_snapshots_working_set_before_it_publishes() {
-        let command =
-            recording_restore_command(Path::new("/bin/fcvm"), "snap", "record-1-snap", false);
+        let command = recording_restore_command(
+            Path::new("/bin/fcvm"),
+            "snap",
+            "record-1-snap",
+            false,
+            crate::cli::RootlessStack::Pasta,
+        );
         let std = command.as_std();
         let args: Vec<_> = std
             .get_args()
@@ -4508,6 +4589,8 @@ mod tests {
                 "snap",
                 "--name",
                 "record-1-snap",
+                "--rootless-stack",
+                "pasta",
                 "--exec",
                 "true"
             ]
@@ -4658,6 +4741,7 @@ mod tests {
             balloon: None,
             free_page_reporting: false,
             network: NetworkMode::Rootless,
+            rootless_stack: crate::cli::RootlessStack::Pasta,
             hypervisor: crate::cli::args::Hypervisor::Firecracker,
             health_check: None,
             startup_snapshot: false,
@@ -5754,6 +5838,42 @@ mod tests {
         assert!(
             checked < looked_up,
             "--nfs is checked after the snapshot cache lookup"
+        );
+    }
+
+    /// `--publish` with the TUN stack is refused before the snapshot cache is looked up,
+    /// so a prepare or run that hits a snapshot made under pasta is refused as a cold
+    /// boot is.
+    #[test]
+    fn tun_with_published_ports_is_refused_before_the_cache_lookup() {
+        let mut args = test_args();
+        args.network = NetworkMode::Rootless;
+        args.rootless_stack = crate::cli::RootlessStack::Tun;
+        args.publish = vec!["8080:80".to_string()];
+        let mappings = publish_mappings(&args).unwrap();
+        let error = validate_rootless_stack_publish(&args, &mappings).expect_err("tun --publish");
+        assert!(
+            error
+                .to_string()
+                .contains("--publish is not supported with --rootless-stack tun"),
+            "{error}"
+        );
+        args.rootless_stack = crate::cli::RootlessStack::Pasta;
+        validate_rootless_stack_publish(&args, &mappings).expect("pasta --publish");
+        args.rootless_stack = crate::cli::RootlessStack::Tun;
+        args.publish.clear();
+        validate_rootless_stack_publish(&args, &publish_mappings(&args).unwrap())
+            .expect("tun without --publish");
+        let prepare = include_str!("mod.rs");
+        let checked = prepare
+            .find("validate_rootless_stack_publish(&args, &port_mappings)?;")
+            .expect("never checked");
+        let looked_up = prepare
+            .find("check_podman_snapshot(")
+            .expect("no cache lookup");
+        assert!(
+            checked < looked_up,
+            "--publish with tun is checked after the snapshot cache lookup"
         );
     }
 
