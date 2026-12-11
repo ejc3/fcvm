@@ -1,3 +1,4 @@
+use super::work_queue::{HasWorkLane, WorkLane, WorkQueue};
 use anyhow::{anyhow, Context, Result};
 use std::fs::File;
 use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
@@ -2847,7 +2848,8 @@ enum WorkerReturn {
 /// and each clone queues on a [`FaultLane`] of its own: its userfaultfd, its gate, where its
 /// returns go. Sixteen threads started and joined for every clone cost the serve its
 /// `mmap_lock` and the host's `tasklist_lock` with hundreds of clones starting at once.
-/// Faults are taken in the order they were queued, whichever clone queued them.
+/// Workers take faults round-robin between clones, and no lock on a fault's way to a worker is
+/// shared between clones ([`WorkQueue`]).
 pub(crate) struct FaultPoolSlot {
     pool: std::sync::Mutex<Option<Arc<FaultPool>>>,
 }
@@ -2914,43 +2916,22 @@ struct FaultLane {
     /// worker reads it before each job's source read, so the clone's jobs still queued then
     /// are not read.
     stop: std::sync::atomic::AtomicBool,
-    /// Jobs of this lane a worker has taken and not finished, so dropping the clone's
-    /// [`FaultWorkers`] can wait for them and read exact counters.
-    busy: std::sync::atomic::AtomicUsize,
+    /// The clone's queued faults, and how many of them a worker holds, so dropping the
+    /// clone's [`FaultWorkers`] can wait for them and read exact counters.
+    work: WorkLane<FaultJob>,
 }
 
-struct FaultQueue {
-    jobs: std::collections::VecDeque<(Arc<FaultLane>, FaultJob)>,
-    shutdown: bool,
+impl HasWorkLane<FaultJob> for FaultLane {
+    fn work_lane(&self) -> &WorkLane<FaultJob> {
+        &self.work
+    }
 }
 
 struct FaultShared {
-    queue: std::sync::Mutex<FaultQueue>,
-    wake: std::sync::Condvar,
+    /// No lock here is shared between clones ([`WorkQueue`]).
+    queue: WorkQueue<FaultLane>,
     /// Shared with the server, so a worker never reads an unmapped snapshot.
     snapshot: Arc<memmap2::Mmap>,
-}
-
-impl FaultShared {
-    fn lock(&self) -> std::sync::MutexGuard<'_, FaultQueue> {
-        self.queue.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// The next job, its lane marked busy under the queue's lock. `None` once the pool shuts
-    /// down.
-    fn next_job(&self) -> Option<(Arc<FaultLane>, FaultJob)> {
-        let mut queue = self.lock();
-        loop {
-            if queue.shutdown {
-                return None;
-            }
-            if let Some((lane, job)) = queue.jobs.pop_front() {
-                lane.busy.fetch_add(1, Ordering::AcqRel);
-                return Some((lane, job));
-            }
-            queue = self.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
-        }
-    }
 }
 
 pub(crate) struct FaultPool {
@@ -2961,11 +2942,7 @@ pub(crate) struct FaultPool {
 impl FaultPool {
     fn start(threads: usize, snapshot: Arc<memmap2::Mmap>) -> Result<Arc<Self>> {
         let shared = Arc::new(FaultShared {
-            queue: std::sync::Mutex::new(FaultQueue {
-                jobs: std::collections::VecDeque::new(),
-                shutdown: false,
-            }),
-            wake: std::sync::Condvar::new(),
+            queue: WorkQueue::default(),
             snapshot,
         });
         let mut pool = Self {
@@ -2992,8 +2969,7 @@ impl FaultPool {
 
 impl Drop for FaultPool {
     fn drop(&mut self) {
-        self.shared.lock().shutdown = true;
-        self.shared.wake.notify_all();
+        self.shared.queue.stop(self.handles.len());
         for handle in self.handles.drain(..) {
             let _ = handle.join();
         }
@@ -3068,7 +3044,7 @@ impl FaultWorkers {
                 answered: std::sync::atomic::AtomicU64::new(0),
                 holes: std::sync::atomic::AtomicU64::new(0),
                 stop: std::sync::atomic::AtomicBool::new(false),
-                busy: std::sync::atomic::AtomicUsize::new(0),
+                work: WorkLane::default(),
             }),
             back,
             handed: 0,
@@ -3082,12 +3058,8 @@ impl FaultWorkers {
         if self.lane.stop.load(Ordering::Acquire) {
             return false;
         }
-        self.pool
-            .shared
-            .lock()
-            .jobs
-            .push_back((Arc::clone(&self.lane), job));
-        self.pool.shared.wake.notify_one();
+        // No cap: the handler queues one job per fault it reads.
+        let _ = self.pool.shared.queue.push(&self.lane, job, None);
         self.handed += 1;
         true
     }
@@ -3128,10 +3100,10 @@ impl Drop for FaultWorkers {
     /// guest and only then count it, and the clone can exit in between.
     fn drop(&mut self) {
         self.lane.stop.store(true, Ordering::Release);
-        // A worker marks a job's lane busy under the queue's lock when it takes the job, so
-        // once the lock has been taken here every job taken before the stop is counted.
-        drop(self.pool.shared.lock());
-        while self.lane.busy.load(Ordering::Acquire) > 0 {
+        // A worker marks a job busy under the lane's lock when it takes the job, so once the
+        // lane is cleared every job taken before the stop is counted, and none is left to take.
+        self.lane.work.clear();
+        while self.lane.work.busy() > 0 {
             std::thread::yield_now();
         }
     }
@@ -3145,7 +3117,7 @@ const PANICKING_FAULT: usize = usize::MAX - 0xfff;
 /// lane's gate, send what the handler needs back on its lane.
 fn fault_pool_worker(shared: &FaultShared) {
     let mmap = &shared.snapshot[..];
-    while let Some((lane, job)) = shared.next_job() {
+    while let Some((lane, job)) = shared.queue.next() {
         if !lane.stop.load(Ordering::Acquire) {
             // A fault that panics is reported failed, which takes the clone down the
             // fail-closed path, and the pool keeps its thread.
@@ -3157,7 +3129,7 @@ fn fault_pool_worker(shared: &FaultShared) {
                 let _ = lane.back.send(reply);
             }
         }
-        lane.busy.fetch_sub(1, Ordering::AcqRel);
+        lane.work.done();
     }
 }
 
@@ -3998,10 +3970,9 @@ impl ReplayPoolSlot {
 /// clone's userfaultfd and is checked against its clone's generation, whatever else the pool
 /// is copying.
 struct Lane {
-    id: u64,
     /// A duplicate of the clone's userfaultfd, one per clone. It closes when the last holder
-    /// of the lane drops it: the clone's [`ReplayWorkers`], the lane's entry in the pool, or a
-    /// worker in the middle of one of its jobs.
+    /// of the lane drops it: the clone's [`ReplayWorkers`], the pool's channel while the lane
+    /// is in it, or a worker in the middle of one of its jobs.
     uffd: Uffd,
     gate: Arc<ReplayGate>,
     vm_id: String,
@@ -4012,69 +3983,25 @@ struct Lane {
     /// Signalled each time a worker takes one of the lane's jobs: room in its queue.
     room: tokio::sync::Notify,
     results: tokio::sync::mpsc::UnboundedSender<ReplayOutcome>,
+    /// The lane's queued jobs.
+    work: WorkLane<ReplayJob>,
 }
 
-/// A lane's queued jobs, held in the pool.
-struct LaneQueue {
-    lane: Arc<Lane>,
-    jobs: std::collections::VecDeque<ReplayJob>,
-    /// The lane's id is in the pool's ring.
-    in_ring: bool,
-}
-
-#[derive(Default)]
-struct PoolState {
-    /// The lanes with queued jobs, each once, in the order workers take from them.
-    ring: std::collections::VecDeque<u64>,
-    lanes: std::collections::HashMap<u64, LaneQueue>,
-    next_lane: u64,
-    shutdown: bool,
+impl HasWorkLane<ReplayJob> for Lane {
+    fn work_lane(&self) -> &WorkLane<ReplayJob> {
+        &self.work
+    }
 }
 
 struct PoolShared {
-    state: std::sync::Mutex<PoolState>,
-    wake: std::sync::Condvar,
+    /// The lanes with queued jobs. No lock here is shared between clones ([`WorkQueue`]).
+    queue: WorkQueue<Lane>,
     /// The snapshot mapping, shared with the server, so a worker never copies out of an
     /// unmapped snapshot whatever order the server, the clones and the pool are dropped in.
     snapshot: Arc<memmap2::Mmap>,
     /// Jobs one lane may hold queued: [`ReplayWorkers::QUEUE_PER_WORKER`] per thread, the
     /// bound one clone's own queue had when each clone had its own threads.
     lane_jobs: usize,
-}
-
-impl PoolShared {
-    fn lock(&self) -> std::sync::MutexGuard<'_, PoolState> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// The next job, round-robin between lanes: the front lane gives one job and goes to the
-    /// back of the ring if it has more. `None` once the pool shuts down.
-    fn next_job(&self) -> Option<(Arc<Lane>, ReplayJob)> {
-        let mut state = self.lock();
-        loop {
-            if state.shutdown {
-                return None;
-            }
-            let pool = &mut *state;
-            while let Some(id) = pool.ring.pop_front() {
-                // A lane that left the pool may still be named in the ring.
-                let Some(queue) = pool.lanes.get_mut(&id) else {
-                    continue;
-                };
-                let Some(job) = queue.jobs.pop_front() else {
-                    queue.in_ring = false;
-                    continue;
-                };
-                if queue.jobs.is_empty() {
-                    queue.in_ring = false;
-                } else {
-                    pool.ring.push_back(id);
-                }
-                return Some((Arc::clone(&queue.lane), job));
-            }
-            state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
-    }
 }
 
 /// The threads every copy-mode clone of one memory server replays on ([`ReplayThreads`]).
@@ -4096,8 +4023,7 @@ pub(crate) struct ReplayPool {
 impl ReplayPool {
     fn start(threads: usize, snapshot: Arc<memmap2::Mmap>) -> Result<Arc<Self>> {
         let shared = Arc::new(PoolShared {
-            state: std::sync::Mutex::new(PoolState::default()),
-            wake: std::sync::Condvar::new(),
+            queue: WorkQueue::default(),
             snapshot,
             lane_jobs: threads * ReplayWorkers::QUEUE_PER_WORKER,
         });
@@ -4143,11 +4069,7 @@ impl ReplayPool {
         // SAFETY: `fd` is a userfaultfd this lane now owns.
         let uffd = unsafe { Uffd::from_raw_fd(fd.into_raw_fd()) };
         let (results_tx, results) = tokio::sync::mpsc::unbounded_channel();
-        let mut state = self.shared.lock();
-        let id = state.next_lane;
-        state.next_lane += 1;
         let lane = Arc::new(Lane {
-            id,
             uffd,
             gate: Arc::clone(gate),
             vm_id: vm_id.to_string(),
@@ -4155,16 +4077,8 @@ impl ReplayPool {
             stop: std::sync::atomic::AtomicBool::new(false),
             room: tokio::sync::Notify::new(),
             results: results_tx,
+            work: WorkLane::default(),
         });
-        state.lanes.insert(
-            id,
-            LaneQueue {
-                lane: Arc::clone(&lane),
-                jobs: std::collections::VecDeque::new(),
-                in_ring: false,
-            },
-        );
-        drop(state);
         Ok(ReplayWorkers {
             pool: Arc::clone(self),
             lane,
@@ -4188,8 +4102,7 @@ impl Drop for ReplayPool {
     /// Stop the threads and join them. Each finishes at most the copy it is in. Nothing waits
     /// for a job still queued: every clone's handler holds the pool, so none is left.
     fn drop(&mut self) {
-        self.shared.lock().shutdown = true;
-        self.shared.wake.notify_all();
+        self.shared.queue.stop(self.handles.len());
         for handle in self.handles.drain(..) {
             let _ = handle.join();
         }
@@ -4241,21 +4154,10 @@ impl ReplayWorkers {
     /// waits for room.
     fn try_submit(&mut self, job: ReplayJob) -> std::result::Result<(), ReplayJob> {
         let runs = job.runs.len() as u64;
-        let mut state = self.pool.shared.lock();
-        let pool = &mut *state;
-        let Some(queue) = pool.lanes.get_mut(&self.lane.id) else {
-            unreachable!("a lane leaves the pool only when its ReplayWorkers is dropped");
-        };
-        if queue.jobs.len() >= self.pool.shared.lane_jobs {
-            return Err(job);
-        }
-        queue.jobs.push_back(job);
-        if !queue.in_ring {
-            queue.in_ring = true;
-            pool.ring.push_back(self.lane.id);
-        }
-        drop(state);
-        self.pool.shared.wake.notify_one();
+        self.pool
+            .shared
+            .queue
+            .push(&self.lane, job, Some(self.pool.shared.lane_jobs))?;
         self.dispatched += 1;
         self.runs += runs;
         Ok(())
@@ -4506,15 +4408,14 @@ fn parked_retry_due(state: &VmState) -> impl std::future::Future<Output = ()> {
 }
 
 impl Drop for ReplayWorkers {
-    /// Every path out of a clone's replay ends here: the lane leaves the pool, with every job
-    /// still queued on it, and `stop` keeps a worker inside one of its jobs from starting
-    /// another copy. Nothing waits: a queued job would wait MAX_PARKED_WAIT for a copy that a
-    /// REMOVE nobody reads now refuses, and no other clone's job may wait behind it. The
-    /// lane, with the userfaultfd it duplicated, goes when that worker lets go of it.
+    /// Every path out of a clone's replay ends here: the jobs still queued on the lane are
+    /// dropped, and `stop` keeps a worker inside one of its jobs from starting another copy.
+    /// Nothing waits: a queued job would wait MAX_PARKED_WAIT for a copy that a REMOVE nobody
+    /// reads now refuses, and no other clone's job may wait behind it. The lane, with the
+    /// userfaultfd it duplicated, goes when that worker and the pool's channel let go of it.
     fn drop(&mut self) {
         self.lane.stop.store(true, Ordering::Release);
-        let left = self.pool.shared.lock().lanes.remove(&self.lane.id);
-        drop(left);
+        self.lane.work.clear();
     }
 }
 
@@ -4525,8 +4426,9 @@ const PANICKING_RUN: u64 = u64::MAX - 0xfff;
 /// One pool thread: take the next job, copy it with its lane, report on its lane.
 fn replay_pool_worker(shared: &PoolShared) {
     let source = prefetch::Source::Copy(&shared.snapshot[..]);
-    while let Some((lane, job)) = shared.next_job() {
+    while let Some((lane, job)) = shared.queue.next() {
         lane.room.notify_one();
+        lane.work.done();
         if lane.stop.load(Ordering::Acquire) {
             continue;
         }
@@ -13029,21 +12931,18 @@ mod tests {
             submit_when_room(&mut gone_lane, one_page_job(&gone, page, 0));
         }
         assert_eq!(
-            pool.shared.lock().lanes[&gone_lane.lane.id].jobs.len(),
+            gone_lane.lane.work.queued(),
             ReplayWorkers::QUEUE_PER_WORKER,
             "the queue is full behind the job in the thread"
         );
         let lane = Arc::downgrade(&gone_lane.lane);
-        let gone_id = gone_lane.lane.id;
         let dropped = std::time::Instant::now();
         drop(gone_lane);
-        {
-            let state = pool.shared.lock();
-            assert!(
-                !state.lanes.contains_key(&gone_id) && state.lanes.len() == 1,
-                "the dropped lane and its queued jobs must leave the pool"
-            );
-        }
+        assert_eq!(
+            lane.upgrade().map_or(0, |lane| lane.work.queued()),
+            0,
+            "the dropped lane's queued jobs must leave the pool"
+        );
         other_lane
             .try_submit(one_page_job(&other, 2, 0))
             .expect("room in an empty queue");
@@ -13138,6 +13037,97 @@ mod tests {
         live.unmap();
     }
 
+    /// No lock on a job's way from a clone's handler to a pool thread is shared between
+    /// clones. Two pools once had one `Mutex` and `Condvar` that every handler and every worker
+    /// took per job, and both convoyed: the replay pool's position (#2461), then the fault pool,
+    /// where three quarters of the serve's CPU in a burst of 512 clones went to futex calls on
+    /// it. The pools' shared state holds the [`WorkQueue`] and nothing a thread locks, the
+    /// handler side queues through it, and the threads take jobs through it.
+    #[test]
+    fn no_lock_on_the_job_path_is_shared_between_clones() {
+        let source = include_str!("server.rs");
+        let queue = include_str!("work_queue.rs");
+        let item = |text: &'static str, start: &str| -> &'static str {
+            let at = text
+                .find(start)
+                .unwrap_or_else(|| panic!("{start} is gone; update this test"));
+            let body = &text[at..];
+            &body[..body.find("\n}\n").expect("the item ends") + 3]
+        };
+        let locks = [
+            "Mutex", "RwLock", "Condvar", ".lock()", ".read()", ".write()",
+        ];
+        for start in [
+            "struct FaultShared {",
+            "struct PoolShared {",
+            "fn fault_pool_worker(",
+            "fn replay_pool_worker(",
+        ] {
+            let body = item(source, start);
+            for lock in locks {
+                assert!(
+                    !body.contains(lock),
+                    "{start} takes or holds {lock}:\n{body}"
+                );
+            }
+        }
+        for (start, through) in [
+            ("    fn submit(&mut self, job: FaultJob)", ".queue.push("),
+            (
+                "    fn try_submit(&mut self, job: ReplayJob)",
+                ".queue.push(",
+            ),
+            ("fn fault_pool_worker(", ".queue.next()"),
+            ("fn replay_pool_worker(", ".queue.next()"),
+        ] {
+            let at = source
+                .find(start)
+                .unwrap_or_else(|| panic!("{start} is gone; update this test"));
+            let body = &source[at..];
+            let body = &body[..body
+                .find("\n    }\n")
+                .or_else(|| body.find("\n}\n"))
+                .expect("ends")];
+            // rustfmt may break a call chain across lines, so the call is looked for with the
+            // whitespace taken out.
+            let flat: String = body.split_whitespace().collect();
+            assert!(
+                flat.contains(through),
+                "{start} no longer goes through {through}"
+            );
+            for lock in locks {
+                assert!(!body.contains(lock), "{start} takes {lock}:\n{body}");
+            }
+        }
+        // The queue itself holds no lock; the channel holds one, taken for one send or
+        // receive at a time, and no condition variable: a waiting worker parks on its own.
+        let shared = item(
+            queue,
+            "pub(crate) struct WorkQueue<L, C = LaneChannel<L>> {",
+        );
+        for lock in locks {
+            assert!(!shared.contains(lock), "WorkQueue holds {lock}");
+        }
+        let channel = item(queue, "pub(crate) struct LaneChannel<L> {");
+        assert_eq!(
+            channel.matches("Mutex").count(),
+            1,
+            "LaneChannel holds one lock"
+        );
+        let code = &queue[..queue
+            .find("#[cfg(test)]\nmod tests {")
+            .expect("work_queue.rs has its tests")];
+        assert!(
+            !code.contains("Condvar::") && !code.contains("Condvar<") && !code.contains("Condvar,"),
+            "a condition variable appeared in work_queue.rs"
+        );
+        assert_eq!(
+            code.matches("std::sync::Mutex<").count(),
+            3,
+            "a lock other than WorkLane's, the channel's and a waiter's own appeared in work_queue.rs"
+        );
+    }
+
     /// Workers take jobs round-robin between clones: a clone that queues one job after
     /// another clone queued four waits behind one of them, not all four. Taken here straight
     /// from a pool with no threads, so the order is the pool's alone.
@@ -13148,8 +13138,7 @@ mod tests {
         let (second, second_uffd) = FaultAroundClone::new(0, 0, 8);
         let pool = Arc::new(ReplayPool {
             shared: Arc::new(PoolShared {
-                state: std::sync::Mutex::new(PoolState::default()),
-                wake: std::sync::Condvar::new(),
+                queue: WorkQueue::default(),
                 snapshot: snapshot_of(&first),
                 lane_jobs: 8,
             }),
@@ -13172,8 +13161,8 @@ mod tests {
             .expect("room");
         let order: Vec<&str> = (0..5)
             .map(|_| {
-                let (lane, _) = pool.shared.next_job().expect("a queued job");
-                if lane.id == first_lane.lane.id {
+                let (lane, _) = pool.shared.queue.next::<ReplayJob>().expect("a queued job");
+                if Arc::ptr_eq(&lane, &first_lane.lane) {
                     "first"
                 } else {
                     "second"

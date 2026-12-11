@@ -3801,7 +3801,18 @@ fcvm snapshot run --pid <serve_pid> --name clone1
     connects and shared by every clone, the host's core count (at least 16, at most 256) by
     default. Each clone queues on a lane of its own (its userfaultfd, its gate, where its
     returns go), and a clone that ends stops its lane, waits for the fills a worker is in, and
-    leaves its queued faults to be skipped unread. Sixteen threads started and joined for
+    leaves its queued faults to be skipped unread. Both pools hand jobs over through
+    `src/uffd/work_queue.rs`: a clone's lane is sent to a channel when it goes from empty to
+    holding a job, each idle worker parks on its own thread and the channel hands the lane
+    straight to one of them, and a worker that takes one job from a lane holding more sends
+    the lane back, so workers take jobs round-robin between clones and no lock on a job's way
+    to a worker is shared between clones. One `Mutex` and `Condvar` that every handler and
+    worker took for every fault ran a burst of 2000 clones at 512 with no recorded set at 56
+    to 59 clones/s, the serve spending 2.7 to 2.9 CPU-seconds per clone, 95 percent of it in
+    the kernel; the hand-off runs it at 83 to 87 clones/s and 1.6 to 1.8 CPU-seconds
+    (c9gd.metal-48xl, three rounds each). crossbeam's channel in its place ran 30 to 37
+    clones/s: its 192 receivers race with compare-and-swap on the channel's head for every
+    lane and seldom park. Sixteen threads started and joined for
     every clone cost the serve its `mmap_lock` and the host's `tasklist_lock` with hundreds
     of clones restoring at once. The handler reads events up to 64 at a time with one
     `read()` and decides each fault's answer; a free worker reads the source page, which is
