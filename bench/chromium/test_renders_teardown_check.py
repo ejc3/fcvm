@@ -29,10 +29,10 @@ class BothVmDirectoriesAreCounted(unittest.TestCase):
                     mock.patch.object(check, "hugepages_free", return_value=0), \
                     mock.patch.object(check, "listening", return_value=set()):
                 before = check.census(opts)
-                os.makedirs(os.path.join(runtime_vm, "0123456789abcdef"))
+                os.makedirs(os.path.join(runtime_vm, "ab", "0123456789ab"))
                 after = check.census(opts)
                 left = check.leftovers(opts, before, after, {}, [])
-        self.assertEqual(left["clones"], ["0123456789abcdef"])
+        self.assertEqual(left["clones"], ["0123456789ab"])
 
 
 if __name__ == "__main__":

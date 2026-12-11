@@ -523,14 +523,14 @@ assert_vm_artifacts_absent() {
     bucket=$(printf %s "$vm_id" | sha256sum | cut -c1-2)
     # vm-disks/<bucket>/<vm_id>, bucket = first two hex digits of sha256(vm_id): the disk
     # directory. The runtime directory, which holds the state directory, also holds each VM's
-    # own: vm/<16 hex digits of the id> (sockets, pid files, markers).
+    # own: vm/<bucket>/<12 hex digits of the id> (sockets, pid files, markers).
     disks_bucket=$(printf %s "$vm_id" | sha256sum | cut -c1-2)
     for path in \
         "$STATE_DIR/vms/$bucket/$vm_id.json" \
         "$STATE_DIR/vms/$bucket/$vm_id.json.lock" \
         "$STATE_DIR/vms/$bucket/$vm_id.json.tmp" \
         "$DATA_ROOT/vm-disks/$disks_bucket/$vm_id" \
-        "$(dirname "$STATE_DIR")/vm/${vm_id:3:16}"; do
+        "$(dirname "$STATE_DIR")/vm/$bucket/${vm_id:3:12}"; do
         if [ -e "$path" ] || [ -L "$path" ]; then
             log "cleanup left exact artifact $path"
             left=1

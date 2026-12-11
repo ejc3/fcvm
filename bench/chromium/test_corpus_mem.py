@@ -3603,7 +3603,7 @@ class ZeroBasis(unittest.TestCase):
 
     def _forensics_box(self, tmp, pasta_pid):
         """A results dir, a clone's pasta.pid in its runtime directory (where fcvm
-        writes it: <runtime>/vm/<16 hex digits of the id>, which the clone's state
+        writes it: <runtime>/vm/<bucket>/<12 hex digits of the id>, which the clone's state
         records as config.vm_runtime_dir), a fake `ss` that lists two listeners on
         the DevTools port and a fake fcvm whose exec prints what the guest would.
         The clone's disk directory on the store (vm-disks/<bucket>/<id>) holds no
@@ -3613,7 +3613,7 @@ class ZeroBasis(unittest.TestCase):
         vm_id = "vm-" + "7" * 32
         bucket = hashlib.sha256(vm_id.encode()).hexdigest()[:2]
         os.makedirs(os.path.join(tmp, "vm-disks", bucket, vm_id))
-        runtime_dir = os.path.join(tmp, "run", "boot-0123456789abcdef", "vm", vm_id[3:19])
+        runtime_dir = os.path.join(tmp, "run", "boot-0123456789abcdef", "vm", bucket, vm_id[3:15])
         os.makedirs(runtime_dir)
         with open(os.path.join(runtime_dir, "pasta.pid"), "w") as f:
             f.write(f"{pasta_pid}\n")

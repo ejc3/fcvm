@@ -73,8 +73,8 @@ def files_under(root):
 
 
 def vm_dirs(root):
-    """Every VM's disk directory name under `root` (`vm-disks`), which holds them one level
-    down, in buckets named by two hex digits."""
+    """Every VM's directory name under `root` (`vm-disks`, or the runtime directory's `vm`),
+    which hold them one level down, in buckets named by two hex digits."""
     found = set()
     for bucket in os.listdir(root):
         try:
@@ -104,8 +104,8 @@ def census(opts):
         "states": files_under(opts.state_dir) if opts.state_dir else set(),
         "vms": vm_dirs(opts.vm_dir) if opts.vm_dir and os.path.isdir(opts.vm_dir) else set(),
         # A VM's runtime directory (sockets, pid files), apart from its disk directory: the
-        # runtime directory's `vm/`, one entry per VM.
-        "runtime_vms": (set(os.listdir(opts.runtime_vm_dir))
+        # runtime directory's `vm/`, one entry per VM in each bucket.
+        "runtime_vms": (vm_dirs(opts.runtime_vm_dir)
                         if getattr(opts, "runtime_vm_dir", "") and os.path.isdir(opts.runtime_vm_dir)
                         else set()),
         "pages": hugepages_free(),

@@ -2249,7 +2249,7 @@ mod tests {
         fn owner(&self, kind: &str, n: usize) -> (PathBuf, Owner) {
             if n.is_multiple_of(2) {
                 let vm_id = format!("vm-{}", uuid::Uuid::new_v4().simple());
-                let dir = self.runtime.join("vm").join(&vm_id);
+                let dir = crate::paths::vm_runtime_dir_under(&self.runtime, &vm_id);
                 let owner = Owner::begin_vm_in(&self.runtime, &vm_id).unwrap();
                 owner
                     .record(Resource::RuntimeDir { path: dir.clone() })
@@ -2393,7 +2393,7 @@ mod tests {
         let owner = Owner::begin_vm_in(&runtime, &vm_id).unwrap();
         owner
             .record(Resource::RuntimeDir {
-                path: runtime.join("vm").join(&vm_id),
+                path: crate::paths::vm_runtime_dir_under(&runtime, &vm_id),
             })
             .unwrap();
         owner
@@ -2464,7 +2464,7 @@ mod tests {
         }
         for allowed in [
             Resource::RuntimeDir {
-                path: runtime.join("vm").join(&vm_id),
+                path: crate::paths::vm_runtime_dir_under(&runtime, &vm_id),
             },
             Resource::RuntimeDir {
                 path: crate::paths::vm_disk_dir_under(root.path(), &vm_id),
@@ -2489,7 +2489,7 @@ mod tests {
     async fn a_killed_vm_owners_boot_record_is_reclaimed() {
         let (root, runtime, records) = two_areas();
         let vm_id = format!("vm-{}", uuid::Uuid::new_v4().simple());
-        let vm_runtime = runtime.join("vm").join(&vm_id);
+        let vm_runtime = crate::paths::vm_runtime_dir_under(&runtime, &vm_id);
         let disk = crate::paths::vm_disk_dir_under(root.path(), &vm_id);
         let owner = Owner::begin_vm_in(&runtime, &vm_id).unwrap();
         owner

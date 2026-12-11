@@ -626,9 +626,13 @@ pub fn vm_disk_dir_under(data_dir: &std::path::Path, vm_id: &str) -> PathBuf {
 /// store each create waited for the running btrfs transaction commit, which every clone's
 /// subvolume snapshot starts: 0.6 to 1.0 s a clone. On tmpfs nothing waits.
 ///
-/// `<v>` is the first 16 hex digits of the id after `vm-` (an id is `vm-` and 32 hex
-/// digits), which keeps the sockets short; the start makes the directory exclusively, so
-/// two VMs that share those digits cannot share it.
+/// `<v>` is `<bucket>/<12 digits>`: the bucket is [`vm_bucket`] (two hex digits of the id's
+/// hash, 256 of them), so in the store's own place, where `vm/` is on btrfs, a start's mkdir
+/// takes the lock of its bucket and not of one directory every start of the store shares
+/// (#2457). The 12 digits are the first 12 hex digits of the id after `vm-` (an id is `vm-`
+/// and 32 hex digits), which keeps the sockets short: the bucket costs 3 bytes and the four
+/// digits left out give 4 back. The start makes the directory exclusively, so two VMs in one
+/// bucket that share those digits (56 bits with the bucket) cannot share it.
 ///
 /// For a path that names the directory the store is bound to, call
 /// [`bind_runtime_dir`] first, as every start does.
@@ -640,14 +644,15 @@ pub fn vm_runtime_dir(vm_id: &str) -> PathBuf {
 pub fn vm_runtime_dir_under(runtime_dir: &std::path::Path, vm_id: &str) -> PathBuf {
     runtime_dir
         .join(crate::runtime_dir::VM_DIR)
+        .join(vm_bucket(vm_id))
         .join(vm_runtime_name(vm_id))
 }
 
-/// The name of VM `vm_id`'s runtime directory: the first 16 characters of the id after
-/// `vm-`, or the whole of a shorter id.
+/// The name of VM `vm_id`'s runtime directory in its bucket: the first 12 characters of the
+/// id after `vm-`, or the whole of a shorter id.
 fn vm_runtime_name(vm_id: &str) -> &str {
     let id = vm_id.strip_prefix("vm-").unwrap_or(vm_id);
-    id.get(..16).unwrap_or(id)
+    id.get(..12).unwrap_or(id)
 }
 
 /// Both directories of one VM ([`vm_disk_dir`], [`vm_runtime_dir`]).
@@ -704,7 +709,7 @@ pub async fn create_vm_disk_dir(vm_id: &str) -> anyhow::Result<PathBuf> {
 /// Make both of VM `vm_id`'s directories: its disk directory ([`create_vm_disk_dir`]), and
 /// its runtime directory in the runtime directory's `vm/` (made for the store's owner when
 /// missing, `crate::runtime_dir::make_vm_dir`). The runtime directory is made exclusively:
-/// one that exists belongs to another VM whose id starts with the same 16 digits, and the
+/// one that exists belongs to another VM whose id starts with the same 12 digits in its bucket, and the
 /// start fails rather than share it.
 pub async fn create_vm_runtime_dir(vm_id: &str) -> anyhow::Result<VmDirs> {
     use anyhow::Context;
@@ -811,6 +816,9 @@ mod tests {
     /// A 32-hex vm_id, the real shape.
     const VM_ID: &str = "vm-1036ea9415214256aff023d3e28646a9";
 
+    /// A bucket's width in a path (two hex digits); only lengths are measured with it.
+    const BUCKET: &str = "00";
+
     /// The runtime directory a data directory has in the store's own place
     /// (`<data_dir>/run/boot-<16>`).
     fn on_store(data_dir: &Path) -> RuntimeDir {
@@ -828,19 +836,21 @@ mod tests {
     /// were in the VM's disk directory (106 bytes there).
     ///
     /// RED ON THE PREVIOUS TREE: `<data>/runtime/boot-<16>/vm/<16>/vsock.sock_inode_tables`
-    /// was 108 bytes, one over the limit, and test_reclaim's launches failed on it.
+    /// was 108 bytes, one over the limit, and test_reclaim's launches failed on it. With the
+    /// bucket (`vm/<2>/<12>`, #2457) the path is 103 bytes: 4 bytes of room, where a bucket
+    /// on the 16 digits would have taken the last byte there was.
     #[test]
     fn the_stores_own_place_fits_every_socket_under_a_container_lanes_data_directory() {
         let data = Path::new("/mnt/fcvm-btrfs/container/0a1b2c3d");
         check_socket_path_budget_under(&on_store(data), VM_ID)
             .expect("the store's own place under a container lane's data directory");
-        let longest = format!(
-            "{}/vm/1036ea9415214256/{LONGEST_SOCKET_NAME}",
-            on_store(data).dir.display()
-        );
+        let longest = vm_runtime_dir_under(&on_store(data).dir, VM_ID)
+            .join(LONGEST_SOCKET_NAME)
+            .display()
+            .to_string();
         assert!(
-            longest.len() <= SUN_PATH_MAX - 2,
-            "{} bytes leaves under 2 bytes of room: {longest}",
+            longest.len() <= SUN_PATH_MAX - 4,
+            "{} bytes leaves under 4 bytes of room: {longest}",
             longest.len()
         );
     }
@@ -936,7 +946,7 @@ mod tests {
             .expect_err("a socket path past sun_path must be refused, not bound");
         let text = error.to_string();
         let length = format!(
-            "{}/vm/1036ea9415214256/{LONGEST_SOCKET_NAME}",
+            "{}/vm/{BUCKET}/1036ea941521/{LONGEST_SOCKET_NAME}",
             runtime.dir.display()
         )
         .len();
@@ -1014,7 +1024,7 @@ mod tests {
     /// boundary, so an off-by-one cannot creep in unnoticed.
     #[test]
     fn the_boundary_is_exact() {
-        let suffix_len = format!("/vm/1036ea9415214256/{LONGEST_SOCKET_NAME}").len();
+        let suffix_len = format!("/vm/{BUCKET}/1036ea941521/{LONGEST_SOCKET_NAME}").len();
         let named = |dir: String| RuntimeDir {
             dir: PathBuf::from(dir),
             place: Place::Named,
@@ -1059,27 +1069,38 @@ mod tests {
         }
     }
 
-    /// A VM's runtime directory is `<runtime>/vm/` and the first 16 hex digits of its id, a
-    /// plain directory with no bucket, and never the `vm` directory itself.
+    /// A VM's runtime directory is `<runtime>/vm/<bucket>/` and the first 12 hex digits of its
+    /// id: the bucket is the VM's own ([`vm_bucket`]), so the directories of the VMs of a
+    /// store are spread over 256 directories and not made in one (#2457).
     #[test]
-    fn a_runtime_directory_is_named_by_16_digits_of_its_id() {
+    fn a_runtime_directory_is_in_its_vms_bucket_of_the_vm_directory() {
         let runtime = Path::new("/run/fcvm-1000/0123456789abcdef/boot-0123456789abcdef");
         assert_eq!(
             vm_runtime_dir_under(runtime, VM_ID),
-            runtime.join("vm").join("1036ea9415214256")
+            runtime
+                .join("vm")
+                .join(vm_bucket(VM_ID))
+                .join("1036ea941521")
         );
         // Shorter ids, as tests give, keep what they have.
         assert_eq!(
             vm_runtime_dir_under(runtime, "vm-abc123"),
-            runtime.join("vm").join("abc123")
+            runtime
+                .join("vm")
+                .join(vm_bucket("vm-abc123"))
+                .join("abc123")
         );
+        // Ids spread over the buckets.
+        let buckets: std::collections::BTreeSet<_> = (0..64)
+            .map(|n| vm_bucket(&format!("vm-{n:032x}")))
+            .collect();
+        assert!(buckets.len() > 32, "{} buckets for 64 ids", buckets.len());
         assert_ne!(
             vm_runtime_dir_under(runtime, VM_ID),
             vm_disk_dir_under(Path::new("/srv/store"), VM_ID)
         );
-        // An empty id names the directory every VM's runtime directory is in, so nothing
-        // may derive a directory to remove from one.
-        assert_eq!(vm_runtime_dir_under(runtime, ""), runtime.join("vm"));
+        // An empty id never names the `vm` directory itself.
+        assert_ne!(vm_runtime_dir_under(runtime, ""), runtime.join("vm"));
     }
 }
 

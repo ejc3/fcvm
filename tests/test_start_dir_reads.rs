@@ -2868,21 +2868,10 @@ mod start {
     }
 
     /// The store directories every start is still known to create an entry in. Each entry
-    /// names its issue and comes out with the fix ([`judge_creates`]).
-    ///
-    /// `fallback`: the starts keep their VM states in the runtime directory's fallback place,
-    /// `<data>/run` (a user with no base).
-    fn create_allowances(fallback: bool) -> Vec<CreateAllowance> {
-        if !fallback {
-            return Vec::new();
-        }
-        // The directory the VMs' runtime directories are in is one plain directory, made on
-        // tmpfs everywhere but here. A bucket in it lengthens every VM socket path, which
-        // under a container lane's data directory has under 2 bytes of room (#2457).
-        vec![CreateAllowance {
-            dir: "<data>/run/boot-<id>/vm",
-            issue: 2457,
-        }]
+    /// names its issue and comes out with the fix ([`judge_creates`]). None is known: the
+    /// VMs' runtime directories are in buckets of `<data>/run/boot-<id>/vm` (#2457).
+    fn create_allowances() -> Vec<CreateAllowance> {
+        Vec::new()
     }
 
     /// Remove the scopes' parent the starts made, with whatever empty scopes are left in it.
@@ -3208,7 +3197,7 @@ mod start {
                  fallback place, where the store was bound in this boot before they ran; a \
                  start follows its store's binding of this boot"
             );
-            let allowances = create_allowances(fallback);
+            let allowances = create_allowances();
             for allowance in &allowances {
                 println!(
                     "allowed as a shared directory while states are in the fallback place \

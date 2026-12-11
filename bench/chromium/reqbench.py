@@ -1728,10 +1728,11 @@ def clone_data_dir(data_root: str, state: dict) -> str:
 
 def vm_runtime_dir_under_state_dir(state_dir: str, vm_id: str) -> str:
     """VM ``vm_id``'s runtime directory, from fcvm's state directory (``fcvm paths --json``):
-    both are in fcvm's runtime directory, ``<runtime>/state`` and ``<runtime>/vm/<16 hex
-    digits of the id>`` (``paths::state_dir``, ``paths::vm_runtime_dir``). For a check after
+    both are in fcvm's runtime directory, ``<runtime>/state`` and ``<runtime>/vm/<bucket>/<12
+    hex digits of the id>`` (``paths::state_dir``, ``paths::vm_runtime_dir``). For a check after
     the VM's state is gone, which cannot read ``config.vm_runtime_dir``."""
-    return os.path.join(os.path.dirname(os.path.abspath(state_dir)), "vm", vm_id[3:19])
+    return os.path.join(os.path.dirname(os.path.abspath(state_dir)), "vm", bucket_of(vm_id),
+                        vm_id[3:15])
 
 
 def clone_runtime_dir(state: dict) -> str:
@@ -2489,7 +2490,8 @@ def safe_vm_data_dir(data_root: str, state_path: str, data_dir: str) -> str:
 def safe_vm_runtime_dir(state_path: str, vm_id: str, runtime_dir: str) -> str:
     """Return the exact runtime directory of ``vm_id`` when ``runtime_dir`` is it, else "".
 
-    fcvm makes it at ``<runtime>/vm/<16 hex digits of the id>`` (``paths::vm_runtime_dir``),
+    fcvm makes it at ``<runtime>/vm/<bucket>/<12 hex digits of the id>``
+    (``paths::vm_runtime_dir``),
     where ``<runtime>`` also holds the state directory the clone's state file is in
     (``<runtime>/state/vms/<bucket>/<vm_id>.json``). A path that is not exactly that,
     or is a symlink, is not removed: an empty id would name the whole ``vm`` directory."""
@@ -2497,7 +2499,7 @@ def safe_vm_runtime_dir(state_path: str, vm_id: str, runtime_dir: str) -> str:
         return ""
     runtime = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
         os.path.abspath(state_path)))))
-    expected = os.path.join(os.path.realpath(runtime), "vm", vm_id[3:19])
+    expected = os.path.join(os.path.realpath(runtime), "vm", bucket_of(vm_id), vm_id[3:15])
     raw = os.path.abspath(os.path.normpath(runtime_dir))
     try:
         mode = os.lstat(raw).st_mode
