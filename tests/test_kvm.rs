@@ -877,17 +877,19 @@ except OSError as e:
         kill $(pgrep -P "$watcher") "$watcher" 2>/dev/null
         wait "$watcher" 2>/dev/null
         echo "INNER_FCVM_EXIT_CODE=$rc"
-        if [ -s "$stall_log" ]; then
-            echo "=== INNER FCVM STALL STATE ==="
-            tail -c 262144 "$stall_log"
-            echo "=== END OF INNER FCVM STALL STATE ==="
-        fi
         # The health monitor's line every 3 s fills the tail of a stalled run.
         grep -v 'health check still failing' "$inner_log" | tail -c 131072
         rm -rf "$NESTED_DATA"
         if [ "$rc" -ne 0 ]; then
             echo "=== L1 dmesg tail ==="
             dmesg | tail -80
+        fi
+        # Last, so that the first lines the test prints stay the exit status and
+        # the inner log; the test prints this section on its own.
+        if [ -s "$stall_log" ]; then
+            echo "=== INNER FCVM STALL STATE ==="
+            tail -c 262144 "$stall_log"
+            echo "=== END OF INNER FCVM STALL STATE ==="
         fi
         exit "$rc"
     "#
