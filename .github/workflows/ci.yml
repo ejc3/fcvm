@@ -77,7 +77,10 @@ jobs:
   # `Summary (deferred)`.
   changes:
     name: Changes
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest moves to ubuntu-26.04, whose 20261207.23 image on some AWS
+    # hosts has an empty /etc/apt/sources.list.d/ubuntu.sources, so apt-get install fails with
+    # "Unable to locate package" (actions/runner-images#15501). Move to 26.04 once fixed.
+    runs-on: ubuntu-24.04
     outputs:
       run: ${{ steps.detect.outputs.run }}
       reason: ${{ steps.detect.outputs.reason }}
@@ -118,7 +121,7 @@ jobs:
     name: Bench Harness Tests
     needs: [changes]
     if: ${{ needs.changes.outputs.bench == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     defaults:
       run:
         shell: python3 scripts/ci-trigger-paths.py record --job bench-tests -- bash --noprofile --norc -eo pipefail {0}
@@ -162,7 +165,7 @@ jobs:
     name: Fleet Web (${{ matrix.shard }})
     needs: [changes]
     if: ${{ needs.changes.outputs.web == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # The browser suite is seven Playwright configs, each with its own mock fleet and page,
     # run one after another: 23 min of the job's 26 (run 45931415934; the main config 10.7,
     # minecraft 5.9, windows 2.4, phones 2.0, potato 0.7, mirror 0.4). Each shard runs one
@@ -283,7 +286,7 @@ jobs:
     name: Fleet Web reads
     needs: [changes]
     if: ${{ needs.changes.outputs.web == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     defaults:
       run:
@@ -336,7 +339,7 @@ jobs:
     name: actionlint
     needs: [changes]
     if: ${{ needs.changes.outputs.run == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       # actionlint is a GitHub release file, so it comes through cached-download.sh from a
@@ -413,7 +416,7 @@ jobs:
     name: Fleet Minecraft
     needs: [changes]
     if: ${{ needs.changes.outputs.fleet == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
       run:
@@ -448,7 +451,7 @@ jobs:
     name: Fleet Renderer
     needs: [changes]
     if: ${{ needs.changes.outputs.fleet == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     defaults:
       run:
@@ -616,7 +619,7 @@ jobs:
   skip-check:
     name: Skip Check
     needs: [changes]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       skip: ${{ steps.check.outputs.skip }}
       host: ${{ steps.check.outputs.host }}
@@ -645,7 +648,7 @@ jobs:
     name: Lint
     needs: [changes]
     if: ${{ needs.changes.outputs.code == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -697,7 +700,7 @@ jobs:
     name: Packaging
     needs: [changes]
     if: ${{ needs.changes.outputs.code == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -732,7 +735,7 @@ jobs:
     name: fc-mock
     needs: [changes]
     if: ${{ needs.changes.outputs.code == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # The CI build profile, as in the Host job, set through the environment: this job runs
     # cargo directly and builds nothing else.
     env:
@@ -1769,7 +1772,7 @@ jobs:
     # false, so Summary still runs and the gate step below fails it. A run with no Summary
     # passed nothing: `ci_pool.py` reads lanes and never takes an absent Summary for a pass.
     if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       # A status function in the `if:` is what lets this job report on a run whose tests failed,
       # and it is also why Summary's own result says nothing about theirs unless
@@ -1887,7 +1890,7 @@ jobs:
       github.event_name == 'pull_request' &&
       github.event.action != 'closed' &&
       github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       actions: read
       contents: read

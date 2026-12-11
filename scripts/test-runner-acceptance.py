@@ -182,13 +182,13 @@ class RunnerAcceptanceTests(unittest.TestCase):
     def test_offline_tests_run_on_the_hosted_linter(self):
         ci = WORKFLOW.with_name('ci.yml').read_text()
         lint = ci.split('  actionlint:\n', 1)[1].split('\n  skip-check:', 1)[0]
-        self.assertIn('runs-on: ubuntu-latest', lint)
+        self.assertIn('runs-on: ubuntu-24.04', lint)
         self.assertIn('run: make test-runner-acceptance', lint)
 
     def test_non_main_dispatch_fails_instead_of_skipping_green(self):
         gate = re.search(r'^  authorize:\n(.*?)(?=^  accept:)', self.workflow, re.M | re.S)
         self.assertIsNotNone(gate, 'No executing authorization job: a skipped acceptance can look green')
-        self.assertIn('runs-on: ubuntu-latest', gate[1])
+        self.assertIn('runs-on: ubuntu-24.04', gate[1])
         self.assertIsNone(re.search(r'^    if:', gate[1], re.M))
         script = textwrap.dedent(gate[1].split('        run: |\n', 1)[1])
         for event, ref, allowed in [('workflow_dispatch', 'refs/heads/main', True),
