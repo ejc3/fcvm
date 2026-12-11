@@ -17,6 +17,13 @@
 //! network gate, so the source keeps serving while it runs. It is bounded: past
 //! [`FLUSH_BUDGET`] the prepare goes on without it, as the snapshot is correct either way
 //! and only its clones' writes depend on it.
+//!
+//! The writes run in a child process (`fc-agent --sync-filesystems`), not on a thread of
+//! the one-shot. The host learns that the prepare finished when the one-shot exits, and a
+//! process does not exit while one of its threads is inside `syncfs`: Tokio's runtime waits
+//! for a `spawn_blocking` task at shutdown, and the kernel does not reap a thread group
+//! while one of its threads is in an uninterruptible wait. A child that outlives the budget
+//! is left to finish on its own, and init reaps it.
 
 use std::os::fd::AsRawFd;
 use std::path::Path;
@@ -33,6 +40,10 @@ pub struct Flushed {
     /// The filesystems that could not be opened or synced, with the reason.
     pub failed: Vec<(String, String)>,
 }
+
+/// The argument that makes `fc-agent` sync the filesystems mounted at the arguments after
+/// it and print what it did ([`print_flushed`]).
+pub const SYNC_FILESYSTEMS_ARG: &str = "--sync-filesystems";
 
 /// `syncfs` each filesystem mounted at `points`, in order.
 pub fn sync_filesystems(points: &[String]) -> Flushed {
@@ -54,6 +65,33 @@ pub fn sync_filesystems(points: &[String]) -> Flushed {
     flushed
 }
 
+/// What `fc-agent --sync-filesystems` prints: a `failed` line per filesystem that could not
+/// be synced (mount point and reason, tab-separated), then `synced <count>`.
+pub fn print_flushed(flushed: &Flushed) -> String {
+    let mut out = String::new();
+    for (point, error) in &flushed.failed {
+        out.push_str(&format!("failed {point}\t{error}\n"));
+    }
+    out.push_str(&format!("synced {}\n", flushed.synced));
+    out
+}
+
+/// Reads what [`print_flushed`] printed. `None` when the `synced` line is missing.
+pub fn parse_flushed(out: &str) -> Option<Flushed> {
+    let mut flushed = Flushed::default();
+    let mut synced = None;
+    for line in out.lines() {
+        if let Some(count) = line.strip_prefix("synced ") {
+            synced = count.trim().parse().ok();
+        } else if let Some(rest) = line.strip_prefix("failed ") {
+            let (point, error) = rest.split_once('\t').unwrap_or((rest, ""));
+            flushed.failed.push((point.to_string(), error.to_string()));
+        }
+    }
+    flushed.synced = synced?;
+    Some(flushed)
+}
+
 /// The `Dirty` line of a /proc/meminfo listing, in KiB.
 pub fn dirty_kib(meminfo: &str) -> Option<u64> {
     meminfo.lines().find_map(|line| {
@@ -73,8 +111,6 @@ fn read_dirty_kib() -> Option<u64> {
 /// Write the page cache of every block-device filesystem to its disk, waiting at most
 /// `budget`. Logs what it wrote and never fails: a snapshot taken without it is correct.
 pub async fn flush_dirty_page_cache(budget: Duration) {
-    let started = Instant::now();
-    let before = read_dirty_kib();
     let points = match std::fs::read_to_string("/proc/self/mountinfo") {
         Ok(listing) => crate::mounts::block_filesystem_mount_points(&listing),
         Err(error) => {
@@ -85,24 +121,80 @@ pub async fn flush_dirty_page_cache(budget: Duration) {
             return;
         }
     };
-    let task = tokio::task::spawn_blocking(move || sync_filesystems(&points));
-    match tokio::time::timeout(budget, task).await {
-        Ok(Ok(flushed)) => {
-            for (point, error) in &flushed.failed {
-                eprintln!("[fc-agent] snapshot prepare: syncfs {point}: {error}");
-            }
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => {
             eprintln!(
-                "[fc-agent] snapshot prepare wrote the page cache back: filesystems={} \
-                 failed={} dirty_kib_before={} dirty_kib_after={} elapsed_ms={}",
-                flushed.synced,
-                flushed.failed.len(),
-                before.map_or("?".to_string(), |v| v.to_string()),
-                read_dirty_kib().map_or("?".to_string(), |v| v.to_string()),
-                started.elapsed().as_millis()
+                "[fc-agent] snapshot prepare: not writing the page cache back: \
+                 cannot find this executable: {error}"
             );
+            return;
         }
+    };
+    let mut command = tokio::process::Command::new(exe);
+    command.arg(SYNC_FILESYSTEMS_ARG).args(&points);
+    flush_with(budget, command).await;
+}
+
+/// Run `command`, which writes the page cache back and prints [`print_flushed`]'s report,
+/// waiting at most `budget` for it, and log the result. Past the budget the child is left
+/// running and nothing here waits for it again. Returns the report of a write-back that
+/// finished in time.
+pub async fn flush_with(budget: Duration, mut command: tokio::process::Command) -> Option<Flushed> {
+    use tokio::io::AsyncReadExt;
+    let started = Instant::now();
+    let before = read_dirty_kib();
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(false);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            eprintln!(
+                "[fc-agent] snapshot prepare: the page cache write-back did not start: {error}"
+            );
+            return None;
+        }
+    };
+    let mut stdout = child.stdout.take();
+    let finished = async {
+        let mut out = String::new();
+        if let Some(stdout) = stdout.as_mut() {
+            stdout.read_to_string(&mut out).await?;
+        }
+        let status = child.wait().await?;
+        Ok::<_, std::io::Error>((out, status))
+    };
+    match tokio::time::timeout(budget, finished).await {
+        Ok(Ok((out, status))) => match parse_flushed(&out) {
+            Some(flushed) if status.success() => {
+                for (point, error) in &flushed.failed {
+                    eprintln!("[fc-agent] snapshot prepare: syncfs {point}: {error}");
+                }
+                eprintln!(
+                    "[fc-agent] snapshot prepare wrote the page cache back: filesystems={} \
+                     failed={} dirty_kib_before={} dirty_kib_after={} elapsed_ms={}",
+                    flushed.synced,
+                    flushed.failed.len(),
+                    before.map_or("?".to_string(), |v| v.to_string()),
+                    read_dirty_kib().map_or("?".to_string(), |v| v.to_string()),
+                    started.elapsed().as_millis()
+                );
+                Some(flushed)
+            }
+            _ => {
+                eprintln!(
+                    "[fc-agent] snapshot prepare: the page cache write-back failed: {status}, \
+                     printed {out:?}"
+                );
+                None
+            }
+        },
         Ok(Err(error)) => {
             eprintln!("[fc-agent] snapshot prepare: the page cache write-back failed: {error}");
+            None
         }
         Err(_) => {
             eprintln!(
@@ -110,6 +202,7 @@ pub async fn flush_dirty_page_cache(budget: Duration) {
                  {budget:?}; snapshotting without waiting for it (dirty_kib_before={})",
                 before.map_or("?".to_string(), |v| v.to_string())
             );
+            None
         }
     }
 }
@@ -139,6 +232,57 @@ mod tests {
         assert_eq!(flushed.synced, 1);
         assert_eq!(flushed.failed.len(), 1);
         assert_eq!(flushed.failed[0].0, points[0]);
+    }
+
+    #[test]
+    fn the_sync_report_reads_back() {
+        let flushed = Flushed {
+            synced: 2,
+            failed: vec![(
+                "/mnt/a b".to_string(),
+                "Permission denied (os error 13)".to_string(),
+            )],
+        };
+        assert_eq!(parse_flushed(&print_flushed(&flushed)), Some(flushed));
+        assert_eq!(parse_flushed("failed /x\tno\n"), None);
+    }
+
+    /// A write-back that finishes in time is read back from the child's report.
+    #[tokio::test]
+    async fn a_write_back_in_time_is_reported() {
+        let mut command = tokio::process::Command::new("printf");
+        command.arg("failed /data\\tRead-only file system\\nsynced 2\\n");
+        assert_eq!(
+            flush_with(Duration::from_secs(30), command).await,
+            Some(Flushed {
+                synced: 2,
+                failed: vec![("/data".to_string(), "Read-only file system".to_string())],
+            })
+        );
+    }
+
+    /// A write-back that outlives its budget does not keep the one-shot from exiting: the
+    /// host learns the prepare finished only when the one-shot's process exits, and a
+    /// runtime that still owned the writes would wait for them at shutdown, with the
+    /// container frozen and the gate closed.
+    #[test]
+    fn a_write_back_past_its_budget_does_not_hold_the_one_shot_open() {
+        let started = Instant::now();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut command = tokio::process::Command::new("sleep");
+            command.arg("5");
+            assert_eq!(flush_with(Duration::from_millis(200), command).await, None);
+        });
+        drop(runtime);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "the one-shot's runtime took {elapsed:?} to shut down after a 200 ms budget"
+        );
     }
 
     /// The prepare writes the page cache back before anything else it does, so the
