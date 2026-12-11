@@ -675,7 +675,7 @@ description = "Nested virtualization support for running VMs inside VMs"
 guest_kvm = true
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "e0fef7e83c89"
+kernel_sha = "1ed1be523a6e"
 kernel_artifact_sha256 = "93baedd4283b7f3b11d6adf5cb55720b471064e9dd60438eb07c2027c23249fd"
 
 # Build configuration - these files determine when kernel needs rebuilding
