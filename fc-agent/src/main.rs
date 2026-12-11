@@ -17,6 +17,7 @@ mod container;
 mod exec;
 mod exec_record;
 mod fdstore;
+mod flock;
 mod fuse;
 mod gpu;
 mod gpu_park;

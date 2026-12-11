@@ -901,18 +901,31 @@ mod tests {
         let _enter = handle.enter();
 
         let (server, mut client) = socketpair();
+        // A child another thread forks holds a copy of the server end until its exec, and
+        // the client sees EOF only when the last copy closes: this one closes 50 ms after
+        // the task drops its own.
+        let child_copy = server.try_clone().unwrap();
         let mut conn = std::pin::pin!(handle_connection(server));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         // One poll reaches spawn_blocking, which drops the task unstarted because
         // the pool is shut down; the join then resolves to a cancellation error.
         let _ = conn.as_mut().poll(&mut cx);
+        let exec = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(child_copy);
+        });
 
-        client.set_nonblocking(true).unwrap();
+        // EOF is awaited, with a guard against a connection that is never closed.
+        // RED WITH A NONBLOCKING READ: WouldBlock while the copy was open.
+        client
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .unwrap();
         let mut byte = [0u8; 1];
         match client.read(&mut byte) {
             Ok(0) => {}
             other => panic!("connection left open after the handshake task was dropped: {other:?}"),
         }
+        exec.join().unwrap();
     }
 
     /// Client vanishes after the request (EOF before GO): close without executing.
