@@ -286,7 +286,7 @@ pub(crate) fn open_streams_report(now_ms: u64) -> String {
 /// No external reconnect signal is needed: after snapshot restore, the kernel sets
 /// EPOLLERR on all vsock fds. `VsockStream::wait_for_error()` detects this via
 /// `Interest::ERROR`, which fires the select! arm and ends the session naturally.
-pub async fn run_egress_proxy(gen_tx: watch::Sender<u64>) {
+pub async fn run_egress_proxy(gen_tx: watch::Sender<u64>, gateway: GatewayAtStart) {
     // Bind on both IPv4 and IPv6 loopback so we catch redirected traffic from both stacks.
     // ip6tables REDIRECT sends IPv6 traffic to [::1]:PROXY_LISTEN_PORT.
     //
@@ -326,6 +326,10 @@ pub async fn run_egress_proxy(gen_tx: watch::Sender<u64>) {
         }
     };
 
+    if let Err(error) = start_gateway_family(Family::V4, gateway) {
+        eprintln!("[fc-agent] WARNING: {error:#}, egress proxy disabled");
+        return;
+    }
     if !setup_iptables_redirect_v4() {
         eprintln!(
             "[fc-agent] WARNING: failed to set up iptables REDIRECT rules, egress proxy disabled"
@@ -348,7 +352,7 @@ pub async fn run_egress_proxy(gen_tx: watch::Sender<u64>) {
                 PROXY_LISTEN_PORT
             );
             // Only redirect IPv6 once its listener exists; failure leaves IPv6 unproxied.
-            setup_ip6tables_redirect();
+            setup_ip6tables_redirect(gateway);
             Some(l)
         }
         Err(e) => {
@@ -930,6 +934,190 @@ const LOCAL_DESTINATION_RETURN: &[&str] = &[
     "RETURN",
 ];
 
+/// The nat chain that decides whether guest TCP to the gateway is redirected. Under pasta
+/// it accepts the whole guest subnet, so the connection leaves through the TAP and pasta
+/// carries it to the host's loopback, as before the egress proxy existed: a connection
+/// pasta carries survives `snapshot create` (whose vsock reset ends every proxied
+/// stream), and a closed host port refuses it. fcvm's TUN stack has no pasta, and the
+/// chain is empty, so the gateway reaches the REDIRECT and the host side of the proxy dials
+/// the host's loopback. ACCEPT in a nat chain ends the packet's NAT lookup, so an accepted
+/// connection is not redirected.
+const GATEWAY_CHAIN: &str = "FCVM-GATEWAY";
+
+const GATEWAY_JUMP: &[&str] = &[
+    "-t",
+    "nat",
+    "-A",
+    "OUTPUT",
+    "-p",
+    "tcp",
+    "-j",
+    GATEWAY_CHAIN,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Family {
+    V4,
+    V6,
+}
+
+/// The `iptables-restore --noflush` input that makes [`GATEWAY_CHAIN`] route the gateway:
+/// one transaction declares the chain (made if missing), empties it, and for pasta accepts
+/// the guest subnet, so no connection is ever routed by a half-written chain.
+fn gateway_restore_input(family: Family, through_proxy: bool) -> String {
+    let subnet = match family {
+        Family::V4 => "10.0.2.0/24",
+        Family::V6 => "fd00::/64",
+    };
+    let mut input = format!("*nat\n:{GATEWAY_CHAIN} - [0:0]\n-F {GATEWAY_CHAIN}\n");
+    if !through_proxy {
+        input.push_str(&format!(
+            "-A {GATEWAY_CHAIN} -p tcp -d {subnet} -j ACCEPT\n"
+        ));
+    }
+    input.push_str("COMMIT\n");
+    input
+}
+
+fn route_gateway_family(family: Family, through_proxy: bool) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::io::Write;
+    let binary = match family {
+        Family::V4 => "iptables-restore",
+        Family::V6 => "ip6tables-restore",
+    };
+    let mut child = std::process::Command::new(binary)
+        .arg("--noflush")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .with_context(|| format!("running {binary}"))?;
+    child
+        .stdin
+        .take()
+        .expect("stdin is piped")
+        .write_all(gateway_restore_input(family, through_proxy).as_bytes())
+        .with_context(|| format!("writing to {binary}"))?;
+    let output = child
+        .wait_with_output()
+        .with_context(|| format!("waiting for {binary}"))?;
+    anyhow::ensure!(
+        output.status.success(),
+        "{binary} could not route the gateway: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
+}
+
+/// How the egress proxy's start treats [`GATEWAY_CHAIN`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GatewayAtStart {
+    /// A boot: fill the chain as the boot plan says.
+    Route { through_proxy: bool },
+    /// An agent taking over in the same boot (#2158): keep the chain the kernel holds. A
+    /// restore may have rewritten it since the boot plan was written, for a namespace of
+    /// the other rootless stack, and the plan the takeover reads is the boot's. Only a
+    /// chain that is missing is filled, from the plan.
+    Keep { plan_through_proxy: bool },
+}
+
+/// What the start writes into [`GATEWAY_CHAIN`]: `None` keeps the chain as it is.
+fn gateway_at_start(gateway: GatewayAtStart, chain_exists: bool) -> Option<bool> {
+    match gateway {
+        GatewayAtStart::Route { through_proxy } => Some(through_proxy),
+        GatewayAtStart::Keep { .. } if chain_exists => None,
+        GatewayAtStart::Keep { plan_through_proxy } => Some(plan_through_proxy),
+    }
+}
+
+fn start_gateway_family(family: Family, gateway: GatewayAtStart) -> anyhow::Result<()> {
+    let binary = match family {
+        Family::V4 => "iptables",
+        Family::V6 => "ip6tables",
+    };
+    let exists = std::process::Command::new(binary)
+        .args(["-w", "-t", "nat", "-S", GATEWAY_CHAIN])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    match gateway_at_start(gateway, exists) {
+        Some(through_proxy) => route_gateway_family(family, through_proxy),
+        None => {
+            eprintln!("[fc-agent] {binary}: keeping the gateway route the kernel holds");
+            Ok(())
+        }
+    }
+}
+
+/// Route guest TCP to the gateway through the egress proxy or through pasta, in both
+/// families ([`GATEWAY_CHAIN`]). Run on every restore before egress opens, with the
+/// restoring namespace's stack's answer, so a snapshot made under one rootless stack
+/// restores under the other (the boot fills the chain in [`start_gateway_family`]).
+///
+/// IPv6 is best-effort only where the IPv6 REDIRECT is absent: a guest with no ip6tables
+/// proxies no IPv6, so it has no IPv6 gateway route to set. Where the boot installed the
+/// IPv6 jump to the chain, a failed IPv6 rewrite fails the call, since the chain would
+/// keep routing IPv6 gateway TCP as the other stack needs.
+pub fn route_gateway(through_proxy: bool) -> anyhow::Result<()> {
+    route_gateway_with(through_proxy, v6_jumps_to_gateway, route_gateway_family)
+}
+
+/// Whether IPv6 guest TCP may pass through [`GATEWAY_CHAIN`]: the boot may have installed
+/// the IPv6 jump ([`GATEWAY_JUMP`]).
+fn v6_jumps_to_gateway() -> bool {
+    let check: Vec<&str> = GATEWAY_JUMP
+        .iter()
+        .map(|arg| if *arg == "-A" { "-C" } else { arg })
+        .collect();
+    jump_may_be_installed(
+        std::process::Command::new("ip6tables")
+            .arg("-w")
+            .args(&check)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status(),
+    )
+}
+
+/// What an `ip6tables -C` of the jump says about it. With the nf_tables backend (1.8.11) it
+/// exits 1 when the chain has no such rule, 2 when the target chain does not exist and 3
+/// when the nat table does not exist, and in each case no jump is installed; nor is one
+/// where there is no ip6tables. Any other answer, such as 4 for a lock it could not take or
+/// death by a signal, leaves the jump possibly installed.
+fn jump_may_be_installed(probe: std::io::Result<std::process::ExitStatus>) -> bool {
+    match probe {
+        Ok(status) => !matches!(status.code(), Some(1..=3)),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+fn route_gateway_with(
+    through_proxy: bool,
+    v6_in_use: impl FnOnce() -> bool,
+    route: impl Fn(Family, bool) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    route(Family::V4, through_proxy)?;
+    let v6_in_use = v6_in_use();
+    if let Err(error) = route(Family::V6, through_proxy) {
+        anyhow::ensure!(
+            !v6_in_use,
+            "{error:#}, and IPv6 guest TCP passes through {GATEWAY_CHAIN}"
+        );
+        eprintln!("[fc-agent] WARNING: {error:#}");
+    }
+    eprintln!(
+        "[fc-agent] guest TCP to the gateway goes through {}",
+        if through_proxy {
+            "the egress proxy"
+        } else {
+            "pasta"
+        }
+    );
+    Ok(())
+}
+
 /// Set up iptables (IPv4) NAT OUTPUT REDIRECT rules.
 fn setup_iptables_redirect_v4() -> bool {
     let port_str = PROXY_LISTEN_PORT.to_string();
@@ -949,7 +1137,8 @@ fn setup_iptables_redirect_v4() -> bool {
             "-j",
             "RETURN",
         ],
-        // Don't redirect local subnet (pasta gateway, DNS, health checks)
+        // Don't redirect the namespace's own address on the bridge, which is in the
+        // namespace and nowhere on the host.
         &[
             "-t",
             "nat",
@@ -958,10 +1147,12 @@ fn setup_iptables_redirect_v4() -> bool {
             "-p",
             "tcp",
             "-d",
-            "10.0.2.0/24",
+            "10.0.2.1/32",
             "-j",
             "RETURN",
         ],
+        // The gateway (10.0.2.2) is redirected or not as `route_gateway` filled this chain.
+        GATEWAY_JUMP,
         // Don't redirect link-local traffic (169.254.0.0/16) — includes MMDS at 169.254.169.254
         &[
             "-t",
@@ -1016,8 +1207,12 @@ fn setup_iptables_redirect_v4() -> bool {
 /// Set up ip6tables NAT OUTPUT REDIRECT rules — best-effort (ip6tables may not be available).
 /// Only called once the IPv6 proxy listener is bound, so a failure here leaves IPv6
 /// egress unproxied rather than redirected to a dead port.
-fn setup_ip6tables_redirect() -> bool {
+fn setup_ip6tables_redirect(gateway: GatewayAtStart) -> bool {
     let port_str = PROXY_LISTEN_PORT.to_string();
+    if let Err(error) = start_gateway_family(Family::V6, gateway) {
+        eprintln!("[fc-agent] WARNING: {error:#} (IPv6 proxy disabled)");
+        return false;
+    }
 
     let v6_rules: &[&[&str]] = &[
         // Don't redirect localhost traffic (proxy listens on [::1])
@@ -1037,7 +1232,7 @@ fn setup_ip6tables_redirect() -> bool {
             "-j",
             "RETURN",
         ],
-        // Don't redirect pasta ULA subnet (fd00::/64)
+        // Don't redirect the namespace's own address on the bridge.
         &[
             "-t",
             "nat",
@@ -1046,10 +1241,12 @@ fn setup_ip6tables_redirect() -> bool {
             "-p",
             "tcp",
             "-d",
-            "fd00::/64",
+            "fd00::1/128",
             "-j",
             "RETURN",
         ],
+        // The gateway (fd00::2), as `route_gateway` filled this chain.
+        GATEWAY_JUMP,
         LOCAL_DESTINATION_RETURN,
         // Redirect all other outbound IPv6 TCP to proxy
         &[
@@ -1159,6 +1356,87 @@ fn get_original_dst_v6(fd: std::os::fd::RawFd) -> anyhow::Result<(Ipv6Addr, u16)
 
 #[cfg(test)]
 mod tests {
+
+    /// A boot fills the gateway chain from its plan. A takeover keeps the chain the kernel
+    /// holds, which a restore under the other stack rewrote, and fills it from the plan
+    /// only when it is missing.
+    #[test]
+    fn a_takeover_keeps_the_gateway_route_the_kernel_holds() {
+        for through_proxy in [true, false] {
+            for exists in [true, false] {
+                assert_eq!(
+                    gateway_at_start(GatewayAtStart::Route { through_proxy }, exists),
+                    Some(through_proxy)
+                );
+            }
+            let keep = GatewayAtStart::Keep {
+                plan_through_proxy: through_proxy,
+            };
+            assert_eq!(gateway_at_start(keep, true), None);
+            assert_eq!(gateway_at_start(keep, false), Some(through_proxy));
+        }
+    }
+
+    /// Under pasta the gateway chain accepts the guest subnet, so gateway TCP is not
+    /// redirected; under the TUN stack it is empty. Either way one transaction declares
+    /// and empties the chain first, so a restore that switches stacks replaces the rule.
+    #[test]
+    fn the_gateway_chain_accepts_the_guest_subnet_only_under_pasta() {
+        assert_eq!(
+            gateway_restore_input(Family::V4, false),
+            "*nat\n:FCVM-GATEWAY - [0:0]\n-F FCVM-GATEWAY\n\
+             -A FCVM-GATEWAY -p tcp -d 10.0.2.0/24 -j ACCEPT\nCOMMIT\n"
+        );
+        assert_eq!(
+            gateway_restore_input(Family::V6, false),
+            "*nat\n:FCVM-GATEWAY - [0:0]\n-F FCVM-GATEWAY\n\
+             -A FCVM-GATEWAY -p tcp -d fd00::/64 -j ACCEPT\nCOMMIT\n"
+        );
+        for family in [Family::V4, Family::V6] {
+            assert_eq!(
+                gateway_restore_input(family, true),
+                "*nat\n:FCVM-GATEWAY - [0:0]\n-F FCVM-GATEWAY\nCOMMIT\n"
+            );
+        }
+    }
+    /// A failed IPv6 rewrite fails the route when IPv6 guest TCP passes through the chain,
+    /// and is only a warning when the guest has no IPv6 jump to it.
+    #[test]
+    fn an_ipv6_rewrite_failure_fails_the_route_only_where_ipv6_uses_the_chain() {
+        let v6_fails = |family: Family, _: bool| match family {
+            Family::V4 => Ok(()),
+            Family::V6 => Err(anyhow::anyhow!("ip6tables-restore failed")),
+        };
+        let error = route_gateway_with(true, || true, v6_fails).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("ip6tables-restore failed"),
+            "{error:#}"
+        );
+        route_gateway_with(true, || false, v6_fails).unwrap();
+        route_gateway_with(true, || true, |_, _| Ok(())).unwrap();
+    }
+
+    /// Only an answer that the jump is absent skips the IPv6 check: a probe that failed for
+    /// another reason keeps it.
+    #[test]
+    fn only_a_confirmed_absent_ipv6_jump_skips_the_check() {
+        use std::os::unix::process::ExitStatusExt;
+        let exit = |code: i32| Ok(std::process::ExitStatus::from_raw(code << 8));
+        assert!(jump_may_be_installed(exit(0)), "the jump is present");
+        for absent in [1, 2, 3] {
+            assert!(!jump_may_be_installed(exit(absent)), "exit {absent}");
+        }
+        assert!(jump_may_be_installed(exit(4)), "exit 4, a resource problem");
+        assert!(
+            jump_may_be_installed(Ok(std::process::ExitStatus::from_raw(libc::SIGKILL))),
+            "killed by a signal"
+        );
+        let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert!(!jump_may_be_installed(Err(missing)), "no ip6tables");
+        let other = std::io::Error::from(std::io::ErrorKind::WouldBlock);
+        assert!(jump_may_be_installed(Err(other)), "a spawn that failed");
+    }
+
     /// A stand-in for systemd's store. It passes `passed` to the agent and holds its own copy
     /// of each, as systemd does, which only its `forget` closes.
     struct RecordingStore {

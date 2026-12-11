@@ -447,6 +447,30 @@ async fn relay_mux_session(vsock_stream: UnixStream, registry: ActivityRegistry)
     Ok(())
 }
 
+/// Where the host dials for a guest destination: the guest's gateway (10.0.2.2, fd00::2)
+/// is this host's loopback, as pasta's `--map-host-loopback` made it before guest TCP to
+/// the gateway came through this proxy. Every other address is dialed as it is.
+pub fn host_destination(dest: IpAddr) -> IpAddr {
+    match dest {
+        IpAddr::V4(v4) if v4 == super::pasta::GUEST_GATEWAY_V4 => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(v6) if v6 == super::pasta::GUEST_GATEWAY_V6 => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        other => other,
+    }
+}
+
+/// Dial a guest destination from the host. The guest's IPv4 gateway is the host's
+/// loopback, 127.0.0.1 or, when 127.0.0.1 refuses, ::1
+/// ([`super::tcp_proxy::connect_host_loopback`], the fallback routed mode's relay makes):
+/// a guest connection through this proxy is accepted before the host side dials, so the
+/// guest cannot see a refusal and retry the IPv6 gateway itself, as fc-agent's
+/// `--forward-localhost` relay does under pasta. The IPv6 gateway is ::1 alone.
+async fn connect_destination(dest_ip: IpAddr, dest_port: u16) -> Result<TcpStream> {
+    if dest_ip == IpAddr::V4(super::pasta::GUEST_GATEWAY_V4) {
+        return super::tcp_proxy::connect_host_loopback(dest_port).await;
+    }
+    Ok(TcpStream::connect((host_destination(dest_ip), dest_port)).await?)
+}
+
 /// Handle a single TCP stream: connect to destination, relay DATA frames.
 async fn handle_stream(
     stream_id: u32,
@@ -456,8 +480,9 @@ async fn handle_stream(
     writer_tx: mpsc::Sender<Vec<u8>>,
     activity: &Arc<StreamActivity>,
 ) {
-    // Connect to real destination (works for both IPv4 and IPv6)
-    let tcp = match TcpStream::connect((dest_ip, dest_port)).await {
+    // Connect to real destination (works for both IPv4 and IPv6). The guest's gateway
+    // stands for this host's loopback, as it does for UDP.
+    let tcp = match connect_destination(dest_ip, dest_port).await {
         Ok(s) => s,
         Err(e) => {
             warn!(
@@ -557,6 +582,24 @@ async fn send_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Guest TCP to its gateway arrives here (fc-agent redirects it like any other
+    /// destination) and is dialed at the host's loopback; every other address as it is.
+    #[test]
+    fn the_guest_gateway_is_dialed_at_host_loopback() {
+        let v4 = |s: &str| IpAddr::V4(s.parse().unwrap());
+        let v6 = |s: &str| IpAddr::V6(s.parse().unwrap());
+        assert_eq!(host_destination(v4("10.0.2.2")), v4("127.0.0.1"));
+        assert_eq!(host_destination(v6("fd00::2")), v6("::1"));
+        for unchanged in [
+            v4("10.0.2.3"),
+            v4("93.184.216.34"),
+            v6("fd00::3"),
+            v6("2001:db8::2"),
+        ] {
+            assert_eq!(host_destination(unchanged), unchanged);
+        }
+    }
 
     fn frame(stream_id: u32, frame_type: u8, payload: &[u8]) -> Vec<u8> {
         let mut frame = stream_id.to_le_bytes().to_vec();

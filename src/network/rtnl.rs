@@ -654,6 +654,67 @@ impl Rtnl {
         self.change(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, &payload)
     }
 
+    /// `ip route add DESTINATION/PREFIX dev INDEX` in the main table, IPv4 or IPv6, with no
+    /// gateway: the destination is on the link (an IPv4 route has link scope). A prefix of
+    /// 0 is the default route.
+    pub fn add_device_route(
+        &mut self,
+        destination: std::net::IpAddr,
+        prefix: u8,
+        index: u32,
+    ) -> io::Result<()> {
+        const RT_TABLE_MAIN: u8 = 254;
+        const RTPROT_BOOT: u8 = 3;
+        const RT_SCOPE_UNIVERSE: u8 = 0;
+        const RT_SCOPE_LINK: u8 = 253;
+        let (family, scope, octets) = match destination {
+            std::net::IpAddr::V4(v4) => (libc::AF_INET, RT_SCOPE_LINK, v4.octets().to_vec()),
+            std::net::IpAddr::V6(v6) => (libc::AF_INET6, RT_SCOPE_UNIVERSE, v6.octets().to_vec()),
+        };
+        let mut payload = rtmsg(prefix, RT_TABLE_MAIN, RTPROT_BOOT, scope, RTN_UNICAST, 0);
+        payload[0] = family as u8;
+        if prefix > 0 {
+            attr(&mut payload, RTA_DST, &octets);
+        }
+        attr(&mut payload, RTA_OIF, &index.to_ne_bytes());
+        self.change(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, &payload)
+    }
+
+    /// `ip -6 addr add ADDRESS/PREFIX dev INDEX nodad`: usable at once, with no duplicate
+    /// detection run out of the link first.
+    pub fn add_address6(
+        &mut self,
+        index: u32,
+        address: std::net::Ipv6Addr,
+        prefix: u8,
+    ) -> io::Result<()> {
+        const IFA_F_NODAD: u8 = 0x02;
+        let mut payload = vec![libc::AF_INET6 as u8, prefix, IFA_F_NODAD, 0];
+        payload.extend_from_slice(&index.to_ne_bytes());
+        attr(&mut payload, IFA_LOCAL, &address.octets());
+        attr(&mut payload, IFA_ADDRESS, &address.octets());
+        self.change(RTM_NEWADDR, NLM_F_CREATE | NLM_F_EXCL, &payload)
+    }
+
+    /// `ip -6 neigh add proxy ADDRESS dev INDEX`: the link answers neighbour solicitations
+    /// for `address` with its own MAC (when `proxy_ndp` is on for it).
+    pub fn add_proxy_neighbour6(
+        &mut self,
+        index: u32,
+        address: std::net::Ipv6Addr,
+    ) -> io::Result<()> {
+        const NUD_PERMANENT: u16 = 0x80;
+        const NTF_PROXY: u8 = 0x08;
+        // struct ndmsg: family, two pad bytes, ifindex, state, flags, type.
+        let mut payload = vec![libc::AF_INET6 as u8, 0, 0, 0];
+        payload.extend_from_slice(&(index as i32).to_ne_bytes());
+        payload.extend_from_slice(&NUD_PERMANENT.to_ne_bytes());
+        payload.push(NTF_PROXY);
+        payload.push(0);
+        attr(&mut payload, NDA_DST, &address.octets());
+        self.change(RTM_NEWNEIGH, NLM_F_CREATE | NLM_F_EXCL, &payload)
+    }
+
     /// `ip addr del ADDRESS/PREFIX dev INDEX`.
     pub fn del_address(
         &mut self,
@@ -773,6 +834,7 @@ pub fn link_name(index: u32) -> Option<String> {
 
 const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
 const TUNSETPERSIST: libc::c_ulong = 0x4004_54cb;
+const IFF_TUN: libc::c_short = 0x0001;
 const IFF_TAP: libc::c_short = 0x0002;
 const IFF_NO_PI: libc::c_short = 0x1000;
 
@@ -838,6 +900,17 @@ pub fn add_attached_tap(name: &str) -> io::Result<OwnedFd> {
     attach_tap(
         name,
         IFF_TAP | IFF_NO_PI | IFF_VNET_HDR,
+        libc::O_CLOEXEC | libc::O_NONBLOCK,
+    )
+}
+
+/// `ip tuntap add NAME mode tun`, attached: an L3 device that carries bare IP packets (no
+/// packet-information header) and exists for as long as the returned descriptor, or a
+/// copy of it, is open. Non-blocking, so whoever reads it can poll it.
+pub fn add_tun(name: &str) -> io::Result<OwnedFd> {
+    attach_tap(
+        name,
+        IFF_TUN | IFF_NO_PI,
         libc::O_CLOEXEC | libc::O_NONBLOCK,
     )
 }

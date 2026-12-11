@@ -4980,6 +4980,10 @@ pub async fn restore_from_snapshot(
         if let Some(mtu) = network_config.guest_mtu {
             mmds_latest["guest-mtu"] = serde_json::json!(mtu);
         }
+        // The same gateway route the restore-only vsock document carries.
+        if let Some(through_proxy) = network_config.gateway_through_egress_proxy {
+            mmds_latest["gateway-through-egress-proxy"] = serde_json::json!(through_proxy);
+        }
         // The command the guest runs in the container before the restored VM is
         // published (`--on-restore`). The guest skips it when its container has not
         // started yet, which is every restore of a pre-start snapshot.

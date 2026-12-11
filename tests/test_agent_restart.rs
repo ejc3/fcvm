@@ -363,6 +363,94 @@ async fn a_restored_clones_restarted_agent_keeps_the_clones_ipv6_address() -> Re
     deleted
 }
 
+/// The rules of the guest's gateway chain, `FCVM-GATEWAY`, in both families.
+async fn gateway_chain(vm: u32) -> Result<String> {
+    common::exec_in_vm(
+        vm,
+        &["/usr/sbin/iptables -w -t nat -S FCVM-GATEWAY && /usr/sbin/ip6tables -w -t nat -S FCVM-GATEWAY"],
+    )
+    .await
+    .context("reading the guest's gateway chain")
+}
+
+/// A snapshot made under pasta, restored under the TUN stack, sends gateway TCP through the
+/// egress proxy, as its restore document says: the gateway chain is empty. An agent killed
+/// after the restore is replaced by one that reads the boot's plan, which said pasta; it
+/// keeps the chain the restore set rather than putting pasta's rule back.
+#[tokio::test]
+async fn a_restored_clones_restarted_agent_keeps_the_restores_gateway_route() -> Result<()> {
+    let (base_name, clone_name, snapshot_name, _) = common::unique_names("agent-death-gw");
+    let mut running: Vec<(tokio::process::Child, u32)> = Vec::new();
+    let checked: Result<()> = async {
+        let (base, base_vm, _) = common::spawn_fcvm_with_env_and_log_path(
+            &[
+                "podman",
+                "run",
+                "--name",
+                &base_name,
+                "--network",
+                "rootless",
+                "--rootless-stack",
+                "pasta",
+                "--health-check",
+                "http://localhost:80",
+                common::TEST_IMAGE,
+            ],
+            &[("FCVM_NO_SNAPSHOT", "1")],
+        )
+        .await
+        .context("spawning the source VM")?;
+        running.push((base, base_vm));
+        common::poll_health_by_pid(base_vm, 300).await?;
+        let pasta_chain = gateway_chain(base_vm).await?;
+        anyhow::ensure!(
+            pasta_chain.contains("-A FCVM-GATEWAY -d 10.0.2.0/24 -p tcp -j ACCEPT"),
+            "under pasta the gateway chain should accept the guest subnet:\n{pasta_chain}"
+        );
+        common::create_snapshot_by_pid(base_vm, &snapshot_name).await?;
+        common::kill_process(base_vm).await;
+
+        let (clone, clone_vm, clone_log) = common::spawn_fcvm_with_env_and_log_path(
+            &[
+                "snapshot",
+                "run",
+                "--snapshot",
+                &snapshot_name,
+                "--name",
+                &clone_name,
+                "--rootless-stack",
+                "tun",
+            ],
+            &[],
+        )
+        .await
+        .context("spawning the clone")?;
+        running.push((clone, clone_vm));
+        common::poll_health_by_pid(clone_vm, 180).await?;
+        let restored = gateway_chain(clone_vm).await?;
+        anyhow::ensure!(
+            !restored.contains("-A FCVM-GATEWAY"),
+            "under the TUN stack the gateway chain should be empty:\n{restored}"
+        );
+
+        kill_and_require_take_over(clone_vm, &clone_log, 1).await?;
+        let taken_over = gateway_chain(clone_vm).await?;
+        anyhow::ensure!(
+            !taken_over.contains("-A FCVM-GATEWAY"),
+            "the agent that took over put back the boot's gateway route:\n{taken_over}"
+        );
+        Ok(())
+    }
+    .await;
+    for (mut child, vm) in running.into_iter().rev() {
+        common::kill_process(vm).await;
+        let _ = child.wait().await;
+    }
+    let deleted = common::delete_snapshot(&snapshot_name).await;
+    checked?;
+    deleted
+}
+
 /// A container user's container (rootless podman, `--user`) is taken over too: its process
 /// is kept across the agent's death, and an exec in it works through the new agent. Such a
 /// container is not in the unit's `container/` cgroup with its podman client but in a

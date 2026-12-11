@@ -691,6 +691,7 @@ impl FirecrackerConfig {
                     "ntp_servers": runtime.ntp_servers,
                     "transparent_hugepage": runtime.transparent_hugepage,
                     "guest_mtu": runtime.guest_mtu,
+                    "gateway_through_egress_proxy": runtime.gateway_through_egress_proxy,
                 },
             }
         });
@@ -751,6 +752,9 @@ pub struct MmdsRuntime {
     /// The MTU fc-agent sets on eth0 before the container starts
     /// (`NetworkConfig::guest_mtu`), or none to keep the guest's own.
     pub guest_mtu: Option<u32>,
+    /// Whether fc-agent sends guest TCP to the gateway through the egress proxy
+    /// (`NetworkConfig::gateway_through_egress_proxy`).
+    pub gateway_through_egress_proxy: bool,
 }
 
 #[cfg(test)]
@@ -817,6 +821,7 @@ mod tests {
             host_clock: std::time::Duration::ZERO,
             transparent_hugepage: None,
             guest_mtu: None,
+            gateway_through_egress_proxy: false,
             ntp_servers: vec![],
         }
     }
@@ -1520,6 +1525,7 @@ mod tests {
             ntp_servers: vec![],
             transparent_hugepage: None,
             guest_mtu: None,
+            gateway_through_egress_proxy: false,
         });
 
         assert_eq!(
@@ -1531,6 +1537,22 @@ mod tests {
             plan.pointer("/latest/container-plan/published_guest_ports"),
             Some(&serde_json::json!(["80", "81"]))
         );
+    }
+
+    /// fc-agent reads `container-plan.gateway_through_egress_proxy` (fc-agent
+    /// `Plan.gateway_through_egress_proxy`) to route guest TCP to the gateway.
+    #[test]
+    fn mmds_carries_the_gateway_route() {
+        for through_proxy in [true, false] {
+            let plan = test_config().to_mmds_json(MmdsRuntime {
+                gateway_through_egress_proxy: through_proxy,
+                ..test_mmds_runtime()
+            });
+            assert_eq!(
+                plan.pointer("/latest/container-plan/gateway_through_egress_proxy"),
+                Some(&serde_json::json!(through_proxy))
+            );
+        }
     }
 
     /// fc-agent reads `container-plan.guest_mtu` (fc-agent `Plan.guest_mtu`) and sets
@@ -1575,6 +1597,7 @@ mod tests {
             ntp_servers: vec![],
             transparent_hugepage: None,
             guest_mtu: None,
+            gateway_through_egress_proxy: false,
         };
         let plan = test_config().to_mmds_json(runtime(Some("/dev/vdc")));
         assert_eq!(

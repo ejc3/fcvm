@@ -842,6 +842,7 @@ impl NetworkManager for BridgedNetwork {
             https_proxy: proxies.https_url,
             namespace_name: None,
             guest_mtu: None,
+            gateway_through_egress_proxy: None,
         })
     }
 

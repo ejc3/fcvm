@@ -3142,24 +3142,34 @@ pub async fn get_host_primary_ip() -> anyhow::Result<String> {
 /// What one `podman run` decided about the snapshot cache, from the line it logs
 /// when it decides: which kind of start, and the snapshot key the line names.
 pub fn cache_choice(log: &std::path::Path) -> Option<(&'static str, String)> {
-    let text = std::fs::read_to_string(log).ok()?;
-    text.lines().find_map(|line| {
-        let which = if line.contains("Startup snapshot hit!") {
-            "startup snapshot"
-        } else if line.contains("Pre-start snapshot hit!") {
-            "pre-start snapshot"
-        } else if line.contains("Snapshot miss, will create snapshot") {
-            "cold boot"
-        } else {
-            return None;
-        };
-        let key = line
-            .split("snapshot_key=")
-            .nth(1)?
-            .split_whitespace()
-            .next()?;
-        Some((which, key.to_string()))
-    })
+    cache_choices(log).into_iter().next()
+}
+
+/// Every snapshot cache decision one `podman run` logged, in order. A pre-start snapshot
+/// hit whose restore failed is followed by the cold boot it fell back to.
+pub fn cache_choices(log: &std::path::Path) -> Vec<(&'static str, String)> {
+    let Ok(text) = std::fs::read_to_string(log) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| {
+            let which = if line.contains("Startup snapshot hit!") {
+                "startup snapshot"
+            } else if line.contains("Pre-start snapshot hit!") {
+                "pre-start snapshot"
+            } else if line.contains("Snapshot miss, will create snapshot") {
+                "cold boot"
+            } else {
+                return None;
+            };
+            let key = line
+                .split("snapshot_key=")
+                .nth(1)?
+                .split_whitespace()
+                .next()?;
+            Some((which, key.to_string()))
+        })
+        .collect()
 }
 
 /// The startup snapshot one `podman run` or `podman prepare` uses, from the line it logs

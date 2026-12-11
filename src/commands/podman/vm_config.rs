@@ -975,6 +975,7 @@ pub(super) fn build_boot_plan_json(
         ntp_servers: host_ntp_servers(),
         transparent_hugepage: vm_state.config.guest_thp.clone(),
         guest_mtu: network_config.guest_mtu,
+        gateway_through_egress_proxy: network_config.gateway_through_egress_proxy.unwrap_or(false),
     };
 
     launch_config.to_mmds_json(runtime)
