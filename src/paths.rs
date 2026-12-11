@@ -76,10 +76,20 @@ fn resolve_data_dir(configured: &str) -> PathBuf {
 }
 
 fn resolve_data_dir_from(env: Option<std::ffi::OsString>, configured: &str) -> PathBuf {
-    match env {
-        Some(env) => absolute(PathBuf::from(env), "FCVM_DATA_DIR"),
-        None => absolute(PathBuf::from(configured), "paths.data_dir"),
+    let (path, source) = match env {
+        Some(env) => (PathBuf::from(env), "FCVM_DATA_DIR"),
+        None => (PathBuf::from(configured), "paths.data_dir"),
+    };
+    if path
+        .components()
+        .any(|component| component == std::path::Component::ParentDir)
+    {
+        // `std::path::absolute` keeps `..`, and the path then names a directory its own
+        // components do not: `<root>/data/..` is not recognised as `<root>/data`'s parent
+        // when the data directory is made, so it is made without its shared directory.
+        panic!("{source} {path:?} holds a `..` component. Give the data directory without one");
     }
+    absolute(path, source)
 }
 
 /// The configured assets_dir, as an absolute path.
@@ -108,9 +118,18 @@ fn absolute(path: PathBuf, source: &str) -> PathBuf {
 
 /// Initialize directories with default values (no config file required).
 /// Used for commands like --generate-config that don't need an existing config.
+///
+/// FCVM_DATA_DIR still names the data directory, as it does for every command that loads the
+/// config: `fcvm fleet` starts here and makes directories under it.
 pub fn init_with_defaults() {
-    let _ = DATA_DIR.set(PathBuf::from(DEFAULT_BASE_DIR));
+    let _ = DATA_DIR.set(default_data_dir_from(std::env::var_os("FCVM_DATA_DIR")));
     let _ = ASSETS_DIR.set(PathBuf::from(DEFAULT_BASE_DIR));
+}
+
+/// The data directory when no config is loaded: `env` (FCVM_DATA_DIR) when set, else the
+/// default base directory.
+fn default_data_dir_from(env: Option<std::ffi::OsString>) -> PathBuf {
+    resolve_data_dir_from(env, DEFAULT_BASE_DIR)
 }
 
 /// Initialize directories with explicit paths (for testing).
@@ -290,7 +309,6 @@ pub(crate) fn make_dir_holding(
     child_mode: u32,
     mode: u32,
 ) -> std::io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let context = |error: std::io::Error, what: String| {
         std::io::Error::new(error.kind(), format!("{what}: {error}"))
     };
@@ -328,18 +346,18 @@ pub(crate) fn make_dir_holding(
     let staged_name = format!(".fcvm-staged.{}", uuid::Uuid::new_v4().simple());
     let staged = parent.join(&staged_name);
     let inner = staged.join(child);
-    std::fs::DirBuilder::new()
-        .mode(mode)
-        .create(&staged)
+    // Everything below the parent is made and changed through descriptors, never by path,
+    // so a directory another user swaps in for `staged` or `child` is never followed.
+    // The outer directory keeps the umask's bits, as a mkdir does; only `child` is exact.
+    let staged_fd = mkdir_at(&parent_fd, std::ffi::OsStr::new(&staged_name), mode, || {})
         .map_err(|error| context(error, format!("creating {}", staged.display())))?;
+    let renamed = std::cell::Cell::new(false);
     let made = (|| -> std::io::Result<()> {
-        std::fs::DirBuilder::new()
-            .mode(child_mode)
-            .create(&inner)
-            .map_err(|error| context(error, format!("creating {}", inner.display())))?;
-        // The umask cleared some of the bits.
-        std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(child_mode))
-            .map_err(|error| context(error, format!("setting the mode of {}", inner.display())))?;
+        let inner_fd = mkdir_exact_at(&staged_fd, std::ffi::OsStr::new(child), child_mode, || {
+            between_mkdir_and_chmod(&staged, child)
+        })
+        .map_err(|error| context(error, format!("creating {}", inner.display())))?;
+        drop(inner_fd);
         failpoint::hit("paths.dir_holding.pre_rename");
         match nix::fcntl::renameat2(
             &parent_fd,
@@ -348,7 +366,10 @@ pub(crate) fn make_dir_holding(
             name,
             nix::fcntl::RenameFlags::RENAME_NOREPLACE,
         ) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                renamed.set(true);
+                Ok(())
+            }
             // Another process made it first, or something that is not a directory (a
             // dangling symlink) is there.
             Err(nix::errno::Errno::EEXIST) if dir.is_dir() => Ok(()),
@@ -363,10 +384,94 @@ pub(crate) fn make_dir_holding(
             )),
         }
     })();
-    // What was not renamed into place; after the rename these name nothing.
-    let _ = std::fs::remove_dir(&inner);
-    let _ = std::fs::remove_dir(&staged);
+    // What was not renamed into place. After the rename `staged_fd` is the data directory
+    // itself, so nothing is removed through it then.
+    if !renamed.get() {
+        let _ = nix::unistd::unlinkat(
+            &staged_fd,
+            std::ffi::OsStr::new(child),
+            nix::unistd::UnlinkatFlags::RemoveDir,
+        );
+        let _ = nix::unistd::unlinkat(
+            &parent_fd,
+            std::ffi::OsStr::new(&staged_name),
+            nix::unistd::UnlinkatFlags::RemoveDir,
+        );
+    }
     made
+}
+
+/// Make the directory `name` in the directory `dirfd` (`mkdirat`), then give it exactly the
+/// permission bits `mode`, which the umask cleared some of, with `fchmod` on a descriptor
+/// opened `O_NOFOLLOW | O_DIRECTORY`. A chmod by path would look the name up again and follow
+/// a symlink another user put there after the mkdir, and change its target. `between` runs
+/// after the mkdir and before the descriptor is opened (a seam for the test that swaps the
+/// entry); a name that is no longer the directory made fails the open.
+pub(crate) fn mkdir_exact_at(
+    dirfd: &impl std::os::fd::AsFd,
+    name: &std::ffi::OsStr,
+    mode: u32,
+    between: impl FnOnce(),
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
+    let fd = mkdir_at(dirfd, name, mode, between)?;
+    // An O_PATH descriptor takes no fchmod, and the directory may have lost owner-read to
+    // the umask, so it cannot be opened for reading. A chmod of /proc/self/fd/N acts on the
+    // inode the descriptor holds, with no lookup of `name`.
+    std::fs::set_permissions(
+        format!("/proc/self/fd/{}", fd.as_raw_fd()),
+        std::fs::Permissions::from_mode(mode),
+    )?;
+    Ok(fd)
+}
+
+/// [`mkdir_exact_at`] without the mode change: the directory has the bits `mode` less the
+/// umask, as after a mkdir, and is returned as a descriptor opened without following a
+/// symlink.
+fn mkdir_at(
+    dirfd: &impl std::os::fd::AsFd,
+    name: &std::ffi::OsStr,
+    mode: u32,
+    between: impl FnOnce(),
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    use nix::fcntl::{openat, OFlag};
+    use nix::sys::stat::{mkdirat, Mode};
+    mkdirat(dirfd, name, Mode::from_bits_truncate(mode))?;
+    between();
+    Ok(openat(
+        dirfd,
+        name,
+        OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?)
+}
+
+/// Test seam: runs between the mkdir of `<staged>/<child>` and the open of it.
+#[cfg(not(test))]
+fn between_mkdir_and_chmod(_staged: &Path, _child: &str) {}
+
+#[cfg(test)]
+fn between_mkdir_and_chmod(staged: &Path, child: &str) {
+    between_mkdir_and_chmod_at(&staged.join(child));
+}
+
+#[cfg(not(test))]
+pub(crate) fn between_mkdir_and_chmod_at(_made: &Path) {}
+
+/// Runs every registered hook on the directory just made. A hook ignores paths outside the
+/// directory its test made, since tests run in parallel.
+#[cfg(test)]
+pub(crate) fn between_mkdir_and_chmod_at(made: &Path) {
+    for hook in tests_seam::HOOKS.lock().unwrap().iter() {
+        hook(made);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests_seam {
+    pub(crate) type Hook = Box<dyn Fn(&std::path::Path) + Send>;
+    pub(crate) static HOOKS: std::sync::Mutex<Vec<Hook>> = std::sync::Mutex::new(Vec::new());
 }
 
 /// [`ensure_dir`] on a blocking thread, for async callers.
@@ -1066,6 +1171,32 @@ mod ensure_dir_tests {
 mod data_dir_override_tests {
     use super::*;
 
+    /// `fcvm fleet` initialises with [`init_with_defaults`], which ignored FCVM_DATA_DIR
+    /// (#2471), so a `--out` inside it was made with a plain mkdir.
+    #[test]
+    fn the_default_paths_follow_fcvm_data_dir() {
+        assert_eq!(
+            default_data_dir_from(Some("/mnt/other/data".into())),
+            PathBuf::from("/mnt/other/data")
+        );
+        assert_eq!(default_data_dir_from(None), PathBuf::from(DEFAULT_BASE_DIR));
+    }
+
+    /// A `..` in the data directory is refused: `ensure_dir` of `<root>/data/..` is not
+    /// recognised as the data directory's parent, so the data directory was made by a plain
+    /// mkdir, empty (#2471).
+    #[test]
+    #[should_panic(expected = "holds a `..` component")]
+    fn a_data_dir_with_a_parent_component_is_refused() {
+        resolve_data_dir_from(Some("/mnt/root/data/../data".into()), "/mnt/store");
+    }
+
+    #[test]
+    #[should_panic(expected = "holds a `..` component")]
+    fn a_configured_data_dir_with_a_parent_component_is_refused() {
+        resolve_data_dir_from(None, "/mnt/root/../store");
+    }
+
     #[test]
     fn fcvm_data_dir_overrides_the_configured_data_dir() {
         assert_eq!(
@@ -1121,6 +1252,85 @@ mod data_dir_override_tests {
 mod data_dir_creation_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    /// The data directory keeps the umask's bits, as it did when made with a mkdir; only the
+    /// shared directory inside it gets an exact mode. A chmod of the outer directory would
+    /// make it 0777 under umask 0022.
+    #[test]
+    fn a_data_directory_made_holding_an_entry_keeps_the_umask() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let old = nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o027));
+        let made = ensure_data_dir(&data);
+        nix::sys::stat::umask(old);
+        made.unwrap();
+        assert_eq!(
+            std::fs::metadata(&data).unwrap().permissions().mode() & 0o7777,
+            0o750
+        );
+        assert_eq!(
+            std::fs::metadata(data.join("reclaim"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o1777
+        );
+    }
+
+    /// A umask that clears owner-read still gets the shared directory its exact mode.
+    #[test]
+    fn make_dir_holding_sets_the_exact_mode_under_a_umask_that_clears_owner_read() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let old = nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o477));
+        let made = ensure_data_dir(&data);
+        nix::sys::stat::umask(old);
+        made.unwrap();
+        assert_eq!(
+            std::fs::metadata(data.join("reclaim"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o1777
+        );
+    }
+
+    /// Swaps the directory a maker just made for a symlink to `target`.
+    fn swap_in_symlink_to(root: &Path, target: &Path) {
+        let (root, target) = (root.to_path_buf(), target.to_path_buf());
+        tests_seam::HOOKS
+            .lock()
+            .unwrap()
+            .push(Box::new(move |made| {
+                if made.starts_with(&root) {
+                    std::fs::remove_dir(made).unwrap();
+                    std::os::unix::fs::symlink(&target, made).unwrap();
+                }
+            }));
+    }
+
+    /// The mode of a directory made inside a missing data directory is set through a
+    /// descriptor. A symlink put where the directory was made, between the mkdir and the mode
+    /// change, must not have its target chmodded (#2471).
+    #[test]
+    fn make_dir_holding_does_not_chmod_through_a_symlink_swapped_in_after_the_mkdir() {
+        let root = tempfile::tempdir().unwrap();
+        let victim = root.path().join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mine = root.path().join("mine");
+        std::fs::create_dir(&mine).unwrap();
+        swap_in_symlink_to(&mine, &victim);
+        let result = make_dir_holding(&mine.join("data"), "reclaim", 0o1777, 0o777);
+        assert!(result.is_err(), "the swapped entry must be refused");
+        assert_eq!(
+            std::fs::metadata(&victim).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+        assert!(!mine.join("data").exists(), "nothing is published");
+    }
 
     /// Every way fcvm makes a missing data directory reaches the staged rename of
     /// [`make_dir_holding`] with the data directory still absent, so no caller shows it empty
