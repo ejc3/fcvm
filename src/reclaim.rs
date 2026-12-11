@@ -375,7 +375,7 @@ pub fn owner_dir_under(data_dir: &Path, area: &str) -> Result<PathBuf> {
         // never the one changed.
         let data_fd = nix::fcntl::open(
             data_dir,
-            nix::fcntl::OFlag::O_RDONLY
+            nix::fcntl::OFlag::O_PATH
                 | nix::fcntl::OFlag::O_DIRECTORY
                 | nix::fcntl::OFlag::O_CLOEXEC,
             nix::sys::stat::Mode::empty(),
@@ -4654,6 +4654,22 @@ mod tests {
 mod owner_dir_chmod_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    /// A data directory that can be written and searched but not read still takes the shared
+    /// directory: the descriptor made to reach it needs no read permission.
+    #[test]
+    fn owner_dir_under_needs_no_read_permission_on_the_data_directory() {
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let made = owner_dir_under(&data, "owners-test");
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        made.unwrap();
+    }
 
     /// The shared directory's mode is set through a descriptor: a symlink put where it was
     /// made, between the mkdir and the mode change, must not have its target chmodded
