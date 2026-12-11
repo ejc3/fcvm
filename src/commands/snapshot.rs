@@ -4313,6 +4313,7 @@ async fn cmd_snapshot_run_inner(
                 .with_pooling(clone_may_pool(
                     vmm_takes_a_tap_queue,
                     vm_state.confinement.is_some(),
+                    args.write_set_probe,
                 ));
             Box::new(net)
         }
@@ -7247,9 +7248,10 @@ async fn record_diff_parent(
 /// take the slot's TAP queue (`vmm_takes_a_tap_queue`), and it must not be confined. A
 /// confined VMM on a pooled slot would use that inherited queue too, which needs no attach
 /// and so no CAP_NET_ADMIN, but no test runs a confined clone on a pool yet, so a confined
-/// clone builds its own namespace until one does.
-fn clone_may_pool(vmm_takes_a_tap_queue: bool, confined: bool) -> bool {
-    vmm_takes_a_tap_queue && !confined
+/// clone builds its own namespace until one does. `snapshot create`'s write-set probe
+/// (`write_set_probe`) never pools: the pool is for clones.
+fn clone_may_pool(vmm_takes_a_tap_queue: bool, confined: bool, write_set_probe: bool) -> bool {
+    vmm_takes_a_tap_queue && !confined && !write_set_probe
 }
 
 /// Removes a stopped memory server's socket. The server's own `Drop` unlinks it when the
@@ -7281,9 +7283,16 @@ mod tests {
 
     #[test]
     fn a_confined_clone_builds_its_own_namespace() {
-        assert!(super::clone_may_pool(true, false));
-        assert!(!super::clone_may_pool(true, true));
-        assert!(!super::clone_may_pool(false, false));
+        assert!(super::clone_may_pool(true, false, false));
+        assert!(!super::clone_may_pool(true, true, false));
+        assert!(!super::clone_may_pool(false, false, false));
+    }
+
+    /// `snapshot create`'s write-set probe never takes a pooled namespace: the pool is for
+    /// clones, and a create must leave it as it found it (`tests/test_netpool.rs`).
+    #[test]
+    fn the_write_set_probe_takes_no_pooled_namespace() {
+        assert!(!super::clone_may_pool(true, false, true));
     }
 
     /// Only the File backend carries a write set: its sidecar is named in the branch that
