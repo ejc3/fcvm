@@ -676,7 +676,7 @@ guest_kvm = true
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
 kernel_sha = "1ed1be523a6e"
-kernel_artifact_sha256 = "93baedd4283b7f3b11d6adf5cb55720b471064e9dd60438eb07c2027c23249fd"
+kernel_artifact_sha256 = "9a36db30ba5d1d4f7680daa52a45b34a7990572b84d64e1503aff7e2fccecc22"
 
 # Build configuration - these files determine when kernel needs rebuilding
 # SHA is computed from contents of all files matching these patterns
