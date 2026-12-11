@@ -360,7 +360,9 @@ pub(crate) fn port_forward_bind_addr(
             mapping.host_port
         )
     })?;
-    Ok(SocketAddr::new(ip, mapping.host_port))
+    // An IPv4-mapped HOSTIP is the IPv4 address: an IPv6 socket that takes IPv6 clients
+    // only (the rootless TUN stack's) cannot bind it.
+    Ok(SocketAddr::new(ip.to_canonical(), mapping.host_port))
 }
 
 /// Listen on `addr` for a port forward.
@@ -1461,6 +1463,26 @@ mod tests {
         std::net::Ipv4Addr::new(127, 128 | slot, (pid >> 8) as u8, pid as u8)
     }
 
+    /// An IPv4-mapped HOSTIP binds on the rootless TUN stack, whose IPv6 sockets take IPv6
+    /// clients only and so could not bind it (EINVAL), for TCP and for UDP.
+    #[tokio::test]
+    async fn an_ipv4_mapped_host_address_binds_on_the_tun_stack() {
+        let ip = format!("::ffff:{}", test_ip(9));
+        let tcp = mapping(Some(&ip), 0);
+        let mut udp = mapping(Some(&ip), 0);
+        udp.proto = super::super::types::Protocol::Udp;
+        let listeners = bind_port_forwards_as("127.0.0.5", &[tcp], PortListeners::default(), true)
+            .expect("binding a TCP port forward on an IPv4-mapped address");
+        assert!(listeners[0].local_addr().unwrap().is_ipv4());
+        let sockets = super::super::udp_publish::bind_udp_forwards(
+            "127.0.0.5",
+            &[udp],
+            &mut PortListeners::default(),
+        )
+        .expect("binding a UDP port forward on an IPv4-mapped address");
+        assert!(sockets[0].local_addr().unwrap().is_ipv4());
+    }
+
     #[test]
     fn a_mapping_binds_its_own_host_address_or_the_vm_loopback() {
         let bind = |host_ip, host_port| {
@@ -1476,6 +1498,10 @@ mod tests {
         assert_eq!(bind(Some("0.0.0.0"), 80), Ok("0.0.0.0:80".to_string()));
         assert_eq!(bind(Some("::"), 80), Ok("[::]:80".to_string()));
         assert_eq!(bind(Some("::1"), 443), Ok("[::1]:443".to_string()));
+        assert_eq!(
+            bind(Some("::ffff:127.0.0.1"), 80),
+            Ok("127.0.0.1:80".to_string())
+        );
 
         let error = bind(Some("localhost"), 8080).unwrap_err();
         assert!(

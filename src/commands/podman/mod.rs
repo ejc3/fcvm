@@ -997,20 +997,6 @@ fn validate_nfs_network(args: &RunArgs) -> Result<()> {
     Ok(())
 }
 
-/// The TUN stack refuses published ports when it sets the namespace up. The stack is not
-/// in the snapshot key, so a cache hit would skip that refusal; this one runs before the
-/// lookup, so a hit and a cold boot refuse the same runs.
-fn validate_rootless_stack_publish(args: &RunArgs, port_mappings: &[PortMapping]) -> Result<()> {
-    anyhow::ensure!(
-        !(matches!(args.network, NetworkMode::Rootless)
-            && args.rootless_stack == crate::cli::RootlessStack::Tun
-            && !port_mappings.is_empty()),
-        "--publish is not supported with --rootless-stack tun yet; use the default stack \
-         (pasta) for a VM with published ports"
-    );
-    Ok(())
-}
-
 /// `--gpu` devices are attached when fcvm restores the pre-start snapshot, which is
 /// taken without them. A run that never restores that snapshot would run without them.
 fn validate_gpu_run(args: &RunArgs, lifecycle: &PodmanLifecycle, no_snapshot: bool) -> Result<()> {
@@ -1742,7 +1728,6 @@ async fn prepare_vm_for_lifecycle(
     }
 
     let port_mappings = publish_mappings(&args)?;
-    validate_rootless_stack_publish(&args, &port_mappings)?;
 
     // Parse the volume mappings (HOST:GUEST[:ro]) and refuse a mount point
     // inside a read-only map that does not have it. Done before the kernel,
@@ -2501,7 +2486,10 @@ async fn prepare_vm_for_lifecycle(
                 let net =
                     PastaNetwork::new(vm_id.clone(), tap_device.clone(), port_mappings.clone())
                         .with_loopback_ip(loopback_ip)
-                        .with_dns_server(args.dns.clone());
+                        .with_dns_server(args.dns.clone())
+                        .with_publish_limit_per_source(
+                            args.publish_limit_per_source.map(|n| n as usize),
+                        );
                 Box::new(match args.rootless_stack {
                     crate::cli::RootlessStack::Pasta => net,
                     crate::cli::RootlessStack::Tun => net.with_tun_stack(),
@@ -5838,42 +5826,6 @@ mod tests {
         assert!(
             checked < looked_up,
             "--nfs is checked after the snapshot cache lookup"
-        );
-    }
-
-    /// `--publish` with the TUN stack is refused before the snapshot cache is looked up,
-    /// so a prepare or run that hits a snapshot made under pasta is refused as a cold
-    /// boot is.
-    #[test]
-    fn tun_with_published_ports_is_refused_before_the_cache_lookup() {
-        let mut args = test_args();
-        args.network = NetworkMode::Rootless;
-        args.rootless_stack = crate::cli::RootlessStack::Tun;
-        args.publish = vec!["8080:80".to_string()];
-        let mappings = publish_mappings(&args).unwrap();
-        let error = validate_rootless_stack_publish(&args, &mappings).expect_err("tun --publish");
-        assert!(
-            error
-                .to_string()
-                .contains("--publish is not supported with --rootless-stack tun"),
-            "{error}"
-        );
-        args.rootless_stack = crate::cli::RootlessStack::Pasta;
-        validate_rootless_stack_publish(&args, &mappings).expect("pasta --publish");
-        args.rootless_stack = crate::cli::RootlessStack::Tun;
-        args.publish.clear();
-        validate_rootless_stack_publish(&args, &publish_mappings(&args).unwrap())
-            .expect("tun without --publish");
-        let prepare = include_str!("mod.rs");
-        let checked = prepare
-            .find("validate_rootless_stack_publish(&args, &port_mappings)?;")
-            .expect("never checked");
-        let looked_up = prepare
-            .find("check_podman_snapshot(")
-            .expect("no cache lookup");
-        assert!(
-            checked < looked_up,
-            "--publish with tun is checked after the snapshot cache lookup"
         );
     }
 

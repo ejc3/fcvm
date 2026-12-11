@@ -1586,13 +1586,13 @@ pub struct RunArgs {
     #[arg(long, action = clap::ArgAction::Append, value_delimiter=',')]
     pub publish: Vec<String>,
 
-    /// Routed networking: refuse a client of a published port, by closing it without a byte,
-    /// while its source holds N connections on this VM's published ports. A source is an
-    /// IPv4 address or an IPv6 /64. Loopback, private (10/8, 172.16/12, 192.168/16,
-    /// 100.64/10, fc00::/7) and link-local sources are not counted: they are this host's
-    /// own relays. The guest sees every relayed client come from the relay, so it cannot
-    /// count them itself. Not part of any snapshot key. The other network modes, which do
-    /// not relay published ports through fcvm, ignore it.
+    /// Routed networking and the rootless TUN stack (`--rootless-stack tun`), which relay
+    /// published TCP ports through fcvm: refuse a client of a published port, by closing it
+    /// without a byte, while its source holds N connections on this VM's published ports. A
+    /// source is an IPv4 address or an IPv6 /64. Loopback, private (10/8, 172.16/12,
+    /// 192.168/16, 100.64/10, fc00::/7) and link-local sources are not counted: they are this
+    /// host's own relays. The guest sees every relayed client come from the relay, so it
+    /// cannot count them itself. Not part of any snapshot key. The other modes ignore it.
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     pub publish_limit_per_source: Option<u32>,
 
@@ -2205,13 +2205,13 @@ pub struct SnapshotRunArgs {
     #[arg(long, action = clap::ArgAction::Append, value_delimiter = ',')]
     pub publish: Vec<String>,
 
-    /// Routed networking: refuse a client of a published port, by closing it without a byte,
-    /// while its source holds N connections on the clone's published ports. A source is an
-    /// IPv4 address or an IPv6 /64. Loopback, private (10/8, 172.16/12, 192.168/16,
-    /// 100.64/10, fc00::/7) and link-local sources are not counted: they are this host's
-    /// own relays. The guest sees every relayed client come from the relay, so it cannot
-    /// count them itself. Not part of any snapshot key. The other network modes, which do
-    /// not relay published ports through fcvm, ignore it.
+    /// Routed networking and the rootless TUN stack (`--rootless-stack tun`), which relay
+    /// published TCP ports through fcvm: refuse a client of a published port, by closing it
+    /// without a byte, while its source holds N connections on the clone's published ports. A
+    /// source is an IPv4 address or an IPv6 /64. Loopback, private (10/8, 172.16/12,
+    /// 192.168/16, 100.64/10, fc00::/7) and link-local sources are not counted: they are this
+    /// host's own relays. The guest sees every relayed client come from the relay, so it
+    /// cannot count them itself. Not part of any snapshot key. The other modes ignore it.
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     pub publish_limit_per_source: Option<u32>,
 
