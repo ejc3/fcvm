@@ -314,7 +314,7 @@ fn mincore(map: &memmap2::Mmap, offset: u64, vec: &mut [u8]) -> std::io::Result<
 
 /// Whether `mincore` answers for `path`'s page cache (`can_do_mincore`): the process owns the
 /// file, may override its owner (root), or may write it, checked with the effective ids.
-fn may_ask_residency(path: &Path) -> bool {
+pub(crate) fn may_ask_residency(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     let euid = nix::unistd::geteuid();
     let owned = std::fs::metadata(path).is_ok_and(|meta| meta.uid() == euid.as_raw());
