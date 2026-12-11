@@ -530,6 +530,53 @@ async fn assert_l1_dns_is_usable(fcvm_path: &std::path::Path, pid: u32) -> Resul
     }
 }
 
+/// The host's side of a nested run that has not finished: the load, and every thread of
+/// the outer fcvm (whose fuse-pipe server serves L1's map of the store, where L2's disk
+/// is) and of its children (the outer firecracker) with its state and wchan, and the
+/// kernel stack of each thread in D state (#2476).
+fn host_stall_state(outer_pid: u32) -> String {
+    let read = |path: String| std::fs::read_to_string(path).unwrap_or_default();
+    let mut out = format!("   host loadavg: {}", read("/proc/loadavg".into()));
+    let mut pids = vec![outer_pid];
+    if let Ok(tasks) = std::fs::read_dir(format!("/proc/{outer_pid}/task")) {
+        for task in tasks.flatten() {
+            let children = read(task.path().join("children").display().to_string());
+            pids.extend(
+                children
+                    .split_whitespace()
+                    .filter_map(|p| p.parse::<u32>().ok()),
+            );
+        }
+    }
+    for pid in pids {
+        let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+            continue;
+        };
+        let mut tids: Vec<u32> = tasks
+            .flatten()
+            .filter_map(|t| t.file_name().to_str()?.parse().ok())
+            .collect();
+        tids.sort_unstable();
+        for tid in tids {
+            let base = format!("/proc/{pid}/task/{tid}");
+            let comm = read(format!("{base}/comm"));
+            let stat = read(format!("{base}/stat"));
+            let state = stat
+                .rsplit_once(") ")
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .unwrap_or("?");
+            let wchan = read(format!("{base}/wchan"));
+            out.push_str(&format!("   {pid}/{tid} {state} {wchan} {}\n", comm.trim()));
+            if state == "D" {
+                for line in read(format!("{base}/stack")).lines() {
+                    out.push_str(&format!("       {line}\n"));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Test running fcvm inside an fcvm VM (single level nesting)
 ///
 /// This test:
@@ -770,24 +817,85 @@ except OSError as e:
         # owner's lock and undo its resources (#1393).
         NESTED_DATA=/mnt/fcvm-btrfs/nd/$(cut -c1-8 /proc/sys/kernel/random/uuid)
         mkdir -p $NESTED_DATA/state $NESTED_DATA/vm-disks
+        # The inner run goes in the background so that the state of one that
+        # stalls is taken while it is stalled (#2476): every 120 s, L1's load,
+        # memory, reclaim and pressure counters, pending FUSE requests (L2's
+        # disk is a file on L1's FUSE map of the host store), the state and
+        # wchan of every fcvm and firecracker thread, the kernel stacks of
+        # firecracker's threads and of every thread in D state, and what can
+        # be read in L2 through an exec.
         FCVM_DATA_DIR=$NESTED_DATA timeout 600 fcvm podman run \
             --name inner-test \
             --network bridged \
             --cmd "printf '%s_%s\n' NESTED_SUCCESS INNER_VM_WORKS" \
-            public.ecr.aws/nginx/nginx:alpine >"$inner_log" 2>&1
+            public.ecr.aws/nginx/nginx:alpine >"$inner_log" 2>&1 </dev/null &
+        inner=$!
+        started=$(date +%s)
+        stall_log=/tmp/inner-fcvm-stall.log
+        stall_state() {{
+            echo "=== inner fcvm still running $(( $(date +%s) - started )) s after its start ($(date -u +%T)) ==="
+            echo "--- L1 loadavg: $(cat /proc/loadavg)"
+            grep -E '^(MemTotal|MemFree|MemAvailable|Cached|AnonPages|Dirty|Writeback|WritebackTmp):' /proc/meminfo
+            grep -E '^(pgmajfault|workingset_refault_file|pgsteal_direct|allocstall_normal|oom_kill) ' /proc/vmstat
+            for f in memory io cpu; do echo "pressure $f: $(cat /proc/pressure/$f 2>/dev/null | tr '\n' ' ')"; done
+            echo "--- L1 FUSE connections ---"
+            for c in /sys/fs/fuse/connections/*; do
+                [ -d "$c" ] && echo "$c waiting=$(cat "$c/waiting") max_background=$(cat "$c/max_background")"
+            done
+            echo "--- L1 threads of fcvm and firecracker (pid tid stat wchan time comm) ---"
+            pids=$(ps -eo pid=,comm= | awk '$2 ~ /^(fcvm|firecracker)/ {{print $1}}')
+            for p in $pids; do ps -L -o pid=,tid=,stat=,wchan:32=,time=,comm= -p "$p"; done
+            echo "--- L1 kernel stacks: firecracker's threads, and every thread in D state ---"
+            tids=$(
+                for p in $pids; do
+                    case "$(cat /proc/$p/comm)" in firecracker*) ls /proc/$p/task ;; esac
+                done
+                ps -eLo tid=,stat= | awk '$2 ~ /^D/ {{print $1}}'
+            )
+            for t in $(printf '%s\n' $tids | sort -un); do
+                echo "-- tid $t $(cat /proc/$t/comm 2>/dev/null) wchan=$(cat /proc/$t/wchan 2>/dev/null)"
+                cat /proc/$t/stack 2>/dev/null
+            done
+            inner_fcvm=$(pgrep -P "$inner" -x fcvm)
+            [ -n "$inner_fcvm" ] || return 0
+            echo "--- L2, through fcvm exec (bounded at 30 s) ---"
+            FCVM_DATA_DIR=$NESTED_DATA RUST_LOG=warn timeout 30 fcvm exec --pid "$inner_fcvm" --vm -- sh -c '
+                echo "L2 loadavg: $(cat /proc/loadavg)"
+                grep -E "^(MemTotal|MemAvailable|Cached|AnonPages|Dirty|Writeback):" /proc/meminfo
+                ps -eo pid,stat,wchan:32,etime,comm
+                for p in $(pgrep -x podman) $(pgrep -x conmon) $(ps -eo pid=,stat= | awk "\$2 ~ /^D/ {{print \$1}}"); do
+                    echo "-- pid $p $(cat /proc/$p/comm)"
+                    cat /proc/$p/stack
+                done
+                ss -tnpi'
+            echo "fcvm exec into L2 exited $?"
+        }}
+        (while sleep 120; do stall_state; done) >"$stall_log" 2>&1 </dev/null &
+        watcher=$!
+        wait "$inner"
         rc=$?
+        kill $(pgrep -P "$watcher") "$watcher" 2>/dev/null
+        wait "$watcher" 2>/dev/null
         echo "INNER_FCVM_EXIT_CODE=$rc"
-        tail -c 131072 "$inner_log"
+        # The health monitor's line every 3 s fills the tail of a stalled run.
+        grep -v 'health check still failing' "$inner_log" | tail -c 131072
         rm -rf "$NESTED_DATA"
         if [ "$rc" -ne 0 ]; then
             echo "=== L1 dmesg tail ==="
             dmesg | tail -80
         fi
+        # Last, so that the first lines the test prints stay the exit status and
+        # the inner log; the test prints this section on its own.
+        if [ -s "$stall_log" ]; then
+            echo "=== INNER FCVM STALL STATE ==="
+            tail -c 262144 "$stall_log"
+            echo "=== END OF INNER FCVM STALL STATE ==="
+        fi
         exit "$rc"
     "#
     );
 
-    let output = tokio::process::Command::new(&fcvm_path)
+    let exec = tokio::process::Command::new(&fcvm_path)
         .args([
             "exec",
             "--pid",
@@ -800,9 +908,23 @@ except OSError as e:
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
-        .await
-        .context("running fcvm inside outer VM")?;
+        .output();
+    // While the inner run has not finished, the host's side of it every 120 s, the same
+    // interval as L1's own capture in the script above (#2476).
+    tokio::pin!(exec);
+    let mut tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + std::time::Duration::from_secs(120),
+        std::time::Duration::from_secs(120),
+    );
+    let output = loop {
+        tokio::select! {
+            output = &mut exec => break output.context("running fcvm inside outer VM")?,
+            _ = tick.tick() => println!(
+                "   === host state, inner run not finished ===\n{}",
+                host_stall_state(outer_pid)
+            ),
+        }
+    };
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -810,6 +932,12 @@ except OSError as e:
     println!("   Inner VM output:");
     for line in stdout.lines().take(20) {
         println!("     {}", line);
+    }
+    if let Some(start) = stdout.find("=== INNER FCVM STALL STATE ===") {
+        let end = stdout[start..]
+            .find("=== END OF INNER FCVM STALL STATE ===")
+            .map_or(stdout.len(), |at| start + at);
+        println!("{}", &stdout[start..end]);
     }
     if !stderr.is_empty() {
         println!("   Inner VM stderr (last 10 lines):");

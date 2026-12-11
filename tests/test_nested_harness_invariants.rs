@@ -393,3 +393,26 @@ fn no_test_mounts_a_hardcoded_home_config_directory_into_a_guest() {
         offenders.join("\n  ")
     );
 }
+
+/// The test prints the first 20 lines of the L1 script's stdout, and those have to stay
+/// the exit status and the inner fcvm's log, with L1's dmesg after them. The stall
+/// capture (#2476) is printed by the test on its own, so the script puts it last:
+/// placed before the inner log, it pushed the log out of the 20 lines.
+#[test]
+fn the_nested_smoke_tests_stall_capture_follows_the_inner_log_and_dmesg() {
+    let source = nested_smoke_test_source();
+    let at = |needle: &str| {
+        source
+            .find(needle)
+            .unwrap_or_else(|| panic!("the nested smoke test's script no longer has {needle}"))
+    };
+    let exit_code = at(r#"echo "INNER_FCVM_EXIT_CODE=$rc""#);
+    let inner_log = at(r#""$inner_log" | tail -c 131072"#);
+    let dmesg = at(r#"echo "=== L1 dmesg tail ===""#);
+    let stall = at(r#"echo "=== INNER FCVM STALL STATE ===""#);
+    assert!(
+        exit_code < inner_log && inner_log < dmesg && dmesg < stall,
+        "the L1 script must print the exit status, the inner log and the dmesg tail \
+         before the stall capture (offsets {exit_code}, {inner_log}, {dmesg}, {stall})"
+    );
+}
