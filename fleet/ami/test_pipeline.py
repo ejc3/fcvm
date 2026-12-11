@@ -2860,5 +2860,99 @@ class RendersGuestTests(unittest.TestCase):
                     guest.renders_record()
 
 
+class KernelPurgeTests(unittest.TestCase):
+    """A build from a released image keeps earlier builds' kernels unless prep removes them:
+    they filled /boot and every host build since 2026-12-05 failed in update-initramfs
+    (ejc3/aws#1315)."""
+
+    SCRIPT = HERE / "common/purge-old-kernels.sh"
+    KEEP = "7.3.6-fcvm-aaaaaaaaaaaa"
+    OLD_FCVM = ("7.3.6-fcvm-bbbbbbbbbbbb", "7.3.3-fcvm-cccccccccccc")
+    UBUNTU = "7.0.0-1018-aws"
+
+    def test_prep_purges_old_kernels_before_it_regenerates_the_initramfs(self):
+        for recipe in ("host/build.sh", "tile/build.sh"):
+            with self.subTest(recipe=recipe):
+                prep = dict(re.findall(r"\n(\w+)\)\n(.*?)\n  ;;", (HERE / recipe).read_text(), re.S))["prep"]
+                call = prep.index('bash "$HERE/../common/purge-old-kernels.sh" --packages / "$(uname -r)"')
+                self.assertLess(call, prep.index("update-initramfs -u"))
+
+    def tree(self, top):
+        root = top / "root"
+        for version in (self.KEEP, *self.OLD_FCVM, self.UBUNTU):
+            for name in ("vmlinuz", "initrd.img", "System.map", "config"):
+                (root / "boot").mkdir(parents=True, exist_ok=True)
+                (root / "boot" / f"{name}-{version}").write_text(version)
+            (root / "lib/modules" / version / "kernel").mkdir(parents=True)
+        (root / "boot" / f"initrd.img-{self.OLD_FCVM[0]}.bak").write_text("old")
+        return root
+
+    def stubs(self, top, autoremove, fcvm):
+        bin_dir = top / "bin"
+        bin_dir.mkdir()
+        log = top / "apt.log"
+        (bin_dir / "apt-get").write_text(
+            "#!/bin/bash\n"
+            f"if [[ \" $* \" == *\" -s \"* ]]; then cat {shlex.quote(str(autoremove))}; exit 0; fi\n"
+            f"echo \"$*\" >> {shlex.quote(str(log))}\n")
+        (bin_dir / "dpkg-query").write_text(f"#!/bin/bash\ncat {shlex.quote(str(fcvm))}\n")
+        for stub in ("apt-get", "dpkg-query"):
+            (bin_dir / stub).chmod(0o755)
+        return bin_dir, log
+
+    def run_purge(self, top, root, bin_dir):
+        env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}")
+        return subprocess.run(["bash", str(self.SCRIPT), "--packages", str(root), self.KEEP],
+                              env=env, capture_output=True, text=True, timeout=60)
+
+    def test_the_purge_leaves_only_the_running_kernel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            top = Path(tmp)
+            root = self.tree(top)
+            autoremove = top / "autoremove"
+            autoremove.write_text(
+                "Reading package lists...\n"
+                "Purg linux-image-7.0.0-1014-aws [7.0.0-1014.14~24.04.1]\n"
+                "Purg linux-modules-7.0.0-1014-aws [7.0.0-1014.14~24.04.1]\n"
+                "Purg libunused1 [1.0]\n"
+                "Purg linux-firmware [20240318.git3b128b60-0ubuntu2]\n")
+            fcvm = top / "fcvm"
+            fcvm.write_text(f"ii |linux-image-{self.KEEP}\nii |linux-image-{self.OLD_FCVM[0]}\n"
+                            f"rc |linux-image-{self.OLD_FCVM[1]}\nun |linux-image-7.3.6-fcvm-dddddddddddd\n")
+            bin_dir, log = self.stubs(top, autoremove, fcvm)
+            result = self.run_purge(top, root, bin_dir)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            purged = log.read_text().split()
+            self.assertEqual(purged[:4], ["-o", "DPkg::Lock::Timeout=600", "purge", "-y"], purged)
+            self.assertEqual(sorted(purged[4:]), sorted([
+                "linux-image-7.0.0-1014-aws", "linux-modules-7.0.0-1014-aws",
+                f"linux-image-{self.OLD_FCVM[0]}", f"linux-image-{self.OLD_FCVM[1]}"]))
+            boot = sorted(p.name for p in (root / "boot").iterdir())
+            self.assertEqual(boot, sorted(f"{name}-{version}" for version in (self.KEEP, self.UBUNTU)
+                                          for name in ("vmlinuz", "initrd.img", "System.map", "config")))
+            modules = sorted(p.name for p in (root / "lib/modules").iterdir())
+            self.assertEqual(modules, sorted([self.KEEP, self.UBUNTU]))
+            self.assertTrue((root / "lib/modules" / self.KEEP / "kernel").is_dir())
+            self.assertIn("space before", result.stdout)
+            self.assertIn("space after", result.stdout)
+
+            # A second run, with nothing left to remove, succeeds and changes nothing.
+            autoremove.write_text("Reading package lists...\n")
+            fcvm.write_text(f"ii |linux-image-{self.KEEP}\n")
+            log.unlink()
+            again = self.run_purge(top, root, bin_dir)
+            self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+            self.assertIn("no kernel package to purge", again.stdout)
+            self.assertFalse(log.exists())
+            self.assertEqual(sorted(p.name for p in (root / "boot").iterdir()), boot)
+
+    def test_the_purge_refuses_without_a_kernel_to_keep(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.tree(Path(tmp))
+            result = subprocess.run(["bash", str(self.SCRIPT), str(root), ""], capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertEqual(len(list((root / "boot").iterdir())), 17)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
