@@ -1202,7 +1202,7 @@ pub fn bind(
         return Ok(agree.then(|| found(runtime)));
     }
 
-    crate::paths::ensure_dir(data_dir)
+    crate::paths::ensure_data_dir(data_dir)
         .with_context(|| format!("making the data directory {}", data_dir.display()))?;
     let owner = store_owner(data_dir)?;
     make_dir(&store, 0o755, owner, host)?;

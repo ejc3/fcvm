@@ -210,7 +210,7 @@ CARGO_LOCAL_CONFIG = $(if $(FUSE_BACKEND_RS_OVERRIDE_PATH),--config 'patch."http
 # (CARGO_PROFILE_RELEASE_*) would also reach the Firecracker and Cloud Hypervisor builds that
 # `fcvm setup` runs, which keep their own profiles. Unset, cargo builds the shipped profile.
 CARGO_CI_CONFIG = $(if $(filter light,$(FCVM_CI_PROFILE)),--config profile.release.codegen-units=16 --config 'profile.release.lto="off"')
-# cargo-deny 0.18.9 cannot consume Cargo's CLI patch configuration.
+# The pinned cargo-deny cannot consume Cargo's CLI patch configuration.
 ifneq ($(FUSE_BACKEND_RS_OVERRIDE_PATH),)
 ifneq ($(filter lint,$(MAKECMDGOALS)),)
 $(error lint audits the locked Git graph; unset FUSE_BACKEND_RS_OVERRIDE and run make dependency-metadata first, or use make clippy for local code)
@@ -1953,8 +1953,8 @@ _bench: cargo-target-link
 	$(call run_unprivileged_bench,protocol)
 
 # Lint tools versions (keep in sync with CI)
-CARGO_AUDIT_VERSION := 0.22.0
-CARGO_DENY_VERSION := 0.18.9
+CARGO_AUDIT_VERSION := 0.23.0
+CARGO_DENY_VERSION := 0.22.3
 
 setup-lint-tools: cargo-target-link
 	@which cargo-audit > /dev/null || (echo "Installing cargo-audit..." && $(CARGO) install cargo-audit@$(CARGO_AUDIT_VERSION) --locked)

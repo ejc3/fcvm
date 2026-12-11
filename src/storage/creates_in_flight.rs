@@ -128,7 +128,7 @@ fn ofd_lock(
 /// everyone, and following another user's link would change a directory of theirs choosing.
 fn ensure_mark_dir(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    std::fs::create_dir_all(dir)?;
+    crate::paths::ensure_dir(dir)?;
     // Opened without following a symlink, and checked and changed through the descriptor, so
     // the path cannot be swapped for a link between the check and the change.
     let handle = std::fs::OpenOptions::new()

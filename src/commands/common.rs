@@ -2556,17 +2556,34 @@ pub async fn cleanup_vm_verified(
     cleanup_vm_inner(ctx, vm_manager, holder_child, network, state_manager).await
 }
 
-/// Copy a VM's logs into `dest_dir` as `fcvm-<kind>-<vm_id>.log`: the Firecracker log (for
-/// debugging snapshot restore failures) and the container output a `podman prepare` kept, which it
+/// Set (to anything but empty or `0`) to have teardown copy the VM's Firecracker log to
+/// `/tmp/fcvm-firecracker-<vm_id>.log`. Unset, no copy is made: one copy per exit is unbounded
+/// growth of one flat directory on a host that starts VMs continuously.
+pub(crate) const KEEP_FIRECRACKER_LOG_ENV: &str = "FCVM_KEEP_FIRECRACKER_LOG";
+
+fn keep_firecracker_log() -> bool {
+    std::env::var(KEEP_FIRECRACKER_LOG_ENV).is_ok_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Copy a VM's logs into `dest_dir` as `fcvm-<kind>-<vm_id>.log`: the Firecracker log (only when
+/// `keep_firecracker`, for debugging snapshot restore failures) and the container output a `podman prepare` kept, which it
 /// forwards nowhere else. A Firecracker log that cannot be copied is logged; container output that
 /// cannot be copied is an error, because it is lost once the directory is removed.
-async fn save_vm_logs(data_dir: &Path, vm_id: &str, dest_dir: &Path) -> Result<()> {
+async fn save_vm_logs(
+    data_dir: &Path,
+    vm_id: &str,
+    dest_dir: &Path,
+    keep_firecracker: bool,
+) -> Result<()> {
     let mut lost = Vec::new();
     for (name, kind) in [
         ("firecracker.log", "firecracker"),
         (super::podman::CONTAINER_LOG, "container"),
         (super::podman::CONTAINER_LOG_ROTATED, "container.1"),
     ] {
+        if kind == "firecracker" && !keep_firecracker {
+            continue;
+        }
         let src = data_dir.join(name);
         if !src.exists() {
             continue;
@@ -2831,7 +2848,13 @@ async fn cleanup_vm_inner(
     let state_deleted = state_manager.delete_state(&vm_id);
     let data_dir_removed = async {
         // The logs are copied out BEFORE removing the directory they live in.
-        let saved = save_vm_logs(&disk_dir, &vm_id, std::path::Path::new("/tmp")).await;
+        let saved = save_vm_logs(
+            &disk_dir,
+            &vm_id,
+            std::path::Path::new("/tmp"),
+            keep_firecracker_log(),
+        )
+        .await;
 
         failpoint::hit_async("teardown.pre_remove_data_dir").await;
         // The runtime directory (sockets, markers) and the disk directory (disks, logs). A
@@ -7278,9 +7301,16 @@ async fn run_snapshot_network_command(vsock_socket: &Path, vm_id: &str, flag: &s
     if let Some(token) = &token {
         args.extend(["--boundary", token]);
     }
-    run_fc_agent_command(vsock_socket, vm_id, &args)
-        .await
-        .map(|_| ())
+    let output = run_fc_agent_command(vsock_socket, vm_id, &args).await?;
+    // The one-shot's own report (the prepare's page cache write-back, with its timing)
+    // reaches no other log: the exec channel returns it here, and only a failure carried it
+    // before.
+    for line in output.stderr.lines().chain(output.stdout.lines()) {
+        if !line.trim().is_empty() {
+            info!(vm_id, step = flag, "{line}");
+        }
+    }
+    Ok(())
 }
 
 /// Give a snapshot create's boundary its token and write it on the VM's state.
@@ -17370,7 +17400,7 @@ mod publish_log_tests {
         std::fs::create_dir(&data).unwrap();
         std::fs::write(data.join("firecracker.log"), "fc\n").unwrap();
         assert!(
-            save_vm_logs(&data, "vm-x", &not_a_dir).await.is_ok(),
+            save_vm_logs(&data, "vm-x", &not_a_dir, true).await.is_ok(),
             "a Firecracker log that cannot be copied is logged, not an error"
         );
         std::fs::write(
@@ -17378,7 +17408,7 @@ mod publish_log_tests {
             "stdout: why\n",
         )
         .unwrap();
-        let error = save_vm_logs(&data, "vm-x", &not_a_dir)
+        let error = save_vm_logs(&data, "vm-x", &not_a_dir, true)
             .await
             .expect_err("the container output is lost once the directory goes");
         assert!(
@@ -17407,7 +17437,7 @@ mod publish_log_tests {
 
         let out = dir.path().join("tmp");
         std::fs::create_dir(&out).unwrap();
-        save_vm_logs(&data, "vm-x", &out).await.unwrap();
+        save_vm_logs(&data, "vm-x", &out, true).await.unwrap();
         let kept = std::fs::read(out.join("fcvm-firecracker-vm-x.log")).unwrap();
         assert!(
             kept.len() as u64 <= FIRECRACKER_LOG_KEPT + 100,
@@ -17435,11 +17465,29 @@ mod publish_log_tests {
 
         // A log under the bound is copied whole, with no note.
         std::fs::write(&log, "short\n").unwrap();
-        save_vm_logs(&data, "vm-y", &out).await.unwrap();
+        save_vm_logs(&data, "vm-y", &out, true).await.unwrap();
         assert_eq!(
             std::fs::read_to_string(out.join("fcvm-firecracker-vm-y.log")).unwrap(),
             "short\n"
         );
+    }
+
+    /// A clean teardown leaves no Firecracker log in /tmp unless the caller asked for it. Every
+    /// exit copied one, and a start-rate host built up 150,196 files (1.3 GB) in one flat
+    /// directory, 56 thousand an hour.
+    #[tokio::test]
+    async fn teardown_copies_no_firecracker_log_unless_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("vm");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(data.join("firecracker.log"), "boot\n").unwrap();
+        let out = dir.path().join("tmp");
+        std::fs::create_dir(&out).unwrap();
+
+        save_vm_logs(&data, "vm-n", &out, false).await.unwrap();
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
+        save_vm_logs(&data, "vm-n", &out, true).await.unwrap();
+        assert!(out.join("fcvm-firecracker-vm-n.log").exists());
     }
 
     #[tokio::test]

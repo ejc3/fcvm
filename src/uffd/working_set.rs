@@ -1194,10 +1194,16 @@ impl WorkingSetStore {
                 );
             }
         }
-        // Saturating: a recorder made by `recorder()` rather than admitted holds no slot.
-        let _ = self
-            .in_flight
-            .fetch_update(SeqCst, SeqCst, |n| Some(n.saturating_sub(1)));
+        // Saturating: a recorder made by `recorder()` rather than admitted holds no slot. A
+        // compare-exchange loop, because `fetch_update` is deprecated in Rust 1.100 and its
+        // replacement `try_update` is newer than the crate's MSRV.
+        let mut n = self.in_flight.load(SeqCst);
+        while let Err(current) =
+            self.in_flight
+                .compare_exchange_weak(n, n.saturating_sub(1), SeqCst, SeqCst)
+        {
+            n = current;
+        }
         if added > 0 || changed {
             self.resplit_after_change(&known);
         }

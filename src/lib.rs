@@ -1,3 +1,4 @@
+pub mod cargo_layout;
 pub mod cgroup;
 pub mod cli;
 pub mod commands;

@@ -14,7 +14,7 @@
 //! A VM's two directories are recorded in its state (`VmConfig::vm_runtime_dir`,
 //! `VmConfig::vm_disk_dir`) and with its owner before either is made.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 /// Global directory for mutable per-instance data (vm-disks, state, snapshots)
@@ -216,8 +216,24 @@ pub fn cache_dir() -> PathBuf {
 /// queued on that directory's parent. This looks first: a directory that exists costs one
 /// lookup and takes no lock for writing. A missing one is made, parents first, and a mkdir
 /// that loses a race to another process (EEXIST) is success when a directory is there.
+///
+/// The data directory, when it is `dir` or one of its missing parents, is made by
+/// [`ensure_data_dir`], so it is never seen empty. fcvm makes no directory any other way
+/// (`tests/test_data_dir_creation.rs`).
 pub fn ensure_dir(dir: impl AsRef<std::path::Path>) -> std::io::Result<()> {
-    let dir = dir.as_ref();
+    ensure_dir_for(dir.as_ref(), DATA_DIR.get().map(PathBuf::as_path), 0o777)
+}
+
+/// [`ensure_dir`], making each missing directory with the permission bits `mode` (less the
+/// umask), as a `DirBuilder` with `recursive(true)` does.
+pub fn ensure_dir_mode(dir: impl AsRef<std::path::Path>, mode: u32) -> std::io::Result<()> {
+    ensure_dir_for(dir.as_ref(), DATA_DIR.get().map(PathBuf::as_path), mode)
+}
+
+/// [`ensure_dir_mode`] with the data directory named: `data_dir` is made by
+/// [`ensure_data_dir`].
+fn ensure_dir_for(dir: &Path, data_dir: Option<&Path>, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
     match std::fs::metadata(dir) {
         Ok(metadata) if metadata.is_dir() => return Ok(()),
         Ok(_) => {
@@ -229,14 +245,128 @@ pub fn ensure_dir(dir: impl AsRef<std::path::Path>) -> std::io::Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    if let Some(parent) = dir.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-        ensure_dir(parent)?;
+    if data_dir.is_some_and(|data_dir| names(dir, data_dir)) {
+        return make_dir_holding(dir, crate::reclaim::AREA, 0o1777, mode);
     }
-    match std::fs::create_dir(dir) {
+    if let Some(parent) = dir.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        ensure_dir_for(parent, data_dir, mode)?;
+    }
+    match std::fs::DirBuilder::new().mode(mode).create(dir) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
         Err(error) => Err(error),
     }
+}
+
+/// Whether `dir` names the absolute path `data_dir`, taking a relative `dir` against the
+/// working directory.
+fn names(dir: &Path, data_dir: &Path) -> bool {
+    dir == data_dir || std::path::absolute(dir).is_ok_and(|dir| dir == data_dir)
+}
+
+/// Make the data directory `data_dir` when it is missing, already holding the owner
+/// records' shared directory (`reclaim`, mode 1777), which every launch makes in it anyway.
+///
+/// An empty data directory on its parent's device is what a mount point with nothing
+/// mounted looks like, and the host kernel publish refuses one (`data_dir_is_unmounted` in
+/// `setup::kernel`). A data directory made with a mkdir is empty until its first entry is
+/// made, so a publish that looked in between failed. Every maker of the data directory goes
+/// through here: [`ensure_dir`] for the configured one, and the callers that are handed a
+/// data directory (`reclaim::owner_dir_in`, `runtime_dir::bind`, `PmemStore::open`).
+pub fn ensure_data_dir(data_dir: &Path) -> std::io::Result<()> {
+    make_dir_holding(data_dir, crate::reclaim::AREA, 0o1777, 0o777)
+}
+
+/// Make the directory `dir` (permission bits `mode`, less the umask), when it is missing,
+/// with the directory `child` (permission bits `child_mode`) already in it. Both are made
+/// under a name of their own beside `dir`, then renamed into place without replacing a
+/// `dir` another process made first (RENAME_NOREPLACE), which then stands, so `dir` is
+/// never seen without `child`. No lock is taken: a flock does not cross a FUSE map in a
+/// nested guest (see `store_buckets`). A `dir` that resolves to a directory, through a
+/// symlink too, is left as it is, and one that does not is an error.
+pub(crate) fn make_dir_holding(
+    dir: &Path,
+    child: &str,
+    child_mode: u32,
+    mode: u32,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let context = |error: std::io::Error, what: String| {
+        std::io::Error::new(error.kind(), format!("{what}: {error}"))
+    };
+    let not_a_directory = || {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("{} exists and is not a directory", dir.display()),
+        )
+    };
+    match std::fs::metadata(dir) {
+        Ok(metadata) if metadata.is_dir() => return Ok(()),
+        Ok(_) => return Err(not_a_directory()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let parent = match dir.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
+        Some(parent) => parent,
+        // `/`, which exists.
+        None => return Ok(()),
+    };
+    let Some(name) = dir.file_name() else {
+        // A path ending in `..`: it names a directory that exists once the components
+        // before the `..` do, and it is not made itself.
+        return ensure_dir_for(dir, None, mode);
+    };
+    ensure_dir(parent)?;
+    let parent_fd = nix::fcntl::open(
+        parent,
+        nix::fcntl::OFlag::O_PATH | nix::fcntl::OFlag::O_DIRECTORY | nix::fcntl::OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::empty(),
+    )
+    .map_err(|errno| context(errno.into(), format!("opening {}", parent.display())))?;
+    // Not derived from `name`, which can be as long as the filesystem allows.
+    let staged_name = format!(".fcvm-staged.{}", uuid::Uuid::new_v4().simple());
+    let staged = parent.join(&staged_name);
+    let inner = staged.join(child);
+    std::fs::DirBuilder::new()
+        .mode(mode)
+        .create(&staged)
+        .map_err(|error| context(error, format!("creating {}", staged.display())))?;
+    let made = (|| -> std::io::Result<()> {
+        std::fs::DirBuilder::new()
+            .mode(child_mode)
+            .create(&inner)
+            .map_err(|error| context(error, format!("creating {}", inner.display())))?;
+        // The umask cleared some of the bits.
+        std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(child_mode))
+            .map_err(|error| context(error, format!("setting the mode of {}", inner.display())))?;
+        failpoint::hit("paths.dir_holding.pre_rename");
+        match nix::fcntl::renameat2(
+            &parent_fd,
+            std::ffi::OsStr::new(&staged_name),
+            &parent_fd,
+            name,
+            nix::fcntl::RenameFlags::RENAME_NOREPLACE,
+        ) {
+            Ok(()) => Ok(()),
+            // Another process made it first, or something that is not a directory (a
+            // dangling symlink) is there.
+            Err(nix::errno::Errno::EEXIST) if dir.is_dir() => Ok(()),
+            Err(nix::errno::Errno::EEXIST) => Err(not_a_directory()),
+            Err(errno) => Err(context(
+                errno.into(),
+                format!(
+                    "renaming {} to {} without replacing (RENAME_NOREPLACE)",
+                    staged.display(),
+                    dir.display()
+                ),
+            )),
+        }
+    })();
+    // What was not renamed into place; after the rename these name nothing.
+    let _ = std::fs::remove_dir(&inner);
+    let _ = std::fs::remove_dir(&staged);
+    made
 }
 
 /// [`ensure_dir`] on a blocking thread, for async callers.
@@ -984,5 +1114,246 @@ mod data_dir_override_tests {
             !setup.contains("init_with_paths(&config.paths.data_dir"),
             "fcvm setup reads the configured data_dir past FCVM_DATA_DIR"
         );
+    }
+}
+
+#[cfg(test)]
+mod data_dir_creation_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Every way fcvm makes a missing data directory reaches the staged rename of
+    /// [`make_dir_holding`] with the data directory still absent, so no caller shows it empty
+    /// in between; and it ends holding its shared directory with nothing staged beside it.
+    /// Each caller is stopped at the `paths.dir_holding.pre_rename` failpoint, parked, so
+    /// the check runs at the same point every time.
+    #[test]
+    fn every_maker_of_the_data_directory_publishes_it_holding_an_entry() {
+        type Make = fn(&Path) -> anyhow::Result<()>;
+        let callers: &[(&str, &str, Make)] = &[
+            ("ensure_dir of the data directory", "reclaim", |data| {
+                Ok(ensure_dir_for(data, Some(data), 0o777)?)
+            }),
+            ("ensure_dir of a vm-disks bucket", "reclaim", |data| {
+                Ok(ensure_dir_for(
+                    &data.join("vm-disks").join("ab"),
+                    Some(data),
+                    0o777,
+                )?)
+            }),
+            ("ensure_dir of the snapshots", "reclaim", |data| {
+                Ok(ensure_dir_for(&data.join("snapshots"), Some(data), 0o777)?)
+            }),
+            (
+                "ensure_dir of a store runtime directory",
+                "reclaim",
+                |data| {
+                    Ok(ensure_dir_for(
+                        &data.join("run").join("boot-0"),
+                        Some(data),
+                        0o777,
+                    )?)
+                },
+            ),
+            (
+                "ensure_dir_mode of a --memory-dir under it",
+                "reclaim",
+                |data| Ok(ensure_dir_for(&data.join("memory"), Some(data), 0o700)?),
+            ),
+            ("ensure_data_dir (runtime_dir::bind)", "reclaim", |data| {
+                Ok(ensure_data_dir(data)?)
+            }),
+            ("reclaim::owner_dir_in", "reclaim", |data| {
+                crate::reclaim::owner_dir_in(data).map(drop)
+            }),
+            (
+                "reclaim::owner_dir_under, another area",
+                "cgroup-sweep",
+                |data| crate::reclaim::owner_dir_under(data, "cgroup-sweep").map(drop),
+            ),
+            ("PmemStore::open", "reclaim", |data| {
+                crate::storage::pmem_store::PmemStore::open(data).map(drop)
+            }),
+        ];
+
+        let park = tempfile::tempdir().unwrap();
+        failpoint::arm_from_str(&format!(
+            "paths.dir_holding.pre_rename:park:{}",
+            park.path().display()
+        ));
+        let reached = |seq: usize| {
+            std::fs::read_dir(park.path())
+                .unwrap()
+                .next()
+                .map(|entry| entry.unwrap().path().join(format!("{seq:06}.reached")))
+                .filter(|path| path.exists())
+        };
+        for (seq, (caller, holds, make)) in callers.iter().enumerate() {
+            let root = tempfile::tempdir().unwrap();
+            let data = root.path().join("data");
+            let (done, result) = std::sync::mpsc::channel();
+            let (thread_data, make) = (data.clone(), *make);
+            std::thread::spawn(move || {
+                let _ = done.send(make(&thread_data).map_err(|e| format!("{e:#}")));
+            });
+            let guard = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            let stop = loop {
+                if let Some(stop) = reached(seq) {
+                    break stop;
+                }
+                if let Ok(made) = result.try_recv() {
+                    panic!(
+                        "{caller} made the data directory without the staged rename \
+                         ({made:?})"
+                    );
+                }
+                assert!(std::time::Instant::now() < guard, "{caller} never finished");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            assert!(
+                !data.exists(),
+                "{caller}: the data directory was visible before it held anything"
+            );
+            std::fs::write(stop.with_extension("go"), b"").unwrap();
+            let made = result
+                .recv_timeout(std::time::Duration::from_secs(120))
+                .unwrap_or_else(|e| panic!("{caller} did not finish once let go: {e}"));
+            assert_eq!(made, Ok(()), "{caller}");
+            let mode = std::fs::metadata(data.join(holds))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o7777, 0o1777, "{caller}: {holds}");
+            let beside: Vec<_> = std::fs::read_dir(root.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(beside, ["data"], "{caller}");
+        }
+    }
+
+    /// A directory that is not the data directory is made as before, with nothing in it.
+    #[test]
+    fn ensure_dir_puts_nothing_in_other_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let other = root.path().join("other").join("deeper");
+        ensure_dir_for(&other, Some(&data), 0o777).unwrap();
+        assert_eq!(std::fs::read_dir(&other).unwrap().count(), 0);
+        assert_eq!(
+            std::fs::read_dir(root.path().join("other"))
+                .unwrap()
+                .count(),
+            1
+        );
+        assert!(!data.exists());
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A data directory that is a symlink to a directory is used through the link. The
+    /// link's parent is not writable here, so making anything beside the link fails.
+    #[test]
+    fn a_data_directory_reached_through_a_symlink_is_used_as_it_is() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let fixed = root.path().join("fixed");
+        std::fs::create_dir(&fixed).unwrap();
+        let link = fixed.join("data");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        std::fs::set_permissions(&fixed, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let made = (
+            ensure_data_dir(&link).map_err(|e| e.to_string()),
+            crate::reclaim::owner_dir_in(&link).map_err(|e| format!("{e:#}")),
+            crate::reclaim::owner_dir_under(&link, "cgroup-sweep").map_err(|e| format!("{e:#}")),
+        );
+        std::fs::set_permissions(&fixed, std::fs::Permissions::from_mode(0o755)).unwrap();
+        made.0.unwrap();
+        made.1.unwrap();
+        made.2.unwrap();
+        assert_eq!(names_in(&target), ["cgroup-sweep", "reclaim"]);
+        assert_eq!(names_in(&fixed), ["data"]);
+    }
+
+    /// The staged name does not grow with the data directory's name, so a name as long as
+    /// the filesystem allows can still be made.
+    #[test]
+    fn a_data_directory_with_the_longest_name_is_made() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("d".repeat(255));
+        ensure_data_dir(&data).unwrap();
+        assert_eq!(names_in(&data), ["reclaim"]);
+        assert_eq!(names_in(root.path()), ["d".repeat(255)]);
+    }
+
+    /// A data directory that is a missing parent of a directory made with a mode gets that
+    /// mode, as every directory `ensure_dir_mode` makes does.
+    #[test]
+    fn a_data_directory_made_as_a_parent_takes_the_requested_mode() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        ensure_dir_for(&data.join("memory"), Some(&data), 0o700).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&data) & 0o077, 0, "data is {:o}", mode(&data));
+        assert_eq!(mode(&data.join("memory")) & 0o077, 0);
+        assert_eq!(mode(&data.join("reclaim")), 0o1777);
+    }
+
+    /// A data directory given as a path ending in `..` names a directory once the
+    /// components before the `..` exist, so they are made.
+    #[test]
+    fn a_data_directory_ending_in_dot_dot_has_its_components_made() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("missing").join("..");
+        ensure_data_dir(&data).unwrap();
+        assert!(root.path().join("missing").is_dir());
+        assert!(data.is_dir());
+    }
+
+    /// A data directory that is something other than a directory (a file, a dangling
+    /// symlink) is an error, and the staged copy is removed.
+    #[test]
+    fn a_data_directory_that_is_not_a_directory_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        let dangling = root.path().join("dangling");
+        std::os::unix::fs::symlink(root.path().join("nowhere"), &dangling).unwrap();
+        for data in [&file, &dangling] {
+            let error = ensure_data_dir(data).expect_err(&data.display().to_string());
+            assert!(
+                error.to_string().contains("is not a directory"),
+                "{}: {error}",
+                data.display()
+            );
+            let error = ensure_dir_for(data, Some(data), 0o777).expect_err("ensure_dir");
+            assert!(error.to_string().contains("is not a directory"), "{error}");
+        }
+        assert_eq!(names_in(root.path()), ["dangling", "file"]);
+    }
+
+    /// A relative path that names the data directory reaches the staged rename too. The
+    /// path is relative to the working directory the test starts in, which it does not
+    /// change: the working directory is shared by every test thread under `cargo test`.
+    #[test]
+    fn a_relative_path_to_the_data_directory_is_made_holding_an_entry() {
+        // Under the build output, which the working directory (the crate) holds and git
+        // ignores.
+        let root = tempfile::tempdir_in("target").unwrap();
+        let relative = Path::new("target").join(root.path().file_name().unwrap());
+        let data = std::env::current_dir()
+            .unwrap()
+            .join(&relative)
+            .join("data");
+        ensure_dir_for(&relative.join("data").join("output"), Some(&data), 0o777).unwrap();
+        assert_eq!(names_in(&data), ["output", "reclaim"]);
     }
 }

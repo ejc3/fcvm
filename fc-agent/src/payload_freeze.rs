@@ -169,19 +169,14 @@ fn new_id(previous: Option<u64>) -> u64 {
     }
 }
 
-/// The exclusive lock on `path`, held until the returned file is dropped.
-fn lock(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::fd::AsRawFd;
+/// The exclusive lock on `path`, held until the returned guard is dropped.
+fn lock(path: &Path) -> std::io::Result<crate::flock::Held> {
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(path)?;
-    // SAFETY: flock on a descriptor this function owns; the lock ends with the descriptor.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(file)
+    crate::flock::exclusive(file)
 }
 
 /// The container cgroups under `parent`.
@@ -555,7 +550,7 @@ mod tests {
                         .write(true)
                         .open(&lock)
                     {
-                        if file.try_lock().is_err() {
+                        if !matches!(crate::flock::try_exclusive(file), Ok(Some(_))) {
                             self.asked_under_the_lock.set(true);
                         }
                     }

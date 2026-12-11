@@ -788,6 +788,12 @@ async fn kept_listener(
     let passed_count = passed.len();
     let mut adopted = None;
     for fd in passed {
+        // A descriptor not adopted is closed below, and a socket stays bound until its
+        // last copy closes: systemd holds one until the removal, and so does any child the
+        // agent spawns meanwhile, from its fork to its exec. Marked reusable first, it no
+        // longer keeps the bind below off the port while a copy of it is open. A listening
+        // socket keeps the port whatever this says, and it is the one adopted.
+        allow_rebind(&fd);
         if adopted.is_none() {
             match adopt_listener(fd, addr, port) {
                 Ok(listener) => adopted = Some(listener),
@@ -826,6 +832,22 @@ async fn kept_listener(
         );
     }
     Ok(listener)
+}
+
+/// Set SO_REUSEADDR on `fd`, so a bind of its address by a socket that sets it too
+/// succeeds while `fd` is open and not listening. Not a socket, or refused: left as it is.
+fn allow_rebind(fd: &std::os::fd::OwnedFd) {
+    let on: libc::c_int = 1;
+    // SAFETY: `fd` is open; `on` outlives the call and its size is passed.
+    unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_REUSEADDR,
+            (&on as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
 }
 
 /// `fd` as the listener on `addr`:`port`, if it is one.
@@ -1223,8 +1245,8 @@ mod tests {
     }
 
     /// A kept descriptor that is not the listener holds the proxy's port while systemd holds
-    /// its copy. The agent removes the name from the store before it binds, so the bind of
-    /// that port succeeds, and then keeps the new listener.
+    /// its copy. The agent removes the name from the store, binds the port, and keeps the
+    /// new listener.
     #[tokio::test(flavor = "current_thread")]
     async fn a_kept_descriptor_that_is_not_the_listener_is_removed_before_the_bind() {
         let (stale, port) = bound_not_listening();
@@ -1241,6 +1263,21 @@ mod tests {
                 "keep egress-proxy-v4"
             ]
         );
+    }
+
+    /// The bind succeeds while another copy of the stale descriptor is open, as it is in a
+    /// child the agent spawned from its fork until its exec.
+    /// RED WITHOUT allow_rebind: the bind failed with AddrInUse.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stale_descriptor_copied_into_a_spawning_child_does_not_hold_the_port() {
+        let (stale, port) = bound_not_listening();
+        let child_copy = stale.try_clone().unwrap();
+        let store = RecordingStore::passing(vec![stale]);
+        let listener = super::kept_listener(&store, "egress-proxy-v4", "127.0.0.1", port, false)
+            .await
+            .expect("a copy of the stale descriptor kept the port from the bind");
+        assert_eq!(listener.local_addr().unwrap().port(), port);
+        drop(child_copy);
     }
 
     /// With a stale descriptor passed beside the listener under the same name, in either

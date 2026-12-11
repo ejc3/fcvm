@@ -1060,7 +1060,7 @@ fn write_config(config_path: &Path, also_keep_from: Option<&Path>, force: bool) 
     let config_dir = config_path
         .parent()
         .context("the config path has no directory")?;
-    std::fs::create_dir_all(config_dir)
+    crate::paths::ensure_dir(config_dir)
         .with_context(|| format!("creating config directory: {}", config_dir.display()))?;
     std::fs::write(config_path, contents)
         .with_context(|| format!("writing config file: {}", config_path.display()))?;
@@ -1732,42 +1732,29 @@ pub async fn ensure_rootfs(allow_create: bool, rootfs_type: Option<&str>) -> Res
 /// injected per-VM at boot time via initrd. This function is used to locate
 /// the binary for that injection.
 ///
-/// Both fcvm and fc-agent are workspace members built together.
-/// Search order:
-/// 1. Same directory as current exe
-/// 2. Parent directory (for tests in target/release/deps/)
-/// 3. FC_AGENT_PATH environment variable
+/// `make build` puts fc-agent beside fcvm in the build's profile directory, and an
+/// install puts them side by side too. Search order:
+/// 1. The fc-agent of this process's build ([`crate::cargo_layout::find_build_binary`]):
+///    beside this executable, or, for a test binary, in the profile directory Cargo
+///    built it in
+/// 2. FC_AGENT_PATH environment variable
 pub fn find_fc_agent_binary() -> Result<PathBuf> {
-    let exe_path = std::env::current_exe().context("getting current executable path")?;
-    let exe_dir = exe_path.parent().context("getting executable directory")?;
+    let exe = std::env::current_exe().context("getting current executable path")?;
+    find_fc_agent_binary_for(&exe, std::env::var_os("FC_AGENT_PATH").map(PathBuf::from))
+}
 
-    // Check same directory
-    let fc_agent = exe_dir.join("fc-agent");
-    if fc_agent.exists() {
-        return Ok(fc_agent);
-    }
-
-    // Check parent directory (test case)
-    if let Some(parent) = exe_dir.parent() {
-        let fc_agent_parent = parent.join("fc-agent");
-        if fc_agent_parent.exists() {
-            return Ok(fc_agent_parent);
+pub(crate) fn find_fc_agent_binary_for(exe: &Path, from_env: Option<PathBuf>) -> Result<PathBuf> {
+    let build = match crate::cargo_layout::find_build_binary(exe, "fc-agent") {
+        Ok(path) => return Ok(path),
+        Err(error) => error,
+    };
+    if let Some(path) = from_env {
+        if path.exists() {
+            return Ok(path);
         }
     }
-
-    // Fallback: environment variable
-    if let Ok(path) = std::env::var("FC_AGENT_PATH") {
-        let p = PathBuf::from(&path);
-        if p.exists() {
-            return Ok(p);
-        }
-    }
-
-    bail!(
-        "fc-agent binary not found at {} or via FC_AGENT_PATH env var.\n\
-         Build with: cargo build --release",
-        fc_agent.display()
-    )
+    Err(build
+        .context("fc-agent binary not found, and FC_AGENT_PATH names none. Build with: make build"))
 }
 
 // ============================================================================
@@ -2076,14 +2063,14 @@ pub async fn ensure_fc_agent_initrd(allow_create: bool) -> Result<PathBuf> {
     let build_dir =
         super::StoreTemp::new(&initrd_dir.join(format!(".initrd-build-{}", initrd_sha_short)))?;
     let temp_dir = build_dir.path();
-    tokio::fs::create_dir_all(temp_dir).await?;
+    crate::paths::ensure_dir_async(temp_dir).await?;
     // A killed root run leaves this directory behind; hand it to the invoker so a
     // rootless operator can remove it.
     super::give_store_entry_to_invoker(temp_dir);
 
     // Create directory structure
     for dir in &["bin", "sbin", "dev", "proc", "sys", "newroot"] {
-        tokio::fs::create_dir_all(temp_dir.join(dir)).await?;
+        crate::paths::ensure_dir_async(temp_dir.join(dir)).await?;
     }
 
     // Find busybox (prefer static version)
@@ -2465,7 +2452,7 @@ async fn create_layer2_setup_initrd(
     let uid = unsafe { libc::getuid() };
     let temp_dir = PathBuf::from(format!("/tmp/fcvm-layer2-initrd-{}", uid));
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
-    tokio::fs::create_dir_all(&temp_dir).await?;
+    crate::paths::ensure_dir_async(&temp_dir).await?;
 
     // Create the init script that runs before systemd
     let init_script = generate_init_script(install_script, setup_script);
@@ -2491,7 +2478,7 @@ async fn create_layer2_setup_initrd(
     // Copy busybox static binary (prefer busybox-static if available)
     let busybox_src = find_busybox()?;
     let busybox_dst = temp_dir.join("bin").join("busybox");
-    tokio::fs::create_dir_all(temp_dir.join("bin")).await?;
+    crate::paths::ensure_dir_async(temp_dir.join("bin")).await?;
     tokio::fs::copy(&busybox_src, &busybox_dst)
         .await
         .context("copying busybox")?;
@@ -2511,7 +2498,7 @@ async fn create_layer2_setup_initrd(
 
     // Copy packages into initrd
     let initrd_packages_dir = temp_dir.join("packages");
-    tokio::fs::create_dir_all(&initrd_packages_dir).await?;
+    crate::paths::ensure_dir_async(&initrd_packages_dir).await?;
 
     // Copy all .deb files from packages_dir to initrd
     let mut entries = tokio::fs::read_dir(packages_dir).await?;
@@ -2838,7 +2825,7 @@ async fn download_packages(plan: &Plan, image_dpkg_status: &[u8]) -> Result<Path
     }
 
     let status_sha = &compute_sha256(image_dpkg_status)[..12];
-    tokio::fs::create_dir_all(&cache_dir).await?;
+    crate::paths::ensure_dir_async(&cache_dir).await?;
     super::give_store_entry_to_invoker(&cache_dir);
     // The status file the container reads, removed when it drops.
     let status_file = super::StoreTemp::new(&cache_dir.join(format!("dpkg-status-{status_sha}")))?;
@@ -2879,7 +2866,7 @@ async fn download_packages(plan: &Plan, image_dpkg_status: &[u8]) -> Result<Path
                 // never leaves a partial package set at the content-addressed path, and the
                 // temp is removed when it drops unpublished.
                 let download = super::StoreTemp::new(packages_dir)?;
-                tokio::fs::create_dir_all(download.path()).await?;
+                crate::paths::ensure_dir_async(download.path()).await?;
                 let container = format!("fcvm-packages-{}", uuid::Uuid::new_v4().simple());
                 let mut podman_args = vec![
                     "run".to_string(),
@@ -3018,7 +3005,7 @@ fn check_image_dpkg_status(success: bool, stdout: Vec<u8>, stderr: &[u8]) -> Res
 /// Download cloud image (cached by URL hash)
 async fn download_cloud_image(plan: &Plan) -> Result<PathBuf> {
     let cache_dir = paths::cache_dir();
-    tokio::fs::create_dir_all(&cache_dir)
+    crate::paths::ensure_dir_async(&cache_dir)
         .await
         .context("creating cache directory")?;
     super::give_store_entry_to_invoker(&cache_dir);
@@ -3118,7 +3105,7 @@ async fn boot_vm_for_setup(
     let uid = unsafe { libc::getuid() };
     let temp_dir = PathBuf::from(format!("/tmp/fcvm-layer2-setup-{}", uid));
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
-    tokio::fs::create_dir_all(&temp_dir).await?;
+    crate::paths::ensure_dir_async(&temp_dir).await?;
 
     let api_socket = temp_dir.join("firecracker.sock");
     let log_path = temp_dir.join("firecracker.log");

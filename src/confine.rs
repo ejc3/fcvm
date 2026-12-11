@@ -2433,7 +2433,11 @@ mod tests {
             "async fn boot_vm_for_setup(",
         );
         let resolve = setup.find("crate::confine::resolve(").unwrap();
-        for effect in ["remove_dir_all(", "create_dir_all(", "File::create("] {
+        for effect in [
+            "remove_dir_all(",
+            "crate::paths::ensure_dir_async(",
+            "File::create(",
+        ] {
             assert!(
                 resolve < setup.find(effect).unwrap(),
                 "setup VM: {effect} first"
