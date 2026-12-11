@@ -1135,7 +1135,7 @@ async fn start_chronyd(host_servers: Vec<String>) {
 /// chronyd daemonizes: the command returns as soon as the daemon is spawned,
 /// which is BEFORE the daemon has bound its command socket.
 async fn spawn_chronyd() -> bool {
-    match tokio::process::Command::new("/usr/sbin/chronyd")
+    match tokio::process::Command::new(crate::restore_programs::CHRONYD)
         .args(["-f", CHRONY_CONF, "-u", "root"])
         .output()
         .await
@@ -1665,7 +1665,7 @@ async fn wait_for_chrony_sources() -> Result<usize> {
 /// from the rule rather than a fixed offset keeps this correct if the header
 /// ever gains a line.
 async fn chronyc_sources() -> std::result::Result<usize, String> {
-    let out = tokio::process::Command::new("/usr/bin/chronyc")
+    let out = tokio::process::Command::new(crate::restore_programs::CHRONYC)
         .args(["-n", "sources"])
         .output()
         .await
@@ -1971,7 +1971,8 @@ mod tests {
     /// The FUSE mount in mount_vsock_reconnectable blocks for as long as the volume is
     /// mounted, so mount_fuse_volumes must record the volume after waiting for it
     /// instead. The scan cannot see a mount through an aliased import, a program name
-    /// held in a constant (Command::new(CONST)), or a shell that runs mount (sh -c), and
+    /// held in a constant other than `restore_programs::MOUNT`, or a shell that runs mount
+    /// (sh -c), and
     /// it cannot tell whether a record call is on the path a successful mount takes.
     #[test]
     fn mounts_are_checked_after_the_last_mount() {
@@ -2012,20 +2013,21 @@ mod tests {
                 program == "mount"
                     || program.starts_with("mount.")
                     || program.starts_with("fusermount")
-            }) || [
-                "libc::mount(",
-                "libc::fsmount(",
-                "libc::move_mount(",
-                "SYS_mount",
-                "SYS_fsmount",
-                "SYS_move_mount",
-                "nix::mount",
-                "fuse_pipe::mount",
-                "fuser::mount",
-                "fuser::spawn_mount",
-            ]
-            .iter()
-            .any(|call| line.contains(call))
+            }) || line.contains("Command::new(crate::restore_programs::MOUNT)")
+                || [
+                    "libc::mount(",
+                    "libc::fsmount(",
+                    "libc::move_mount(",
+                    "SYS_mount",
+                    "SYS_fsmount",
+                    "SYS_move_mount",
+                    "nix::mount",
+                    "fuse_pipe::mount",
+                    "fuser::mount",
+                    "fuser::spawn_mount",
+                ]
+                .iter()
+                .any(|call| line.contains(call))
         }
         /// The arguments of a call, from the text after its opening parenthesis.
         fn arguments(after_paren: &str) -> &str {

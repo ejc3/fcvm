@@ -934,7 +934,7 @@ pub fn configure_ipv6_from_cmdline() {
     // nodad: DAD is pointless on a Firecracker TAP (single endpoint) and adds
     // 1-2s of "tentative" state that blocks IPv6 traffic.
     let addr_cidr = format!("{}/{}", client, prefix_len);
-    let addr_output = std::process::Command::new("ip")
+    let addr_output = std::process::Command::new(crate::restore_programs::IP)
         .args(["-6", "addr", "add", &addr_cidr, "dev", "eth0", "nodad"])
         .output();
 
@@ -966,7 +966,7 @@ pub fn configure_ipv6_from_cmdline() {
     // Use "replace" not "add" — RA may have already installed a default route.
     // "onlink" skips NDP reachability check — needed when the bridge gateway's
     // DAD hasn't completed yet at the time fc-agent runs.
-    let route_output = std::process::Command::new("ip")
+    let route_output = std::process::Command::new(crate::restore_programs::IP)
         .args([
             "-6", "route", "replace", "default", "via", gateway, "dev", "eth0", "onlink",
         ])
@@ -1181,7 +1181,7 @@ pub fn add_boot_host_identity(plan_address: &str) {
     };
     let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
     for dev in host_identity_devices(&cmdline) {
-        let result = std::process::Command::new("ip")
+        let result = std::process::Command::new(crate::restore_programs::IP)
             .args(["addr", "add", &format!("{address}/128"), "dev", dev])
             .output();
         match result {
@@ -2143,7 +2143,10 @@ fn containment_args(op: &str) -> Vec<String> {
 }
 
 fn run_iptables(args: &[String]) -> Result<(), String> {
-    match std::process::Command::new("iptables").args(args).output() {
+    match std::process::Command::new(crate::restore_programs::IPTABLES)
+        .args(args)
+        .output()
+    {
         Ok(o) if o.status.success() => Ok(()),
         Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
         Err(e) => Err(e.to_string()),
@@ -3222,7 +3225,9 @@ mod ipv6_swap_tests {
             .find("HOST_IDENTITY.lock()")
             .expect("the boot no longer takes the identity lock");
         let decided = boot.find("boot_host_identity_in(").unwrap();
-        let added = boot.find("Command::new(\"ip\")").unwrap();
+        let added = boot
+            .find("Command::new(crate::restore_programs::IP)")
+            .unwrap();
         assert!(locked < decided && decided < added);
         let agent = include_str!("agent.rs");
         assert!(agent.contains("crate::network::add_boot_host_identity("));

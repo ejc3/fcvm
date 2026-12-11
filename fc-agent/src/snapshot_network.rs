@@ -564,7 +564,10 @@ async fn note_agent_restart_under_the_lock(
 /// Whether any part of the snapshot gate is installed, in either family: a gate chain,
 /// or a hook that jumps to one.
 async fn gate_is_installed_with<R: CommandRunner>(runner: &R) -> Result<bool> {
-    for program in ["iptables", "ip6tables"] {
+    for program in [
+        crate::restore_programs::IPTABLES,
+        crate::restore_programs::IP6TABLES,
+    ] {
         let args = ["-w", "-S"];
         let output = runner
             .output(program, &args)
@@ -871,7 +874,10 @@ fn gate_is_installed_blocking() -> Result<bool> {
 
 /// Whether either family's listing holds the gate. `listing` gives one family's rules.
 fn gate_is_installed_from(mut listing: impl FnMut(&str) -> Result<String>) -> Result<bool> {
-    for program in ["iptables", "ip6tables"] {
+    for program in [
+        crate::restore_programs::IPTABLES,
+        crate::restore_programs::IP6TABLES,
+    ] {
         if rules_hold_the_gate(&listing(program)?) {
             return Ok(true);
         }
@@ -1434,8 +1440,16 @@ fn learn_gate_template_in_scratch_namespace() -> Result<GateTemplate> {
     )?;
     let mut families = Vec::new();
     for (family, program, network) in [
-        (Family::Ipv4, "iptables", IPV4_LOOPBACK),
-        (Family::Ipv6, "ip6tables", IPV6_LOOPBACK),
+        (
+            Family::Ipv4,
+            crate::restore_programs::IPTABLES,
+            IPV4_LOOPBACK,
+        ),
+        (
+            Family::Ipv6,
+            crate::restore_programs::IP6TABLES,
+            IPV6_LOOPBACK,
+        ),
     ] {
         let input = gate_chains_restore_input(network);
         run(
@@ -1654,8 +1668,8 @@ const ELSEWHERE: &str = "the gate is not where this removal can reach it (is the
 
 fn program_of(family: Family) -> &'static str {
     match family {
-        Family::Ipv4 => "iptables",
-        Family::Ipv6 => "ip6tables",
+        Family::Ipv4 => crate::restore_programs::IPTABLES,
+        Family::Ipv6 => crate::restore_programs::IP6TABLES,
     }
 }
 
@@ -1828,7 +1842,7 @@ async fn chrony_burst() {
 
 /// Run one chronyc command and fail unless chronyd accepted it.
 async fn chronyc(args: &[&str]) -> Result<()> {
-    let out = tokio::process::Command::new("/usr/bin/chronyc")
+    let out = tokio::process::Command::new(crate::restore_programs::CHRONYC)
         .args(args)
         .output()
         .await
@@ -2381,10 +2395,10 @@ impl Direction {
 
 impl<R: CommandRunner + Sync, N: NetfilterOpener + Sync> FirewallGate for IptablesGate<R, N> {
     async fn close(&self) -> Result<()> {
-        self.install_family("iptables", IPV4_LOOPBACK)
+        self.install_family(crate::restore_programs::IPTABLES, IPV4_LOOPBACK)
             .await
             .context("installing IPv4 snapshot network gate")?;
-        self.install_family("ip6tables", IPV6_LOOPBACK)
+        self.install_family(crate::restore_programs::IP6TABLES, IPV6_LOOPBACK)
             .await
             .context("installing IPv6 snapshot network gate")
     }
@@ -2433,8 +2447,8 @@ impl<R: CommandRunner + Sync, N: NetfilterOpener + Sync> FirewallGate for Iptabl
         }
         // Reads only: safe to overlap regardless of backend.
         let (ipv4, ipv6) = tokio::join!(
-            self.family_is_closed("iptables", IPV4_LOOPBACK),
-            self.family_is_closed("ip6tables", IPV6_LOOPBACK)
+            self.family_is_closed(crate::restore_programs::IPTABLES, IPV4_LOOPBACK),
+            self.family_is_closed(crate::restore_programs::IP6TABLES, IPV6_LOOPBACK)
         );
         Ok(ipv4? && ipv6?)
     }
@@ -3446,6 +3460,7 @@ pub async fn prepare_snapshot_network(
     token: Option<&str>,
     freeze: impl FnOnce(),
 ) -> std::result::Result<(), PrepareFailure> {
+    crate::snapshot_warm::warm_page_cache().await;
     prepare_snapshot_network_in(
         &BoundaryMarks::system(),
         Path::new(BOUNDARY_LOCK_PATH),

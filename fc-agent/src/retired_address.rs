@@ -250,7 +250,7 @@ fn apply(plan: &Plan, current: Ipv6Addr, on_lo: &[Ipv6Addr], had_rules: bool) ->
         if !on_lo.contains(address) {
             let address = format!("{address}/128");
             run_checked(
-                "ip",
+                crate::restore_programs::IP,
                 &[
                     "-6",
                     "addr",
@@ -282,7 +282,7 @@ fn apply(plan: &Plan, current: Ipv6Addr, on_lo: &[Ipv6Addr], had_rules: bool) ->
         )?;
         for hook in ["PREROUTING", "OUTPUT"] {
             let present = run(
-                "ip6tables",
+                crate::restore_programs::IP6TABLES,
                 &["-w", "-t", "nat", "-C", hook, "-j", CHAIN],
                 None,
             )?
@@ -290,7 +290,7 @@ fn apply(plan: &Plan, current: Ipv6Addr, on_lo: &[Ipv6Addr], had_rules: bool) ->
             .success();
             if !present {
                 run_checked(
-                    "ip6tables",
+                    crate::restore_programs::IP6TABLES,
                     &["-w", "-t", "nat", "-I", hook, "1", "-j", CHAIN],
                     None,
                 )?;
@@ -299,7 +299,11 @@ fn apply(plan: &Plan, current: Ipv6Addr, on_lo: &[Ipv6Addr], had_rules: bool) ->
     }
     for address in &plan.remove {
         let address = format!("{address}/128");
-        run_checked("ip", &["-6", "addr", "del", &address, "dev", "lo"], None)?;
+        run_checked(
+            crate::restore_programs::IP,
+            &["-6", "addr", "del", &address, "dev", "lo"],
+            None,
+        )?;
     }
     Ok(())
 }

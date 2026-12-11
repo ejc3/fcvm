@@ -579,7 +579,7 @@ fn mount_pmem_device(
     std::fs::create_dir_all(&pmem.mount_path)
         .with_context(|| format!("creating mount point: {}", pmem.mount_path))?;
     wait_for_device(&pmem.device)?;
-    let output = std::process::Command::new("mount")
+    let output = std::process::Command::new(crate::restore_programs::MOUNT)
         .args(pmem_mount_args(pmem))
         .output()
         .with_context(|| format!("mounting {} at {}", pmem.device, pmem.mount_path))?;
@@ -627,7 +627,7 @@ pub fn mount_extra_disks(
 
         wait_for_device(&disk.device)?;
 
-        let mut mount_cmd = std::process::Command::new("mount");
+        let mut mount_cmd = std::process::Command::new(crate::restore_programs::MOUNT);
         if disk.read_only {
             mount_cmd.arg("-o").arg("ro");
         }
@@ -722,8 +722,8 @@ pub fn mount_nfs_shares(
             }
         }
 
-        let mut mount_cmd = std::process::Command::new("mount");
-        mount_cmd.arg("-t").arg("nfs");
+        let mut mount_cmd = std::process::Command::new(crate::restore_programs::MOUNT);
+        mount_cmd.arg("-t").arg(crate::restore_programs::NFS_FSTYPE);
 
         // NFSv4.0, not 4.1 or 4.2: a 4.1 session does not survive a restore. Requests in
         // flight at the snapshot hold slots of the snapshot's session, and the client's
