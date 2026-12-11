@@ -9847,7 +9847,17 @@ async fn a_snapshot_starts_with_its_parents_write_set_until_its_first_clone_reco
         clones.push((source, source_pid));
         await_file(&parent_set, "the parent's first clone").await?;
         let parent_text = std::fs::read_to_string(&parent_set)?;
-        common::create_snapshot_by_pid(source_pid, &child_name).await?;
+        // A source whose parent has a set inherits it: the create runs no write-set probe.
+        let (status, said) = snapshot_create_said(source_pid, &child_name, &[]).await?;
+        anyhow::ensure!(status.success(), "snapshot create failed: {said}");
+        anyhow::ensure!(
+            said.contains("gave the snapshot its parent's write set"),
+            "the create did not report the inherited set: {said}"
+        );
+        anyhow::ensure!(
+            !said.contains("recorded a provisional write set"),
+            "the create ran a write-set probe for a snapshot with a parent set: {said}"
+        );
 
         let (sidecar, provisional) = write_set_paths(&child_name)?;
         anyhow::ensure!(
@@ -9888,6 +9898,158 @@ async fn a_snapshot_starts_with_its_parents_write_set_until_its_first_clone_reco
     }
     let _ = common::delete_snapshot(&child_name).await;
     let _ = common::delete_snapshot(&parent_name).await;
+    outcome
+}
+
+/// `snapshot create` of a cold-booted source, which has no parent set to inherit, returns with
+/// a provisional write set recorded by a probe clone of its own, with no flag asked. The probe
+/// stops itself once it has recorded, well inside its hang guard, and leaves no VM behind. Its
+/// set acts as an inherited one: a clone that does not hold the recording's claim is restored
+/// with it, and the next clone to take the claim restores with no set, records the generation's
+/// own, which every later restore takes. (A source whose parent has a set inherits it and runs
+/// no probe: `a_snapshot_starts_with_its_parents_write_set_until_its_first_clone_records_one`.)
+#[tokio::test]
+async fn a_cold_snapshot_has_its_write_set_before_its_first_clone() -> Result<()> {
+    let (baseline_name, clone_name, snapshot_name, _) = common::unique_names("wsprobe");
+    let (mut baseline, baseline_pid) = common::spawn_fcvm_with_logs(
+        &[
+            "podman",
+            "run",
+            "--name",
+            &baseline_name,
+            "--network",
+            "rootless",
+            "--no-snapshot",
+            common::TEST_IMAGE,
+        ],
+        &baseline_name,
+    )
+    .await?;
+    let created = async {
+        common::poll_health_by_pid(baseline_pid, 120).await?;
+        snapshot_create_said(baseline_pid, &snapshot_name, &[]).await
+    }
+    .await;
+    common::kill_process(baseline_pid).await;
+    let _ = baseline.wait().await;
+
+    let mut clones = Vec::new();
+    let outcome = async {
+        let (status, said) = created?;
+        anyhow::ensure!(status.success(), "snapshot create failed: {said}");
+        anyhow::ensure!(
+            said.contains("recorded a provisional write set"),
+            "the create did not report its probe's recording: {said}"
+        );
+        anyhow::ensure!(
+            !said.contains("did not finish within"),
+            "the probe did not stop itself: {said}"
+        );
+        let (sidecar, provisional) = write_set_paths(&snapshot_name)?;
+        let ranges = std::fs::read_to_string(&provisional)
+            .with_context(|| format!("the create returned without a provisional set: {said}"))?
+            .lines()
+            .count();
+        anyhow::ensure!(ranges > 0, "the probe recorded an empty write set");
+        anyhow::ensure!(
+            !sidecar.exists(),
+            "the probe's set is the generation's own, so no clone would record one"
+        );
+        let probes: Vec<Option<String>> = fcvm::state::StateManager::new(fcvm::paths::state_dir())
+            .list_vms()
+            .await?
+            .into_iter()
+            .filter(|vm| vm.config.snapshot_name.as_deref() == Some(snapshot_name.as_str()))
+            .map(|vm| vm.name)
+            .collect();
+        anyhow::ensure!(probes.is_empty(), "the probe left VMs behind: {probes:?}");
+
+        // The clone's own Firecracker log, read while it runs (its restore is over once it is
+        // healthy).
+        let restore_log = |pid: u32| async move {
+            let vm_id = fcvm::state::StateManager::new(fcvm::paths::state_dir())
+                .load_state_by_pid(pid)
+                .await?
+                .vm_id;
+            let path = fcvm::paths::vm_disk_dir(&vm_id).join("firecracker.log");
+            let log = std::fs::read_to_string(&path)
+                .with_context(|| format!("reading {}", path.display()))?;
+            anyhow::ensure!(
+                log.contains("API request took"),
+                "{} holds no API request, so the checks on it cannot fire",
+                path.display()
+            );
+            anyhow::Ok((log, path))
+        };
+        let run = |name: String| {
+            let snapshot_name = snapshot_name.clone();
+            async move {
+                common::spawn_fcvm_with_logs(
+                    &[
+                        "snapshot",
+                        "run",
+                        "--snapshot",
+                        &snapshot_name,
+                        "--name",
+                        &name,
+                    ],
+                    &name,
+                )
+                .await
+            }
+        };
+
+        // While another clone holds the recording's claim (this test holds it), a clone is
+        // restored with the probe's set.
+        let mut claim_path = sidecar.clone().into_os_string();
+        claim_path.push(".claim");
+        let claim = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&claim_path)?;
+        // SAFETY: flock on a descriptor this test owns.
+        let locked = unsafe {
+            libc::flock(
+                std::os::fd::AsRawFd::as_raw_fd(&claim),
+                libc::LOCK_EX | libc::LOCK_NB,
+            )
+        };
+        anyhow::ensure!(locked == 0, "the recording's claim is held already");
+        let (child, pid) = run(format!("{clone_name}-0")).await?;
+        clones.push((child, pid));
+        common::poll_health_by_pid(pid, 120).await?;
+        let (log, path) = restore_log(pid).await?;
+        let line = log
+            .lines()
+            .find(|l| l.contains("populated the write set"))
+            .with_context(|| {
+                format!("a clone that did not record got no set: {}", path.display())
+            })?;
+        let wanted = format!("{ranges} ranges");
+        anyhow::ensure!(line.contains(&wanted), "{line} (wanted {wanted})");
+        drop(claim);
+
+        // The next clone takes the claim, restores with no set and records the generation's own,
+        // which replaces the probe's.
+        let (child, pid) = run(format!("{clone_name}-1")).await?;
+        clones.push((child, pid));
+        common::poll_health_by_pid(pid, 120).await?;
+        let (log, path) = restore_log(pid).await?;
+        anyhow::ensure!(
+            !log.contains("populated the write set"),
+            "the recording clone was restored with the probe's set: {}",
+            path.display()
+        );
+        await_file(&sidecar, "the first recording clone").await?;
+        anyhow::Ok(())
+    }
+    .await;
+    for (mut child, pid) in clones {
+        common::kill_process(pid).await;
+        let _ = child.wait().await;
+    }
+    let _ = common::delete_snapshot(&snapshot_name).await;
     outcome
 }
 

@@ -1084,6 +1084,127 @@ fn spawn_refill(refill: &PrefillRefill) {
     }
 }
 
+/// How long `snapshot create`'s write-set probe may run: a hang guard, not a budget. The
+/// probe records two seconds after its output connects and stops itself.
+const WRITE_SET_PROBE_GUARD: Duration = Duration::from_secs(300);
+
+/// Whether `snapshot create` records the new snapshot's write set with a probe before it
+/// returns: only for a Firecracker memory image that got no set from its parent. Never for a
+/// TTY snapshot (its restores make no output handshake, and a clone records only after
+/// one), hugepage memory (its restores page in through UFFD and take no write set, which covers GPU
+/// snapshots), a GPU-warm snapshot, or a create whose GPU recovery failed.
+/// A snapshot whose parent had a set inherits it instead ([`give_parent_write_set`]), at no
+/// cost to the create. The podman snapshot cache's creates (`commands::podman::snapshot`)
+/// never record one: the probe costs the create about 2 s, which on the cache's miss path is
+/// the first run's own wait.
+fn create_records_write_set(
+    memory_published: bool,
+    inherited: bool,
+    hugepages: bool,
+    tty: bool,
+    gpu_warm: bool,
+    gpu_recovery_failed: bool,
+) -> bool {
+    memory_published && !inherited && !hugepages && !tty && !gpu_warm && !gpu_recovery_failed
+}
+
+/// `snapshot create`'s write-set probe: `snapshot run --snapshot <tag> --write-set-probe` of
+/// the binary `exe`. It publishes no host port, because the source still holds its listeners,
+/// and it is confined when the source is (`confine`).
+fn write_set_probe_command(
+    exe: &Path,
+    snapshot_name: &str,
+    name: &str,
+    confine: bool,
+) -> tokio::process::Command {
+    let mut command = super::podman::restore_probe_command(exe, snapshot_name, name);
+    command
+        .args(["--write-set-probe", "--publish", PUBLISH_NONE])
+        .args(confine.then_some("--confine"));
+    command
+}
+
+/// Refuses `snapshot run --write-set-probe` for a snapshot the probe cannot record: a
+/// disk-only snapshot cold-boots, and a raw guest restores on a path with no recording.
+fn refuse_write_set_probe(
+    write_set_probe: bool,
+    kind: crate::storage::SnapshotKind,
+    runs_fc_agent: bool,
+    snapshot_name: &str,
+) -> Result<()> {
+    if write_set_probe && (kind == crate::storage::SnapshotKind::DiskOnly || !runs_fc_agent) {
+        bail!(
+            "a write-set probe has nothing to record: '{snapshot_name}' is a disk-only \
+             snapshot or a raw guest's, which restore on no File backend"
+        );
+    }
+    Ok(())
+}
+
+/// Restore the snapshot just created once, with a probe clone (`snapshot run
+/// --write-set-probe`) that records a provisional write set (`storage::write_set`) and stops
+/// itself, so the snapshot's first clones start with a set. The first clone after it records
+/// the generation's own set, which replaces the probe's. A probe that records nothing is
+/// logged and the snapshot stands: the set is a hint.
+async fn record_write_set_by_probe(
+    snapshot_name: &str,
+    snapshot_dir: &Path,
+    memory: &Path,
+    confine: bool,
+) {
+    let started = std::time::Instant::now();
+    let probe = async {
+        let exe = std::env::current_exe().context("locating the fcvm binary")?;
+        let mut command = write_set_probe_command(
+            &exe,
+            snapshot_name,
+            &format!("write-set-{}", std::process::id()),
+            confine,
+        );
+        // The probe stops itself; an error here names a probe that exited unrecorded or ran
+        // past the guard, and the sidecar below is what decides.
+        let ran = super::podman::run_recording(
+            &mut command,
+            WRITE_SET_PROBE_GUARD,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        let target = crate::storage::write_set::Target::at_restore(
+            snapshot_dir,
+            memory,
+            &snapshot_dir.join("config.json"),
+        )?;
+        let provisional = target.provisional();
+        if !provisional.is_file() {
+            return Err(ran
+                .err()
+                .unwrap_or_else(|| anyhow::anyhow!("the probe exited"))
+                .context("the probe recorded no write set"));
+        }
+        if let Err(error) = &ran {
+            warn!(
+                snapshot = %snapshot_name,
+                error = %format!("{error:#}"),
+                "the write-set probe recorded the set but did not stop cleanly"
+            );
+        }
+        Ok(std::fs::read_to_string(&provisional)?.lines().count())
+    };
+    match probe.await {
+        Ok(ranges) => info!(
+            snapshot = %snapshot_name,
+            ranges,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "recorded a provisional write set; the snapshot's first clone records its own"
+        ),
+        Err(error) => warn!(
+            snapshot = %snapshot_name,
+            error = %format!("{error:#}"),
+            "the write-set probe recorded nothing; the snapshot's first clone will record its set"
+        ),
+    }
+}
+
 /// Choose the memory transport for a restore with no serve process.
 ///
 /// `nv2` says whether this restore launches Firecracker with `--enable-nv2`
@@ -1464,15 +1585,15 @@ fn inherit_working_set(
 /// generation's lock exclusively and the parent's shared, so the set read is the pinned
 /// parent's and the new generation's first restore finds it. Not a flag: a set is a hint whose
 /// cost is bounded, and the new generation's first clone records its own in its place. Any
-/// failure leaves the new generation without a set, as before.
+/// failure leaves the new generation without a set, as before. Returns whether it gave one.
 pub(crate) fn give_parent_write_set(
     parent_dir: &Path,
     snapshot_dir: &Path,
     memory: &Path,
     snapshot_name: &str,
-) {
+) -> bool {
     if parent_dir == snapshot_dir {
-        return;
+        return false;
     }
     let given = (|| -> Result<Option<usize>> {
         let config_path = parent_dir.join("config.json");
@@ -1502,17 +1623,26 @@ pub(crate) fn give_parent_write_set(
         .map(Some)
     })();
     match given {
-        Ok(Some(ranges)) => info!(
-            snapshot = %snapshot_name,
-            ranges,
-            "gave the snapshot its parent's write set until its first clone records its own"
-        ),
-        Ok(None) => debug!(snapshot = %snapshot_name, "the parent snapshot has no write set"),
-        Err(error) => warn!(
-            snapshot = %snapshot_name,
-            error = %format!("{error:#}"),
-            "the new snapshot starts without a write set"
-        ),
+        Ok(Some(ranges)) => {
+            info!(
+                snapshot = %snapshot_name,
+                ranges,
+                "gave the snapshot its parent's write set until its first clone records its own"
+            );
+            true
+        }
+        Ok(None) => {
+            debug!(snapshot = %snapshot_name, "the parent snapshot has no write set");
+            false
+        }
+        Err(error) => {
+            warn!(
+                snapshot = %snapshot_name,
+                error = %format!("{error:#}"),
+                "the new snapshot starts without a write set"
+            );
+            false
+        }
     }
 }
 
@@ -2132,16 +2262,15 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
         }
     }
 
-    if published_memory.is_some() {
-        if let Some(parent) = parent_dir.as_deref() {
+    let inherited = published_memory.is_some()
+        && parent_dir.as_deref().is_some_and(|parent| {
             give_parent_write_set(
                 parent,
                 &snapshot_dir,
                 &snapshot_config.memory_path,
                 &snapshot_name,
-            );
-        }
-    }
+            )
+        });
 
     // Give the generation lock back before the memory file is measured, so no clone, create
     // or balloon change waits on the walk.
@@ -2197,8 +2326,27 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
         }
     }
 
+    let memory_published = published_memory.is_some();
     if let Some(published_memory) = published_memory {
         published_memory.log_data_runs().await;
+    }
+
+    // After the generation lock is back: the probe is a restore of this generation.
+    if create_records_write_set(
+        memory_published,
+        inherited,
+        snapshot_config.metadata.hugepages,
+        snapshot_config.metadata.tty,
+        args.gpu_warm,
+        gpu_recovery_failure.is_some(),
+    ) {
+        record_write_set_by_probe(
+            &snapshot_name,
+            &snapshot_dir,
+            &snapshot_config.memory_path,
+            vm_state.confinement.is_some(),
+        )
+        .await;
     }
 
     match gpu_recovery_failure {
@@ -3498,6 +3646,12 @@ async fn cmd_snapshot_run_inner(
         info!(snapshot = %snapshot_name, "shutdown requested before the restore began");
         bail!("interrupted by signal before snapshot restore");
     }
+    refuse_write_set_probe(
+        args.write_set_probe,
+        snapshot_config.kind,
+        snapshot_config.metadata.guest.runs_fc_agent(),
+        &snapshot_name,
+    )?;
     // The --pid (UFFD) and --snapshot (direct memory restore) paths both resume
     // from a memory image; a disk-only tag has none — it cold-boots a fresh VM
     // from the captured disk instead. Dispatch to that path before any
@@ -4159,6 +4313,7 @@ async fn cmd_snapshot_run_inner(
                 .with_pooling(clone_may_pool(
                     vmm_takes_a_tap_queue,
                     vm_state.confinement.is_some(),
+                    args.write_set_probe,
                 ));
             let net = match args.rootless_stack {
                 crate::cli::RootlessStack::Pasta => net,
@@ -4561,6 +4716,13 @@ async fn cmd_snapshot_run_inner(
             }
         }
     };
+    if args.write_set_probe && write_set_claim.is_none() {
+        setup_try!(Err(anyhow::anyhow!(
+            "a write-set probe has nothing to record: this restore of '{snapshot_name}' is not \
+             on the File backend of a Firecracker that takes a write set, or its generation \
+             already has a set, is marked unrecordable, or is being recorded by another clone"
+        )));
+    }
 
     let snapshot_dir = paths::snapshot_dir().join(&snapshot_name);
     let restore_config = SnapshotRestoreConfig {
@@ -5233,6 +5395,11 @@ async fn cmd_snapshot_run_inner(
     // A clone whose output never connected gives the recording's claim up here, so another
     // clone of the generation records.
     let write_set_claim = write_set_claim.take().filter(|_| output_connected);
+    let write_set_probe = args.write_set_probe;
+    if write_set_probe && write_set_claim.is_none() {
+        warn!("the write-set probe's output never connected; stopping it unrecorded");
+        super::common::request_process_shutdown();
+    }
     if output_connected {
         // One clone per generation records its write set: the one that claimed the recording
         // before its restore opens its VMM's maps and pagemap now, then reads them
@@ -5254,7 +5421,18 @@ async fn cmd_snapshot_run_inner(
                     _ = cancel.cancelled() => return,
                     _ = tokio::time::sleep(crate::storage::write_set::RECORD_AFTER) => {}
                 }
-                match tokio::task::spawn_blocking(move || recording.record()).await {
+                // A probe's set is provisional: the generation's first clone records its own.
+                let recorded = tokio::task::spawn_blocking(move || {
+                    if write_set_probe {
+                        recording.record_provisional()
+                    } else {
+                        recording.record()
+                    }
+                });
+                match recorded.await {
+                    Ok(Ok(ranges)) if write_set_probe => {
+                        info!(ranges, "recorded a provisional write set for this snapshot")
+                    }
                     Ok(Ok(ranges)) => info!(ranges, "recorded the snapshot's write set"),
                     Ok(Err(error)) => warn!(
                         error = %format!("{error:#}"),
@@ -5262,7 +5440,14 @@ async fn cmd_snapshot_run_inner(
                     ),
                     Err(error) => warn!(%error, "the write-set recording task failed"),
                 }
+                // A probe (`snapshot create`'s write-set probe) has done its work.
+                if write_set_probe {
+                    super::common::request_process_shutdown();
+                }
             });
+        } else if write_set_probe {
+            warn!("the write-set probe could not open its recording; stopping it");
+            super::common::request_process_shutdown();
         }
         let console_lines = vm_manager.console_line_counter();
         let backend = vm_manager.backend();
@@ -7077,9 +7262,10 @@ async fn record_diff_parent(
 /// take the slot's TAP queue (`vmm_takes_a_tap_queue`), and it must not be confined. A
 /// confined VMM on a pooled slot would use that inherited queue too, which needs no attach
 /// and so no CAP_NET_ADMIN, but no test runs a confined clone on a pool yet, so a confined
-/// clone builds its own namespace until one does.
-fn clone_may_pool(vmm_takes_a_tap_queue: bool, confined: bool) -> bool {
-    vmm_takes_a_tap_queue && !confined
+/// clone builds its own namespace until one does. `snapshot create`'s write-set probe
+/// (`write_set_probe`) never pools: the pool is for clones.
+fn clone_may_pool(vmm_takes_a_tap_queue: bool, confined: bool, write_set_probe: bool) -> bool {
+    vmm_takes_a_tap_queue && !confined && !write_set_probe
 }
 
 /// Removes a stopped memory server's socket. The server's own `Drop` unlinks it when the
@@ -7111,9 +7297,16 @@ mod tests {
 
     #[test]
     fn a_confined_clone_builds_its_own_namespace() {
-        assert!(super::clone_may_pool(true, false));
-        assert!(!super::clone_may_pool(true, true));
-        assert!(!super::clone_may_pool(false, false));
+        assert!(super::clone_may_pool(true, false, false));
+        assert!(!super::clone_may_pool(true, true, false));
+        assert!(!super::clone_may_pool(false, false, false));
+    }
+
+    /// `snapshot create`'s write-set probe never takes a pooled namespace: the pool is for
+    /// clones, and a create must leave it as it found it (`tests/test_netpool.rs`).
+    #[test]
+    fn the_write_set_probe_takes_no_pooled_namespace() {
+        assert!(!super::clone_may_pool(true, false, true));
     }
 
     /// Only the File backend carries a write set: its sidecar is named in the branch that
@@ -7891,6 +8084,114 @@ mod tests {
         std::fs::write(dir.join("memory.bin"), vec![0u8; mem_len as usize]).unwrap();
         std::fs::write(dir.join("config.json"), config).unwrap();
         dir
+    }
+
+    /// `snapshot create` records a write set with a probe only for a memory image that got no
+    /// set from its parent: no parent set means record, a parent set means inherit. Never for a
+    /// disk-only or Cloud Hypervisor snapshot (no memory image published), hugepage memory, a
+    /// GPU-warm snapshot, or a create whose GPU recovery failed.
+    #[test]
+    fn the_create_records_a_write_set_only_without_a_parent_set() {
+        assert!(create_records_write_set(
+            true, false, false, false, false, false
+        ));
+        assert!(!create_records_write_set(
+            true, true, false, false, false, false
+        ));
+        assert!(!create_records_write_set(
+            false, false, false, false, false, false
+        ));
+        assert!(!create_records_write_set(
+            true, false, true, false, false, false
+        ));
+        assert!(!create_records_write_set(
+            true, false, false, false, true, false
+        ));
+        assert!(!create_records_write_set(
+            true, false, false, false, false, true
+        ));
+    }
+
+    /// A TTY snapshot's restore never makes the output handshake, and a clone whose output
+    /// never connected records nothing, so a probe of one would restore a VM for nothing.
+    #[test]
+    fn the_create_runs_no_write_set_probe_for_a_tty_snapshot() {
+        assert!(!create_records_write_set(
+            true, false, false, true, false, false
+        ));
+    }
+
+    /// The probe keeps the source's confinement and publishes no host port: the source still
+    /// holds its listeners, and a probe that inherited them would fail to bind.
+    #[test]
+    fn the_write_set_probe_is_confined_like_its_source_and_publishes_nothing() {
+        for confine in [false, true] {
+            let command = write_set_probe_command(Path::new("/fcvm"), "tag", "probe", confine);
+            let args: Vec<_> = command
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_str().unwrap().to_string())
+                .collect();
+            assert!(args.contains(&"--write-set-probe".to_string()), "{args:?}");
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair == ["--publish", PUBLISH_NONE]),
+                "the probe inherits the source's host ports: {args:?}"
+            );
+            assert_eq!(
+                args.contains(&"--confine".to_string()),
+                confine,
+                "confine={confine}: {args:?}"
+            );
+        }
+    }
+
+    /// A disk-only or raw snapshot cannot be recorded by the probe; `snapshot run` refuses the
+    /// flag for them before either dispatch, so neither runs an ordinary workload.
+    #[test]
+    fn the_write_set_probe_is_refused_before_the_disk_only_and_raw_dispatches() {
+        use crate::storage::SnapshotKind;
+        assert!(refuse_write_set_probe(true, SnapshotKind::DiskOnly, true, "t").is_err());
+        assert!(refuse_write_set_probe(true, SnapshotKind::Full, false, "t").is_err());
+        assert!(refuse_write_set_probe(true, SnapshotKind::Full, true, "t").is_ok());
+        assert!(refuse_write_set_probe(false, SnapshotKind::DiskOnly, false, "t").is_ok());
+        let source = include_str!("snapshot.rs");
+        let code = &source[..source.find("#[cfg(test)]").unwrap()];
+        let inner = &code[code.find("async fn cmd_snapshot_run_inner(").unwrap()..];
+        let refused = inner
+            .find("refuse_write_set_probe(")
+            .expect("cmd_snapshot_run_inner does not refuse the probe");
+        for dispatch in ["cmd_snapshot_run_disk_only(", "cmd_snapshot_run_raw("] {
+            assert!(
+                refused < inner.find(dispatch).unwrap(),
+                "the probe is refused after {dispatch}"
+            );
+        }
+    }
+
+    /// The podman snapshot cache's creates never run the write-set probe: its 2 s would land on
+    /// the miss path, which a first `podman run` waits on. They give a parent's set and nothing
+    /// else.
+    #[test]
+    fn the_podman_miss_path_never_records_a_write_set() {
+        let flat = |source: &str| source.split_whitespace().collect::<String>();
+        let cache = flat(include_str!("podman/snapshot.rs"));
+        let podman = flat(include_str!("podman/mod.rs"));
+        for probe in [
+            "record_write_set_by_probe",
+            "--write-set-probe",
+            "write_set_probe:true",
+        ] {
+            assert!(
+                !cache.contains(probe) && !podman.contains(probe),
+                "the podman snapshot cache runs the write-set probe ({probe})"
+            );
+        }
+        assert!(
+            cache.contains("give_parent_write_set("),
+            "the podman snapshot cache no longer gives a parent's set, so this check reads the \
+             wrong file"
+        );
     }
 
     #[test]
@@ -9134,6 +9435,7 @@ mod tests {
             non_blocking_output: false,
             on_restore: None,
             inherit_recorded_hook: true,
+            write_set_probe: false,
             guest_thp: None,
             health_check: None,
             prepare: None,
@@ -9864,6 +10166,7 @@ mod tests {
             non_blocking_output: false,
             on_restore: None,
             inherit_recorded_hook: true,
+            write_set_probe: false,
             guest_thp: None,
             health_check: None,
             prepare: None,

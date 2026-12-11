@@ -57,6 +57,17 @@
 //! parent's set lacks costs the copy-on-write fault the clone takes without a set, and a page
 //! the child does not write costs each clone one private page until the generation's own set
 //! takes its place.
+//!
+//! A snapshot of a VM that has no parent (a cold boot), or whose parent has no set, has nothing
+//! to inherit. `snapshot create` then gives it a provisional set before it returns, with a probe
+//! clone of its own (`snapshot run --write-set-probe`) that claims the recording, records as any
+//! first clone would, publishes the result as the provisional set and stops itself. The probe
+//! is not a clone of the workload's real traffic, so its set is replaced like an inherited one:
+//! the first clone takes the claim, restores with no set and records the generation's own. The
+//! probe runs the workload once: its container resumes, the snapshot's restore hook runs and
+//! its network is open for the seconds it runs. It costs the create about 2 s (a 256 MiB
+//! nginx guest), so the podman snapshot cache's creates, which a first run waits on, do not
+//! run it.
 
 use anyhow::{Context, Result};
 use std::io::{Read, Seek, SeekFrom};
@@ -253,7 +264,18 @@ impl Recording {
     /// (it exited, or the generation was replaced), when it wrote nothing, when the set is over
     /// the bound, or when the generation on disk is no longer the one restored. An empty set or
     /// one over the bound marks the generation, so no later clone records it again.
-    pub fn record(mut self) -> Result<usize> {
+    pub fn record(self) -> Result<usize> {
+        self.publish(false)
+    }
+
+    /// [`Self::record`], published as the generation's provisional set instead of its own:
+    /// `snapshot create`'s probe. Restores take it until a clone records the
+    /// generation's own set, which replaces it, as with a set inherited from a parent.
+    pub fn record_provisional(self) -> Result<usize> {
+        self.publish(true)
+    }
+
+    fn publish(mut self, provisional: bool) -> Result<usize> {
         let mut maps = String::new();
         self.maps.read_to_string(&mut maps)?;
         let runs = written_runs(
@@ -291,14 +313,19 @@ impl Recording {
         for (offset, length) in &runs {
             text.push_str(&format!("{offset} {length}\n"));
         }
-        let mut temporary = self.target.sidecar.clone().into_os_string();
+        let destination = if provisional {
+            self.target.provisional()
+        } else {
+            self.target.sidecar.clone()
+        };
+        let mut temporary = destination.clone().into_os_string();
         temporary.push(format!(".{}.tmp", uuid::Uuid::new_v4()));
         let temporary = PathBuf::from(temporary);
         std::fs::write(&temporary, text)
             .with_context(|| format!("writing {}", temporary.display()))?;
-        std::fs::rename(&temporary, &self.target.sidecar).with_context(|| {
+        std::fs::rename(&temporary, &destination).with_context(|| {
             let _ = std::fs::remove_file(&temporary);
-            format!("installing {}", self.target.sidecar.display())
+            format!("installing {}", destination.display())
         })?;
         // The provisional set stays: a restore that picked it before this publish loads it
         // after (the module doc), and every restore planned from now on takes the own set.
@@ -577,6 +604,59 @@ mod tests {
         );
         // SAFETY: the mapping made above.
         unsafe { libc::munmap(bytes.cast(), 16 * PAGE as usize) };
+    }
+
+    /// A probe's recording (`snapshot create`'s write-set probe) is the generation's
+    /// provisional set, not its own: the next clone still claims the recording and restores
+    /// with no set, every other clone gets the probe's set, and every clone after the first
+    /// clone's recording takes that clone's set. A tree on which the probe publishes the
+    /// generation's own set fails here.
+    #[test]
+    fn a_probes_set_is_provisional_until_the_first_clone_records() {
+        let (_dir, snapshot, memory, config) = generation(16);
+        let target = Target::at_restore(&snapshot, &memory, &config).unwrap();
+
+        let probe = target
+            .reserve()
+            .unwrap()
+            .expect("a fresh generation is claimable");
+        let bytes = map(&memory, 0, 16, &[1, 2], &[]);
+        assert_eq!(
+            probe
+                .open(std::process::id())
+                .unwrap()
+                .record_provisional()
+                .unwrap(),
+            1
+        );
+        // SAFETY: the mapping made above.
+        unsafe { libc::munmap(bytes.cast(), 16 * PAGE as usize) };
+        assert_eq!(
+            target.recorded(),
+            None,
+            "the probe's set became the generation's own"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.provisional()).unwrap(),
+            format!("{} {}\n", PAGE, 2 * PAGE)
+        );
+
+        let (claim, set) = target.plan_restore();
+        let claim = claim.expect("the probe's set stopped the first clone's recording");
+        assert_eq!(set, None, "the recording clone was given the probe's set");
+        let (other, set) = target.plan_restore();
+        assert!(other.is_none());
+        assert_eq!(set, Some(target.provisional()));
+
+        let bytes = map(&memory, 0, 16, &[3, 7], &[]);
+        assert_eq!(claim.open(std::process::id()).unwrap().record().unwrap(), 2);
+        // SAFETY: the mapping made above.
+        unsafe { libc::munmap(bytes.cast(), 16 * PAGE as usize) };
+        assert_eq!(
+            std::fs::read_to_string(target.sidecar()).unwrap(),
+            format!("{} {}\n{} {}\n", 3 * PAGE, PAGE, 7 * PAGE, PAGE)
+        );
+        assert_eq!(target.for_restore(), Some(target.sidecar().to_path_buf()));
     }
 
     /// A parent whose image is another size, or whose set names a range outside the image,
