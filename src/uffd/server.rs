@@ -1473,7 +1473,7 @@ impl UffdServer {
                 };
                 // Asked once: whether a fault may be copied on the handler because its page
                 // is cached rests on mincore answering for this file.
-                let residency = crate::storage::inherit::may_ask_residency(&mem_file_path);
+                let residency = crate::storage::inherit::may_ask_residency(mem_file_path);
                 (
                     PageSource::Copy {
                         mmap: Arc::new(mmap),
