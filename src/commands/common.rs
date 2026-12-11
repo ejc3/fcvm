@@ -3792,27 +3792,33 @@ fn clone_redirect_pairs(
     Ok((redirects, vsock_target_dir))
 }
 
-/// Whether `socket` is in a VM's runtime directory on tmpfs (`<runtime>/vm/<16 hex>/`), where
-/// a VM started by this build keeps its vsock socket, rather than in a disk directory under
+/// Whether `socket` is in a VM's runtime directory (`<runtime>/vm/<bucket>/<12 hex>/`, or
+/// `<runtime>/vm/<16 hex>/` as a snapshot of an earlier build recorded it), where a VM
+/// started by this build keeps its vsock socket, rather than in a disk directory under
 /// `vm-disks` (a snapshot from before the move) or a `--vsock-dir`.
 fn in_a_runtime_place(socket: &Path) -> bool {
-    let Some(dir) = socket.parent() else {
-        return false;
-    };
-    let named = dir
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| {
-            name.len() == 16
+    let hex = |name: Option<&std::ffi::OsStr>, len: usize| {
+        name.and_then(|name| name.to_str()).is_some_and(|name| {
+            name.len() == len
                 && name
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        });
-    named
-        && dir
-            .parent()
-            .and_then(Path::file_name)
+        })
+    };
+    let is_vm_dir = |dir: Option<&Path>| {
+        dir.and_then(Path::file_name)
             .is_some_and(|name| name == crate::runtime_dir::VM_DIR)
+    };
+    let Some(dir) = socket.parent() else {
+        return false;
+    };
+    let above = dir.parent();
+    // <runtime>/vm/<bucket>/<12 hex>
+    (hex(dir.file_name(), 12)
+        && hex(above.and_then(Path::file_name), 2)
+        && is_vm_dir(above.and_then(Path::parent)))
+        // <runtime>/vm/<16 hex>
+        || (hex(dir.file_name(), 16) && is_vm_dir(above))
 }
 
 /// What a load overrides, from whether it overrides the drives and the vsock path.
