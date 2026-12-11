@@ -1340,15 +1340,20 @@ mod data_dir_creation_tests {
         assert_eq!(names_in(root.path()), ["dangling", "file"]);
     }
 
-    /// A relative path that names the data directory reaches the staged rename too.
+    /// A relative path that names the data directory reaches the staged rename too. The
+    /// path is relative to the working directory the test starts in, which it does not
+    /// change: the working directory is shared by every test thread under `cargo test`.
     #[test]
     fn a_relative_path_to_the_data_directory_is_made_holding_an_entry() {
-        let root = tempfile::tempdir().unwrap();
-        // The working directory as getcwd reports it, symlinks resolved.
-        let root_path = root.path().canonicalize().unwrap();
-        let data = root_path.join("data");
-        std::env::set_current_dir(&root_path).unwrap();
-        ensure_dir_for(Path::new("data/output"), Some(&data), 0o777).unwrap();
+        // Under the build output, which the working directory (the crate) holds and git
+        // ignores.
+        let root = tempfile::tempdir_in("target").unwrap();
+        let relative = Path::new("target").join(root.path().file_name().unwrap());
+        let data = std::env::current_dir()
+            .unwrap()
+            .join(&relative)
+            .join("data");
+        ensure_dir_for(&relative.join("data").join("output"), Some(&data), 0o777).unwrap();
         assert_eq!(names_in(&data), ["output", "reclaim"]);
     }
 }
