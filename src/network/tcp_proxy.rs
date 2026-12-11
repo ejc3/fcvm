@@ -97,6 +97,14 @@ pub struct Relay {
     task: JoinHandle<()>,
 }
 
+impl Relay {
+    /// A relay of a task that ends once `stop` is cancelled, for a forwarder other than the
+    /// TCP relay loop (`udp_publish`).
+    pub(crate) fn new(stop: CancellationToken, task: JoinHandle<()>) -> Relay {
+        Relay { stop, task }
+    }
+}
+
 impl Drop for Relay {
     fn drop(&mut self) {
         // Nothing to abort in a relay `stop_relays` has waited for: its task has finished.
@@ -341,7 +349,10 @@ const PORT_FORWARD_BACKLOG: u32 = i32::MAX as u32;
 
 /// Where a published port's host-side listener binds: the address the mapping's HOSTIP
 /// names, or the VM's own loopback address when it names none.
-fn port_forward_bind_addr(mapping: &PortMapping, loopback_ip: &str) -> Result<SocketAddr> {
+pub(crate) fn port_forward_bind_addr(
+    mapping: &PortMapping,
+    loopback_ip: &str,
+) -> Result<SocketAddr> {
     let host = mapping.host_ip.as_deref().unwrap_or(loopback_ip);
     let ip: IpAddr = host.parse().map_err(|_| {
         anyhow::anyhow!(
@@ -359,12 +370,15 @@ fn port_forward_bind_addr(mapping: &PortMapping, loopback_ip: &str) -> Result<So
 /// leaves that option at the kernel default, the `net.ipv6.bindv6only` sysctl, and with
 /// the sysctl at 1 a `[::]` listener refuses IPv4 clients. Cleared, `[::]` accepts IPv4
 /// and IPv6 clients on every host.
-fn listen_for_port_forward(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+fn listen_for_port_forward(
+    addr: SocketAddr,
+    v6only: bool,
+) -> std::io::Result<tokio::net::TcpListener> {
     let socket = match addr {
         SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
         SocketAddr::V6(_) => {
             let socket = tokio::net::TcpSocket::new_v6()?;
-            nix::sys::socket::setsockopt(&socket, nix::sys::socket::sockopt::Ipv6V6Only, &false)?;
+            nix::sys::socket::setsockopt(&socket, nix::sys::socket::sockopt::Ipv6V6Only, &v6only)?;
             socket
         }
     };
@@ -383,6 +397,9 @@ fn listen_for_port_forward(addr: SocketAddr) -> std::io::Result<tokio::net::TcpL
 #[derive(Debug, Default)]
 pub struct PortListeners {
     listeners: Vec<std::net::TcpListener>,
+    /// The host sockets of the UDP mappings, for a network that forwards UDP itself (the
+    /// rootless TUN stack, `udp_publish`).
+    udp: Vec<std::net::UdpSocket>,
 }
 
 impl std::ops::Index<usize> for PortListeners {
@@ -401,6 +418,21 @@ impl PortListeners {
             index += 1;
             kept
         });
+    }
+
+    /// Add the UDP sockets of a network that forwards its UDP mappings itself.
+    pub fn with_udp(mut self, udp: Vec<std::net::UdpSocket>) -> Self {
+        self.udp = udp;
+        self
+    }
+
+    /// Take the UDP socket bound to exactly `addr`, if there is one.
+    pub(crate) fn take_udp(&mut self, addr: SocketAddr) -> Option<std::net::UdpSocket> {
+        let at = self
+            .udp
+            .iter()
+            .position(|socket| socket.local_addr().is_ok_and(|bound| bound == addr))?;
+        Some(self.udp.remove(at))
     }
 
     /// Take the listener bound to exactly `addr`, if there is one.
@@ -435,7 +467,19 @@ impl PortListeners {
 pub fn bind_port_forwards(
     loopback_ip: &str,
     mappings: &[PortMapping],
+    handed: PortListeners,
+) -> Result<PortListeners> {
+    bind_port_forwards_as(loopback_ip, mappings, handed, false)
+}
+
+/// [`bind_port_forwards`], with an IPv6 listener taking IPv6 clients only when `v6only`, as
+/// pasta's do (the rootless TUN stack, whose mappings are checked by pasta's rules). The
+/// handed listeners' UDP sockets stay in the returned value, for the caller to take.
+pub fn bind_port_forwards_as(
+    loopback_ip: &str,
+    mappings: &[PortMapping],
     mut handed: PortListeners,
+    v6only: bool,
 ) -> Result<PortListeners> {
     let mut listeners = Vec::with_capacity(mappings.len());
     for mapping in mappings {
@@ -450,7 +494,7 @@ pub fn bind_port_forwards(
                 listener
             }
             None => {
-                let listener = listen_for_port_forward(addr)
+                let listener = listen_for_port_forward(addr, v6only)
                     .and_then(|listener| listener.into_std())
                     .with_context(|| format!("binding port forward on {addr}"))?;
                 info!(
@@ -463,7 +507,10 @@ pub fn bind_port_forwards(
         };
         listeners.push(listener);
     }
-    Ok(PortListeners { listeners })
+    Ok(PortListeners {
+        listeners,
+        udp: std::mem::take(&mut handed.udp),
+    })
 }
 
 /// Start port forwarding on `listeners` (`bind_port_forwards` of the same `mappings`):
@@ -480,15 +527,42 @@ pub fn start_port_forwards(
     guest_ip: &str,
     per_source: Option<usize>,
 ) -> Result<Vec<Relay>> {
+    let guest_ip: IpAddr = guest_ip
+        .parse()
+        .with_context(|| format!("invalid guest address {guest_ip}"))?;
+    let ns_name: Arc<str> = ns_name.into();
+    start_port_forwards_with(
+        listeners,
+        mappings,
+        |mapping| SocketAddr::new(guest_ip, mapping.guest_port),
+        per_source,
+        move |guest_addr| {
+            let ns = Arc::clone(&ns_name);
+            async move { connect_in_namespace(&ns, guest_addr).await }
+        },
+    )
+}
+
+/// [`start_port_forwards`] with the guest address of each mapping chosen by `guest_addr`
+/// and each guest connection made by `dial`: the rootless TUN stack dials from a socket
+/// its namespace holder made, where routed mode enters a named namespace.
+pub fn start_port_forwards_with<D, Fut>(
+    listeners: &PortListeners,
+    mappings: &[PortMapping],
+    guest_addr: impl Fn(&PortMapping) -> SocketAddr,
+    per_source: Option<usize>,
+    dial: D,
+) -> Result<Vec<Relay>>
+where
+    D: Fn(SocketAddr) -> Fut + Clone + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<tokio::net::TcpStream>> + Send + 'static,
+{
     anyhow::ensure!(
         listeners.listeners.len() == mappings.len(),
         "{} port forward listeners for {} mappings",
         listeners.listeners.len(),
         mappings.len()
     );
-    let guest_ip: IpAddr = guest_ip
-        .parse()
-        .with_context(|| format!("invalid guest address {guest_ip}"))?;
     // Every duplicate before any relay starts, so an error starts none.
     let accepting = listeners
         .listeners
@@ -500,7 +574,6 @@ pub fn start_port_forwards(
                 .context("duplicating a port forward listener for its relay")
         })
         .collect::<Result<Vec<_>>>()?;
-    let ns_name: Arc<str> = ns_name.into();
     // One limit for the VM's published ports together, so a VM holds at most this many
     // relayed connections and pending guest dials however many ports it publishes. A
     // mapping with a HOSTIP can be reachable from other machines (`--publish [::]:80:80`).
@@ -512,16 +585,13 @@ pub fn start_port_forwards(
         .into_iter()
         .zip(mappings)
         .map(|(listener, mapping)| {
-            let ns_name = Arc::clone(&ns_name);
-            let guest_addr = SocketAddr::new(guest_ip, mapping.guest_port);
+            let target = guest_addr(mapping);
+            let dial = dial.clone();
             spawn_limited_relay_loop(
                 listener,
                 Arc::clone(&limit),
                 sources.clone(),
-                move || {
-                    let ns = Arc::clone(&ns_name);
-                    async move { connect_in_namespace(&ns, guest_addr).await }
-                },
+                move || dial(target),
                 "port forward",
             )
         })

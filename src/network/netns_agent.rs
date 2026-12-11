@@ -22,8 +22,9 @@
 //! | request | reply |
 //! |---|---|
 //! | `tcp4`, `tcp6` | `ok` with a non-blocking, unconnected TCP socket made in the namespace |
+//! | `udp4`, `udp6` | `ok` with a non-blocking, unbound UDP socket made in the namespace |
 //! | `build` and a [`Shape`] as JSON | `ok` once the namespace's links exist as the shape says |
-//! | `adopt` with a socket | `ok`: the agent now also serves `tcp4` and `tcp6` on that socket |
+//! | `adopt` with a socket | `ok`: the agent now also serves `tcp4`, `tcp6`, `udp4` and `udp6` on that socket |
 //! | `queue` | `ok` with the queue the VMM's TAP is attached by, when the shape made it attached |
 //! | `reset` | `ok` once nothing a VM's use of the namespace left is in it ([`reset`]) |
 //! | `fingerprint` and the VMM's TAP | `ok` and the namespace's [`fingerprint`](super::fingerprint) |
@@ -59,6 +60,8 @@ const READY: &[u8] = b"ready";
 const OK: &[u8] = b"ok";
 const TCP4: &[u8] = b"tcp4";
 const TCP6: &[u8] = b"tcp6";
+const UDP4: &[u8] = b"udp4";
+const UDP6: &[u8] = b"udp6";
 
 const BUILD: &[u8] = b"build ";
 const ADOPT: &[u8] = b"adopt";
@@ -195,17 +198,11 @@ fn receive(channel: &UnixStream) -> std::io::Result<Option<(Vec<u8>, Option<Owne
     Ok(Some((buffer[..len].to_vec(), fds.pop())))
 }
 
-/// A TCP socket made in the calling process's network namespace: non-blocking and
-/// close-on-exec, not yet connected.
-fn tcp_socket(family: libc::c_int) -> std::io::Result<OwnedFd> {
+/// A socket of `kind` (`SOCK_STREAM` or `SOCK_DGRAM`) made in the calling process's
+/// network namespace: non-blocking and close-on-exec, not yet bound or connected.
+fn new_socket(family: libc::c_int, kind: libc::c_int) -> std::io::Result<OwnedFd> {
     // SAFETY: socket takes no pointers.
-    let fd = unsafe {
-        libc::socket(
-            family,
-            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-            0,
-        )
-    };
+    let fd = unsafe { libc::socket(family, kind | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -563,11 +560,14 @@ fn refuse(channel: &UnixStream, reason: &str) -> std::io::Result<()> {
     send(channel, &fitted(format!("err {reason}").into_bytes()))
 }
 
-/// Answer a request for a socket (`tcp4`, `tcp6`); anything else is refused.
+/// Answer a request for a socket (`tcp4`, `tcp6`, `udp4`, `udp6`); anything else is
+/// refused.
 fn serve_socket(channel: &UnixStream, request: &[u8]) -> std::io::Result<()> {
-    let family = match request {
-        TCP4 => libc::AF_INET,
-        TCP6 => libc::AF_INET6,
+    let (family, kind) = match request {
+        TCP4 => (libc::AF_INET, libc::SOCK_STREAM),
+        TCP6 => (libc::AF_INET6, libc::SOCK_STREAM),
+        UDP4 => (libc::AF_INET, libc::SOCK_DGRAM),
+        UDP6 => (libc::AF_INET6, libc::SOCK_DGRAM),
         other => {
             // The request is echoed, and one near the size limit would make a reply over
             // it, which the client would take for a truncated packet.
@@ -575,7 +575,7 @@ fn serve_socket(channel: &UnixStream, request: &[u8]) -> std::io::Result<()> {
             return refuse(channel, &reason);
         }
     };
-    match tcp_socket(family) {
+    match new_socket(family, kind) {
         Ok(socket) => channel
             .send_with_fd(OK, socket.as_raw_fd())
             .map(drop)
@@ -1048,7 +1048,27 @@ impl Client {
     /// An unconnected TCP socket made inside the agent's network namespace, for `address`'s
     /// family.
     pub async fn tcp_socket(&self, address: &std::net::IpAddr) -> Result<tokio::net::TcpSocket> {
-        let request = if address.is_ipv4() { TCP4 } else { TCP6 };
+        let socket = self
+            .socket(if address.is_ipv4() { TCP4 } else { TCP6 })
+            .await?;
+        // SAFETY: the descriptor is a TCP socket this process now owns alone.
+        Ok(unsafe {
+            tokio::net::TcpSocket::from_raw_fd(std::os::fd::IntoRawFd::into_raw_fd(socket))
+        })
+    }
+
+    /// An unbound UDP socket made inside the agent's network namespace, for `address`'s
+    /// family, registered with the runtime.
+    pub async fn udp_socket(&self, address: &std::net::IpAddr) -> Result<tokio::net::UdpSocket> {
+        let socket = self
+            .socket(if address.is_ipv4() { UDP4 } else { UDP6 })
+            .await?;
+        // The agent made it non-blocking, which is what the runtime needs.
+        tokio::net::UdpSocket::from_std(std::net::UdpSocket::from(socket))
+            .context("registering the namespace's UDP socket")
+    }
+
+    async fn socket(&self, request: &[u8]) -> Result<OwnedFd> {
         let (message, socket) = self
             .exchange(request, None)
             .await
@@ -1059,11 +1079,7 @@ impl Client {
                 String::from_utf8_lossy(&message)
             );
         }
-        let socket = socket.context("the namespace agent's reply carried no socket")?;
-        // SAFETY: the descriptor is a TCP socket this process now owns alone.
-        Ok(unsafe {
-            tokio::net::TcpSocket::from_raw_fd(std::os::fd::IntoRawFd::into_raw_fd(socket))
-        })
+        socket.context("the namespace agent's reply carried no socket")
     }
 }
 
@@ -1311,7 +1327,7 @@ mod tests {
             async move { client.fingerprint("tap").await }
         });
         // The agent answers the first request, then reads and answers the second.
-        let socket = tcp_socket(libc::AF_INET).unwrap();
+        let socket = new_socket(libc::AF_INET, libc::SOCK_STREAM).unwrap();
         agent.send_with_fd(OK, socket.as_raw_fd()).unwrap();
         assert_eq!(next_request(agent.clone()).await, b"fingerprint tap");
         send(&agent, b"ok the fingerprint").unwrap();
@@ -1446,6 +1462,27 @@ mod tests {
             connected.unwrap().local_addr().unwrap(),
             accepted.unwrap().1
         );
+        drop(client);
+        thread.join().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_udp_socket_from_the_agent_sends_and_receives_like_any_other() {
+        let peer = tokio::net::UdpSocket::bind("[::1]:0").await.unwrap();
+        let address = peer.local_addr().unwrap();
+        let (client, thread) = serving();
+        let socket = client.udp_socket(&address.ip()).await.unwrap();
+        socket.connect(address).await.unwrap();
+        socket.send(b"ping").await.unwrap();
+        let mut buffer = [0u8; 16];
+        let (len, from) = peer.recv_from(&mut buffer).await.unwrap();
+        assert_eq!(
+            (&buffer[..len], from),
+            (&b"ping"[..], socket.local_addr().unwrap())
+        );
+        peer.send_to(b"pong", from).await.unwrap();
+        let len = socket.recv(&mut buffer).await.unwrap();
+        assert_eq!(&buffer[..len], b"pong");
         drop(client);
         thread.join().unwrap().unwrap();
     }
