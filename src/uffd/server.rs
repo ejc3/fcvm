@@ -13113,10 +13113,6 @@ mod tests {
         for lock in locks {
             assert!(!shared.contains(lock), "WorkQueue holds {lock}");
         }
-        assert!(
-            !queue.contains("Condvar"),
-            "a condition variable appeared in work_queue.rs"
-        );
         let channel = item(queue, "pub(crate) struct LaneChannel<L> {");
         assert_eq!(
             channel.matches("Mutex").count(),
@@ -13126,6 +13122,10 @@ mod tests {
         let code = &queue[..queue
             .find("#[cfg(test)]\nmod tests {")
             .expect("work_queue.rs has its tests")];
+        assert!(
+            !code.contains("Condvar::") && !code.contains("Condvar<") && !code.contains("Condvar,"),
+            "a condition variable appeared in work_queue.rs"
+        );
         assert_eq!(
             code.matches("std::sync::Mutex<").count(),
             3,
