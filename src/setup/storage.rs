@@ -194,7 +194,7 @@ fn ensure_storage_with(
     if store_dir_usable(&mount_point)? {
         for dir in REQUIRED_DIRS {
             let path = mount_point.join(dir);
-            std::fs::create_dir_all(&path).with_context(|| {
+            crate::paths::ensure_dir(&path).with_context(|| {
                 format!(
                     "creating directory {} (if mount was unmounted, run 'sudo fcvm setup' again)",
                     path.display()
@@ -216,11 +216,11 @@ fn ensure_storage_with(
                 parent.display(),
                 mount_point.display()
             );
-            std::fs::create_dir_all(&mount_point)
+            crate::paths::ensure_dir(&mount_point)
                 .context("creating assets directory on existing btrfs")?;
             for dir in REQUIRED_DIRS {
                 let path = mount_point.join(dir);
-                std::fs::create_dir_all(&path)
+                crate::paths::ensure_dir(&path)
                     .with_context(|| format!("creating directory {}", path.display()))?;
             }
             hand_back_asset_dirs(&mount_point, invoker);
@@ -262,7 +262,7 @@ fn ensure_storage_with(
     if !loopback_image.exists() {
         // Ensure parent directory exists
         if let Some(parent) = loopback_image.parent() {
-            std::fs::create_dir_all(parent).context("creating loopback image parent directory")?;
+            crate::paths::ensure_dir(parent).context("creating loopback image parent directory")?;
         }
 
         // Size the sparse loopback to the full parent filesystem capacity.
@@ -307,7 +307,7 @@ fn ensure_storage_with(
     }
 
     // Create mount point
-    std::fs::create_dir_all(&mount_point).context("creating mount point")?;
+    crate::paths::ensure_dir(&mount_point).context("creating mount point")?;
 
     // Mount the loopback image
     info!("Mounting btrfs filesystem...");
@@ -332,7 +332,7 @@ fn ensure_storage_with(
     // Create required subdirectories (cleanup mount on failure)
     for dir in REQUIRED_DIRS {
         let path = mount_point.join(dir);
-        if let Err(e) = std::fs::create_dir_all(&path) {
+        if let Err(e) = crate::paths::ensure_dir(&path) {
             // Clean up the mount before returning error
             cleanup_mount(&mount_point);
             return Err(e).with_context(|| format!("creating directory {}", path.display()));

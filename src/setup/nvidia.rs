@@ -1019,7 +1019,7 @@ __attribute__((destructor)) static void report(void) {
             + start;
         let dir = tempfile::tempdir().unwrap();
         let nvidia = dir.path().join("driver").join(module_src).join("nvidia");
-        std::fs::create_dir_all(&nvidia).unwrap();
+        crate::paths::ensure_dir(&nvidia).unwrap();
         std::fs::write(nvidia.join("nv.c"), source).unwrap();
         let output = std::process::Command::new("bash")
             .arg("-c")

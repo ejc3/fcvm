@@ -2629,9 +2629,9 @@ mod start {
     /// Whose the fcvm processes of one run are: the test's own user, or `user`.
     struct Runner {
         user: Option<User>,
-        /// The user's starts are given no runtime base, so they keep their states in the
+        /// The user's starts are given no runtime base and find the store bound to the
         /// runtime directory's fallback place, `<data>/run` on the store: where a user
-        /// with no `/run/fcvm-<uid>` keeps them.
+        /// with no `/run/fcvm-<uid>` keeps them ([`bind_to_the_store_place`]).
         fallback: bool,
     }
 
@@ -2911,6 +2911,46 @@ mod start {
         }
     }
 
+    /// Bind `data_dir` in this boot to its runtime directory's fallback place, `<data>/run`,
+    /// where `user`'s first start binds it when `/run/fcvm-<uid>` does not exist. The
+    /// user's starts follow the binding of this boot (`fcvm::runtime_dir::locate`), so they
+    /// keep their states there also on a host where `sudo fcvm setup` has made that base,
+    /// as it does on every CI runner. Root binds it, so what it makes on the way is the
+    /// store owner's, as when root follows a binding the owner made.
+    fn bind_to_the_store_place(data_dir: &Path, user: &User) -> Result<()> {
+        use fcvm::runtime_dir::{bind, locate, Access, Host, Place};
+        let host = Host::current()?;
+        // Located as the user on a host with no base: a `/run` stand-in with nothing in it.
+        let no_base = tempfile::tempdir()?;
+        let located = locate(
+            None,
+            None,
+            data_dir,
+            no_base.path(),
+            &Host {
+                euid: user.uid,
+                ..host.clone()
+            },
+        );
+        ensure!(
+            located.place == Place::Store,
+            "{} located its runtime directory in {} ({:?}), not in its fallback place",
+            data_dir.display(),
+            located.dir.display(),
+            located.place
+        );
+        let bound = bind(data_dir, &located, Access::Write, &host)?
+            .context("a writer's bind returned no runtime directory")?;
+        ensure!(
+            bound.dir == located.dir,
+            "{} was bound to {}, not to {}",
+            data_dir.display(),
+            bound.dir.display(),
+            located.dir.display()
+        );
+        Ok(())
+    }
+
     async fn the_entries_a_start_lists_do_not_grow(network: &str, runner: Runner) -> Result<()> {
         require_tracer()?;
         // SAFETY: geteuid has no preconditions.
@@ -2949,6 +2989,9 @@ mod start {
                 .with_context(|| format!("creating {}", data_dir.display()))?;
             std::os::unix::fs::chown(&data_dir, Some(user.uid), Some(user.gid))
                 .with_context(|| format!("giving {} to {}", data_dir.display(), user.name))?;
+        }
+        if let Some(user) = runner.user.as_ref().filter(|_| runner.fallback) {
+            bind_to_the_store_place(&data_dir, user)?;
         }
         if let Some(user) = runner.user.as_ref().filter(|_| !runner.fallback) {
             use std::os::unix::fs::DirBuilderExt;
@@ -3162,8 +3205,8 @@ mod start {
             ensure!(
                 fallback || !runner.fallback,
                 "the starts by {who} kept no state under <data>/run, the runtime directory's \
-                 fallback place; a /run/fcvm-<uid> of that user, or a paths.runtime_dir in its \
-                 config, moves them out of it"
+                 fallback place, where the store was bound in this boot before they ran; a \
+                 start follows its store's binding of this boot"
             );
             let allowances = create_allowances(fallback);
             for allowance in &allowances {

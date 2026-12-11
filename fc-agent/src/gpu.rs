@@ -1292,9 +1292,24 @@ mod tests {
             format!("#!/bin/sh\nprintf '%s' '{output}'\nexit {status}\n"),
         )
         .unwrap();
-        std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
-        tokio::process::Command::new(tool)
+        // Run by the shell, not executed: a child another thread forks holds a copy of the
+        // write descriptor until its exec, and an exec of a file open for writing fails
+        // with ETXTBSY.
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command.arg(tool);
+        command
+    }
+
+    /// A fake tool runs while another copy of the descriptor that wrote it is open.
+    /// RED WHEN THE TOOL IS EXECUTED: the spawn failed with ETXTBSY.
+    #[tokio::test]
+    async fn a_fake_scrub_runs_while_a_copy_of_its_write_descriptor_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = "scrubbed devices=1 bytes=2 ms=3.5\n";
+        let command = fake_scrub(dir.path(), output, 0);
+        let tool = dir.path().join(format!("scrub-0-{}", output.len()));
+        let _child_copy = std::fs::OpenOptions::new().write(true).open(&tool).unwrap();
+        scrub_gpus(command, 1).await.unwrap();
     }
 
     /// The scrub fails closed: a tool that fails, reports fewer GPUs than the

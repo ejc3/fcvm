@@ -420,11 +420,8 @@ pub const LINKED_MEMORY_PREFIX: &str = "fcvm-memory-";
 /// memory file's name for another file between its creation and Firecracker's write), and
 /// unless it is outside `snapshots_root`, whose generations are renamed and removed whole.
 pub fn prepare_memory_dir(memory_dir: &Path, snapshots_root: &Path) -> Result<PathBuf> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(memory_dir)
+    use std::os::unix::fs::MetadataExt;
+    crate::paths::ensure_dir_mode(memory_dir, 0o700)
         .with_context(|| format!("creating {}", memory_dir.display()))?;
     let dir = std::fs::canonicalize(memory_dir)
         .with_context(|| format!("resolving {}", memory_dir.display()))?;

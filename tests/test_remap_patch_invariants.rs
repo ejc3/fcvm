@@ -330,9 +330,11 @@ fn kernel_versions(value: &toml::Value, path: &str, found: &mut Vec<(String, Str
 /// (05984ba6), which a 6.18 host does not emulate. On one c8g.metal, host 7.3.1
 /// with guest 7.3.1 passed 15 of 15 nested checks and host 7.3.1 with guest
 /// 6.18.60 passed 9 of 9, while host 6.18.60 with any guest from 6.19 wedged.
-/// So the arm64 nested host kernel moved to the 7.3 series first (7.3.3, now 7.3.6, the
-/// newest stable release). The x86_64 guests stayed on the 6.18 longterm line until the
-/// hosts that run them were on 7.3, and pin 7.3.6 now as every deployable profile does.
+/// So the arm64 nested host kernel moved to the 7.3 series first (7.3.3, now 7.3.6). The
+/// x86_64 guests stayed on the 6.18 longterm line until the hosts that run them were on
+/// 7.3. Every deployable guest profile pins 7.3.8 now, the newest stable release; the
+/// host kernels stay on 7.3.6, because a host release moves every runner image and the
+/// recorded renders campaign with it.
 ///
 /// A profile on the 6.18 line has a floor.
 ///
@@ -397,22 +399,23 @@ fn deployable_kernel_profiles_pin_a_supported_working_kernel() {
         );
     }
 
-    for profile in [
-        "kernel_profiles.default.arm64",
-        "kernel_profiles.default.amd64",
-        "kernel_profiles.nested.arm64",
-        "kernel_profiles.nested.arm64.host_kernel",
-        "kernel_profiles.nested.amd64",
-        "kernel_profiles.nested.amd64.host_kernel",
-        "kernel_profiles.btrfs.arm64",
-        "kernel_profiles.btrfs.amd64",
+    for (profile, release) in [
+        ("kernel_profiles.default.arm64", "7.3.8"),
+        ("kernel_profiles.default.amd64", "7.3.8"),
+        ("kernel_profiles.nested.arm64", "7.3.8"),
+        ("kernel_profiles.nested.arm64.host_kernel", "7.3.6"),
+        ("kernel_profiles.nested.amd64", "7.3.8"),
+        ("kernel_profiles.nested.amd64.host_kernel", "7.3.6"),
+        ("kernel_profiles.btrfs.arm64", "7.3.8"),
+        ("kernel_profiles.btrfs.amd64", "7.3.8"),
     ] {
         assert!(
             toml_section(&config, profile)
                 .lines()
-                .any(|line| line.trim() == "kernel_version = \"7.3.6\""),
-            "[{profile}] must pin Linux 7.3.6: an arm64 nested host older than its L1 guest \
-             wedges L2 (#659), and 7.3.1 hosts passed every nested check with 7.3.1 guests"
+                .any(|line| line.trim() == format!("kernel_version = \"{release}\"")),
+            "[{profile}] must pin Linux {release}: an arm64 nested host of an older series \
+             than its L1 guest wedges L2 (#659), and 7.3.1 hosts passed every nested check \
+             with 7.3.1 guests"
         );
     }
 }

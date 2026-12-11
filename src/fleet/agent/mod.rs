@@ -611,7 +611,8 @@ where
     }
     // Windows sandboxes take the ports and addresses after every GPU's, by their index.
     let mut places = Vec::new();
-    for k in 0..agent.windows.as_ref().map_or(0, |w| w.count) as usize {
+    let window_count = agent.windows.as_ref().map_or(0, |w| w.count) as usize;
+    for (k, &tls_port) in tls.windows[..window_count].iter().enumerate() {
         let i = all.len() + k;
         places.push(windows::Place {
             port: u16::try_from(i)
@@ -627,7 +628,7 @@ where
                 Some(p) => Some(p.slot_address(i)?),
                 None => None,
             },
-            tls_port: tls.windows[k],
+            tls_port,
         });
     }
     // Minecraft servers take the addresses after the sandboxes', and the gold VM the one after
@@ -643,9 +644,9 @@ where
             .context("Minecraft mode needs the host's IPv6 prefix")?;
         // The view sockets' IPv4 path, in the servers' declared range, when the servers have a
         // certificate to serve it with.
-        for k in 0..m.count as usize {
+        for (k, tls_port) in tls.minecraft[..m.count as usize].iter().enumerate() {
             let i = base + k;
-            let port = tls.minecraft[k].filter(|_| m.publish_tls);
+            let port = tls_port.filter(|_| m.publish_tls);
             mc_places.push(minecraft::Place::routed(prefix.slot_address(i)?, port));
         }
         // The gold takes no viewers. It publishes guest port 443 on loopback at the first

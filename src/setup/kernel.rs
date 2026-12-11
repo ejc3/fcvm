@@ -236,7 +236,7 @@ async fn ensure_url_kernel(profile: &KernelProfile, allow_create: bool) -> Resul
     info!(url = %url, path_in_archive = %archive_path, "downloading kernel");
 
     let cache_dir = paths::cache_dir();
-    tokio::fs::create_dir_all(&cache_dir).await?;
+    crate::paths::ensure_dir_async(&cache_dir).await?;
     super::give_store_entry_to_invoker(&cache_dir);
 
     let tarball_path = cache_dir.join(format!("kernel-{}.tar.zst", url_hash));
@@ -273,7 +273,7 @@ async fn ensure_url_kernel(profile: &KernelProfile, allow_create: bool) -> Resul
     println!("  → Extracting kernel...");
     let extract_dir = super::StoreTemp::new(&cache_dir.join(format!("kernel-{}", url_hash)))?;
     let extract_temp = extract_dir.path();
-    tokio::fs::create_dir_all(extract_temp).await?;
+    crate::paths::ensure_dir_async(extract_temp).await?;
     // A killed root run leaves this directory behind; hand it to the invoker so
     // a rootless operator can remove it.
     super::give_store_entry_to_invoker(extract_temp);
@@ -2259,7 +2259,7 @@ pub async fn install_host_kernel(profile: &KernelProfile, boot_args: Option<&str
 
     // Reclaim the trees of installs killed part way, on every path, the installed one too.
     let build_base = host_kernel_build_dir();
-    std::fs::create_dir_all(&build_base)
+    crate::paths::ensure_dir(&build_base)
         .with_context(|| format!("creating {}", build_base.display()))?;
     reclaim_abandoned_build_trees(&build_base);
     // A publish killed part way runs after its package was installed, so the next install
@@ -2876,7 +2876,7 @@ fn write_json_atomic<T: serde::Serialize>(final_path: &Path, value: &T) -> Resul
     let dir = final_path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("no parent directory for {}", final_path.display()))?;
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    crate::paths::ensure_dir(dir).with_context(|| format!("creating {}", dir.display()))?;
     let tmp = dir.join(format!(
         ".{}.{}.tmp",
         final_path
@@ -3477,8 +3477,8 @@ const CARGO_ENV_OVERRIDES: [&str; 4] = [
 /// version suffix.
 const SHARED_LIBSECCOMP: &[u8] = b"libseccomp.so";
 
-/// Checks, after a Firecracker build with a libseccomp pin, that the `firecracker` package's
-/// build script under cargo's `release_dir` linked libseccomp statically, which is how the
+/// Checks, after a Firecracker build with a libseccomp pin, that the build script cargo
+/// reports for the `firecracker` package linked libseccomp statically, which is how the
 /// pinned archive is linked: its store entry holds no shared library.
 ///
 /// The build script is the program that compiles the seccomp policy into the binary. If
@@ -3487,30 +3487,22 @@ const SHARED_LIBSECCOMP: &[u8] = b"libseccomp.so";
 /// library, and succeeds wherever that library is new enough. The binary would then be
 /// named for a libseccomp it was not built against. A build script that names a shared
 /// libseccomp, or no build script to look at, fails the build.
-fn verify_build_script_links_libseccomp_statically(release_dir: &Path) -> Result<()> {
-    let build_dir = release_dir.join("build");
-    let mut checked = 0;
-    let entries = std::fs::read_dir(&build_dir)
-        .with_context(|| format!("reading {}", build_dir.display()))?;
-    for entry in entries {
-        let entry = entry.with_context(|| format!("reading {}", build_dir.display()))?;
-        if !entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.starts_with("firecracker-"))
-        {
-            continue;
-        }
-        let script = entry.path().join("build-script-build");
-        let bytes = match std::fs::read(&script) {
-            Ok(bytes) => bytes,
-            // The same package has a second directory, for the script's output.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(error).with_context(|| format!("reading {}", script.display()))
-            }
-        };
-        checked += 1;
+///
+/// Where the script is comes from cargo's own messages, not from its build directory's
+/// layout, which Cargo 1.100 changed (`crate::cargo_layout`).
+fn verify_build_script_links_libseccomp_statically(
+    built: &crate::cargo_layout::Artifacts,
+) -> Result<()> {
+    let scripts = built.build_scripts("firecracker");
+    if scripts.is_empty() {
+        bail!(
+            "cargo reported no build script for the firecracker package, so which \
+             libseccomp the build linked cannot be checked"
+        );
+    }
+    for script in scripts {
+        let bytes =
+            std::fs::read(script).with_context(|| format!("reading {}", script.display()))?;
         if bytes
             .windows(SHARED_LIBSECCOMP.len())
             .any(|window| window == SHARED_LIBSECCOMP)
@@ -3522,13 +3514,6 @@ fn verify_build_script_links_libseccomp_statically(release_dir: &Path) -> Result
                 script.display()
             );
         }
-    }
-    if checked == 0 {
-        bail!(
-            "no firecracker build script under {}, so which libseccomp the build linked \
-             cannot be checked",
-            build_dir.display()
-        );
     }
     Ok(())
 }
@@ -3758,13 +3743,10 @@ async fn ensure_confined_seccomp(
                         Path::new(SECCOMPILER_LINK_SEARCH),
                     )?;
                     super::run_build_as_sudo_invoker(&mut build);
-                    let status = build.status().await.context("running cargo")?;
-                    anyhow::ensure!(status.success(), "cargo build exited with {status}");
-                    ["target/release", "build/cargo_target/release"]
-                        .iter()
-                        .map(|built| dir.join(built).join("seccompiler-bin"))
-                        .find(|path| path.exists())
-                        .context("seccompiler-bin is missing after its build")
+                    let built = crate::cargo_layout::build(&mut build).await?;
+                    Ok(built
+                        .executable("seccompiler", "seccompiler-bin")?
+                        .to_path_buf())
                 },
             )
             .await?;
@@ -4197,33 +4179,26 @@ pub async fn ensure_profile_firecracker_from(
         }
     };
     super::run_build_as_sudo_invoker(&mut build_cmd);
-    let status = build_cmd.status().await.context("building firecracker")?;
-
-    if !status.success() {
-        flock.unlock().map_err(|(_, err)| err)?;
-        bail!("Firecracker build failed");
-    }
-
-    // Find the built binary
-    let mut binary = build_dir.join("target/release/firecracker");
-    if !binary.exists() {
-        // Try alternative path (Firecracker's custom build system)
-        let alt_binary = build_dir.join("build/cargo_target/release/firecracker");
-        if alt_binary.exists() {
-            binary = alt_binary;
-        } else {
+    let built = match crate::cargo_layout::build(&mut build_cmd)
+        .await
+        .context("building firecracker")
+    {
+        Ok(built) => built,
+        Err(error) => {
             flock.unlock().map_err(|(_, err)| err)?;
-            bail!(
-                "Firecracker binary not found at {} or {}",
-                binary.display(),
-                alt_binary.display()
-            );
+            return Err(error);
         }
-    }
+    };
+    let binary = match built.executable("firecracker", "firecracker") {
+        Ok(binary) => binary.to_path_buf(),
+        Err(error) => {
+            flock.unlock().map_err(|(_, err)| err)?;
+            return Err(error);
+        }
+    };
 
     if libseccomp.is_some() {
-        let release_dir = binary.parent().expect("the binary is in a directory");
-        if let Err(error) = verify_build_script_links_libseccomp_statically(release_dir) {
+        if let Err(error) = verify_build_script_links_libseccomp_statically(&built) {
             flock.unlock().map_err(|(_, err)| err)?;
             return Err(error);
         }
@@ -5988,6 +5963,108 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
         assert_eq!(crate::reclaim::record_files(&owners).len(), 0);
     }
 
+    /// One publisher stopped while it makes the data directory, and a second publisher that
+    /// runs its whole publish meanwhile: the second never sees a data directory that is made
+    /// but empty, which it would refuse as a mount point with nothing mounted. Both store the
+    /// package. The stop is the `paths.dir_holding.pre_rename` failpoint, parked, so the
+    /// interleaving is the same every run.
+    #[test]
+    fn publishing_a_host_kernel_package_never_sees_a_data_directory_another_publish_is_making() {
+        let t = test_store();
+        let deb = t.root.join("built.deb");
+        std::fs::write(&deb, b"deb").unwrap();
+        let park = t.root.join("park");
+        std::fs::create_dir(&park).unwrap();
+        failpoint::arm_from_str(&format!(
+            "paths.dir_holding.pre_rename:park:{}",
+            park.display()
+        ));
+
+        let publish = |deb: PathBuf, stored: PathBuf, data: PathBuf, digests: PathBuf| {
+            let (done, result) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                let published = runtime
+                    .block_on(publish_host_kernel_package(&deb, &stored, &data, &digests))
+                    .map_err(|e| format!("{e:#}"));
+                let _ = done.send(published);
+            });
+            result
+        };
+        // The park directory this process announces its stops in, and a stop's files in it.
+        let actor = || {
+            std::fs::read_dir(&park)
+                .unwrap()
+                .next()
+                .map(|entry| entry.unwrap().path())
+        };
+        let stop = |seq: u32, kind: &str| actor().map(|dir| dir.join(format!("{seq:06}.{kind}")));
+        let guard = std::time::Instant::now() + std::time::Duration::from_secs(120);
+
+        let first = publish(
+            deb.clone(),
+            t.stored.clone(),
+            t.data.clone(),
+            t.digests.clone(),
+        );
+        while !stop(0, "reached").is_some_and(|path| path.exists()) {
+            assert!(
+                first.try_recv().is_err(),
+                "the first publish ended without stopping while it made the data directory"
+            );
+            assert!(
+                std::time::Instant::now() < guard,
+                "the first publish never stopped while it made the data directory"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // The second publish runs to its end. If it makes the data directory itself, it stops
+        // at the same point and is let through at once.
+        let second = publish(
+            deb.clone(),
+            t.stored.clone(),
+            t.data.clone(),
+            t.digests.clone(),
+        );
+        let second = loop {
+            match second.recv_timeout(std::time::Duration::from_millis(5)) {
+                Ok(published) => break published,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(e) => panic!("the second publish's thread ended without a result: {e}"),
+            }
+            if let Some(reached) = stop(1, "reached").filter(|path| path.exists()) {
+                let go = reached.with_extension("go");
+                if !go.exists() {
+                    std::fs::write(go, b"").unwrap();
+                }
+            }
+            assert!(
+                std::time::Instant::now() < guard,
+                "the second publish did not finish"
+            );
+        };
+        std::fs::write(stop(0, "go").unwrap(), b"").unwrap();
+        let first = first
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .expect("the first publish did not finish once let go");
+
+        assert_eq!(second, Ok(()), "the second publish failed");
+        assert_eq!(first, Ok(()), "the first publish failed");
+        assert_eq!(std::fs::read(&t.stored).unwrap(), b"deb");
+        let owners = crate::reclaim::owner_dir_in(&t.data).unwrap();
+        assert_eq!(crate::reclaim::record_files(&owners).len(), 0);
+        // Nothing staged is left beside the data directory.
+        let mut beside: Vec<_> = std::fs::read_dir(&t.root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        beside.sort();
+        assert_eq!(beside, ["assets", "built.deb", "data", "digests", "park"]);
+    }
+
     /// #2400, 5: the store is in the configured assets directory, which can be a mount point
     /// that is not mounted yet. Publishing then made `<assets>/kernels/host` in the empty
     /// mount point, on the disk under it. Nothing is created unless `<assets>/kernels`
@@ -7034,47 +7111,115 @@ cp vmlinux arch/arm64/boot/Image
     }
 
     /// After a build with a libseccomp pin, a build script that names a shared
-    /// libseccomp fails the build, and so does having no build script to check: the
-    /// pinned archive is linked statically, so either means the search path did not
-    /// reach the link.
+    /// libseccomp fails the build, and so does cargo reporting no build script to check:
+    /// the pinned archive is linked statically, so either means the search path did not
+    /// reach the link. The scripts are the ones cargo's messages name, in either of its
+    /// build directory layouts.
     #[test]
     fn a_build_script_linked_against_a_shared_libseccomp_fails_the_build() {
-        let release = tempfile::tempdir().unwrap();
-        let release = release.path();
-        let verify = || verify_build_script_links_libseccomp_statically(release);
+        let dir = tempfile::tempdir().unwrap();
+        let artifact = |package: &str, kind: &str, path: &Path| {
+            serde_json::json!({
+                "reason": "compiler-artifact",
+                "package_id": format!("path+file:///fc/src/{package}#1.13.0"),
+                "target": {"kind": [kind], "name": "build-script-build"},
+                "filenames": [path],
+                "executable": null,
+            })
+            .to_string()
+        };
+        let other = dir.path().join("aws-lc-sys-build-script-build");
+        std::fs::write(&other, b"\x7fELF libseccomp.so.2").unwrap();
+        let verify = |messages: &[String]| {
+            let built =
+                crate::cargo_layout::Artifacts::parse(messages.join("\n").as_bytes()).unwrap();
+            verify_build_script_links_libseccomp_statically(&built)
+        };
 
-        let error = verify().expect_err("no build directory");
-        assert!(format!("{error:#}").contains("build"), "{error:#}");
-
-        // cargo's layout: one directory with the script, one with its output, and
-        // other packages' beside them.
-        let script_dir = release.join("build/firecracker-0123456789abcdef");
-        std::fs::create_dir_all(&script_dir).unwrap();
-        std::fs::create_dir_all(release.join("build/firecracker-fedcba9876543210/out")).unwrap();
-        let other = release.join("build/aws-lc-sys-0123456789abcdef");
-        std::fs::create_dir_all(&other).unwrap();
-        std::fs::write(other.join("build-script-build"), b"\x7fELF libseccomp.so.2").unwrap();
-        let error = verify().expect_err("no firecracker build script");
+        let error = verify(&[artifact("aws-lc-sys", "custom-build", &other)])
+            .expect_err("no firecracker build script");
         assert!(
             format!("{error:#}").contains("cannot be checked"),
             "{error:#}"
         );
 
-        let script = script_dir.join("build-script-build");
-        std::fs::write(
-            &script,
-            b"\x7fELF libc.so.6 seccomp_export_bpf_mem libgcc_s.so.1",
-        )
-        .unwrap();
-        verify().expect("a statically linked libseccomp");
+        for script in [
+            "release/build/firecracker-0123456789abcdef/build-script-build",
+            "release/build/firecracker/0123456789abcdef/out/build_script_build",
+        ] {
+            let script = dir.path().join(script);
+            std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+            let messages = [
+                artifact("aws-lc-sys", "custom-build", &other),
+                artifact("firecracker", "custom-build", &script),
+            ];
+            std::fs::write(
+                &script,
+                b"\x7fELF libc.so.6 seccomp_export_bpf_mem libgcc_s.so.1",
+            )
+            .unwrap();
+            verify(&messages).expect("a statically linked libseccomp");
 
-        std::fs::write(&script, b"\x7fELF libc.so.6 libseccomp.so.2 libgcc_s.so.1").unwrap();
-        let error = verify().expect_err("a shared libseccomp");
-        let text = format!("{error:#}");
-        assert!(
-            text.contains(script.to_str().unwrap()) && text.contains("shared libseccomp"),
-            "{text}"
+            std::fs::write(&script, b"\x7fELF libc.so.6 libseccomp.so.2 libgcc_s.so.1").unwrap();
+            let error = verify(&messages).expect_err("a shared libseccomp");
+            let text = format!("{error:#}");
+            assert!(
+                text.contains(script.to_str().unwrap()) && text.contains("shared libseccomp"),
+                "{text}"
+            );
+        }
+    }
+
+    /// Both builds of a Firecracker checkout find what they built through the cargo
+    /// running this test, whatever its build directory layout: the firecracker binary and
+    /// its build script, and seccompiler-bin. A Cargo that moves its outputs again fails
+    /// here.
+    #[tokio::test]
+    async fn firecracker_builds_find_their_outputs_with_the_running_cargo() {
+        let tree = tempfile::tempdir().unwrap();
+        let tree = tree.path();
+        let write = |path: &str, text: &str| {
+            let path = tree.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"src/firecracker\", \"src/seccompiler\"]\nresolver = \"2\"\n",
         );
+        write(
+            "src/firecracker/Cargo.toml",
+            "[package]\nname = \"firecracker\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write("src/firecracker/build.rs", "fn main() {}\n");
+        write("src/firecracker/src/main.rs", "fn main() {}\n");
+        write(
+            "src/seccompiler/Cargo.toml",
+            "[package]\nname = \"seccompiler\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [[bin]]\nname = \"seccompiler-bin\"\npath = \"src/main.rs\"\n",
+        );
+        write("src/seccompiler/src/main.rs", "fn main() {}\n");
+
+        let cargo = cargo_program().unwrap();
+        let search = tree.join("no-libseccomp-here");
+        let store = tree.join("store");
+        let run = |mut command: Command| async move {
+            command
+                .arg("--offline")
+                .env("CARGO_TARGET_DIR", tree.join("build/cargo_target"));
+            crate::cargo_layout::build(&mut command).await.unwrap()
+        };
+
+        let built =
+            run(firecracker_build_command(&cargo, tree, None, &store, &search).unwrap()).await;
+        let binary = built.executable("firecracker", "firecracker").unwrap();
+        assert!(binary.is_file(), "{}", binary.display());
+        verify_build_script_links_libseccomp_statically(&built).unwrap();
+
+        let built =
+            run(seccompiler_build_command(&cargo, tree, None, &store, &search).unwrap()).await;
+        let compiler = built.executable("seccompiler", "seccompiler-bin").unwrap();
+        assert!(compiler.is_file(), "{}", compiler.display());
     }
 
     /// A remote lookup that counts its calls and answers that the branch has

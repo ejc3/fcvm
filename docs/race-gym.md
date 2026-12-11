@@ -255,7 +255,7 @@ here it must write a `vmstate.bin` that embeds each drive's `path_on_host` and a
 Firecracker does when one is missing, and send `cache-ready` and the restore ACK. That is the
 next stacked PR, and the CI lane depends on it. The converge path runs only on NV2 profiles
 (arm64 `nested`) and `--gpu` (`podman/mod.rs:2681`), so the fc-mock lane needs an arm64
-runner with the nested profile's kernel; the existing `fc-mock` job runs on `ubuntu-latest`
+runner with the nested profile's kernel; the existing `fc-mock` job runs on `ubuntu-24.04`
 (x86_64).
 
 CI budget: Phase 1 on fc-mock, capped at 15 minutes, once that tier exists. Phase 2 and the

@@ -94,7 +94,7 @@ pub fn write_identity(dir: &Path, secret: &str) -> Result<(PathBuf, PathBuf)> {
     };
     let tls = json!({"cert": field("cert")?, "key": field("key")?}).to_string();
     let token = field("scene_token")?;
-    std::fs::create_dir_all(dir)?;
+    crate::paths::ensure_dir(dir)?;
     let tls_path = dir.join("tls.json");
     let token_path = dir.join("scene-token");
     for (path, text) in [(&tls_path, tls.as_str()), (&token_path, token)] {

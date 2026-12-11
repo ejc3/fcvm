@@ -363,7 +363,9 @@ pub fn owner_dir_under(data_dir: &Path, area: &str) -> Result<PathBuf> {
     // which every launch would then queue on.
     let present = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
     if !present(data_dir) {
-        crate::paths::ensure_dir(data_dir)
+        // Made holding `area`: an empty data directory reads as a mount point with nothing
+        // mounted (`crate::paths::ensure_data_dir`).
+        crate::paths::make_dir_holding(data_dir, area, 0o1777, 0o777)
             .with_context(|| format!("creating data directory {}", data_dir.display()))?;
     }
     let shared = data_dir.join(area);
@@ -1443,7 +1445,7 @@ impl Records {
 }
 
 /// The area of a data directory, and of a runtime directory, that holds owner records.
-const AREA: &str = "reclaim";
+pub(crate) const AREA: &str = "reclaim";
 
 /// The runtime directory, bound for writing: where a VM start keeps its owner record.
 fn bound_runtime_dir() -> Result<PathBuf> {
