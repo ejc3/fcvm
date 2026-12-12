@@ -11,7 +11,7 @@
 # viewer's Access cookie (core/live-proxy.ts), and without leaking coordinator Access
 # credentials back to the viewer on either the HTTP or the WebSocket response.
 #
-# Usage: scripts/worker-smoke.sh <port>   (run from fleet/web; uses <port> to <port>+2)
+# Usage: scripts/worker-smoke.sh <port>   (run from fleet/web; uses <port> to <port>+4)
 set -euo pipefail
 
 port="${1:?usage: scripts/worker-smoke.sh <port>}"
@@ -20,9 +20,13 @@ work=$(mktemp -d)
 log="$work/wrangler.log"
 body="$work/body.html"
 pids=()
+inspector_port=$((port + 3))
+worker_inspector_port=$((port + 4))
 
 export WRANGLER_SEND_METRICS=false
-pnpm exec wrangler dev --local --ip 127.0.0.1 --port "$port" >"$log" 2>&1 &
+# Every wrangler dev gets its inspector port from the range too: left alone it takes the first
+# free port from 9229, which the other instance, or anything else on the host, may be taking.
+pnpm exec wrangler dev --local --ip 127.0.0.1 --port "$port" --inspector-port "$inspector_port" >"$log" 2>&1 &
 pid=$!
 pids+=("$pid")
 cleanup() {
@@ -72,7 +76,7 @@ worker_port=$((port + 1))
 node scripts/worker-proxy-check.ts serve "$coord_port" >"$work/coord.log" 2>&1 &
 pids+=("$!")
 log="$work/wrangler-proxy.log"
-pnpm exec wrangler dev --local --ip 127.0.0.1 --port "$worker_port" \
+pnpm exec wrangler dev --local --ip 127.0.0.1 --port "$worker_port" --inspector-port "$worker_inspector_port" \
   --var "FLEET_COORD_URL:ws://127.0.0.1:$coord_port/live" \
   --var "FLEET_DIRECT_COORD_URL:ws://direct.example.test/live" \
   --var FLEET_ACCESS_CLIENT_ID:smoke-id --var FLEET_ACCESS_CLIENT_SECRET:smoke-secret >"$log" 2>&1 &

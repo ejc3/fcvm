@@ -4,7 +4,7 @@
 
 import { expect, test, type Page } from "@playwright/test";
 import { potatoColour } from "../core/potato.ts";
-import { admin, mockState, expectLanding } from "./helpers.ts";
+import { admin, mockState, expectLanding, visibleBox } from "./helpers.ts";
 
 type MockRound = { id: number; size: number; started_at: number; hold_ms: number; pace_ms: number | null; holder: number | null };
 type MockPotato = { size: number; round: MockRound | null; next_round_at: number | null; ladder: { size: number; rounds: number; record_pace: number | null }[] };
@@ -86,7 +86,7 @@ test("draws the ring: one tile per player on a circle, each in its colour, and n
       return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
     }),
   );
-  const stage = (await page.getByTestId("potato-stage").boundingBox())!;
+  const stage = await visibleBox(page.getByTestId("potato-stage"));
   const c = { x: stage.x + stage.width / 2, y: stage.y + stage.height / 2 };
   const radii = centres.map((p) => Math.hypot(p.x - c.x, p.y - c.y));
   for (const r of radii) expect(r).toBeCloseTo(radii[0]!, 0);
@@ -124,7 +124,7 @@ test("the ball moves from tile to tile, and players sleep and wake", async ({ pa
   const holders = new Set<string>();
   const phases = new Set<string>();
   for (let i = 0; i < 30; i++) {
-    const b = (await ball.boundingBox())!;
+    const b = await visibleBox(ball);
     spots.add(`${Math.round(b.x / 4)},${Math.round(b.y / 4)}`);
     const h = await page.locator('[data-testid="potato-tile"][data-holder]').getAttribute("data-player").catch(() => null);
     if (h !== null) holders.add(h);
@@ -285,9 +285,9 @@ test("potato: hovering a tile shows its readout beside it, and it leaves with th
   expect(same.head, "the readout's head is the first sentence of the tile's label").toBe(same.label);
   await expect(tile).not.toHaveAttribute("title", /.+/);
   // Clear of the tile it describes, and inside the stage.
-  const r = (await readout.boundingBox())!;
-  const t = (await tile.boundingBox())!;
-  const s = (await page.getByTestId("potato-stage").boundingBox())!;
+  const r = await visibleBox(readout);
+  const t = await visibleBox(tile);
+  const s = await visibleBox(page.getByTestId("potato-stage"));
   expect(r.x + r.width <= t.x + 1 || t.x + t.width <= r.x + 1 || r.y + r.height <= t.y + 1 || t.y + t.height <= r.y + 1).toBe(true);
   expect(r.x).toBeGreaterThanOrEqual(s.x - 1);
   expect(r.x + r.width).toBeLessThanOrEqual(s.x + s.width + 1);
@@ -337,10 +337,10 @@ test("density: the slots stand in the ring's centre on a large screen, clear of 
   await page.setViewportSize({ width: 1600, height: 1100 });
   await openPotato(page);
   await expect(page.locator(".potato-centre")).toBeVisible();
-  const stage = (await page.getByTestId("potato-stage").boundingBox())!;
+  const stage = await visibleBox(page.getByTestId("potato-stage"));
   for (let i = 0; i < 12; i++) {
     const boxes = await tiles(page).evaluateAll((els) => els.map((e) => e.getBoundingClientRect().toJSON() as Rect));
-    const centre = (await page.locator(".potato-centre").boundingBox())!;
+    const centre = await visibleBox(page.locator(".potato-centre"));
     for (const t of boxes) expect(apart(centre, t), "the slots clear every tile").toBe(true);
     expect(centre.x).toBeGreaterThanOrEqual(stage.x);
     expect(centre.x + centre.width).toBeLessThanOrEqual(stage.x + stage.width);
@@ -370,14 +370,14 @@ for (const [vw, vh] of [[1440, 900], [1280, 800]] as const) {
         await expect(page.locator(".potato-centre")).toBeVisible();
         await expect(page.locator(".potato-cpus .slot-label").first()).toBeVisible();
         await expect(page.locator(".potato-cpus .cpus-asleep")).toHaveText(new RegExp(`^\\d+ of ${size} asleep$`));
-        const chip = (await page.locator(".potato-cpus .potato-swatch").first().boundingBox())!;
+        const chip = await visibleBox(page.locator(".potato-cpus .potato-swatch").first());
         expect(chip.width).toBeGreaterThanOrEqual(24);
       } else {
         await expect(cpus).toHaveAttribute("data-form", /^(compact|full)$/);
       }
       for (let i = 0; i < 10; i++) {
         const boxes = await tiles(page).evaluateAll((els) => els.map((e) => e.getBoundingClientRect().toJSON() as Rect));
-        const c = (await cpus.boundingBox())!;
+        const c = await visibleBox(cpus);
         const inRing = (await page.locator(".potato-centre").count()) > 0;
         if (inRing) for (const t of boxes) expect(apart(c, t), "the slots clear every tile").toBe(true);
         const l = await arcLabelBox(page);
@@ -407,8 +407,8 @@ test("density: machines per CPU, the figures, the chart with its limit, and one 
   await expect(rungs.nth(1)).toContainText("2.7 per CPU");
   await expect(rungs.nth(1)).toHaveAttribute("aria-current", "true");
   // the cards sit apart from the ring
-  const side = (await page.locator(".potato-side").boundingBox())!;
-  expect(apart((await page.getByTestId("potato-stage").boundingBox())!, side)).toBe(true);
+  const side = await visibleBox(page.locator(".potato-side"));
+  expect(apart((await visibleBox(page.getByTestId("potato-stage"))), side)).toBe(true);
 });
 
 test("density: a drop outlines the late square with its measured cause", async ({ page }) => {
@@ -419,8 +419,8 @@ test("density: a drop outlines the late square with its measured cause", async (
   await expect(late).toHaveCount(1);
   await expect(late).toHaveText(/^(\d+ ms late|waited \d+ ms for a CPU|still saving|still waking)$/);
   await expect(page.locator('[data-testid="potato-tile"][data-late]')).toHaveCount(1);
-  const tile = (await page.locator('[data-testid="potato-tile"][data-late]').boundingBox())!;
-  expect(apart(tile, (await late.boundingBox())!), "the label sits clear of its square").toBe(true);
+  const tile = await visibleBox(page.locator('[data-testid="potato-tile"][data-late]'));
+  expect(apart(tile, (await visibleBox(late))), "the label sits clear of its square").toBe(true);
 });
 
 test("density: on a phone the slots sit under the ring, the cards fit, and nothing scrolls sideways", async ({ browser }) => {
@@ -430,8 +430,8 @@ test("density: on a phone the slots sit under the ring, the cards fit, and nothi
   await openPotato(page);
   await expect(page.getByTestId("potato-cpus")).toBeVisible();
   await expect(page.locator(".potato-centre")).toHaveCount(0);
-  const stage = (await page.getByTestId("potato-stage").boundingBox())!;
-  expect(apart(stage, (await page.getByTestId("potato-cpus").boundingBox())!), "the slots are under the ring, not on it").toBe(true);
+  const stage = await visibleBox(page.getByTestId("potato-stage"));
+  expect(apart(stage, (await visibleBox(page.getByTestId("potato-cpus")))), "the slots are under the ring, not on it").toBe(true);
   await expect(page.getByTestId("potato-density")).toBeVisible();
   const sideways = await page.evaluate(() => Math.max(document.documentElement.scrollWidth - window.innerWidth, document.querySelector('[data-testid="potato"]')!.scrollWidth - document.querySelector('[data-testid="potato"]')!.clientWidth));
   expect(sideways).toBeLessThanOrEqual(0);
@@ -632,7 +632,7 @@ test("potato: at 360 by 640 with the line at four lines, Faster and Restart are 
   await page.setViewportSize({ width: 360, height: 640 });
   await openPotato(page);
   for (const id of ["potato-faster", "potato-restart"]) {
-    const b = (await page.getByTestId(id).boundingBox())!;
+    const b = await visibleBox(page.getByTestId(id));
     expect(b.y + b.height, id).toBeLessThanOrEqual(640);
     expect(b.x + b.width, id).toBeLessThanOrEqual(360);
   }
