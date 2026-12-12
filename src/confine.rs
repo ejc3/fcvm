@@ -1948,7 +1948,6 @@ mod tests {
             ("vmm", "KVM_GET_DEVICE_ATTR"),
             ("vmm", "KVM_ARM_SET_COUNTER_OFFSET"),
             ("vmm", "KVM_HAS_DEVICE_ATTR"),
-            ("vcpu", "KVM_GET_ONE_REG"),
             ("vcpu", "KVM_GET_REG_LIST"),
         ];
         type Rules = std::collections::BTreeMap<(String, String), Vec<String>>;
