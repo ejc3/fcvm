@@ -103,6 +103,11 @@ fn assert_forks_versioned_apart(names: &[&str]) {
 }
 
 #[test]
+fn the_fuser_fork_is_versioned_apart_from_crates_io() {
+    assert_forks_versioned_apart(&["fuser"]);
+}
+
+#[test]
 fn the_fuse_backend_rs_fork_is_versioned_apart_from_crates_io() {
     assert_forks_versioned_apart(&[
         "fuse-backend-core",
