@@ -831,6 +831,24 @@ class PipelineTests(unittest.TestCase):
                 self.assertIn(f"systemctl reenable {name}", source)
                 self.assertNotRegex(source, rf"systemctl enable [^\n]*{re.escape(name)}")
 
+    def test_a_failed_warm_launch_puts_the_vms_reason_in_the_phase_log(self):
+        # build.sh sends warm.sh's own output to the phase log, which the factory archives, and
+        # the VM's output to warm.log, which it does not. On 2026-12-12 the phase log ended at
+        # "warm: ok=0 first_frame_ms=10086" with the reason only in warm.log (ejc3/aws#1315).
+        with tempfile.TemporaryDirectory(prefix="fleet-warm-failure-") as directory:
+            bin_dir, log = Path(directory, "bin"), Path(directory, "warm.log")
+            bin_dir.mkdir()
+            for name, body in (("fcvm", "echo 'Error: example reason the warm VM stopped' >&2\nexit 1\n"),
+                               ("curl", "exit 7\n")):
+                (bin_dir / name).write_text("#!/bin/bash\n" + body)
+                (bin_dir / name).chmod(0o755)
+            result = subprocess.run(["bash", str(HERE / "host/warm.sh"), "0000:00:00.0", str(log)],
+                                    env={"PATH": f"{bin_dir}:/usr/bin:/bin"}, capture_output=True,
+                                    text=True, timeout=60)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("warm: ok=0", result.stdout)
+        self.assertIn("Error: example reason the warm VM stopped", result.stdout)
+
     def test_build_user_can_open_only_its_private_warm_log_under_the_actual_preamble(self):
         source = (HERE / "host/build.sh").read_text()
         preamble, _ = source.split('\ncase "$PHASE" in\n', 1)
