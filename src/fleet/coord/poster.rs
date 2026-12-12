@@ -291,10 +291,71 @@ pub async fn compose(
             }
         }
     }
+    assemble(&parts)
+}
+
+/// The poster's one pixel grid: [`TILE_IMAGE_HEIGHT`] lines, as wide as the first part's
+/// whole image is at that height (even).
+fn poster_grid(first: &Header) -> (u32, u32) {
+    let (fw, fh) = (
+        first.full_width.max(first.width),
+        first.full_height.max(first.height),
+    );
+    let w = (fw as f64 * TILE_IMAGE_HEIGHT as f64 / fh as f64).round() as u32;
+    (w & !1, TILE_IMAGE_HEIGHT)
+}
+
+/// Resample a part's inner rectangle onto the poster grid (nearest neighbour) and give it
+/// that grid's header. Hosts with different GPU counts reconstruct whole images of
+/// slightly different heights (270 and 404 line tiles give 1080 and 1077), and `blit`
+/// moves a part's position between grids without resizing its pixels.
+fn onto_grid(h: &Header, pic: &Picture, fw: u32, fh: u32) -> (Header, Picture) {
+    let (gw, gh) = (h.full_width.max(h.width), h.full_height.max(h.height));
+    if (gw, gh) == (fw, fh) {
+        return (h.clone(), pic.clone());
+    }
+    let sw = h.width.saturating_sub(h.crop.left + h.crop.right);
+    let sh = h.height.saturating_sub(h.crop.top + h.crop.bottom);
+    // Starts round down and ends round up, so neighbouring parts overlap by a line
+    // instead of leaving one between them.
+    let start = |v: u32, from: u32, to: u32| (v as u64 * to as u64 / from as u64) as u32;
+    let end = |v: u32, from: u32, to: u32| (v as u64 * to as u64).div_ceil(from as u64) as u32;
+    let (x0, y0) = (start(h.x0, gw, fw), start(h.y0, gh, fh));
+    let dw = end(h.x0 + sw, gw, fw).min(fw).saturating_sub(x0);
+    let dh = end(h.y0 + sh, gh, fh).min(fh).saturating_sub(y0);
+    let mut out = Picture::filled(dw, dh, BLACK);
+    if pic.width == h.width && pic.height == h.height && dw > 0 && dh > 0 && sw > 0 && sh > 0 {
+        let (pw, ph) = (pic.width as usize, pic.height as usize);
+        for p in 0..3 {
+            for y in 0..dh as usize {
+                let sy = h.crop.top as usize + y * sh as usize / dh as usize;
+                for x in 0..dw as usize {
+                    let sx = h.crop.left as usize + x * sw as usize / dw as usize;
+                    out.data[p * dw as usize * dh as usize + y * dw as usize + x] =
+                        pic.data[p * pw * ph + sy * pw + sx];
+                }
+            }
+        }
+    }
+    let header = Header {
+        width: dw,
+        height: dh,
+        full_width: fw,
+        full_height: fh,
+        x0,
+        y0,
+        crop: Default::default(),
+        ..h.clone()
+    };
+    (header, out)
+}
+
+/// Place the grabbed parts in one picture on the poster grid.
+fn assemble(parts: &[(Header, Picture)]) -> Result<Picture> {
     let Some((h0, _)) = parts.first() else {
         bail!("no aggregator delivered a frame");
     };
-    let (fw, fh) = (h0.full_width.max(h0.width), h0.full_height.max(h0.height));
+    let (fw, fh) = poster_grid(h0);
     let g = Geometry {
         full_width: fw,
         full_height: fh,
@@ -304,8 +365,9 @@ pub async fn compose(
         height: fh,
     };
     let mut canvas = Picture::filled(fw, fh, BLACK);
-    for (h, pic) in &parts {
-        blit(&mut canvas, &g, h, pic);
+    for (h, pic) in parts {
+        let (h, pic) = onto_grid(h, pic, fw, fh);
+        blit(&mut canvas, &g, &h, &pic);
     }
     Ok(canvas)
 }
@@ -433,6 +495,39 @@ mod tests {
             tile_source("ws://h/frames?a=1", half),
             "ws://h/frames?a=1&h=540&q=std"
         );
+    }
+
+    fn part(full_w: u32, full_h: u32, y0: u32, w: u32, h: u32, v: u8) -> (Header, Picture) {
+        let header = Header {
+            codec: "raw".into(),
+            width: w,
+            height: h,
+            full_width: full_w,
+            full_height: full_h,
+            x0: 0,
+            y0,
+            fps: 30,
+            crop: Default::default(),
+        };
+        (header, Picture::filled(w, h, [v, 128, 128]))
+    }
+
+    #[test]
+    fn tiles_of_hosts_with_different_gpu_counts_cover_the_whole_poster() {
+        // One host's tile is 270 lines of a 1080-line image, the other's 404 lines of a
+        // 1077-line one: the 1+3 GPU layout.
+        let parts = vec![
+            part(1920, 1080, 0, 1920, 540, 100),
+            part(1916, 1077, 539, 1916, 538, 200),
+        ];
+        let canvas = assemble(&parts).unwrap();
+        assert_eq!((canvas.width, canvas.height), (1920, 1080));
+        let plane = (canvas.width * canvas.height) as usize;
+        let black = canvas.data[..plane]
+            .iter()
+            .filter(|&&y| y == BLACK[0])
+            .count();
+        assert_eq!(black, 0, "pixels of the poster no tile covers");
     }
 
     #[test]
