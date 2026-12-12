@@ -29,7 +29,9 @@ out=$(cd "$out" && pwd)
 
 . "$in/pins.env"
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+# The pack is staged beside OUT_DIR's files, so moving it in is a rename on one filesystem.
+stage=$(mktemp -d "$out/.pack.XXXXXX")
+trap 'rm -rf "$work" "$stage"' EXIT
 mkdir "$work/out"
 # No pids limit: podman's default of 2048 stopped Go's compile of podman with "fork/exec ...
 # resource temporarily unavailable" on a 96-core host.
@@ -39,11 +41,17 @@ mkdir "$work/out"
 
 # Names sorted, one time, owner and mode bits for every member: the bytes depend only on the
 # tree (and the tar and xz versions), as scripts/publish-passt-archive.sh packs passt.
+# The archive and manifest are written in $stage and renamed into OUT_DIR only once both are
+# whole, so a failed pack leaves OUT_DIR as an earlier build left it. The old manifest goes
+# first: an interrupted move leaves no manifest rather than one naming the wrong archive.
 LC_ALL=C tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
-    --mode=u+rwX,go=rX --format=gnu -C "$work/out/root" -cf - . | xz -T1 -6 -c > "$out/$name"
-sha=$(sha256sum "$out/$name" | cut -d' ' -f1)
+    --mode=u+rwX,go=rX --format=gnu -C "$work/out/root" -cf - . | xz -T1 -6 -c > "$stage/$name"
+sha=$(sha256sum "$stage/$name" | cut -d' ' -f1)
 # libc is Ubuntu 24.04's, the builder image's. Every value is a name or hex digits, so it
 # needs no JSON escaping.
 printf '[{"name":"%s","commit":"%s","arch":"%s","libc":"libc-2.39","sha256":"%s"}]\n' \
-    "$name" "$PODMAN_COMMIT" "$(uname -m)" "$sha" > "$out/manifest.json"
+    "$name" "$PODMAN_COMMIT" "$(uname -m)" "$sha" > "$stage/manifest.json"
+rm -f "$out/manifest.json"
+mv "$stage/$name" "$out/$name"
+mv "$stage/manifest.json" "$out/manifest.json"
 echo "$name $sha"

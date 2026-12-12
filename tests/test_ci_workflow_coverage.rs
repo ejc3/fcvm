@@ -6315,12 +6315,19 @@ fn vmm_build_fails_when_the_container_runtime_build_fails() {
 /// Runs scripts/container-runtime-build.sh with `engine` as $CONTAINER_ENGINE, into a fresh
 /// directory. Returns (success, output directory, stdout).
 fn run_container_runtime_build(engine: &str) -> (bool, tempfile::TempDir, String) {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
-    let stub = dir.path().join("engine");
+    let (ok, stdout) = run_container_runtime_build_in(dir.path(), engine);
+    (ok, dir, stdout)
+}
+
+/// Runs scripts/container-runtime-build.sh with `engine` as $CONTAINER_ENGINE, into
+/// `dir`/out. Returns (success, stdout).
+fn run_container_runtime_build_in(dir: &std::path::Path, engine: &str) -> (bool, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let stub = dir.join("engine");
     std::fs::write(&stub, format!("#!/bin/bash\n{engine}")).unwrap();
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let out = dir.path().join("out");
+    let out = dir.join("out");
     let run = std::process::Command::new("bash")
         .arg(repo_root().join("scripts/container-runtime-build.sh"))
         .arg(&out)
@@ -6329,9 +6336,40 @@ fn run_container_runtime_build(engine: &str) -> (bool, tempfile::TempDir, String
         .unwrap();
     (
         run.status.success(),
-        dir,
         String::from_utf8_lossy(&run.stdout).into_owned(),
     )
+}
+
+/// A build that fails while packing, after an earlier build into the same directory, leaves
+/// that directory as the earlier build left it: no partial archive under the archive's name,
+/// and no manifest naming a SHA-256 the archive no longer has.
+#[test]
+fn a_failed_pack_leaves_the_previous_build_in_place() {
+    let engine = r#"for a in "$@"; do case "$a" in *:/out) o=${a%:/out};; esac; done
+mkdir -p "$o/root/usr/bin" && echo stub > "$o/root/usr/bin/podman"
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let (ok, stdout) = run_container_runtime_build_in(dir.path(), engine);
+    assert!(ok, "the first build failed: {stdout}");
+    let read_out = || {
+        let mut files: Vec<_> = std::fs::read_dir(dir.path().join("out"))
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (e.file_name(), std::fs::read(e.path()).unwrap())
+            })
+            .collect();
+        files.sort();
+        files
+    };
+    let before = read_out();
+    // The engine succeeds but leaves no root tree, so tar fails while packing.
+    let (ok, _) = run_container_runtime_build_in(dir.path(), "exit 0\n");
+    assert!(!ok, "the build passed although packing failed");
+    assert!(
+        read_out() == before,
+        "a failed pack changed the output directory of the earlier build"
+    );
 }
 
 /// A failed build leaves no archive and no manifest behind it, and fails.
