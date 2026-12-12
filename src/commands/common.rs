@@ -4745,12 +4745,6 @@ pub async fn restore_from_snapshot(
                      snapshot may drop its cached pages"
                 );
             }
-            // One restore per memory file reads it into the page cache on a thread of its own
-            // (`uffd::file_warmup`); this restore does not wait for it.
-            crate::uffd::file_warmup::start(
-                memory_path,
-                &crate::paths::runtime_dir().join("file-warmup"),
-            );
         }
 
         let client = vm_manager.client()?;
