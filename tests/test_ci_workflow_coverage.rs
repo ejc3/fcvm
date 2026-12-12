@@ -6213,3 +6213,215 @@ fn runner_bundle_publish_reads_the_paths_the_artifact_keeps() {
         "found only {named} artifact files named in the publish step"
     );
 }
+
+/// vmm.yml runs its build jobs on pull requests, so those jobs build a pull request's code.
+/// Every job that can run on `pull_request` must hold no more than `contents: read`, name no
+/// secret or token, and interpolate no `github.event` value into a `run:` line. A job that may
+/// write (publishing releases, pushing the digests branch) must say in its `if:` that it never
+/// runs on `pull_request`; "only on main" by ref alone is not that statement.
+#[test]
+fn vmm_pull_request_jobs_hold_no_secret_and_no_write_permission() {
+    let workflow = parse_workflow("vmm.yml");
+    assert!(
+        triggers(&workflow).get("pull_request").is_some(),
+        "vmm.yml has no pull_request trigger, so this check covers nothing"
+    );
+    let top = workflow
+        .get("permissions")
+        .expect("vmm.yml sets no top-level permissions");
+    assert!(
+        top.as_mapping().is_some_and(|m| m.is_empty()),
+        "vmm.yml's top-level permissions must be {{}}, got {top:?}"
+    );
+    let jobs = workflow
+        .get("jobs")
+        .and_then(Value::as_mapping)
+        .expect("vmm.yml has no jobs");
+    let mut pr_jobs = 0;
+    let mut problems = Vec::new();
+    for (name, job) in jobs {
+        let name = name.as_str().unwrap_or("?");
+        let condition = job.get("if").and_then(Value::as_str).unwrap_or("");
+        if condition.contains("github.event_name != 'pull_request'") {
+            continue;
+        }
+        pr_jobs += 1;
+        let permissions = job.get("permissions");
+        let read_only = permissions.and_then(Value::as_mapping).is_some_and(|m| {
+            m.iter()
+                .all(|(k, v)| k.as_str() == Some("contents") && v.as_str() == Some("read"))
+        });
+        if !read_only {
+            problems.push(format!(
+                "{name}: runs on pull_request with permissions {permissions:?}, want contents: read"
+            ));
+        }
+        let text = serde_norway::to_string(job).unwrap();
+        for forbidden in ["secrets.", "github.token", "id-token", "aws-actions/"] {
+            if text.contains(forbidden) {
+                problems.push(format!(
+                    "{name}: runs on pull_request and names `{forbidden}`"
+                ));
+            }
+        }
+        for step in job
+            .get("steps")
+            .and_then(Value::as_sequence)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(run) = step.get("run").and_then(Value::as_str) {
+                if run.contains("${{ github.event.") {
+                    problems.push(format!(
+                        "{name}: a run: line interpolates github.event (pass it through env:)"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        pr_jobs > 0,
+        "no vmm.yml job runs on pull_request, so nothing was checked"
+    );
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// vmm-build.sh runs the container runtime build as a plain command, so a failed build fails
+/// the job. Read through a process substitution (`read < <(build | tail -1)`), a crun
+/// configure error left the job green with no archive: bash does not see the exit status of
+/// a process substitution, and `set -e` cannot act on it.
+#[test]
+fn vmm_build_fails_when_the_container_runtime_build_fails() {
+    let script = std::fs::read_to_string(repo_root().join("scripts/vmm-build.sh")).unwrap();
+    let calls: Vec<&str> = script
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter(|l| l.contains("container-runtime-build.sh"))
+        .collect();
+    assert_eq!(
+        calls.len(),
+        1,
+        "expected one call of the runtime build: {calls:?}"
+    );
+    let call = calls[0];
+    for hiding in ["<(", "$(", "`", "|", "||", "&&", ";"] {
+        assert!(
+            !call.contains(hiding),
+            "the runtime build's exit status can be lost through {hiding:?}: {call}"
+        );
+    }
+}
+
+/// Runs scripts/container-runtime-build.sh with `engine` as $CONTAINER_ENGINE, into a fresh
+/// directory. Returns (success, output directory, stdout).
+fn run_container_runtime_build(engine: &str) -> (bool, tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let (ok, stdout) = run_container_runtime_build_in(dir.path(), engine);
+    (ok, dir, stdout)
+}
+
+/// Runs scripts/container-runtime-build.sh with `engine` as $CONTAINER_ENGINE, into
+/// `dir`/out. Returns (success, stdout).
+fn run_container_runtime_build_in(dir: &std::path::Path, engine: &str) -> (bool, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let stub = dir.join("engine");
+    std::fs::write(&stub, format!("#!/bin/bash\n{engine}")).unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = dir.join("out");
+    let run = std::process::Command::new("bash")
+        .arg(repo_root().join("scripts/container-runtime-build.sh"))
+        .arg(&out)
+        .env("CONTAINER_ENGINE", &stub)
+        .output()
+        .unwrap();
+    (
+        run.status.success(),
+        String::from_utf8_lossy(&run.stdout).into_owned(),
+    )
+}
+
+/// A build that fails while packing, after an earlier build into the same directory, leaves
+/// that directory as the earlier build left it: no partial archive under the archive's name,
+/// and no manifest naming a SHA-256 the archive no longer has.
+#[test]
+fn a_failed_pack_leaves_the_previous_build_in_place() {
+    let engine = r#"for a in "$@"; do case "$a" in *:/out) o=${a%:/out};; esac; done
+mkdir -p "$o/root/usr/bin" && echo stub > "$o/root/usr/bin/podman"
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let (ok, stdout) = run_container_runtime_build_in(dir.path(), engine);
+    assert!(ok, "the first build failed: {stdout}");
+    let read_out = || {
+        let mut files: Vec<_> = std::fs::read_dir(dir.path().join("out"))
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (e.file_name(), std::fs::read(e.path()).unwrap())
+            })
+            .collect();
+        files.sort();
+        files
+    };
+    let before = read_out();
+    // The engine succeeds but leaves no root tree, so tar fails while packing.
+    let (ok, _) = run_container_runtime_build_in(dir.path(), "exit 0\n");
+    assert!(!ok, "the build passed although packing failed");
+    assert!(
+        read_out() == before,
+        "a failed pack changed the output directory of the earlier build"
+    );
+}
+
+/// A failed build leaves no archive and no manifest behind it, and fails.
+#[test]
+fn a_failed_container_runtime_build_records_nothing() {
+    let (ok, dir, _) = run_container_runtime_build("exit 1\n");
+    assert!(!ok, "the build script passed although the engine failed");
+    let left: Vec<_> = std::fs::read_dir(dir.path().join("out"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "a failed build left {left:?}");
+}
+
+/// A build that succeeds records the archive it packed: manifest.json names it, with its
+/// SHA-256, the podman commit and this machine's architecture.
+#[test]
+fn a_container_runtime_build_records_the_archive_it_packed() {
+    // The stub engine stands in for the builder container: it writes one file where the
+    // container would mount /out. It refuses a run with a pids limit: podman's default (2048)
+    // stopped the parallel Go build on a 96-core host.
+    let engine = r#"case " $* " in *" --pids-limit=-1 "*) ;; *) echo "no --pids-limit=-1: $*" >&2; exit 1;; esac
+for a in "$@"; do case "$a" in *:/out) o=${a%:/out};; esac; done
+mkdir -p "$o/root/usr/bin" && echo stub > "$o/root/usr/bin/podman"
+"#;
+    let (ok, dir, stdout) = run_container_runtime_build(engine);
+    assert!(ok, "the build failed: {stdout}");
+    let (name, sha) = stdout.trim().split_once(' ').expect("prints name and sha");
+    let archive = std::fs::read(dir.path().join("out").join(name)).unwrap();
+    use sha2::Digest;
+    assert_eq!(sha, hex::encode(sha2::Sha256::digest(&archive)));
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("out/manifest.json")).unwrap())
+            .unwrap();
+    let pins =
+        std::fs::read_to_string(repo_root().join("scripts/container-runtime/pins.env")).unwrap();
+    let podman = pins
+        .lines()
+        .find_map(|l| l.strip_prefix("PODMAN_COMMIT="))
+        .unwrap();
+    assert_eq!(
+        manifest,
+        serde_json::json!([{
+            "name": name,
+            "commit": podman,
+            "arch": std::env::consts::ARCH,
+            "libc": "libc-2.39",
+            "sha256": sha,
+        }])
+    );
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
