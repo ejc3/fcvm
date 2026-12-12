@@ -529,6 +529,84 @@ fn an_s1ptw_permission_fault_goes_to_the_guest_hypervisor_when_its_stage_2_forbi
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+const DEBUG_OWNERSHIP_PATCH: &str = "nv-debug-ownership-needs-debug-enabled.vm.patch";
+
+/// Run the nested arm64 guest kernel's `kvm_vcpu_load_debug()` and
+/// `kvm_debug_set_guest_ownership()`, with its own
+/// `nv-debug-ownership-needs-debug-enabled.vm.patch` applied to the excerpt in
+/// `tests/fixtures/nv-debug-ownership-<series>`, in a C harness that loads a vCPU and
+/// then takes one trapped debug register access per row.
+///
+/// Without the patch a trapped access makes the debug registers guest-owned even with
+/// MDSCR_EL1.KDE and MDE clear. A VHE guest hypervisor reads and writes MDSCR_EL1 on
+/// every world switch, and on a host without FEAT_FGT each access traps, so every level
+/// above it switched all its debug registers on each entry and exit. On a Graviton4 host
+/// L4 did not come up within 54 minutes of L3 starting it; with the patch
+/// `test_nested_l4` passed in 1227 and 1424 s. The harness fails on two rows without the
+/// patch; the others pin the load-time rule, the hand-over when the trapped write itself
+/// enables debug, and host ownership, which it leaves as they were. Only the guest kernel
+/// carries the patch: the host's patch set does not.
+#[test]
+fn a_trapped_debug_access_hands_the_registers_over_only_while_debug_is_enabled() {
+    let port = nested_arm64_ports(DEBUG_OWNERSHIP_PATCH, "nv-debug-ownership")
+        .into_iter()
+        .find(|p| p.table == "kernel_profiles.nested.arm64")
+        .expect("the nested arm64 guest kernel is a port");
+    let release = port.release.as_str();
+    let file = "arch/arm64/kvm/debug.c";
+    let excerpt = fs::read_to_string(port.fixture.join(file)).unwrap_or_else(|e| {
+        panic!(
+            "[{}] pins Linux {release}, and {} has no {file} excerpt: {e}",
+            port.table,
+            port.fixture.display()
+        )
+    });
+    assert!(
+        excerpt.contains(&format!("Linux v{release} {file}")),
+        "{}/{file} is not cut from Linux {release}, which [{}] pins. Cut the same line range \
+         again from that release and record its SHA-256 in the header.",
+        port.fixture.display(),
+        port.table
+    );
+    let temp = tempfile::tempdir().expect("create the debug ownership fixture directory");
+    let dest = temp.path().join(file);
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    fs::write(&dest, &excerpt).unwrap();
+    // Without the patch, run the release's own functions and fail on what they decide.
+    if port.patch.exists() {
+        let applied = Command::new("patch")
+            .args(["--batch", "--forward", "--fuzz=0", "-p1", "-i"])
+            .arg(&port.patch)
+            .current_dir(temp.path())
+            .output()
+            .expect("run patch");
+        assert!(
+            applied.status.success(),
+            "{} does not apply to the {release} excerpt:\n{}{}",
+            port.patch.display(),
+            String::from_utf8_lossy(&applied.stdout),
+            String::from_utf8_lossy(&applied.stderr)
+        );
+    }
+    fs::copy(
+        port.fixture.join("harness.c"),
+        temp.path().join("harness.c"),
+    )
+    .unwrap();
+    let harness = SanitizedHarness::build(
+        &temp.path().join("harness.c"),
+        &["-g", "-Werror=incompatible-pointer-types"],
+        &format!("the {release} debug ownership harness"),
+    );
+    let result = harness.run(&["matrix"]);
+    assert!(
+        result.status.success(),
+        "Linux {release} with{} {DEBUG_OWNERSHIP_PATCH}:\n{}",
+        if port.patch.exists() { "" } else { "out" },
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
 /// Committing the whole kernel tree leaves tens of thousands of loose objects, so
 /// git starts `gc --auto` in the background after the commit. `validate` then
 /// removes its work directory while that gc still writes into `.git`, and the

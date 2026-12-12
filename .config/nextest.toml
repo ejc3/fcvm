@@ -162,6 +162,14 @@ filter = "package(fcvm) & test(/stress_100/)"
 test-group = "stress-tests"
 slow-timeout = { period = "600s", terminate-after = 1 }
 
+# test_nested_l4 took 1227 and 1424 s on a c8g.metal-24xl. The in-test L1 cap is
+# 2940 s (nested_l1_lifetime_s in tests/test_kvm.rs), 60 s under this budget. Listed
+# before the nested override below so it wins for this test.
+[[profile.default.overrides]]
+filter = "package(fcvm) & test(=test_nested_l4)"
+test-group = "nested-tests"
+slow-timeout = { period = "3000s", terminate-after = 1 }
+
 # Nested (NV2) tests: serialized (see group comment) + 20-minute budget. An L1+L2 chain takes
 # ~3-6 minutes end to end; the budget leaves room for the in-test
 # 'timeout -k 10 840' around the L1 pipeline (which starts AFTER the
