@@ -3920,6 +3920,13 @@ fn snapshot_files(dir: &std::path::Path) -> Result<Vec<(std::path::PathBuf, u64)
     Ok(files)
 }
 
+/// The 4 KiB page offsets the `(offset, length)` runs of a working set cover.
+fn working_set_pages(runs: &[(u64, u64)]) -> std::collections::BTreeSet<u64> {
+    runs.iter()
+        .flat_map(|(offset, len)| (*offset..offset + len).step_by(4096))
+        .collect()
+}
+
 /// The working set a memory server of the snapshot `tag` loads when it starts, as the
 /// `(offset, length)` of its runs, with the store it was read through.
 fn snapshot_working_set(tag: &str) -> Result<(fcvm::uffd::WorkingSetStore, Vec<(u64, u64)>)> {
@@ -3983,26 +3990,37 @@ async fn test_snapshot_export_delete_import_restores() -> Result<()> {
         baseline_running = false;
 
         // What a memory server leaves beside the memory image after its first clone: a
-        // working set under this snapshot's key, written by the store's own transaction.
-        let recorded = vec![(0, 16 * 4096), (1 << 20, 4096)];
-        {
+        // working set under this snapshot's key, written by the store's own transaction. A
+        // create from a VM with no parent snapshot (cold-booted, as in the SnapshotDisabled
+        // lane) has already recorded one through its probe. A create from a restored VM may
+        // inherit its parent's write set and run no probe. So the pages are added to whatever
+        // the create left, and the sidecar must then hold exactly the union of the two.
+        let created = snapshots.load_snapshot(&snapshot_name).await?;
+        let added = vec![(0, 16 * 4096), (1 << 20, 4096)];
+        let before = {
             let (store, before) = snapshot_working_set(&snapshot_name)?;
             anyhow::ensure!(
-                before.is_empty(),
-                "the snapshot has a working set before any was recorded: {before:?}"
+                created.parent_snapshot.is_some() || !before.is_empty(),
+                "the snapshot of a VM with no parent has no working set after its create, so \
+                 the create's probe recorded none"
             );
             let mut pages = store.recorder();
-            for (offset, len) in &recorded {
+            for (offset, len) in &added {
                 pages.insert_range(*offset, *len);
             }
             anyhow::ensure!(
                 store.merge_and_persist(&pages)?.persisted,
                 "the working set was not written"
             );
-        }
+            before
+        };
+        let recorded = snapshot_working_set(&snapshot_name)?.1;
+        let mut union = working_set_pages(&before);
+        union.extend(working_set_pages(&added));
         anyhow::ensure!(
-            snapshot_working_set(&snapshot_name)?.1 == recorded,
-            "the exported snapshot's working set did not read back"
+            working_set_pages(&recorded) == union,
+            "the exported snapshot's working set did not read back as the create's set \
+             {before:?} with {added:?} added: {recorded:?}"
         );
 
         let mut export = tokio::process::Command::new(&fcvm_path);
