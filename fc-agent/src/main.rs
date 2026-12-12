@@ -191,14 +191,6 @@ async fn main() {
                     ))
                 }
                 Ok(token) => {
-                    // Read the files a restored clone execs into the page cache first, and
-                    // to the end, so the snapshot holds them and the gated period is not
-                    // longer for it (restore_warmup). It cannot fail the prepare.
-                    if let Err(error) =
-                        tokio::task::spawn_blocking(restore_warmup::warm_restore_files).await
-                    {
-                        eprintln!("[fc-agent] restore warm-up did not finish: {error}");
-                    }
                     snapshot_network::prepare_snapshot_network(token, payload_freeze::freeze)
                         .await
                         .map_err(|failure| {
