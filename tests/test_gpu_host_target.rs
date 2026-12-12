@@ -67,6 +67,23 @@ fn gpu_host_runs_the_fleet_hosts_gpu_setup() {
     );
 }
 
+/// `gpu-host` changes host-wide state, so a target that cannot run without `GPU` takes it
+/// only when `GPU` is set: `make gpu-residue-test` with no `GPU` must stop at its usage
+/// line without rebinding anything.
+#[test]
+fn targets_that_need_gpu_change_the_host_only_when_it_is_given() {
+    let makefile = read("Makefile");
+    for target in ["gpu-residue-test", "gpu-routed-test", "phone-test"] {
+        let prereqs = prerequisites(&makefile, target);
+        assert!(
+            prereqs
+                .trim_start()
+                .starts_with("$(if $(strip $(GPU)),gpu-host "),
+            "{target} takes gpu-host even when GPU is unset: {prereqs:?}"
+        );
+    }
+}
+
 #[test]
 fn every_gpu_test_target_depends_on_gpu_host() {
     let makefile = read("Makefile");
@@ -117,8 +134,12 @@ impl FakeHost {
         host.mkdir("dev/vfio");
         // A device on another vendor's driver, which the script must leave alone.
         host.device("0000:00:1f.6", "0x8086", "e1000e", "(null)", 1);
-        // modprobe and udevadm record their calls instead of touching the dev box.
+        // modprobe and udevadm record their calls instead of touching the dev box, and the
+        // script sees an x86_64 host whatever the test runs on.
         std::fs::create_dir_all(&host.stubs).unwrap();
+        let uname = host.stubs.join("uname");
+        std::fs::write(&uname, "#!/bin/sh\necho x86_64\n").unwrap();
+        std::fs::set_permissions(&uname, std::fs::Permissions::from_mode(0o755)).unwrap();
         for tool in ["modprobe", "udevadm"] {
             let path = host.stubs.join(tool);
             let log = host.dir.path().join("calls");
@@ -369,5 +390,31 @@ fn it_refuses_to_unbind_a_gpu_a_process_has_open() {
             .trim(),
         "(null)",
         "a non-NVIDIA device was touched"
+    );
+}
+
+/// fcvm takes a GPU on an Intel or an AMD IOMMU (src/gpu/mod.rs reads the device's IOMMU
+/// group), so the script does too: an AMD host whose GPU is on vfio-pci in a group is
+/// passable with no `intel_iommu=on`, and a GPU with no group is not, on either vendor.
+#[test]
+fn an_amd_iommu_host_is_passable() {
+    let host = FakeHost::new();
+    host.write(
+        "proc/cmdline",
+        "root=/dev/nvme0n1p1 amd_iommu=on iommu=pt\n",
+    );
+    host.device(NVIDIA_BOUND, "0x10de", "vfio-pci", "vfio-pci", 3);
+    let (ok, out) = host.run();
+    assert!(ok, "an AMD IOMMU host with a passable GPU failed:\n{out}");
+
+    std::fs::remove_file(host.path(&format!("sys/bus/pci/devices/{NVIDIA_BOUND}/iommu_group")))
+        .unwrap();
+    let (ok, out) = host.run();
+    assert!(!ok, "a GPU with no IOMMU group passed:\n{out}");
+    assert!(
+        out.contains(&format!(
+            "{NVIDIA_BOUND} has no IOMMU group; the host IOMMU is off (x86: boot with intel_iommu=on or amd_iommu=on)"
+        )),
+        "{out}"
     );
 }

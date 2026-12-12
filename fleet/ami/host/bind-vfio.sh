@@ -78,6 +78,8 @@ for d in "$R"/sys/bus/pci/devices/*; do
   [ "$(cat "$d/vendor")" = 0x10de ] || continue
   dev=${d##*/}; drv=$(readlink "$d/driver" 2>/dev/null); grp=$(readlink "$d/iommu_group" 2>/dev/null)
   report+="$dev driver=${drv##*/} iommu_group=${grp##*/}"$'\n'
+  # fcvm reads the same link (src/gpu/mod.rs), on Intel and AMD IOMMUs alike.
+  [ -n "$grp" ] || echo "fcvm-fleet-vfio: $dev has no IOMMU group; the host IOMMU is off (x86: boot with intel_iommu=on or amd_iommu=on)"
   if [ "${drv##*/}" != vfio-pci ] || [ -z "$grp" ] || [ ! -c "$R/dev/vfio/${grp##*/}" ]; then bad=1; continue; fi
   for m in "$R/sys/kernel/iommu_groups/${grp##*/}/devices"/*; do
     md=$(readlink "$m/driver" 2>/dev/null); md=${md##*/}
@@ -114,7 +116,6 @@ if [ "$have" != "$want" ]; then
   echo "$want" > "$R/proc/sys/vm/nr_overcommit_hugepages" \
     && say "vm.nr_overcommit_hugepages $have -> $want" || bad=1
 fi
-grep -qw intel_iommu=on "$R/proc/cmdline" || { [ "$(uname -m)" != x86_64 ] || { echo "kernel booted without intel_iommu=on"; bad=1; }; }
 [ "$n" -gt 0 ] || { echo "no NVIDIA function found"; bad=1; }
 [ "$changed" = 1 ] || echo "fcvm-fleet-vfio: nothing to change"
 echo "fcvm-fleet-vfio: $n NVIDIA functions, passable=$([ $bad = 0 ] && echo yes || echo no)"
