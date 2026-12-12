@@ -67,7 +67,7 @@ pub async fn ensure(
     if dest.is_file() {
         return Ok(dest);
     }
-    crate::paths::ensure_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    store_dir(&dir, super::sudo_invoker())?;
     match super::vmm_artifacts::install(artifacts, &dest, std::time::Duration::from_secs(2), |_| {
         Ok(())
     })
@@ -82,6 +82,16 @@ pub async fn ensure(
     }
     build_locally(&dir, &dest).await?;
     Ok(dest)
+}
+
+/// Make the archive store `dir` and hand it to `invoker`, the user who ran `sudo fcvm setup`,
+/// on every call. A root setup that failed before publishing an archive, or a later one for a
+/// new runtime version, must leave a directory the next rootless setup can write its download
+/// temporary and build directory into.
+fn store_dir(dir: &Path, invoker: Option<&nix::unistd::User>) -> Result<()> {
+    crate::paths::ensure_dir(dir).with_context(|| format!("creating {}", dir.display()))?;
+    super::give_store_entry_to(dir, invoker);
+    Ok(())
 }
 
 /// Run the embedded build script into a temporary directory and publish its archive at
@@ -231,6 +241,45 @@ mod tests {
         assert_eq!(
             String::from_utf8(out.stdout).unwrap().trim(),
             archive_name(std::env::consts::ARCH)
+        );
+    }
+}
+
+#[cfg(all(test, feature = "privileged-tests"))]
+mod root_handback_tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    /// `sudo fcvm setup` makes the archive store as root. Left root-owned, a rootless setup
+    /// could not create its download temporary or build directory there after a root setup
+    /// failed before publishing an archive, or when a new runtime version needs building.
+    /// The second call covers a store an earlier root run left root-owned.
+    #[test]
+    fn a_root_setup_hands_the_container_runtime_store_to_the_sudo_user() {
+        assert!(
+            nix::unistd::Uid::effective().is_root(),
+            "this test needs root: run it with make test-root"
+        );
+        let nobody = nix::unistd::User::from_name("nobody")
+            .expect("passwd lookup")
+            .expect("user nobody exists");
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("container-runtime");
+        let owner = || std::fs::metadata(&dir).unwrap().uid();
+
+        store_dir(&dir, Some(&nobody)).unwrap();
+        assert_eq!(
+            owner(),
+            nobody.uid.as_raw(),
+            "a new store is not the sudo user's"
+        );
+
+        std::os::unix::fs::chown(&dir, Some(0), Some(0)).unwrap();
+        store_dir(&dir, Some(&nobody)).unwrap();
+        assert_eq!(
+            owner(),
+            nobody.uid.as_raw(),
+            "a store an earlier root run left root-owned is not the sudo user's"
         );
     }
 }
