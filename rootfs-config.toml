@@ -216,7 +216,7 @@ commit = "1acbd05f6c3cd5813f3055307a1fb314846e351c"
 
 # Cloud Hypervisor backend (#632), optional VMM selected via --hypervisor cloud-hypervisor.
 # Built on demand with `fcvm setup --cloud-hypervisor`. This is upstream's main branch at
-# `commit` (v55.0 plus 653 commits), with no patch of fcvm's own: the restore options fcvm
+# `commit` (v55.0 plus 728 commits), with no patch of fcvm's own: the restore options fcvm
 # passes are upstream's (memory_restore_mode=copyonwrite since v54.0, and
 # clock_restore_mode=preserve, which is on main and in no release yet).
 # `commit` is required. The binary's name is a hash of the repo, the commit, the
@@ -225,7 +225,7 @@ commit = "1acbd05f6c3cd5813f3055307a1fb314846e351c"
 # it, so moving this pin means every Cloud Hypervisor snapshot is created again.
 [cloud_hypervisor]
 repo = "cloud-hypervisor/cloud-hypervisor"
-commit = "5353bd4e43f9c0cec197d44980a460d8ae70ca07"
+commit = "8cd99e14abb99f6cacf46fd53c9f1393bdac443d"
 
 # Published builds of the pinned VMMs above (src/setup/vmm_artifacts.rs). vmm.yml builds each
 # Firecracker pin of a published kernel profile and the Cloud Hypervisor pin from source, per
