@@ -241,32 +241,46 @@ commit = "a42bc5231d447ac3c2dd852e0218b2850bc6e95c"
 repo = "ejc3/fcvm"
 
 [[vmm_artifacts.files]]
-name = "cloud-hypervisor-18758d751e52.bin"
-commit = "8cd99e14abb99f6cacf46fd53c9f1393bdac443d"
+name = "cloud-hypervisor-184bd44bb193.bin"
+commit = "a42bc5231d447ac3c2dd852e0218b2850bc6e95c"
 arch = "x86_64"
 libc = "libc-2.39"
-sha256 = "c58a682e4bd1d0fb96d8d23d2085cf2f934b963d7121ca1253df771dc7114b1d"
+sha256 = "9c2b2f78b55934ad32fd4355a7fe570a14bf0133ca531e9c111873029d807cf7"
 
 [[vmm_artifacts.files]]
-name = "cloud-hypervisor-587ac1ae23fb.bin"
-commit = "8cd99e14abb99f6cacf46fd53c9f1393bdac443d"
+name = "cloud-hypervisor-41b129c5dd7a.bin"
+commit = "a42bc5231d447ac3c2dd852e0218b2850bc6e95c"
 arch = "x86_64"
 libc = "libc-2.36"
-sha256 = "bfe23d4798ba01e6844bd63c96c152317308be0115b0e0f8c32c629829882072"
+sha256 = "83d3b827edbcd0c07b7a6b443a587c07fb0236bf5c9f25f2512cbc3cc2f10159"
 
 [[vmm_artifacts.files]]
-name = "cloud-hypervisor-58bf3579caca.bin"
-commit = "8cd99e14abb99f6cacf46fd53c9f1393bdac443d"
-arch = "aarch64"
-libc = "libc-2.39"
-sha256 = "2e25e4219522569db50a2d5794bb25f7b9a7fdf58b8425283463883c57a2158e"
-
-[[vmm_artifacts.files]]
-name = "cloud-hypervisor-d5ba6d49f70a.bin"
-commit = "8cd99e14abb99f6cacf46fd53c9f1393bdac443d"
+name = "cloud-hypervisor-5143650bd9c5.bin"
+commit = "a42bc5231d447ac3c2dd852e0218b2850bc6e95c"
 arch = "aarch64"
 libc = "libc-2.36"
-sha256 = "ee3a2404809479043e999872b9ca000c4f30ff1f4804b34d0c1f4b9d01c61c0e"
+sha256 = "6701bf1cfa5e5acf510725198d274248aec504718e5f3c3ab44215b7ade33b70"
+
+[[vmm_artifacts.files]]
+name = "cloud-hypervisor-7d6f676fc316.bin"
+commit = "a42bc5231d447ac3c2dd852e0218b2850bc6e95c"
+arch = "aarch64"
+libc = "libc-2.39"
+sha256 = "b82468234de17029f06aa59d6f9e54824ca8d996dbee929abf289482d9a46ad0"
+
+[[vmm_artifacts.files]]
+name = "container-runtime-0d9d4296fe77-aarch64.tar.xz"
+commit = "3471162efb28760529d852706c493c29245def6d"
+arch = "aarch64"
+libc = "libc-2.39"
+sha256 = "f068688962261097fc4db9784986af5ef708b6c5d06873a78152e1f34c1e1089"
+
+[[vmm_artifacts.files]]
+name = "container-runtime-0d9d4296fe77-x86_64.tar.xz"
+commit = "3471162efb28760529d852706c493c29245def6d"
+arch = "x86_64"
+libc = "libc-2.39"
+sha256 = "e2119019235387e4e16302ec58f62b3acbd5ecfa8ea04e3654c07ffccaf3f9b1"
 
 [[vmm_artifacts.files]]
 name = "firecracker-default-2fc071a3587e.bin"
