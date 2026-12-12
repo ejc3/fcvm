@@ -723,7 +723,25 @@ pub async fn create_vm_runtime_dir(vm_id: &str) -> anyhow::Result<VmDirs> {
         crate::runtime_dir::make_own_vm_dir(&own)
     })
     .await
-    .context("the runtime directory task")??;
+    .context("the runtime directory task")?
+    .inspect_err(|error| {
+        // The directory that exists is another VM's, which this start's owner record names
+        // (recorded before the create, for crash recovery): drop that entry, or the next
+        // sweep removes the running VM's directory (#2500).
+        let exists = error.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::AlreadyExists)
+        });
+        if exists {
+            let own = &dirs.runtime;
+            if let Err(forget) = crate::reclaim::forget(vm_id, |resource| {
+                matches!(resource, crate::reclaim::Resource::RuntimeDir { path } if path == own)
+            }) {
+                tracing::warn!(vm_id, error = %forget, "dropping the record of another VM's runtime directory");
+            }
+        }
+    })?;
     Ok(dirs)
 }
 
@@ -1067,6 +1085,44 @@ mod tests {
         for name in [VM_ID, "a", "abc", "AB", "0g", ".ab"] {
             assert!(!is_vm_bucket(name), "{name} is not a bucket's name");
         }
+    }
+
+    /// A start whose runtime directory exists already (another VM's: the same bucket and the
+    /// same 12 digits) fails, and its owner record must not name that directory, or the next
+    /// sweep removes the running VM's sockets (#2500).
+    ///
+    /// RED ON THE PREVIOUS TREE: the record stayed, and completing the second owner removed
+    /// the first VM's directory.
+    #[tokio::test]
+    async fn a_start_refused_for_an_existing_runtime_directory_leaves_no_record_of_it() {
+        let first = format!("vm-{}{}", "5f0c2a7e9d41", "0".repeat(20));
+        let second = (0u32..)
+            .map(|n| format!("vm-{}{n:020x}", "5f0c2a7e9d41"))
+            .find(|id| id != &first && vm_bucket(id) == vm_bucket(&first))
+            .unwrap();
+        assert_eq!(vm_runtime_dir(&first), vm_runtime_dir(&second));
+        let running = create_vm_runtime_dir(&first).await.unwrap();
+        std::fs::write(running.runtime.join("api.sock"), b"").unwrap();
+
+        let owner = crate::reclaim::Owner::begin_vm(&second).unwrap();
+        let dirs = VmDirs::for_start(&second).unwrap();
+        owner
+            .record(crate::reclaim::Resource::RuntimeDir {
+                path: dirs.runtime.clone(),
+            })
+            .unwrap();
+        create_vm_runtime_dir(&second)
+            .await
+            .expect_err("the directory is the first VM's");
+        owner.complete().await.unwrap();
+
+        assert!(
+            running.runtime.join("api.sock").exists(),
+            "the refused start's record removed the running VM's directory"
+        );
+        let _ = std::fs::remove_dir_all(&running.runtime);
+        let _ = std::fs::remove_dir_all(&running.disk);
+        let _ = std::fs::remove_dir_all(vm_disk_dir(&second));
     }
 
     /// A VM's runtime directory is `<runtime>/vm/<bucket>/` and the first 12 hex digits of its
