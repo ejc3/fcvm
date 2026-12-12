@@ -1819,7 +1819,7 @@ pub(crate) fn find_firecracker_with_version(
     Ok((firecracker_bin, version))
 }
 
-/// What `<cloud-hypervisor> --version` prints, trimmed (`cloud-hypervisor v55.0-728-g8cd99e14abb9`).
+/// What `<cloud-hypervisor> --version` prints, trimmed (`cloud-hypervisor v55.0-750-ga42bc5231d44`).
 /// Cached per binary identity, and only when the probe succeeds, so a binary that cannot
 /// run here keeps failing.
 pub(crate) fn cloud_hypervisor_version(bin: &std::path::Path) -> Option<String> {
