@@ -324,7 +324,9 @@ url = "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64
 # Container runtime. podman, crun, conmon and netavark are not packages: they come from the
 # upstream build in [vmm_artifacts] (scripts/container-runtime-build.sh), and the download
 # step adds the packages its shared libraries need. uidmap gives rootless podman newuidmap.
-runtime = ["fuse-overlayfs", "skopeo", "uidmap"]
+# Nothing in the guest runs skopeo, and podman uses the kernel's overlay (fuse-overlayfs only
+# stands in where the kernel's overlay cannot mount a graph root), so neither is installed.
+runtime = ["uidmap"]
 
 # FUSE support for overlay filesystem
 fuse = ["fuse3"]
