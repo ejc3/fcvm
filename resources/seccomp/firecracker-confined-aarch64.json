@@ -24,6 +24,10 @@
                 "syscall": "write"
             },
             {
+                "comment": "Used by micro-http to send a response with one vectored write",
+                "syscall": "writev"
+            },
+            {
                 "syscall": "close"
             },
             {
