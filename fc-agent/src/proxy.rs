@@ -979,6 +979,37 @@ fn gateway_restore_input(family: Family, through_proxy: bool) -> String {
     input
 }
 
+/// The route this agent last wrote into [`GATEWAY_CHAIN`], per family (`[IPv4, IPv6]`):
+/// `Some(through_proxy)` after a write that succeeded, `None` while unknown (nothing written
+/// yet, a write that failed, or a takeover that kept the chain the kernel holds). The agent is
+/// a process the snapshot captures, so a restored clone's agent holds what its source wrote,
+/// and a restore that wants the same route writes nothing.
+///
+/// A write costs a restore about 45 ms per family at 4 vCPUs: `-F` deletes the chain's rule,
+/// and `iptables-restore` then waits one RCU grace period when it closes its nfnetlink socket
+/// (see `NetfilterOpener` in `snapshot_network.rs`). Measured as +87 ms between the neighbour
+/// pin and the host identity in every pasta clone after #2469.
+static GATEWAY_WRITTEN: std::sync::Mutex<[Option<bool>; 2]> = std::sync::Mutex::new([None, None]);
+
+fn family_index(family: Family) -> usize {
+    match family {
+        Family::V4 => 0,
+        Family::V6 => 1,
+    }
+}
+
+/// Write [`GATEWAY_CHAIN`] for one family and record the outcome in `written`.
+fn write_gateway_family(
+    written: &mut [Option<bool>; 2],
+    family: Family,
+    through_proxy: bool,
+    route: impl Fn(Family, bool) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let outcome = route(family, through_proxy);
+    written[family_index(family)] = outcome.is_ok().then_some(through_proxy);
+    outcome
+}
+
 fn route_gateway_family(family: Family, through_proxy: bool) -> anyhow::Result<()> {
     use anyhow::Context;
     use std::io::Write;
@@ -1043,7 +1074,12 @@ fn start_gateway_family(family: Family, gateway: GatewayAtStart) -> anyhow::Resu
         .status()
         .is_ok_and(|status| status.success());
     match gateway_at_start(gateway, exists) {
-        Some(through_proxy) => route_gateway_family(family, through_proxy),
+        Some(through_proxy) => write_gateway_family(
+            &mut GATEWAY_WRITTEN.lock().unwrap(),
+            family,
+            through_proxy,
+            route_gateway_family,
+        ),
         None => {
             eprintln!("[fc-agent] {binary}: keeping the gateway route the kernel holds");
             Ok(())
@@ -1060,8 +1096,16 @@ fn start_gateway_family(family: Family, gateway: GatewayAtStart) -> anyhow::Resu
 /// proxies no IPv6, so it has no IPv6 gateway route to set. Where the boot installed the
 /// IPv6 jump to the chain, a failed IPv6 rewrite fails the call, since the chain would
 /// keep routing IPv6 gateway TCP as the other stack needs.
-pub fn route_gateway(through_proxy: bool) -> anyhow::Result<()> {
-    route_gateway_with(through_proxy, v6_jumps_to_gateway, route_gateway_family)
+///
+/// A family whose chain this agent last wrote with the same route ([`GATEWAY_WRITTEN`]) is
+/// left alone: nothing is spawned for it. Returns whether anything was written.
+pub fn route_gateway(through_proxy: bool) -> anyhow::Result<bool> {
+    route_gateway_with(
+        through_proxy,
+        &mut GATEWAY_WRITTEN.lock().unwrap(),
+        v6_jumps_to_gateway,
+        route_gateway_family,
+    )
 }
 
 /// Whether IPv6 guest TCP may pass through [`GATEWAY_CHAIN`]: the boot may have installed
@@ -1095,27 +1139,38 @@ fn jump_may_be_installed(probe: std::io::Result<std::process::ExitStatus>) -> bo
 
 fn route_gateway_with(
     through_proxy: bool,
+    written: &mut [Option<bool>; 2],
     v6_in_use: impl FnOnce() -> bool,
     route: impl Fn(Family, bool) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
-    route(Family::V4, through_proxy)?;
-    let v6_in_use = v6_in_use();
-    if let Err(error) = route(Family::V6, through_proxy) {
-        anyhow::ensure!(
-            !v6_in_use,
-            "{error:#}, and IPv6 guest TCP passes through {GATEWAY_CHAIN}"
+) -> anyhow::Result<bool> {
+    let via = if through_proxy {
+        "the egress proxy"
+    } else {
+        "pasta"
+    };
+    let v4_current = written[family_index(Family::V4)] == Some(through_proxy);
+    let v6_current = written[family_index(Family::V6)] == Some(through_proxy);
+    if v4_current && v6_current {
+        eprintln!(
+            "[fc-agent] guest TCP to the gateway already goes through {via}; nothing written"
         );
-        eprintln!("[fc-agent] WARNING: {error:#}");
+        return Ok(false);
     }
-    eprintln!(
-        "[fc-agent] guest TCP to the gateway goes through {}",
-        if through_proxy {
-            "the egress proxy"
-        } else {
-            "pasta"
+    if !v4_current {
+        write_gateway_family(written, Family::V4, through_proxy, &route)?;
+    }
+    if !v6_current {
+        let v6_in_use = v6_in_use();
+        if let Err(error) = write_gateway_family(written, Family::V6, through_proxy, &route) {
+            anyhow::ensure!(
+                !v6_in_use,
+                "{error:#}, and IPv6 guest TCP passes through {GATEWAY_CHAIN}"
+            );
+            eprintln!("[fc-agent] WARNING: {error:#}");
         }
-    );
-    Ok(())
+    }
+    eprintln!("[fc-agent] guest TCP to the gateway goes through {via}");
+    Ok(true)
 }
 
 /// Set up iptables (IPv4) NAT OUTPUT REDIRECT rules.
@@ -1407,13 +1462,132 @@ mod tests {
             Family::V4 => Ok(()),
             Family::V6 => Err(anyhow::anyhow!("ip6tables-restore failed")),
         };
-        let error = route_gateway_with(true, || true, v6_fails).unwrap_err();
+        let error = route_gateway_with(true, &mut [None, None], || true, v6_fails).unwrap_err();
         assert!(
             format!("{error:#}").contains("ip6tables-restore failed"),
             "{error:#}"
         );
-        route_gateway_with(true, || false, v6_fails).unwrap();
-        route_gateway_with(true, || true, |_, _| Ok(())).unwrap();
+        route_gateway_with(true, &mut [None, None], || false, v6_fails).unwrap();
+        route_gateway_with(true, &mut [None, None], || true, |_, _| Ok(())).unwrap();
+    }
+
+    /// Every write and every IPv6 probe [`route_gateway_with`] makes, in order.
+    fn counting_route(
+        calls: &std::cell::RefCell<Vec<String>>,
+    ) -> impl Fn(Family, bool) -> anyhow::Result<()> + '_ {
+        move |family, through_proxy| {
+            calls
+                .borrow_mut()
+                .push(format!("write {family:?} through_proxy={through_proxy}"));
+            Ok(())
+        }
+    }
+
+    /// A restore that wants the route this agent last wrote in both families spawns nothing:
+    /// no write and no IPv6 probe. Each write is a process that waits an RCU grace period at
+    /// exit, about 45 ms per family at 4 vCPUs.
+    #[test]
+    fn a_restore_that_wants_the_route_last_written_spawns_nothing() {
+        for through_proxy in [false, true] {
+            let calls = std::cell::RefCell::new(Vec::new());
+            let mut written = [Some(through_proxy), Some(through_proxy)];
+            let wrote = route_gateway_with(
+                through_proxy,
+                &mut written,
+                || {
+                    calls.borrow_mut().push("probe V6".into());
+                    true
+                },
+                counting_route(&calls),
+            )
+            .unwrap();
+            assert!(!wrote);
+            assert_eq!(calls.into_inner(), Vec::<String>::new());
+            assert_eq!(written, [Some(through_proxy), Some(through_proxy)]);
+        }
+    }
+
+    /// A restore under the other rootless stack (a pasta-made snapshot restored under the TUN
+    /// stack, or the reverse) writes both families, and a family whose route is unknown or
+    /// differs is written even when the other one is current.
+    #[test]
+    fn a_restore_that_changes_the_route_writes_it() {
+        for (before, through_proxy, expected) in [
+            (
+                [Some(false), Some(false)],
+                true,
+                vec![
+                    "write V4 through_proxy=true",
+                    "probe V6",
+                    "write V6 through_proxy=true",
+                ],
+            ),
+            (
+                [Some(true), Some(true)],
+                false,
+                vec![
+                    "write V4 through_proxy=false",
+                    "probe V6",
+                    "write V6 through_proxy=false",
+                ],
+            ),
+            (
+                [None, None],
+                false,
+                vec![
+                    "write V4 through_proxy=false",
+                    "probe V6",
+                    "write V6 through_proxy=false",
+                ],
+            ),
+            (
+                [Some(false), None],
+                false,
+                vec!["probe V6", "write V6 through_proxy=false"],
+            ),
+            (
+                [None, Some(true)],
+                true,
+                vec!["write V4 through_proxy=true"],
+            ),
+        ] {
+            let calls = std::cell::RefCell::new(Vec::new());
+            let mut written = before;
+            let wrote = route_gateway_with(
+                through_proxy,
+                &mut written,
+                || {
+                    calls.borrow_mut().push("probe V6".into());
+                    true
+                },
+                counting_route(&calls),
+            )
+            .unwrap();
+            assert!(wrote, "{before:?} -> {through_proxy}");
+            assert_eq!(
+                calls.into_inner(),
+                expected,
+                "{before:?} -> {through_proxy}"
+            );
+            assert_eq!(written, [Some(through_proxy), Some(through_proxy)]);
+        }
+    }
+
+    /// A write that fails leaves its family unknown, so the next restore writes it again
+    /// rather than trusting a chain it could not write.
+    #[test]
+    fn a_failed_write_is_written_again_by_the_next_restore() {
+        let mut written = [Some(false), Some(false)];
+        let v6_fails = |family: Family, _: bool| match family {
+            Family::V4 => Ok(()),
+            Family::V6 => Err(anyhow::anyhow!("ip6tables-restore failed")),
+        };
+        route_gateway_with(true, &mut written, || false, v6_fails).unwrap();
+        assert_eq!(written, [Some(true), None]);
+        let calls = std::cell::RefCell::new(Vec::new());
+        assert!(route_gateway_with(true, &mut written, || false, counting_route(&calls)).unwrap());
+        assert_eq!(calls.into_inner(), vec!["write V6 through_proxy=true"]);
+        assert_eq!(written, [Some(true), Some(true)]);
     }
 
     /// Only an answer that the jump is absent skips the IPv6 check: a probe that failed for
