@@ -41,7 +41,7 @@ fuse-backend-rs = { git = "https://github.com/ejc3/fuse-backend-rs.git", rev = "
 # FUSE client: upstream fuser master 5654258 (which has clone_fd and n_threads) plus
 # FUSE_REMAP_FILE_RANGE, and each reader's 16 MiB request buffer mapped MAP_NORESERVE so it
 # is not commit-accounted (fuse-pipe/tests/integration.rs reader_buffers_are_not_commit_accounted)
-fuser = { git = "https://github.com/ejc3/fuser.git", rev = "acdc4645a13c627028ecce408c49a69b02192245" }
+fuser = { git = "https://github.com/ejc3/fuser.git", rev = "d90ab2a9105e5989cd389d328d9a7b417ed32385" }
 
 # Concurrent data structures
 dashmap = "6"
