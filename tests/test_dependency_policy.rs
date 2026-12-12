@@ -66,3 +66,43 @@ fn mmds_client_needs_no_legacy_h2_or_advisory_exemption() {
         "legacy h2 or its retired advisory exception returned: {findings:?}"
     );
 }
+
+/// fbsource vendors each pinned fork beside the crates.io release it forks, and refuses two
+/// packages with one name and version ("multiple packages resolve to vendored directory"). So
+/// every fork fcvm pins carries a version of its own, `<release>-fcvm.N`.
+fn assert_forks_versioned_apart(names: &[&str]) {
+    let lock: toml::Value = toml::from_str(include_str!("../Cargo.lock")).unwrap();
+    let mut seen = Vec::new();
+    let mut findings = Vec::new();
+    for package in lock["package"].as_array().unwrap() {
+        let name = package["name"].as_str().unwrap();
+        let from_fork = package
+            .get("source")
+            .and_then(|source| source.as_str())
+            .is_some_and(|source| source.starts_with("git+https://github.com/ejc3/"));
+        if !from_fork || !names.contains(&name) {
+            continue;
+        }
+        seen.push(name);
+        let version = package["version"].as_str().unwrap();
+        if !version.contains("-fcvm.") {
+            findings.push(format!("{name} {version}"));
+        }
+    }
+    seen.sort_unstable();
+    let mut expected = names.to_vec();
+    expected.sort_unstable();
+    assert_eq!(
+        seen, expected,
+        "each package must come from its ejc3 fork in Cargo.lock"
+    );
+    assert!(
+        findings.is_empty(),
+        "forks without a <release>-fcvm.N version: {findings:?}"
+    );
+}
+
+#[test]
+fn the_fuser_fork_is_versioned_apart_from_crates_io() {
+    assert_forks_versioned_apart(&["fuser"]);
+}
