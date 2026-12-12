@@ -2627,18 +2627,13 @@ def _flock_until(fd: int, deadline: float) -> bool:
 def _lock_runtime_dir_for_reap(data_dir: str):
     """data_dir's fd, held with an exclusive flock, or None when it is gone.
 
-    fcvm takes this same lock (storage::runtime_dir, a flock on the directory
-    itself): a VM's teardown exclusively around the removal of its runtime
-    directory, and every launch's reclaim of an abandoned owner
-    (reclaim::undo_runtime_dir) exclusively without waiting, leaving a
-    directory it finds locked for a later pass. A clone ended with SIGKILL
-    leaves its owner record abandoned, so another clone's launch can remove
-    this tree while the reap's rmtree is inside it. On btrfs that is not a
-    benign race: a subvolume deleted between rmtree's stat of the clone's
-    `disks` and its fstat of the opened directory reports st_dev 0 to the
-    fstat, and rmtree refuses with "Cannot call rmtree on a symbolic link"
-    (#1525; 4 in 3,000 concurrent removals of such a tree on this kernel). So
-    the reap holds the lock across its removal, as fcvm's own teardown does.
+    fcvm took this same lock (storage::runtime_dir, a flock on the directory
+    itself) until cbd6e95e5 removed storage::runtime_dir: its teardown and its
+    reclaim of an abandoned owner (reclaim::undo_runtime_dir) now remove the
+    directory without a lock. A clone ended with SIGKILL leaves its owner
+    record abandoned, so another clone's launch can still remove this tree
+    while the reap is inside it, and _remove_tree is what makes that safe.
+    The lock now only keeps two reaps of one clone apart.
 
     A directory that disappears, or is replaced, while the reap waits was
     removed by the holder. Raises OSError when the lock is still held after
@@ -2669,6 +2664,36 @@ def _ignore_missing(function, path, exc):
     """rmtree onexc: an entry another process removed first is not an error."""
     if not isinstance(exc, FileNotFoundError):
         raise exc
+
+
+# Walks of one tree before an error is taken as the tree's own (_remove_tree).
+REMOVE_TREE_ATTEMPTS = 8
+
+
+def _remove_tree(path: str) -> None:
+    """shutil.rmtree for a clone's directory, which fcvm may remove at the same time.
+
+    fcvm's reclaim of a SIGKILLed clone (reclaim::undo_runtime_dir) removes the clone's
+    directories without taking any lock (since cbd6e95e5), so it can delete all or part
+    of the tree while this walk is inside it. An entry already gone is not an error
+    (_ignore_missing). On btrfs a `disks` subvolume deleted between rmtree's stat and its
+    fstat of the opened directory reads st_dev 0, and rmtree refuses with "Cannot call
+    rmtree on a symbolic link" though nothing was replaced (#1525). So after an error the
+    path is looked at again: gone means the other remover finished, and a directory still
+    there is walked again for what the other remover left. A path that is itself a
+    symlink is refused. An error that comes back on every walk is the tree's own and is
+    raised after REMOVE_TREE_ATTEMPTS walks."""
+    for attempt in range(1, REMOVE_TREE_ATTEMPTS + 1):
+        try:
+            shutil.rmtree(path, onexc=_ignore_missing)
+            return
+        except OSError:
+            try:
+                mode = os.lstat(path).st_mode
+            except FileNotFoundError:
+                return
+            if not stat.S_ISDIR(mode) or attempt == REMOVE_TREE_ATTEMPTS:
+                raise
 
 
 def reap_disk(
@@ -2750,16 +2775,15 @@ def reap_disk(
     if data_dir and os.path.isdir(data_dir):
         dir_lock = None
         try:
-            # Under the runtime directory's lock, which keeps another launch's
-            # reclaim of this SIGKILLed clone (src/reclaim.rs) out of the tree
-            # while the walk is in it (_lock_runtime_dir_for_reap). An entry
-            # already gone is still not a failure: a reclaim that held the
-            # lock first removed it.
+            # Under the runtime directory's lock (_lock_runtime_dir_for_reap).
+            # Another launch's reclaim of this SIGKILLed clone (src/reclaim.rs)
+            # takes no lock and can remove all or part of the tree meanwhile;
+            # _remove_tree takes what it removed as removed.
             t_lock = time.monotonic()
             dir_lock = _lock_runtime_dir_for_reap(data_dir)
             out["disk_lock_wait_ms"] = (time.monotonic() - t_lock) * 1000
             if dir_lock is not None:
-                shutil.rmtree(data_dir, onexc=_ignore_missing)
+                _remove_tree(data_dir)
                 reaped.append(data_dir)
         except OSError as e:
             out.setdefault("disk_errors", []).append(f"{data_dir}: {e}")
@@ -2784,7 +2808,7 @@ def reap_disk(
             return reaped
         try:
             if os.path.isdir(safe):
-                shutil.rmtree(safe, onexc=_ignore_missing)
+                _remove_tree(safe)
                 reaped.append(safe)
         except OSError as e:
             out.setdefault("disk_errors", []).append(f"{safe}: {e}")
