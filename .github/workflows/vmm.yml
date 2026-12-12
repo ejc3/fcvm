@@ -90,8 +90,9 @@ jobs:
   publish:
     name: Publish and record the digests
     needs: [build-x86_64, build-aarch64]
-    # Only main's pins are published: a dispatch on another branch builds and stops here.
-    if: github.ref == 'refs/heads/main'
+    # Only main's pins are published: a dispatch on another branch builds and stops here, and
+    # a pull request never reaches this job, which holds contents: write and the token.
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
       contents: write

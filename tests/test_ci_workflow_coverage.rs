@@ -6213,3 +6213,75 @@ fn runner_bundle_publish_reads_the_paths_the_artifact_keeps() {
         "found only {named} artifact files named in the publish step"
     );
 }
+
+/// vmm.yml runs its build jobs on pull requests, so those jobs build a pull request's code.
+/// Every job that can run on `pull_request` must hold no more than `contents: read`, name no
+/// secret or token, and interpolate no `github.event` value into a `run:` line. A job that may
+/// write (publishing releases, pushing the digests branch) must say in its `if:` that it never
+/// runs on `pull_request`; "only on main" by ref alone is not that statement.
+#[test]
+fn vmm_pull_request_jobs_hold_no_secret_and_no_write_permission() {
+    let workflow = parse_workflow("vmm.yml");
+    assert!(
+        triggers(&workflow).get("pull_request").is_some(),
+        "vmm.yml has no pull_request trigger, so this check covers nothing"
+    );
+    let top = workflow
+        .get("permissions")
+        .expect("vmm.yml sets no top-level permissions");
+    assert!(
+        top.as_mapping().is_some_and(|m| m.is_empty()),
+        "vmm.yml's top-level permissions must be {{}}, got {top:?}"
+    );
+    let jobs = workflow
+        .get("jobs")
+        .and_then(Value::as_mapping)
+        .expect("vmm.yml has no jobs");
+    let mut pr_jobs = 0;
+    let mut problems = Vec::new();
+    for (name, job) in jobs {
+        let name = name.as_str().unwrap_or("?");
+        let condition = job.get("if").and_then(Value::as_str).unwrap_or("");
+        if condition.contains("github.event_name != 'pull_request'") {
+            continue;
+        }
+        pr_jobs += 1;
+        let permissions = job.get("permissions");
+        let read_only = permissions.and_then(Value::as_mapping).is_some_and(|m| {
+            m.iter()
+                .all(|(k, v)| k.as_str() == Some("contents") && v.as_str() == Some("read"))
+        });
+        if !read_only {
+            problems.push(format!(
+                "{name}: runs on pull_request with permissions {permissions:?}, want contents: read"
+            ));
+        }
+        let text = serde_norway::to_string(job).unwrap();
+        for forbidden in ["secrets.", "github.token", "id-token", "aws-actions/"] {
+            if text.contains(forbidden) {
+                problems.push(format!(
+                    "{name}: runs on pull_request and names `{forbidden}`"
+                ));
+            }
+        }
+        for step in job
+            .get("steps")
+            .and_then(Value::as_sequence)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(run) = step.get("run").and_then(Value::as_str) {
+                if run.contains("${{ github.event.") {
+                    problems.push(format!(
+                        "{name}: a run: line interpolates github.event (pass it through env:)"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        pr_jobs > 0,
+        "no vmm.yml job runs on pull_request, so nothing was checked"
+    );
+    assert!(problems.is_empty(), "{problems:#?}");
+}
