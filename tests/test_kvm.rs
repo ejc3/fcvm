@@ -1662,12 +1662,10 @@ async fn test_nested_clone_of_l1_snapshotted_while_l2_runs_keeps_l2_interrupts()
         .context("the fcvm binary has no parent directory")?;
     let (l1_name, clone_name, snapshot_name, _) = common::unique_names("nested-busy-l2");
     let fcvm_volume = format!("{}:/opt/fcvm", fcvm_dir.display());
-    let config_mount = format!(
-        "{}:/root/.config/fcvm:ro",
-        common::active_fcvm_config_dir().display()
-    );
-    // L2's data directory on the mapped store, as test_nested_run_fcvm_inside_vm keeps it.
-    let nested_data = format!("/mnt/fcvm-btrfs/nd/{l1_name}");
+    let config_dir = common::active_fcvm_config_dir();
+    let config_mount = format!("{}:/root/.config/fcvm:ro", config_dir.display());
+    // L2's data directory on the mapped store, made by the script that starts L2.
+    let mut nested_data: Option<String> = None;
     let (mut l1_child, l1_pid) = common::spawn_fcvm(&[
         "podman",
         "run",
@@ -1704,17 +1702,24 @@ async fn test_nested_clone_of_l1_snapshotted_while_l2_runs_keeps_l2_interrupts()
             export PATH=/opt/fcvm:/mnt/fcvm-btrfs/bin:$PATH HOME=/root
             modprobe tun 2>/dev/null; mkdir -p /dev/net
             mknod /dev/net/tun c 10 200 2>/dev/null; chmod 666 /dev/net/tun
-            mkdir -p {nested_data}/state {nested_data}/vm-disks
+            NESTED_DATA=/mnt/fcvm-btrfs/nd/$(cut -c1-8 /proc/sys/kernel/random/uuid)
+            mkdir -p $NESTED_DATA/state $NESTED_DATA/vm-disks
             cd /mnt/fcvm-btrfs
-            FCVM_NO_SNAPSHOT=1 FCVM_DATA_DIR={nested_data} setsid nohup fcvm podman run \
+            FCVM_NO_SNAPSHOT=1 FCVM_DATA_DIR=$NESTED_DATA setsid nohup fcvm podman run \
                 --name l2 --network bridged --cpu 2 \
                 --cmd "sh -c 'yes >/dev/null & yes >/dev/null & exec nginx -g \"daemon off;\"'" \
                 public.ecr.aws/nginx/nginx:alpine >/root/l2.log 2>&1 </dev/null &
-            echo L2_STARTED
+            echo "L2_STARTED $NESTED_DATA"
             "#
         );
         let out = common::exec_in_vm(l1_pid, &[start_l2.as_str()]).await?;
-        anyhow::ensure!(out.contains("L2_STARTED"), "starting L2 in L1: {out}");
+        let data = out
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("L2_STARTED /mnt/fcvm-btrfs/nd/"))
+            .with_context(|| format!("starting L2 in L1: {out}"))?;
+        let nested_data = nested_data
+            .insert(format!("/mnt/fcvm-btrfs/nd/{data}"))
+            .clone();
 
         // The source: L2 answers and its timer ticks on both CPUs.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
@@ -1783,7 +1788,9 @@ async fn test_nested_clone_of_l1_snapshotted_while_l2_runs_keeps_l2_interrupts()
             .output()
             .await;
     }
-    let _ = std::fs::remove_dir_all(&nested_data);
+    if let Some(nested_data) = nested_data {
+        let _ = std::fs::remove_dir_all(&nested_data);
+    }
     result
 }
 
