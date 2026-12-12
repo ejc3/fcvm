@@ -1,4 +1,5 @@
 pub mod failure;
+pub(crate) mod file_warmup;
 mod handler;
 mod holes;
 mod prefetch;

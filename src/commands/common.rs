@@ -4745,6 +4745,12 @@ pub async fn restore_from_snapshot(
                      snapshot may drop its cached pages"
                 );
             }
+            // One restore per memory file reads it into the page cache on a thread of its own
+            // (`uffd::file_warmup`); this restore does not wait for it.
+            crate::uffd::file_warmup::start(
+                memory_path,
+                &crate::paths::runtime_dir().join("file-warmup"),
+            );
         }
 
         let client = vm_manager.client()?;
@@ -12193,7 +12199,10 @@ mod tests {
     /// and closes the file before the cache path deletes the snapshot and cold-boots.
     /// `the_memory_mark_ends_when_the_vmm_is_killed` and its siblings in
     /// `firecracker::vm` pin the manager's side. No fake VMM can drive the restore, so the
-    /// order is pinned by its source.
+    /// order is pinned by its source. The read-ahead of the memory file
+    /// (`uffd::file_warmup::start`, which returns at once) starts after the mark, so a release
+    /// pass cannot drop what it reads, and before the load, so its pages arrive while
+    /// Firecracker loads.
     #[test]
     fn a_file_backed_restore_marks_its_memory_file_on_the_vmm_manager() {
         let source = include_str!("common.rs");
@@ -12208,6 +12217,7 @@ mod tests {
             ".start(&firecracker_bin, None, firecracker_args.as_deref())",
             "MemoryBackend::File { memory_path, .. } = &restore_config.memory_backend",
             "vm_manager.mark_memory_in_use(memory_path)",
+            "crate::uffd::file_warmup::start(",
             ".load_snapshot(",
             "if let Err(e) = post_start {",
             "Err(kill_err) = vm_manager.kill().await",
