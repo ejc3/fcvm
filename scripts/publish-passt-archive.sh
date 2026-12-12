@@ -19,9 +19,8 @@ cd "$(dirname "$0")/.."
 
 # The upstream snapshot archive of the pinned commit, and where to get it. The first copy is
 # an asset of the same release (passt.top refused TLS handshakes for hours on 2026-09-24, #1008).
-UPSTREAM_SHA256="b6e3854f960a65641109c04f1d47576287c2e36ca829d181629ce18f102fa2a6"
+UPSTREAM_SHA256="9343080edb28514ab6a89d602ab7e1240c1956ac71f2bcadc82a6cd2f5ae5656"
 PATCHES=(
-    scripts/passt-flow-log-null-flow.patch
     scripts/passt-no-neigh-notify.patch
     scripts/passt-control-1-forget-guest.patch
     scripts/passt-control-2-async-conf-socket.patch

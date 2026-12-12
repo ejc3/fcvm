@@ -4,13 +4,14 @@
 # patches applied (scripts/publish-passt-archive.sh makes and uploads it; the
 # patches are listed there). The checksum verifies the archive, and nothing is
 # patched here. The commit includes the addr_seen fix for #661, the earlier netlink
-# neighbour-sync fix, and the fix that keeps -a, -g and -n on a host without IPv4.
+# neighbour-sync fix, the fix that keeps -a, -g and -n on a host without IPv4, and
+# the fix that keeps flow_log_() from reading the state of a NULL flow (e055de0).
 set -euo pipefail
 
-PASST_COMMIT="3fb600a18e75c2635328e5bbd21a1ba95fe770f6"
+PASST_COMMIT="f65ebe0cb0ae6f7c1cfa75721b749c4a8368d919"
 # A release asset of this repository: passt.top serves only the unpatched snapshot.
-PASST_TARBALL_URLS="https://github.com/ejc3/fcvm/releases/download/passt-${PASST_COMMIT:0:12}/passt-${PASST_COMMIT}-fcvm-c84ebce41194.tar.xz"
-PASST_TARBALL_SHA256="17c532f549c56a725ac636c1fb5c6ad8b919eb431721fa595252d1d5b49576d7"
+PASST_TARBALL_URLS="https://github.com/ejc3/fcvm/releases/download/passt-${PASST_COMMIT:0:12}/passt-${PASST_COMMIT}-fcvm-27720e36dd54.tar.xz"
+PASST_TARBALL_SHA256="31b880a7f1758688b11c7944979a04a6ec509a155ae00bc18db87676cb44adb4"
 # Key the kept source on the archive so a tree from an older pin or patch set is
 # never picked up.
 BUILD_DIR="${BUILD_DIR:-/tmp/passt-build-${PASST_TARBALL_SHA256:0:12}}"
