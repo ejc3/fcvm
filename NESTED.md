@@ -137,7 +137,7 @@ make test-root FILTER=kvm
 
 - This guide and the L2 tests cover ARM64. x86_64 nests through Intel VT-x or AMD-V and has the restriction under [x86_64](#x86_64).
 - Requires bare-metal instance (c7g.metal)
-- L3 runs: the three L3 tests take 627 to 1041 s on a c8g.metal-48xl. L4 is not reached: its Firecracker missed fcvm's 5 s API socket wait after about 45 minutes of setup (#660)
+- Depth: on a c8g.metal-24xl (host kernel 7.3.6, guest kernel 7.3.8) the three L3 tests take 97 to 225 s and `test_nested_l4` takes 1227 to 1424 s, most of it L4's guest booting. Graviton4 has no FEAT_FGT, so KVM traps every debug register access a guest hypervisor makes at virtual EL2; `kernel/patches-arm64/nv-debug-ownership-needs-debug-enabled.vm.patch` keeps those traps from compounding at each level, and without it L4 had not come up 54 minutes after L3 started it
 
 ## x86_64
 

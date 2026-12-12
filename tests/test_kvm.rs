@@ -1401,8 +1401,9 @@ async fn test_nested_l2_network_nfs() -> Result<()> {
 
 /// Test L3 network: measures throughput degradation through triple NAT chain.
 ///
-/// 672 to 810 s in four runs on a c8g.metal-48xl with the 6.18.60 host and guest kernels
-/// (#660). Not in CI: Makefile CI_ROOT_BASE runs only the kept nested tests. Every
+/// 225 s on a c8g.metal-24xl with host kernel 7.3.6 and guest kernel 7.3.8 (278 s
+/// without nv-debug-ownership-needs-debug-enabled.vm.patch; 672 to 810 s with the
+/// 6.18.60 kernels, #660). Not in CI: Makefile CI_ROOT_BASE runs only the kept nested tests. Every
 /// transfer must complete (`network_script`), and the rate is reported, not judged: L3
 /// moved 0 to 3 Mbit/s out and 24 to 107 Mbit/s in with one stream, and 0 with four, in
 /// 2 s transfers, against 25 to 50 Gbit/s at L1 and 2 to 11 Gbit/s at L2.
@@ -1420,8 +1421,9 @@ async fn test_nested_l3_network_fuse() -> Result<()> {
 
 /// Test L3 network with the image cache over NFS.
 ///
-/// 695 to 741 s in four runs on a c8g.metal-48xl with the 6.18.60 host and guest kernels
-/// (#660). Not in CI.
+/// 222 s on a c8g.metal-24xl with host kernel 7.3.6 and guest kernel 7.3.8 (272 s
+/// without nv-debug-ownership-needs-debug-enabled.vm.patch; 695 to 741 s with the
+/// 6.18.60 kernels, #660). Not in CI.
 #[tokio::test]
 async fn test_nested_l3_network_nfs() -> Result<()> {
     run_nested_n_levels(
@@ -1436,9 +1438,9 @@ async fn test_nested_l3_network_nfs() -> Result<()> {
 
 /// Test L1→L2→L3: 3 levels of nesting.
 ///
-/// 627 to 681 s in four runs on a c8g.metal-48xl with the 6.18.60 host and guest kernels
-/// (#660); about 9 of those minutes are L3 booting through the three-hop FUSE
-/// chain. Not in CI.
+/// 97 s on a c8g.metal-24xl with host kernel 7.3.6 and guest kernel 7.3.8 (220 s
+/// without nv-debug-ownership-needs-debug-enabled.vm.patch; 627 to 681 s with the
+/// 6.18.60 kernels, #660). Not in CI.
 #[tokio::test]
 async fn test_nested_l3() -> Result<()> {
     run_nested_n_levels(
@@ -1453,16 +1455,12 @@ async fn test_nested_l3() -> Result<()> {
 
 /// Test L1→L2→L3→L4: 4 levels of nesting.
 ///
-/// Measured on a c8g.metal-48xl with the 6.18.60 host and guest kernels (#660), with
-/// the L1 lifetime cap raised to 3600 s: L3 is up and has loaded the image about 45 min
-/// in, and then the L4 Firecracker, started by L3, did not open its API socket within
-/// fcvm's 5 s wait ("Firecracker socket not ready after 5 seconds"), in the one run that got
-/// that far.
-/// With 4 GiB at every level L1 ran out of memory instead, its kernel killing L2's
-/// Firecracker 37 min in; the levels now get more memory the more levels run under
-/// them (`run_nested_n_levels`).
+/// 1227 and 1424 s in two runs on a c8g.metal-24xl with host kernel 7.3.6 and guest
+/// kernel 7.3.8; L4's guest takes 930 to 1008 s of that to boot. Without
+/// nv-debug-ownership-needs-debug-enabled.vm.patch, L4 had not come up 3255 s after L3
+/// started it, and the run was stopped. The L1 lifetime cap and the nextest budget for
+/// this test are about twice the longer run (`nested_l1_lifetime_s`). Not in CI.
 #[tokio::test]
-#[ignore = "nested L4: over 45 min to reach L4 on a c8g.metal-48xl, where L4's Firecracker misses fcvm's 5 s API socket wait (#660); run manually"]
 async fn test_nested_l4() -> Result<()> {
     run_nested_n_levels(
         4,
@@ -2093,6 +2091,20 @@ fn print_benchmark_summary(log_content: &str, include_large_files: bool, include
     println!("=========================\n");
 }
 
+/// The L1 VM's lifetime cap in seconds, which stays under the nextest budget in
+/// .config/nextest.toml so the VM dies, and cleans up, before nextest kills the test:
+/// 1140 s under the nested group's 1200 s, and 2940 s under test_nested_l4's 3000 s.
+/// The L3 tests took 627 to 810 s with the 6.18.60 kernels (#660), and an L3 run on a
+/// host busy with other VM tests took 847 s against an earlier 840 s cap. L4 took 1227
+/// and 1424 s with host kernel 7.3.6 and guest kernel 7.3.8.
+fn nested_l1_lifetime_s(n: usize) -> u64 {
+    if n >= 4 {
+        2940
+    } else {
+        1140
+    }
+}
+
 /// Run N levels of nesting with configurable benchmarks and image cache mount
 ///
 /// Uses streaming output for real-time visibility.
@@ -2597,15 +2609,12 @@ FCVM_DATA_DIR=$NESTED_DATA FCVM_FUSE_TRACE_RATE=100 FCVM_FUSE_MAX_WRITE={fuse_ma
     let image_cache_args = image_cache_mount_args.join(" ");
     // `timeout` bounds the L1 VM's lifetime: when nextest kills a timed-out
     // test, this spawned pipeline would otherwise survive as an orphan and
-    // collide with the retry. 1140 s < the nested group's 1200 s nextest budget
-    // so the VM dies (and cleans up) before the test harness gives up. The L3
-    // tests complete in 627 to 810 s (#660), so 840 s left them as little as 4% headroom,
-    // and an L3 run on a host busy with other VM tests took 847 s and was killed.
+    // collide with the retry. See `nested_l1_lifetime_s`.
     // No sudo: the privileged runner already runs this test as root, and sudo
     // would reset the environment, dropping FCVM_NO_SNAPSHOT, FCVM_DATA_DIR and
     // FCVM_CONFIG_DIR before L1 starts.
     let fcvm_cmd = format!(
-        "timeout -k 10 1140 ./target/release/fcvm podman run \
+        "timeout -k 10 {} ./target/release/fcvm podman run \
          --name l1-nested-{}-{}-{}-{} \
          --network bridged \
          --privileged \
@@ -2615,6 +2624,7 @@ FCVM_DATA_DIR=$NESTED_DATA FCVM_FUSE_TRACE_RATE=100 FCVM_FUSE_MAX_WRITE={fuse_ma
          {} \
          --cmd {} \
          localhost/nested-test 2>&1 | tee {}",
+        nested_l1_lifetime_s(n),
         n,
         mode_suffix,
         image_cache_mount.name(),
