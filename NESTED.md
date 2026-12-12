@@ -7,7 +7,7 @@ fcvm supports running VMs inside VMs using ARM64 FEAT_NV2. Host → L1 → L2 ne
 | Requirement | Details |
 |-------------|---------|
 | **Hardware** | ARM64 with FEAT_NV2 (Graviton3+: c7g.metal, c7gn.metal, r7g.metal) |
-| **Host kernel** | The nested guest kernel's Linux series (7.3; fcvm's host kernel is 7.3.6), with `kvm-arm.mode=nested` boot parameter. An arm64 guest of a newer series than its host wedges L2 (#659) |
+| **Host kernel** | The nested guest kernel's Linux series (7.3; fcvm's host kernel is 7.3.8), with `kvm-arm.mode=nested` boot parameter. An arm64 guest of a newer series than its host wedges L2 (#659) |
 | **Nested kernel** | Pre-built from releases or `fcvm setup --kernel-profile nested --build-kernels` |
 | **Hypervisor** | Firecracker fork with NV2 support, configured via kernel profile (Cloud Hypervisor does not support nested ARM64) |
 
@@ -70,7 +70,7 @@ sudo update-grub && sudo reboot
 If you already have a host with nested KVM enabled, first check that its kernel runs the nested guest kernel's series (7.3). If it is older, install fcvm's host kernel and reboot before installing the nested kernel:
 
 ```bash
-uname -r   # must be 7.3.6 or a later 7.3 release
+uname -r   # must be 7.3.8 or a later 7.3 release
 sudo ./fcvm setup --kernel-profile nested --install-host-kernel   # only if older; then reboot
 
 # Download pre-built kernel (~20MB)
@@ -125,13 +125,16 @@ See [PERFORMANCE.md](PERFORMANCE.md#nested-virtualization) for full benchmarks. 
 ## Testing
 
 ```bash
-make test-root FILTER=kvm
+make test-root FILTER="-E 'test(=test_kvm_available_in_vm) | test(=test_nested_run_fcvm_inside_vm) | \
+  test(=test_nested_l2_with_large_files) | test(=test_nested_l2_nfs) | test(=test_vsock_integrity_nested) | \
+  test(=test_nested_l2_user_space_reads_the_kernels_counter)'"
 
-# Tests:
 # - test_kvm_available_in_vm: Verifies /dev/kvm in guest
 # - test_nested_run_fcvm_inside_vm: Full fcvm-in-fcvm test
-# - test_nested_l2: Full L1→L2 nesting with benchmarks
+# - the other four: the nested tests CI keeps (CI_ROOT_BASE in the Makefile)
 ```
+
+`FILTER=kvm` is a substring match on test names: it selects `test_kvm_available_in_vm` and some unit tests, and none of the nested VM tests above.
 
 ## Limitations
 

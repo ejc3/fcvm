@@ -1,6 +1,6 @@
 /*
- * Verbatim line ranges from Linux v7.3.6 arch/arm64/include/asm/kvm_host.h:
- * https://raw.githubusercontent.com/gregkh/linux/v7.3.6/arch/arm64/include/asm/kvm_host.h
+ * Verbatim line ranges from Linux v7.3.8 arch/arm64/include/asm/kvm_host.h:
+ * https://raw.githubusercontent.com/gregkh/linux/v7.3.8/arch/arm64/include/asm/kvm_host.h
  * Complete source SHA256: 6a27377e1103c3ae13914bece4ac85f928cc03aee6ac5a057f6ad624953e10b6
  * Lines 650-672, 1164-1199, 1519-1533, each range separated by one blank line.
  * tests/test_kernel_patch_invariants.rs applies

@@ -2601,7 +2601,7 @@ marker in the campaign's directory, or in the directory of a run the summary cit
 file: the generator and its check stop there, holding the directories' shared locks as
 `campaign_summary.py` does. Nothing in `fleet/web` reads the file yet.
 
-The campaign in the tree, `renders-20261128`, has these regimes:
+The campaign in the tree, `renders-20261212`, has these regimes:
 
 | label | what ran |
 |---|---|
@@ -2621,12 +2621,14 @@ host's idle share over the 60 s before it started, with the load average, the le
 processes and the free huge pages: a regime started only after a minute that was 99% idle or
 more).
 
-`results/renders-20261128-ab` is not part of the campaign: four runs taken on the campaign's
-boot after its last regime, both sides held at 15 and 38 for 360 s, in the order `b1`, `a1`,
-`a2`, `b2`. `a1` and `a2` are the campaign's own fcvm (6bb1c47c7); `b1` and `b2` are fcvm
-at the source of the campaign of 2026-11-25 (93e3fa093), with its own guest kernel,
-Firecracker and snapshot, on the same host kernel. Each run has its host record, and
-`renders_analyze.py RUN --skip-s 60` gives its figures.
+`results/renders-20261128-ab` is not part of the campaign: four runs taken on the boot of the
+campaign before it (`renders-20261128`, host kernel 7.3.6, whose summary and runs have left the
+tree; its rows stay in the records repository) after that campaign's last regime, both sides
+held at 15 and 38 for 360 s, in the order `b1`, `a1`, `a2`, `b2`. `a1` and `a2` are that
+campaign's own fcvm (6bb1c47c7); `b1` and `b2` are fcvm at the source of the campaign of
+2026-11-25 (93e3fa093), with its own guest kernel, Firecracker and snapshot, on the same host
+kernel. Each run has its host record, and `renders_analyze.py RUN --skip-s 60` gives its
+figures.
 
 ### The renders host image
 

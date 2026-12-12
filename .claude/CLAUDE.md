@@ -1799,7 +1799,7 @@ Recursive nesting (Host → L1 → L2 → ...) is enabled via the `arm64.nv2` ke
 ### Requirements
 
 - **Hardware**: ARM64 with FEAT_NV2 (Graviton3+, c7g.metal)
-- **Host kernel**: 7.3.6 with `kvm-arm.mode=nested`, built from `kernel/patches-arm64-host`.
+- **Host kernel**: 7.3.8 with `kvm-arm.mode=nested`, built from `kernel/patches-arm64-host`.
   The host must not be older than the L1 guest kernel: a 6.19 or later L1 on a 6.18 host
   wedges L2 (#659)
 - **Nested kernel**: Custom kernel with CONFIG_KVM=y (use `--kernel-profile nested`)
@@ -1863,11 +1863,17 @@ Firecracker fork with NV2 support (configured in kernel profile)
 ### Tests
 
 ```bash
-make test-root FILTER=kvm
+make test-root FILTER="-E 'test(=test_kvm_available_in_vm) | test(=test_nested_run_fcvm_inside_vm) | \
+  test(=test_nested_l2_with_large_files) | test(=test_nested_l2_nfs) | test(=test_vsock_integrity_nested) | \
+  test(=test_nested_l2_user_space_reads_the_kernels_counter)'"
 ```
 
 - `test_kvm_available_in_vm`: Verifies /dev/kvm works in guest
 - `test_nested_run_fcvm_inside_vm`: Full nested virtualization test
+- the other four are the nested tests CI keeps (`CI_ROOT_BASE` in the Makefile)
+
+`FILTER=kvm` is a substring match on test names. On arm64 it selects `test_kvm_available_in_vm`
+and four unit tests, and none of the nested VM tests above.
 
 ### Recursive Nesting: The ID Register Problem (Solved)
 
@@ -2092,7 +2098,7 @@ userfaultfd, of file-backed memory, and of a memory file it overwrites in place.
 zero-page pages across one snapshot.
 
 **Targeted shadow stage-2 unmap (#1274).** `kernel/patches-arm64/nv2-targeted-shadow-s2-unmap.patch`
-carries upstream e6084aecaeef and its series (v7.4-rc1) on the 7.3.6 host and 7.3.8 nested
+carries upstream e6084aecaeef and its series (v7.4-rc1) on the 7.3.8 host and nested
 kernels: KVM records
 each shadow mapping's canonical and nested IPA ranges, and an MMU-notifier invalidation unmaps
 only the shadow mappings that overlap the invalidated canonical range. With the host compacting
