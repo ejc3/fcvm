@@ -2419,6 +2419,23 @@ async fn create_layer2_rootless(
 ///
 /// Packages are embedded directly in the initrd, so the setup kernel does not
 /// need ISO9660 or SquashFS support and no second disk is required.
+/// Copies what the setup VM installs from /mnt/packages into the initrd's packages directory:
+/// every .deb, and the container runtime archive. Returns how many files it copied.
+async fn copy_setup_packages(packages_dir: &Path, dest_dir: &Path) -> Result<usize> {
+    let mut entries = tokio::fs::read_dir(packages_dir).await?;
+    let mut count = 0;
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        if path.extension().map(|e| e == "deb").unwrap_or(false)
+            || entry.file_name() == CONTAINER_RUNTIME_FILE
+        {
+            tokio::fs::copy(&path, dest_dir.join(entry.file_name())).await?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 async fn create_layer2_setup_initrd(
     install_script: &str,
     setup_script: &str,
@@ -2478,17 +2495,7 @@ async fn create_layer2_setup_initrd(
     let initrd_packages_dir = temp_dir.join("packages");
     crate::paths::ensure_dir_async(&initrd_packages_dir).await?;
 
-    // Copy all .deb files from packages_dir to initrd
-    let mut entries = tokio::fs::read_dir(packages_dir).await?;
-    let mut package_count = 0;
-    while let Some(entry) = entries.next_entry().await? {
-        let path = entry.path();
-        if path.extension().map(|e| e == "deb").unwrap_or(false) {
-            let dest = initrd_packages_dir.join(entry.file_name());
-            tokio::fs::copy(&path, &dest).await?;
-            package_count += 1;
-        }
-    }
+    let package_count = copy_setup_packages(packages_dir, &initrd_packages_dir).await?;
     info!(count = package_count, "embedded packages in initrd");
 
     // Create the initrd using cpio
@@ -3753,6 +3760,27 @@ mod tests {
     /// run returns its exit status and its last lines. The child writes its last line only
     /// after the sink has received its first one, so output held until the command ends never
     /// arrives.
+    /// The setup VM's install script extracts /mnt/packages/container-runtime.tar.xz, so the
+    /// archive travels into the initrd with the .debs.
+    #[tokio::test]
+    async fn the_setup_initrd_carries_the_debs_and_the_container_runtime() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        for name in ["a_1.0_arm64.deb", CONTAINER_RUNTIME_FILE, "partial.tmp"] {
+            std::fs::write(src.path().join(name), name).unwrap();
+        }
+        assert_eq!(
+            copy_setup_packages(src.path(), dst.path()).await.unwrap(),
+            2
+        );
+        let mut names: Vec<String> = std::fs::read_dir(dst.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["a_1.0_arm64.deb", CONTAINER_RUNTIME_FILE]);
+    }
+
     #[tokio::test]
     async fn a_streamed_run_hands_over_each_line_as_it_is_written() {
         let dir = tempfile::tempdir().unwrap();
