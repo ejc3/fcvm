@@ -812,6 +812,13 @@ pub fn make_own_vm_dir(dir: &Path) -> Result<()> {
     };
     crate::store_buckets::ensure(vm_dir, bucket)
         .with_context(|| format!("making the bucket of {}", dir.display()))?;
+    // A bucket that was there already is held to the rule `vm/` is held to: `ensure` only
+    // looks that an entry exists, so a link or a directory someone else can write would
+    // take the VM's sockets and markers out of the checked hierarchy.
+    let holder = std::fs::symlink_metadata(vm_dir)
+        .with_context(|| format!("reading {}", vm_dir.display()))?
+        .uid();
+    check_dir(&vm_dir.join(bucket), &[holder, 0])?;
     std::fs::DirBuilder::new()
         .mode(0o755)
         .create(dir)
@@ -1620,6 +1627,32 @@ mod tests {
             make_own_vm_dir(&dir).is_err(),
             "an existing directory is another VM's"
         );
+    }
+
+    /// A bucket that is a link, or a directory others can write, is refused before the VM's
+    /// directory is made in it: `store_buckets::ensure` accepts any entry at the bucket's name.
+    ///
+    /// RED ON THE PREVIOUS TREE: the VM's directory was made through the link, in the
+    /// directory it pointed at.
+    #[test]
+    fn a_vms_runtime_directory_is_not_made_in_an_unsafe_bucket() {
+        let runtime = tempfile::tempdir().unwrap();
+        let vm = make_vm_dir(Path::new("/"), runtime.path()).unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), vm.join("ab")).unwrap();
+        let err = make_own_vm_dir(&vm.join("ab").join("0123456789ab"))
+            .expect_err("a bucket that is a link");
+        assert!(format!("{err:#}").contains("refusing"), "{err:#}");
+        assert!(
+            std::fs::read_dir(elsewhere.path()).unwrap().next().is_none(),
+            "the VM's directory was made through the link"
+        );
+
+        let open = vm.join("cd");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(make_own_vm_dir(&open.join("0123456789cd")).is_err());
+        assert!(!open.join("0123456789cd").exists());
     }
 
     /// A PID no process has: this test's own child, reaped.

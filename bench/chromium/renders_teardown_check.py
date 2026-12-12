@@ -73,12 +73,13 @@ def files_under(root):
 
 
 def vm_dirs(root):
-    """Every VM's directory name under `root` (`vm-disks`, or the runtime directory's `vm`),
-    which hold them one level down, in buckets named by two hex digits."""
+    """Every VM's directory under `root` (`vm-disks`, or the runtime directory's `vm`) as
+    `<bucket>/<name>`: they are one level down, in buckets named by two hex digits, and the
+    same name in two buckets is two VMs."""
     found = set()
     for bucket in os.listdir(root):
         try:
-            found.update(os.listdir(os.path.join(root, bucket)))
+            found.update(f"{bucket}/{name}" for name in os.listdir(os.path.join(root, bucket)))
         except OSError:
             continue
     return found

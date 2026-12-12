@@ -32,7 +32,18 @@ class BothVmDirectoriesAreCounted(unittest.TestCase):
                 os.makedirs(os.path.join(runtime_vm, "ab", "0123456789ab"))
                 after = check.census(opts)
                 left = check.leftovers(opts, before, after, {}, [])
-        self.assertEqual(left["clones"], ["0123456789ab"])
+        self.assertEqual(left["clones"], ["ab/0123456789ab"])
+
+    def test_the_same_name_in_another_bucket_is_another_vm(self):
+        """RED BEFORE THE FIX: the census kept only the leaf, so a leaked directory whose
+        name matched one that was there before cancelled out and the stage read clean."""
+        with tempfile.TemporaryDirectory() as d:
+            runtime_vm = os.path.join(d, "vm")
+            os.makedirs(os.path.join(runtime_vm, "ab", "0123456789ab"))
+            before = check.vm_dirs(runtime_vm)
+            os.makedirs(os.path.join(runtime_vm, "cd", "0123456789ab"))
+            after = check.vm_dirs(runtime_vm)
+        self.assertEqual(after - before, {"cd/0123456789ab"})
 
 
 if __name__ == "__main__":
