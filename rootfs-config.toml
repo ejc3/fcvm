@@ -234,6 +234,9 @@ commit = "8cd99e14abb99f6cacf46fd53c9f1393bdac443d"
 # `repo` named for its store file, and pushes the entries below to a vmm-digests/ branch.
 # Setup installs an entry whose name is the one it would build, checked against `sha256`, and
 # builds locally when there is none. A pin change builds locally until its entries land.
+# The guest's container runtime (scripts/container-runtime-build.sh: upstream podman, crun,
+# conmon and netavark) is published the same way, as container-runtime-<key>-<arch>.tar.xz
+# entries whose commit is the podman commit.
 [vmm_artifacts]
 repo = "ejc3/fcvm"
 

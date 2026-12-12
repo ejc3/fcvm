@@ -11,17 +11,26 @@ name: VMM builds
 # The builds run on GitHub-hosted runners: they need no KVM, and the job that holds
 # `contents: write` then never shares an instance with a pull request's jobs (#2223).
 # Rebuilding an existing release's asset is refused unless the bytes are the same.
+#
+# The host legs also build the guest's container runtime (podman, crun, conmon and netavark,
+# scripts/container-runtime-build.sh), published and recorded the same way. A pull request that
+# changes its inputs runs the builds without publishing, so both architectures are built before
+# the change lands.
 on:
   push:
     branches: [main]
-    paths: [rootfs-config.toml]
+    paths: [rootfs-config.toml, scripts/container-runtime/**, scripts/container-runtime-build.sh]
+  pull_request:
+    paths: [scripts/container-runtime/**, scripts/container-runtime-build.sh, scripts/vmm-build.sh, .github/workflows/vmm.yml]
   workflow_dispatch:
 
 permissions: {}
 
+# Publishing runs one at a time. A pull request's runs only build, so they get a group of their
+# own, where a new push replaces the run in progress, and never queue ahead of main's.
 concurrency:
-  group: vmm-builds
-  cancel-in-progress: false
+  group: ${{ github.event_name == 'pull_request' && format('vmm-pr-{0}', github.ref) || 'vmm-builds' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # One job per architecture, each with a GitHub-hosted runner label written out: libc "host" is
@@ -83,8 +92,9 @@ jobs:
   publish:
     name: Publish and record the digests
     needs: [build-x86_64, build-aarch64]
-    # Only main's pins are published: a dispatch on another branch builds and stops here.
-    if: github.ref == 'refs/heads/main'
+    # Only main's pins are published: a dispatch on another branch builds and stops here, and
+    # a pull request never reaches this job, which holds contents: write and the token.
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
