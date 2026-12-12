@@ -583,13 +583,13 @@ pub async fn run() -> Result<()> {
     // start. Unknown counts as yes: the host then asks podman, which is what it did for
     // every container before the start notification carried this.
     let mut image_healthcheck = true;
-    // The image's user and environment, for the restore hook's process. Unknown when
+    // The image's environment, for the restore hook's process. Unknown when
     // the inspect fails.
-    let mut exec_session = container::ExecSession::of(&plan, user_info.is_some(), None);
+    let mut exec_session = container::ExecSession::of(&plan, None);
     match container::get_image_facts(&image_ref, &cmd_prefix).await {
         Ok(facts) => {
             image_healthcheck = facts.healthcheck;
-            exec_session = container::ExecSession::of(&plan, user_info.is_some(), Some(&facts));
+            exec_session = container::ExecSession::of(&plan, Some(&facts));
             let cache_result = container::notify_cache_ready_and_wait(&facts.digest, &restore_flag);
             match cache_result {
                 container::CacheResult::ColdStart => {

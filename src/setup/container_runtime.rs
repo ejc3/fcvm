@@ -63,7 +63,7 @@ pub async fn ensure(
     if dest.is_file() {
         return Ok(dest);
     }
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    crate::paths::ensure_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
     match super::vmm_artifacts::install(artifacts, &dest, std::time::Duration::from_secs(2), |_| {
         Ok(())
     })
@@ -89,7 +89,7 @@ async fn build_locally(dir: &Path, dest: &Path) -> Result<()> {
         .context("creating the container runtime build directory")?;
     let scripts = tree.path().join("scripts");
     let inputs = scripts.join("container-runtime");
-    std::fs::create_dir_all(&inputs)?;
+    crate::paths::ensure_dir(&inputs)?;
     for (name, bytes) in INPUTS {
         std::fs::write(inputs.join(name), bytes)?;
     }
