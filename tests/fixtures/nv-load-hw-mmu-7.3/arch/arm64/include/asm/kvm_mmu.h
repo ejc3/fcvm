@@ -1,6 +1,6 @@
 /*
- * Verbatim line ranges from Linux v7.3.6 arch/arm64/include/asm/kvm_mmu.h:
- * https://raw.githubusercontent.com/gregkh/linux/v7.3.6/arch/arm64/include/asm/kvm_mmu.h
+ * Verbatim line ranges from Linux v7.3.8 arch/arm64/include/asm/kvm_mmu.h:
+ * https://raw.githubusercontent.com/gregkh/linux/v7.3.8/arch/arm64/include/asm/kvm_mmu.h
  * Complete source SHA256: e12adc7da9652a9c5ca445f5396068319c43b0a750821088a75b60632ba80034
  * Lines 350-357.
  */

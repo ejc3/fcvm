@@ -1,8 +1,6 @@
 /*
  * Verbatim line range from Linux v7.3.8 arch/x86/kvm/x86.h:
  * https://raw.githubusercontent.com/gregkh/linux/v7.3.8/arch/x86/kvm/x86.h
- * The file is the same in Linux v7.3.6 arch/x86/kvm/x86.h, which the x86_64 host kernel pins:
- * https://raw.githubusercontent.com/gregkh/linux/v7.3.6/arch/x86/kvm/x86.h
  * Complete source SHA256: 914834e007b2998a2e2ab5ca547967178b2a636e8dd23c3d97fe63f652ae94d2
  * Lines 143-148.
  * tests/test_kernel_patch_invariants.rs compiles this helper into a C harness beside

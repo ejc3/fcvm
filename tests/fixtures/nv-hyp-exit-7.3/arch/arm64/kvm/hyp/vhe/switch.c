@@ -1,6 +1,6 @@
 /*
- * Verbatim line ranges from Linux v7.3.6 arch/arm64/kvm/hyp/vhe/switch.c:
- * https://raw.githubusercontent.com/gregkh/linux/v7.3.6/arch/arm64/kvm/hyp/vhe/switch.c
+ * Verbatim line ranges from Linux v7.3.8 arch/arm64/kvm/hyp/vhe/switch.c:
+ * https://raw.githubusercontent.com/gregkh/linux/v7.3.8/arch/arm64/kvm/hyp/vhe/switch.c
  * Complete source SHA256: 951e482933f0149628900f43cac593124b3f449f16423e353fb6619eaa5d8d5e
  * Lines 50-117, 557-592, each range separated by one blank line.
  * tests/test_kernel_patch_invariants.rs applies
