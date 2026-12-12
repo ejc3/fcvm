@@ -1420,9 +1420,19 @@ sudo usermod -aG kvm $USER
 #     to, that is a boundary you are removing for them too. fcvm cannot run
 #     rootless without it, so the answer for a shared host is a separate box,
 #     not a narrower sysctl.
+#
+#     net.ipv4.ping_group_range lets every group open unprivileged ping
+#     sockets (IPv6 included), which the TUN forwarder sends a guest's echo
+#     requests through. The kernel default, "1 0", allows no group: fcvm logs
+#     "this host refuses unprivileged ping sockets" and
+#     test_tun_stack_reaches_host_loopback_through_the_gateway fails with
+#     `ping 10.0.2.2: "PING-FAILED"`. ci.yml sets the same range on every
+#     runner (lines 1028, 1388 and 1659). It is host-wide too: any local user
+#     can then send ICMP echo requests without a raw socket.
 sudo tee /etc/sysctl.d/99-fcvm.conf >/dev/null <<'SYSCTL'
 kernel.unprivileged_userns_clone=1
 kernel.apparmor_restrict_unprivileged_userns=0
+net.ipv4.ping_group_range=0 2147483647
 SYSCTL
 sudo sysctl -p /etc/sysctl.d/99-fcvm.conf
 

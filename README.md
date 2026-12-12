@@ -507,6 +507,7 @@ sudo chmod 666 /dev/kvm
 sudo sysctl -w vm.unprivileged_userfaultfd=1
 echo "user_allow_other" | sudo tee -a /etc/fuse.conf
 sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0  # Ubuntu 24.04+
+sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"  # guest ping through the TUN forwarder
 sudo sysctl -w net.ipv4.conf.all.forwarding=1
 # Routed networking. If the kernel itself takes the uplink's IPv6 default route from
 # router advertisements (accept_ra=1), turning forwarding on makes it ignore them and
