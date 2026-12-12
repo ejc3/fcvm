@@ -1287,6 +1287,10 @@
                 "syscall": "write"
             },
             {
+                "syscall": "writev",
+                "comment": "Used by micro-http to send a response with one vectored write"
+            },
+            {
                 "syscall": "close"
             },
             {
@@ -1938,6 +1942,19 @@
                         "op": "eq",
                         "val": 2415963855,
                         "comment": "KVM_GET_XSAVE2"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Needed to save the shadow stack pointer of a guest that uses CET",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1074835115,
+                        "comment": "KVM_GET_ONE_REG"
                     }
                 ]
             },
