@@ -1,8 +1,6 @@
 /*
  * Verbatim line ranges from Linux v7.3.8 arch/arm64/kvm/mmu.c:
  * https://raw.githubusercontent.com/gregkh/linux/v7.3.8/arch/arm64/kvm/mmu.c
- * The file is the same in Linux v7.3.6 arch/arm64/kvm/mmu.c, which the arm64 host kernel pins:
- * https://raw.githubusercontent.com/gregkh/linux/v7.3.6/arch/arm64/kvm/mmu.c
  * Complete source SHA256: dea62f968ccc421fd50371eeb1f4548461b420cf5f19f9b6472ed8d73f578f03
  * Lines 7-12, 40-95, 322-356, 975-1062, 1131-1158, 1624-1629, 1635-1642, 1654-1659, 1687-1698, 2008-2022, 2028-2033, 2044-2049, 2066-2087, 2419-2432, 2703-2714, each range separated by one blank line.
  * tests/test_kernel_patch_invariants.rs applies

@@ -1,7 +1,5 @@
 /*
- * Verbatim line ranges from Linux v7.3.6 arch/arm64/include/asm/esr.h:
- * https://raw.githubusercontent.com/gregkh/linux/v7.3.6/arch/arm64/include/asm/esr.h
- * The file is the same in Linux v7.3.8 arch/arm64/include/asm/esr.h, which the arm64 nested guest kernel pins:
+ * Verbatim line ranges from Linux v7.3.8 arch/arm64/include/asm/esr.h:
  * https://raw.githubusercontent.com/gregkh/linux/v7.3.8/arch/arm64/include/asm/esr.h
  * Complete source SHA256: 67bc565a28b88bab37cb180a906bc412e89d9fd87b8445797c4da0da84c73de5
  * Lines 44, 48, 73-76, 78-79, 87-88, 111-112, 115, 123, 140, 474-482, each range separated by one blank line.
