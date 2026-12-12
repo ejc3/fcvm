@@ -376,6 +376,15 @@ disable = [
     "update-notifier-motd.timer",
     "ua-timer.timer",
     "apport-autoreport.timer",
+    # cron runs the fixed-time jobs whose time a restore skipped over, on its first wake after
+    # the restore, and it wakes at the next minute of the clock it had when the snapshot was
+    # taken. A snapshot taken at 06:14:57 and restored at 06:50 ran cron.daily (06:25) 4.24 s
+    # after each of 3 restores, and the job's fork and exec faulted in about 1,100 pages the
+    # create's probe had not recorded, in every clone. When it runs depends on the second the
+    # snapshot was taken, anywhere up to a minute after the restore, so no probe can record it
+    # ahead. logrotate.timer is a calendar timer that catches up the same way.
+    "cron.service",
+    "logrotate.timer",
     # fc-agent configures the guest's network itself, so nothing ever marks it online for
     # networkd: the wait ran into its 2 min timeout on every boot, holding network-online.target
     # and 24 jobs behind it (multi-user and graphical targets, apport, pollinate, ModemManager,
