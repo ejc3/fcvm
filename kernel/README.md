@@ -210,6 +210,15 @@ switch. `a_guest_hypervisors_quiet_exit_does_not_mask_its_hcr_el2_copies` runs t
 masking; `the_world_switch_inlines_the_nv_accessors_it_calls_on_every_exit` fails without it on
 the `static inline` declarations.
 
+`kernel/patches-arm64-host/nv-load-shadow-s2-for-a-vcpu-restored-in-nested-context.patch`
+gives a vCPU in its nested guest's context a shadow stage-2 when it holds the VM's canonical
+one (#2179). A new vCPU starts with the canonical MMU and the load keeps whatever MMU the vCPU
+holds, so a vCPU that Firecracker restores inside L2 (an L1 snapshotted while L2 runs) ran L2
+on L1's own stage-2: L2 faulted into its EL1 vector on the first instruction and never answered
+again. `a_vcpu_restored_in_its_nested_guests_context_loads_a_shadow_stage_2` runs the release's
+`kvm_vcpu_load_hw_mmu()` in a harness and fails without the patch;
+`test_nested_clone_of_l1_snapshotted_while_l2_runs_keeps_l2_interrupts` is the runtime side.
+
 The gpu profile applies `kernel/patches-gpu-7.3` on both arches: the
 fuse attribute patch, linked, plus one Kconfig patch that gives
 `CONFIG_MMU_NOTIFIER` a prompt. NVIDIA's nvidia-uvm needs MMU notifiers, the

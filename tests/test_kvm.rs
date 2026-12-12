@@ -1649,9 +1649,10 @@ fn drive_topology_failures(log: &str) -> Vec<String> {
 /// through `fcvm exec`, from L1, twice, five seconds apart, in the source and in the
 /// clone. In the clone every count must move.
 ///
-/// A clone of the same L1 taken while L2's vCPUs wait in WFI (nginx alone) passes this on
-/// the same host; the busy one is what fails: the clone's L2 answers no exec and L1 sees it
-/// exit only on L1's own tick (#2179 has the capture).
+/// It needs the host kernel's
+/// `kernel/patches-arm64-host/nv-load-shadow-s2-for-a-vcpu-restored-in-nested-context.patch`.
+/// Without it a clone vCPU restored inside L2 keeps the canonical stage-2 MMU it was created
+/// with, runs L2 on L1's own stage-2, and L2 faults into its EL1 vector and answers no exec.
 #[cfg(target_arch = "aarch64")]
 #[tokio::test]
 async fn test_nested_clone_of_l1_snapshotted_while_l2_runs_keeps_l2_interrupts() -> Result<()> {
