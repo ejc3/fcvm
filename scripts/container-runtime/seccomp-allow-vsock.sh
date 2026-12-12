@@ -9,15 +9,17 @@
 # The two rules, and nothing else, change:
 #   - the socket rule that returns EPERM when args[0] masked-equals AF_VSOCK (40) is removed;
 #   - the CAP_AUDIT_WRITE socket rule that allows args[0] != AF_VSOCK loses that argument.
-# Any other count of either rule, or any other socket rule naming AF_VSOCK, fails the script
+# Input that is not exactly one JSON document, an OUT that is a directory, any other count of
+# either rule, or any other socket rule naming AF_VSOCK, fails the script
 # with no output, so a podman bump either regenerates the same change or stops the build.
 set -euo pipefail
 [ $# -eq 2 ] || { echo "usage: $0 UPSTREAM_PROFILE OUT" >&2; exit 2; }
 in=$1 out=$2
 tmp=$(mktemp "$out.XXXXXX")
 trap 'rm -f "$tmp"' EXIT
-jq '
-  def socket_rule: (.names | index("socket")) != null;
+jq -s '
+  if length != 1 then error("expected one JSON profile, found \(length) documents") else .[0] end
+  | def socket_rule: (.names | index("socket")) != null;
   def names_vsock: any(.args[]?; .index == 0 and (.value == 40 or .valueTwo == 40));
   def vsock_eperm:
     socket_rule and .action == "SCMP_ACT_ERRNO" and .errnoRet == 1
@@ -34,5 +36,5 @@ jq '
       error("expected one AF_VSOCK EPERM rule, one CAP_AUDIT_WRITE rule excluding AF_VSOCK and no other socket rule naming AF_VSOCK; found \($eperm), \($allow) and \($naming) socket rules naming it")
     end
 ' "$in" > "$tmp"
-mv "$tmp" "$out"
+mv -T -- "$tmp" "$out"
 trap - EXIT

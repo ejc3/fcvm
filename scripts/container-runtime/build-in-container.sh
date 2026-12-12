@@ -24,6 +24,18 @@ case "$arch" in
 esac
 
 export DEBIAN_FRONTEND=noninteractive
+# Through a host proxy apt fetches the archive over HTTPS, checked against the host's CA bundle,
+# because a proxy that only tunnels refuses apt's plain-HTTP requests; fcvm setup's package
+# download does the same (src/setup/rootfs.rs, apt_transport). Without a CA bundle apt keeps
+# the http:// sources and uses http_proxy. Not traced: a proxy URL can carry credentials.
+set +x
+tunnel=${https_proxy:-${HTTPS_PROXY:-${http_proxy:-${HTTP_PROXY:-}}}}
+if [ -n "$tunnel" ] && [ -f /run/fcvm-host-ca.crt ]; then
+    sed -i 's#http://#https://#g' /etc/apt/sources.list.d/*.sources
+    printf 'Acquire::https::Proxy "%s";\nAcquire::https::CaInfo "/run/fcvm-host-ca.crt";\n' \
+        "$tunnel" > /etc/apt/apt.conf.d/99zz-fcvm-transport
+fi
+set -x
 apt-get update -q
 apt-get install -y -q --no-install-recommends \
     build-essential ca-certificates curl git pkg-config xz-utils \

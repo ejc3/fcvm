@@ -8,16 +8,21 @@
 #                                               prints "<name> <sha256>"
 #
 # The name is container-runtime-<key>-<arch>.tar.xz, where <key> is the first 12 hex digits
-# of the SHA-256 over every file in scripts/container-runtime/ (its name, a NUL, its bytes,
-# a NUL, in name order). Those files are the whole build's input: the source and toolchain
-# pins, the builder image, the conmon patch and the build steps. The build runs in the pinned
+# of the SHA-256 over every file in scripts/container-runtime/ and then this script (each its
+# name, a NUL, its bytes, a NUL; the directory's files in name order). Those files are the
+# whole build's input: the source and toolchain pins, the builder image, the conmon patch,
+# the build steps and the packing. The build runs in the pinned
 # ubuntu:noble image under $CONTAINER_ENGINE (default podman); it needs network, no KVM.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 in=scripts/container-runtime
 
-key=$(cd "$in" && LC_ALL=C ls | while read -r f; do printf '%s\0' "$f"; cat "$f"; printf '\0'; done |
-    sha256sum | cut -c1-12)
+key=$({
+    (cd "$in" && LC_ALL=C ls | while read -r f; do printf '%s\0' "$f"; cat "$f"; printf '\0'; done)
+    printf '%s\0' container-runtime-build.sh
+    cat scripts/container-runtime-build.sh
+    printf '\0'
+} | sha256sum | cut -c1-12)
 name="container-runtime-${key}-$(uname -m).tar.xz"
 if [ "${1:-}" = --name ]; then
     echo "$name"
@@ -35,8 +40,20 @@ trap 'rm -rf "$work" "$stage"' EXIT
 mkdir "$work/out"
 # No pids limit: podman's default of 2048 stopped Go's compile of podman with "fork/exec ...
 # resource temporarily unavailable" on a 96-core host.
+# The host's proxy, and with it the host's CA bundle, reach the builder as they reach fcvm
+# setup's package download (src/setup/rootfs.rs, apt_transport): build-in-container.sh points
+# apt at the archive over HTTPS through the proxy when both are there.
+engine_args=()
+for var in http_proxy HTTP_PROXY https_proxy HTTPS_PROXY no_proxy NO_PROXY; do
+    if [ -n "${!var:-}" ]; then engine_args+=(-e "$var=${!var}"); fi
+done
+if [ ${#engine_args[@]} -gt 0 ]; then
+    for ca in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt; do
+        if [ -f "$ca" ]; then engine_args+=(-v "$ca:/run/fcvm-host-ca.crt:ro"); break; fi
+    done
+fi
 "${CONTAINER_ENGINE:-podman}" run --rm --network=host --pids-limit=-1 \
-    -v "$PWD/$in:/in:ro" -v "$work/out:/out" \
+    -v "$PWD/$in:/in:ro" -v "$work/out:/out" "${engine_args[@]}" \
     "$BUILDER_IMAGE" /in/build-in-container.sh
 
 # Names sorted, one time, owner and mode bits for every member: the bytes depend only on the

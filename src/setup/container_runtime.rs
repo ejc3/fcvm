@@ -2,8 +2,9 @@
 //! `scripts/container-runtime-build.sh` from the pins in `scripts/container-runtime/`.
 //!
 //! The archive is named `container-runtime-<key>-<arch>.tar.xz`, where `<key>` is the first
-//! 12 hex digits of the SHA-256 over every file of `scripts/container-runtime/` (its name, a
-//! NUL, its bytes, a NUL, in name order). vmm.yml publishes it and records it in
+//! 12 hex digits of the SHA-256 over every file of `scripts/container-runtime/` and then the
+//! driver `container-runtime-build.sh` (each its name, a NUL, its bytes, a NUL; the directory's
+//! files in name order). vmm.yml publishes it and records it in
 //! `[vmm_artifacts]`; setup installs the recorded archive whose name it computes, checked
 //! against its digest, and otherwise builds it with the embedded copy of the script.
 
@@ -39,10 +40,15 @@ const INPUTS: &[(&str, &[u8])] = &[
 /// The build driver, run from a copy of the tree layout it expects.
 const BUILD_SCRIPT: &[u8] = include_bytes!("../../scripts/container-runtime-build.sh");
 
-/// The first 12 hex digits of the SHA-256 over the build's inputs.
+/// The first 12 hex digits of the SHA-256 over the build's inputs: the input directory's
+/// files, then the driver, which packs the archive.
 pub fn input_key() -> String {
     let mut hasher = Sha256::new();
-    for (name, bytes) in INPUTS {
+    for (name, bytes) in INPUTS
+        .iter()
+        .copied()
+        .chain([("container-runtime-build.sh", BUILD_SCRIPT)])
+    {
         hasher.update(name.as_bytes());
         hasher.update([0u8]);
         hasher.update(bytes);
@@ -80,7 +86,7 @@ pub async fn ensure(
             "the recorded container runtime did not install; building it locally"
         ),
     }
-    build_locally(&dir, &dest).await?;
+    build_locally(&dest).await?;
     Ok(dest)
 }
 
@@ -94,28 +100,38 @@ fn store_dir(dir: &Path, invoker: Option<&nix::unistd::User>) -> Result<()> {
     Ok(())
 }
 
-/// Run the embedded build script into a temporary directory and publish its archive at
-/// `dest` by rename.
-async fn build_locally(dir: &Path, dest: &Path) -> Result<()> {
-    let tree = tempfile::Builder::new()
-        .prefix(".container-runtime-build-")
-        .tempdir_in(dir)
-        .context("creating the container runtime build directory")?;
+/// Run the embedded build script into a staging directory beside `dest` and publish its
+/// archive at `dest` by rename.
+async fn build_locally(dest: &Path) -> Result<()> {
+    build_with(&crate::reclaim::owner_dir()?, dest, BUILD_SCRIPT).await
+}
+
+/// [`build_locally`] with the reclaim owner directory `owners` and the build script
+/// `script_bytes`, for tests.
+///
+/// The staging directory is a [`super::StoreTemp`]: it is recorded with an owner before it is
+/// made, so a SIGKILLed setup leaves it to the next reclaim sweep rather than in the store for
+/// good, and the build script inherits the owner's lock, so no sweep removes the directory
+/// while a build that outlived setup still writes it. Dropping it removes it, archive
+/// published or not.
+async fn build_with(owners: &Path, dest: &Path, script_bytes: &[u8]) -> Result<()> {
+    let tree = super::StoreTemp::new_in(owners, dest)?;
     let scripts = tree.path().join("scripts");
     let inputs = scripts.join("container-runtime");
-    crate::paths::ensure_dir(&inputs)?;
+    crate::paths::ensure_dir(&inputs).context("creating the container runtime build directory")?;
     for (name, bytes) in INPUTS {
         std::fs::write(inputs.join(name), bytes)?;
     }
     use std::os::unix::fs::PermissionsExt;
     let script = scripts.join("container-runtime-build.sh");
-    std::fs::write(&script, BUILD_SCRIPT)?;
+    std::fs::write(&script, script_bytes)?;
     for path in [&script, &inputs.join("build-in-container.sh")] {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
     }
     let out = tree.path().join("out");
     println!("  → Building the guest container runtime (podman, crun, conmon, netavark)...");
-    let status = tokio::process::Command::new("bash")
+    let status = tree
+        .command("bash")?
         .arg(&script)
         .arg(&out)
         .status()
@@ -132,7 +148,11 @@ async fn build_locally(dir: &Path, dest: &Path) -> Result<()> {
             built.display()
         );
     }
+    // The build may run under any umask; a rootless setup after a root one reads the archive.
+    std::fs::set_permissions(&built, std::fs::Permissions::from_mode(0o644))
+        .with_context(|| format!("making {} readable", built.display()))?;
     std::fs::rename(&built, dest).with_context(|| format!("publishing {}", dest.display()))?;
+    super::give_store_entry_to_invoker(dest);
     Ok(())
 }
 
@@ -167,6 +187,13 @@ mod tests {
     /// Runs seccomp-allow-vsock.sh on `input`, returning the profile it wrote, or None when it
     /// failed (and then it must have written nothing).
     fn allow_vsock(input: &Path) -> Option<serde_json::Value> {
+        assert!(
+            std::process::Command::new("jq")
+                .arg("--version")
+                .output()
+                .is_ok_and(|out| out.status.success()),
+            "jq is not installed: the seccomp transform's tests run it on the host"
+        );
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("seccomp.json");
         let status = std::process::Command::new("bash")
@@ -228,6 +255,158 @@ mod tests {
         );
     }
 
+    /// Anything but exactly one JSON document fails the transform and writes nothing: jq
+    /// evaluates its guard once per input, so an empty file passed with no output at all and
+    /// two profiles passed as two.
+    #[test]
+    fn the_seccomp_transform_refuses_input_that_is_not_one_profile() {
+        let fixture =
+            std::fs::read(repo().join("tests/fixtures/podman-seccomp/v6.2.1-seccomp.json"))
+                .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty.json");
+        std::fs::write(&empty, b"").unwrap();
+        let two = dir.path().join("two.json");
+        std::fs::write(&two, [fixture.as_slice(), fixture.as_slice()].concat()).unwrap();
+        for input in [&empty, &two] {
+            assert!(
+                allow_vsock(input).is_none(),
+                "the transform accepted {}",
+                input.display()
+            );
+        }
+    }
+
+    /// An OUT that is a directory fails the transform rather than receiving the profile under
+    /// another name inside it.
+    #[test]
+    fn the_seccomp_transform_refuses_a_directory_as_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("seccomp.json");
+        std::fs::create_dir(&out).unwrap();
+        let status = std::process::Command::new("bash")
+            .arg(repo().join("scripts/container-runtime/seccomp-allow-vsock.sh"))
+            .arg(repo().join("tests/fixtures/podman-seccomp/v6.2.1-seccomp.json"))
+            .arg(&out)
+            .status()
+            .unwrap();
+        assert!(
+            !status.success(),
+            "the transform wrote into the directory {}",
+            out.display()
+        );
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            1,
+            "a temporary was left"
+        );
+    }
+
+    /// The key covers the build driver as well as the input directory: the driver packs the
+    /// archive (tar and xz options), so a change to it changes the archive's bytes.
+    #[test]
+    fn the_archive_key_covers_the_build_driver() {
+        let mut hasher = Sha256::new();
+        for (name, bytes) in INPUTS
+            .iter()
+            .copied()
+            .chain([("container-runtime-build.sh", BUILD_SCRIPT)])
+        {
+            hasher.update(name.as_bytes());
+            hasher.update([0u8]);
+            hasher.update(bytes);
+            hasher.update([0u8]);
+        }
+        assert_eq!(input_key(), hex::encode(hasher.finalize())[..12]);
+    }
+
+    /// With a host proxy set, the driver hands the builder the proxy and the host's CA bundle,
+    /// and the builder points apt at the archive over HTTPS through it before its first
+    /// `apt-get update`, as fcvm setup's package download does: a proxy that only tunnels
+    /// refuses apt's plain-HTTP requests. The engine here records its arguments and fails.
+    #[test]
+    fn the_build_driver_hands_the_host_proxy_to_the_builder() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = dir.path().join("args");
+        let engine = dir.path().join("engine");
+        std::fs::write(
+            &engine,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\nexit 1\n",
+                args.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let status = std::process::Command::new("bash")
+            .arg(repo().join("scripts/container-runtime-build.sh"))
+            .arg(dir.path().join("out"))
+            .env("CONTAINER_ENGINE", &engine)
+            .env_remove("http_proxy")
+            .env_remove("HTTP_PROXY")
+            .env_remove("HTTPS_PROXY")
+            .env("https_proxy", "http://tunnel.example:3128")
+            .status()
+            .unwrap();
+        assert!(!status.success());
+        let args = std::fs::read_to_string(&args).unwrap();
+        let args: Vec<&str> = args.lines().collect();
+        let passed = |flag: &str, value: &str| args.windows(2).any(|w| w == [flag, value]);
+        assert!(
+            passed("-e", "https_proxy=http://tunnel.example:3128"),
+            "{args:?}"
+        );
+        let ca = [
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+        ]
+        .into_iter()
+        .find(|path| Path::new(path).is_file())
+        .expect("this host has a CA bundle");
+        assert!(
+            passed("-v", &format!("{ca}:/run/fcvm-host-ca.crt:ro")),
+            "{args:?}"
+        );
+
+        let builder = std::str::from_utf8(
+            INPUTS
+                .iter()
+                .find(|(n, _)| *n == "build-in-container.sh")
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        let update = builder.find("apt-get update").unwrap();
+        for step in [
+            "sed -i 's#http://#https://#g' /etc/apt/sources.list.d/*.sources",
+            "Acquire::https::CaInfo \"/run/fcvm-host-ca.crt\"",
+        ] {
+            let at = builder
+                .find(step)
+                .unwrap_or_else(|| panic!("the builder has no {step}"));
+            assert!(at < update, "the builder runs {step} after apt-get update");
+        }
+    }
+
+    /// A local build publishes an archive every user can read, whatever umask the build ran
+    /// under: a rootless setup after `sudo fcvm setup` reads it into the setup VM.
+    #[tokio::test]
+    async fn a_local_build_publishes_a_readable_archive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owners = crate::reclaim::owner_dir_in(&tmp.path().join("data")).unwrap();
+        let dest = tmp.path().join(archive_name("test"));
+        let script = format!(
+            "umask 077\nmkdir -p \"$1\"\necho archive > \"$1/{}\"\n",
+            archive_name("test")
+        );
+        build_with(&owners, &dest, script.as_bytes()).await.unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644, "the archive was published with mode {mode:o}");
+    }
+
     /// fcvm and the build script name the archive the same way, so setup finds the archive
     /// vmm.yml published.
     #[test]
@@ -242,6 +421,57 @@ mod tests {
             String::from_utf8(out.stdout).unwrap().trim(),
             archive_name(std::env::consts::ARCH)
         );
+    }
+
+    /// The local build stages in a directory recorded with a reclaim owner before it is
+    /// made, and the build script holds that owner's lock, so a setup SIGKILLed mid-build
+    /// leaves the directory to the next sweep instead of in the store for good. The script
+    /// below reports what it sees and fails; the directory and its record are gone after.
+    #[tokio::test]
+    async fn the_local_build_stages_in_a_recorded_directory_its_script_holds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owners = crate::reclaim::owner_dir_in(&tmp.path().join("data")).unwrap();
+        let store = tmp.path().join("store");
+        crate::paths::ensure_dir(&store).unwrap();
+        let dest = store.join(archive_name("test"));
+        let report = tmp.path().join("report");
+        let script = format!(
+            r#"tree=$(dirname "$1")
+echo "tree $tree" > {report}
+for fd in /proc/$$/fd/*; do
+  l=$(readlink "$fd")
+  case "$l" in *.lock) echo "lock $l" >> {report}; cat "${{l%.lock}}.json" >> {report}; echo >> {report};; esac
+done
+exit 1
+"#,
+            report = report.display()
+        );
+        let err = build_with(&owners, &dest, script.as_bytes())
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("build failed"), "{err:#}");
+        let report = std::fs::read_to_string(&report).unwrap();
+        let tree = report
+            .lines()
+            .find_map(|l| l.strip_prefix("tree "))
+            .expect("the script ran");
+        assert!(
+            tree.starts_with(&format!("{}.", dest.display())) && tree.ends_with(".tmp"),
+            "the build staged in {tree}, not a store temp beside {}",
+            dest.display()
+        );
+        let locks: Vec<&str> = report.lines().filter(|l| l.starts_with("lock ")).collect();
+        assert!(
+            locks.len() == 1 && locks[0].contains(&*owners.to_string_lossy()),
+            "the build script held {locks:?}, not one owner lock in {}",
+            owners.display()
+        );
+        assert!(
+            report.contains(tree),
+            "the held owner's record does not name the staging directory:\n{report}"
+        );
+        assert!(!Path::new(tree).exists(), "{tree} was left behind");
+        assert_eq!(crate::reclaim::record_files(&owners), Vec::<PathBuf>::new());
     }
 }
 
