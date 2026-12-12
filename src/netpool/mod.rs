@@ -45,6 +45,17 @@
 //! at once stop every network change on the host for 15 s. The pool therefore destroys one
 //! namespace at a time, [`server::DESTROY_SPACING`] apart.
 //!
+//! # The TUN stack
+//!
+//! A pool started with `--rootless-stack tun` builds its namespaces with a TUN device in
+//! place of pasta's TAP, and lends them to clones on the TUN stack only: the stack is part
+//! of the key. The pool runs no forwarder. The clone a namespace is lent to asks the holder
+//! for the TUN on its own channel and runs the forwarder (`crate::network::tun_forward`)
+//! for its guest, as an unpooled clone does, so one clone's traffic never shares a process
+//! with another's. The clone stops its forwarder before it gives the namespace back, its
+//! flows and their host sockets go with it, and the holder empties the TUN's queue when it
+//! adopts the next lessee, so the next tenant inherits nothing of the last.
+//!
 //! # What is not pooled
 //!
 //! A clone with a published port, an isolated namespace, a cold boot, and any clone when

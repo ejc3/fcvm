@@ -812,6 +812,33 @@ fn guest_unanswered_error(
     }
 }
 
+/// Run the TUN forwarder over `tun` on a task of its own, until `cancel` fires or the TUN
+/// fails. `lease`, for a namespace lent by the pool, is a descriptor of its lease, which the
+/// task keeps open for as long as it runs. The pool lends a namespace again only once every
+/// descriptor of its lease is closed, so a forwarder that outlives its network (dropped
+/// without a cleanup, in a process that goes on) still keeps the next clone's guest off the
+/// TUN it reads.
+fn spawn_forwarder(
+    tun: std::os::fd::OwnedFd,
+    cancel: tokio_util::sync::CancellationToken,
+    lease: Option<std::os::fd::OwnedFd>,
+) -> tokio::task::JoinHandle<Result<()>> {
+    let config = super::tun_forward::ForwarderConfig::default();
+    tokio::spawn(async move {
+        let _lease = lease;
+        super::tun_forward::run(tun, config, cancel).await
+    })
+}
+
+/// What a VM reports when its TUN forwarder ended, from the forwarder task's outcome.
+fn forwarder_ended(outcome: Result<Result<()>, tokio::task::JoinError>) -> String {
+    match outcome {
+        Ok(Ok(())) => "the TUN forwarder stopped".to_string(),
+        Ok(Err(error)) => format!("the TUN forwarder failed: {error:#}"),
+        Err(error) => format!("the TUN forwarder's task ended: {error}"),
+    }
+}
+
 fn pasta_pid_file(vm_id: &str) -> PathBuf {
     paths::vm_runtime_dir(vm_id).join("pasta.pid")
 }
@@ -1101,6 +1128,13 @@ impl PastaNetwork {
         self
     }
 
+    /// Whether the TUN stack's forwarder is running.
+    pub fn is_forwarding(&self) -> bool {
+        self.forwarder
+            .as_ref()
+            .is_some_and(|forwarder| !forwarder.is_finished())
+    }
+
     /// Whether this namespace's way out is a TUN device ([`Self::with_tun_stack`]).
     pub fn is_tun(&self) -> bool {
         self.tun
@@ -1150,6 +1184,19 @@ impl PastaNetwork {
     /// nothing changes a link.
     pub async fn reset_pasta(&self) -> Result<()> {
         super::pesto::reset(&self.control_socket()?).await
+    }
+
+    /// After a pooled namespace's lease: have its way out forget the last guest. pasta is
+    /// reset through its control socket ([`Self::reset_pasta`]). A TUN namespace's way out
+    /// is the forwarder of the clone it is lent to, which ended with the clone's lease, so
+    /// there is nothing to reset: its flows and their host sockets went with it, and the
+    /// holder empties the TUN's queue before the next lessee can read it (`netns_agent`,
+    /// `adopt`).
+    pub async fn reset_way_out(&self) -> Result<()> {
+        if self.tun {
+            return Ok(());
+        }
+        self.reset_pasta().await
     }
 
     /// Build the namespace with the VMM's TAP attached, its queue held by the holder
@@ -1209,23 +1256,28 @@ impl PastaNetwork {
         shape.tap = String::new();
         // A pooled namespace's TAP is attached, whatever this VM would build for itself.
         shape.tap_attached = true;
+        let mut hash = sha2::Sha256::new();
+        hash.update(serde_json::to_vec(&shape).expect("a shape is plain data"));
+        // Who the holder's user namespace maps: a namespace a root pool built for one sudo
+        // invoker does not map another's uid, and that clone's VMM could not open what
+        // its own namespace would let it.
+        hash.update([0u8]);
+        hash.update(host.id_maps.as_bytes());
+        if self.tun {
+            // A TUN namespace runs no pasta, and its forwarder is the clone's own: nothing
+            // in it was made from pasta's command line or the host's resolver files.
+            return hex::encode(hash.finalize());
+        }
         let args = self.build_pasta_args(
             Path::new("/"),
             0,
             host.ipv6.as_deref(),
             nix::unistd::geteuid().is_root(),
         );
-        let mut hash = sha2::Sha256::new();
-        hash.update(serde_json::to_vec(&shape).expect("a shape is plain data"));
         for arg in &args {
             hash.update([0u8]);
             hash.update(arg.as_encoded_bytes());
         }
-        // Who the holder's user namespace maps: a namespace a root pool built for one sudo
-        // invoker does not map another's uid, and that clone's VMM could not open what
-        // its own namespace would let it.
-        hash.update([0u8]);
-        hash.update(host.id_maps.as_bytes());
         // The resolver file pasta read when it started.
         hash.update([0u8]);
         hash.update(host.resolv_conf.as_bytes());
@@ -1233,14 +1285,10 @@ impl PastaNetwork {
     }
 
     /// Whether this VM asks a pool for its namespace: its caller allowed it
-    /// ([`Self::with_pooling`]), and it is a restored VM with pasta and no published port.
-    /// A pooled pasta has no forwards, and a cold boot keeps its own namespace.
+    /// ([`Self::with_pooling`]), and it is a restored VM with no published port, on either
+    /// stack. A pooled namespace has no forwards, and a cold boot keeps its own namespace.
     fn poolable(&self) -> bool {
-        self.pooling
-            && self.restore_mode
-            && !self.isolated
-            && !self.tun
-            && self.port_mappings.is_empty()
+        self.pooling && self.restore_mode && !self.isolated && self.port_mappings.is_empty()
     }
 
     /// A namespace with no way out, for a raw VM (`fcvm vm run`): the holder's user and
@@ -2149,13 +2197,15 @@ impl PastaNetwork {
             .tun()
             .await
             .context("getting the namespace's TUN from its holder")?;
+        // A leased namespace's forwarder holds the lease for as long as it runs.
+        let lease = self
+            .lease
+            .as_ref()
+            .map(crate::netpool::client::Lease::try_clone_connection)
+            .transpose()
+            .context("duplicating the lease's descriptor for the forwarder")?;
         let cancel = tokio_util::sync::CancellationToken::new();
-        let config = super::tun_forward::ForwarderConfig::default();
-        self.forwarder = Some(tokio::spawn(super::tun_forward::run(
-            tun,
-            config,
-            cancel.clone(),
-        )));
+        self.forwarder = Some(spawn_forwarder(tun, cancel.clone(), lease));
         self.forwarder_cancel = Some(cancel);
         info!(
             holder_pid = holder_pid,
@@ -2175,7 +2225,12 @@ impl PastaNetwork {
         };
         let waited = tokio::time::timeout(std::time::Duration::from_secs(5), &mut forwarder).await;
         if waited.is_err() {
+            // The aborted task is dropped at its next await, and with it the TUN and the
+            // lease it holds; the handle resolves once that has happened. Its flows'
+            // receive tasks are tasks of their own: each keeps its host socket until its
+            // next datagram, whose handover to the gone forwarder fails and ends it.
             forwarder.abort();
+            let _ = forwarder.await;
         }
         match waited {
             Ok(Ok(Ok(()))) => {
@@ -2367,19 +2422,25 @@ fn port_forward_deadline_error(addr: &str, budget: std::time::Duration) -> anyho
 impl NetworkManager for PastaNetwork {
     async fn companion_exited(&mut self) -> std::io::Result<std::process::ExitStatus> {
         if let Some(lease) = &self.lease {
-            lease.ended().await;
-            return Err(std::io::Error::other(LEASE_ENDED));
+            // A leased TUN namespace's way out is this process's forwarder: its end is the
+            // companion's end too.
+            let Some(forwarder) = self.forwarder.as_mut() else {
+                lease.ended().await;
+                return Err(std::io::Error::other(LEASE_ENDED));
+            };
+            let outcome = tokio::select! {
+                () = lease.ended() => return Err(std::io::Error::other(LEASE_ENDED)),
+                outcome = forwarder => outcome,
+            };
+            self.forwarder = None;
+            return Err(std::io::Error::other(forwarder_ended(outcome)));
         }
         if let Some(forwarder) = self.forwarder.as_mut() {
             // Awaiting the handle through a reference is cancel-safe: a select that drops
             // this future leaves the task and its handle as they were.
             let outcome = forwarder.await;
             self.forwarder = None;
-            return Err(std::io::Error::other(match outcome {
-                Ok(Ok(())) => "the TUN forwarder stopped".to_string(),
-                Ok(Err(error)) => format!("the TUN forwarder failed: {error:#}"),
-                Err(error) => format!("the TUN forwarder's task ended: {error}"),
-            }));
+            return Err(std::io::Error::other(forwarder_ended(outcome)));
         }
         let Some(child) = self.pasta_process.as_mut() else {
             return std::future::pending().await;
@@ -2526,9 +2587,14 @@ impl NetworkManager for PastaNetwork {
     async fn post_start(&mut self, holder_pid: u32) -> Result<()> {
         self.holder_pid = Some(holder_pid);
         if let Some(lease) = &self.lease {
-            // The pool built the namespace and runs its pasta. What this process needs is
+            // The pool built the namespace, and runs its pasta. What this process needs is
             // its channel to the holder, where every other user of a holder looks for it.
             super::netns_agent::register(holder_pid, lease.agent.clone());
+            if self.tun {
+                // A TUN namespace's way out is a forwarder, which the clone runs for its
+                // own guest as an unpooled clone does: the pool runs none.
+                return self.start_forwarder(holder_pid).await;
+            }
             info!(holder_pid = holder_pid, "pasta + bridge setup complete");
             return Ok(());
         }
@@ -2627,11 +2693,16 @@ impl NetworkManager for PastaNetwork {
 
     async fn cleanup(&mut self) -> Result<()> {
         if let Some(lease) = self.lease.take() {
+            // The forwarder reads the namespace's TUN, so it stops before the namespace is
+            // given back: a forwarder that outlived the lease would read the next guest's
+            // packets.
+            let stopped = self.stop_forwarder().await;
             // Giving the namespace back is closing the lease. The pool resets it once the
             // VMM, which holds the lease too, is gone.
             super::netns_agent::forget(lease.grant.holder_pid);
             info!(vm_id = %self.vm_id, slot = lease.grant.slot, "returned the pooled namespace");
-            return Ok(());
+            drop(lease);
+            return stopped;
         }
         if self.tun {
             super::tcp_proxy::stop_relays(self.publish_relays.drain(..)).await;
@@ -3904,6 +3975,106 @@ mod tests {
         assert_eq!(Some(network.pool_key()), network.pool_key_now());
     }
 
+    /// A leased namespace's forwarder holds its lease for as long as it runs, and only that
+    /// long. Its handle dropped, as when its network is dropped without a cleanup, the
+    /// forwarder runs on and the pool's end of the lease sees no close, so the pool cannot
+    /// lend the namespace to another clone while the forwarder reads its TUN; once it
+    /// stops, the lease is closed. A socket pair stands in for the TUN.
+    #[tokio::test]
+    async fn a_leased_forwarder_holds_its_lease_while_it_runs() {
+        use std::os::unix::net::{UnixDatagram, UnixStream};
+        let closed = |pools_end: &UnixStream| {
+            let mut ready = libc::pollfd {
+                fd: std::os::fd::AsRawFd::as_raw_fd(pools_end),
+                events: libc::POLLIN | libc::POLLRDHUP,
+                revents: 0,
+            };
+            // SAFETY: one pollfd, and a timeout of zero: the call returns at once.
+            assert!(unsafe { libc::poll(&mut ready, 1, 0) } >= 0);
+            ready.revents & (libc::POLLHUP | libc::POLLRDHUP) != 0
+        };
+        let (tun, _guest_side) = UnixDatagram::pair().unwrap();
+        let (lease, pools_end) = UnixStream::pair().unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let forwarder = spawn_forwarder(tun.into(), cancel.clone(), Some(lease.into()));
+        drop(forwarder);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            !closed(&pools_end),
+            "the lease ended while its forwarder ran"
+        );
+        cancel.cancel();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !closed(&pools_end) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the forwarder stopped and kept its lease"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// The forwarder of a namespace lent by the pool is given its lease
+    /// (`a_leased_forwarder_holds_its_lease_while_it_runs` shows what that buys).
+    #[test]
+    fn the_forwarder_of_a_leased_namespace_is_given_its_lease() {
+        let source = include_str!("pasta.rs");
+        let body = &source[source.find("    async fn start_forwarder(").unwrap()..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        let cloned = body
+            .find("Lease::try_clone_connection")
+            .expect("the lease is not duplicated");
+        let spawned = body
+            .find("spawn_forwarder(tun, cancel.clone(), lease)")
+            .expect("the forwarder is not spawned with the lease");
+        assert!(cloned < spawned, "{body}");
+    }
+
+    /// A clone in a pooled TUN namespace stops its forwarder before it gives the namespace
+    /// back: the forwarder reads the namespace's TUN, and one that outlived the lease would
+    /// read the next guest's packets.
+    #[test]
+    fn a_leased_tun_forwarder_stops_before_the_lease_is_returned() {
+        let source = include_str!("pasta.rs");
+        let body = &source[source.find("    async fn cleanup(&mut self)").unwrap()..];
+        let leased = &body[..body.find("        if self.tun {").unwrap()];
+        let stop = leased
+            .find("self.stop_forwarder().await")
+            .expect("the lease branch stops no forwarder");
+        let forget = leased.find("netns_agent::forget(").unwrap();
+        let returned = leased
+            .find("drop(lease);")
+            .expect("the lease is not given back in the branch");
+        assert!(stop < forget && forget < returned, "{leased}");
+    }
+
+    /// A TUN namespace's key holds who the holder maps and not pasta's inputs: no pasta
+    /// runs in it, so a change of the host's address or resolvers leaves its pool usable.
+    #[test]
+    fn a_tun_key_holds_the_id_maps_and_not_pastas_inputs() {
+        let host = |id_maps: &str, ipv6: Option<&str>, resolv_conf: &str| PoolHost {
+            ipv6: ipv6.map(str::to_string),
+            id_maps: id_maps.to_string(),
+            resolv_conf: resolv_conf.to_string(),
+        };
+        let network = default_clone().with_tun_stack();
+        let key = |host: &PoolHost| network.pool_key_of(host);
+        let base = host("uid=0 gid=0 invoker=1000:1000", None, "aa");
+        assert_eq!(
+            key(&base),
+            key(&host(
+                "uid=0 gid=0 invoker=1000:1000",
+                Some("2001:db8::1"),
+                "bb"
+            ))
+        );
+        assert_ne!(
+            key(&base),
+            key(&host("uid=0 gid=0 invoker=1001:1001", None, "aa"))
+        );
+        assert_ne!(key(&base), default_clone().pool_key_of(&base));
+    }
+
     /// A clone whose pasta would be started differently does not match: here one that
     /// bakes its own resolver.
     #[test]
@@ -4714,14 +4885,31 @@ mod tests {
         assert_eq!(GUEST_GATEWAY_V6.to_string(), GUEST_IPV6_GATEWAY);
     }
 
-    /// A pool keeps namespaces with pasta in them, so a TUN-stack clone never asks one.
+    /// A restored clone with no published port may ask a pool for its namespace under
+    /// either stack; one with a published port, a cold boot and an isolated namespace never
+    /// do.
     #[test]
-    fn a_tun_stack_clone_is_never_pooled() {
-        let net = PastaNetwork::new("vm-test123".to_string(), "tap-fc".to_string(), vec![])
-            .with_restore_mode()
-            .with_pooling(true);
-        assert!(net.poolable());
-        assert!(!net.with_tun_stack().poolable());
+    fn a_restored_clone_without_published_ports_may_pool_on_either_stack() {
+        let net = || {
+            PastaNetwork::new("vm-test123".to_string(), "tap-fc".to_string(), vec![])
+                .with_restore_mode()
+                .with_pooling(true)
+        };
+        assert!(net().poolable());
+        assert!(net().with_tun_stack().poolable());
+        let published = PastaNetwork::new(
+            "vm-test123".to_string(),
+            "tap-fc".to_string(),
+            vec![PortMapping::parse("8080:80").unwrap()],
+        )
+        .with_restore_mode()
+        .with_pooling(true)
+        .with_tun_stack();
+        assert!(!published.poolable());
+        let cold = PastaNetwork::new("vm-test123".to_string(), "tap-fc".to_string(), vec![])
+            .with_pooling(true)
+            .with_tun_stack();
+        assert!(!cold.poolable());
     }
 
     /// With the TUN stack fcvm forwards the published ports itself, so setup binds a

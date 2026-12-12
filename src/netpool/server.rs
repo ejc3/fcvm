@@ -13,6 +13,7 @@
 
 use super::proto::{self, Grant, Reply, Request, Stats};
 use super::slots::{Claimed, SlotId, State, Table};
+use crate::cli::RootlessStack;
 use crate::network::{netns_agent, NetworkManager, PastaNetwork};
 use anyhow::{bail, Context, Result};
 use std::cell::RefCell;
@@ -69,6 +70,9 @@ struct Offer {
 
 struct Pool {
     dir: PathBuf,
+    /// What carries the pool's namespaces out: pasta, which the pool runs, or the TUN
+    /// stack's forwarder, which each clone runs for itself.
+    stack: RootlessStack,
     /// The key of the network every namespace of this pool is built from.
     key: String,
     table: RefCell<Table>,
@@ -102,7 +106,8 @@ impl Pool {
     }
 }
 
-/// One built namespace: its holder, its pasta, and what a lease is given.
+/// One built namespace: its holder, its pasta process (none with the TUN stack, whose
+/// forwarder the clone runs), and what a lease is given.
 struct Namespace {
     holder: tokio::process::Child,
     holder_pid: u32,
@@ -119,28 +124,37 @@ struct Namespace {
 }
 
 /// The network every namespace of a pool is built from: a restored clone's, with no
-/// published port. Its [`PastaNetwork::pool_key`] is the pool's key.
-fn slot_network(vm_id: String, pid_dir: PathBuf) -> PastaNetwork {
-    PastaNetwork::new(vm_id, proto::TAP.to_string(), Vec::new())
+/// published port, on `stack`. Its [`PastaNetwork::pool_key`] is the pool's key.
+fn slot_network(vm_id: String, pid_dir: PathBuf, stack: RootlessStack) -> PastaNetwork {
+    let network = PastaNetwork::new(vm_id, proto::TAP.to_string(), Vec::new())
         .with_pid_dir(pid_dir)
-        .with_attached_tap()
-        .with_control_socket()
+        .with_attached_tap();
+    match stack {
+        RootlessStack::Pasta => network.with_control_socket(),
+        RootlessStack::Tun => network.with_tun_stack(),
+    }
 }
 
 impl Namespace {
     /// Build a namespace the way an unpooled clone's is built, through the same holder,
-    /// the same link builder and the same pasta start.
-    async fn build(pid_dir: PathBuf, vm_id: String) -> Result<Self> {
-        Self::build_with(pid_dir, vm_id, true).await
+    /// the same link builder and, for pasta, the same start of pasta. A TUN namespace's way
+    /// out is the forwarder of the clone it is lent to, so the pool starts nothing for it.
+    async fn build(pid_dir: PathBuf, vm_id: String, stack: RootlessStack) -> Result<Self> {
+        Self::build_with(pid_dir, vm_id, stack, true).await
     }
 
-    /// [`Self::build`], with pasta started or not. A unit test builds without it: pasta is
-    /// a setup asset, and the unit lanes run no setup.
-    async fn build_with(pid_dir: PathBuf, vm_id: String, pasta: bool) -> Result<Self> {
+    /// [`Self::build`], with pasta started or not. A unit test builds pasta's namespaces
+    /// without it: pasta is a setup asset, and the unit lanes run no setup.
+    async fn build_with(
+        pid_dir: PathBuf,
+        vm_id: String,
+        stack: RootlessStack,
+        start: bool,
+    ) -> Result<Self> {
         crate::paths::ensure_dir_async(&pid_dir)
             .await
             .with_context(|| format!("creating {}", pid_dir.display()))?;
-        let mut network = slot_network(vm_id, pid_dir.clone());
+        let mut network = slot_network(vm_id, pid_dir.clone(), stack);
         network.setup().await.context("configuring the network")?;
         let (mut holder, holder_pid) = crate::commands::common::spawn_namespace_holder()
             .await
@@ -150,11 +164,11 @@ impl Namespace {
                 .build_namespace(holder_pid)
                 .await
                 .context("building the links")?;
-            if pasta {
+            if start && stack == RootlessStack::Pasta {
                 network
                     .post_start(holder_pid)
                     .await
-                    .context("starting pasta")?;
+                    .context("starting the namespace's way out")?;
             }
             let agent = netns_agent::client(holder_pid)
                 .context("the holder's channel is not registered")?;
@@ -234,9 +248,10 @@ impl Namespace {
         proto::watch(offer.connection).context("watching the lease")
     }
 
-    /// After a lease: have pasta forget the guest, have the holder remove what a VM's use
-    /// leaves, and check the namespace against its fingerprint. An error means it must not
-    /// be lent again.
+    /// After a lease: have the holder remove what a VM's use leaves, have pasta forget the
+    /// guest (a TUN namespace has no pasta, and its forwarder ended with the lease), and
+    /// check the namespace against its fingerprint. An error means it must not be lent
+    /// again.
     ///
     /// The lease's end is what says the VMM is gone. The TAP is attached by its holder
     /// for the namespace's whole life, so its carrier cannot say whether a VMM still has the
@@ -244,20 +259,22 @@ impl Namespace {
     /// together with the lease, and is close-on-exec in every other process.
     async fn reset(&mut self) -> Result<()> {
         failpoint::hit_async("pool.pre_reset").await;
-        // The namespace first, pasta second. A frame of the last tenant can still be in
-        // the kernel on its way to pasta when the lease ends; one that reaches a pasta
-        // already reset opens a new flow, and the host's answer would be framed to the
-        // next guest. With pasta reset last, such a frame has the whole of the holder's
-        // reset to arrive in and be forgotten with the rest. That is a margin, not a
-        // proof: nothing here waits for the kernel's queues to be empty.
+        // The namespace first, its way out second. A frame of the last tenant can still be
+        // in the kernel on its way to pasta when the lease ends; one that reaches a pasta
+        // already reset opens a new flow, and the host's answer would be framed to the next
+        // guest. With pasta reset last, such a frame has the whole of the holder's reset to
+        // arrive in and be forgotten with the rest. That is a margin, not a proof: nothing
+        // here waits for the kernel's queues to be empty. A TUN namespace has no way out to
+        // reset: its forwarder was the last clone's and ended with the lease, and what the
+        // last guest left in the TUN's queue is emptied when the next lessee is adopted.
         self.agent
             .reset()
             .await
             .context("resetting the namespace")?;
         self.network
-            .reset_pasta()
+            .reset_way_out()
             .await
-            .context("resetting pasta")?;
+            .context("resetting the namespace's way out")?;
         let deadline = tokio::time::Instant::now() + VERIFY_BUDGET;
         let mut pause = Duration::from_millis(2);
         loop {
@@ -329,7 +346,7 @@ impl Pool {
         }
         self.key_miss_reported.set(Some(now));
         // A probe that failed says nothing about the host: the plain report is made.
-        let current = slot_network(String::new(), self.dir.clone()).pool_key_now();
+        let current = slot_network(String::new(), self.dir.clone(), self.stack).pool_key_now();
         if let Some(current) = current.filter(|current| *current != self.key) {
             warn!(
                 built_for = %self.key,
@@ -342,9 +359,10 @@ impl Pool {
         } else {
             warn!(
                 pool = %self.key,
+                stack = ?self.stack,
                 asked,
                 "a clone asked for a namespace built otherwise than this pool's (another \
-                 resolver, MTU or user); it builds its own"
+                 rootless stack, resolver, MTU or user); it builds its own"
             );
         }
     }
@@ -452,6 +470,7 @@ async fn slot_task(pool: Rc<Pool>, slot: SlotId) {
             Namespace::build(
                 pool.dir.join("slots").join(slot.to_string()),
                 format!("netpool-{}-{slot}", std::process::id()),
+                pool.stack,
             )
             .await
         };
@@ -697,7 +716,7 @@ fn check_socket_budget(dir: &Path, slots: usize) -> Result<()> {
     Ok(())
 }
 
-pub async fn serve(slots: usize) -> Result<()> {
+pub async fn serve(slots: usize, stack: RootlessStack) -> Result<()> {
     anyhow::ensure!(slots > 0, "a pool needs at least one namespace");
     let dir = proto::dir()?;
     check_socket_budget(&dir, slots)?;
@@ -722,12 +741,13 @@ pub async fn serve(slots: usize) -> Result<()> {
         Err(error) => return Err(error).context("removing a previous pool's slot directories"),
     }
     host_ipv6_probed().await?;
-    let key = slot_network(String::new(), dir.clone()).pool_key();
+    let key = slot_network(String::new(), dir.clone(), stack).pool_key();
     let socket_path = proto::socket_path(&dir);
     let listener = listen(&socket_path)?;
     let (stop, _) = tokio::sync::watch::channel(false);
     let pool = Rc::new(Pool {
         dir,
+        stack,
         key,
         table: RefCell::new(Table::new(slots)),
         offers: RefCell::new(HashMap::new()),
@@ -823,7 +843,7 @@ mod tests {
     fn serve_checks_the_socket_budget_before_it_starts() {
         let source = include_str!("server.rs");
         let serve = source
-            .split_once("pub async fn serve(slots: usize) -> Result<()> {")
+            .split_once("pub async fn serve(slots: usize, stack: RootlessStack) -> Result<()> {")
             .expect("serve")
             .1;
         let check = serve
@@ -847,13 +867,18 @@ mod tests {
     async fn a_claim_that_arrives_with_the_stop_is_refused_not_granted() {
         let scratch = tempfile::tempdir().unwrap();
         // Without pasta, a setup asset the unit lanes do not have: nothing here needs it.
-        let mut namespace =
-            Namespace::build_with(scratch.path().join("slot"), "stop-claim".into(), false)
-                .await
-                .expect("building a namespace as the pool does");
+        let mut namespace = Namespace::build_with(
+            scratch.path().join("slot"),
+            "stop-claim".into(),
+            RootlessStack::Pasta,
+            false,
+        )
+        .await
+        .expect("building a namespace as the pool does");
         let (stop, _) = tokio::sync::watch::channel(false);
         let pool = Pool {
             dir: scratch.path().to_path_buf(),
+            stack: RootlessStack::Pasta,
             key: String::new(),
             table: RefCell::new(Table::new(1)),
             offers: RefCell::new(HashMap::new()),
@@ -913,7 +938,9 @@ mod tests {
     #[test]
     fn the_pool_probes_the_host_before_it_makes_its_key() {
         let source = include_str!("server.rs");
-        let start = source.find("pub async fn serve(slots: usize)").unwrap();
+        let start = source
+            .find("pub async fn serve(slots: usize, stack: RootlessStack)")
+            .unwrap();
         let body = &source[start..];
         let probed = body.find("host_ipv6_probed().await?;").expect("no probe");
         let key = body.find(".pool_key()").expect("no key");
@@ -921,6 +948,99 @@ mod tests {
         let probe = &source[source.find("async fn host_ipv6_probed()").unwrap()..];
         assert!(probe[..probe.find("\nfn listen(").unwrap()]
             .contains("PastaNetwork::host_ipv6_known()"));
+    }
+
+    /// A clone asks for the key of the pool built on its own stack: a TUN-stack clone's key
+    /// is a TUN pool's, and never a pasta pool's.
+    #[test]
+    fn a_clone_asks_for_the_pool_of_its_own_stack() {
+        let dir = std::path::PathBuf::from("/nonexistent/pool");
+        let clone = |stack| {
+            let network = PastaNetwork::new("vm-test".into(), "tap-fc".into(), Vec::new())
+                .with_restore_mode()
+                .with_pooling(true);
+            match stack {
+                RootlessStack::Pasta => network,
+                RootlessStack::Tun => network.with_tun_stack(),
+            }
+        };
+        let pool = |stack| slot_network(String::new(), dir.clone(), stack).pool_key();
+        assert_eq!(
+            clone(RootlessStack::Tun).pool_key(),
+            pool(RootlessStack::Tun)
+        );
+        assert_eq!(
+            clone(RootlessStack::Pasta).pool_key(),
+            pool(RootlessStack::Pasta)
+        );
+        assert_ne!(pool(RootlessStack::Tun), pool(RootlessStack::Pasta));
+    }
+
+    /// The clone a TUN namespace is lent to gets the TUN through its own channel to the
+    /// holder, and finds in it nothing the namespace routed out before the lease: a
+    /// datagram left in the TUN's queue would otherwise go out from the next clone's
+    /// forwarder, as if its guest had sent it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_lessee_gets_the_tun_with_nothing_left_in_it() {
+        let scratch = tempfile::tempdir().unwrap();
+        let namespace = Namespace::build_with(
+            scratch.path().join("tun"),
+            "tun-lessee".into(),
+            RootlessStack::Tun,
+            true,
+        )
+        .await
+        .expect("building a TUN namespace as the pool does");
+        // A datagram the namespace routes out through the TUN, which nothing reads.
+        let away: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        let socket = namespace.agent.udp_socket(&away).await.unwrap();
+        socket.send_to(b"left", (away, 9)).await.unwrap();
+
+        let (lessee, adopted) = netns_agent::channel().unwrap();
+        namespace.agent.adopt(&adopted).await.unwrap();
+        drop(adopted);
+        let lessee = netns_agent::Client::new(lessee).unwrap();
+        let tun = lessee
+            .tun()
+            .await
+            .expect("the TUN, asked for on the lessee's channel");
+        let mut ready = libc::pollfd {
+            fd: tun.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one pollfd, and a timeout of zero: the call returns at once.
+        let waiting = unsafe { libc::poll(&mut ready, 1, 0) };
+        assert_eq!(
+            waiting, 0,
+            "the lessee's TUN holds a packet from before the lease"
+        );
+        namespace.destroy().await;
+    }
+
+    /// The pool runs no forwarder for a TUN namespace (the clone it is lent to runs its
+    /// own), and the reset after a lease leaves the namespace as it was built.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_pooled_tun_namespace_resets_to_its_build() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut namespace = Namespace::build_with(
+            scratch.path().join("tun"),
+            "tun-reset".into(),
+            RootlessStack::Tun,
+            true,
+        )
+        .await
+        .expect("building a TUN namespace as the pool does");
+        assert!(
+            !namespace.network.is_forwarding(),
+            "the pool started a forwarder"
+        );
+        namespace.reset().await.expect("resetting after a lease");
+        assert!(
+            !namespace.network.is_forwarding(),
+            "the reset started a forwarder"
+        );
+        namespace.destroy().await;
     }
 
     /// A pooled namespace is built by the code an unpooled clone's is, so the two read the
@@ -931,10 +1051,14 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_pooled_namespace_reads_as_a_clones_own_would() {
         let scratch = tempfile::tempdir().unwrap();
-        let pooled =
-            Namespace::build_with(scratch.path().join("pooled"), "pooled-build".into(), false)
-                .await
-                .expect("building a namespace as the pool does");
+        let pooled = Namespace::build_with(
+            scratch.path().join("pooled"),
+            "pooled-build".into(),
+            RootlessStack::Pasta,
+            false,
+        )
+        .await
+        .expect("building a namespace as the pool does");
 
         let own_dir = scratch.path().join("own");
         std::fs::create_dir_all(&own_dir).unwrap();
