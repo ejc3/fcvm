@@ -144,7 +144,7 @@ def measure(job, sha, kind):
     """One measured run. Returns its result.json, or None after three failed tries."""
     if FAKE:  # a dry run of the order and the bisect: ABQ_FAKE=<index of the first bad first-parent commit>
         allfp = [OLD] + git("rev-list", "--first-parent", "--reverse", f"{OLD}..{NEW}").split()
-        ms = 300.0 + (100.0 if allfp.index(sha) >= int(FAKE) else 0.0) + (5.0 if kind == "alone" else 0.0)
+        ms = 300.0 + (100.0 if sha in allfp and allfp.index(sha) >= int(FAKE) else 0.0) + (5.0 if kind == "alone" else 0.0)
         if os.environ.get("ABQ_FAKE_KERNEL") and uname().startswith("7.3.8"):
             ms += 100.0
         log(f"RATE {job} {sha[:9]} {kind}: median {ms} ms on {uname()} (fake)")
@@ -331,12 +331,36 @@ def narrow(i):
         lo = i
 
 
+FOCUS = "f69d10878"  # Merge pull request #2469 (restore-time gateway route): the clone logs' lead
+named = False
+focus = git("rev-parse", FOCUS)
+if focus in fp:
+    k = fp.index(focus)
+    pc = {"P": [], "C": []}
+    for rnd in (1, 2):
+        for arm, sha in (("P", fp[k - 1]), ("C", focus)):
+            r = measure(f"fo{rnd}-{arm}-one", sha, "one")
+            if r is not None:
+                pc[arm].append(r["median_ms"])
+    if pc["P"] and pc["C"]:
+        d = statistics.fmean(pc["C"]) - statistics.fmean(pc["P"])
+        for arm, i in (("P", k - 1), ("C", k)):
+            m = statistics.fmean(pc[arm])
+            state["classified"][fp[i]] = {"index": i, "medians": pc[arm], "bad": m > thr}
+        state.update({"focus": focus, "focus_P_ms": pc["P"], "focus_C_ms": pc["C"], "focus_gap_ms": round(d, 1)})
+        save()
+        log(f"BISECT focus {focus[:9]} against its parent {fp[k - 1][:9]}: one-fcvm P {pc['P']} C {pc['C']}, "
+            f"C minus P {d:.1f} ms of the A/B's {gap:.1f} ms")
+        if d >= 0.8 * gap:
+            lo, hi, named = k - 1, k, True
+            log(f"BISECT named: {focus[:9]} accounts for {d:.1f} of {gap:.1f} ms; the rest of the bisect is skipped")
+
 first = git("rev-parse", FIRST)
-if first in fp:
+if not named and first in fp:
     j = fp.index(first)
     narrow(j)
     narrow(j - 1)
-while hi - lo > 1:
+while not named and hi - lo > 1:
     mid = (lo + hi) // 2
     order = sorted(range(lo + 1, hi), key=lambda k: (abs(k - mid), k))
     tried = False
@@ -356,9 +380,36 @@ save()
 subj = git("log", "-1", "--format=%s", fp[hi])
 log(f"BISECT first bad first-parent commit {fp[hi][:9]} ({subj}); last good {fp[lo][:9]}")
 
-# 4. confirm
-if hi - lo == 1:
+# 4. confirm (the focus jobs already are P,C,P,C when the focus is named)
+if hi - lo == 1 and not named:
     for rnd in (1, 2):
         for arm, sha in (("P", fp[lo]), ("C", fp[hi])):
             measure(f"cf{rnd}-{arm}-one", sha, "one")
+
+# 5. the fix, arm F, against N: one-fcvm, N,F,N,F. The fix's commit is written to $W/fix-sha (a sha on a
+# pushed branch of origin) from the dev host; the queue waits for it up to FIX_WAIT_S, and `none` skips it.
+FIX_WAIT_S = 5 * 3600
+fixf = os.path.join(W, "fix-sha")
+waited = 0
+if not os.path.exists(fixf):
+    log(f"BISECT waiting up to {FIX_WAIT_S // 3600} h for the fix's commit in {fixf}")
+while not os.path.exists(fixf) and waited < FIX_WAIT_S:
+    time.sleep(60)
+    waited += 60
+fix = open(fixf).read().strip() if os.path.exists(fixf) else ""
+if fix and fix != "none":
+    if not FAKE:
+        subprocess.run(["git", "-C", M, "fetch", "-q", "origin", fix], check=True)
+    fix = git("rev-parse", fix)
+    nf = {"N": [], "F": []}
+    for rnd in (1, 2):
+        for arm, sha in (("N", NEW), ("F", fix)):
+            r = measure(f"fx{rnd}-{arm}-one", sha, "one")
+            if r is not None:
+                nf[arm].append(r["median_ms"])
+    state.update({"fix": fix, "fix_N_ms": nf["N"], "fix_F_ms": nf["F"]})
+    save()
+    log(f"BISECT fix {fix[:9]} against N {NEW[:9]}: one-fcvm N {nf['N']} F {nf['F']}")
+else:
+    log("BISECT no fix commit given; arm F not run")
 end("queue finished")
