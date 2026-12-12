@@ -5116,6 +5116,26 @@ async fn test_snapshot_clone_working_set_replay_uffd_minor() -> Result<()> {
     working_set_replay_impl("minor").await
 }
 
+/// `snapshot create` of a cold snapshot gives it a working set, recorded by its probe clone. A
+/// test of a clone's own recording starts from none, so it removes that set first and checks
+/// that it is gone. Returns the working set's path.
+fn drop_the_creates_working_set(mem_path: &std::path::Path) -> Result<std::path::PathBuf> {
+    let path = fcvm::uffd::WorkingSetStore::path_for(mem_path);
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("removing {}", path.display()));
+        }
+    }
+    anyhow::ensure!(
+        !path.exists(),
+        "the snapshot still carries a working set at {}",
+        path.display()
+    );
+    Ok(path)
+}
+
 /// A memory server stopped right after its only clone exits still publishes that clone's
 /// recording. The writer is held at `working_set.pre_persist` for 3 s, so the serve's SIGTERM
 /// arrives while the publication is pending; the serve must wait for it (bounded) instead of
@@ -5151,7 +5171,7 @@ async fn test_serve_stopped_after_its_clone_keeps_the_recording() -> Result<()> 
     let checked: Result<()> = async {
         let snapshots = fcvm::storage::SnapshotManager::new(fcvm::paths::snapshot_dir());
         let mem_path = snapshots.load_snapshot(&snapshot_name).await?.memory_path;
-        let working_set_path = fcvm::uffd::WorkingSetStore::path_for(&mem_path);
+        let working_set_path = drop_the_creates_working_set(&mem_path)?;
         let (mut serve, serve_pid, serve_log) = common::spawn_fcvm_with_env_and_log_path(
             &working_set_serve_args(&snapshot_name, "copy"),
             &[("FCVM_FAILPOINT", "working_set.pre_persist:sleep:3000")],
@@ -5245,12 +5265,7 @@ async fn working_set_replay_impl(uffd_mode: &str) -> Result<()> {
         let snapshots = fcvm::storage::SnapshotManager::new(fcvm::paths::snapshot_dir());
         let mem_path = snapshots.load_snapshot(&snapshot_name).await?.memory_path;
         let mem_len = tokio::fs::metadata(&mem_path).await?.len();
-        let working_set_path = fcvm::uffd::WorkingSetStore::path_for(&mem_path);
-        anyhow::ensure!(
-            !working_set_path.exists(),
-            "a freshly created snapshot must not already carry a working set: {}",
-            working_set_path.display()
-        );
+        let working_set_path = drop_the_creates_working_set(&mem_path)?;
 
         let serve_args = working_set_serve_args(&snapshot_name, uffd_mode);
         let serve_log_name = format!("uffd-serve-wsreplay-{uffd_mode}");
