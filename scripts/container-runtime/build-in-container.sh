@@ -71,9 +71,11 @@ epoch() { git -C "$1" log -1 --format=%ct; }
 
 ( cd "$work/crun"
   export SOURCE_DATE_EPOCH=$(epoch .)
+  echo "$CRUN_VERSION" > .tarball-version
   ./autogen.sh
   ./configure --prefix=/usr
-  make -j"$(nproc)" crun
+  # The whole default target: `make crun` skips the generated headers (git-version.h, ocispec/).
+  make -j"$(nproc)"
   install -m 0755 crun "$root/usr/bin/crun" )
 
 ( cd "$work/conmon"
@@ -96,6 +98,7 @@ done | sort -u | while read -r lib; do
 done | cut -d: -f1 | sort -u > "$root/usr/share/fcvm-container-runtime/needed-packages"
 cat "$root/usr/share/fcvm-container-runtime/needed-packages"
 "$root/usr/bin/podman" --version
-"$root/usr/bin/crun" --version
+v=$("$root/usr/bin/crun" --version)
+[ "${v%%$'\n'*}" = "crun version $CRUN_VERSION" ]
 "$root/usr/bin/conmon" --version
 "$root/usr/libexec/podman/netavark" --version
