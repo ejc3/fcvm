@@ -206,8 +206,9 @@ build)
   as_user "cd $SRC && make setup-default"
   # The module's snapshot is made from this image (`fcvm podman prepare` of localhost/chromium-bench-req).
   as_user "cd $SRC && make bench-chromium-request-build"
-  # fcvm finds fc-agent (the guest agent, musl) beside its own executable.
-  for b in fcvm fc-agent; do install -m 0755 "$(as_user "cd $SRC && readlink -f target/release/$b")" /usr/local/bin/$b; done
+  # fcvm and fc-agent, and the config this build wrote for them, which the installed fcvm reads
+  # before any user's (a builder from an earlier image keeps that build's ~/.config/fcvm).
+  bash "$HERE/../common/install-fcvm.sh" "$(as_user "cd $SRC && readlink -f target/release")" /usr/local/bin
   bg_wait fleet-ami-kitesurf "$L/kitesurf.log"
   # What the build made (renders-build.json), then the agent's environment from it and renders.conf.
   python3 "$HERE/host-check.py" record
