@@ -545,7 +545,14 @@ apt_retry() {{
 conmon_source_clean() {{
     rm -rf -- "$conmon_build_dir"/conmon-*/ "$conmon_build_dir"/conmon_*
 }}
+# Mark the start of each phase. fcvm times the phases from these lines and names the one
+# that was running when an attempt is stopped at its limit.
+phase() {{
+    echo "{PHASE_MARKER}$1"
+}}
+phase apt-update
 apt_retry apt-get update -qq
+phase package-download
 # Resolve against the cloud image's installed set ({IMAGE_DPKG_STATUS}), not the
 # container's: the packages are installed into the cloud image.
 apt_retry apt-get install --download-only --yes --no-install-recommends \
@@ -556,6 +563,7 @@ cp /var/cache/apt/archives/*.deb /packages/ 2>/dev/null || true
 # `exec -t` console race (issue #841, scripts/conmon-exec-console-race.patch),
 # and ship it in place of the archive's conmon. Built after the copy above, so
 # none of the build dependencies land in /packages.
+phase conmon-source
 stock=(/packages/conmon_*.deb)
 if [ "${{#stock[@]}}" -ne 1 ] || [ ! -f "${{stock[0]}}" ]; then
     echo "expected exactly one conmon .deb in /packages, found: ${{stock[*]}}"
@@ -572,11 +580,13 @@ conmon_build_dir=/tmp/conmon-build
 mkdir -p "$conmon_build_dir"
 cd "$conmon_build_dir"
 APT_RETRY_CLEAN=conmon_source_clean apt_retry apt-get source conmon="$(dpkg-deb -f "${{stock[0]}}" Version)"
-apt_retry apt-get build-dep --yes -qq conmon >/dev/null
+phase conmon-build-dep
+apt_retry apt-get build-dep --yes -q conmon
+phase conmon-rebuild
 cat > console-race.patch <<'FCVM_CONMON_PATCH'
 {conmon_patch}FCVM_CONMON_PATCH
-(cd conmon-*/ && patch -p1 --forward < ../console-race.patch && dpkg-buildpackage -b -uc -us >../build.log 2>&1) \
-    || {{ tail -50 build.log 2>/dev/null; echo "conmon rebuild failed"; exit 1; }}
+(cd conmon-*/ && patch -p1 --forward < ../console-race.patch && dpkg-buildpackage -b -uc -us 2>&1 | tee ../build.log) \
+    || {{ echo "conmon rebuild failed"; exit 1; }}
 built=("$conmon_build_dir"/conmon_*.deb)
 if [ "${{#built[@]}}" -ne 1 ] || [ "$(dpkg-deb -f "${{built[0]}}" Version)" != "$(dpkg-deb -f "${{stock[0]}}" Version)" ]; then
     echo "conmon rebuild produced ${{built[*]}}, not one package at the archive's version"
@@ -584,12 +594,18 @@ if [ "${{#built[@]}}" -ne 1 ] || [ "$(dpkg-deb -f "${{built[0]}}" Version)" != "
 fi
 rm "${{stock[0]}}"
 cp "${{built[0]}}" /packages/
+phase done
 "#,
         codename = codename,
         packages = packages_str,
         conmon_patch = CONMON_EXEC_CONSOLE_PATCH,
+        PHASE_MARKER = PHASE_MARKER,
     )
 }
+
+/// The line the download script prints at the start of each phase, followed by the phase's
+/// name ([`PhaseClock`]).
+const PHASE_MARKER: &str = "FCVM_PHASE ";
 
 /// fcvm's fix for conmon's `exec -t` console race (issue #841), applied when the
 /// download step rebuilds the archive's conmon. Embedded, so the download script
@@ -2663,7 +2679,9 @@ fn package_download_attempt_limit() -> std::time::Duration {
 }
 /// Ten times a measured healthy attempt: 26 s on a c8g.12xlarge (arm64) with a fresh store,
 /// pulling ubuntu:noble included (`make setup-default`, 2026-11-27). A CI attempt that stalled
-/// spent 8.7 min with its disks idle.
+/// spent 8.7 min with its disks idle. With the conmon rebuild, healthy CI attempts on an empty
+/// store took 31 to 42 s on arm64 and 33 to 51 s on x86_64 (13 Host, Host-Root and Container
+/// jobs of 3bd362eb7 and 11bcd530e, 2026-12-12), so the limit is 5.1 times the slowest.
 const PACKAGE_ATTEMPT_DEFAULT_SECS: u64 = 260;
 
 /// How one streamed run ended.
@@ -2674,6 +2692,75 @@ pub(crate) struct StreamedRun {
     /// The last lines of its stdout and stderr, oldest first.
     pub tail: Vec<String>,
     pub elapsed: std::time::Duration,
+    /// How long each phase the command marked took, and which one was running when it
+    /// ended ([`PhaseClock::report`]), when the command marks its phases.
+    pub phases: Option<String>,
+}
+
+/// Times the phases a command marks with [`PHASE_MARKER`] lines, as the lines arrive.
+#[derive(Debug, Default)]
+pub(crate) struct PhaseClock {
+    finished: Vec<(String, std::time::Duration)>,
+    running: Option<(String, std::time::Instant)>,
+}
+
+impl PhaseClock {
+    /// Note `line`, which arrived at `now`. A marker ends the running phase and starts the
+    /// one it names; the phase `done` ends the last one.
+    pub(crate) fn line(&mut self, line: &str, now: std::time::Instant) {
+        let Some(name) = line.strip_prefix(PHASE_MARKER) else {
+            return;
+        };
+        if let Some((previous, started)) = self.running.take() {
+            self.finished.push((previous, now - started));
+        }
+        let name = name.trim();
+        if name != "done" {
+            self.running = Some((name.to_string(), now));
+        }
+    }
+
+    /// Each finished phase with its duration, then the phase still running at `now` and for
+    /// how long, e.g. `apt-update 2.1s, package-download 44.0s; conmon-build-dep was running
+    /// for 210.4s`. `None` when no phase was marked.
+    pub(crate) fn report(&self, now: std::time::Instant) -> Option<String> {
+        if self.finished.is_empty() && self.running.is_none() {
+            return None;
+        }
+        let mut out = self
+            .finished
+            .iter()
+            .map(|(name, took)| format!("{name} {:.1}s", took.as_secs_f64()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if let Some((name, started)) = &self.running {
+            if !out.is_empty() {
+                out.push_str("; ");
+            }
+            out.push_str(&format!(
+                "{name} was running for {:.1}s",
+                (now - *started).as_secs_f64()
+            ));
+        }
+        Some(out)
+    }
+}
+
+/// [`run_streamed`] for a command that marks its phases: the run carries the report of
+/// [`PhaseClock`] as of when the command ended or was stopped.
+pub(crate) async fn run_streamed_phases(
+    command: Command,
+    limit: std::time::Duration,
+    mut sink: impl FnMut(&str),
+) -> Result<StreamedRun> {
+    let mut clock = PhaseClock::default();
+    let mut run = run_streamed(command, limit, |line| {
+        clock.line(line, std::time::Instant::now());
+        sink(line);
+    })
+    .await?;
+    run.phases = clock.report(std::time::Instant::now());
+    Ok(run)
 }
 
 /// Lines of output a [`StreamedRun`] keeps for an error message.
@@ -2755,6 +2842,7 @@ pub(crate) async fn run_streamed(
         status,
         tail: tail.into_iter().collect(),
         elapsed: started.elapsed(),
+        phases: None,
     })
 }
 
@@ -2779,10 +2867,15 @@ where
             return Ok((attempt, run, held));
         }
         let last_lines = run.tail.join("\n");
+        let phases = run
+            .phases
+            .as_deref()
+            .map(|p| format!(" Phases: {p}."))
+            .unwrap_or_default();
         if attempt == attempts {
             bail!(
                 "{what} ran past its {}s limit ({limit_var}) in all {attempts} attempts and was \
-                 stopped each time; the last attempt's output ended with:\n{last_lines}",
+                 stopped each time.{phases} The last attempt's output ended with:\n{last_lines}",
                 limit.as_secs()
             );
         }
@@ -2790,7 +2883,7 @@ where
             attempt,
             attempts,
             "{what} attempt {attempt}/{attempts} ran past its {}s limit ({limit_var}) and was \
-             stopped; trying again. Its output ended with:\n{last_lines}",
+             stopped; trying again.{phases} Its output ended with:\n{last_lines}",
             limit.as_secs()
         );
     }
@@ -2907,9 +3000,10 @@ async fn download_packages(plan: &Plan, image_dpkg_status: &[u8]) -> Result<Path
                 command.args(&podman_args);
                 // Printed, not logged: setup's log filter hides info, and a stalled download
                 // has to show where it stopped.
-                let run = run_streamed(command, limit, |line| println!("    [packages] {line}"))
-                    .await
-                    .context("downloading packages with podman")?;
+                let run =
+                    run_streamed_phases(command, limit, |line| println!("    [packages] {line}"))
+                        .await
+                        .context("downloading packages with podman")?;
                 if run.status.is_none() {
                     // The killed client leaves its container running.
                     // Through the temp, like every helper spawned while it exists: the
@@ -2927,15 +3021,19 @@ async fn download_packages(plan: &Plan, image_dpkg_status: &[u8]) -> Result<Path
     )
     .await?;
     let last_lines = run.tail.join("\n");
+    let phases = run.phases.as_deref().unwrap_or("none marked");
     let status = run
         .status
         .expect("run_attempts returns a run that ended on its own");
     if !status.success() {
         bail!(
-            "Package download failed (podman exited with {:?}); its output ended with:\n{last_lines}",
+            "Package download failed (podman exited with {:?}). Phases: {phases}. Its output \
+             ended with:\n{last_lines}",
             status.code()
         );
     }
+    info!(attempt, phases, "package download finished");
+    println!("  ✓ Package download phases: {phases}");
     let count = count_debs(download.path()).await;
     if count == 0 {
         bail!("No packages downloaded; the output ended with:\n{last_lines}");
@@ -3745,6 +3843,7 @@ mod tests {
                 status: status.map(|c| std::process::ExitStatus::from_raw(c << 8)),
                 tail: vec![line.to_string()],
                 elapsed: std::time::Duration::ZERO,
+                phases: None,
             }
         }
         let limit = std::time::Duration::from_secs(7);
@@ -3781,6 +3880,96 @@ mod tests {
             "still stuck",
         ] {
             assert!(err.contains(part), "{part:?} missing from: {err}");
+        }
+    }
+
+    /// An attempt stopped at its limit names the phase that was running and how long the
+    /// earlier phases took, even when the phase wrote more than the error's tail of output
+    /// after its marker (a CI download was stopped three times after the conmon source fetch
+    /// with no word of which step had stalled).
+    #[tokio::test]
+    async fn a_stalled_phase_is_named_in_the_error() {
+        let script = format!(
+            "echo {m}apt-update; echo {m}conmon-build-dep; \
+             i=0; while [ $i -lt {n} ]; do echo progress $i; i=$((i+1)); done; exec sleep 600",
+            m = PHASE_MARKER,
+            n = STREAMED_TAIL_LINES + 10,
+        );
+        let limit = std::time::Duration::from_secs(1);
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(STREAM_TEST_GUARD_SECS),
+            run_attempts("the package download", 1, limit, "EXAMPLE_SECS", |_| {
+                let mut command = Command::new("sh");
+                command.args(["-c", &script]);
+                async move { Ok((run_streamed_phases(command, limit, |_| {}).await?, ())) }
+            }),
+        )
+        .await
+        .expect("hang guard: a run past its 1 s limit was not stopped in 90 s")
+        .expect_err("a run past its limit succeeded");
+        let err = format!("{err:#}");
+        assert!(
+            !err.contains("FCVM_PHASE"),
+            "the markers left the tail: {err}"
+        );
+        for part in ["apt-update 0.", "conmon-build-dep was running for "] {
+            assert!(err.contains(part), "{part:?} missing from: {err}");
+        }
+    }
+
+    /// The clock times each marked phase from its marker to the next, `done` ends the last,
+    /// and a phase with no later marker is reported as running.
+    #[test]
+    fn the_phase_clock_times_each_marked_phase() {
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + std::time::Duration::from_secs(s);
+        let mut clock = PhaseClock::default();
+        assert_eq!(clock.report(at(0)), None);
+        clock.line("Get:1 http://archive.ubuntu.com noble InRelease", at(0));
+        assert_eq!(clock.report(at(0)), None);
+        clock.line(&format!("{PHASE_MARKER}apt-update"), at(0));
+        clock.line(&format!("{PHASE_MARKER}package-download"), at(2));
+        clock.line(&format!("{PHASE_MARKER}conmon-build-dep"), at(46));
+        assert_eq!(
+            clock.report(at(256)).as_deref(),
+            Some(
+                "apt-update 2.0s, package-download 44.0s; conmon-build-dep was running for 210.0s"
+            )
+        );
+        clock.line(&format!("{PHASE_MARKER}done"), at(60));
+        assert_eq!(
+            clock.report(at(256)).as_deref(),
+            Some("apt-update 2.0s, package-download 44.0s, conmon-build-dep 14.0s")
+        );
+    }
+
+    /// The download script marks every phase in order and lets the output of the conmon
+    /// build dependencies and rebuild through, so a stalled one shows its last lines.
+    #[test]
+    fn the_download_script_marks_its_phases_and_keeps_the_conmon_output() {
+        let script = embedded_download_script();
+        let mut at = 0;
+        for name in [
+            "apt-update",
+            "package-download",
+            "conmon-source",
+            "conmon-build-dep",
+            "conmon-rebuild",
+            "done",
+        ] {
+            let call = format!("\nphase {name}\n");
+            let found = script[at..]
+                .find(&call)
+                .unwrap_or_else(|| panic!("no {call:?} after byte {at} of:\n{script}"));
+            at += found + call.len();
+        }
+        for line in script.lines() {
+            if line.contains("build-dep") || line.contains("dpkg-buildpackage") {
+                assert!(
+                    !line.contains("/dev/null") && !line.contains("-qq"),
+                    "this line hides its output: {line}"
+                );
+            }
         }
     }
 
