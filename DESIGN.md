@@ -2856,8 +2856,9 @@ It is a separate profile, not the default, because module support and the
 Kconfig patch would change the default kernel's release identity and every
 default snapshot cache key for VMs that never see a GPU, and because GPU VMs
 need the device-passthrough Firecracker build and `--enable-pci`, which the
-profile carries (`firecracker_branch = "agent/vfio-passthrough-hotplug"`). No
-release is published for it yet; `make setup-gpu` builds it locally.
+profile carries (`firecracker_branch = "fcvm/gpu-phone-9b58cc99"`, the
+`[firecracker]` chain with the gpu commits on top). No release is published for
+it yet; `make setup-gpu` builds it locally.
 
 ### The NVIDIA driver image
 

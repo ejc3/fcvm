@@ -164,13 +164,13 @@ archives = [
 #   entry (#2132) unless it carries the patch that keeps it (kernel/README.md):
 #   every x86_64 kernel below that builds KVM does, the host kernel and the guest
 #   kernels that run KVM themselves, and no distribution kernel does. The gpu
-#   and phone profiles pin the same fix on their own branches, and
+#   and phone profiles build this chain with their own commits on top, and
 #   every_x86_64_firecracker_pin_kicks_runnable_vcpus_on_restore fails when one
 #   of these pins moves to a commit that is not listed as carrying it.
 # - on x86_64 a snapshot holds each vCPU's nested virtualization state
 #   (KVM_GET_NESTED_STATE). Without it a restored guest that runs KVM itself
 #   comes back outside VMX operation and its own VMs never start (#664). Only
-#   the nested profile's guests use it;
+#   the nested and phone profiles' guests use it;
 # - on arm64 the VMM owns the VM's counter offset: the guest's counter starts at
 #   zero at boot, goes on at a snapshot load from where it stopped when its
 #   source was paused, however long the save took and however long the VM stays
@@ -543,15 +543,26 @@ build_inputs = [
 kernel_config = "kernel/gpu.conf"
 patches_dir = "kernel/patches-gpu-7.3"
 base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecracker/03b096f3bde2c7f4a54bbdcc0ccdb9c6b2986781/resources/guest_configs/microvm-kernel-ci-aarch64-6.1.config"
-# Device passthrough (PUT /device-passthrough and LoadSnapshot
-# device_passthrough) on the PCI transport. A detach keeps the VFIO device open,
-# so guest memory stays mapped for DMA until the device is attached again: on a
-# g5g.metal (SMMUv3 without range invalidation) unmapping it took 9.8 s of a
-# 6 GiB guest's detach (DESIGN.md "arm64: g5g.metal", #1317). amd64 stays on the
-# previous commit until the change is measured on a g4dn.metal.
+# The [firecracker] chain with four commits of the gpu and phone profiles on top, one
+# branch for both architectures:
+# - LoadSnapshot takes device_passthrough and attaches each device to the paused VM's
+#   primary PCI bus before any vCPU runs, so a snapshot taken without the GPU restores
+#   with it;
+# - in a VM without PCIe root ports (fcvm configures none), PUT /device-passthrough/{id}
+#   after boot attaches to the primary bus and DELETE detaches at once, the guest having
+#   removed the device itself. A detach keeps the VFIO device open, so guest memory stays
+#   mapped for DMA until the device is attached again: on a g5g.metal (SMMUv3 without range
+#   invalidation) unmapping it took 9.8 s of a 6 GiB guest's detach (DESIGN.md "arm64:
+#   g5g.metal", #1317). Upstream's own runtime attach needs a free root port;
+# - guest memory is faulted in (MADV_POPULATE_WRITE, on up to 8 threads) before the DMA
+#   map pins it, so an attach to a VM restored over UFFD waits for the handler instead of
+#   failing with EFAULT;
+# - the Prefilled memory backend: the load maps a file that already holds guest memory
+#   (prefilled hugepages, crate::storage::hugepage_spares) MAP_SHARED.
+# The rest of VFIO passthrough is upstream's own on this base.
 firecracker_repo = "ejc3/firecracker"
-firecracker_branch = "agent/vfio-keep-dma-on-detach-gic-clear-restore"
-firecracker_commit = "dcc039b57484f3d80ff980e61654b6f856db54e5"
+firecracker_branch = "fcvm/gpu-phone-9b58cc99"
+firecracker_commit = "1e71936faf981e61f78c0718ff7565143475b775"
 firecracker_args = "--enable-pci"
 # On the PCI transport the guest's virtio-net NIC is a PCI device, which udev renames
 # to enp0s<slot>; fc-agent and fcvm configure "eth0" (IPv6, routes, the snapshot gate),
@@ -597,11 +608,10 @@ build_inputs = [
 kernel_config = "kernel/gpu-x86.conf"
 patches_dir = "kernel/patches-gpu-7.3"
 base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecracker/03b096f3bde2c7f4a54bbdcc0ccdb9c6b2986781/resources/guest_configs/microvm-kernel-ci-x86_64-6.1.config"
-# The fork's VFIO branch (agent/vfio-uffd-populate) plus the paravirtual kick a snapshot
-# load gives every runnable vCPU (#2131, see [firecracker]).
+# The gpu.arm64 build (see there).
 firecracker_repo = "ejc3/firecracker"
-firecracker_branch = "agent/vfio-pv-kick-restore"
-firecracker_commit = "525f7f5543efd2bb25cc61f430f025af61da0a4d"
+firecracker_branch = "fcvm/gpu-phone-9b58cc99"
+firecracker_commit = "1e71936faf981e61f78c0718ff7565143475b775"
 firecracker_args = "--enable-pci"
 # On the PCI transport the guest's virtio-net NIC is a PCI device, which udev renames
 # to enp0s<slot>; fc-agent and fcvm configure "eth0" (IPv6, routes, the snapshot gate),
@@ -648,12 +658,12 @@ kernel_config = "kernel/phone-x86.conf"
 # completion (kernel/README.md, #2132).
 patches_dir = "kernel/patches-phone-7.3"
 base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecracker/03b096f3bde2c7f4a54bbdcc0ccdb9c6b2986781/resources/guest_configs/microvm-kernel-ci-x86_64-6.1.config"
-# The fork's VFIO branch with the nested state in snapshots (ejc3/firecracker#23) and the
-# Prefilled memory backend (ejc3/firecracker#24) merged, plus the paravirtual kick a
-# snapshot load gives every runnable vCPU (#2131, see [firecracker]).
+# The gpu.arm64 build (see there). Its base, the [firecracker] chain, saves the guest's
+# nested virtualization state in a snapshot and gives every runnable vCPU a paravirtual kick
+# at a snapshot load (#2131).
 firecracker_repo = "ejc3/firecracker"
-firecracker_branch = "agent/vfio-pv-kick-restore"
-firecracker_commit = "525f7f5543efd2bb25cc61f430f025af61da0a4d"
+firecracker_branch = "fcvm/gpu-phone-9b58cc99"
+firecracker_commit = "1e71936faf981e61f78c0718ff7565143475b775"
 firecracker_args = "--enable-pci"
 boot_args = "net.ifnames=0"
 
