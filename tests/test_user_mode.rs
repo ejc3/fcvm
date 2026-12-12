@@ -289,7 +289,8 @@ async fn test_user_mode_fuse_mount_readable() -> Result<()> {
 /// for root and for the `--user` account, and podman mounts its store with the kernel's
 /// overlay or btrfs: the rootfs has no fuse-overlayfs, so a store that needed one would
 /// fail here rather than at a user's first run. The container runs from the image store the
-/// host's podman built, read by the guest's podman 6.
+/// host's podman built, read by the guest's podman 6. Podman reads the archive's seccomp
+/// profile, which leaves AF_VSOCK sockets open to a container.
 #[tokio::test]
 async fn the_guest_runs_the_upstream_container_runtime_for_root_and_the_user() -> Result<()> {
     let (vm_name, _, _, _) = common::unique_names("ctr-runtime");
@@ -341,6 +342,11 @@ async fn the_guest_runs_the_upstream_container_runtime_for_root_and_the_user() -
                 text("/host/conmon/version")
             );
             assert_eq!(text("/host/networkBackend"), "netavark", "network as {who}");
+            assert_eq!(
+                text("/host/security/seccompProfilePath"),
+                "/usr/share/containers/seccomp.json",
+                "seccomp profile as {who}"
+            );
             let driver = text("/store/graphDriverName");
             assert!(
                 driver == "overlay" || driver == "btrfs",
@@ -355,6 +361,32 @@ async fn the_guest_runs_the_upstream_container_runtime_for_root_and_the_user() -
                 "the store as {who} takes a mount program: {options}"
             );
         }
+        // The installed profile lets a container open AF_VSOCK sockets (--vsock-dir), which
+        // podman 6's built-in default answers with EPERM.
+        let profile: serde_json::Value = serde_json::from_str(
+            &common::exec_in_vm(fcvm_pid, &["cat", "/usr/share/containers/seccomp.json"]).await?,
+        )
+        .context("reading the guest's seccomp profile")?;
+        let af_vsock = u64::from(libc::AF_VSOCK as u32);
+        let naming_vsock: Vec<&serde_json::Value> = profile["syscalls"]
+            .as_array()
+            .context("the profile has no syscalls")?
+            .iter()
+            .filter(|rule| {
+                rule["names"]
+                    .as_array()
+                    .is_some_and(|n| n.iter().any(|n| n == "socket"))
+            })
+            .filter(|rule| {
+                rule["args"].as_array().into_iter().flatten().any(|arg| {
+                    arg["index"] == 0 && (arg["value"] == af_vsock || arg["valueTwo"] == af_vsock)
+                })
+            })
+            .collect();
+        assert!(
+            naming_vsock.is_empty(),
+            "the guest's seccomp profile singles out AF_VSOCK: {naming_vsock:?}"
+        );
         let id = common::exec_in_container(fcvm_pid, &["id", "-u"]).await?;
         assert_eq!(id.trim(), uid.to_string(), "the container's user");
         anyhow::Ok(())

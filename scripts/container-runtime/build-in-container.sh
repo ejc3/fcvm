@@ -7,6 +7,8 @@
 #   usr/bin/podman, usr/bin/crun, usr/bin/conmon
 #   usr/libexec/podman/netavark          (podman 6 looks for it on every start)
 #   etc/containers/policy.json           (`podman load` refuses to run without one)
+#   usr/share/containers/seccomp.json    podman's default profile from its pinned source,
+#       without the AF_VSOCK rules (seccomp-allow-vsock.sh)
 #   usr/share/fcvm-container-runtime/needed-packages   the noble packages whose shared
 #       libraries the binaries load, one per line, for the rootfs to install
 set -euxo pipefail
@@ -25,7 +27,7 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
 apt-get install -y -q --no-install-recommends \
     build-essential ca-certificates curl git pkg-config xz-utils \
-    autoconf automake libtool python3 \
+    autoconf automake libtool python3 jq \
     libseccomp-dev libcap-dev libsystemd-dev libjson-c-dev libglib2.0-dev \
     libgpgme-dev libassuan-dev libbtrfs-dev libsqlite3-dev libapparmor-dev libsubid-dev \
     protobuf-compiler
@@ -60,7 +62,7 @@ fetch "$NETAVARK_REPO" "$NETAVARK_COMMIT" "$work/netavark"
 
 root=/out/root
 install -d "$root/usr/bin" "$root/usr/libexec/podman" "$root/etc/containers" \
-    "$root/usr/share/fcvm-container-runtime"
+    "$root/usr/share/containers" "$root/usr/share/fcvm-container-runtime"
 
 # Each build dates itself from its commit, not from the clock.
 epoch() { git -C "$1" log -1 --format=%ct; }
@@ -89,6 +91,9 @@ epoch() { git -C "$1" log -1 --format=%ct; }
   install -m 0755 target/release/netavark "$root/usr/libexec/podman/netavark" )
 
 install -m 0644 /in/policy.json "$root/etc/containers/policy.json"
+bash /in/seccomp-allow-vsock.sh "$work/podman/vendor/go.podman.io/common/pkg/seccomp/seccomp.json" \
+    "$root/usr/share/containers/seccomp.json"
+chmod 0644 "$root/usr/share/containers/seccomp.json"
 
 # The packages that own every shared library the binaries load.
 for bin in "$root/usr/bin/"* "$root/usr/libexec/podman/"*; do

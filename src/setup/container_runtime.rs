@@ -30,6 +30,10 @@ const INPUTS: &[(&str, &[u8])] = &[
         "policy.json",
         include_bytes!("../../scripts/container-runtime/policy.json"),
     ),
+    (
+        "seccomp-allow-vsock.sh",
+        include_bytes!("../../scripts/container-runtime/seccomp-allow-vsock.sh"),
+    ),
 ];
 
 /// The build driver, run from a copy of the tree layout it expects.
@@ -148,6 +152,70 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// Runs seccomp-allow-vsock.sh on `input`, returning the profile it wrote, or None when it
+    /// failed (and then it must have written nothing).
+    fn allow_vsock(input: &Path) -> Option<serde_json::Value> {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("seccomp.json");
+        let status = std::process::Command::new("bash")
+            .arg(repo().join("scripts/container-runtime/seccomp-allow-vsock.sh"))
+            .arg(input)
+            .arg(&out)
+            .status()
+            .unwrap();
+        if !status.success() {
+            let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+            assert!(left.is_empty(), "a failed transform left files: {left:?}");
+            return None;
+        }
+        Some(serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap())
+    }
+
+    /// Given podman v6.2.1's vendored default profile, the transform removes the socket rule
+    /// that answers AF_VSOCK with EPERM and the AF_VSOCK exclusion on the CAP_AUDIT_WRITE
+    /// socket rule, and changes nothing else. Given its own output, which has neither rule, it
+    /// fails, so the build stops when a podman bump moves either rule.
+    #[test]
+    fn the_seccomp_transform_removes_exactly_the_two_af_vsock_rules() {
+        let fixture = repo().join("tests/fixtures/podman-seccomp/v6.2.1-seccomp.json");
+        let upstream: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&fixture).unwrap()).unwrap();
+        let out = allow_vsock(&fixture).expect("the transform failed on upstream's profile");
+
+        let mut expected = upstream.clone();
+        let rules = expected["syscalls"].as_array_mut().unwrap();
+        let socket = |rule: &serde_json::Value| {
+            rule["names"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n == "socket")
+        };
+        let eperm = rules
+            .iter()
+            .position(|r| socket(r) && r["action"] == "SCMP_ACT_ERRNO" && r["errnoRet"] == 1)
+            .unwrap();
+        rules.remove(eperm);
+        let allow = rules
+            .iter()
+            .position(|r| socket(r) && r["includes"]["caps"][0] == "CAP_AUDIT_WRITE")
+            .unwrap();
+        rules[allow]["args"] = serde_json::json!([]);
+        assert_eq!(out, expected);
+        assert_eq!(
+            out["syscalls"].as_array().unwrap().len() + 1,
+            upstream["syscalls"].as_array().unwrap().len()
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let transformed = dir.path().join("transformed.json");
+        std::fs::write(&transformed, serde_json::to_vec(&out).unwrap()).unwrap();
+        assert!(
+            allow_vsock(&transformed).is_none(),
+            "the transform accepted a profile without the AF_VSOCK rules"
+        );
     }
 
     /// fcvm and the build script name the archive the same way, so setup finds the archive
