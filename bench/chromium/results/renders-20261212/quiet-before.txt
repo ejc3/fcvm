@@ -1,0 +1,18 @@
+search-a (discarded try 1): idle 99.94% of 96 CPUs over the 60 s ending 2026-12-12T11:38:13Z; load average 6.99 9.00 5.88; fcvm or firecracker processes 0; free 2 MiB pages 34000
+search-a: idle 99.99% of 96 CPUs over the 60 s ending 2026-12-12T12:14:39Z; load average 24.43 53.06 60.95; fcvm or firecracker processes 0; free 2 MiB pages 34000
+held-a: idle 99.99% of 96 CPUs over the 60 s ending 2026-12-12T12:45:49Z; load average 32.74 78.10 82.88; fcvm or firecracker processes 0; free 2 MiB pages 34000
+search-b: idle 99.99% of 96 CPUs over the 60 s ending 2026-12-12T12:52:57Z; load average 36.47 76.10 82.78; fcvm or firecracker processes 0; free 2 MiB pages 34000
+search-c: idle 99.99% of 96 CPUs over the 60 s ending 2026-12-12T13:14:07Z; load average 34.11 77.64 81.87; fcvm or firecracker processes 0; free 2 MiB pages 34000
+alone-fcvm: idle 99.99% of 96 CPUs over the 60 s ending 2026-12-12T13:35:17Z; load average 32.84 75.74 80.56; fcvm or firecracker processes 0; free 2 MiB pages 34000
+alone-kitesurf: idle 99.99% of 96 CPUs over the 60 s ending 2026-12-12T13:41:19Z; load average 15.59 44.42 65.42; fcvm or firecracker processes 0; free 2 MiB pages 34000
+one-fcvm: idle 99.99% of 96 CPUs over the 60 s ending 2026-12-12T13:47:26Z; load average 18.21 39.80 57.70; fcvm or firecracker processes 0; free 2 MiB pages 34000
+one-kitesurf: idle 99.99% of 96 CPUs over the 60 s ending 2026-12-12T13:51:28Z; load average 1.02 18.56 44.88; fcvm or firecracker processes 0; free 2 MiB pages 34000
+held-b: idle 100.00% of 96 CPUs over the 60 s ending 2026-12-12T13:55:31Z; load average 0.42 8.62 34.67; fcvm or firecracker processes 0; free 2 MiB pages 34000
+bm-default-1: idle 99.99% of 96 CPUs over the 60 s ending 2026-12-12T14:02:39Z; load average 32.65 57.34 51.51; fcvm or firecracker processes 0; free 2 MiB pages 34000
+bm-default-38: idle 99.99% of 96 CPUs over the 60 s ending 2026-12-12T14:06:12Z; load average 1.38 28.78 41.25; fcvm or firecracker processes 0; free 2 MiB pages 34000
+bm-opt-1: idle 100.00% of 96 CPUs over the 60 s ending 2026-12-12T14:09:49Z; load average 15.80 31.69 40.58; fcvm or firecracker processes 0; free 2 MiB pages 34000
+bm-opt-38: idle 99.99% of 96 CPUs over the 60 s ending 2026-12-12T14:13:22Z; load average 1.38 16.22 32.58; fcvm or firecracker processes 0; free 2 MiB pages 34000
+bm-opt2-1: idle 99.99% of 96 CPUs over the 60 s ending 2026-12-12T14:16:59Z; load average 16.47 26.23 34.00; fcvm or firecracker processes 0; free 2 MiB pages 34000
+bm-opt2-38: idle 99.99% of 96 CPUs over the 60 s ending 2026-12-12T14:20:32Z; load average 0.85 13.32 27.25; fcvm or firecracker processes 0; free 2 MiB pages 34000
+bm-default2-1: idle 99.99% of 96 CPUs over the 60 s ending 2026-12-12T14:24:09Z; load average 17.05 24.39 29.56; fcvm or firecracker processes 0; free 2 MiB pages 34000
+bm-default2-38: idle 100.00% of 96 CPUs over the 60 s ending 2026-12-12T14:27:41Z; load average 0.88 12.29 23.62; fcvm or firecracker processes 0; free 2 MiB pages 34000

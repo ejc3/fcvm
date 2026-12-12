@@ -1,0 +1,661 @@
+{
+  "at": 1797082452817,
+  "harness": {
+    "cpu_pressure": 0.0263695,
+    "replay_ms": {
+      "fcvm": 0.6145919999999999,
+      "kitesurf": 0.6080490000000001
+    }
+  },
+  "module": {
+    "engine_restarts": 0,
+    "fixed_levels": null,
+    "kernel": "7.3.8-fcvm-9314919b1a46",
+    "levels": {
+      "fcvm": 16,
+      "kitesurf": 38
+    },
+    "pool_waits": 0,
+    "recycle_ms_median": 1640.26334,
+    "recycles": 48,
+    "respawns": {
+      "fcvm": 0,
+      "kitesurf": 0
+    }
+  },
+  "sides": {
+    "fcvm": {
+      "cpu_ms_per_render": 1451.3980074183976,
+      "cpus_busy": 32.60807523333333,
+      "done": 26401,
+      "failed": 0,
+      "render_ms": 708.7422785713703,
+      "renders_per_s": 22.466666666666665,
+      "search": {
+        "backed_off": {
+          "at": 1797082300815,
+          "cause": "cpu_pressure",
+          "from": 17,
+          "pressure": 0.15129979169366012,
+          "ratio": 1.174366724656956
+        },
+        "curve": [
+          {
+            "in_flight": 1,
+            "render_ms": 604.8225231070319,
+            "renders_per_s": 2.1785714285714284
+          },
+          {
+            "in_flight": 2,
+            "render_ms": 564.4272753570476,
+            "renders_per_s": 3.5384615384615383
+          },
+          {
+            "in_flight": 3,
+            "render_ms": 570.6565826786963,
+            "renders_per_s": 5.1
+          },
+          {
+            "in_flight": 4,
+            "render_ms": 581.7022299643213,
+            "renders_per_s": 6.714285714285714
+          },
+          {
+            "in_flight": 5,
+            "render_ms": 582.0265838213215,
+            "renders_per_s": 8.571428571428571
+          },
+          {
+            "in_flight": 6,
+            "render_ms": 590.060579785716,
+            "renders_per_s": 10.166666666666666
+          },
+          {
+            "in_flight": 7,
+            "render_ms": 591.9407647858017,
+            "renders_per_s": 11.498083652724546
+          },
+          {
+            "in_flight": 8,
+            "render_ms": 596.583380714167,
+            "renders_per_s": 13.668944824137355
+          },
+          {
+            "in_flight": 9,
+            "render_ms": 598.9308397857452,
+            "renders_per_s": 15.0
+          },
+          {
+            "in_flight": 10,
+            "render_ms": 591.9987684998692,
+            "renders_per_s": 16.196760647870427
+          },
+          {
+            "in_flight": 11,
+            "render_ms": 605.488897000149,
+            "renders_per_s": 17.803560712142428
+          },
+          {
+            "in_flight": 12,
+            "render_ms": 607.0632444284781,
+            "renders_per_s": 20.25
+          },
+          {
+            "in_flight": 13,
+            "render_ms": 616.9991904643147,
+            "renders_per_s": 21.0
+          },
+          {
+            "in_flight": 14,
+            "render_ms": 618.7165783213849,
+            "renders_per_s": 22.5
+          },
+          {
+            "in_flight": 15,
+            "render_ms": 616.3257031071875,
+            "renders_per_s": 23.8
+          },
+          {
+            "in_flight": 16,
+            "render_ms": 630.7660108570872,
+            "renders_per_s": 25.493626593351664
+          },
+          {
+            "in_flight": 17,
+            "render_ms": 731.1863110357665,
+            "renders_per_s": 23.146256299854816
+          },
+          {
+            "in_flight": 18,
+            "render_ms": 754.1384549643096,
+            "renders_per_s": 23.89992033359889
+          },
+          {
+            "in_flight": 19,
+            "render_ms": 727.37582985714,
+            "renders_per_s": 26.0
+          }
+        ],
+        "in_flight": 16,
+        "limit": 16,
+        "phase": "holding"
+      },
+      "setup": {
+        "kernel": "7.3.8-fcvm-9314919b1a46",
+        "max_in_flight": "40",
+        "memory_mib": "1024",
+        "page_size": "2 MiB",
+        "pool_pages": "34000",
+        "uffd_mode": "minor",
+        "vcpus": "4",
+        "viewport": "1280x720"
+      },
+      "since": 1797081252814
+    },
+    "kitesurf": {
+      "cpu_ms_per_render": 1272.7928496240602,
+      "cpus_busy": 39.499004766666665,
+      "done": 28700,
+      "engines": 48,
+      "failed": 0,
+      "recycles": 48,
+      "render_ms": 1202.9052578928572,
+      "renders_per_s": 31.033333333333335,
+      "search": {
+        "backed_off": {
+          "at": 1797082063815,
+          "cause": "cpu_pressure",
+          "from": 38,
+          "pressure": 0.15645744574457446,
+          "ratio": 1.1373889155622732
+        },
+        "curve": [
+          {
+            "in_flight": 1,
+            "render_ms": 1105.6395865,
+            "renders_per_s": 1.4905379143789739
+          },
+          {
+            "in_flight": 2,
+            "render_ms": 1011.6770337142858,
+            "renders_per_s": 1.9130434782608696
+          },
+          {
+            "in_flight": 3,
+            "render_ms": 1050.1976767857143,
+            "renders_per_s": 2.75
+          },
+          {
+            "in_flight": 4,
+            "render_ms": 1111.5806644642857,
+            "renders_per_s": 3.6666666666666665
+          },
+          {
+            "in_flight": 5,
+            "render_ms": 1104.1851965357143,
+            "renders_per_s": 4.4
+          },
+          {
+            "in_flight": 6,
+            "render_ms": 1102.707374357143,
+            "renders_per_s": 5.461538461538462
+          },
+          {
+            "in_flight": 7,
+            "render_ms": 1088.3952225714288,
+            "renders_per_s": 6.166666666666667
+          },
+          {
+            "in_flight": 8,
+            "render_ms": 1079.5243392857144,
+            "renders_per_s": 7.333333333333333
+          },
+          {
+            "in_flight": 9,
+            "render_ms": 1092.8234001785715,
+            "renders_per_s": 8.090909090909092
+          },
+          {
+            "in_flight": 10,
+            "render_ms": 1090.78675675,
+            "renders_per_s": 9.333333333333334
+          },
+          {
+            "in_flight": 11,
+            "render_ms": 1065.4517336785714,
+            "renders_per_s": 10.090909090909092
+          },
+          {
+            "in_flight": 12,
+            "render_ms": 1075.4819577499998,
+            "renders_per_s": 11.2
+          },
+          {
+            "in_flight": 13,
+            "render_ms": 1079.284471,
+            "renders_per_s": 11.4
+          },
+          {
+            "in_flight": 14,
+            "render_ms": 1046.747797642857,
+            "renders_per_s": 13.222222222222221
+          },
+          {
+            "in_flight": 15,
+            "render_ms": 1038.3205086785715,
+            "renders_per_s": 13.88888888888889
+          },
+          {
+            "in_flight": 16,
+            "render_ms": 1136.4284803214284,
+            "renders_per_s": 14.333333333333334
+          },
+          {
+            "in_flight": 17,
+            "render_ms": 1092.3834753928572,
+            "renders_per_s": 15.33162981890901
+          },
+          {
+            "in_flight": 18,
+            "render_ms": 1052.9744076071431,
+            "renders_per_s": 16.6685187243027
+          },
+          {
+            "in_flight": 19,
+            "render_ms": 1076.32387625,
+            "renders_per_s": 16.75
+          },
+          {
+            "in_flight": 20,
+            "render_ms": 1077.143653857143,
+            "renders_per_s": 18.11111111111111
+          },
+          {
+            "in_flight": 21,
+            "render_ms": 1092.9170419642855,
+            "renders_per_s": 18.88888888888889
+          },
+          {
+            "in_flight": 22,
+            "render_ms": 1085.0287568928572,
+            "renders_per_s": 20.5
+          },
+          {
+            "in_flight": 23,
+            "render_ms": 1054.8079345357144,
+            "renders_per_s": 21.0
+          },
+          {
+            "in_flight": 24,
+            "render_ms": 1051.4314935357143,
+            "renders_per_s": 21.625
+          },
+          {
+            "in_flight": 25,
+            "render_ms": 1123.8125651428572,
+            "renders_per_s": 22.666666666666668
+          },
+          {
+            "in_flight": 26,
+            "render_ms": 1062.0314605357144,
+            "renders_per_s": 24.330629930007778
+          },
+          {
+            "in_flight": 27,
+            "render_ms": 1065.99975225,
+            "renders_per_s": 24.336037337481944
+          },
+          {
+            "in_flight": 28,
+            "render_ms": 1110.8607871428571,
+            "renders_per_s": 25.5
+          },
+          {
+            "in_flight": 29,
+            "render_ms": 1064.7748897857143,
+            "renders_per_s": 25.875
+          },
+          {
+            "in_flight": 30,
+            "render_ms": 1083.3812805357143,
+            "renders_per_s": 26.88888888888889
+          },
+          {
+            "in_flight": 31,
+            "render_ms": 1096.070202107143,
+            "renders_per_s": 27.121609798775154
+          },
+          {
+            "in_flight": 32,
+            "render_ms": 1085.8681756071428,
+            "renders_per_s": 29.003625453181648
+          },
+          {
+            "in_flight": 33,
+            "render_ms": 1081.1745359285712,
+            "renders_per_s": 29.25
+          },
+          {
+            "in_flight": 34,
+            "render_ms": 1130.8598514285713,
+            "renders_per_s": 30.375
+          },
+          {
+            "in_flight": 35,
+            "render_ms": 1146.082590892857,
+            "renders_per_s": 29.375
+          },
+          {
+            "in_flight": 36,
+            "render_ms": 1174.865464892857,
+            "renders_per_s": 30.75
+          },
+          {
+            "in_flight": 37,
+            "render_ms": 1189.1320569642855,
+            "renders_per_s": 30.886666666666667
+          },
+          {
+            "in_flight": 38,
+            "render_ms": 1152.9544022857142,
+            "renders_per_s": 31.333333333333332
+          }
+        ],
+        "in_flight": 38,
+        "limit": 38,
+        "phase": "holding"
+      },
+      "setup": {
+        "bundle_sha256": "bc99ea0b78358775b4bed3d7a14b5bf81c2b47d6d5399ea2b9055527da348ef9",
+        "engine_start_ms_median": "1034",
+        "engines": "48",
+        "kernel": "7.3.8-fcvm-9314919b1a46",
+        "recycle_mib": "4096",
+        "viewport": "1280x720"
+      },
+      "since": 1797081252814
+    }
+  },
+  "tiles": [
+    {
+      "done": 1887,
+      "failed": 0,
+      "last_at": 1797082452527,
+      "last_ms": 315.36724499983393,
+      "page": "example.com",
+      "renders_per_s": 1.6,
+      "side": "fcvm",
+      "state": "rendering"
+    },
+    {
+      "done": 1887,
+      "failed": 0,
+      "last_at": 1797082452605,
+      "last_ms": 386.4518539994606,
+      "page": "news.ycombinator.com",
+      "renders_per_s": 1.6,
+      "side": "fcvm",
+      "state": "rendering"
+    },
+    {
+      "done": 1886,
+      "failed": 0,
+      "last_at": 1797082452180,
+      "last_ms": 524.6248069997819,
+      "page": "developers.cloudflare.com",
+      "renders_per_s": 1.6,
+      "side": "fcvm",
+      "state": "rendering"
+    },
+    {
+      "done": 1886,
+      "failed": 0,
+      "last_at": 1797082452209,
+      "last_ms": 517.5266930000362,
+      "page": "blog.cloudflare.com",
+      "renders_per_s": 1.6,
+      "side": "fcvm",
+      "state": "rendering"
+    },
+    {
+      "done": 1886,
+      "failed": 0,
+      "last_at": 1797082452216,
+      "last_ms": 495.5046860004586,
+      "page": "en.wikipedia.org",
+      "renders_per_s": 1.6,
+      "side": "fcvm",
+      "state": "rendering"
+    },
+    {
+      "done": 1886,
+      "failed": 0,
+      "last_at": 1797082452233,
+      "last_ms": 478.4484309993786,
+      "page": "developer.mozilla.org-en-us",
+      "renders_per_s": 1.6,
+      "side": "fcvm",
+      "state": "rendering"
+    },
+    {
+      "done": 1882,
+      "failed": 0,
+      "last_at": 1797082452343,
+      "last_ms": 2990.8365400006005,
+      "page": "www.elmundo.es",
+      "renders_per_s": 1.6,
+      "side": "fcvm",
+      "state": "rendering"
+    },
+    {
+      "done": 1885,
+      "failed": 0,
+      "last_at": 1797082452734,
+      "last_ms": 1438.7265330005905,
+      "page": "www.rtp.pt-noticias",
+      "renders_per_s": 1.6333333333333333,
+      "side": "fcvm",
+      "state": "rendering"
+    },
+    {
+      "done": 1886,
+      "failed": 0,
+      "last_at": 1797082452807,
+      "last_ms": 850.8783349998339,
+      "page": "www.theguardian.com-international",
+      "renders_per_s": 1.6333333333333333,
+      "side": "fcvm",
+      "state": "rendering"
+    },
+    {
+      "done": 1886,
+      "failed": 0,
+      "last_at": 1797082452358,
+      "last_ms": 371.9469180005035,
+      "page": "todomvc.com-examples-javascript-es6-dist",
+      "renders_per_s": 1.6,
+      "side": "fcvm",
+      "state": "rendering"
+    },
+    {
+      "done": 1886,
+      "failed": 0,
+      "last_at": 1797082452354,
+      "last_ms": 361.8761349998749,
+      "page": "todomvc.com-examples-react-dist-index.html",
+      "renders_per_s": 1.6,
+      "side": "fcvm",
+      "state": "rendering"
+    },
+    {
+      "done": 1886,
+      "failed": 0,
+      "last_at": 1797082452483,
+      "last_ms": 387.2617259994513,
+      "page": "todomvc.com-examples-vue-dist",
+      "renders_per_s": 1.6,
+      "side": "fcvm",
+      "state": "rendering"
+    },
+    {
+      "done": 1886,
+      "failed": 0,
+      "last_at": 1797082452487,
+      "last_ms": 381.6985809999096,
+      "page": "todomvc.com-examples-angular-dist-browser",
+      "renders_per_s": 1.6,
+      "side": "fcvm",
+      "state": "rendering"
+    },
+    {
+      "done": 1886,
+      "failed": 0,
+      "last_at": 1797082452584,
+      "last_ms": 399.88214899949526,
+      "page": "todomvc.com-examples-preact-dist",
+      "renders_per_s": 1.6,
+      "side": "fcvm",
+      "state": "rendering"
+    },
+    {
+      "done": 2053,
+      "failed": 0,
+      "last_at": 1797082452773,
+      "last_ms": 236.192817,
+      "page": "example.com",
+      "renders_per_s": 2.2333333333333334,
+      "side": "kitesurf",
+      "state": "rendering"
+    },
+    {
+      "done": 2052,
+      "failed": 0,
+      "last_at": 1797082452375,
+      "last_ms": 300.556545,
+      "page": "news.ycombinator.com",
+      "renders_per_s": 2.2,
+      "side": "kitesurf",
+      "state": "rendering"
+    },
+    {
+      "done": 2051,
+      "failed": 0,
+      "last_at": 1797082452631,
+      "last_ms": 875.1497,
+      "page": "developers.cloudflare.com",
+      "renders_per_s": 2.2,
+      "side": "kitesurf",
+      "state": "rendering"
+    },
+    {
+      "done": 2051,
+      "failed": 0,
+      "last_at": 1797082452632,
+      "last_ms": 815.139161,
+      "page": "blog.cloudflare.com",
+      "renders_per_s": 2.2,
+      "side": "kitesurf",
+      "state": "rendering"
+    },
+    {
+      "done": 2050,
+      "failed": 0,
+      "last_at": 1797082452676,
+      "last_ms": 1388.718882,
+      "page": "en.wikipedia.org",
+      "renders_per_s": 2.2333333333333334,
+      "side": "kitesurf",
+      "state": "rendering"
+    },
+    {
+      "done": 2050,
+      "failed": 0,
+      "last_at": 1797082452302,
+      "last_ms": 987.852669,
+      "page": "developer.mozilla.org-en-us",
+      "renders_per_s": 2.2,
+      "side": "kitesurf",
+      "state": "rendering"
+    },
+    {
+      "done": 2050,
+      "failed": 0,
+      "last_at": 1797082452694,
+      "last_ms": 1337.740215,
+      "page": "www.elmundo.es",
+      "renders_per_s": 2.2,
+      "side": "kitesurf",
+      "state": "rendering"
+    },
+    {
+      "done": 2037,
+      "failed": 0,
+      "last_at": 1797082452537,
+      "last_ms": 6717.450012,
+      "page": "www.rtp.pt-noticias",
+      "renders_per_s": 2.2666666666666666,
+      "side": "kitesurf",
+      "state": "rendering"
+    },
+    {
+      "done": 2048,
+      "failed": 0,
+      "last_at": 1797082452652,
+      "last_ms": 2099.511964,
+      "page": "www.theguardian.com-international",
+      "renders_per_s": 2.2,
+      "side": "kitesurf",
+      "state": "rendering"
+    },
+    {
+      "done": 2052,
+      "failed": 0,
+      "last_at": 1797082452640,
+      "last_ms": 337.942932,
+      "page": "todomvc.com-examples-javascript-es6-dist",
+      "renders_per_s": 2.2333333333333334,
+      "side": "kitesurf",
+      "state": "rendering"
+    },
+    {
+      "done": 2052,
+      "failed": 0,
+      "last_at": 1797082452815,
+      "last_ms": 481.489969,
+      "page": "todomvc.com-examples-react-dist-index.html",
+      "renders_per_s": 2.2333333333333334,
+      "side": "kitesurf",
+      "state": "rendering"
+    },
+    {
+      "done": 2052,
+      "failed": 0,
+      "last_at": 1797082452721,
+      "last_ms": 345.391102,
+      "page": "todomvc.com-examples-vue-dist",
+      "renders_per_s": 2.2333333333333334,
+      "side": "kitesurf",
+      "state": "rendering"
+    },
+    {
+      "done": 2051,
+      "failed": 0,
+      "last_at": 1797082452489,
+      "last_ms": 536.900683,
+      "page": "todomvc.com-examples-angular-dist-browser",
+      "renders_per_s": 2.2,
+      "side": "kitesurf",
+      "state": "rendering"
+    },
+    {
+      "done": 2051,
+      "failed": 0,
+      "last_at": 1797082452283,
+      "last_ms": 329.879456,
+      "page": "todomvc.com-examples-preact-dist",
+      "renders_per_s": 2.2,
+      "side": "kitesurf",
+      "state": "rendering"
+    }
+  ]
+}
