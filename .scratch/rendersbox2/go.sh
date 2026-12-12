@@ -26,7 +26,7 @@ git -C "$REC" cat-file -e "origin/main:bench/chromium/results/$id" 2>/dev/null &
 echo "$SRC" > box/source-rev; echo "$id" > box/campaign-id
 echo "source $SRC (main $(git -C "$T" rev-parse --short=9 origin/main) + #2506's kernel commits), campaign $id"
 U=~/.config/systemd/user
-sed -e "s#/home/ubuntu/src/fcvm-host-kernel/.scratch/rendersbox#$H#g" -e 's#(#2506): pbox watcher#(#2506, re-record with #2531): pbox watcher#' "$U/rr-watch.service" > "$U/rr2-watch.service"
+sed -e "s#/home/ubuntu/src/fcvm-host-kernel/.scratch/rendersbox#$H#g" -e 's|(#2506): pbox watcher|(#2506, re-record with #2531): pbox watcher|' "$U/rr-watch.service" > "$U/rr2-watch.service"
 sed -e "s#/home/ubuntu/src/fcvm-host-kernel/.scratch/rendersbox#$H#g" "$U/rr-autoretry.service" > "$U/rr2-autoretry.service"
 grep -q "$H/watcher.sh" "$U/rr2-watch.service" && grep -q "$H/autoretry.sh" "$U/rr2-autoretry.service"
 systemctl --user daemon-reload
