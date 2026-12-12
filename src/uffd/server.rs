@@ -1231,7 +1231,7 @@ impl ReplayThreads {
     /// The default on a host with at least this many cores; fewer cores, fewer threads.
     pub const DEFAULT: usize = 8;
     /// The most threads accepted.
-    pub const MAX: usize = 64;
+    pub const MAX: usize = 256;
 
     pub fn new(count: u64) -> Result<Self> {
         let count = usize::try_from(count).unwrap_or(usize::MAX);

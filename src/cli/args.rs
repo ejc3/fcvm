@@ -2076,8 +2076,8 @@ pub struct SnapshotServeArgs {
     pub uffd_fault_around: Option<u64>,
 
     /// Threads this server's copy-mode clones replay their working set on: one pool, started
-    /// when the first clone replays and shared by every clone (1 through 64; default the
-    /// host's core count, up to 64).
+    /// when the first clone replays and shared by every clone (1 through 256; default the
+    /// host's core count, up to 256).
     ///
     /// A large guest's recorded set is millions of runs a few pages long, so replay is bound
     /// by `UFFDIO_COPY` calls: one thread took 15 s to replay 9.0 GiB of a 128 GiB guest in
