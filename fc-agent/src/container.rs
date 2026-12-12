@@ -298,15 +298,6 @@ pub fn mount_overlay_image(
     );
     std::fs::write(&conf_path, &storage_conf).context("writing storage.conf")?;
 
-    // Write containers.conf to disable netavark (VM uses --network=host)
-    let containers_conf_path = if username.is_some() {
-        // User-level containers.conf lives alongside storage.conf
-        conf_path.replace("storage.conf", "containers.conf")
-    } else {
-        "/etc/containers/containers.conf".to_string()
-    };
-    write_containers_conf(&containers_conf_path);
-
     eprintln!(
         "[fc-agent] overlay image mounted at {}, configured as additional image store (conf: {})",
         mount_path, conf_path
@@ -425,11 +416,8 @@ fn storage_paths(username: Option<&str>) -> (String, String, String) {
 /// driver '' does not match our graph driver 'overlay'". Naming overlay here keeps
 /// every podman invocation consistent with the final configuration.
 pub fn write_early_storage_conf() {
-    let (conf_path, runroot, graphroot) = storage_paths(None);
-    let conf = format!(
-        "[storage]\ndriver = \"overlay\"\nrunroot = \"{runroot}\"\ngraphroot = \"{graphroot}\"\n"
-    );
-    if let Err(e) = std::fs::write(&conf_path, conf) {
+    let (conf_path, _, _) = storage_paths(None);
+    if let Err(e) = std::fs::write(&conf_path, early_storage_conf()) {
         eprintln!(
             "[fc-agent] WARNING: failed to write early storage.conf: {}",
             e
@@ -437,25 +425,13 @@ pub fn write_early_storage_conf() {
     }
 }
 
-/// Write containers.conf to disable netavark requirement.
-///
-/// The VM always uses `--network=host` for containers, so podman never needs
-/// netavark for container networking. However, podman 4.x checks for netavark
-/// at startup even with `--network=host`. The rootfs may not have netavark
-/// installed (it's not required for our use case), so we configure podman to
-/// skip the check by setting `network_backend = "cni"`.
-fn write_containers_conf(conf_path: &str) {
-    let containers_conf = "[network]\nnetwork_backend = \"cni\"\n";
-    let conf_dir = std::path::Path::new(conf_path).parent();
-    if let Some(dir) = conf_dir {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Err(e) = std::fs::write(conf_path, containers_conf) {
-        eprintln!(
-            "[fc-agent] WARNING: failed to write containers.conf at {}: {}",
-            conf_path, e
-        );
-    }
+/// The early storage.conf's text. It holds the driver and nothing else. Podman 6's storage
+/// library applies the system file's `runroot` and `graphroot` to a rootless user too, so
+/// naming root's paths here sends a `--user` pull to /var/lib/containers ("mkdir
+/// /var/lib/containers: permission denied"). Without them, root gets the library's root
+/// defaults (/run/containers/storage, /var/lib/containers/storage) and the user gets its own.
+fn early_storage_conf() -> String {
+    "[storage]\ndriver = \"overlay\"\n".to_string()
 }
 
 /// Global command prefix for running podman commands as the target user.
@@ -526,8 +502,6 @@ pub fn write_btrfs_storage_conf(conf_path: &str, graphroot: &str, runroot: &str)
             conf_path, e
         );
     }
-    let containers_conf = conf_path.replace("storage.conf", "containers.conf");
-    write_containers_conf(&containers_conf);
 }
 
 /// Get the total size of the filesystem containing `path` in bytes.
@@ -2248,7 +2222,6 @@ fn setup_user_btrfs_storage(uid: &str, gid: &str, username: &str) {
         );
         return;
     }
-    write_containers_conf(&format!("{}/containers.conf", user_config_dir));
     // Ensure the user owns their config
     let _ = std::process::Command::new("chown")
         .args([
@@ -2985,6 +2958,19 @@ fn parse_wait_output(waited: &std::process::Output) -> Result<i32> {
 
 #[cfg(test)]
 mod tests {
+    /// The system storage.conf written before any podman runs names only the driver: podman
+    /// 6 applies its runroot and graphroot to rootless users as well as to root.
+    #[test]
+    fn the_early_storage_conf_names_only_the_driver() {
+        let conf = early_storage_conf();
+        let lines: Vec<&str> = conf.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(
+            lines,
+            ["[storage]", "driver = \"overlay\""],
+            "early storage.conf: {conf}"
+        );
+    }
+
     /// The launch record round-trips the plan and what the launch knew, is written mode
     /// 0600 (the plan carries the container's environment) and whole, and one that is not
     /// a record reads as none.

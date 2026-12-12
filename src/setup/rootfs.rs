@@ -482,6 +482,12 @@ if [ $DPKG_STATUS -ne 0 ]; then
 fi
 
 echo 'FCVM: Packages installed successfully'
+
+# The upstream container runtime: podman, crun, conmon and netavark, with policy.json.
+# Directories that exist keep their own mode and owner.
+echo 'FCVM: Installing the container runtime...'
+tar -xJf /mnt/packages/container-runtime.tar.xz -C / --no-overwrite-dir --no-same-permissions
+podman --version
 "#
     .to_string()
 }
@@ -504,11 +510,13 @@ pub fn generate_download_script(plan: &Plan) -> String {
     let packages = plan.packages.all_packages();
     let packages_str = packages.join(" ");
     let codename = &plan.base.codename;
+    let runtime_archive = super::container_runtime::archive_name(std::env::consts::ARCH);
 
     // This is the script that runs inside the ubuntu container
     // Format: codename is used for the container image, packages for apt-get
     format!(
         r#"# Download packages for Ubuntu {codename}
+# Container runtime: {runtime_archive}, mounted at {CONTAINER_RUNTIME_MOUNT}
 set -euo pipefail
 # Disable APT sandbox - required for proxy auth via BPF interception
 # The _apt user doesn't have credentials, so apt must run as root
@@ -521,8 +529,7 @@ fi
 # Configure apt to retry on transient failures (e.g. 403 from mirrors)
 echo 'Acquire::Retries "3";' > /etc/apt/apt.conf.d/80retries
 # Run a command up to 3 times. Between attempts: wait attempt*10 s (the delay is
-# FCVM_APT_RETRY_DELAY, default 10), run `apt-get update`, and call the function
-# named by APT_RETRY_CLEAN, if any, to undo what the failed attempt left behind.
+# FCVM_APT_RETRY_DELAY, default 10) and run `apt-get update`.
 # A mirror error that outlasts Acquire::Retries fails only after the third attempt.
 apt_retry() {{
     local attempt delay="${{FCVM_APT_RETRY_DELAY:-10}}"
@@ -534,16 +541,10 @@ apt_retry() {{
             echo "apt step failed (attempt $attempt/3): $*; retrying in $((attempt * delay))s..." >&2
             sleep $((attempt * delay))
             apt-get update -qq || true
-            "${{APT_RETRY_CLEAN:-:}}"
         fi
     done
     echo "apt step failed after 3 attempts: $*" >&2
     exit 1
-}}
-# apt-get source leaves a partly unpacked conmon-*/ tree and fetched source files
-# when it fails; the later `cd conmon-*/` needs exactly one tree.
-conmon_source_clean() {{
-    rm -rf -- "$conmon_build_dir"/conmon-*/ "$conmon_build_dir"/conmon_*
 }}
 # Mark the start of each phase. fcvm times the phases from these lines and names the one
 # that was running when an attempt is stopped at its limit.
@@ -553,53 +554,24 @@ phase() {{
 phase apt-update
 apt_retry apt-get update -qq
 phase package-download
+# The upstream container runtime's binaries load shared libraries from the packages its
+# archive lists. Reading the archive takes xz, which the container image lacks.
+apt_retry apt-get install --yes --no-install-recommends -qq xz-utils >/dev/null
+runtime_packages=$(tar -xJf {CONTAINER_RUNTIME_MOUNT} -O ./usr/share/fcvm-container-runtime/needed-packages)
+[ -n "$runtime_packages" ] || {{ echo "the container runtime archive lists no packages"; exit 1; }}
 # Resolve against the cloud image's installed set ({IMAGE_DPKG_STATUS}), not the
 # container's: the packages are installed into the cloud image.
 apt_retry apt-get install --download-only --yes --no-install-recommends \
-    -o Dir::State::status={IMAGE_DPKG_STATUS} {packages}
+    -o Dir::State::status={IMAGE_DPKG_STATUS} {packages} $runtime_packages
 cp /var/cache/apt/archives/*.deb /packages/ 2>/dev/null || true
-
-# Rebuild conmon from the same archive's source with fcvm's fix for its
-# `exec -t` console race (issue #841, scripts/conmon-exec-console-race.patch),
-# and ship it in place of the archive's conmon. Built after the copy above, so
-# none of the build dependencies land in /packages.
-phase conmon-source
-stock=(/packages/conmon_*.deb)
-if [ "${{#stock[@]}}" -ne 1 ] || [ ! -f "${{stock[0]}}" ]; then
-    echo "expected exactly one conmon .deb in /packages, found: ${{stock[*]}}"
-    exit 1
-fi
-if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
-    sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
-else
-    sed -i 's/^# *deb-src /deb-src /' /etc/apt/sources.list
-fi
-apt_retry apt-get update -qq
-apt_retry apt-get install --yes --no-install-recommends -qq dpkg-dev patch >/dev/null
-conmon_build_dir=/tmp/conmon-build
-mkdir -p "$conmon_build_dir"
-cd "$conmon_build_dir"
-APT_RETRY_CLEAN=conmon_source_clean apt_retry apt-get source conmon="$(dpkg-deb -f "${{stock[0]}}" Version)"
-phase conmon-build-dep
-apt_retry apt-get build-dep --yes -q conmon
-phase conmon-rebuild
-cat > console-race.patch <<'FCVM_CONMON_PATCH'
-{conmon_patch}FCVM_CONMON_PATCH
-(cd conmon-*/ && patch -p1 --forward < ../console-race.patch && dpkg-buildpackage -b -uc -us 2>&1 | tee ../build.log) \
-    || {{ echo "conmon rebuild failed"; exit 1; }}
-built=("$conmon_build_dir"/conmon_*.deb)
-if [ "${{#built[@]}}" -ne 1 ] || [ "$(dpkg-deb -f "${{built[0]}}" Version)" != "$(dpkg-deb -f "${{stock[0]}}" Version)" ]; then
-    echo "conmon rebuild produced ${{built[*]}}, not one package at the archive's version"
-    exit 1
-fi
-rm "${{stock[0]}}"
-cp "${{built[0]}}" /packages/
+cp {CONTAINER_RUNTIME_MOUNT} /packages/{CONTAINER_RUNTIME_FILE}
 phase done
 "#,
         codename = codename,
         packages = packages_str,
-        conmon_patch = CONMON_EXEC_CONSOLE_PATCH,
         PHASE_MARKER = PHASE_MARKER,
+        CONTAINER_RUNTIME_MOUNT = CONTAINER_RUNTIME_MOUNT,
+        CONTAINER_RUNTIME_FILE = CONTAINER_RUNTIME_FILE,
     )
 }
 
@@ -607,11 +579,11 @@ phase done
 /// name ([`PhaseClock`]).
 const PHASE_MARKER: &str = "FCVM_PHASE ";
 
-/// fcvm's fix for conmon's `exec -t` console race (issue #841), applied when the
-/// download step rebuilds the archive's conmon. Embedded, so the download script
-/// carries it and the rootfs hash changes with it.
-const CONMON_EXEC_CONSOLE_PATCH: &str =
-    include_str!("../../scripts/conmon-exec-console-race.patch");
+/// Where the download container sees the container runtime archive.
+const CONTAINER_RUNTIME_MOUNT: &str = "/container-runtime.tar.xz";
+
+/// The archive's name among the packages the setup VM installs.
+const CONTAINER_RUNTIME_FILE: &str = "container-runtime.tar.xz";
 
 /// Generate the init script that runs in the initrd during Layer 2 setup.
 /// This script mounts filesystems, runs install + setup scripts, then powers off.
@@ -720,9 +692,9 @@ echo "FCVM Layer 2 Setup: Running sanity checks..."
 SANITY_FAILED=0
 
 # Check critical binaries exist
-for bin in podman crun; do
-    if [ ! -x "/newroot/usr/bin/$bin" ]; then
-        echo "FCVM ERROR: $bin not found at /newroot/usr/bin/$bin"
+for bin in /usr/bin/podman /usr/bin/crun /usr/bin/conmon /usr/libexec/podman/netavark; do
+    if [ ! -x "/newroot$bin" ]; then
+        echo "FCVM ERROR: $bin not found at /newroot$bin"
         SANITY_FAILED=1
     fi
 done
@@ -874,16 +846,6 @@ pub fn generate_setup_script(plan: &Plan) -> String {
         }
         s.push('\n');
     }
-
-    // Remove podman state files created during package installation.
-    // apt's post-install scripts initialize /var/lib/containers/storage with an
-    // empty db.sql (driver=""). fc-agent writes storage.conf with the actual
-    // driver at boot, but podman refuses to start if db.sql already exists with
-    // a different driver. Remove state files but not directories (overlay/ may
-    // be busy from postinst).
-    s.push_str("# Remove podman state files created by apt post-install scripts\n");
-    s.push_str("rm -f /var/lib/containers/storage/db.sql /var/lib/containers/storage/storage.lock /var/lib/containers/storage/userns.lock /var/lib/containers/storage/defaultNetworkBackend 2>/dev/null || true\n");
-    s.push_str("rm -rf /var/lib/containers/storage/libpod /var/lib/containers/storage/overlay-containers /var/lib/containers/storage/overlay-images 2>/dev/null || true\n\n");
 
     // Cleanup
     if !plan.cleanup.remove_dirs.is_empty() {
@@ -2457,6 +2419,23 @@ async fn create_layer2_rootless(
 ///
 /// Packages are embedded directly in the initrd, so the setup kernel does not
 /// need ISO9660 or SquashFS support and no second disk is required.
+/// Copies what the setup VM installs from /mnt/packages into the initrd's packages directory:
+/// every .deb, and the container runtime archive. Returns how many files it copied.
+async fn copy_setup_packages(packages_dir: &Path, dest_dir: &Path) -> Result<usize> {
+    let mut entries = tokio::fs::read_dir(packages_dir).await?;
+    let mut count = 0;
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        if path.extension().map(|e| e == "deb").unwrap_or(false)
+            || entry.file_name() == CONTAINER_RUNTIME_FILE
+        {
+            tokio::fs::copy(&path, dest_dir.join(entry.file_name())).await?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 async fn create_layer2_setup_initrd(
     install_script: &str,
     setup_script: &str,
@@ -2516,17 +2495,7 @@ async fn create_layer2_setup_initrd(
     let initrd_packages_dir = temp_dir.join("packages");
     crate::paths::ensure_dir_async(&initrd_packages_dir).await?;
 
-    // Copy all .deb files from packages_dir to initrd
-    let mut entries = tokio::fs::read_dir(packages_dir).await?;
-    let mut package_count = 0;
-    while let Some(entry) = entries.next_entry().await? {
-        let path = entry.path();
-        if path.extension().map(|e| e == "deb").unwrap_or(false) {
-            let dest = initrd_packages_dir.join(entry.file_name());
-            tokio::fs::copy(&path, &dest).await?;
-            package_count += 1;
-        }
-    }
+    let package_count = copy_setup_packages(packages_dir, &initrd_packages_dir).await?;
     info!(count = package_count, "embedded packages in initrd");
 
     // Create the initrd using cpio
@@ -2647,7 +2616,7 @@ fn apt_transport(
 }
 
 /// What decides the package set, as the name of its cache directory: the script that runs in
-/// the container (codename, package list, conmon patch), the container image, the architecture
+/// the container (codename, package list, container runtime archive), the container image, the architecture
 /// and the cloud image's dpkg status. The rootfs type, the init and setup scripts and the fc-agent
 /// services change what is done with the packages, not which are downloaded, so the default and
 /// the btrfs rootfs share one set.
@@ -2929,6 +2898,10 @@ async fn download_packages(plan: &Plan, image_dpkg_status: &[u8]) -> Result<Path
     let codename = &plan.base.codename;
     let container_image = format!("ubuntu:{}", codename);
     let download_script = generate_download_script(plan);
+    // The download step reads the packages the runtime's libraries need from its archive, and
+    // hands the archive to the setup VM with the packages.
+    let runtime_archive =
+        super::container_runtime::ensure(&paths::assets_dir(), &plan.vmm_artifacts).await?;
     let transport = apt_transport(
         std::env::var("http_proxy")
             .or_else(|_| std::env::var("HTTP_PROXY"))
@@ -2951,6 +2924,7 @@ async fn download_packages(plan: &Plan, image_dpkg_status: &[u8]) -> Result<Path
             let transport = &transport;
             let container_image = &container_image;
             let download_script = &download_script;
+            let runtime_archive = &runtime_archive;
             let status_file = status_file.path();
             let packages_dir = &packages_dir;
             async move {
@@ -2978,6 +2952,11 @@ async fn download_packages(plan: &Plan, image_dpkg_status: &[u8]) -> Result<Path
                 podman_args.extend([
                     "-v".to_string(),
                     format!("{}:{IMAGE_DPKG_STATUS}:ro", status_file.display()),
+                    "-v".to_string(),
+                    format!(
+                        "{}:{CONTAINER_RUNTIME_MOUNT}:ro",
+                        runtime_archive.display()
+                    ),
                     "-v".to_string(),
                     format!("{}:/packages", download.path().display()),
                     container_image.clone(),
@@ -3781,6 +3760,27 @@ mod tests {
     /// run returns its exit status and its last lines. The child writes its last line only
     /// after the sink has received its first one, so output held until the command ends never
     /// arrives.
+    /// The setup VM's install script extracts /mnt/packages/container-runtime.tar.xz, so the
+    /// archive travels into the initrd with the .debs.
+    #[tokio::test]
+    async fn the_setup_initrd_carries_the_debs_and_the_container_runtime() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        for name in ["a_1.0_arm64.deb", CONTAINER_RUNTIME_FILE, "partial.tmp"] {
+            std::fs::write(src.path().join(name), name).unwrap();
+        }
+        assert_eq!(
+            copy_setup_packages(src.path(), dst.path()).await.unwrap(),
+            2
+        );
+        let mut names: Vec<String> = std::fs::read_dir(dst.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["a_1.0_arm64.deb", CONTAINER_RUNTIME_FILE]);
+    }
+
     #[tokio::test]
     async fn a_streamed_run_hands_over_each_line_as_it_is_written() {
         let dir = tempfile::tempdir().unwrap();
@@ -3943,33 +3943,17 @@ mod tests {
         );
     }
 
-    /// The download script marks every phase in order and lets the output of the conmon
-    /// build dependencies and rebuild through, so a stalled one shows its last lines.
+    /// The download script marks every phase in order.
     #[test]
-    fn the_download_script_marks_its_phases_and_keeps_the_conmon_output() {
+    fn the_download_script_marks_its_phases() {
         let script = embedded_download_script();
         let mut at = 0;
-        for name in [
-            "apt-update",
-            "package-download",
-            "conmon-source",
-            "conmon-build-dep",
-            "conmon-rebuild",
-            "done",
-        ] {
+        for name in ["apt-update", "package-download", "done"] {
             let call = format!("\nphase {name}\n");
             let found = script[at..]
                 .find(&call)
                 .unwrap_or_else(|| panic!("no {call:?} after byte {at} of:\n{script}"));
             at += found + call.len();
-        }
-        for line in script.lines() {
-            if line.contains("build-dep") || line.contains("dpkg-buildpackage") {
-                assert!(
-                    !line.contains("/dev/null") && !line.contains("-qq"),
-                    "this line hides its output: {line}"
-                );
-            }
         }
     }
 
@@ -4012,16 +3996,8 @@ mod tests {
             bare.join("\n")
         );
         assert_eq!(
-            calls, 6,
-            "expected update, install, update, install dpkg-dev, source, build-dep:\n{script}"
-        );
-        let source = script
-            .lines()
-            .find(|l| l.contains("apt_retry apt-get source"))
-            .expect("apt-get source goes through apt_retry");
-        assert!(
-            source.starts_with("APT_RETRY_CLEAN=conmon_source_clean "),
-            "a retried apt-get source must clear the partial tree first: {source}"
+            calls, 3,
+            "expected update, install xz-utils, install the packages:\n{script}"
         );
     }
 
@@ -4042,11 +4018,23 @@ mod tests {
             system: vec![],
             debug: vec![],
         };
-        let script = generate_download_script(&plan);
-        let (download_step, _) = script
-            .split_once("\n# Rebuild conmon")
-            .expect("the download script builds conmon after the download step");
+        let download_step = generate_download_script(&plan);
         let packages = tempfile::tempdir().unwrap();
+        // A container runtime archive that needs no packages beyond gnupg's.
+        let runtime = tempfile::tempdir().unwrap();
+        let listed = runtime.path().join("root/usr/share/fcvm-container-runtime");
+        std::fs::create_dir_all(&listed).unwrap();
+        std::fs::write(listed.join("needed-packages"), "gnupg\n").unwrap();
+        let archive = runtime.path().join("runtime.tar.xz");
+        let tar = std::process::Command::new("tar")
+            .arg("-cJf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(runtime.path().join("root"))
+            .arg(".")
+            .status()
+            .unwrap();
+        assert!(tar.success());
         let transport = apt_transport(
             std::env::var("http_proxy")
                 .or_else(|_| std::env::var("HTTP_PROXY"))
@@ -4070,6 +4058,8 @@ mod tests {
             args.extend(["-v".to_string(), format!("{}:{guest}:ro", host.display())]);
         }
         args.extend([
+            "-v".to_string(),
+            format!("{}:{CONTAINER_RUNTIME_MOUNT}:ro", archive.display()),
             "-v".to_string(),
             format!("{}:/packages", packages.path().display()),
             format!("ubuntu:{}", plan.base.codename),
@@ -4106,8 +4096,7 @@ mod tests {
         );
     }
 
-    /// Runs `body` under bash with `apt_retry` and `conmon_source_clean` from the
-    /// generated script and a stub `apt-get` that logs its arguments to `calls`.
+    /// Runs `body` under bash with `apt_retry` from the generated script and a stub `apt-get` that logs its arguments to `calls`.
     /// Returns (exit status, calls log, stderr).
     fn run_apt_retry(
         dir: &std::path::Path,
@@ -4122,10 +4111,8 @@ mod tests {
         std::fs::write(&stub, format!("#!/bin/bash\n{stub_apt_get}")).unwrap();
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
         let program = format!(
-            "set -euo pipefail\n{}{}conmon_build_dir={}\n{body}\n",
+            "set -euo pipefail\n{}\n{body}\n",
             download_script_function(&script, "apt_retry"),
-            download_script_function(&script, "conmon_source_clean"),
-            dir.join("build").display(),
         );
         let out = std::process::Command::new("bash")
             .arg("-c")
@@ -4186,44 +4173,6 @@ n=$(grep -c '^install' "$STUB_DIR/calls")
         assert!(err.contains("after 3 attempts"), "{err}");
         assert_eq!(calls.matches("install --yes foo").count(), 3, "{calls}");
         assert_eq!(calls.matches("update -qq").count(), 2, "{calls}");
-    }
-
-    #[test]
-    fn apt_retry_clears_a_partial_conmon_tree_before_retrying_the_source_fetch() {
-        let dir = tempfile::tempdir().unwrap();
-        let build = dir.path().join("build");
-        std::fs::create_dir_all(&build).unwrap();
-        // First `source` leaves a half-unpacked tree and a fetched tarball, then fails.
-        let stub = r#"echo "$*" >> "$STUB_DIR/calls"
-if [ "$1" = update ]; then exit 0; fi
-if [ ! -e "$STUB_DIR/second" ]; then
-    touch "$STUB_DIR/second"
-    mkdir conmon-2.1.0-partial
-    touch conmon_2.1.0.orig.tar.xz
-    exit 1
-fi
-mkdir conmon-2.1.0
-"#;
-        let (ok, calls, err) = run_apt_retry(
-            dir.path(),
-            stub,
-            "cd \"$conmon_build_dir\"\n\
-             APT_RETRY_CLEAN=conmon_source_clean apt_retry apt-get source conmon=2.1.0\n\
-             ls -d conmon-*/ > \"$STUB_DIR/trees\"\n\
-             ls conmon_* > \"$STUB_DIR/files\" 2>/dev/null || true",
-        );
-        assert!(ok, "second attempt must succeed: {err}");
-        assert_eq!(calls.matches("source conmon=2.1.0").count(), 2, "{calls}");
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("trees")).unwrap(),
-            "conmon-2.1.0/\n",
-            "the glob `cd conmon-*/` must see exactly one tree"
-        );
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("files")).unwrap(),
-            "",
-            "files from the failed attempt must be gone"
-        );
     }
 
     #[test]
