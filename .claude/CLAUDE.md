@@ -1507,11 +1507,16 @@ git clone https://github.com/ejc3/fuser.git
 #    build to link, into the assets directory; nothing is installed on the host.
 cd ~/src/fcvm && make build && make setup-fcvm
 
-# 8. VM states on tmpfs. Without this step a user's VM states are kept in the data
-#    directory, which works and is slower. Makes /run/fcvm-<uid> and
-#    /etc/tmpfiles.d/fcvm-<uid>.conf, which makes it at every boot (remove that file to
-#    undo). Takes effect for a data directory at its first start after the next boot, or
-#    at once on a box that has started no VM yet.
+# 8. VM states on tmpfs. `make setup-default`, and `make setup-fcvm` through it, ends
+#    with `sudo fcvm setup --runtime-dir`, which makes /run/fcvm-<uid> and
+#    /etc/tmpfiles.d/fcvm-<uid>.conf, the rule that makes it at every boot (remove that
+#    file to undo). Without it a user's VM states are kept in the data directory on the
+#    store and every start logs a WARN saying so. On one c9gd.metal-48xl boot, 2000 File
+#    restores at concurrency 512 started at {{BTRFS_RATE}} clones/s with spawn-to-healthy
+#    p99 {{BTRFS_P99}} ms with the states on btrfs, against {{TMPFS_RATE}} clones/s and
+#    {{TMPFS_P99}} ms on tmpfs. It takes effect for a data directory at its first start
+#    after the next boot, or at once on a box that has started no VM yet. Setup run
+#    outside make does it with:
 sudo ./target/release/fcvm setup --runtime-dir
 ```
 

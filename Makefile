@@ -1080,6 +1080,9 @@ setup-default: build setup-btrfs
 	@# previous rootfs under sudo (root keeps the stale SHA).
 	$(SUDO_FCVM) ./target/release/fcvm setup --generate-config --force
 	./target/release/fcvm setup --kernel-profile default --build-kernels --config "$(CURDIR)/rootfs-config.toml"
+	@# VM states on tmpfs (/run/fcvm-<uid>, remade at every boot by a tmpfiles.d rule).
+	@# Without it the store keeps them in <data_dir>/run, and starts are slower.
+	$(SUDO_FCVM) ./target/release/fcvm setup --runtime-dir --config "$(CURDIR)/rootfs-config.toml"
 
 # The default kernel as a publishable release artifact.
 #
