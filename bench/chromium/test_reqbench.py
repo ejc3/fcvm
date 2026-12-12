@@ -1183,8 +1183,8 @@ class ReapExcludesReclaim(unittest.TestCase):
     def test_a_reclaim_that_takes_no_lock_removes_the_tree_under_the_reap(self):
         """RED BEFORE THE FIX: fcvm's reclaim (reclaim::undo_runtime_dir) has
         removed a runtime directory without taking any lock since cbd6e95e5, so
-        the reap's flock keeps nothing out. renders-20261212's first search
-        ended on it: "vm-disks/08/vm-<id>: Cannot call rmtree on a symbolic
+        the reap's flock keeps nothing out, and a pages-mode campaign stopped
+        on "vm-disks/<bucket>/vm-<id>: Cannot call rmtree on a symbolic
         link". The hook stands in for that reclaim between the reap's check and
         its walk: it removes the tree, and the walk then reports what btrfs
         makes rmtree report (a `disks` subvolume deleted under it reads st_dev
