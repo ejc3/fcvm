@@ -63,7 +63,7 @@ hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 http-body-util = "0.1"
 hyperlocal = { version = "0.9", default-features = false, features = ["client"] }
 shellexpand = "3"
-userfaultfd = { version = "0.9", features = ["linux5_13"] }
+userfaultfd = { version = "0.9", features = ["linux5_7", "linux5_13"] }
 memmap2 = "0.9"
 vmm-sys-util = "0.15"
 shell-words = "1"

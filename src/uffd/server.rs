@@ -835,6 +835,8 @@ enum PageSource {
         /// (`storage::write_set`), or None when the generation has no set. Replay gives a
         /// recorded hole among them private zeros instead of the shared zero page.
         written: Option<Arc<WrittenPages>>,
+        /// Probe mode only: the clones' writes are tracked here ([`WriteTracker`]).
+        track: Option<Arc<WriteTracker>>,
     },
     /// A memfd holding the whole snapshot image. Handed to each Firecracker over
     /// `SCM_RIGHTS`; faults are resolved in place with `UFFDIO_CONTINUE`. `holes` lists the
@@ -866,6 +868,81 @@ impl PageSource {
 /// whole map, never part of one, and needs no lock.
 #[derive(Default)]
 struct FileHoles(std::sync::OnceLock<Option<HoleMap>>);
+
+/// The pages of the memory file a clone wrote, tracked by its server with userfaultfd
+/// write-protection. Only `snapshot create`'s probe clone is served with one
+/// ([`ServeShape::track_writes`]): it records the snapshot's working set and its write set
+/// (`storage::write_set`) from one restore.
+///
+/// A copy-mode clone's guest memory is anonymous, so its page tables cannot tell a page the
+/// guest wrote from one it only read, as a File-backend clone's can. So the server registers
+/// the clone's regions for write-protect faults as well as missing ones, installs every page
+/// that a read faults in write-protected, and marks a page written when a write faults it in
+/// or when the guest's first write to a write-protected page faults. Every fault answered with
+/// zeros gets a private copy, which can be write-protected, never the kernel's zero page.
+/// Fault workers, fault-around and replay are off for such a clone: each would install pages
+/// writable without a fault.
+#[derive(Debug)]
+pub struct WriteTracker {
+    /// One bit per [`WRITE_TRACK_PAGE`] of the memory file.
+    words: Vec<std::sync::atomic::AtomicU64>,
+    /// Write-protect faults served, for the clone's log line.
+    protect_faults: std::sync::atomic::AtomicU64,
+}
+
+/// The granule a [`WriteTracker`] marks in: the write set's own page (`storage::write_set`).
+const WRITE_TRACK_PAGE: usize = 4096;
+
+impl WriteTracker {
+    /// A tracker for a memory file of `mem_len` bytes with nothing written.
+    pub fn new(mem_len: u64) -> Arc<Self> {
+        let pages = mem_len.div_ceil(WRITE_TRACK_PAGE as u64) as usize;
+        Arc::new(Self {
+            words: (0..pages.div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            protect_faults: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    /// Marks the `len` bytes at file offset `offset` written. Offsets past the file are
+    /// ignored: the handler maps only regions inside it.
+    fn mark(&self, offset: usize, len: usize) {
+        let first = offset / WRITE_TRACK_PAGE;
+        let end = offset.saturating_add(len).div_ceil(WRITE_TRACK_PAGE);
+        for page in first..end {
+            if let Some(word) = self.words.get(page / 64) {
+                word.fetch_or(1 << (page % 64), Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// The written pages as byte runs of the memory file, `(offset, length)`, ascending and
+    /// coalesced: the write set's own form.
+    pub fn runs(&self) -> Vec<(u64, u64)> {
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        for (index, word) in self.words.iter().enumerate() {
+            let mut bits = word.load(Ordering::Relaxed);
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let offset = ((index * 64 + bit) * WRITE_TRACK_PAGE) as u64;
+                match runs.last_mut() {
+                    Some((start, length)) if *start + *length == offset => {
+                        *length += WRITE_TRACK_PAGE as u64
+                    }
+                    _ => runs.push((offset, WRITE_TRACK_PAGE as u64)),
+                }
+            }
+        }
+        runs
+    }
+
+    /// Write-protect faults served so far.
+    pub fn protect_faults(&self) -> u64 {
+        self.protect_faults.load(Ordering::Relaxed)
+    }
+}
 
 /// The byte ranges of the memory file that the snapshot generation's write set names: the pages
 /// a clone of it writes soon after its restore (`storage::write_set`), sorted and disjoint.
@@ -1347,7 +1424,7 @@ impl ReplayLimit {
 /// How a UFFD server serves pages: the materialisation mode plus the working-set
 /// recording and replay knobs. `snapshot serve` resolves one from its CLI flags; the
 /// implicit server inside `snapshot run` resolves one from the environment.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ServeShape {
     /// Private per-clone `UFFDIO_COPY` (default) or one shared memfd resolved with
     /// `UFFDIO_CONTINUE`.
@@ -1368,6 +1445,10 @@ pub struct ServeShape {
     /// fault answered with zeros then gets a private copy of zeros, never the kernel's zero
     /// page. See [`VmContext::zero_fill`].
     pub nv2: bool,
+    /// `snapshot create`'s probe only: track which pages the clone writes, with
+    /// userfaultfd write-protection ([`WriteTracker`]). Copy mode, no fault-around, no NV2.
+    /// None for every serve and every other restore, which never register write-protection.
+    pub track_writes: Option<Arc<WriteTracker>>,
 }
 
 /// Async UFFD server that serves memory pages for multiple VMs from a single snapshot
@@ -1451,6 +1532,7 @@ impl UffdServer {
             replay_threads,
             replay_limit,
             nv2,
+            track_writes,
         } = shape;
 
         // Fault-around populates with UFFDIO_COPY. A minor clone's faults are resolved with
@@ -1470,6 +1552,18 @@ impl UffdServer {
                 target: "uffd",
                 fault_around_bytes = fault_around.bytes(),
                 "copy-mode fault-around is on"
+            );
+        }
+        // Write tracking installs every page itself, write-protected when a read faults it in;
+        // minor mode maps shared pages, fault-around installs pages writable without a fault,
+        // and an NV2 clone is never a probe.
+        if track_writes.is_some()
+            && (matches!(backing, UffdBacking::Minor { .. })
+                || fault_around != FaultAround::OFF
+                || nv2)
+        {
+            anyhow::bail!(
+                "write tracking needs a copy-mode server with no fault-around and no NV2 clones"
             );
         }
 
@@ -1571,6 +1665,7 @@ impl UffdServer {
                         nv2,
                         residency,
                         written,
+                        track: track_writes,
                     },
                     Some(Arc::clone(&mem_file)),
                     hole_walk,
@@ -2257,6 +2352,9 @@ fn continue_page(uffd: &Uffd, vm_id: &str, page: usize, page_size: usize) -> Res
 ///   and not a service failure, which would kill a VMM and report the clone FAILED. Report
 ///   [`FaultOutcome::VmGone`].
 /// * anything else: a real error. Propagate loudly (a dropped fault is a hung vCPU).
+///
+/// `protect` installs the granule write-protected (`UFFDIO_COPY_MODE_WP`), for a probe clone
+/// whose writes are tracked ([`WriteTracker`]): the guest's first write to it then faults.
 fn copy_page(
     uffd: &Uffd,
     vm_id: &str,
@@ -2264,6 +2362,7 @@ fn copy_page(
     page: usize,
     offset_in_file: usize,
     page_size: usize,
+    protect: bool,
 ) -> Result<FaultOutcome> {
     // `mmap` is the memory image, or the granule of zeros with offset 0 for a page the
     // balloon gave back. `validate_mappings` admits only page-aligned regions that end
@@ -2283,13 +2382,17 @@ fn copy_page(
 
     // SAFETY: `src` is `page_size` readable bytes that outlive the ioctl, and `page` is a
     // granule-aligned address inside a region the clone registered with this uffd.
-    let result = unsafe {
-        uffd.copy(
-            src.as_ptr() as *const std::ffi::c_void,
-            page as *mut std::ffi::c_void,
-            page_size,
-            true,
-        )
+    let result = if protect {
+        unsafe { crate::uffd::protect::copy_protected(uffd, src.as_ptr(), page, page_size) }
+    } else {
+        unsafe {
+            uffd.copy(
+                src.as_ptr() as *const std::ffi::c_void,
+                page as *mut std::ffi::c_void,
+                page_size,
+                true,
+            )
+        }
     };
     let Err(e) = result else {
         return Ok(FaultOutcome::Resolved);
@@ -2307,6 +2410,57 @@ fn copy_page(
         "UFFD copy failed"
     );
     Err(e.into())
+}
+
+/// Registers a probe clone's regions for write-protect faults as well as missing ones, when
+/// its writes are tracked ([`WriteTracker`]). True when it did. Every other clone keeps the
+/// missing-only registration its Firecracker made.
+fn register_write_tracking(
+    uffd: &Uffd,
+    mappings: &[GuestRegionUffdMapping],
+    source: &PageSource,
+) -> Result<bool> {
+    if !matches!(source, PageSource::Copy { track: Some(_), .. }) {
+        return Ok(false);
+    }
+    for mapping in mappings {
+        crate::uffd::protect::register_missing_and_protect(
+            uffd,
+            mapping.base_host_virt_addr,
+            mapping.size as u64,
+        )
+        .with_context(|| {
+            format!(
+                "registering {} bytes at 0x{:x} for write-protect faults",
+                mapping.size, mapping.base_host_virt_addr
+            )
+        })?;
+    }
+    Ok(true)
+}
+
+/// Clear the write-protection of the probe clone's `page` and wake its writer. `Ok(false)` when
+/// the clone has exited. While `mmap_changing` is raised (a balloon REMOVE not yet read) the
+/// kernel refuses with EAGAIN; the writer is woken instead, and its write faults again once the
+/// handler has read the event that raised it.
+fn unprotect_page(uffd: &Uffd, vm_id: &str, page: usize, len: usize) -> Result<bool> {
+    let refused = match crate::uffd::protect::clear_protection(uffd, page, len) {
+        Ok(()) => return Ok(true),
+        Err(e) => e,
+    };
+    match prefetch::errno_of(&refused) {
+        Some(libc::ESRCH) => Ok(false),
+        Some(libc::EAGAIN) => match uffd.wake(page as *mut std::ffi::c_void, len) {
+            Ok(()) => Ok(true),
+            Err(e) if prefetch::errno_of(&e) == Some(libc::ESRCH) => Ok(false),
+            Err(e) => Err(anyhow!(
+                "waking the writer at 0x{page:x} for vm {vm_id} failed: {e:?}"
+            )),
+        },
+        _ => Err(anyhow!(
+            "clearing the write-protection at 0x{page:x} for vm {vm_id} failed: {refused:?}"
+        )),
+    }
 }
 
 /// Resolve one MISSING fault with the kernel's shared zero page (`UFFDIO_ZEROPAGE`), mapped
@@ -2516,8 +2670,21 @@ impl<'a> VmContext<'a> {
     fn fault_around(&self) -> Option<(usize, &'a [u8])> {
         match self.source {
             PageSource::Copy {
-                mmap, fault_around, ..
+                mmap,
+                fault_around,
+                track: None,
+                ..
             } if *fault_around > self.page_size => Some((*fault_around, &mmap[..])),
+            _ => None,
+        }
+    }
+
+    /// The probe's write tracker ([`WriteTracker`]), or None for every other clone.
+    fn tracker(&self) -> Option<&'a WriteTracker> {
+        match self.source {
+            PageSource::Copy {
+                track: Some(track), ..
+            } => Some(track),
             _ => None,
         }
     }
@@ -2582,10 +2749,12 @@ impl<'a> VmContext<'a> {
     ///   host's base page is taken to be hugetlb memory.
     /// * A clone whose `UFFDIO_ZEROPAGE` has been refused with EINVAL once
     ///   (`zero_page_refused`), in case that inference is ever wrong.
+    /// * A probe clone whose writes are tracked ([`WriteTracker`]): a write to the zero page
+    ///   is a copy-on-write the server never sees, and a copy can be write-protected.
     fn zero_fill(&self, write: bool, zero_page_refused: bool) -> ZeroFill {
         let nv2 = matches!(self.source, PageSource::Copy { nv2: true, .. });
         let hugetlb = self.page_size as u64 > host_page_size();
-        if write || nv2 || hugetlb || zero_page_refused {
+        if write || nv2 || hugetlb || zero_page_refused || self.tracker().is_some() {
             ZeroFill::PrivateCopy
         } else {
             ZeroFill::SharedZeroPage
@@ -3348,10 +3517,10 @@ fn fill_on_worker(
     job: &FaultJob,
     page_size: usize,
 ) -> Result<(FaultOutcome, bool)> {
-    let copy_zeros = || copy_page(uffd, vm_id, zero_granule()?, job.page, 0, page_size);
+    let copy_zeros = || copy_page(uffd, vm_id, zero_granule()?, job.page, 0, page_size, false);
     Ok(match job.answer {
         WorkerAnswer::Snapshot => (
-            copy_page(uffd, vm_id, mmap, job.page, job.offset, page_size)?,
+            copy_page(uffd, vm_id, mmap, job.page, job.offset, page_size, false)?,
             false,
         ),
         WorkerAnswer::Hole(ZeroFill::PrivateCopy) => (copy_zeros()?, false),
@@ -3432,6 +3601,7 @@ fn handle_worker_returns(
                     ctx,
                     job.page,
                     job.offset,
+                    job.write,
                     fill,
                     &mut state.zero_page_refused,
                 )? {
@@ -3820,6 +3990,15 @@ async fn handle_vm_page_faults(
         let flags = libc::fcntl(uffd_fd, libc::F_GETFL);
         libc::fcntl(uffd_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
     }
+    // Before the first fault is read.
+    if register_write_tracking(&uffd, &mappings, &source)? {
+        info!(
+            target: "uffd",
+            vm_id = %vm_id,
+            regions = mappings.len(),
+            "tracking this clone's writes with write-protect faults"
+        );
+    }
 
     let async_uffd = register_uffd(uffd).context("creating AsyncFd for UFFD")?;
     // Firecracker keeps its own UFFD reference for the VMM's lifetime, and this handler
@@ -3886,13 +4065,16 @@ async fn handle_vm_page_faults(
         trace: FaultTrace::from_env(&vm_id, started),
     };
     // After the state, so the trace origin exists; dropped with the state at the end of this
-    // function, which joins the workers.
-    state.fault_workers = FaultWorkers::start(
-        async_uffd.get_ref(),
-        &source,
-        &ctx,
-        state.trace.as_ref().map(|trace| trace.origin),
-    );
+    // function, which joins the workers. A clone whose writes are tracked gets none: a worker
+    // installs pages writable.
+    if ctx.tracker().is_none() {
+        state.fault_workers = FaultWorkers::start(
+            async_uffd.get_ref(),
+            &source,
+            &ctx,
+            state.trace.as_ref().map(|trace| trace.origin),
+        );
+    }
 
     let result = replay_then_serve(
         &ctx,
@@ -3940,7 +4122,8 @@ async fn replay_then_serve(
     state: &mut VmState,
     working_set: Option<&WorkingSetStore>,
 ) -> Result<()> {
-    if let Some(store) = working_set {
+    // A clone whose writes are tracked replays nothing: replay installs pages writable.
+    if let Some(store) = working_set.filter(|_| ctx.tracker().is_none()) {
         let recorded = store.to_prefetch_ordered();
         if recorded.iter().any(|tier| !tier.is_empty())
             && replay_working_set(ctx, async_uffd, recorded, state).await? == Replay::Exited
@@ -5534,6 +5717,15 @@ fn log_clone_finished(ctx: &VmContext<'_>, state: &mut VmState, reason: &str) {
             "faults answered by the fault workers"
         );
     }
+    if let Some(tracker) = ctx.tracker() {
+        info!(
+            target: "uffd",
+            vm_id = %ctx.vm_id,
+            written_runs = tracker.runs().len(),
+            protect_faults = tracker.protect_faults(),
+            "tracked the clone's writes"
+        );
+    }
     if state.given_back.events > 0 {
         let stats = &state.given_back;
         info!(
@@ -5579,23 +5771,69 @@ fn log_clone_finished(ctx: &VmContext<'_>, state: &mut VmState, reason: &str) {
 /// an `EEXIST` wakes its faulter. A `UFFDIO_ZEROPAGE` refused with EINVAL is answered with a
 /// copy of zeros instead, and sets `zero_page_refused`, so the clone's later zero answers are
 /// copies from the start.
+/// Resolve one demand fault, a `write` or a read, at `page` (file offset `offset_in_file`) as
+/// [`VmContext::resolution`] says. For a probe clone whose writes are tracked
+/// ([`WriteTracker`]), a read installs the page write-protected, and a write that this call
+/// resolves marks the page written. A write that finds the page present marks nothing: the
+/// page is write-protected, and the write faults again.
 fn resolve_fault(
     uffd: &Uffd,
     ctx: &VmContext<'_>,
     page: usize,
     offset_in_file: usize,
+    write: bool,
+    zero: Option<ZeroFill>,
+    zero_page_refused: &mut bool,
+) -> Result<FaultOutcome> {
+    let tracker = ctx.tracker();
+    let protect = tracker.is_some() && !write;
+    let outcome = resolve_fault_with(
+        uffd,
+        ctx,
+        page,
+        offset_in_file,
+        protect,
+        zero,
+        zero_page_refused,
+    )?;
+    if let (Some(tracker), true, FaultOutcome::Resolved) = (tracker, write, &outcome) {
+        tracker.mark(offset_in_file, ctx.page_size);
+    }
+    Ok(outcome)
+}
+
+fn resolve_fault_with(
+    uffd: &Uffd,
+    ctx: &VmContext<'_>,
+    page: usize,
+    offset_in_file: usize,
+    protect: bool,
     zero: Option<ZeroFill>,
     zero_page_refused: &mut bool,
 ) -> Result<FaultOutcome> {
     let copy_zeros = || {
-        copy_page(uffd, ctx.vm_id, zero_granule()?, page, 0, ctx.page_size)
-            .with_context(|| format!("zero fill for file offset {offset_in_file}"))
+        copy_page(
+            uffd,
+            ctx.vm_id,
+            zero_granule()?,
+            page,
+            0,
+            ctx.page_size,
+            protect,
+        )
+        .with_context(|| format!("zero fill for file offset {offset_in_file}"))
     };
     match ctx.resolution(zero) {
         Resolution::Continue => continue_page(uffd, ctx.vm_id, page, ctx.page_size),
-        Resolution::CopySnapshot(mmap) => {
-            copy_page(uffd, ctx.vm_id, mmap, page, offset_in_file, ctx.page_size)
-        }
+        Resolution::CopySnapshot(mmap) => copy_page(
+            uffd,
+            ctx.vm_id,
+            mmap,
+            page,
+            offset_in_file,
+            ctx.page_size,
+            protect,
+        ),
         Resolution::ZeroPage => {
             let answered = zero_page(uffd, ctx.vm_id, page, ctx.page_size)
                 .with_context(|| format!("zero page for file offset {offset_in_file}"))?;
@@ -5858,6 +6096,7 @@ fn retry_parked_faults(ctx: &VmContext<'_>, uffd: &Uffd, state: &mut VmState) ->
             ctx,
             page,
             parked.file_offset,
+            parked.write,
             fill,
             &mut state.zero_page_refused,
         )? {
@@ -6096,6 +6335,23 @@ fn drain_events(uffd: &Uffd, ctx: &VmContext<'_>, state: &mut VmState) -> Result
                         .checked_add(offset_in_region)
                         .ok_or_else(|| anyhow!("mapping offset overflow"))?;
 
+                    // A probe clone's first write to a page a read installed write-protected
+                    // ([`WriteTracker`]). The page was recorded at its missing fault.
+                    if kind == FaultKind::WriteProtected {
+                        let Some(tracker) = ctx.tracker() else {
+                            return Err(anyhow!(
+                                "write-protect fault at 0x{fault_page:x} for vm {vm_id}, which \
+                                 registered no write-protection"
+                            ));
+                        };
+                        tracker.mark(offset_in_file, page_size);
+                        tracker.protect_faults.fetch_add(1, Ordering::Relaxed);
+                        if !unprotect_page(uffd, vm_id, fault_page, page_size)? {
+                            return Ok(DrainOutcome::VmExited);
+                        }
+                        continue;
+                    }
+
                     // A granule the balloon gave back holds nothing the guest still wants, and
                     // a hole in the memory file reads as zeros. Either way the fault is
                     // answered with zeros and the snapshot is not read.
@@ -6203,6 +6459,7 @@ fn drain_events(uffd: &Uffd, ctx: &VmContext<'_>, state: &mut VmState) -> Result
                         ctx,
                         fault_page,
                         offset_in_file,
+                        write,
                         fill,
                         &mut state.zero_page_refused,
                     )? {
@@ -7726,6 +7983,7 @@ mod tests {
                     replay_threads: ReplayThreads::ONE,
                     replay_limit: ReplayLimit::NONE,
                     nv2: false,
+                    track_writes: None,
                 },
             )
             .await
@@ -9399,6 +9657,7 @@ mod tests {
             nv2: false,
             residency: true,
             written: None,
+            track: None,
         });
         std::fs::remove_file(&snap_path).ok();
 
@@ -9494,6 +9753,7 @@ mod tests {
             nv2: false,
             residency: true,
             written: None,
+            track: None,
         });
         std::fs::remove_file(&snap_path).ok();
 
@@ -9928,8 +10188,16 @@ mod tests {
         .expect("winner's COPY must succeed");
 
         // The handler under test answers the consumed fault: it must see EEXIST and wake.
-        let outcome =
-            copy_page(&uffd, "eexist-copy-wake-test", &snapshot, addr, 0, PAGE).expect("copy_page");
+        let outcome = copy_page(
+            &uffd,
+            "eexist-copy-wake-test",
+            &snapshot,
+            addr,
+            0,
+            PAGE,
+            false,
+        )
+        .expect("copy_page");
         assert!(matches!(outcome, FaultOutcome::AlreadyPresent));
 
         let (got, _) = reader.finish(
@@ -9980,6 +10248,7 @@ mod tests {
                     nv2: false,
                     residency: true,
                     written: None,
+                    track: None,
                 },
                 mappings: [GuestRegionUffdMapping {
                     base_host_virt_addr: base as u64,
@@ -10911,6 +11180,126 @@ mod tests {
     }
 
     // =========================================================================
+    // Write tracking (`snapshot create`'s probe).
+    // =========================================================================
+
+    /// The `VmFlags` of the mapping that holds `addr`, from `/proc/self/smaps`.
+    fn vm_flags_at(addr: usize) -> String {
+        let smaps = std::fs::read_to_string("/proc/self/smaps").expect("reading smaps");
+        let mut inside = false;
+        for line in smaps.lines() {
+            if let Some((range, _)) = line.split_once(' ') {
+                if let Some((start, end)) = range.split_once('-') {
+                    if let (Ok(start), Ok(end)) = (
+                        usize::from_str_radix(start, 16),
+                        usize::from_str_radix(end, 16),
+                    ) {
+                        inside = (start..end).contains(&addr);
+                        continue;
+                    }
+                }
+            }
+            if inside {
+                if let Some(flags) = line.strip_prefix("VmFlags:") {
+                    return flags.trim().to_string();
+                }
+            }
+        }
+        panic!("no mapping in smaps holds 0x{addr:x}");
+    }
+
+    impl FaultAroundClone {
+        /// A COPY-mode clone of `region_pages` pages whose writes are tracked, as
+        /// `snapshot create`'s probe's are, registered as its handler registers it.
+        fn tracked(region_pages: usize) -> (Self, Uffd, Arc<WriteTracker>) {
+            let (mut clone, uffd) = Self::new(0, 0, region_pages);
+            let tracker = WriteTracker::new((clone.file_pages * Self::PAGE) as u64);
+            match &mut clone.source {
+                PageSource::Copy { track, .. } => *track = Some(tracker.clone()),
+                PageSource::Minor { .. } => unreachable!(),
+            }
+            assert!(
+                register_write_tracking(&uffd, &clone.mappings, &clone.source).unwrap(),
+                "a tracked clone was not registered for write-protect faults"
+            );
+            (clone, uffd, tracker)
+        }
+
+        /// A vCPU writes `value` to `region_page` and sleeps in its fault (a missing page, or
+        /// a write-protected one), the handler drains the userfaultfd once, and the write
+        /// returns.
+        fn write(&self, uffd: &Uffd, state: &mut VmState, region_page: usize, value: u8) {
+            let vcpu = FaultingWriter::spawn(self.region_addr(region_page), value);
+            vcpu.wait_until_asleep();
+            let outcome = drain_events(uffd, &self.ctx(), state).expect("serving the fault");
+            assert_eq!(outcome, DrainOutcome::QueueDrained);
+            vcpu.finish("the vCPU is still asleep after its write fault was served");
+        }
+    }
+
+    /// The probe's server records exactly the pages its clone writes: a page written first
+    /// (a missing fault with the write flag) and a page read and then written (a write-protect
+    /// fault on the read-only copy the read installed), and not a page only read or one never
+    /// touched. Every write lands, and every read sees the snapshot's bytes.
+    #[test]
+    fn a_tracked_clone_records_the_pages_it_writes_and_no_page_it_only_reads() {
+        let (clone, uffd, tracker) = FaultAroundClone::tracked(4);
+        let mut state = clone.state();
+        let page = FaultAroundClone::PAGE as u64;
+
+        assert_eq!(
+            clone.touch(&uffd, &mut state, 0),
+            1,
+            "page 0 holds the file's page 0"
+        );
+        clone.write(&uffd, &mut state, 1, 0xa1);
+        assert_eq!(clone.touch(&uffd, &mut state, 3), 4);
+        clone.write(&uffd, &mut state, 3, 0xa3);
+
+        // SAFETY: pages of this test's own mapping, all present now.
+        let read = |region_page| unsafe {
+            std::ptr::read_volatile(clone.region_addr(region_page) as *const u8)
+        };
+        assert_eq!((read(0), read(1), read(3)), (1, 0xa1, 0xa3));
+        assert_eq!(
+            tracker.runs(),
+            vec![(page, page), (3 * page, page)],
+            "the tracked set is not the pages written"
+        );
+        assert_eq!(
+            tracker.protect_faults(),
+            1,
+            "the read-then-write page reached the server once, as a write-protect fault"
+        );
+        assert_eq!(resident_pages(clone.region_addr(0), 4), vec![0, 1, 3]);
+    }
+
+    /// Write-protection is registered for the probe's clone only. A clone that is not tracked
+    /// keeps the missing-only registration its VMM made, so its writes never fault on the
+    /// server, which is what every serve and every other restore runs.
+    #[test]
+    fn only_a_tracked_clone_is_registered_for_write_protect_faults() {
+        let (plain, plain_uffd) = FaultAroundClone::new(0, 0, 2);
+        assert!(!register_write_tracking(&plain_uffd, &plain.mappings, &plain.source).unwrap());
+        let flags = vm_flags_at(plain.region_addr(0));
+        assert!(
+            flags.split(' ').any(|flag| flag == "um"),
+            "not registered: {flags}"
+        );
+        assert!(
+            !flags.split(' ').any(|flag| flag == "uw"),
+            "an untracked clone is write-protected: {flags}"
+        );
+
+        let (tracked, _uffd, _tracker) = FaultAroundClone::tracked(2);
+        let flags = vm_flags_at(tracked.region_addr(0));
+        assert!(
+            flags.split(' ').any(|flag| flag == "uw"),
+            "the tracked clone is not registered for write-protect faults: {flags}"
+        );
+    }
+
+    // =========================================================================
     // Fault-around (`--uffd-fault-around`).
     // =========================================================================
 
@@ -10987,6 +11376,7 @@ mod tests {
                     replay_threads: ReplayThreads::ONE,
                     replay_limit: ReplayLimit::NONE,
                     nv2: false,
+                    track_writes: None,
                 },
             )
         };
@@ -11100,6 +11490,7 @@ mod tests {
             nv2: false,
             residency: true,
             written: None,
+            track: None,
         };
         let ctx = |page_size: usize| VmContext {
             vm_id: "fault-around-page-size",
@@ -11265,6 +11656,7 @@ mod tests {
                     nv2: false,
                     residency: true,
                     written: None,
+                    track: None,
                 },
                 mappings: [GuestRegionUffdMapping {
                     base_host_virt_addr: (base + guard_pages * Self::PAGE) as u64,
@@ -11600,6 +11992,7 @@ mod tests {
                     nv2: false,
                     residency: true,
                     written: None,
+                    track: None,
                 }),
                 source_uffd,
                 source_base,
@@ -14576,6 +14969,7 @@ mod tests {
             nv2: false,
             residency: true,
             written: None,
+            track: None,
         };
         // Region A is four pages that hold file pages 8 to 11. Region B follows it in the
         // address space and holds file pages 40 to 43. Only the arithmetic is under test:
@@ -15344,6 +15738,7 @@ mod tests {
             nv2,
             residency: true,
             written: None,
+            track: None,
         };
         let (plain, nv2) = (source(false), source(true));
         let base = usize::try_from(host_page_size()).expect("a host page size");
@@ -15460,6 +15855,7 @@ mod tests {
                 replay_threads: ReplayThreads::ONE,
                 replay_limit: ReplayLimit::NONE,
                 nv2: false,
+                track_writes: None,
             },
         )
         .await
@@ -15519,6 +15915,7 @@ mod tests {
                     replay_threads: ReplayThreads::ONE,
                     replay_limit: ReplayLimit::NONE,
                     nv2: false,
+                    track_writes: None,
                 },
             )
             .await
@@ -15593,6 +15990,7 @@ mod tests {
             nv2: false,
             residency: true,
             written: None,
+            track: None,
         };
         let mut state = clone.state();
 

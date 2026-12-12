@@ -2342,9 +2342,11 @@ pub struct SnapshotRunArgs {
     #[arg(skip = true)]
     pub inherit_recorded_hook: bool,
 
-    /// Run as `snapshot create`'s write-set probe: restore on the File backend as the clone
-    /// that records, publish its set as the generation's provisional one, and stop once it has
-    /// recorded.
+    /// Run as `snapshot create`'s probe: restore through a copy-mode memory server that
+    /// records the snapshot's working set and tracks the clone's writes with userfaultfd
+    /// write-protection, claim the write-set recording, publish the pages written as the
+    /// generation's provisional write set, and stop once that is published and the clone is
+    /// healthy.
     /// Refused when this restore would not record one. A serve's clone (`--pid`) never
     /// records one; `requires = "snapshot"` would not refuse it, because clap waives a
     /// requirement that conflicts with an argument given.

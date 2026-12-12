@@ -61,14 +61,17 @@
 //!
 //! A snapshot of a VM that has no parent (a cold boot), or whose parent has no set, has nothing
 //! to inherit. `snapshot create` then gives it a provisional set before it returns, with a probe
-//! clone of its own (`snapshot run --write-set-probe`) that claims the recording, records as any
-//! first clone would, publishes the result as the provisional set and stops itself. The probe
-//! is not a clone of the workload's real traffic, so its set is replaced like an inherited one:
-//! the first clone takes the claim, restores with no set and records the generation's own. The
-//! probe runs the workload once: its container resumes, the snapshot's restore hook runs and
-//! its network is open for the seconds it runs. It costs the create about 2 s (a 256 MiB
-//! nginx guest), so the podman snapshot cache's creates, which a first run waits on, do not
-//! run it.
+//! clone of its own (`snapshot run --write-set-probe`) that claims the recording, publishes the
+//! pages it wrote in its first [`RECORD_AFTER`] as the provisional set, and stops itself. The
+//! probe restores through a copy-mode memory server, which also records the snapshot's UFFD
+//! working set from it, so one restore gives the snapshot both sets. A copy-mode clone's guest
+//! memory is anonymous, so its page tables cannot tell a written page from a read one; the
+//! server tracks the writes with userfaultfd write-protection instead (`uffd::WriteTracker`).
+//! The probe is not a clone of the workload's real traffic, so its write set is replaced like an
+//! inherited one: the first File-backend clone takes the claim, restores with no set and records
+//! the generation's own. The probe runs the workload once: its container resumes, the
+//! snapshot's restore hook runs and its network is open for the seconds it runs. The podman
+//! snapshot cache's creates, which a first run waits on, do not run it.
 
 use anyhow::{Context, Result};
 use std::io::{Read, Seek, SeekFrom};
@@ -248,6 +251,14 @@ impl Claim {
             pagemap,
         })
     }
+
+    /// Publishes `runs`, byte runs of the memory image that a clone wrote, as the generation's
+    /// provisional set: `snapshot create`'s probe, whose server tracked the writes
+    /// (`uffd::WriteTracker`) because a copy-mode clone's page tables cannot tell them. The
+    /// same checks as [`Recording::record`] apply.
+    pub fn publish_provisional(self, runs: Vec<(u64, u64)>) -> Result<usize> {
+        publish_runs(&self.target, runs, true)
+    }
 }
 
 /// A claimed recording: the claim's lock, held until the recording ends or is dropped, and the
@@ -265,18 +276,7 @@ impl Recording {
     /// (it exited, or the generation was replaced), when it wrote nothing, when the set is over
     /// the bound, or when the generation on disk is no longer the one restored. An empty set or
     /// one over the bound marks the generation, so no later clone records it again.
-    pub fn record(self) -> Result<usize> {
-        self.publish(false)
-    }
-
-    /// [`Self::record`], published as the generation's provisional set instead of its own:
-    /// `snapshot create`'s probe. Restores take it until a clone records the
-    /// generation's own set, which replaces it, as with a set inherited from a parent.
-    pub fn record_provisional(self) -> Result<usize> {
-        self.publish(true)
-    }
-
-    fn publish(mut self, provisional: bool) -> Result<usize> {
+    pub fn record(mut self) -> Result<usize> {
         let mut maps = String::new();
         self.maps.read_to_string(&mut maps)?;
         let runs = written_runs(
@@ -286,52 +286,59 @@ impl Recording {
             self.target.inode,
         )?
         .context("the VMM maps no memory image of the restored generation")?;
-        if runs.is_empty() {
-            let why = "the VMM wrote no page of the memory image";
-            self.target.mark_unrecordable(why);
-            anyhow::bail!(why);
-        }
-        let bytes: u64 = runs.iter().map(|(_, length)| length).sum();
-        let image = std::fs::metadata(&self.target.canonical)?.len();
-        if bytes > image / MAX_SET_FRACTION {
-            let why = format!(
-                "the clone wrote {bytes} of the image's {image} bytes, more than \
-                 1/{MAX_SET_FRACTION}; no write set is recorded"
-            );
-            self.target.mark_unrecordable(&why);
-            anyhow::bail!(why);
-        }
-        let now = sidecar_path(
-            self.target.sidecar.parent().unwrap_or(Path::new(".")),
-            &self.target.memory,
-            &self.target.config,
-        )?;
-        anyhow::ensure!(
-            now == self.target.sidecar,
-            "the snapshot generation changed since the restore; no write set is recorded"
-        );
-        let mut text = String::new();
-        for (offset, length) in &runs {
-            text.push_str(&format!("{offset} {length}\n"));
-        }
-        let destination = if provisional {
-            self.target.provisional()
-        } else {
-            self.target.sidecar.clone()
-        };
-        let mut temporary = destination.clone().into_os_string();
-        temporary.push(format!(".{}.tmp", uuid::Uuid::new_v4()));
-        let temporary = PathBuf::from(temporary);
-        std::fs::write(&temporary, text)
-            .with_context(|| format!("writing {}", temporary.display()))?;
-        std::fs::rename(&temporary, &destination).with_context(|| {
-            let _ = std::fs::remove_file(&temporary);
-            format!("installing {}", destination.display())
-        })?;
-        // The provisional set stays: a restore that picked it before this publish loads it
-        // after (the module doc), and every restore planned from now on takes the own set.
-        Ok(runs.len())
+        publish_runs(&self.target, runs, false)
     }
+}
+
+/// Publishes `runs` as the set of the generation `target` names, its own or its provisional
+/// one. Publishes nothing, and says why, when the clone wrote nothing, when the set is over the
+/// bound, or when the generation on disk is no longer the one restored. An empty set or one over
+/// the bound marks the generation, so no later clone records it again.
+fn publish_runs(target: &Target, runs: Vec<(u64, u64)>, provisional: bool) -> Result<usize> {
+    if runs.is_empty() {
+        let why = "the VMM wrote no page of the memory image";
+        target.mark_unrecordable(why);
+        anyhow::bail!(why);
+    }
+    let bytes: u64 = runs.iter().map(|(_, length)| length).sum();
+    let image = std::fs::metadata(&target.canonical)?.len();
+    if bytes > image / MAX_SET_FRACTION {
+        let why = format!(
+            "the clone wrote {bytes} of the image's {image} bytes, more than \
+             1/{MAX_SET_FRACTION}; no write set is recorded"
+        );
+        target.mark_unrecordable(&why);
+        anyhow::bail!(why);
+    }
+    let now = sidecar_path(
+        target.sidecar.parent().unwrap_or(Path::new(".")),
+        &target.memory,
+        &target.config,
+    )?;
+    anyhow::ensure!(
+        now == target.sidecar,
+        "the snapshot generation changed since the restore; no write set is recorded"
+    );
+    let mut text = String::new();
+    for (offset, length) in &runs {
+        text.push_str(&format!("{offset} {length}\n"));
+    }
+    let destination = if provisional {
+        target.provisional()
+    } else {
+        target.sidecar.clone()
+    };
+    let mut temporary = destination.clone().into_os_string();
+    temporary.push(format!(".{}.tmp", uuid::Uuid::new_v4()));
+    let temporary = PathBuf::from(temporary);
+    std::fs::write(&temporary, text).with_context(|| format!("writing {}", temporary.display()))?;
+    std::fs::rename(&temporary, &destination).with_context(|| {
+        let _ = std::fs::remove_file(&temporary);
+        format!("installing {}", destination.display())
+    })?;
+    // The provisional set stays: a restore that picked it before this publish loads it
+    // after (the module doc), and every restore planned from now on takes the own set.
+    Ok(runs.len())
 }
 
 /// The write-set sidecar, in `snapshot_dir`, of the generation whose memory image is `memory`
@@ -627,17 +634,10 @@ mod tests {
             .reserve()
             .unwrap()
             .expect("a fresh generation is claimable");
-        let bytes = map(&memory, 0, 16, &[1, 2], &[]);
         assert_eq!(
-            probe
-                .open(std::process::id())
-                .unwrap()
-                .record_provisional()
-                .unwrap(),
+            probe.publish_provisional(vec![(PAGE, 2 * PAGE)]).unwrap(),
             1
         );
-        // SAFETY: the mapping made above.
-        unsafe { libc::munmap(bytes.cast(), 16 * PAGE as usize) };
         assert_eq!(
             target.recorded(),
             None,
