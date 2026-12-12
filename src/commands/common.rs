@@ -4746,7 +4746,7 @@ pub async fn restore_from_snapshot(
                 );
             }
             // One restore per memory file reads it into the page cache on a thread of its own
-            // (`uffd::file_warmup`); this restore does not wait for it. The manager holds the
+            // (`firecracker::file_warmup`); this restore does not wait for it. The manager holds the
             // read, so it ends with this VMM, a kill after a rejected load included. Its lock
             // directory is the store owner's, whoever makes it first.
             match crate::runtime_dir::make_store_dir(

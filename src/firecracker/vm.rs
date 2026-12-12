@@ -412,9 +412,9 @@ pub struct VmManager {
     /// its page cache alone. It belongs to the VMM process, not to fcvm: it is dropped when
     /// that process exits or is reaped, and when [`Self::start`] launches another one.
     memory_in_use: Option<std::fs::File>,
-    /// The read-ahead of the memory file this VMM maps (`uffd::file_warmup`), ended with
+    /// The read-ahead of the memory file this VMM maps (`firecracker::file_warmup`), ended with
     /// the mark by [`Self::release_memory`].
-    memory_read_ahead: Option<crate::uffd::file_warmup::Reader>,
+    memory_read_ahead: Option<crate::firecracker::file_warmup::Reader>,
     /// Repeats the running VMM's ERROR lines from its log ([`FirecrackerLogFollower`]); stopped
     /// with the process, after one last read.
     log_follower: Option<(
@@ -481,11 +481,11 @@ impl VmManager {
     }
 
     /// Read the memory file this VMM maps into the page cache, once per memory file across
-    /// restores (`uffd::file_warmup`), holding the read-ahead lock in `lock_dir` for as long
+    /// restores (`firecracker::file_warmup`), holding the read-ahead lock in `lock_dir` for as long
     /// as this VMM process runs. Ends with the process, as the in-use mark does, so a cold
     /// boot after a rejected load does not keep reading the deleted file.
     pub fn read_memory_ahead(&mut self, memory_path: &Path, lock_dir: &Path) {
-        self.memory_read_ahead = crate::uffd::file_warmup::start(memory_path, lock_dir);
+        self.memory_read_ahead = crate::firecracker::file_warmup::start(memory_path, lock_dir);
     }
 
     /// End the in-use mark and the read-ahead of the memory file: the VMM process that maps

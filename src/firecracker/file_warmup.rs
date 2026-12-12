@@ -63,7 +63,7 @@ use std::time::Instant;
 
 use tracing::{debug, info, warn};
 
-use super::warmup::{
+use crate::uffd::warmup::{
     request_read, unpaced_budget, Pacer, Probe, Request, IN_FLIGHT_BYTES, REQUEST_BYTES,
 };
 

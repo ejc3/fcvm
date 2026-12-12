@@ -1,6 +1,7 @@
 pub mod api;
 pub mod config;
 pub mod error_text;
+pub(crate) mod file_warmup;
 pub mod vm;
 
 pub use api::FirecrackerClient;

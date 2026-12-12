@@ -95,7 +95,7 @@ const BOOT_PREFIX: &str = "boot-";
 pub const VM_DIR: &str = "vm";
 
 /// The runtime directory's directory of File restores' read-ahead locks
-/// (`uffd::file_warmup`), made by [`make_store_dir`].
+/// (`firecracker::file_warmup`), made by [`make_store_dir`].
 pub const FILE_WARMUP_DIR: &str = "file-warmup";
 
 /// The directory of the data directory that holds the store's markers: the layout number,

@@ -124,18 +124,72 @@ pub fn open_shared_lock_file(path: &std::path::Path) -> std::io::Result<std::fs:
 /// Open or create a lock file that root and the store's owner both open, whichever of them
 /// creates it: mode 0666 set by fchmod after the open, so the umask does not decide it (only
 /// the file's creator, or root, can change it; for anyone else the fchmod fails and changes
-/// nothing). Never truncated: a lock file holds nothing, and an O_TRUNC open takes the inode
-/// lock for writing and changes the file. Every start and stop of a VM opened the host-wide
-/// lock of an earlier layout that way, and at the teardown of 1000 clones that queued 1,075
-/// waiters for 6 s each.
+/// nothing).
+///
+/// The directory can be the store owner's, and root opens these locks too, so the last
+/// component is never followed: an existing entry is opened without O_CREAT, with
+/// O_NOFOLLOW (a symlink is refused) and O_NONBLOCK (a FIFO does not block the open), and
+/// is refused unless it is a regular file with one link, before the fchmod; a missing one
+/// is created with O_EXCL. Without that, an owner who planted a symlink at a lock's name
+/// had root's fchmod make the link's target 0666.
+///
+/// An existing lock is opened without O_CREAT for the reason `open_shared_lock_file` gives:
+/// an O_CREAT open takes the directory's inode lock for writing even when the file exists,
+/// so every start opening one lock that way took turns on its directory. Never truncated: a
+/// lock file holds nothing, and an O_TRUNC open takes the inode lock for writing and changes
+/// the file. Every start and stop of a VM opened the host-wide lock of an earlier layout
+/// that way, and at the teardown of 1000 clones that queued 1,075 waiters for 6 s each.
 pub fn open_lock_file_for_all_users(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .mode(0o666)
-        .open(path)?;
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::io::AsRawFd;
+    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    // Created between our two opens by another process: open what it made.
+    let mut file = None;
+    for _ in 0..2 {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(flags)
+            .open(path)
+        {
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            opened => {
+                file = Some(opened?);
+                break;
+            }
+        }
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o666)
+            .custom_flags(flags)
+            .open(path)
+        {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            opened => {
+                file = Some(opened?);
+                break;
+            }
+        }
+    }
+    let file = file.ok_or_else(|| {
+        Error::other(format!(
+            "{} appeared and disappeared while it was opened",
+            path.display()
+        ))
+    })?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() || meta.nlink() != 1 {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "{} is not a lock file: not a regular file with one link",
+                path.display()
+            ),
+        ));
+    }
+    // Back to blocking I/O: O_NONBLOCK was only for the open.
+    unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, 0) };
     let _ = file.set_permissions(std::fs::Permissions::from_mode(0o666));
     Ok(file)
 }
@@ -1556,6 +1610,39 @@ impl TerminalInterrupt {
             "{what} ended with {status}, not the SIGTERM sent to it: a terminal's Ctrl+C \
              reached it (its process group {child_group}, the spawner's {group})"
         );
+    }
+}
+
+#[cfg(test)]
+mod lock_file_for_all_users_tests {
+    use super::open_lock_file_for_all_users;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A symlink planted at a lock's name is refused, and its target keeps its mode.
+    /// RED BEFORE THE FIX (CodeRabbit on #2532, src/uffd/file_warmup.rs:132): the open
+    /// followed the link and the fchmod made the target 0666.
+    #[test]
+    fn a_symlink_at_a_locks_name_is_refused_and_its_target_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("secret");
+        std::fs::write(&target, b"x").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let lock = dir.path().join("a.lock");
+        std::os::unix::fs::symlink(&target, &lock).unwrap();
+        assert!(open_lock_file_for_all_users(&lock).is_err());
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "the link's target is now {mode:o}");
+    }
+
+    /// A missing lock is created 0666, and an existing one is opened as it is.
+    #[test]
+    fn a_lock_is_made_once_and_opened_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("a.lock");
+        drop(open_lock_file_for_all_users(&lock).unwrap());
+        let mode = std::fs::metadata(&lock).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o666);
+        drop(open_lock_file_for_all_users(&lock).unwrap());
     }
 }
 
