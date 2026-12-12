@@ -151,6 +151,14 @@ pub struct KernelProfile {
     #[serde(default)]
     pub guest_kvm: bool,
 
+    /// The guest's memory in MiB when `podman run` is given no `--mem` (None: the 1024 MiB
+    /// of `cli::args::DEFAULT_MEM_MIB`). The nested profile sets room for an inner VM of the
+    /// default size plus what the guest itself runs: an inner VM is anonymous memory in its
+    /// host, so one of 1024 MiB in a guest of 1024 MiB was OOM-killed once it used most of
+    /// its memory (#2490).
+    #[serde(default)]
+    pub default_mem_mib: Option<u32>,
+
     /// Root filesystem type: "ext4" (default) or "btrfs"
     /// When "btrfs", the rootfs is converted from ext4 to btrfs before setup VM boot.
     #[serde(default)]

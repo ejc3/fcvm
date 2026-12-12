@@ -338,6 +338,24 @@ fn validate_balloon_target(balloon: Option<u32>, mem: u32) -> Result<()> {
     Ok(())
 }
 
+/// The guest's memory in MiB: `--mem`, else the kernel profile's `default_mem_mib`, else
+/// `DEFAULT_MEM_MIB`. Resolved before the snapshot key is made, so a run that names the
+/// profile's default and one that leaves it out share their snapshots.
+fn resolve_mem(flag: Option<u32>, kernel_profile: Option<&str>) -> Result<u32> {
+    if let Some(mem) = flag {
+        return Ok(mem);
+    }
+    let profile = crate::setup::get_kernel_profile(kernel_profile.unwrap_or("default"))?;
+    Ok(profile_default_mem(profile.as_ref()))
+}
+
+/// What `resolve_mem` gives a run with no `--mem` under `profile`.
+fn profile_default_mem(profile: Option<&crate::setup::rootfs::KernelProfile>) -> u32 {
+    profile
+        .and_then(|profile| profile.default_mem_mib)
+        .unwrap_or(crate::cli::args::DEFAULT_MEM_MIB)
+}
+
 /// Whether this invocation restores a pre-start snapshot it finds. A `podman run` does.
 /// So does a `podman prepare`: the snapshot is taken before the container starts, so a
 /// prepare boots from it to the same point a cold boot reaches after the image import,
@@ -1142,7 +1160,7 @@ fn snapshot_restore_args(
         startup_snapshot_base_key: startup_snapshot_base_key.filter(|_| args.gpu.is_empty()),
         cpu: Some(args.cpu),
         label: args.label.clone(),
-        mem: Some(args.mem),
+        mem: Some(args.mem_mib()),
         balloon: args.balloon,
         firecracker_bin,
         firecracker_args,
@@ -1708,14 +1726,15 @@ async fn prepare_vm_for_lifecycle(
     validate_vm_name(&args.name).context("invalid VM name")?;
     crate::network::require_routed_for_address(args.network.into(), args.ipv6_address)?;
 
+    args.mem = Some(resolve_mem(args.mem, args.kernel_profile.as_deref())?);
     // Validate hugepages memory alignment (2MB pages require even MiB)
-    if args.hugepages && !args.mem.is_multiple_of(2) {
+    if args.hugepages && !args.mem_mib().is_multiple_of(2) {
         bail!(
             "--mem {} is not divisible by 2: hugepages requires 2MB-aligned memory size",
-            args.mem
+            args.mem_mib()
         );
     }
-    validate_balloon_target(args.balloon, args.mem)?;
+    validate_balloon_target(args.balloon, args.mem_mib())?;
     validate_free_page_reporting(&args)?;
     validate_nfs_network(&args)?;
     // Refuse a bad --pmem before the snapshot cache is looked up, so a cache hit
@@ -1788,7 +1807,7 @@ async fn prepare_vm_for_lifecycle(
         args.cpu = host_cpus;
         info!("Using host CPUs (capped at 32): {}", args.cpu);
     }
-    info!("VM memory: {} MiB", args.mem);
+    info!("VM memory: {} MiB", args.mem_mib());
 
     // Build RuntimeConfig from kernel profile (replaces env var config passing)
     // Uses explicit --kernel-profile if given, otherwise falls back to "default" profile
@@ -2189,7 +2208,7 @@ async fn prepare_vm_for_lifecycle(
                 // The startup snapshot of a restored VM is a diff on this pre-start snapshot.
                 target.free_at_start = check_snapshot_space_before_boot(
                     "podman prepare's startup snapshot",
-                    args.mem,
+                    args.mem_mib(),
                     true,
                     Some(target),
                 )
@@ -2254,7 +2273,7 @@ async fn prepare_vm_for_lifecycle(
             if let Some(target) = prepare_target.as_mut() {
                 target.free_at_start = check_snapshot_space_before_boot(
                     "podman prepare's startup snapshot",
-                    args.mem,
+                    args.mem_mib(),
                     false,
                     Some(target),
                 )
@@ -2262,7 +2281,7 @@ async fn prepare_vm_for_lifecycle(
             } else if !args.gpu.is_empty() {
                 check_snapshot_space_before_boot(
                     "the pre-start snapshot that --gpu restores with its devices attached",
-                    args.mem,
+                    args.mem_mib(),
                     false,
                     None,
                 )
@@ -2330,7 +2349,7 @@ async fn prepare_vm_for_lifecycle(
     // Create VM state
     // Note: env vars are NOT stored in state (they may contain secrets and state is world-readable)
     // Instead, env is passed directly to MMDS at VM start time
-    let mut vm_state = VmState::new(vm_id.clone(), args.image.clone(), args.cpu, args.mem);
+    let mut vm_state = VmState::new(vm_id.clone(), args.image.clone(), args.cpu, args.mem_mib());
     vm_state.name = Some(vm_name.clone());
     vm_state.confinement = decision.confinement().cloned();
     vm_state.config.volumes = args.map.clone();
@@ -4726,7 +4745,7 @@ mod tests {
         RunArgs {
             name: "test".to_string(),
             cpu: 2,
-            mem: 2048,
+            mem: Some(2048),
             rootfs_size: "10G".to_string(),
             map: vec![],
             disk: vec![],
@@ -5764,6 +5783,38 @@ mod tests {
         )));
     }
 
+    /// A nested guest given no `--mem` has room for an inner VM of the default size and
+    /// for what it runs itself, on both architectures (#2490). At the default 1024 MiB its
+    /// kernel OOM-killed an inner VM of the default size that used most of its memory.
+    /// `NESTED_GUEST_OWN_MIB` bounds what the nested guest takes besides the inner VM: in
+    /// `test_nested_default_l2_fills_its_memory_in_a_default_l1` on arm64, a 2048 MiB guest
+    /// whose inner VM's Firecracker held 1023 MiB had 661 MiB available, so the kernel's
+    /// reservation and the guest's own processes took 364 MiB.
+    #[test]
+    fn a_nested_guest_without_mem_has_room_for_a_default_size_inner_vm() {
+        const NESTED_GUEST_OWN_MIB: u32 = 512;
+        use crate::cli::args::DEFAULT_MEM_MIB;
+        let plan: crate::setup::rootfs::Plan =
+            toml::from_str(crate::setup::rootfs::EMBEDDED_CONFIG).unwrap();
+        for arch in ["arm64", "amd64"] {
+            let nested = &plan.kernel_profiles["nested"][arch];
+            let mem = profile_default_mem(Some(nested));
+            assert!(
+                mem >= DEFAULT_MEM_MIB + NESTED_GUEST_OWN_MIB,
+                "nested.{arch}: a guest with no --mem gets {mem} MiB, under an inner VM's \
+                 {DEFAULT_MEM_MIB} MiB plus its own {NESTED_GUEST_OWN_MIB} MiB"
+            );
+            let default = &plan.kernel_profiles["default"][arch];
+            assert_eq!(profile_default_mem(Some(default)), DEFAULT_MEM_MIB);
+        }
+        assert_eq!(profile_default_mem(None), DEFAULT_MEM_MIB);
+        // --mem wins, and is taken without reading any profile.
+        assert_eq!(
+            resolve_mem(Some(512), Some("no-such-profile")).unwrap(),
+            512
+        );
+    }
+
     /// A balloon target above the guest's memory is refused before the snapshot
     /// cache is looked up, so the run fails the same way on a hit and on a miss.
     /// Firecracker refuses it on both paths, but only once the network and the VMM
@@ -5791,7 +5842,7 @@ mod tests {
             .expect("prepare_vm_for_lifecycle has no end");
         let prepare = &source[start..start + end];
         let checked = prepare
-            .find("validate_balloon_target(args.balloon, args.mem)?;")
+            .find("validate_balloon_target(args.balloon, args.mem_mib())?;")
             .expect("the balloon target is never checked");
         let looked_up = prepare
             .find("check_podman_snapshot(")

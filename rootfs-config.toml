@@ -673,6 +673,10 @@ cuda_checkpoint_sha256 = "707fa7f54136824d6c1d6dd724b9b1717610f831033c00d06da474
 description = "Nested virtualization support for running VMs inside VMs"
 # The guest runs KVM itself: its snapshots restore only under the host kernel that took them.
 guest_kvm = true
+# Memory of a guest of this profile started with no --mem: an inner VM of the default 1024
+# MiB plus what this guest runs itself. An inner VM's memory is anonymous memory here, and
+# one of 1024 MiB in a guest of 1024 MiB was OOM-killed once it used most of it (#2490).
+default_mem_mib = 2048
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
 kernel_sha = "1ed1be523a6e"
@@ -741,6 +745,10 @@ build_inputs = [
 description = "Nested virtualization support for running VMs inside VMs (x86_64)"
 # The guest runs KVM itself: its snapshots restore only under the host kernel that took them.
 guest_kvm = true
+# Memory of a guest of this profile started with no --mem: an inner VM of the default 1024
+# MiB plus what this guest runs itself. An inner VM's memory is anonymous memory here, and
+# one of 1024 MiB in a guest of 1024 MiB was OOM-killed once it used most of it (#2490).
+default_mem_mib = 2048
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
 kernel_sha = "5ae34522f29a"
