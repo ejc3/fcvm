@@ -318,3 +318,43 @@ fn make_build_writes_the_config_beside_its_binary_not_the_user_wide_one() {
         generate[0]
     );
 }
+
+/// The recipe lines of `target`: the tab-indented lines after its rule line (the one
+/// that is not a target-specific variable assignment).
+fn recipe<'a>(makefile: &'a str, target: &str) -> Vec<&'a str> {
+    let rule = format!("{target}:");
+    let lines: Vec<&str> = makefile.lines().collect();
+    let start = lines
+        .iter()
+        .position(|line| line.starts_with(&rule) && !line.contains(":="))
+        .unwrap_or_else(|| panic!("no rule for {target}"));
+    lines[start + 1..]
+        .iter()
+        .copied()
+        .take_while(|line| line.starts_with('\t'))
+        .collect()
+}
+
+/// `make setup-default`, and `make setup-fcvm` and every test target through it, leave
+/// the tmpfs base for VM states made. A host set up without it keeps its states in the
+/// data directory, where starts are slower (the quickstart's step 8 has the numbers).
+#[test]
+fn setup_default_makes_the_tmpfs_base_for_vm_states() {
+    let makefile = makefile();
+    let lines = recipe(&makefile, "setup-default");
+    assert!(
+        lines.iter().any(|line| forwards_config_dir(line)
+            && line.contains("./target/release/fcvm setup --runtime-dir")),
+        "setup-default does not run `$(SUDO_FCVM) ./target/release/fcvm setup --runtime-dir`:\n{}",
+        lines.join("\n")
+    );
+    let fcvm = makefile
+        .lines()
+        .find(|line| line.starts_with("setup-fcvm:") && !line.contains(":="))
+        .expect("a rule for setup-fcvm");
+    assert!(
+        fcvm.split_whitespace().skip(1).any(|word| word == "setup-default"),
+        "setup-fcvm no longer depends on setup-default, so the quickstart's \
+         `make setup-fcvm` would not make the base: {fcvm}"
+    );
+}
