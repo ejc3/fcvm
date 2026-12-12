@@ -20,7 +20,7 @@
 //! ```
 //!
 //! Messages are length-prefixed with a big-endian u32, followed by
-//! a bincode-serialized `WireRequest` or `WireResponse`.
+//! a `WireRequest` or `WireResponse` encoded by [`to_bytes`].
 
 mod request;
 mod response;
@@ -34,6 +34,19 @@ pub use wire::{
     now_nanos, read_message, read_message_async, write_message, write_message_async, Span,
     WireRequest, WireResponse, MAX_MESSAGE_SIZE,
 };
+
+/// Encode `value` as a frame's payload: bincode with its legacy configuration (little
+/// endian, fixed-width integers, no size limit), which is the encoding bincode 1 used.
+pub fn to_bytes<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, bincode::error::EncodeError> {
+    bincode::serde::encode_to_vec(value, bincode::config::legacy())
+}
+
+/// Decode a frame's payload written by [`to_bytes`]. Bytes after the value are ignored.
+pub fn from_bytes<T: serde::de::DeserializeOwned>(
+    data: &[u8],
+) -> Result<T, bincode::error::DecodeError> {
+    bincode::serde::decode_from_slice(data, bincode::config::legacy()).map(|(value, _)| value)
+}
 
 #[cfg(test)]
 mod tests {
