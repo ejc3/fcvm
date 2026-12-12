@@ -15,6 +15,13 @@
 //! adds to the time before the pause but not to the gated period. It changes no kernel state
 //! a resume has to undo. A file that cannot be read is reported and skipped; the warm-up
 //! never fails the prepare.
+//!
+//! Each file is read twice. One read leaves a page on the inactive list, where a source guest
+//! short of memory reclaims it before the pause: in one of four creates read once, chronyd
+//! (63 of 81 pages), chronyc (19 of 33) and libgnutls (365 of 531) were partly gone when the
+//! snapshot was taken. The second read marks each page accessed again, which moves it to the
+//! active list; four creates read twice kept every page of all three. The second pass took
+//! 2.3 ms.
 
 use std::collections::BTreeSet;
 use std::io::Read;
@@ -31,6 +38,7 @@ pub struct Warmed {
     pub bytes: u64,
     pub failed: Vec<(PathBuf, String)>,
     pub elapsed_ms: f64,
+    pub second_ms: f64,
 }
 
 /// The files a restore execs or maps: chronyd and chronyc, the libraries the dynamic loader
@@ -70,6 +78,13 @@ pub fn warm(files: &BTreeSet<PathBuf>) -> Warmed {
             Err(error) => warmed.failed.push((real, error.to_string())),
         }
     }
+    // A second read of each page marks it accessed again, which moves a page the first pass
+    // left on the inactive list to the active list.
+    let second = Instant::now();
+    for real in &seen {
+        let _ = read_through(real);
+    }
+    warmed.second_ms = second.elapsed().as_secs_f64() * 1000.0;
     warmed.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     warmed
 }
@@ -78,10 +93,11 @@ pub fn warm(files: &BTreeSet<PathBuf>) -> Warmed {
 pub fn warm_restore_files() -> Warmed {
     let warmed = warm(&restore_files());
     eprintln!(
-        "[fc-agent] restore warm-up read {} files, {} KiB, in {:.1} ms",
+        "[fc-agent] restore warm-up read {} files, {} KiB, in {:.1} ms (second pass {:.1} ms)",
         warmed.files,
         warmed.bytes / 1024,
-        warmed.elapsed_ms
+        warmed.elapsed_ms,
+        warmed.second_ms
     );
     for (path, error) in &warmed.failed {
         eprintln!(
