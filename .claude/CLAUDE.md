@@ -4001,12 +4001,14 @@ separately.
   for zeros it only reads. A write to the zero page is a copy-on-write fault, and on arm64
   its MMU-notifier invalidate unmaps the page from stage 2 and flushes the VM's TLB, in the
   vCPU or in the VMM thread whose block read lands there. Replaying one recorded set of a
-  256 MiB guest at 2000 clones, 512 at once, with the zero page for every hole: 673
-  clones a second, 0.219 CPU-s a start. With the write set's holes private: 901 a second,
-  0.147 CPU-s, and 9,496 private pages a clone against 9,510; the set named 181 of the 203
-  holes a clone wrote. A generation with no write set (one from before the create's probe,
-  or one whose create recorded none) gives every recorded hole the zero page. An NV2
-  clone, and hugetlb memory, get private copies of zeros for every hole.
+  256 MiB guest at 2000 clones, 512 at once, on a c9gd.metal-48xl with main's host kernel,
+  in two rounds, with the zero page for every hole: 717 and 756 clones a second, 0.202 and
+  0.180 CPU-s a start. With the write set's holes private: 886 and 908 a second, 0.157 and
+  0.144 CPU-s, and 9,550 and 9,292 private pages a clone against 9,554 and 9,311; the set
+  named 208 of the 231 and 122 of the 135 holes a clone wrote. A generation with no write
+  set (one from before the create's probe, or one whose create recorded none) gives every
+  recorded hole the zero page. An NV2 clone, and hugetlb memory, get private copies of zeros
+  for every hole.
   `hole_zero_filled_pages` on the replay line counts the recorded holes filled with zeros
   either way (also in `prefetched_pages`), `hole_written_private_pages` those of them the
   write set named, given private zeros, `hole_map_at_start` says
