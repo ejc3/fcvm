@@ -96,7 +96,7 @@ archives = [
 # Default Firecracker binary, for every kernel profile that does not set its
 # own firecracker_repo.
 # Built from the fork's patch chain on upstream Firecracker's main branch
-# (2a8d0138c, 2026-11-25, 1.19.0-dev). The branch is named for its upstream base
+# (9b58cc993, 2026-12-10, 1.19.0-dev). The branch is named for its upstream base
 # and only grows; a later base gets a new branch. What the chain adds to upstream:
 # - vsock: 16384 connections and a 2048-entry kill queue, for the egress proxy;
 # - the UffdMinor memory backend: clones map one sealed file of the snapshot's
@@ -190,7 +190,7 @@ archives = [
 # `--version` names what fcvm reads before it uses a field or flag:
 # +fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.block-queues.
 # Snapshots: upstream's format is 13.0.0, and the chain ends every state file
-# with a mark of its own layout (4 at this commit), checked before anything is
+# with a mark of its own layout (5 at this commit), checked before anything is
 # decoded. A file
 # without the mark, which is every file an earlier build wrote (formats 10, 12
 # and the nested builds' 13), and a file of another layout are refused with
@@ -198,8 +198,9 @@ archives = [
 # (SnapshotMetadata::firecracker_bin) while that file exists. A snapshot whose
 # binary is gone, or that records none, is loaded with this build, is refused,
 # and the error says to re-create it or pass --firecracker-bin. An earlier
-# build refuses a file of this one: its decode fails ("bitcode error" from the
-# v1.17.0-based builds, default and nested).
+# build refuses a file of this one: the chain on 2a8d0138c (layout 4) by its
+# mark, and the v1.17.0-based builds, default and nested, when the decode fails
+# ("bitcode error").
 # `fcvm setup` builds this automatically; `find_firecracker()` uses it.
 # `commit` is required. Setup keeps a binary already built for it without
 # contacting the remote. Otherwise it fetches the commit by its hash, which
