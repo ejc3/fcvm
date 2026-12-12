@@ -4739,6 +4739,27 @@ pub async fn restore_from_snapshot(
             }
         }
 
+        // The write set Firecracker populates before the VM runs is read into the page cache
+        // first (`storage::write_set::read_ahead`), so a burst of restores of a memory file
+        // that is not cached does not fault it from disk in every Firecracker's main thread.
+        if let MemoryBackend::File {
+            memory_path,
+            write_set: Some(write_set),
+        } = &restore_config.memory_backend
+        {
+            if write_set.is_file() {
+                match crate::storage::write_set::read_ahead_file(memory_path, write_set) {
+                    Ok((requests, bytes)) => {
+                        debug!(requests, bytes, "asked the kernel to read the write set ahead")
+                    }
+                    Err(error) => warn!(
+                        error = %format!("{error:#}"),
+                        "could not ask the kernel to read the write set ahead"
+                    ),
+                }
+            }
+        }
+
         let client = vm_manager.client()?;
 
         // Load snapshot with configured memory backend and network override
@@ -10514,6 +10535,35 @@ mod tests {
                 "prepare_clone_substrate calls {listing} itself"
             );
         }
+    }
+
+    /// A File-backend restore asks the kernel to read its write set into the page cache before
+    /// it loads the snapshot, so Firecracker's populate of those pages does not read them from
+    /// disk in every restore of a burst.
+    ///
+    /// RED ON THE PREVIOUS TREE: the restore loaded the snapshot with no read-ahead.
+    #[test]
+    fn a_file_restore_reads_its_write_set_ahead_before_the_load() {
+        let source = include_str!("common.rs");
+        let code = &source[..source.find("#[cfg(test)]\nmod tests {").unwrap()];
+        let ahead = code
+            .find("crate::storage::write_set::read_ahead_file(memory_path, write_set)")
+            .expect("the restore does not read its write set ahead");
+        let load = code[ahead..]
+            .find("let client = vm_manager.client()?;")
+            .expect("no snapshot load after the read-ahead");
+        let mark = code
+            .find("vm_manager.mark_memory_in_use(memory_path)")
+            .expect("the memory file's mark");
+        assert!(
+            mark < ahead,
+            "the read-ahead runs before the memory file is marked in use"
+        );
+        assert!(
+            !code[ahead..ahead + load].contains("SnapshotLoad"),
+            "the snapshot is loaded before the read-ahead"
+        );
+        assert_eq!(code.matches("read_ahead_file(").count(), 1);
     }
 
     /// The extra disks a clone reflinks into its disk directory are made while holding one of

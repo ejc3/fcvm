@@ -382,6 +382,55 @@ pub fn parse(text: &str) -> Result<Vec<(u64, u64)>> {
         .collect()
 }
 
+/// The most one readahead request asks for. The kernel truncates a `POSIX_FADV_WILLNEED`
+/// request to `max(io_pages, ra_pages)` and still returns 0 (see `uffd::warmup`), so a longer
+/// range is asked for in pieces of this size.
+const READ_AHEAD_REQUEST: u64 = 128 << 10;
+
+/// Ask the kernel to read the ranges of the write set `text` of the memory file `memory` into
+/// the page cache, before a File-backend restore loads it. Firecracker populates those pages
+/// writable before the VM runs (`MADV_POPULATE_WRITE` in its main thread), and with the memory
+/// file not in the page cache every one of a burst's restores faults them from disk: 2000
+/// restores at 512 at once cost 0.288 to 0.309 CPU-s a start with the file dropped, against
+/// 0.145 to 0.167 with it cached, almost all of the difference in Firecracker's main threads.
+/// Returns when the reads are queued; a cached range costs one call and no read. Returns the
+/// requests made and the bytes they cover.
+pub fn read_ahead(
+    text: &str,
+    mut advise: impl FnMut(u64, u64) -> std::io::Result<()>,
+) -> Result<(u64, u64)> {
+    let (mut requests, mut bytes) = (0, 0);
+    for (offset, length) in parse(text)? {
+        let end = offset.saturating_add(length);
+        let mut at = offset;
+        while at < end {
+            let len = READ_AHEAD_REQUEST.min(end - at);
+            advise(at, len).with_context(|| format!("asking for {len} bytes at {at}"))?;
+            requests += 1;
+            bytes += len;
+            at += len;
+        }
+    }
+    Ok((requests, bytes))
+}
+
+/// [`read_ahead`] of the write set at `write_set` into the page cache of `memory`.
+pub fn read_ahead_file(memory: &Path, write_set: &Path) -> Result<(u64, u64)> {
+    use nix::fcntl::{posix_fadvise, PosixFadviseAdvice};
+    let text = std::fs::read_to_string(write_set)
+        .with_context(|| format!("reading {}", write_set.display()))?;
+    let file =
+        std::fs::File::open(memory).with_context(|| format!("opening {}", memory.display()))?;
+    read_ahead(&text, |offset, len| {
+        let (Ok(offset), Ok(len)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len))
+        else {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        };
+        posix_fadvise(&file, offset, len, PosixFadviseAdvice::POSIX_FADV_WILLNEED)
+            .map_err(std::io::Error::from)
+    })
+}
+
 /// Gives the new generation `child` the set `parent_text` of its parent, whose memory image is
 /// `parent_len` bytes, as its provisional set. Written while the create still holds the new
 /// generation's lock exclusively, so no restore of it starts before the set is there. Returns
@@ -501,6 +550,30 @@ fn written_runs(
 mod tests {
     use super::*;
     use std::os::fd::AsRawFd;
+
+    /// Every byte of every range is asked for once, in requests of at most
+    /// [`READ_AHEAD_REQUEST`], since the kernel truncates a longer one.
+    #[test]
+    fn read_ahead_asks_for_every_range_in_pieces_the_kernel_reads_whole() {
+        let text = "0 4096\n1048576 300000\n";
+        let mut asked = Vec::new();
+        let done = read_ahead(text, |offset, len| {
+            asked.push((offset, len));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            asked,
+            vec![
+                (0, 4096),
+                (1048576, 131072),
+                (1179648, 131072),
+                (1310720, 37856)
+            ]
+        );
+        assert_eq!(done, (4, 4096 + 300000));
+        assert!(read_ahead("0 4096\nnot a range\n", |_, _| Ok(())).is_err());
+    }
 
     /// A snapshot directory (its name holds a space, as a path in `maps` may) with a memory
     /// image of `pages` pages and a config.
