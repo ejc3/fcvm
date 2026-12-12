@@ -320,7 +320,7 @@ CONTAINER_RUN := $(CONTAINER_RUN_BASE) --ulimit nproc=65536:65536 --pids-limit=6
 	_test-unit _test-agent-unit _test-fast _test-all _test-root _setup-fcvm _bench \
 	container-build container-test container-test-unit container-test-fast container-test-all container-test-fc-mock \
 	container-setup-fcvm container-shell container-clean container-bench \
-	cargo-target-link build-host-tools setup-btrfs setup-default release-default-kernel setup-fcvm setup-gpu setup-phone phone-emulator phone-system-image phone-test phone-app-test gpu-residue-test gpu-routed-test setup-cloud-hypervisor setup-passt setup-pjdfstest setup-hugepages bench bench-vm bench-hugepages bench-hugepages-test \
+	cargo-target-link build-host-tools setup-btrfs setup-default release-default-kernel setup-fcvm setup-gpu gpu-host setup-phone phone-emulator phone-system-image phone-test phone-app-test gpu-residue-test gpu-routed-test setup-cloud-hypervisor setup-passt setup-pjdfstest setup-hugepages bench bench-vm bench-hugepages bench-hugepages-test \
 	bench-container-import bench-sni-front bench-computesdk bench-gpu-restore test-gpu-restore test-computesdk bench-chromium analyze-chromium-request analyze-chromium-campaign bench-clone-latency test-chromium-request test-potatobench \
 	bench-start-rate-prep bench-start-rate-run bench-start-rate-churn bench-start-rate-teardown test-start-rate \
 	bench-start-pieces-build bench-start-pieces test-start-pieces \
@@ -372,6 +372,7 @@ help:
 	@echo "  setup-btrfs        Create btrfs loopback at /mnt/fcvm-btrfs"
 	@echo "  setup-fcvm         Download kernel and create rootfs"
 	@echo "  setup-gpu          Build the gpu profile kernel and NVIDIA driver image"
+	@echo "  gpu-host           Ready the host's GPUs as a fleet host's boot does (vfio-pci, lock files, hugepages)"
 	@echo "  setup-phone        Build the phone profile (gpu + KVM) kernel, Firecracker and driver image"
 	@echo "  phone-emulator     Build the Android Emulator from source for the phone (about 25 min once)"
 	@echo "  phone-system-image Build the phone's Android system image and tools from AOSP source (x86_64 host)"
@@ -1123,6 +1124,23 @@ setup-gpu: private SHELL := $(TARGET_LEASE_SHELL)
 setup-gpu: build setup-btrfs
 	./target/release/fcvm setup --kernel-profile gpu --build-kernels --config "$(CURDIR)/rootfs-config.toml"
 
+# The host's GPUs as a fleet host's boot leaves them (fleet/ami/host/bind-vfio.sh, run by
+# fcvm-fleet-vfio.service): every NVIDIA function on vfio-pci, each GPU's lock and handoff
+# files under /var/lib/fcvm/gpu (a GPU run refuses a GPU without its lock file, and a
+# rootless run cannot create one), and the surplus hugepage ceiling GPU restores take
+# their prefilled memory from (without it they fall back to the File backend). The GPU
+# tests depend on it, so they run the same way on any host as on a fleet host, and running
+# one rebinds every NVIDIA GPU on the host to vfio-pci. It prints each change it makes, a
+# second run changes nothing, and it refuses to unbind a GPU a process has open through its
+# driver, naming the process. A fleet host's agent runs as root and creates its own spare
+# directory; a rootless run cannot create one under root's /dev/hugepages, and without it
+# every GPU restore falls back to the File backend, so gpu-host makes the caller's.
+gpu-host:
+	sudo ./fleet/ami/host/bind-vfio.sh
+	@d=/dev/hugepages/fcvm-$$(id -u); \
+	test "$$(stat -f -c %T /dev/hugepages 2>/dev/null)" = hugetlbfs || { echo "gpu-host: /dev/hugepages is not a hugetlbfs mount" >&2; exit 1; }; \
+	test -d "$$d" || { sudo install -d -m 0755 -o "$$(id -u)" -g "$$(id -g)" "$$d" && echo "gpu-host: created $$d for this user's hugepage spares"; }
+
 # Phone guest (x86_64): the gpu profile's kernel plus KVM, the Firecracker fork that keeps a
 # guest's nested virtualization state in snapshots, and the NVIDIA driver image for that
 # kernel (docs/fleet/ARCHITECTURE.md, "Phones mode").
@@ -1152,7 +1170,7 @@ phone-system-image:
 # takes its actions (scripts/phone/scene-test.sh). The web browser (scripts/phone/browser.sh)
 # opens www.nvidia.com through the phone web proxy and comes to the front in the clone.
 phone-test: private SHELL := $(TARGET_LEASE_SHELL)
-phone-test: $(if $(strip $(GPU)),setup-phone phone-emulator)
+phone-test: $(if $(strip $(GPU)),gpu-host setup-phone phone-emulator)
 	@test -n "$(GPU)" && test -n "$(GPU2)" || { echo "usage: make phone-test GPU=<pci address> GPU2=<another pci address>" >&2; exit 2; }
 	./scripts/phone/test-aosp-lock.sh
 	./scripts/phone/test-gpu-hook.sh
@@ -1175,7 +1193,7 @@ phone-app-test:
 # --ipv6-address they were given on eth0 and reach the internet over IPv6
 # (scripts/gpu-routed/run.sh). Needs root, a GPU on vfio-pci and a routable prefix.
 gpu-routed-test: private SHELL := $(TARGET_LEASE_SHELL)
-gpu-routed-test: $(if $(strip $(GPU)),setup-gpu)
+gpu-routed-test: $(if $(strip $(GPU)),gpu-host setup-gpu)
 	@test -n "$(GPU)" || { echo "usage: make gpu-routed-test GPU=<pci address>" >&2; exit 2; }
 	sudo -E FCVM=./target/release/fcvm ./scripts/gpu-routed/run.sh "$(GPU)"
 
@@ -1183,7 +1201,7 @@ gpu-routed-test: $(if $(strip $(GPU)),setup-gpu)
 # GPU's memory with a marker and ends, the next VM on that GPU counts the marker
 # in fresh allocations. Needs a host with the GPU on vfio-pci.
 gpu-residue-test: private SHELL := $(TARGET_LEASE_SHELL)
-gpu-residue-test: setup-gpu
+gpu-residue-test: gpu-host setup-gpu
 	@test -n "$(GPU)" || { echo "usage: make gpu-residue-test GPU=<pci address> [RESIDUE_OUT=<dir>]" >&2; exit 2; }
 	FCVM=./target/release/fcvm ./scripts/gpu-residue/run.sh "$(GPU)" $(RESIDUE_OUT)
 
@@ -1246,7 +1264,7 @@ bench-computesdk: setup-default
 
 # Cache-hit GPU VM restore latency: N `fcvm podman run --gpu` runs, rotating over the host's
 # vfio-pci bound NVIDIA GPUs. Knobs: N (default 104), IMAGE, OUT.
-bench-gpu-restore: setup-gpu
+bench-gpu-restore: gpu-host setup-gpu
 	@bash bench/gpu-restore/run.sh
 
 # Chromium shared-nothing benchmark: per-request clone latency + memory density
