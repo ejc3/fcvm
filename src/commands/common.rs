@@ -4739,27 +4739,6 @@ pub async fn restore_from_snapshot(
             }
         }
 
-        // The write set Firecracker populates before the VM runs is read into the page cache
-        // first (`storage::write_set::read_ahead`), so a burst of restores of a memory file
-        // that is not cached does not fault it from disk in every Firecracker's main thread.
-        if let MemoryBackend::File {
-            memory_path,
-            write_set: Some(write_set),
-        } = &restore_config.memory_backend
-        {
-            if write_set.is_file() {
-                match crate::storage::write_set::read_ahead_file(memory_path, write_set) {
-                    Ok((requests, bytes)) => {
-                        debug!(requests, bytes, "asked the kernel to read the write set ahead")
-                    }
-                    Err(error) => warn!(
-                        error = %format!("{error:#}"),
-                        "could not ask the kernel to read the write set ahead"
-                    ),
-                }
-            }
-        }
-
         let client = vm_manager.client()?;
 
         // Load snapshot with configured memory backend and network override
