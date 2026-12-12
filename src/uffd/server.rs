@@ -1423,7 +1423,7 @@ impl ReplayLimit {
 /// How a UFFD server serves pages: the materialisation mode plus the working-set
 /// recording and replay knobs. `snapshot serve` resolves one from its CLI flags; the
 /// implicit server inside `snapshot run` resolves one from the environment.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ServeShape {
     /// Private per-clone `UFFDIO_COPY` (default) or one shared memfd resolved with
     /// `UFFDIO_CONTINUE`.
