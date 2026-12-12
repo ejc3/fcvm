@@ -4972,13 +4972,13 @@ mod tests {
             .find("cloud_hypervisor_version_names(")
             .expect("setup does not check the built binary's version");
         assert!(check < body.find("temp.publish(").unwrap());
-        let commit = "8cd99e14abb99f6cacf46fd53c9f1393bdac443d";
-        cloud_hypervisor_version_names("cloud-hypervisor v55.0-728-g8cd99e14abb9\n", commit)
+        let commit = "a42bc5231d447ac3c2dd852e0218b2850bc6e95c";
+        cloud_hypervisor_version_names("cloud-hypervisor v55.0-750-ga42bc5231d44\n", commit)
             .unwrap();
         for wrong in [
             "cloud-hypervisor v55.0.0",
-            "cloud-hypervisor v55.0-728-g8cd99e14a",
-            "cloud-hypervisor v55.0-728-g8cd99e14abb9-dirty",
+            "cloud-hypervisor v55.0-750-ga42bc5231",
+            "cloud-hypervisor v55.0-750-ga42bc5231d44-dirty",
             "",
         ] {
             assert!(
