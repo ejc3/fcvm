@@ -34,7 +34,6 @@ scripts/passt-control-1-forget-guest.patch
 scripts/passt-control-2-async-conf-socket.patch
 scripts/passt-control-3-reset-request.patch
 scripts/passt-control-4-reset-test.patch
-scripts/passt-flow-log-null-flow.patch
 scripts/passt-no-neigh-notify.patch
 scripts/podman-build-proxy-args.sh
 scripts/preflight.sh

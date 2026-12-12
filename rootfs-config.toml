@@ -44,10 +44,12 @@ allow_seccomp_log = false
 # namespace sent to the guest.
 # It also contains 3f57f0382f6a, the addr_seen fix for issue #661: overheard
 # bridge traffic must not retarget inbound port forwarding away from the guest.
-# fcvm carries six patches on top of it (scripts/passt-*.patch): a fix that
-# keeps flow_log_() from reading the state of a NULL flow, and for the pastas
-# of a namespace pool `--no-neigh-notify` and a four-patch series that gives
-# the control socket a reset request answered with a status.
+# And it contains e055de0, which keeps flow_log_() from reading the state of a
+# NULL flow, so a published UDP port's listening socket cannot crash pasta on a
+# socket error. fcvm carried that fix as a patch until upstream merged it.
+# fcvm carries five patches on top of it (scripts/passt-*.patch), for the
+# pastas of a namespace pool: `--no-neigh-notify`, and a four-patch series
+# that gives the control socket a reset request answered with a status.
 # `fcvm setup` builds pasta into a content-addressed binary. Rootless VMs require
 # that binary while this section is present.
 #
@@ -60,10 +62,10 @@ allow_seccomp_log = false
 # here and in scripts/build-passt.sh, and run it again to upload.
 [pasta]
 repo = "https://passt.top/passt"
-commit = "3fb600a18e75c2635328e5bbd21a1ba95fe770f6"
-archive_sha256 = "17c532f549c56a725ac636c1fb5c6ad8b919eb431721fa595252d1d5b49576d7"
+commit = "f65ebe0cb0ae6f7c1cfa75721b749c4a8368d919"
+archive_sha256 = "31b880a7f1758688b11c7944979a04a6ec509a155ae00bc18db87676cb44adb4"
 archives = [
-    "https://github.com/ejc3/fcvm/releases/download/passt-3fb600a18e75/passt-3fb600a18e75c2635328e5bbd21a1ba95fe770f6-fcvm-c84ebce41194.tar.xz",
+    "https://github.com/ejc3/fcvm/releases/download/passt-f65ebe0cb0ae/passt-f65ebe0cb0ae6f7c1cfa75721b749c4a8368d919-fcvm-27720e36dd54.tar.xz",
 ]
 
 # Pinned libseccomp, linked into every Firecracker that `fcvm setup` builds.

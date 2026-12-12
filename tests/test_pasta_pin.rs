@@ -16,35 +16,28 @@ use std::process::{Command, Output};
 /// without IPv4 (4e8aa70379a3). It also contains 3f57f0382f6a, the upstream
 /// merge of the addr_seen fix for issue #661 that this repo used to carry as a
 /// patch (stable patch-id 340576aef02fa19411e69e3587566f3c4950057a):
-/// `git merge-base --is-ancestor 3f57f0382f6a 3fb600a18e75` holds upstream.
+/// It also contains e055de0, the upstream copy of the fix that keeps
+/// `flow_log_()` from reading the state of a NULL flow, which this repo carried
+/// as scripts/passt-flow-log-null-flow.patch (the two diffs are the same):
+/// `git merge-base --is-ancestor 3f57f0382f6a f65ebe0cb0ae` and
+/// `git merge-base --is-ancestor e055de0 f65ebe0cb0ae` hold upstream.
 /// Nothing here checks that ancestry, so a later pin has to be checked the same
 /// way.
-const PINNED_COMMIT: &str = "3fb600a18e75c2635328e5bbd21a1ba95fe770f6";
+const PINNED_COMMIT: &str = "f65ebe0cb0ae6f7c1cfa75721b749c4a8368d919";
 /// passt.top's snapshot archive of the pin, which scripts/publish-passt-archive.sh
 /// patches.
 const UPSTREAM_ARCHIVE_SHA256: &str =
-    "b6e3854f960a65641109c04f1d47576287c2e36ca829d181629ce18f102fa2a6";
+    "9343080edb28514ab6a89d602ab7e1240c1956ac71f2bcadc82a6cd2f5ae5656";
 /// The archive both builds build: the pin with the patches below applied, as
 /// scripts/publish-passt-archive.sh packs it, uploaded as a release asset.
-const ARCHIVE_SHA256: &str = "17c532f549c56a725ac636c1fb5c6ad8b919eb431721fa595252d1d5b49576d7";
-
-/// `scripts/passt-flow-log-null-flow.patch`, the first carried patch. It is the
-/// fix prepared for upstream, as `git format-patch` wrote it.
-/// `the_carried_patch_keeps_flow_log_from_reading_a_null_flows_state` checks
-/// what it does.
-const PATCH_FILE: &str = "scripts/passt-flow-log-null-flow.patch";
+const ARCHIVE_SHA256: &str = "31b880a7f1758688b11c7944979a04a6ec509a155ae00bc18db87676cb44adb4";
 
 /// Every carried patch, in the order scripts/publish-passt-archive.sh applies them,
-/// pinned by content: a patch that changes needs a new archive. The first is the
-/// NULL-flow fix above; the rest serve the pastas of a namespace pool (`fcvm netpool
-/// serve`): an option to run without the neighbour listener, and four that give the
-/// control socket a reset answered with a status (`src/network/pesto.rs` is the
-/// client).
+/// pinned by content: a patch that changes needs a new archive. They serve the
+/// pastas of a namespace pool (`fcvm netpool serve`): an option to run without the
+/// neighbour listener, and four that give the control socket a reset answered with
+/// a status (`src/network/pesto.rs` is the client).
 const PATCHES: &[(&str, &str)] = &[
-    (
-        PATCH_FILE,
-        "d638a6771377fec551e27122b61efbf830177ec518b4daabfb07eaddcfb82d59",
-    ),
     (
         "scripts/passt-no-neigh-notify.patch",
         "2de3d6f7879db82d397e8b99b462dbed6b6947bfb02202c4784d3edeabb25242",
@@ -250,58 +243,6 @@ fn no_source_embeds_a_passt_patch() {
     );
 }
 
-/// The flow logging macros (`flow_dbg()`, `flow_err_ratelimit()` and the rest)
-/// all go through `flow_log_()`, which passed `(f_)->state` to `flow_log__()`.
-/// `udp_sock_errs()` logs through them with the NULL flow `udp_sock_fwd()` hands
-/// it for a listening socket, so pasta read the state of a NULL flow and died,
-/// taking the network from a VM that publishes a UDP port. This fails if the
-/// carried patch, which both build paths apply to the tree they compile, stops
-/// reading the state in that one macro through `flow_log_state()`, which
-/// returns `FLOW_STATE_FREE` for a NULL flow.
-///
-/// This is a source-level pin, not a run-time trigger: the crash needs an ICMP
-/// error queued on the published port's listening socket after
-/// `udp_sock_errs()` emptied its error queue, which this suite cannot produce.
-#[test]
-fn the_carried_patch_keeps_flow_log_from_reading_a_null_flows_state() {
-    let patch = read(PATCH_FILE);
-    // Only the diff: the commit message above it may hold lines that start
-    // with '-' or '+' too.
-    let diff = &patch[patch.find("\ndiff --git ").expect("the patch has a diff")..];
-    let diff = &diff[..diff.rfind("\n-- \n").unwrap_or(diff.len())];
-    let changed = |sign: char| -> Vec<&str> {
-        diff.lines()
-            .filter(|l| l.starts_with(sign) && !l.starts_with(&sign.to_string().repeat(3)))
-            .map(|l| l[1..].trim())
-            .collect()
-    };
-    assert!(
-        diff.contains("\n--- a/flow.h\n+++ b/flow.h\n"),
-        "the patch must change flow.h, where flow_log_() is defined"
-    );
-    assert!(
-        diff.contains("\n #define flow_log_(f_, pri_, perror_, ...)"),
-        "the patch must change the flow_log_() macro"
-    );
-    assert_eq!(
-        changed('-'),
-        ["(f_)->state, __VA_ARGS__)"],
-        "the patch must replace the unguarded read of the flow's state, and nothing else"
-    );
-    let added = changed('+');
-    assert_eq!(
-        added.last().copied(),
-        Some("flow_log_state(f_), __VA_ARGS__)"),
-        "flow_log_() must read the state through flow_log_state()"
-    );
-    assert!(
-        added
-            .contains(&"static inline enum flow_state flow_log_state(const struct flow_common *f)")
-            && added.contains(&"return f ? f->state : FLOW_STATE_FREE;"),
-        "flow_log_state() must return FLOW_STATE_FREE for a NULL flow: {added:?}"
-    );
-}
-
 /// `fill_build_dir()` from scripts/build-passt.sh, verbatim. It is extracted and
 /// not sourced, so no test here can reach the script's download from upstream,
 /// its build or its install.
@@ -365,8 +306,8 @@ fn said(run: &Output) -> String {
     )
 }
 
-/// How many times `flow.h` in `tree` carries the first patch's guard: 1 once
-/// patched.
+/// How many times `flow.h` in `tree` carries the fixture's marker line: 1 in a
+/// tree extracted from the fixture archive.
 fn guards(tree: &Path) -> usize {
     std::fs::read_to_string(tree.join("flow.h"))
         .unwrap_or_else(|e| panic!("reading flow.h in {}: {e}", tree.display()))
@@ -375,10 +316,8 @@ fn guards(tree: &Path) -> usize {
 }
 
 /// A stand-in for the patched archive: one top-level directory holding a
-/// `Makefile` and the part of `flow.h` the first carried patch changes, as the
-/// patch leaves it. That part is read out of the patch (its context and added
-/// lines, up to the signature `git format-patch` ends it with), so no copy of
-/// upstream's source is kept here.
+/// `Makefile` and a `flow.h` of one marker line (the NULL-flow guard of
+/// upstream's `flow_log_state()`), so no copy of upstream's source is kept here.
 struct Fixture {
     dir: tempfile::TempDir,
     url: String,
@@ -390,20 +329,11 @@ impl Fixture {
         let dir = tempfile::tempdir().unwrap();
         let tree = dir.path().join("tree/passt-fixture");
         std::fs::create_dir_all(&tree).unwrap();
-        let mut patched = String::new();
-        let mut in_hunk = false;
-        for line in read(PATCH_FILE).lines() {
-            if line == "-- " {
-                break;
-            }
-            if line.starts_with("@@") {
-                in_hunk = true;
-            } else if in_hunk && !line.starts_with('-') {
-                patched.push_str(line.get(1..).unwrap_or(""));
-                patched.push('\n');
-            }
-        }
-        std::fs::write(tree.join("flow.h"), patched).unwrap();
+        std::fs::write(
+            tree.join("flow.h"),
+            "\treturn f ? f->state : FLOW_STATE_FREE;\n",
+        )
+        .unwrap();
         std::fs::write(tree.join("Makefile"), "all:\n").unwrap();
         let archive = dir.path().join("passt-fixture.tar.xz");
         let packed = Command::new("tar")
