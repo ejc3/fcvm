@@ -200,8 +200,8 @@ mod tests {
             data: vec![1, 2, 3, 4, 5],
         };
 
-        let encoded = bincode::serialize(&resp).unwrap();
-        let decoded: VolumeResponse = bincode::deserialize(&encoded).unwrap();
+        let encoded = crate::protocol::to_bytes(&resp).unwrap();
+        let decoded: VolumeResponse = crate::protocol::from_bytes(&encoded).unwrap();
         assert_eq!(resp, decoded);
     }
 }

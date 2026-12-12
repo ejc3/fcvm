@@ -34,13 +34,33 @@ async fn wait_for_log(path: &std::path::Path, marker: &str) -> Result<()> {
     }
 }
 
+/// The PIDs whose parent is `parent`, from each process's `stat`. A kernel built without
+/// `CONFIG_PROC_CHILDREN` has no `/proc/<pid>/task/<tid>/children` to read them from.
+fn children_of(parent: u32) -> Vec<u32> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|pid| {
+            std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+                // The command name can hold spaces and parentheses; the fields after
+                // the last ')' are state, then the parent's PID.
+                stat.rsplit_once(')')
+                    .and_then(|(_, rest)| rest.split_whitespace().nth(1)?.parse::<u32>().ok())
+                    == Some(parent)
+            })
+        })
+        .collect()
+}
+
 /// Where the held clone's published port listens, and the command prefix that runs a
 /// program in its network namespace.
 ///
 /// Rootless: the VM's loopback address from its state, and nsenter into the user and
-/// network namespaces of a child of its fcvm process (the namespace holder). Bridged:
-/// the veth address and the named namespace, from the clone's log, which records both
-/// before the hold.
+/// network namespaces of a child of its fcvm process (the namespace holder). The clone
+/// writes the holder's PID to its state only after the hold. Bridged: the veth address
+/// and the named namespace, from the clone's log, which records both before the hold.
 async fn held_clone_network(
     name: &str,
     clone_pid: u32,
@@ -82,16 +102,10 @@ async fn held_clone_network(
                 .find(|vm| vm["name"] == name)
                 .and_then(|vm| vm["config"]["network"]["loopback_ip"].as_str())
                 .map(str::to_string);
-            let children =
-                std::fs::read_to_string(format!("/proc/{clone_pid}/task/{clone_pid}/children"))
-                    .unwrap_or_default();
-            let holder = children
-                .split_whitespace()
-                .filter_map(|pid| pid.parse::<u32>().ok())
-                .find(|pid| {
-                    std::fs::read_link(format!("/proc/{pid}/ns/net"))
-                        .is_ok_and(|netns| netns != own_netns)
-                });
+            let holder = children_of(clone_pid).into_iter().find(|pid| {
+                std::fs::read_link(format!("/proc/{pid}/ns/net"))
+                    .is_ok_and(|netns| netns != own_netns)
+            });
             if let (Some(holder), Some(loopback)) = (holder, loopback) {
                 let prefix = [
                     "nsenter",
