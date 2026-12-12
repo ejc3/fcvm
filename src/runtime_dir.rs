@@ -1644,7 +1644,10 @@ mod tests {
             .expect_err("a bucket that is a link");
         assert!(format!("{err:#}").contains("refusing"), "{err:#}");
         assert!(
-            std::fs::read_dir(elsewhere.path()).unwrap().next().is_none(),
+            std::fs::read_dir(elsewhere.path())
+                .unwrap()
+                .next()
+                .is_none(),
             "the VM's directory was made through the link"
         );
 
