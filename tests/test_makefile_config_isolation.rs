@@ -353,7 +353,9 @@ fn setup_default_makes_the_tmpfs_base_for_vm_states() {
         .find(|line| line.starts_with("setup-fcvm:") && !line.contains(":="))
         .expect("a rule for setup-fcvm");
     assert!(
-        fcvm.split_whitespace().skip(1).any(|word| word == "setup-default"),
+        fcvm.split_whitespace()
+            .skip(1)
+            .any(|word| word == "setup-default"),
         "setup-fcvm no longer depends on setup-default, so the quickstart's \
          `make setup-fcvm` would not make the base: {fcvm}"
     );
