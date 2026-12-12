@@ -102,6 +102,7 @@ def prep(sha):
         out = os.path.join(RUNROOT, f"warm-{s9}")
         shutil.rmtree(out, ignore_errors=True)
         subprocess.run(["sudo", "rm", "-f", out + ".status.json"])
+        reset_vm_state(f"prep {s9}")
         rc = sh(f"env {WARM} TAG=ab-{s9} OUT={out} make fleet-renders-bench", f"prep-{s9}.log", cwd=d)
         if rc == 0 and not os.path.exists(os.path.join(out, "summary.json")):
             rc = 99
@@ -113,6 +114,28 @@ def prep(sha):
         state["broken"].append(sha)
         save()
     return ok
+
+
+def reset_vm_state(why):
+    """Remove the per-boot VM state directory before a run, when no VM is running and it holds no VM's
+    state. Revisions disagree on its layout: 8e16052ce (state layout 3) migrates it on first use, and an
+    older fcvm then refuses it ("marked as layout 3, and this fcvm reads and writes layout 2 only"). With no
+    VM running it holds only empty buckets, the layout marker and the sweep stamp, and fcvm makes it again."""
+    if FAKE:
+        return
+    if subprocess.run(["pgrep", "-x", "fcvm|firecracker"], capture_output=True).returncode == 0:
+        log(f"STEP-FAILED {why}: an fcvm or firecracker process is running; the VM state is left as it is")
+        return
+    import glob
+    for d in glob.glob("/mnt/fcvm-btrfs/run*/boot-*/state"):
+        files = [os.path.join(r, f) for r, _, fs in os.walk(d) for f in fs]
+        live = [f for f in files if os.path.basename(f) not in ("layout", "sweep.lock", "sweep.stamp")]
+        if live:
+            log(f"STEP-FAILED {why}: {d} holds {len(live)} state files ({live[0]}); left as it is")
+            continue
+        layout = open(os.path.join(d, "layout")).read().strip() if os.path.exists(os.path.join(d, "layout")) else "-"
+        shutil.rmtree(d)
+        log(f"VALIDATE {why}: removed the empty VM state directory {d} (layout {layout})")
 
 
 def stat_line():
@@ -161,6 +184,7 @@ def measure(job, sha, kind):
     for attempt in range(1, 4):
         if not quiet(job):
             log(f"STEP-FAILED {job}: no quiet minute in ten")
+        reset_vm_state(job)
         log(f"=== RUN {job} ({s9} {kind}, try {attempt}): {args}")
         rc = sh(f"env {args} TAG=ab-{s9} OUT={out} make fleet-renders-bench", f"run-{job}.log", cwd=tree(sha))
         if rc == 0 and os.path.exists(os.path.join(out, "summary.json")):
