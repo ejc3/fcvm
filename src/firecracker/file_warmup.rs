@@ -112,7 +112,7 @@ pub(crate) fn pass(
 }
 
 /// The lock file that names one generation of the memory file `meta` describes.
-fn lock_path(dir: &Path, meta: &std::fs::Metadata) -> PathBuf {
+pub(crate) fn lock_path(dir: &Path, meta: &std::fs::Metadata) -> PathBuf {
     dir.join(format!(
         "{}-{}-{}-{}.{}.lock",
         meta.dev(),
@@ -128,7 +128,7 @@ fn lock_path(dir: &Path, meta: &std::fs::Metadata) -> PathBuf {
 /// like every lock root and the store's owner share
 /// ([`crate::utils::open_lock_file_for_all_users`]), so whichever of them makes it first,
 /// under any umask, the other can open it.
-fn claim(dir: &Path, meta: &std::fs::Metadata) -> std::io::Result<Option<File>> {
+pub(crate) fn claim(dir: &Path, meta: &std::fs::Metadata) -> std::io::Result<Option<File>> {
     let lock = crate::utils::open_lock_file_for_all_users(&lock_path(dir, meta))?;
     match lock.try_lock().map_err(std::io::Error::from) {
         Ok(()) => Ok(Some(lock)),

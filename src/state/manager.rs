@@ -355,7 +355,7 @@ fn open_lock_file(path: &Path) -> Result<std::fs::File> {
     Ok(crate::utils::open_lock_file_for_all_users(path)?)
 }
 
-fn lock_state_file(path: &Path, arg: FlockArg) -> Result<Flock<std::fs::File>> {
+pub(crate) fn lock_state_file(path: &Path, arg: FlockArg) -> Result<Flock<std::fs::File>> {
     lock_opened_state_file(path, open_lock_file(path)?, arg)
 }
 
