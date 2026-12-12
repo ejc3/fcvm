@@ -1122,12 +1122,13 @@ class ReapDiskPathGuard(unittest.TestCase):
 
 
 class ReapExcludesReclaim(unittest.TestCase):
-    """#1525: the fast teardown's disk reap takes the runtime directory's flock,
-    the lock fcvm's teardown and every launch's reclaim of an abandoned owner
-    take, so another clone's launch cannot remove the tree while the reap's
-    rmtree is inside it. On btrfs that concurrent removal made rmtree refuse
-    with "Cannot call rmtree on a symbolic link": a `disks` subvolume deleted
-    between rmtree's stat and its fstat reports st_dev 0 to the fstat."""
+    """#1525: another clone's launch can remove a SIGKILLed clone's tree (fcvm's
+    reclaim of an abandoned owner) while the fast teardown's disk reap is inside
+    it. On btrfs that concurrent removal made rmtree refuse with "Cannot call
+    rmtree on a symbolic link": a `disks` subvolume deleted between rmtree's stat
+    and its fstat reports st_dev 0 to the fstat. The reap takes the runtime
+    directory's flock, which fcvm stopped taking in cbd6e95e5, and takes a tree
+    that disappears under its walk as removed (_remove_tree)."""
 
     VM_ID = "vm-19299daf02974ac5bdca3da898b8526c"
 
@@ -1144,10 +1145,10 @@ class ReapExcludesReclaim(unittest.TestCase):
         return state, vm_dir
 
     def test_a_reclaim_cannot_remove_the_tree_under_the_reap(self):
-        """RED BEFORE THE FIX: the reap's rmtree ran without the directory
-        lock, so a reclaim (reclaim::undo_runtime_dir: try the exclusive lock,
-        remove the tree when it is free) removed the tree under the walk, and
-        on btrfs the walk refused with the error the scale run recorded."""
+        """RED BEFORE 7d07376b8: the reap's rmtree ran without the directory
+        lock, so a remover that tries the exclusive lock and removes the tree
+        when it is free removed it under the walk, and on btrfs the walk
+        refused with the error the scale run recorded."""
         from unittest import mock
         real_rmtree = shutil.rmtree
         reclaims = []
@@ -1178,6 +1179,83 @@ class ReapExcludesReclaim(unittest.TestCase):
             self.assertNotIn("disk_errors", out)
             self.assertEqual(reaped, [vm_dir, state])
             self.assertEqual(reqbench.left_on_disk(state, vm_dir), [])
+
+    def test_a_reclaim_that_takes_no_lock_removes_the_tree_under_the_reap(self):
+        """RED BEFORE THE FIX: fcvm's reclaim (reclaim::undo_runtime_dir) has
+        removed a runtime directory without taking any lock since cbd6e95e5, so
+        the reap's flock keeps nothing out. renders-20261212's first search
+        ended on it: "vm-disks/08/vm-<id>: Cannot call rmtree on a symbolic
+        link". The hook stands in for that reclaim between the reap's check and
+        its walk: it removes the tree, and the walk then reports what btrfs
+        makes rmtree report (a `disks` subvolume deleted under it reads st_dev
+        0). The tree is gone, so the reap is clean."""
+        from unittest import mock
+        real_rmtree = shutil.rmtree
+        walks = []
+
+        def walk_beside_a_lockless_reclaim(path, *args, **kwargs):
+            walks.append(path)
+            if len(walks) == 1:
+                real_rmtree(path)
+                raise OSError("Cannot call rmtree on a symbolic link")
+            return real_rmtree(path, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as root:
+            state, vm_dir = self._clone(root)
+            out: dict = {}
+            with mock.patch.object(shutil, "rmtree", walk_beside_a_lockless_reclaim):
+                reaped = reqbench.reap_disk(out, root, state, vm_dir)
+            self.assertNotIn("disk_errors", out)
+            self.assertEqual(walks, [vm_dir])
+            self.assertEqual(reaped, [vm_dir, state])
+            self.assertEqual(reqbench.left_on_disk(state, vm_dir), [])
+
+    def test_a_reclaim_that_removed_part_of_the_tree_leaves_the_rest_to_the_reap(self):
+        """RED BEFORE THE FIX: the reclaim had deleted only the `disks`
+        subvolume when the walk refused. The reap walks the tree again and
+        removes what is left."""
+        from unittest import mock
+        real_rmtree = shutil.rmtree
+        walks = []
+
+        def walk_beside_a_partial_reclaim(path, *args, **kwargs):
+            walks.append(path)
+            if len(walks) == 1:
+                real_rmtree(os.path.join(path, "disks"))
+                raise OSError("Cannot call rmtree on a symbolic link")
+            return real_rmtree(path, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as root:
+            state, vm_dir = self._clone(root)
+            out: dict = {}
+            with mock.patch.object(shutil, "rmtree", walk_beside_a_partial_reclaim):
+                reaped = reqbench.reap_disk(out, root, state, vm_dir)
+            self.assertNotIn("disk_errors", out)
+            self.assertEqual(walks, [vm_dir, vm_dir])
+            self.assertEqual(reaped, [vm_dir, state])
+            self.assertEqual(reqbench.left_on_disk(state, vm_dir), [])
+
+    def test_an_error_that_stays_is_still_recorded(self):
+        """A walk that fails while nothing else removes the tree fails every
+        time: the reap gives up after REMOVE_TREE_ATTEMPTS walks, records the
+        error and keeps the state, the only pointer to the clone's disk."""
+        from unittest import mock
+        walks = []
+
+        def denied(path, *args, **kwargs):
+            walks.append(path)
+            raise PermissionError(13, "Permission denied", path)
+
+        with tempfile.TemporaryDirectory() as root:
+            state, vm_dir = self._clone(root)
+            out: dict = {}
+            with mock.patch.object(shutil, "rmtree", denied):
+                reaped = reqbench.reap_disk(out, root, state, vm_dir)
+            self.assertEqual(len(walks), reqbench.REMOVE_TREE_ATTEMPTS)
+            self.assertEqual(reaped, [])
+            self.assertIn("Permission denied", " ".join(out["disk_errors"]))
+            self.assertTrue(os.path.isdir(vm_dir))
+            self.assertTrue(os.path.lexists(state))
 
     def test_a_reclaim_holding_the_lock_is_waited_for(self):
         """A reclaim that holds the lock when the reap arrives removes the tree;
