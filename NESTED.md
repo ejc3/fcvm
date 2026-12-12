@@ -125,13 +125,16 @@ See [PERFORMANCE.md](PERFORMANCE.md#nested-virtualization) for full benchmarks. 
 ## Testing
 
 ```bash
-make test-root FILTER=kvm
+make test-root FILTER="-E 'test(=test_kvm_available_in_vm) | test(=test_nested_run_fcvm_inside_vm) | \
+  test(=test_nested_l2_with_large_files) | test(=test_nested_l2_nfs) | test(=test_vsock_integrity_nested) | \
+  test(=test_nested_l2_user_space_reads_the_kernels_counter)'"
 
-# Tests:
 # - test_kvm_available_in_vm: Verifies /dev/kvm in guest
 # - test_nested_run_fcvm_inside_vm: Full fcvm-in-fcvm test
-# - test_nested_l2: Full L1→L2 nesting with benchmarks
+# - the other four: the nested tests CI keeps (CI_ROOT_BASE in the Makefile)
 ```
+
+`FILTER=kvm` is a substring match on test names: it selects `test_kvm_available_in_vm` and some unit tests, and none of the nested VM tests above.
 
 ## Limitations
 
