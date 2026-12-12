@@ -416,16 +416,22 @@ fn storage_paths(username: Option<&str>) -> (String, String, String) {
 /// driver '' does not match our graph driver 'overlay'". Naming overlay here keeps
 /// every podman invocation consistent with the final configuration.
 pub fn write_early_storage_conf() {
-    let (conf_path, runroot, graphroot) = storage_paths(None);
-    let conf = format!(
-        "[storage]\ndriver = \"overlay\"\nrunroot = \"{runroot}\"\ngraphroot = \"{graphroot}\"\n"
-    );
-    if let Err(e) = std::fs::write(&conf_path, conf) {
+    let (conf_path, _, _) = storage_paths(None);
+    if let Err(e) = std::fs::write(&conf_path, early_storage_conf()) {
         eprintln!(
             "[fc-agent] WARNING: failed to write early storage.conf: {}",
             e
         );
     }
+}
+
+/// The early storage.conf's text. It holds the driver and nothing else. Podman 6's storage
+/// library applies the system file's `runroot` and `graphroot` to a rootless user too, so
+/// naming root's paths here sends a `--user` pull to /var/lib/containers ("mkdir
+/// /var/lib/containers: permission denied"). Without them, root gets the library's root
+/// defaults (/run/containers/storage, /var/lib/containers/storage) and the user gets its own.
+fn early_storage_conf() -> String {
+    "[storage]\ndriver = \"overlay\"\n".to_string()
 }
 
 /// Global command prefix for running podman commands as the target user.
@@ -2952,6 +2958,19 @@ fn parse_wait_output(waited: &std::process::Output) -> Result<i32> {
 
 #[cfg(test)]
 mod tests {
+    /// The system storage.conf written before any podman runs names only the driver: podman
+    /// 6 applies its runroot and graphroot to rootless users as well as to root.
+    #[test]
+    fn the_early_storage_conf_names_only_the_driver() {
+        let conf = early_storage_conf();
+        let lines: Vec<&str> = conf.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(
+            lines,
+            ["[storage]", "driver = \"overlay\""],
+            "early storage.conf: {conf}"
+        );
+    }
+
     /// The launch record round-trips the plan and what the launch knew, is written mode
     /// 0600 (the plan carries the container's environment) and whole, and one that is not
     /// a record reads as none.
