@@ -1,0 +1,3714 @@
+{
+ "boot": "6d70a254a3c35fb6",
+ "campaign": "renders-20261212-2",
+ "generated_by": "bench/chromium/renders_campaign.py",
+ "instance_type": "m8gd.metal-24xl",
+ "kernel": "7.3.8-fcvm-99bbfef2b690",
+ "kitesurf_commit": "f964846eb3cf3437abe93a64cd858c0f71938200",
+ "regimes": [
+  {
+   "arguments": "MAX_FCVM=40 MAX_ENGINES=48 LEVELS=15,38 SECONDS_RUN=360",
+   "ended": "2026-12-12T19:19:27Z",
+   "engine_recycles": 20,
+   "engine_restarts": 0,
+   "files": {
+    "host-record.txt": {
+     "sha256": "29d22f9c1abcacddb11176af9410b34bdeaa49ae5bf112b3c7748dbf1f4f6422",
+     "size": 321
+    },
+    "renders.jsonl": {
+     "sha256": "6dfc95fc816abc1dfbccab3bb036b23d615ddeae3d5a3d8154bb50a6c78bff1d",
+     "size": 17901057
+    },
+    "samples.jsonl": {
+     "sha256": "7e3783f5a6dd820a696d9d82bc4aa3bbe55dbac0612f800177e242f498197aaf",
+     "size": 259398
+    },
+    "summary.json": {
+     "sha256": "9be789f2ead237d99898bd3ce949f499c318a533c16aca9db874564dff3ca4c8",
+     "size": 8586
+    },
+    "teardown.json": {
+     "sha256": "44a27ebb6d1a9e9afd3fa2a16fead0c84fd802eb626554e5965e534c98d23732",
+     "size": 160
+    }
+   },
+   "fixed_levels": [
+    15,
+    38
+   ],
+   "harness": {
+    "cores_busy": 4.4,
+    "cpu_pressure": 0.029,
+    "parts": {
+     "drivers": {
+      "cores_busy": 1.76,
+      "cpu_pressure": 0.006
+     },
+     "replay-engines": {
+      "cores_busy": 1.35,
+      "cpu_pressure": 0.016
+     },
+     "replay-fcvm": {
+      "cores_busy": 1.29,
+      "cpu_pressure": 0.01
+     }
+    },
+    "replay_ms_max": {
+     "fcvm": 6.194188,
+     "kitesurf": 9.181754999999999
+    },
+    "replay_ms_median": {
+     "fcvm": 0.62,
+     "kitesurf": 0.7
+    },
+    "replay_ms_p90": {
+     "fcvm": 1.04,
+     "kitesurf": 1.84
+    },
+    "replay_unanswered": {
+     "fcvm": 0,
+     "kitesurf": 0
+    }
+   },
+   "label": "held",
+   "run": "held-a",
+   "sides": {
+    "fcvm": {
+     "cores_busy": 33.4,
+     "cpu_ms_per_render": 1408.8,
+     "cpu_pressure": 0.128,
+     "errors": [],
+     "failed": 0,
+     "image_sizes": [
+      "1280x720"
+     ],
+     "in_flight_median": 15,
+     "in_flight_range": [
+      15,
+      15
+     ],
+     "level_changes": [
+      [
+       0,
+       0
+      ],
+      [
+       1,
+       15
+      ]
+     ],
+     "limit": null,
+     "mean_ms": 628.9,
+     "median_ms": 389.4,
+     "p90_ms": 1415.6,
+     "page_mean_ms": 629.7,
+     "page_median_ms": {
+      "blog.cloudflare.com": 426.9,
+      "developer.mozilla.org-en-us": 436.3,
+      "developers.cloudflare.com": 503.6,
+      "en.wikipedia.org": 436.5,
+      "example.com": 216.4,
+      "news.ycombinator.com": 263.4,
+      "todomvc.com-examples-angular-dist-browser": 326.1,
+      "todomvc.com-examples-javascript-es6-dist": 299.4,
+      "todomvc.com-examples-preact-dist": 263.5,
+      "todomvc.com-examples-react-dist-index.html": 285.8,
+      "todomvc.com-examples-vue-dist": 272.5,
+      "www.elmundo.es": 2902.3,
+      "www.rtp.pt-noticias": 1407.7,
+      "www.theguardian.com-international": 775.8
+     },
+     "pool_waits": 0,
+     "renders": 7123,
+     "renders_per_s": 23.74,
+     "setup": {
+      "kernel": "7.3.8-fcvm-99bbfef2b690",
+      "max_in_flight": "40",
+      "memory_mib": "1024",
+      "page_size": "2 MiB",
+      "pool_pages": "34000",
+      "uffd_mode": "minor",
+      "vcpus": "4",
+      "viewport": "1280x720"
+     }
+    },
+    "kitesurf": {
+     "cores_busy": 39.5,
+     "cpu_ms_per_render": 1237.5,
+     "cpu_pressure": 0.155,
+     "errors": [],
+     "failed": 0,
+     "image_sizes": [
+      "1280x720"
+     ],
+     "in_flight_median": 38,
+     "in_flight_range": [
+      38,
+      38
+     ],
+     "level_changes": [
+      [
+       0,
+       0
+      ],
+      [
+       1,
+       38
+      ]
+     ],
+     "limit": null,
+     "mean_ms": 1190.3,
+     "median_ms": 754.9,
+     "p90_ms": 2020.7,
+     "page_mean_ms": 1166.3,
+     "page_median_ms": {
+      "blog.cloudflare.com": 870.7,
+      "developer.mozilla.org-en-us": 960.5,
+      "developers.cloudflare.com": 842.1,
+      "en.wikipedia.org": 1294.6,
+      "example.com": 232.2,
+      "news.ycombinator.com": 299.9,
+      "todomvc.com-examples-angular-dist-browser": 448.0,
+      "todomvc.com-examples-javascript-es6-dist": 361.1,
+      "todomvc.com-examples-preact-dist": 360.8,
+      "todomvc.com-examples-react-dist-index.html": 403.5,
+      "todomvc.com-examples-vue-dist": 381.1,
+      "www.elmundo.es": 1329.0,
+      "www.rtp.pt-noticias": 6543.2,
+      "www.theguardian.com-international": 2001.9
+     },
+     "pool_waits": 0,
+     "renders": 9578,
+     "renders_per_s": 31.93,
+     "setup": {
+      "bundle_sha256": "bc99ea0b78358775b4bed3d7a14b5bf81c2b47d6d5399ea2b9055527da348ef9",
+      "engine_start_ms_median": "1026",
+      "engines": "48",
+      "kernel": "7.3.8-fcvm-99bbfef2b690",
+      "recycle_mib": "4096",
+      "viewport": "1280x720"
+     }
+    }
+   },
+   "window": {
+    "last_s": 0.0,
+    "seconds": 300.0,
+    "skip_s": 60.0
+   }
+  },
+  {
+   "arguments": "MAX_FCVM=40 MAX_ENGINES=48 LEVELS=15,38 SECONDS_RUN=360",
+   "ended": "2026-12-12T20:29:09Z",
+   "engine_recycles": 19,
+   "engine_restarts": 0,
+   "files": {
+    "host-record.txt": {
+     "sha256": "f0de801384cf6d3b7001925542853fb8a17e50f6470aca007d68fb5aca70b9f2",
+     "size": 321
+    },
+    "renders.jsonl": {
+     "sha256": "d553cbfcdf0ec55f4cb0e315e3325dec19ce12237d63c1fecaef518e4dcce913",
+     "size": 17852661
+    },
+    "samples.jsonl": {
+     "sha256": "15b9fd07bdcb7585c3d21f86965518c60d82b86204d697594f289a2c70d998d5",
+     "size": 259336
+    },
+    "summary.json": {
+     "sha256": "f3cc906975d77c86a74387579aaf19f3e039adfcdadff6addf5a7ede9e49fe02",
+     "size": 8725
+    },
+    "teardown.json": {
+     "sha256": "802a3dfa87e44956b29431597c977cf240bda6f45f6cb671a15c3b116e824baa",
+     "size": 160
+    }
+   },
+   "fixed_levels": [
+    15,
+    38
+   ],
+   "harness": {
+    "cores_busy": 4.4,
+    "cpu_pressure": 0.029,
+    "parts": {
+     "drivers": {
+      "cores_busy": 1.77,
+      "cpu_pressure": 0.006
+     },
+     "replay-engines": {
+      "cores_busy": 1.36,
+      "cpu_pressure": 0.016
+     },
+     "replay-fcvm": {
+      "cores_busy": 1.3,
+      "cpu_pressure": 0.01
+     }
+    },
+    "replay_ms_max": {
+     "fcvm": 3.955038,
+     "kitesurf": 20.492698999999998
+    },
+    "replay_ms_median": {
+     "fcvm": 0.61,
+     "kitesurf": 0.69
+    },
+    "replay_ms_p90": {
+     "fcvm": 1.08,
+     "kitesurf": 1.81
+    },
+    "replay_unanswered": {
+     "fcvm": 0,
+     "kitesurf": 0
+    }
+   },
+   "label": "held-2",
+   "run": "held-b",
+   "sides": {
+    "fcvm": {
+     "cores_busy": 33.4,
+     "cpu_ms_per_render": 1408.8,
+     "cpu_pressure": 0.128,
+     "errors": [],
+     "failed": 0,
+     "image_sizes": [
+      "1280x720"
+     ],
+     "in_flight_median": 15,
+     "in_flight_range": [
+      15,
+      15
+     ],
+     "level_changes": [
+      [
+       0,
+       0
+      ],
+      [
+       1,
+       15
+      ]
+     ],
+     "limit": null,
+     "mean_ms": 628.9,
+     "median_ms": 386.9,
+     "p90_ms": 1413.8,
+     "page_mean_ms": 629.7,
+     "page_median_ms": {
+      "blog.cloudflare.com": 426.7,
+      "developer.mozilla.org-en-us": 437.6,
+      "developers.cloudflare.com": 502.0,
+      "en.wikipedia.org": 440.6,
+      "example.com": 215.1,
+      "news.ycombinator.com": 261.1,
+      "todomvc.com-examples-angular-dist-browser": 324.9,
+      "todomvc.com-examples-javascript-es6-dist": 300.2,
+      "todomvc.com-examples-preact-dist": 263.0,
+      "todomvc.com-examples-react-dist-index.html": 284.6,
+      "todomvc.com-examples-vue-dist": 272.5,
+      "www.elmundo.es": 2909.6,
+      "www.rtp.pt-noticias": 1403.9,
+      "www.theguardian.com-international": 773.7
+     },
+     "pool_waits": 0,
+     "renders": 7119,
+     "renders_per_s": 23.73,
+     "setup": {
+      "kernel": "7.3.8-fcvm-99bbfef2b690",
+      "max_in_flight": "40",
+      "memory_mib": "1024",
+      "page_size": "2 MiB",
+      "pool_pages": "34000",
+      "uffd_mode": "minor",
+      "vcpus": "4",
+      "viewport": "1280x720"
+     }
+    },
+    "kitesurf": {
+     "cores_busy": 39.5,
+     "cpu_ms_per_render": 1242.4,
+     "cpu_pressure": 0.152,
+     "errors": [],
+     "failed": 0,
+     "image_sizes": [
+      "1280x720"
+     ],
+     "in_flight_median": 38,
+     "in_flight_range": [
+      38,
+      38
+     ],
+     "level_changes": [
+      [
+       0,
+       0
+      ],
+      [
+       1,
+       38
+      ]
+     ],
+     "limit": null,
+     "mean_ms": 1195.0,
+     "median_ms": 768.3,
+     "p90_ms": 2041.0,
+     "page_mean_ms": 1174.1,
+     "page_median_ms": {
+      "blog.cloudflare.com": 871.5,
+      "developer.mozilla.org-en-us": 964.7,
+      "developers.cloudflare.com": 841.2,
+      "en.wikipedia.org": 1305.3,
+      "example.com": 231.0,
+      "news.ycombinator.com": 299.0,
+      "todomvc.com-examples-angular-dist-browser": 446.2,
+      "todomvc.com-examples-javascript-es6-dist": 359.5,
+      "todomvc.com-examples-preact-dist": 361.3,
+      "todomvc.com-examples-react-dist-index.html": 401.2,
+      "todomvc.com-examples-vue-dist": 380.0,
+      "www.elmundo.es": 1329.3,
+      "www.rtp.pt-noticias": 6630.5,
+      "www.theguardian.com-international": 2016.7
+     },
+     "pool_waits": 0,
+     "renders": 9538,
+     "renders_per_s": 31.79,
+     "setup": {
+      "bundle_sha256": "bc99ea0b78358775b4bed3d7a14b5bf81c2b47d6d5399ea2b9055527da348ef9",
+      "engine_start_ms_median": "1031",
+      "engines": "48",
+      "kernel": "7.3.8-fcvm-99bbfef2b690",
+      "recycle_mib": "4096",
+      "viewport": "1280x720"
+     }
+    }
+   },
+   "window": {
+    "last_s": 0.0,
+    "seconds": 300.0,
+    "skip_s": 60.0
+   }
+  },
+  {
+   "arguments": "MAX_FCVM=40 MAX_ENGINES=48 SECONDS_RUN=1800",
+   "ended": "2026-12-12T19:12:18Z",
+   "engine_recycles": 12,
+   "engine_restarts": 0,
+   "files": {
+    "host-record.txt": {
+     "sha256": "38d9edf3e49feef190ac4497d45c34ebdec42357ac447022da589ad6d3e77d5b",
+     "size": 309
+    },
+    "renders.jsonl": {
+     "sha256": "beea00f085d26144da462962331d520cfbd3f5da81a050b3dfbea84daf864eb0",
+     "size": 81921803
+    },
+    "samples.jsonl": {
+     "sha256": "dc67e15b8361a4c61cb028f1b0b911ae7b793da8ef512bea6e450bc343894eec",
+     "size": 1303888
+    },
+    "summary.json": {
+     "sha256": "67be71a1fff09a203c2efabf25fab9cdb0f1c773d5f423f7217a7e82da117deb",
+     "size": 16920
+    },
+    "teardown.json": {
+     "sha256": "4c56ad5d05f163db3bc25b17026f0868f13ef15529fee3bd598c335b2275ab68",
+     "size": 160
+    }
+   },
+   "fixed_levels": null,
+   "harness": {
+    "cores_busy": 4.4,
+    "cpu_pressure": 0.027,
+    "parts": {
+     "drivers": {
+      "cores_busy": 1.76,
+      "cpu_pressure": 0.006
+     },
+     "replay-engines": {
+      "cores_busy": 1.33,
+      "cpu_pressure": 0.015
+     },
+     "replay-fcvm": {
+      "cores_busy": 1.3,
+      "cpu_pressure": 0.009
+     }
+    },
+    "replay_ms_max": {
+     "fcvm": 4.508322000000001,
+     "kitesurf": 8.809061999999999
+    },
+    "replay_ms_median": {
+     "fcvm": 0.61,
+     "kitesurf": 0.7
+    },
+    "replay_ms_p90": {
+     "fcvm": 1.02,
+     "kitesurf": 1.62
+    },
+    "replay_unanswered": {
+     "fcvm": 0,
+     "kitesurf": 0
+    }
+   },
+   "label": "search",
+   "run": "search-a",
+   "sides": {
+    "fcvm": {
+     "cores_busy": 33.5,
+     "cpu_ms_per_render": 1406.2,
+     "cpu_pressure": 0.129,
+     "errors": [],
+     "failed": 0,
+     "image_sizes": [
+      "1280x720"
+     ],
+     "in_flight_median": 15,
+     "in_flight_range": [
+      15,
+      16
+     ],
+     "level_changes": [
+      [
+       0,
+       0
+      ],
+      [
+       1,
+       1
+      ],
+      [
+       21,
+       2
+      ],
+      [
+       32,
+       3
+      ],
+      [
+       41,
+       4
+      ],
+      [
+       48,
+       5
+      ],
+      [
+       54,
+       6
+      ],
+      [
+       59,
+       7
+      ],
+      [
+       64,
+       8
+      ],
+      [
+       69,
+       9
+      ],
+      [
+       74,
+       10
+      ],
+      [
+       78,
+       11
+      ],
+      [
+       82,
+       12
+      ],
+      [
+       86,
+       13
+      ],
+      [
+       90,
+       14
+      ],
+      [
+       94,
+       15
+      ],
+      [
+       98,
+       16
+      ],
+      [
+       103,
+       17
+      ],
+      [
+       108,
+       16
+      ],
+      [
+       402,
+       1
+      ],
+      [
+       427,
+       16
+      ],
+      [
+       727,
+       15
+      ],
+      [
+       1028,
+       16
+      ],
+      [
+       1033,
+       15
+      ],
+      [
+       1333,
+       16
+      ],
+      [
+       1338,
+       15
+      ],
+      [
+       1638,
+       16
+      ],
+      [
+       1643,
+       15
+      ]
+     ],
+     "limit": 15,
+     "mean_ms": 627.6,
+     "median_ms": 387.1,
+     "p90_ms": 1408.7,
+     "page_mean_ms": 628.4,
+     "page_median_ms": {
+      "blog.cloudflare.com": 425.1,
+      "developer.mozilla.org-en-us": 437.5,
+      "developers.cloudflare.com": 502.4,
+      "en.wikipedia.org": 435.2,
+      "example.com": 215.1,
+      "news.ycombinator.com": 260.9,
+      "todomvc.com-examples-angular-dist-browser": 324.6,
+      "todomvc.com-examples-javascript-es6-dist": 298.3,
+      "todomvc.com-examples-preact-dist": 262.2,
+      "todomvc.com-examples-react-dist-index.html": 284.8,
+      "todomvc.com-examples-vue-dist": 272.2,
+      "www.elmundo.es": 2904.7,
+      "www.rtp.pt-noticias": 1399.7,
+      "www.theguardian.com-international": 775.3
+     },
+     "pool_waits": 0,
+     "renders": 7142,
+     "renders_per_s": 23.81,
+     "setup": {
+      "kernel": "7.3.8-fcvm-99bbfef2b690",
+      "max_in_flight": "40",
+      "memory_mib": "1024",
+      "page_size": "2 MiB",
+      "pool_pages": "34000",
+      "uffd_mode": "minor",
+      "vcpus": "4",
+      "viewport": "1280x720"
+     }
+    },
+    "kitesurf": {
+     "cores_busy": 39.1,
+     "cpu_ms_per_render": 1259.8,
+     "cpu_pressure": 0.12,
+     "errors": [],
+     "failed": 0,
+     "image_sizes": [
+      "1280x720"
+     ],
+     "in_flight_median": 37,
+     "in_flight_range": [
+      37,
+      38
+     ],
+     "level_changes": [
+      [
+       0,
+       0
+      ],
+      [
+       1,
+       1
+      ],
+      [
+       47,
+       2
+      ],
+      [
+       70,
+       3
+      ],
+      [
+       87,
+       4
+      ],
+      [
+       104,
+       5
+      ],
+      [
+       118,
+       6
+      ],
+      [
+       132,
+       7
+      ],
+      [
+       144,
+       8
+      ],
+      [
+       156,
+       9
+      ],
+      [
+       167,
+       10
+      ],
+      [
+       177,
+       11
+      ],
+      [
+       188,
+       12
+      ],
+      [
+       198,
+       13
+      ],
+      [
+       209,
+       14
+      ],
+      [
+       218,
+       15
+      ],
+      [
+       228,
+       16
+      ],
+      [
+       238,
+       17
+      ],
+      [
+       247,
+       18
+      ],
+      [
+       255,
+       19
+      ],
+      [
+       263,
+       20
+      ],
+      [
+       271,
+       21
+      ],
+      [
+       280,
+       22
+      ],
+      [
+       288,
+       23
+      ],
+      [
+       296,
+       24
+      ],
+      [
+       305,
+       25
+      ],
+      [
+       313,
+       26
+      ],
+      [
+       321,
+       27
+      ],
+      [
+       329,
+       28
+      ],
+      [
+       337,
+       29
+      ],
+      [
+       344,
+       30
+      ],
+      [
+       352,
+       31
+      ],
+      [
+       360,
+       32
+      ],
+      [
+       368,
+       33
+      ],
+      [
+       376,
+       34
+      ],
+      [
+       385,
+       35
+      ],
+      [
+       393,
+       36
+      ],
+      [
+       401,
+       35
+      ],
+      [
+       428,
+       1
+      ],
+      [
+       483,
+       35
+      ],
+      [
+       783,
+       36
+      ],
+      [
+       1092,
+       37
+      ],
+      [
+       1400,
+       38
+      ],
+      [
+       1409,
+       37
+      ],
+      [
+       1710,
+       38
+      ]
+     ],
+     "limit": 38,
+     "mean_ms": 1201.6,
+     "median_ms": 730.3,
+     "p90_ms": 2048.0,
+     "page_mean_ms": 1182.2,
+     "page_median_ms": {
+      "blog.cloudflare.com": 842.0,
+      "developer.mozilla.org-en-us": 957.4,
+      "developers.cloudflare.com": 814.4,
+      "en.wikipedia.org": 1287.6,
+      "example.com": 220.4,
+      "news.ycombinator.com": 285.1,
+      "todomvc.com-examples-angular-dist-browser": 442.1,
+      "todomvc.com-examples-javascript-es6-dist": 355.0,
+      "todomvc.com-examples-preact-dist": 348.7,
+      "todomvc.com-examples-react-dist-index.html": 401.2,
+      "todomvc.com-examples-vue-dist": 375.6,
+      "www.elmundo.es": 1323.4,
+      "www.rtp.pt-noticias": 6874.8,
+      "www.theguardian.com-international": 2022.6
+     },
+     "pool_waits": 0,
+     "renders": 9317,
+     "renders_per_s": 31.06,
+     "setup": {
+      "bundle_sha256": "bc99ea0b78358775b4bed3d7a14b5bf81c2b47d6d5399ea2b9055527da348ef9",
+      "engine_start_ms_median": "946",
+      "engines": "48",
+      "kernel": "7.3.8-fcvm-99bbfef2b690",
+      "recycle_mib": "4096",
+      "viewport": "1280x720"
+     }
+    }
+   },
+   "window": {
+    "last_s": 300.0,
+    "seconds": 300.0,
+    "skip_s": 30.0
+   }
+  },
+  {
+   "arguments": "MAX_FCVM=40 MAX_ENGINES=48 SECONDS_RUN=1200",
+   "ended": "2026-12-12T19:40:35Z",
+   "engine_recycles": 14,
+   "engine_restarts": 0,
+   "files": {
+    "host-record.txt": {
+     "sha256": "d5df604cfff8aad0c5ef81c1b5088f864bda1eb30087e318a420264b82520639",
+     "size": 309
+    },
+    "renders.jsonl": {
+     "sha256": "69e4ec4a8da57d67516312240b1a29dbdb089cb0a98f6e074fc4da4f7a240daf",
+     "size": 52044163
+    },
+    "samples.jsonl": {
+     "sha256": "c960fd1ee3db1072f8a3fb107f580bdd56eaa2147479bc52f428b33856b4881d",
+     "size": 864670
+    },
+    "summary.json": {
+     "sha256": "52d6412e2c38f22ca5fd15f64cf24564dad0962b428dac39c245e22f163dab9a",
+     "size": 17021
+    },
+    "teardown.json": {
+     "sha256": "04b759a688203d4952eec2fc2e09bcc3ac5444838870a481d51e07e5ebec66c9",
+     "size": 160
+    }
+   },
+   "fixed_levels": null,
+   "harness": {
+    "cores_busy": 4.4,
+    "cpu_pressure": 0.028,
+    "parts": {
+     "drivers": {
+      "cores_busy": 1.77,
+      "cpu_pressure": 0.006
+     },
+     "replay-engines": {
+      "cores_busy": 1.31,
+      "cpu_pressure": 0.015
+     },
+     "replay-fcvm": {
+      "cores_busy": 1.29,
+      "cpu_pressure": 0.01
+     }
+    },
+    "replay_ms_max": {
+     "fcvm": 2.970043,
+     "kitesurf": 16.428353
+    },
+    "replay_ms_median": {
+     "fcvm": 0.61,
+     "kitesurf": 0.69
+    },
+    "replay_ms_p90": {
+     "fcvm": 0.98,
+     "kitesurf": 1.72
+    },
+    "replay_unanswered": {
+     "fcvm": 0,
+     "kitesurf": 0
+    }
+   },
+   "label": "search-2",
+   "run": "search-b",
+   "sides": {
+    "fcvm": {
+     "cores_busy": 33.5,
+     "cpu_ms_per_render": 1405.9,
+     "cpu_pressure": 0.128,
+     "errors": [],
+     "failed": 0,
+     "image_sizes": [
+      "1280x720"
+     ],
+     "in_flight_median": 15.0,
+     "in_flight_range": [
+      15,
+      16
+     ],
+     "level_changes": [
+      [
+       0,
+       0
+      ],
+      [
+       1,
+       1
+      ],
+      [
+       21,
+       2
+      ],
+      [
+       32,
+       3
+      ],
+      [
+       41,
+       4
+      ],
+      [
+       48,
+       5
+      ],
+      [
+       54,
+       6
+      ],
+      [
+       59,
+       7
+      ],
+      [
+       65,
+       8
+      ],
+      [
+       70,
+       9
+      ],
+      [
+       74,
+       10
+      ],
+      [
+       79,
+       11
+      ],
+      [
+       84,
+       12
+      ],
+      [
+       88,
+       13
+      ],
+      [
+       92,
+       14
+      ],
+      [
+       96,
+       15
+      ],
+      [
+       100,
+       16
+      ],
+      [
+       104,
+       17
+      ],
+      [
+       108,
+       16
+      ],
+      [
+       408,
+       17
+      ],
+      [
+       413,
+       16
+      ],
+      [
+       415,
+       1
+      ],
+      [
+       440,
+       16
+      ],
+      [
+       740,
+       15
+      ],
+      [
+       1040,
+       16
+      ],
+      [
+       1044,
+       15
+      ]
+     ],
+     "limit": 15,
+     "mean_ms": 627.4,
+     "median_ms": 388.7,
+     "p90_ms": 1409.3,
+     "page_mean_ms": 628.2,
+     "page_median_ms": {
+      "blog.cloudflare.com": 425.3,
+      "developer.mozilla.org-en-us": 438.1,
+      "developers.cloudflare.com": 503.2,
+      "en.wikipedia.org": 437.5,
+      "example.com": 214.8,
+      "news.ycombinator.com": 261.0,
+      "todomvc.com-examples-angular-dist-browser": 323.6,
+      "todomvc.com-examples-javascript-es6-dist": 299.0,
+      "todomvc.com-examples-preact-dist": 261.1,
+      "todomvc.com-examples-react-dist-index.html": 285.0,
+      "todomvc.com-examples-vue-dist": 273.2,
+      "www.elmundo.es": 2895.3,
+      "www.rtp.pt-noticias": 1400.6,
+      "www.theguardian.com-international": 777.1
+     },
+     "pool_waits": 0,
+     "renders": 7117,
+     "renders_per_s": 23.8,
+     "setup": {
+      "kernel": "7.3.8-fcvm-99bbfef2b690",
+      "max_in_flight": "40",
+      "memory_mib": "1024",
+      "page_size": "2 MiB",
+      "pool_pages": "34000",
+      "uffd_mode": "minor",
+      "vcpus": "4",
+      "viewport": "1280x720"
+     }
+    },
+    "kitesurf": {
+     "cores_busy": 39.2,
+     "cpu_ms_per_render": 1259.6,
+     "cpu_pressure": 0.125,
+     "errors": [],
+     "failed": 0,
+     "image_sizes": [
+      "1280x720"
+     ],
+     "in_flight_median": 37.0,
+     "in_flight_range": [
+      37,
+      38
+     ],
+     "level_changes": [
+      [
+       0,
+       0
+      ],
+      [
+       1,
+       1
+      ],
+      [
+       46,
+       2
+      ],
+      [
+       70,
+       3
+      ],
+      [
+       87,
+       4
+      ],
+      [
+       104,
+       5
+      ],
+      [
+       117,
+       6
+      ],
+      [
+       131,
+       7
+      ],
+      [
+       144,
+       8
+      ],
+      [
+       156,
+       9
+      ],
+      [
+       167,
+       10
+      ],
+      [
+       177,
+       11
+      ],
+      [
+       189,
+       12
+      ],
+      [
+       199,
+       13
+      ],
+      [
+       209,
+       14
+      ],
+      [
+       219,
+       15
+      ],
+      [
+       228,
+       16
+      ],
+      [
+       238,
+       17
+      ],
+      [
+       247,
+       18
+      ],
+      [
+       256,
+       19
+      ],
+      [
+       265,
+       20
+      ],
+      [
+       273,
+       21
+      ],
+      [
+       282,
+       22
+      ],
+      [
+       291,
+       23
+      ],
+      [
+       300,
+       24
+      ],
+      [
+       308,
+       25
+      ],
+      [
+       317,
+       26
+      ],
+      [
+       325,
+       27
+      ],
+      [
+       333,
+       28
+      ],
+      [
+       341,
+       29
+      ],
+      [
+       349,
+       30
+      ],
+      [
+       357,
+       31
+      ],
+      [
+       365,
+       32
+      ],
+      [
+       373,
+       33
+      ],
+      [
+       381,
+       34
+      ],
+      [
+       389,
+       35
+      ],
+      [
+       397,
+       36
+      ],
+      [
+       405,
+       37
+      ],
+      [
+       414,
+       36
+      ],
+      [
+       441,
+       1
+      ],
+      [
+       494,
+       36
+      ],
+      [
+       794,
+       37
+      ],
+      [
+       1103,
+       38
+      ]
+     ],
+     "limit": 38,
+     "mean_ms": 1198.5,
+     "median_ms": 736.1,
+     "p90_ms": 2045.6,
+     "page_mean_ms": 1182.1,
+     "page_median_ms": {
+      "blog.cloudflare.com": 857.7,
+      "developer.mozilla.org-en-us": 960.0,
+      "developers.cloudflare.com": 815.3,
+      "en.wikipedia.org": 1297.6,
+      "example.com": 222.9,
+      "news.ycombinator.com": 285.0,
+      "todomvc.com-examples-angular-dist-browser": 443.1,
+      "todomvc.com-examples-javascript-es6-dist": 355.2,
+      "todomvc.com-examples-preact-dist": 357.7,
+      "todomvc.com-examples-react-dist-index.html": 398.0,
+      "todomvc.com-examples-vue-dist": 376.9,
+      "www.elmundo.es": 1327.4,
+      "www.rtp.pt-noticias": 6827.9,
+      "www.theguardian.com-international": 2024.7
+     },
+     "pool_waits": 0,
+     "renders": 9304,
+     "renders_per_s": 31.12,
+     "setup": {
+      "bundle_sha256": "bc99ea0b78358775b4bed3d7a14b5bf81c2b47d6d5399ea2b9055527da348ef9",
+      "engine_start_ms_median": "1028",
+      "engines": "48",
+      "kernel": "7.3.8-fcvm-99bbfef2b690",
+      "recycle_mib": "4096",
+      "viewport": "1280x720"
+     }
+    }
+   },
+   "window": {
+    "last_s": 300.0,
+    "seconds": 299.0,
+    "skip_s": 30.0
+   }
+  },
+  {
+   "arguments": "MAX_FCVM=40 MAX_ENGINES=48 SECONDS_RUN=1200",
+   "ended": "2026-12-12T20:01:46Z",
+   "engine_recycles": 14,
+   "engine_restarts": 0,
+   "files": {
+    "host-record.txt": {
+     "sha256": "a6a5ee86580be8674a33b5b669be2a270b8ae157855f5fb2635d0c35011a45d1",
+     "size": 309
+    },
+    "renders.jsonl": {
+     "sha256": "304566e8a96744694f9eff50d916af91bba1df5e3f4beed59ab6c93616203716",
+     "size": 52030428
+    },
+    "samples.jsonl": {
+     "sha256": "ad08b88be2dedd6654d4efd4071280ae24f8d309714fc44e6adb77f34bad5924",
+     "size": 865252
+    },
+    "summary.json": {
+     "sha256": "b83b0c029339de05e15bfb556602988bdcc3244a66ac1ccd54f5dbed5b6f9fb6",
+     "size": 17003
+    },
+    "teardown.json": {
+     "sha256": "e5274714d96a70a65884f8e5da5fdcd5805c9c700a75c3164f6a3b3f115c005f",
+     "size": 160
+    }
+   },
+   "fixed_levels": null,
+   "harness": {
+    "cores_busy": 4.4,
+    "cpu_pressure": 0.027,
+    "parts": {
+     "drivers": {
+      "cores_busy": 1.78,
+      "cpu_pressure": 0.006
+     },
+     "replay-engines": {
+      "cores_busy": 1.31,
+      "cpu_pressure": 0.015
+     },
+     "replay-fcvm": {
+      "cores_busy": 1.29,
+      "cpu_pressure": 0.01
+     }
+    },
+    "replay_ms_max": {
+     "fcvm": 3.567786,
+     "kitesurf": 10.843909
+    },
+    "replay_ms_median": {
+     "fcvm": 0.61,
+     "kitesurf": 0.69
+    },
+    "replay_ms_p90": {
+     "fcvm": 1.11,
+     "kitesurf": 1.6
+    },
+    "replay_unanswered": {
+     "fcvm": 0,
+     "kitesurf": 0
+    }
+   },
+   "label": "search-3",
+   "run": "search-c",
+   "sides": {
+    "fcvm": {
+     "cores_busy": 33.5,
+     "cpu_ms_per_render": 1406.4,
+     "cpu_pressure": 0.129,
+     "errors": [],
+     "failed": 0,
+     "image_sizes": [
+      "1280x720"
+     ],
+     "in_flight_median": 15.0,
+     "in_flight_range": [
+      15,
+      16
+     ],
+     "level_changes": [
+      [
+       0,
+       0
+      ],
+      [
+       1,
+       1
+      ],
+      [
+       21,
+       2
+      ],
+      [
+       32,
+       3
+      ],
+      [
+       41,
+       4
+      ],
+      [
+       48,
+       5
+      ],
+      [
+       54,
+       6
+      ],
+      [
+       59,
+       7
+      ],
+      [
+       65,
+       8
+      ],
+      [
+       70,
+       9
+      ],
+      [
+       74,
+       10
+      ],
+      [
+       79,
+       11
+      ],
+      [
+       84,
+       12
+      ],
+      [
+       88,
+       13
+      ],
+      [
+       92,
+       14
+      ],
+      [
+       96,
+       15
+      ],
+      [
+       100,
+       16
+      ],
+      [
+       104,
+       17
+      ],
+      [
+       109,
+       16
+      ],
+      [
+       410,
+       17
+      ],
+      [
+       415,
+       16
+      ],
+      [
+       416,
+       1
+      ],
+      [
+       441,
+       16
+      ],
+      [
+       741,
+       15
+      ],
+      [
+       1041,
+       16
+      ],
+      [
+       1046,
+       15
+      ]
+     ],
+     "limit": 15,
+     "mean_ms": 628.4,
+     "median_ms": 388.6,
+     "p90_ms": 1410.7,
+     "page_mean_ms": 629.1,
+     "page_median_ms": {
+      "blog.cloudflare.com": 426.4,
+      "developer.mozilla.org-en-us": 436.6,
+      "developers.cloudflare.com": 501.9,
+      "en.wikipedia.org": 438.1,
+      "example.com": 216.1,
+      "news.ycombinator.com": 260.9,
+      "todomvc.com-examples-angular-dist-browser": 324.8,
+      "todomvc.com-examples-javascript-es6-dist": 299.7,
+      "todomvc.com-examples-preact-dist": 263.0,
+      "todomvc.com-examples-react-dist-index.html": 286.2,
+      "todomvc.com-examples-vue-dist": 273.4,
+      "www.elmundo.es": 2900.6,
+      "www.rtp.pt-noticias": 1400.8,
+      "www.theguardian.com-international": 778.4
+     },
+     "pool_waits": 0,
+     "renders": 7115,
+     "renders_per_s": 23.8,
+     "setup": {
+      "kernel": "7.3.8-fcvm-99bbfef2b690",
+      "max_in_flight": "40",
+      "memory_mib": "1024",
+      "page_size": "2 MiB",
+      "pool_pages": "34000",
+      "uffd_mode": "minor",
+      "vcpus": "4",
+      "viewport": "1280x720"
+     }
+    },
+    "kitesurf": {
+     "cores_busy": 39.2,
+     "cpu_ms_per_render": 1266.9,
+     "cpu_pressure": 0.125,
+     "errors": [],
+     "failed": 0,
+     "image_sizes": [
+      "1280x720"
+     ],
+     "in_flight_median": 37.0,
+     "in_flight_range": [
+      37,
+      38
+     ],
+     "level_changes": [
+      [
+       0,
+       0
+      ],
+      [
+       1,
+       1
+      ],
+      [
+       48,
+       2
+      ],
+      [
+       71,
+       3
+      ],
+      [
+       89,
+       4
+      ],
+      [
+       106,
+       5
+      ],
+      [
+       119,
+       6
+      ],
+      [
+       133,
+       7
+      ],
+      [
+       145,
+       8
+      ],
+      [
+       157,
+       9
+      ],
+      [
+       169,
+       10
+      ],
+      [
+       180,
+       11
+      ],
+      [
+       190,
+       12
+      ],
+      [
+       201,
+       13
+      ],
+      [
+       210,
+       14
+      ],
+      [
+       219,
+       15
+      ],
+      [
+       228,
+       16
+      ],
+      [
+       237,
+       17
+      ],
+      [
+       246,
+       18
+      ],
+      [
+       254,
+       19
+      ],
+      [
+       263,
+       20
+      ],
+      [
+       271,
+       21
+      ],
+      [
+       279,
+       22
+      ],
+      [
+       287,
+       23
+      ],
+      [
+       295,
+       24
+      ],
+      [
+       303,
+       25
+      ],
+      [
+       311,
+       26
+      ],
+      [
+       320,
+       27
+      ],
+      [
+       328,
+       28
+      ],
+      [
+       336,
+       29
+      ],
+      [
+       344,
+       30
+      ],
+      [
+       352,
+       31
+      ],
+      [
+       360,
+       32
+      ],
+      [
+       368,
+       33
+      ],
+      [
+       377,
+       34
+      ],
+      [
+       385,
+       35
+      ],
+      [
+       393,
+       36
+      ],
+      [
+       401,
+       37
+      ],
+      [
+       410,
+       36
+      ],
+      [
+       442,
+       1
+      ],
+      [
+       492,
+       36
+      ],
+      [
+       792,
+       37
+      ],
+      [
+       1100,
+       38
+      ]
+     ],
+     "limit": 38,
+     "mean_ms": 1207.3,
+     "median_ms": 738.2,
+     "p90_ms": 2054.4,
+     "page_mean_ms": 1197.3,
+     "page_median_ms": {
+      "blog.cloudflare.com": 864.1,
+      "developer.mozilla.org-en-us": 964.3,
+      "developers.cloudflare.com": 817.7,
+      "en.wikipedia.org": 1302.8,
+      "example.com": 224.4,
+      "news.ycombinator.com": 285.3,
+      "todomvc.com-examples-angular-dist-browser": 440.6,
+      "todomvc.com-examples-javascript-es6-dist": 353.6,
+      "todomvc.com-examples-preact-dist": 349.4,
+      "todomvc.com-examples-react-dist-index.html": 395.4,
+      "todomvc.com-examples-vue-dist": 373.4,
+      "www.elmundo.es": 1335.0,
+      "www.rtp.pt-noticias": 7021.1,
+      "www.theguardian.com-international": 2034.5
+     },
+     "pool_waits": 0,
+     "renders": 9250,
+     "renders_per_s": 30.94,
+     "setup": {
+      "bundle_sha256": "bc99ea0b78358775b4bed3d7a14b5bf81c2b47d6d5399ea2b9055527da348ef9",
+      "engine_start_ms_median": "1032",
+      "engines": "48",
+      "kernel": "7.3.8-fcvm-99bbfef2b690",
+      "recycle_mib": "4096",
+      "viewport": "1280x720"
+     }
+    }
+   },
+   "window": {
+    "last_s": 300.0,
+    "seconds": 299.0,
+    "skip_s": 30.0
+   }
+  },
+  {
+   "arguments": "MAX_FCVM=40 MAX_ENGINES=0 LEVELS=15,0 SECONDS_RUN=300",
+   "ended": "2026-12-12T20:07:49Z",
+   "engine_recycles": 0,
+   "engine_restarts": 0,
+   "files": {
+    "host-record.txt": {
+     "sha256": "94d6ab36e8e58998c1863bd5e6bedc830856258780181d9271559444bad60015",
+     "size": 319
+    },
+    "renders.jsonl": {
+     "sha256": "f68b4daf2ab8cbe406e33a969184a8a89da455156babfa819df21e7722c26368",
+     "size": 8063698
+    },
+    "samples.jsonl": {
+     "sha256": "26e74d8064606f8c73cd7c4c8940078bded0718d9743f1e550fbdb25e38b3aa4",
+     "size": 205071
+    },
+    "summary.json": {
+     "sha256": "31e1ee67789dda6029cae33f7c48c8e4f06c11e30d6be8b7fa93617b244269b1",
+     "size": 7416
+    },
+    "teardown.json": {
+     "sha256": "f4de4f2807791b9bc08aa51b8ffe75a8fecf7db06714c7b54e26555d4d1cd4cb",
+     "size": 160
+    }
+   },
+   "fixed_levels": [
+    15,
+    0
+   ],
+   "harness": {
+    "cores_busy": 3.1,
+    "cpu_pressure": 0.002,
+    "parts": {
+     "drivers": {
+      "cores_busy": 1.76,
+      "cpu_pressure": 0.0
+     },
+     "replay-engines": {
+      "cores_busy": 0.05,
+      "cpu_pressure": 0.0
+     },
+     "replay-fcvm": {
+      "cores_busy": 1.31,
+      "cpu_pressure": 0.002
+     }
+    },
+    "replay_ms_max": {
+     "fcvm": 3.115402,
+     "kitesurf": 1.004925
+    },
+    "replay_ms_median": {
+     "fcvm": 0.53,
+     "kitesurf": 0.54
+    },
+    "replay_ms_p90": {
+     "fcvm": 0.81,
+     "kitesurf": 0.59
+    },
+    "replay_unanswered": {
+     "fcvm": 0,
+     "kitesurf": 0
+    }
+   },
+   "label": "alone-fcvm",
+   "run": "alone-fcvm",
+   "sides": {
+    "fcvm": {
+     "cores_busy": 35.4,
+     "cpu_ms_per_render": 1313.3,
+     "cpu_pressure": 0.073,
+     "errors": [],
+     "failed": 0,
+     "image_sizes": [
+      "1280x720"
+     ],
+     "in_flight_median": 15,
+     "in_flight_range": [
+      15,
+      15
+     ],
+     "level_changes": [
+      [
+       0,
+       0
+      ],
+      [
+       1,
+       15
+      ]
+     ],
+     "limit": null,
+     "mean_ms": 554.1,
+     "median_ms": 349.9,
+     "p90_ms": 1279.8,
+     "page_mean_ms": 548.1,
+     "page_median_ms": {
+      "blog.cloudflare.com": 377.7,
+      "developer.mozilla.org-en-us": 383.3,
+      "developers.cloudflare.com": 450.6,
+      "en.wikipedia.org": 380.8,
+      "example.com": 181.2,
+      "news.ycombinator.com": 227.1,
+      "todomvc.com-examples-angular-dist-browser": 288.9,
+      "todomvc.com-examples-javascript-es6-dist": 253.2,
+      "todomvc.com-examples-preact-dist": 227.6,
+      "todomvc.com-examples-react-dist-index.html": 252.8,
+      "todomvc.com-examples-vue-dist": 237.0,
+      "www.elmundo.es": 2454.0,
+      "www.rtp.pt-noticias": 1272.3,
+      "www.theguardian.com-international": 687.0
+     },
+     "pool_waits": 0,
+     "renders": 6467,
+     "renders_per_s": 26.95,
+     "setup": {
+      "kernel": "7.3.8-fcvm-99bbfef2b690",
+      "max_in_flight": "40",
+      "memory_mib": "1024",
+      "page_size": "2 MiB",
+      "pool_pages": "34000",
+      "uffd_mode": "minor",
+      "vcpus": "4",
+      "viewport": "1280x720"
+     }
+    },
+    "kitesurf": {
+     "cores_busy": 0.0,
+     "cpu_ms_per_render": null,
+     "cpu_pressure": 0.0,
+     "errors": [],
+     "failed": 0,
+     "image_sizes": [],
+     "in_flight_median": 0,
+     "in_flight_range": [
+      0,
+      0
+     ],
+     "level_changes": [
+      [
+       0,
+       0
+      ]
+     ],
+     "limit": null,
+     "mean_ms": null,
+     "median_ms": null,
+     "p90_ms": null,
+     "page_mean_ms": null,
+     "page_median_ms": {},
+     "pool_waits": 0,
+     "renders": 0,
+     "renders_per_s": 0.0,
+     "setup": {
+      "viewport": "1280x720"
+     }
+    }
+   },
+   "window": {
+    "last_s": 0.0,
+    "seconds": 240.0,
+    "skip_s": 60.0
+   }
+  },
+  {
+   "arguments": "MAX_FCVM=0 MAX_ENGINES=48 LEVELS=0,38 SECONDS_RUN=300",
+   "ended": "2026-12-12T20:13:57Z",
+   "engine_recycles": 15,
+   "engine_restarts": 0,
+   "files": {
+    "host-record.txt": {
+     "sha256": "aea635951c0b25322df4a729167d9d904277e2cd12ff285c09c4ab31202d3a61",
+     "size": 319
+    },
+    "renders.jsonl": {
+     "sha256": "aed9ef11c6b98a37b86836f116b980ad299b7c9be5b7fc98e4a1dccf14e48a78",
+     "size": 8297332
+    },
+    "samples.jsonl": {
+     "sha256": "ed6a2f6a0a1d192f306c324e3a1accb8f01acd9cf267ffbdfe20369ab666b03c",
+     "size": 205841
+    },
+    "summary.json": {
+     "sha256": "a43c3ae82d8f6abe9ddd1a0c4feef375e799a21e99f65e6aed2c05248cdd656e",
+     "size": 7369
+    },
+    "teardown.json": {
+     "sha256": "1a76db8093baadcb08c8cd8f084d299aee2c592026e807fa5bb4abff3a50b6a0",
+     "size": 158
+    }
+   },
+   "fixed_levels": [
+    0,
+    38
+   ],
+   "harness": {
+    "cores_busy": 1.4,
+    "cpu_pressure": 0.002,
+    "parts": {
+     "drivers": {
+      "cores_busy": 0.08,
+      "cpu_pressure": 0.0
+     },
+     "replay-engines": {
+      "cores_busy": 1.24,
+      "cpu_pressure": 0.002
+     },
+     "replay-fcvm": {
+      "cores_busy": 0.06,
+      "cpu_pressure": 0.0
+     }
+    },
+    "replay_ms_max": {
+     "fcvm": 1.558406,
+     "kitesurf": 7.238774
+    },
+    "replay_ms_median": {
+     "fcvm": 0.5,
+     "kitesurf": 0.54
+    },
+    "replay_ms_p90": {
+     "fcvm": 0.53,
+     "kitesurf": 0.93
+    },
+    "replay_unanswered": {
+     "fcvm": 0,
+     "kitesurf": 0
+    }
+   },
+   "label": "alone-kitesurf",
+   "run": "alone-kitesurf",
+   "sides": {
+    "fcvm": {
+     "cores_busy": 0.0,
+     "cpu_ms_per_render": null,
+     "cpu_pressure": 0.0,
+     "errors": [],
+     "failed": 0,
+     "image_sizes": [],
+     "in_flight_median": 0,
+     "in_flight_range": [
+      0,
+      0
+     ],
+     "level_changes": [
+      [
+       0,
+       0
+      ]
+     ],
+     "limit": null,
+     "mean_ms": null,
+     "median_ms": null,
+     "p90_ms": null,
+     "page_mean_ms": null,
+     "page_median_ms": {},
+     "pool_waits": 0,
+     "renders": 0,
+     "renders_per_s": 0.0,
+     "setup": {
+      "viewport": "1280x720"
+     }
+    },
+    "kitesurf": {
+     "cores_busy": 39.8,
+     "cpu_ms_per_render": 1167.5,
+     "cpu_pressure": 0.149,
+     "errors": [],
+     "failed": 0,
+     "image_sizes": [
+      "1280x720"
+     ],
+     "in_flight_median": 38,
+     "in_flight_range": [
+      38,
+      38
+     ],
+     "level_changes": [
+      [
+       0,
+       0
+      ],
+      [
+       1,
+       38
+      ]
+     ],
+     "limit": null,
+     "mean_ms": 1113.9,
+     "median_ms": 717.5,
+     "p90_ms": 1896.6,
+     "page_mean_ms": 1096.2,
+     "page_median_ms": {
+      "blog.cloudflare.com": 790.8,
+      "developer.mozilla.org-en-us": 877.8,
+      "developers.cloudflare.com": 779.2,
+      "en.wikipedia.org": 1203.6,
+      "example.com": 217.1,
+      "news.ycombinator.com": 279.5,
+      "todomvc.com-examples-angular-dist-browser": 423.2,
+      "todomvc.com-examples-javascript-es6-dist": 346.4,
+      "todomvc.com-examples-preact-dist": 340.8,
+      "todomvc.com-examples-react-dist-index.html": 386.8,
+      "todomvc.com-examples-vue-dist": 361.1,
+      "www.elmundo.es": 1220.5,
+      "www.rtp.pt-noticias": 6249.0,
+      "www.theguardian.com-international": 1871.3
+     },
+     "pool_waits": 0,
+     "renders": 8183,
+     "renders_per_s": 34.1,
+     "setup": {
+      "bundle_sha256": "bc99ea0b78358775b4bed3d7a14b5bf81c2b47d6d5399ea2b9055527da348ef9",
+      "engine_start_ms_median": "1029",
+      "engines": "48",
+      "kernel": "7.3.8-fcvm-99bbfef2b690",
+      "recycle_mib": "4096",
+      "viewport": "1280x720"
+     }
+    }
+   },
+   "window": {
+    "last_s": 0.0,
+    "seconds": 240.0,
+    "skip_s": 60.0
+   }
+  },
+  {
+   "arguments": "MAX_FCVM=4 MAX_ENGINES=0 LEVELS=1,0 SECONDS_RUN=180",
+   "ended": "2026-12-12T20:17:59Z",
+   "engine_recycles": 0,
+   "engine_restarts": 0,
+   "files": {
+    "host-record.txt": {
+     "sha256": "0d35478622e1a55a5f287c2f4b9fce3cde0835f40d89b7fef3b59208a16675ac",
+     "size": 317
+    },
+    "renders.jsonl": {
+     "sha256": "2f967190982c7971aa19b7a7b290645a2ddf21267600325516aebc743e725460",
+     "size": 383462
+    },
+    "samples.jsonl": {
+     "sha256": "3791e065ca5d1adfda7375e331e8e973eafd59d8f5743bc8e76a1861eac7babc",
+     "size": 120192
+    },
+    "summary.json": {
+     "sha256": "d9695a22fabc1d1c7ea6cf2bb2ee2ca70226f4a9003e48aa4c4cb08887c47baa",
+     "size": 7389
+    },
+    "teardown.json": {
+     "sha256": "413c3a2d4fbcb6d0939724cf63b54b5dc54fdf9af3bdefc94b4412a007e4f9e2",
+     "size": 158
+    }
+   },
+   "fixed_levels": [
+    1,
+    0
+   ],
+   "harness": {
+    "cores_busy": 0.3,
+    "cpu_pressure": 0.0,
+    "parts": {
+     "drivers": {
+      "cores_busy": 0.08,
+      "cpu_pressure": 0.0
+     },
+     "replay-engines": {
+      "cores_busy": 0.05,
+      "cpu_pressure": 0.0
+     },
+     "replay-fcvm": {
+      "cores_busy": 0.13,
+      "cpu_pressure": 0.0
+     }
+    },
+    "replay_ms_max": {
+     "fcvm": 0.7350800000000001,
+     "kitesurf": 0.816057
+    },
+    "replay_ms_median": {
+     "fcvm": 0.46,
+     "kitesurf": 0.5
+    },
+    "replay_ms_p90": {
+     "fcvm": 0.51,
+     "kitesurf": 0.53
+    },
+    "replay_unanswered": {
+     "fcvm": 0,
+     "kitesurf": 0
+    }
+   },
+   "label": "one-fcvm",
+   "run": "one-fcvm",
+   "sides": {
+    "fcvm": {
+     "cores_busy": 2.3,
+     "cpu_ms_per_render": 1089.0,
+     "cpu_pressure": 0.0,
+     "errors": [],
+     "failed": 0,
+     "image_sizes": [
+      "1280x720"
+     ],
+     "in_flight_median": 1,
+     "in_flight_range": [
+      1,
+      1
+     ],
+     "level_changes": [
+      [
+       0,
+       0
+      ],
+      [
+       1,
+       1
+      ]
+     ],
+     "limit": null,
+     "mean_ms": 467.5,
+     "median_ms": 300.3,
+     "p90_ms": 1068.8,
+     "page_mean_ms": 462.3,
+     "page_median_ms": {
+      "blog.cloudflare.com": 320.3,
+      "developer.mozilla.org-en-us": 347.5,
+      "developers.cloudflare.com": 419.4,
+      "en.wikipedia.org": 316.0,
+      "example.com": 153.9,
+      "news.ycombinator.com": 195.7,
+      "todomvc.com-examples-angular-dist-browser": 256.0,
+      "todomvc.com-examples-javascript-es6-dist": 198.5,
+      "todomvc.com-examples-preact-dist": 192.6,
+      "todomvc.com-examples-react-dist-index.html": 219.5,
+      "todomvc.com-examples-vue-dist": 229.5,
+      "www.elmundo.es": 1955.5,
+      "www.rtp.pt-noticias": 1062.4,
+      "www.theguardian.com-international": 605.1
+     },
+     "pool_waits": 0,
+     "renders": 323,
+     "renders_per_s": 2.15,
+     "setup": {
+      "kernel": "7.3.8-fcvm-99bbfef2b690",
+      "max_in_flight": "4",
+      "memory_mib": "1024",
+      "page_size": "2 MiB",
+      "pool_pages": "34000",
+      "uffd_mode": "minor",
+      "vcpus": "4",
+      "viewport": "1280x720"
+     }
+    },
+    "kitesurf": {
+     "cores_busy": 0.0,
+     "cpu_ms_per_render": null,
+     "cpu_pressure": 0.0,
+     "errors": [],
+     "failed": 0,
+     "image_sizes": [],
+     "in_flight_median": 0,
+     "in_flight_range": [
+      0,
+      0
+     ],
+     "level_changes": [
+      [
+       0,
+       0
+      ]
+     ],
+     "limit": null,
+     "mean_ms": null,
+     "median_ms": null,
+     "p90_ms": null,
+     "page_mean_ms": null,
+     "page_median_ms": {},
+     "pool_waits": 0,
+     "renders": 0,
+     "renders_per_s": 0.0,
+     "setup": {
+      "viewport": "1280x720"
+     }
+    }
+   },
+   "window": {
+    "last_s": 0.0,
+    "seconds": 150.0,
+    "skip_s": 30.0
+   }
+  },
+  {
+   "arguments": "MAX_FCVM=0 MAX_ENGINES=4 LEVELS=0,1 SECONDS_RUN=180",
+   "ended": "2026-12-12T20:22:02Z",
+   "engine_recycles": 0,
+   "engine_restarts": 0,
+   "files": {
+    "host-record.txt": {
+     "sha256": "da22a85ca94bdd4da3939aaef95f1ed5b08f43a734320f1d44ebf0ad857a3995",
+     "size": 317
+    },
+    "renders.jsonl": {
+     "sha256": "70e33472c7d395a18469c8acf2979e5456a9c01c586607a096efc219054b5fd0",
+     "size": 158180
+    },
+    "samples.jsonl": {
+     "sha256": "0a7c8b8740b24a32310d747d92655c5a65854d98b5d10e5d4353a225b187cec8",
+     "size": 120180
+    },
+    "summary.json": {
+     "sha256": "4b8f9883854b29d3cbda1efa10cd13530a6b8ed11a5138908681e03f9617779b",
+     "size": 7223
+    },
+    "teardown.json": {
+     "sha256": "1a76db8093baadcb08c8cd8f084d299aee2c592026e807fa5bb4abff3a50b6a0",
+     "size": 158
+    }
+   },
+   "fixed_levels": [
+    0,
+    1
+   ],
+   "harness": {
+    "cores_busy": 0.1,
+    "cpu_pressure": 0.0,
+    "parts": {
+     "drivers": {
+      "cores_busy": 0.0,
+      "cpu_pressure": 0.0
+     },
+     "replay-engines": {
+      "cores_busy": 0.08,
+      "cpu_pressure": 0.0
+     },
+     "replay-fcvm": {
+      "cores_busy": 0.05,
+      "cpu_pressure": 0.0
+     }
+    },
+    "replay_ms_max": {
+     "fcvm": 0.7763680000000001,
+     "kitesurf": 0.5552159999999999
+    },
+    "replay_ms_median": {
+     "fcvm": 0.47,
+     "kitesurf": 0.45
+    },
+    "replay_ms_p90": {
+     "fcvm": 0.49,
+     "kitesurf": 0.49
+    },
+    "replay_unanswered": {
+     "fcvm": 0,
+     "kitesurf": 0
+    }
+   },
+   "label": "one-kitesurf",
+   "run": "one-kitesurf",
+   "sides": {
+    "fcvm": {
+     "cores_busy": 0.0,
+     "cpu_ms_per_render": null,
+     "cpu_pressure": 0.0,
+     "errors": [],
+     "failed": 0,
+     "image_sizes": [],
+     "in_flight_median": 0,
+     "in_flight_range": [
+      0,
+      0
+     ],
+     "level_changes": [
+      [
+       0,
+       0
+      ]
+     ],
+     "limit": null,
+     "mean_ms": null,
+     "median_ms": null,
+     "p90_ms": null,
+     "page_mean_ms": null,
+     "page_median_ms": {},
+     "pool_waits": 0,
+     "renders": 0,
+     "renders_per_s": 0.0,
+     "setup": {
+      "viewport": "1280x720"
+     }
+    },
+    "kitesurf": {
+     "cores_busy": 1.1,
+     "cpu_ms_per_render": 1034.9,
+     "cpu_pressure": 0.0,
+     "errors": [],
+     "failed": 0,
+     "image_sizes": [
+      "1280x720"
+     ],
+     "in_flight_median": 1,
+     "in_flight_range": [
+      1,
+      1
+     ],
+     "level_changes": [
+      [
+       0,
+       0
+      ],
+      [
+       1,
+       1
+      ]
+     ],
+     "limit": null,
+     "mean_ms": 942.3,
+     "median_ms": 648.8,
+     "p90_ms": 1655.0,
+     "page_mean_ms": 948.0,
+     "page_median_ms": {
+      "blog.cloudflare.com": 663.3,
+      "developer.mozilla.org-en-us": 711.0,
+      "developers.cloudflare.com": 692.8,
+      "en.wikipedia.org": 1018.6,
+      "example.com": 180.7,
+      "news.ycombinator.com": 238.1,
+      "todomvc.com-examples-angular-dist-browser": 342.1,
+      "todomvc.com-examples-javascript-es6-dist": 288.3,
+      "todomvc.com-examples-preact-dist": 279.7,
+      "todomvc.com-examples-react-dist-index.html": 317.9,
+      "todomvc.com-examples-vue-dist": 288.2,
+      "www.elmundo.es": 1052.4,
+      "www.rtp.pt-noticias": 5547.8,
+      "www.theguardian.com-international": 1651.0
+     },
+     "pool_waits": 0,
+     "renders": 159,
+     "renders_per_s": 1.06,
+     "setup": {
+      "bundle_sha256": "bc99ea0b78358775b4bed3d7a14b5bf81c2b47d6d5399ea2b9055527da348ef9",
+      "engine_start_ms_median": "1023",
+      "engines": "4",
+      "kernel": "7.3.8-fcvm-99bbfef2b690",
+      "recycle_mib": "4096",
+      "viewport": "1280x720"
+     }
+    }
+   },
+   "window": {
+    "last_s": 0.0,
+    "seconds": 150.0,
+    "skip_s": 30.0
+   }
+  },
+  {
+   "arguments": "MAX_FCVM=0 MAX_ENGINES=1 LEVELS=0,1 SECONDS_RUN=150 RECYCLE_MIB=0 DIST=dist-default",
+   "ended": "2026-12-12T20:32:42Z",
+   "engine_recycles": 0,
+   "engine_restarts": 0,
+   "files": {
+    "host-record.txt": {
+     "sha256": "0c493a37fe061c8c9a66267a96bde6ee980a52acb04466f27222f84fd06f8c9a",
+     "size": 349
+    },
+    "renders.jsonl": {
+     "sha256": "7a7f17c769d9866217d8b5f8112fec6b4830e2f35984546e66df794715bc7a0e",
+     "size": 131223
+    },
+    "samples.jsonl": {
+     "sha256": "a1f596537ee277df362bdb86c229dc31f92e9c0c4dfcb00880a49c603d26b44d",
+     "size": 99927
+    },
+    "summary.json": {
+     "sha256": "0af07dc41f557ce509d7a56db58edcd1585062f7beb112db6c58b850ba25004f",
+     "size": 7218
+    },
+    "teardown.json": {
+     "sha256": "1a76db8093baadcb08c8cd8f084d299aee2c592026e807fa5bb4abff3a50b6a0",
+     "size": 158
+    }
+   },
+   "fixed_levels": [
+    0,
+    1
+   ],
+   "harness": {
+    "cores_busy": 0.1,
+    "cpu_pressure": 0.0,
+    "parts": {
+     "drivers": {
+      "cores_busy": 0.0,
+      "cpu_pressure": 0.0
+     },
+     "replay-engines": {
+      "cores_busy": 0.08,
+      "cpu_pressure": 0.0
+     },
+     "replay-fcvm": {
+      "cores_busy": 0.05,
+      "cpu_pressure": 0.0
+     }
+    },
+    "replay_ms_max": {
+     "fcvm": 0.5746,
+     "kitesurf": 0.547127
+    },
+    "replay_ms_median": {
+     "fcvm": 0.47,
+     "kitesurf": 0.45
+    },
+    "replay_ms_p90": {
+     "fcvm": 0.51,
+     "kitesurf": 0.5
+    },
+    "replay_unanswered": {
+     "fcvm": 0,
+     "kitesurf": 0
+    }
+   },
+   "label": "bundle-default-1",
+   "run": "bm-default-1",
+   "sides": {
+    "fcvm": {
+     "cores_busy": 0.0,
+     "cpu_ms_per_render": null,
+     "cpu_pressure": 0.0,
+     "errors": [],
+     "failed": 0,
+     "image_sizes": [],
+     "in_flight_median": 0.0,
+     "in_flight_range": [
+      0,
+      0
+     ],
+     "level_changes": [
+      [
+       0,
+       0
+      ]
+     ],
+     "limit": null,
+     "mean_ms": null,
+     "median_ms": null,
+     "p90_ms": null,
+     "page_mean_ms": null,
+     "page_median_ms": {},
+     "pool_waits": 0,
+     "renders": 0,
+     "renders_per_s": 0.0,
+     "setup": {
+      "viewport": "1280x720"
+     }
+    },
+    "kitesurf": {
+     "cores_busy": 1.1,
+     "cpu_ms_per_render": 1056.8,
+     "cpu_pressure": 0.0,
+     "errors": [],
+     "failed": 0,
+     "image_sizes": [
+      "1280x720"
+     ],
+     "in_flight_median": 1.0,
+     "in_flight_range": [
+      1,
+      1
+     ],
+     "level_changes": [
+      [
+       0,
+       0
+      ],
+      [
+       1,
+       1
+      ]
+     ],
+     "limit": null,
+     "mean_ms": 954.8,
+     "median_ms": 374.2,
+     "p90_ms": 1661.2,
+     "page_mean_ms": 945.3,
+     "page_median_ms": {
+      "blog.cloudflare.com": 666.6,
+      "developer.mozilla.org-en-us": 726.4,
+      "developers.cloudflare.com": 688.2,
+      "en.wikipedia.org": 1019.6,
+      "example.com": 178.5,
+      "news.ycombinator.com": 233.1,
+      "todomvc.com-examples-angular-dist-browser": 343.0,
+      "todomvc.com-examples-javascript-es6-dist": 288.0,
+      "todomvc.com-examples-preact-dist": 277.5,
+      "todomvc.com-examples-react-dist-index.html": 312.8,
+      "todomvc.com-examples-vue-dist": 294.1,
+      "www.elmundo.es": 1050.8,
+      "www.rtp.pt-noticias": 5498.1,
+      "www.theguardian.com-international": 1658.2
+     },
+     "pool_waits": 0,
+     "renders": 124,
+     "renders_per_s": 1.04,
+     "setup": {
+      "bundle_sha256": "bc99ea0b78358775b4bed3d7a14b5bf81c2b47d6d5399ea2b9055527da348ef9",
+      "engine_start_ms_median": "1026",
+      "engines": "1",
+      "kernel": "7.3.8-fcvm-99bbfef2b690",
+      "recycle_mib": "0",
+      "viewport": "1280x720"
+     }
+    }
+   },
+   "window": {
+    "last_s": 0.0,
+    "seconds": 119.0,
+    "skip_s": 30.0
+   }
+  },
+  {
+   "arguments": "MAX_FCVM=0 MAX_ENGINES=48 LEVELS=0,38 SECONDS_RUN=150 RECYCLE_MIB=0 DIST=dist-default",
+   "ended": "2026-12-12T20:36:19Z",
+   "engine_recycles": 0,
+   "engine_restarts": 0,
+   "files": {
+    "host-record.txt": {
+     "sha256": "4eee9405e5576f54740cddd8444af96cbdeaa9d7c95d3ba42e0867314e36c990",
+     "size": 351
+    },
+    "renders.jsonl": {
+     "sha256": "db2ba4f2cdd97bddfc988982b248c1f9bda88ef2f405b9247c6fb48d86b445bf",
+     "size": 4011486
+    },
+    "samples.jsonl": {
+     "sha256": "dbf81446bfb76a314e9a15abbc4c09b1beb7cb293a5c3a3546763d14991ef009",
+     "size": 102880
+    },
+    "summary.json": {
+     "sha256": "6e26049a1678b4453f511d69a8d907b7a12fa950e0bbf0234049b131f26a2627",
+     "size": 7211
+    },
+    "teardown.json": {
+     "sha256": "1a76db8093baadcb08c8cd8f084d299aee2c592026e807fa5bb4abff3a50b6a0",
+     "size": 158
+    }
+   },
+   "fixed_levels": [
+    0,
+    38
+   ],
+   "harness": {
+    "cores_busy": 1.4,
+    "cpu_pressure": 0.002,
+    "parts": {
+     "drivers": {
+      "cores_busy": 0.08,
+      "cpu_pressure": 0.0
+     },
+     "replay-engines": {
+      "cores_busy": 1.24,
+      "cpu_pressure": 0.002
+     },
+     "replay-fcvm": {
+      "cores_busy": 0.06,
+      "cpu_pressure": 0.0
+     }
+    },
+    "replay_ms_max": {
+     "fcvm": 0.5680149999999999,
+     "kitesurf": 11.080141999999999
+    },
+    "replay_ms_median": {
+     "fcvm": 0.5,
+     "kitesurf": 0.53
+    },
+    "replay_ms_p90": {
+     "fcvm": 0.52,
+     "kitesurf": 0.96
+    },
+    "replay_unanswered": {
+     "fcvm": 0,
+     "kitesurf": 0
+    }
+   },
+   "label": "bundle-default-38",
+   "run": "bm-default-38",
+   "sides": {
+    "fcvm": {
+     "cores_busy": 0.0,
+     "cpu_ms_per_render": null,
+     "cpu_pressure": 0.0,
+     "errors": [],
+     "failed": 0,
+     "image_sizes": [],
+     "in_flight_median": 0,
+     "in_flight_range": [
+      0,
+      0
+     ],
+     "level_changes": [
+      [
+       0,
+       0
+      ]
+     ],
+     "limit": null,
+     "mean_ms": null,
+     "median_ms": null,
+     "p90_ms": null,
+     "page_mean_ms": null,
+     "page_median_ms": {},
+     "pool_waits": 0,
+     "renders": 0,
+     "renders_per_s": 0.0,
+     "setup": {
+      "viewport": "1280x720"
+     }
+    },
+    "kitesurf": {
+     "cores_busy": 39.8,
+     "cpu_ms_per_render": 1169.1,
+     "cpu_pressure": 0.14,
+     "errors": [],
+     "failed": 0,
+     "image_sizes": [
+      "1280x720"
+     ],
+     "in_flight_median": 38,
+     "in_flight_range": [
+      38,
+      38
+     ],
+     "level_changes": [
+      [
+       0,
+       0
+      ],
+      [
+       1,
+       38
+      ]
+     ],
+     "limit": null,
+     "mean_ms": 1117.7,
+     "median_ms": 724.3,
+     "p90_ms": 1888.7,
+     "page_mean_ms": 1099.9,
+     "page_median_ms": {
+      "blog.cloudflare.com": 804.4,
+      "developer.mozilla.org-en-us": 876.1,
+      "developers.cloudflare.com": 792.4,
+      "en.wikipedia.org": 1205.4,
+      "example.com": 220.7,
+      "news.ycombinator.com": 286.6,
+      "todomvc.com-examples-angular-dist-browser": 424.4,
+      "todomvc.com-examples-javascript-es6-dist": 345.4,
+      "todomvc.com-examples-preact-dist": 341.4,
+      "todomvc.com-examples-react-dist-index.html": 385.0,
+      "todomvc.com-examples-vue-dist": 363.3,
+      "www.elmundo.es": 1229.4,
+      "www.rtp.pt-noticias": 6255.5,
+      "www.theguardian.com-international": 1868.4
+     },
+     "pool_waits": 0,
+     "renders": 4084,
+     "renders_per_s": 34.03,
+     "setup": {
+      "bundle_sha256": "bc99ea0b78358775b4bed3d7a14b5bf81c2b47d6d5399ea2b9055527da348ef9",
+      "engine_start_ms_median": "1033",
+      "engines": "48",
+      "kernel": "7.3.8-fcvm-99bbfef2b690",
+      "recycle_mib": "0",
+      "viewport": "1280x720"
+     }
+    }
+   },
+   "window": {
+    "last_s": 0.0,
+    "seconds": 120.0,
+    "skip_s": 30.0
+   }
+  },
+  {
+   "arguments": "MAX_FCVM=0 MAX_ENGINES=1 LEVELS=0,1 SECONDS_RUN=150 RECYCLE_MIB=0 DIST=dist-opt",
+   "ended": "2026-12-12T20:39:52Z",
+   "engine_recycles": 0,
+   "engine_restarts": 0,
+   "files": {
+    "host-record.txt": {
+     "sha256": "1c8b83d14fd083c94d6c1d107693c283f97d14f0bbbeb1d30b42a962e073d560",
+     "size": 345
+    },
+    "renders.jsonl": {
+     "sha256": "d8402c6e9cc780bbc81d3918889a18282d8e040753fa743228e90dc3540f9d9f",
+     "size": 130421
+    },
+    "samples.jsonl": {
+     "sha256": "0d891c2bc9540e0a7b7ae2d141b608def823c83c8cd593b20638a67190200fb2",
+     "size": 100182
+    },
+    "summary.json": {
+     "sha256": "952ad95baaa065eca953c570ce14b58f87ab8595262b1da0f1a91337c114f6e8",
+     "size": 7253
+    },
+    "teardown.json": {
+     "sha256": "1a76db8093baadcb08c8cd8f084d299aee2c592026e807fa5bb4abff3a50b6a0",
+     "size": 158
+    }
+   },
+   "fixed_levels": [
+    0,
+    1
+   ],
+   "harness": {
+    "cores_busy": 0.1,
+    "cpu_pressure": 0.0,
+    "parts": {
+     "drivers": {
+      "cores_busy": 0.0,
+      "cpu_pressure": 0.0
+     },
+     "replay-engines": {
+      "cores_busy": 0.08,
+      "cpu_pressure": 0.0
+     },
+     "replay-fcvm": {
+      "cores_busy": 0.05,
+      "cpu_pressure": 0.0
+     }
+    },
+    "replay_ms_max": {
+     "fcvm": 0.552979,
+     "kitesurf": 0.5504680000000001
+    },
+    "replay_ms_median": {
+     "fcvm": 0.46,
+     "kitesurf": 0.44
+    },
+    "replay_ms_p90": {
+     "fcvm": 0.49,
+     "kitesurf": 0.5
+    },
+    "replay_unanswered": {
+     "fcvm": 0,
+     "kitesurf": 0
+    }
+   },
+   "label": "bundle-opt-1",
+   "run": "bm-opt-1",
+   "sides": {
+    "fcvm": {
+     "cores_busy": 0.0,
+     "cpu_ms_per_render": null,
+     "cpu_pressure": 0.0,
+     "errors": [],
+     "failed": 0,
+     "image_sizes": [],
+     "in_flight_median": 0,
+     "in_flight_range": [
+      0,
+      0
+     ],
+     "level_changes": [
+      [
+       0,
+       0
+      ]
+     ],
+     "limit": null,
+     "mean_ms": null,
+     "median_ms": null,
+     "p90_ms": null,
+     "page_mean_ms": null,
+     "page_median_ms": {},
+     "pool_waits": 0,
+     "renders": 0,
+     "renders_per_s": 0.0,
+     "setup": {
+      "viewport": "1280x720"
+     }
+    },
+    "kitesurf": {
+     "cores_busy": 1.1,
+     "cpu_ms_per_render": 1057.1,
+     "cpu_pressure": 0.0,
+     "errors": [],
+     "failed": 0,
+     "image_sizes": [
+      "1280x720"
+     ],
+     "in_flight_median": 1,
+     "in_flight_range": [
+      1,
+      1
+     ],
+     "level_changes": [
+      [
+       0,
+       0
+      ],
+      [
+       1,
+       1
+      ]
+     ],
+     "limit": null,
+     "mean_ms": 960.6,
+     "median_ms": 657.7,
+     "p90_ms": 1666.4,
+     "page_mean_ms": 951.4,
+     "page_median_ms": {
+      "blog.cloudflare.com": 672.1,
+      "developer.mozilla.org-en-us": 727.4,
+      "developers.cloudflare.com": 696.2,
+      "en.wikipedia.org": 1031.0,
+      "example.com": 178.9,
+      "news.ycombinator.com": 240.4,
+      "todomvc.com-examples-angular-dist-browser": 341.3,
+      "todomvc.com-examples-javascript-es6-dist": 286.1,
+      "todomvc.com-examples-preact-dist": 278.4,
+      "todomvc.com-examples-react-dist-index.html": 329.2,
+      "todomvc.com-examples-vue-dist": 292.9,
+      "www.elmundo.es": 1053.7,
+      "www.rtp.pt-noticias": 5526.7,
+      "www.theguardian.com-international": 1665.7
+     },
+     "pool_waits": 0,
+     "renders": 125,
+     "renders_per_s": 1.04,
+     "setup": {
+      "bundle_sha256": "01e56bed7b4b81531e3518611330105ce1521f76d11f23d6075769379912d55a",
+      "engine_start_ms_median": "1031",
+      "engines": "1",
+      "kernel": "7.3.8-fcvm-99bbfef2b690",
+      "recycle_mib": "0",
+      "viewport": "1280x720"
+     }
+    }
+   },
+   "window": {
+    "last_s": 0.0,
+    "seconds": 120.0,
+    "skip_s": 30.0
+   }
+  },
+  {
+   "arguments": "MAX_FCVM=0 MAX_ENGINES=48 LEVELS=0,38 SECONDS_RUN=150 RECYCLE_MIB=0 DIST=dist-opt",
+   "ended": "2026-12-12T20:43:29Z",
+   "engine_recycles": 0,
+   "engine_restarts": 0,
+   "files": {
+    "host-record.txt": {
+     "sha256": "6f21758f5971c8df09a3ac3bccbe7fb344af8f58e16d4ccab0e20485faabd7a4",
+     "size": 347
+    },
+    "renders.jsonl": {
+     "sha256": "8de4d62f2fb3d1ff58f90e7a3fd8c5ae6ac3127ba879255b4adef37e3acd6f9c",
+     "size": 4027438
+    },
+    "samples.jsonl": {
+     "sha256": "536982a74484e4f18ee91ec75df6c6e2625668299ca299ca3c9f248076007b64",
+     "size": 102553
+    },
+    "summary.json": {
+     "sha256": "149b8f19a30d80027931a5e4d1b086922ba5c26644dbbb94e3a791d1c66454cf",
+     "size": 7168
+    },
+    "teardown.json": {
+     "sha256": "1a76db8093baadcb08c8cd8f084d299aee2c592026e807fa5bb4abff3a50b6a0",
+     "size": 158
+    }
+   },
+   "fixed_levels": [
+    0,
+    38
+   ],
+   "harness": {
+    "cores_busy": 1.4,
+    "cpu_pressure": 0.002,
+    "parts": {
+     "drivers": {
+      "cores_busy": 0.08,
+      "cpu_pressure": 0.0
+     },
+     "replay-engines": {
+      "cores_busy": 1.24,
+      "cpu_pressure": 0.002
+     },
+     "replay-fcvm": {
+      "cores_busy": 0.06,
+      "cpu_pressure": 0.0
+     }
+    },
+    "replay_ms_max": {
+     "fcvm": 2.428086,
+     "kitesurf": 5.246624
+    },
+    "replay_ms_median": {
+     "fcvm": 0.51,
+     "kitesurf": 0.53
+    },
+    "replay_ms_p90": {
+     "fcvm": 0.54,
+     "kitesurf": 1.1
+    },
+    "replay_unanswered": {
+     "fcvm": 0,
+     "kitesurf": 0
+    }
+   },
+   "label": "bundle-opt-38",
+   "run": "bm-opt-38",
+   "sides": {
+    "fcvm": {
+     "cores_busy": 0.0,
+     "cpu_ms_per_render": null,
+     "cpu_pressure": 0.0,
+     "errors": [],
+     "failed": 0,
+     "image_sizes": [],
+     "in_flight_median": 0,
+     "in_flight_range": [
+      0,
+      0
+     ],
+     "level_changes": [
+      [
+       0,
+       0
+      ]
+     ],
+     "limit": null,
+     "mean_ms": null,
+     "median_ms": null,
+     "p90_ms": null,
+     "page_mean_ms": null,
+     "page_median_ms": {},
+     "pool_waits": 0,
+     "renders": 0,
+     "renders_per_s": 0.0,
+     "setup": {
+      "viewport": "1280x720"
+     }
+    },
+    "kitesurf": {
+     "cores_busy": 39.8,
+     "cpu_ms_per_render": 1165.6,
+     "cpu_pressure": 0.142,
+     "errors": [],
+     "failed": 0,
+     "image_sizes": [
+      "1280x720"
+     ],
+     "in_flight_median": 38,
+     "in_flight_range": [
+      38,
+      38
+     ],
+     "level_changes": [
+      [
+       0,
+       0
+      ],
+      [
+       1,
+       38
+      ]
+     ],
+     "limit": null,
+     "mean_ms": 1112.4,
+     "median_ms": 573.6,
+     "p90_ms": 1890.5,
+     "page_mean_ms": 1098.1,
+     "page_median_ms": {
+      "blog.cloudflare.com": 804.2,
+      "developer.mozilla.org-en-us": 873.8,
+      "developers.cloudflare.com": 791.0,
+      "en.wikipedia.org": 1212.4,
+      "example.com": 221.7,
+      "news.ycombinator.com": 286.6,
+      "todomvc.com-examples-angular-dist-browser": 427.2,
+      "todomvc.com-examples-javascript-es6-dist": 345.7,
+      "todomvc.com-examples-preact-dist": 340.4,
+      "todomvc.com-examples-react-dist-index.html": 383.3,
+      "todomvc.com-examples-vue-dist": 363.3,
+      "www.elmundo.es": 1222.6,
+      "www.rtp.pt-noticias": 6235.3,
+      "www.theguardian.com-international": 1866.1
+     },
+     "pool_waits": 0,
+     "renders": 4096,
+     "renders_per_s": 34.13,
+     "setup": {
+      "bundle_sha256": "01e56bed7b4b81531e3518611330105ce1521f76d11f23d6075769379912d55a",
+      "engine_start_ms_median": "1044",
+      "engines": "48",
+      "kernel": "7.3.8-fcvm-99bbfef2b690",
+      "recycle_mib": "0",
+      "viewport": "1280x720"
+     }
+    }
+   },
+   "window": {
+    "last_s": 0.0,
+    "seconds": 120.0,
+    "skip_s": 30.0
+   }
+  },
+  {
+   "arguments": "MAX_FCVM=0 MAX_ENGINES=1 LEVELS=0,1 SECONDS_RUN=150 RECYCLE_MIB=0 DIST=dist-opt",
+   "ended": "2026-12-12T20:47:02Z",
+   "engine_recycles": 0,
+   "engine_restarts": 0,
+   "files": {
+    "host-record.txt": {
+     "sha256": "c312ae0b285f846341c7e4c43c440e0e242c4a31baa341960da44f8cda6c9d65",
+     "size": 345
+    },
+    "renders.jsonl": {
+     "sha256": "24a4abf10d1dc3b1a671bb1d1d3c211737688789f79eefbd372cb75b002dff7d",
+     "size": 132127
+    },
+    "samples.jsonl": {
+     "sha256": "aa360efc54d11cd117b06e88c05e316dd1c70f64aaccce7462cfc6b9d8150b20",
+     "size": 99935
+    },
+    "summary.json": {
+     "sha256": "cc5cabc4836251ad8fa47cea0e4c298865091b9643fd4bcaa6ff6ceacdc4f8cb",
+     "size": 7212
+    },
+    "teardown.json": {
+     "sha256": "1a76db8093baadcb08c8cd8f084d299aee2c592026e807fa5bb4abff3a50b6a0",
+     "size": 158
+    }
+   },
+   "fixed_levels": [
+    0,
+    1
+   ],
+   "harness": {
+    "cores_busy": 0.1,
+    "cpu_pressure": 0.0,
+    "parts": {
+     "drivers": {
+      "cores_busy": 0.0,
+      "cpu_pressure": 0.0
+     },
+     "replay-engines": {
+      "cores_busy": 0.08,
+      "cpu_pressure": 0.0
+     },
+     "replay-fcvm": {
+      "cores_busy": 0.05,
+      "cpu_pressure": 0.0
+     }
+    },
+    "replay_ms_max": {
+     "fcvm": 0.564167,
+     "kitesurf": 0.5489229999999999
+    },
+    "replay_ms_median": {
+     "fcvm": 0.48,
+     "kitesurf": 0.45
+    },
+    "replay_ms_p90": {
+     "fcvm": 0.5,
+     "kitesurf": 0.48
+    },
+    "replay_unanswered": {
+     "fcvm": 0,
+     "kitesurf": 0
+    }
+   },
+   "label": "bundle-opt-1-b",
+   "run": "bm-opt2-1",
+   "sides": {
+    "fcvm": {
+     "cores_busy": 0.0,
+     "cpu_ms_per_render": null,
+     "cpu_pressure": 0.0,
+     "errors": [],
+     "failed": 0,
+     "image_sizes": [],
+     "in_flight_median": 0,
+     "in_flight_range": [
+      0,
+      0
+     ],
+     "level_changes": [
+      [
+       0,
+       0
+      ]
+     ],
+     "limit": null,
+     "mean_ms": null,
+     "median_ms": null,
+     "p90_ms": null,
+     "page_mean_ms": null,
+     "page_median_ms": {},
+     "pool_waits": 0,
+     "renders": 0,
+     "renders_per_s": 0.0,
+     "setup": {
+      "viewport": "1280x720"
+     }
+    },
+    "kitesurf": {
+     "cores_busy": 1.1,
+     "cpu_ms_per_render": 1040.7,
+     "cpu_pressure": 0.0,
+     "errors": [],
+     "failed": 0,
+     "image_sizes": [
+      "1280x720"
+     ],
+     "in_flight_median": 1,
+     "in_flight_range": [
+      1,
+      1
+     ],
+     "level_changes": [
+      [
+       0,
+       0
+      ],
+      [
+       1,
+       1
+      ]
+     ],
+     "limit": null,
+     "mean_ms": 945.7,
+     "median_ms": 658.2,
+     "p90_ms": 1665.8,
+     "page_mean_ms": 946.9,
+     "page_median_ms": {
+      "blog.cloudflare.com": 672.3,
+      "developer.mozilla.org-en-us": 720.5,
+      "developers.cloudflare.com": 694.5,
+      "en.wikipedia.org": 1027.9,
+      "example.com": 179.5,
+      "news.ycombinator.com": 246.0,
+      "todomvc.com-examples-angular-dist-browser": 341.2,
+      "todomvc.com-examples-javascript-es6-dist": 287.5,
+      "todomvc.com-examples-preact-dist": 282.0,
+      "todomvc.com-examples-react-dist-index.html": 321.2,
+      "todomvc.com-examples-vue-dist": 292.5,
+      "www.elmundo.es": 1066.2,
+      "www.rtp.pt-noticias": 5464.5,
+      "www.theguardian.com-international": 1660.3
+     },
+     "pool_waits": 0,
+     "renders": 127,
+     "renders_per_s": 1.06,
+     "setup": {
+      "bundle_sha256": "01e56bed7b4b81531e3518611330105ce1521f76d11f23d6075769379912d55a",
+      "engine_start_ms_median": "1026",
+      "engines": "1",
+      "kernel": "7.3.8-fcvm-99bbfef2b690",
+      "recycle_mib": "0",
+      "viewport": "1280x720"
+     }
+    }
+   },
+   "window": {
+    "last_s": 0.0,
+    "seconds": 120.0,
+    "skip_s": 30.0
+   }
+  },
+  {
+   "arguments": "MAX_FCVM=0 MAX_ENGINES=48 LEVELS=0,38 SECONDS_RUN=150 RECYCLE_MIB=0 DIST=dist-opt",
+   "ended": "2026-12-12T20:50:39Z",
+   "engine_recycles": 0,
+   "engine_restarts": 0,
+   "files": {
+    "host-record.txt": {
+     "sha256": "8e594810f409098e8dde3484e499fb903f478d2efa97d28a04da0279c2df5748",
+     "size": 347
+    },
+    "renders.jsonl": {
+     "sha256": "2211dd9a4f2dafbe674e619d5e42fe0d6c4d5d1e131517b25b12a6b5a2ba4015",
+     "size": 4021445
+    },
+    "samples.jsonl": {
+     "sha256": "56690f3403629d9299c6e781bbac770b9f2dedffbdee0ef41fb11f2f8e0e9464",
+     "size": 102889
+    },
+    "summary.json": {
+     "sha256": "50fd1a2866d1231dfefdde10ca588814f6733523153f78697a3ce5681cc10fff",
+     "size": 7189
+    },
+    "teardown.json": {
+     "sha256": "1a76db8093baadcb08c8cd8f084d299aee2c592026e807fa5bb4abff3a50b6a0",
+     "size": 158
+    }
+   },
+   "fixed_levels": [
+    0,
+    38
+   ],
+   "harness": {
+    "cores_busy": 1.4,
+    "cpu_pressure": 0.002,
+    "parts": {
+     "drivers": {
+      "cores_busy": 0.08,
+      "cpu_pressure": 0.0
+     },
+     "replay-engines": {
+      "cores_busy": 1.23,
+      "cpu_pressure": 0.002
+     },
+     "replay-fcvm": {
+      "cores_busy": 0.06,
+      "cpu_pressure": 0.0
+     }
+    },
+    "replay_ms_max": {
+     "fcvm": 0.546458,
+     "kitesurf": 3.097538
+    },
+    "replay_ms_median": {
+     "fcvm": 0.5,
+     "kitesurf": 0.54
+    },
+    "replay_ms_p90": {
+     "fcvm": 0.53,
+     "kitesurf": 0.87
+    },
+    "replay_unanswered": {
+     "fcvm": 0,
+     "kitesurf": 0
+    }
+   },
+   "label": "bundle-opt-38-b",
+   "run": "bm-opt2-38",
+   "sides": {
+    "fcvm": {
+     "cores_busy": 0.0,
+     "cpu_ms_per_render": null,
+     "cpu_pressure": 0.0,
+     "errors": [],
+     "failed": 0,
+     "image_sizes": [],
+     "in_flight_median": 0,
+     "in_flight_range": [
+      0,
+      0
+     ],
+     "level_changes": [
+      [
+       0,
+       0
+      ]
+     ],
+     "limit": null,
+     "mean_ms": null,
+     "median_ms": null,
+     "p90_ms": null,
+     "page_mean_ms": null,
+     "page_median_ms": {},
+     "pool_waits": 0,
+     "renders": 0,
+     "renders_per_s": 0.0,
+     "setup": {
+      "viewport": "1280x720"
+     }
+    },
+    "kitesurf": {
+     "cores_busy": 39.8,
+     "cpu_ms_per_render": 1167.1,
+     "cpu_pressure": 0.141,
+     "errors": [],
+     "failed": 0,
+     "image_sizes": [
+      "1280x720"
+     ],
+     "in_flight_median": 38,
+     "in_flight_range": [
+      38,
+      38
+     ],
+     "level_changes": [
+      [
+       0,
+       0
+      ],
+      [
+       1,
+       38
+      ]
+     ],
+     "limit": null,
+     "mean_ms": 1114.3,
+     "median_ms": 548.0,
+     "p90_ms": 1897.2,
+     "page_mean_ms": 1099.8,
+     "page_median_ms": {
+      "blog.cloudflare.com": 793.9,
+      "developer.mozilla.org-en-us": 874.8,
+      "developers.cloudflare.com": 781.7,
+      "en.wikipedia.org": 1209.3,
+      "example.com": 220.6,
+      "news.ycombinator.com": 286.6,
+      "todomvc.com-examples-angular-dist-browser": 419.8,
+      "todomvc.com-examples-javascript-es6-dist": 344.7,
+      "todomvc.com-examples-preact-dist": 341.3,
+      "todomvc.com-examples-react-dist-index.html": 385.3,
+      "todomvc.com-examples-vue-dist": 360.9,
+      "www.elmundo.es": 1218.4,
+      "www.rtp.pt-noticias": 6290.2,
+      "www.theguardian.com-international": 1870.1
+     },
+     "pool_waits": 0,
+     "renders": 4091,
+     "renders_per_s": 34.09,
+     "setup": {
+      "bundle_sha256": "01e56bed7b4b81531e3518611330105ce1521f76d11f23d6075769379912d55a",
+      "engine_start_ms_median": "1045",
+      "engines": "48",
+      "kernel": "7.3.8-fcvm-99bbfef2b690",
+      "recycle_mib": "0",
+      "viewport": "1280x720"
+     }
+    }
+   },
+   "window": {
+    "last_s": 0.0,
+    "seconds": 120.0,
+    "skip_s": 30.0
+   }
+  },
+  {
+   "arguments": "MAX_FCVM=0 MAX_ENGINES=1 LEVELS=0,1 SECONDS_RUN=150 RECYCLE_MIB=0 DIST=dist-default",
+   "ended": "2026-12-12T20:54:11Z",
+   "engine_recycles": 0,
+   "engine_restarts": 0,
+   "files": {
+    "host-record.txt": {
+     "sha256": "1f76ccd605895473d3be607c447ada60d58f5e6225051a0d0c2bbff04df35b54",
+     "size": 349
+    },
+    "renders.jsonl": {
+     "sha256": "921a7d3ddbfcbbda4ddc21971d81427ba67ac75bd613a56f0913d31d96650612",
+     "size": 130430
+    },
+    "samples.jsonl": {
+     "sha256": "709da9b4d26ac825ac9f7a9c813ffd8630d0f94281f897d30df02ab467521723",
+     "size": 100136
+    },
+    "summary.json": {
+     "sha256": "b4ccb34231448a5e41c004b8e6d0ee7dfc6e2b577c02b75b9a0cf50d2413e0d0",
+     "size": 7208
+    },
+    "teardown.json": {
+     "sha256": "1a76db8093baadcb08c8cd8f084d299aee2c592026e807fa5bb4abff3a50b6a0",
+     "size": 158
+    }
+   },
+   "fixed_levels": [
+    0,
+    1
+   ],
+   "harness": {
+    "cores_busy": 0.1,
+    "cpu_pressure": 0.0,
+    "parts": {
+     "drivers": {
+      "cores_busy": 0.0,
+      "cpu_pressure": 0.0
+     },
+     "replay-engines": {
+      "cores_busy": 0.08,
+      "cpu_pressure": 0.0
+     },
+     "replay-fcvm": {
+      "cores_busy": 0.05,
+      "cpu_pressure": 0.0
+     }
+    },
+    "replay_ms_max": {
+     "fcvm": 0.794117,
+     "kitesurf": 0.619816
+    },
+    "replay_ms_median": {
+     "fcvm": 0.47,
+     "kitesurf": 0.44
+    },
+    "replay_ms_p90": {
+     "fcvm": 0.5,
+     "kitesurf": 0.48
+    },
+    "replay_unanswered": {
+     "fcvm": 0,
+     "kitesurf": 0
+    }
+   },
+   "label": "bundle-default-1-b",
+   "run": "bm-default2-1",
+   "sides": {
+    "fcvm": {
+     "cores_busy": 0.0,
+     "cpu_ms_per_render": null,
+     "cpu_pressure": 0.0,
+     "errors": [],
+     "failed": 0,
+     "image_sizes": [],
+     "in_flight_median": 0,
+     "in_flight_range": [
+      0,
+      0
+     ],
+     "level_changes": [
+      [
+       0,
+       0
+      ]
+     ],
+     "limit": null,
+     "mean_ms": null,
+     "median_ms": null,
+     "p90_ms": null,
+     "page_mean_ms": null,
+     "page_median_ms": {},
+     "pool_waits": 0,
+     "renders": 0,
+     "renders_per_s": 0.0,
+     "setup": {
+      "viewport": "1280x720"
+     }
+    },
+    "kitesurf": {
+     "cores_busy": 1.1,
+     "cpu_ms_per_render": 1054.9,
+     "cpu_pressure": 0.0,
+     "errors": [],
+     "failed": 0,
+     "image_sizes": [
+      "1280x720"
+     ],
+     "in_flight_median": 1,
+     "in_flight_range": [
+      1,
+      1
+     ],
+     "level_changes": [
+      [
+       0,
+       0
+      ],
+      [
+       1,
+       1
+      ]
+     ],
+     "limit": null,
+     "mean_ms": 959.8,
+     "median_ms": 652.6,
+     "p90_ms": 1649.1,
+     "page_mean_ms": 954.2,
+     "page_median_ms": {
+      "blog.cloudflare.com": 674.9,
+      "developer.mozilla.org-en-us": 714.2,
+      "developers.cloudflare.com": 692.6,
+      "en.wikipedia.org": 1022.0,
+      "example.com": 179.2,
+      "news.ycombinator.com": 245.8,
+      "todomvc.com-examples-angular-dist-browser": 359.2,
+      "todomvc.com-examples-javascript-es6-dist": 286.3,
+      "todomvc.com-examples-preact-dist": 282.1,
+      "todomvc.com-examples-react-dist-index.html": 319.4,
+      "todomvc.com-examples-vue-dist": 294.9,
+      "www.elmundo.es": 1043.7,
+      "www.rtp.pt-noticias": 5600.2,
+      "www.theguardian.com-international": 1644.4
+     },
+     "pool_waits": 0,
+     "renders": 125,
+     "renders_per_s": 1.04,
+     "setup": {
+      "bundle_sha256": "bc99ea0b78358775b4bed3d7a14b5bf81c2b47d6d5399ea2b9055527da348ef9",
+      "engine_start_ms_median": "1024",
+      "engines": "1",
+      "kernel": "7.3.8-fcvm-99bbfef2b690",
+      "recycle_mib": "0",
+      "viewport": "1280x720"
+     }
+    }
+   },
+   "window": {
+    "last_s": 0.0,
+    "seconds": 120.0,
+    "skip_s": 30.0
+   }
+  },
+  {
+   "arguments": "MAX_FCVM=0 MAX_ENGINES=48 LEVELS=0,38 SECONDS_RUN=150 RECYCLE_MIB=0 DIST=dist-default",
+   "ended": "2026-12-12T20:57:47Z",
+   "engine_recycles": 0,
+   "engine_restarts": 0,
+   "files": {
+    "host-record.txt": {
+     "sha256": "fcc661d9d630c256f45a711aea4483a65886e754671dbf182eb713fd9cbf5baf",
+     "size": 351
+    },
+    "renders.jsonl": {
+     "sha256": "50dcc6667c0f6f4d49d96ca046bab721b201eb59ac1364a6281352083341aab9",
+     "size": 4036069
+    },
+    "samples.jsonl": {
+     "sha256": "8ef65b0b4917bced0007a52b89890f9844a3ef14c802ebb2ec2cc1571daf515d",
+     "size": 102911
+    },
+    "summary.json": {
+     "sha256": "ac5e2b4bc6cf56e34dda7636be6bd080f5e9bd42a215c7b0136c3d8d1dee33f0",
+     "size": 7189
+    },
+    "teardown.json": {
+     "sha256": "1a76db8093baadcb08c8cd8f084d299aee2c592026e807fa5bb4abff3a50b6a0",
+     "size": 158
+    }
+   },
+   "fixed_levels": [
+    0,
+    38
+   ],
+   "harness": {
+    "cores_busy": 1.4,
+    "cpu_pressure": 0.002,
+    "parts": {
+     "drivers": {
+      "cores_busy": 0.08,
+      "cpu_pressure": 0.0
+     },
+     "replay-engines": {
+      "cores_busy": 1.24,
+      "cpu_pressure": 0.002
+     },
+     "replay-fcvm": {
+      "cores_busy": 0.06,
+      "cpu_pressure": 0.0
+     }
+    },
+    "replay_ms_max": {
+     "fcvm": 0.549944,
+     "kitesurf": 8.983462
+    },
+    "replay_ms_median": {
+     "fcvm": 0.5,
+     "kitesurf": 0.54
+    },
+    "replay_ms_p90": {
+     "fcvm": 0.53,
+     "kitesurf": 0.86
+    },
+    "replay_unanswered": {
+     "fcvm": 0,
+     "kitesurf": 0
+    }
+   },
+   "label": "bundle-default-38-b",
+   "run": "bm-default2-38",
+   "sides": {
+    "fcvm": {
+     "cores_busy": 0.0,
+     "cpu_ms_per_render": null,
+     "cpu_pressure": 0.0,
+     "errors": [],
+     "failed": 0,
+     "image_sizes": [],
+     "in_flight_median": 0,
+     "in_flight_range": [
+      0,
+      0
+     ],
+     "level_changes": [
+      [
+       0,
+       0
+      ]
+     ],
+     "limit": null,
+     "mean_ms": null,
+     "median_ms": null,
+     "p90_ms": null,
+     "page_mean_ms": null,
+     "page_median_ms": {},
+     "pool_waits": 0,
+     "renders": 0,
+     "renders_per_s": 0.0,
+     "setup": {
+      "viewport": "1280x720"
+     }
+    },
+    "kitesurf": {
+     "cores_busy": 39.8,
+     "cpu_ms_per_render": 1161.9,
+     "cpu_pressure": 0.14,
+     "errors": [],
+     "failed": 0,
+     "image_sizes": [
+      "1280x720"
+     ],
+     "in_flight_median": 38,
+     "in_flight_range": [
+      38,
+      38
+     ],
+     "level_changes": [
+      [
+       0,
+       0
+      ],
+      [
+       1,
+       38
+      ]
+     ],
+     "limit": null,
+     "mean_ms": 1111.5,
+     "median_ms": 714.8,
+     "p90_ms": 1893.4,
+     "page_mean_ms": 1092.8,
+     "page_median_ms": {
+      "blog.cloudflare.com": 796.0,
+      "developer.mozilla.org-en-us": 871.6,
+      "developers.cloudflare.com": 788.0,
+      "en.wikipedia.org": 1210.1,
+      "example.com": 220.5,
+      "news.ycombinator.com": 285.8,
+      "todomvc.com-examples-angular-dist-browser": 423.2,
+      "todomvc.com-examples-javascript-es6-dist": 346.0,
+      "todomvc.com-examples-preact-dist": 341.3,
+      "todomvc.com-examples-react-dist-index.html": 384.2,
+      "todomvc.com-examples-vue-dist": 360.3,
+      "www.elmundo.es": 1218.9,
+      "www.rtp.pt-noticias": 6180.0,
+      "www.theguardian.com-international": 1873.7
+     },
+     "pool_waits": 0,
+     "renders": 4109,
+     "renders_per_s": 34.24,
+     "setup": {
+      "bundle_sha256": "bc99ea0b78358775b4bed3d7a14b5bf81c2b47d6d5399ea2b9055527da348ef9",
+      "engine_start_ms_median": "1036",
+      "engines": "48",
+      "kernel": "7.3.8-fcvm-99bbfef2b690",
+      "recycle_mib": "0",
+      "viewport": "1280x720"
+     }
+    }
+   },
+   "window": {
+    "last_s": 0.0,
+    "seconds": 120.0,
+    "skip_s": 30.0
+   }
+  }
+ ],
+ "schema": 1,
+ "source_revision": "31e9fa3a0d0140134c09696422d57674432b9509"
+}
