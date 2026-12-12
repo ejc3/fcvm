@@ -1794,6 +1794,128 @@ async fn test_nested_clone_of_l1_snapshotted_while_l2_runs_keeps_l2_interrupts()
     result
 }
 
+/// An L2 of the default size inside an L1 of the default size uses most of its memory and
+/// is still running (#2490). L2's memory is anonymous memory in L1, so with both at 1024 MiB
+/// (L1's `MemTotal` 982 MiB) a 512 MiB write in L2 had L1's kernel OOM-kill L2's Firecracker.
+/// The nested profile's `default_mem_mib` gives L1 room for both.
+#[tokio::test]
+async fn test_nested_default_l2_fills_its_memory_in_a_default_l1() -> Result<()> {
+    let fcvm_path = common::find_fcvm_binary()?;
+    let fcvm_dir = fcvm_path
+        .parent()
+        .context("the fcvm binary has no parent directory")?;
+    let (l1_name, _, _, _) = common::unique_names("nested-default-mem");
+    let fcvm_volume = format!("{}:/opt/fcvm", fcvm_dir.display());
+    let config_dir = common::active_fcvm_config_dir();
+    let config_mount = format!("{}:/root/.config/fcvm:ro", config_dir.display());
+    let mut nested_data: Option<String> = None;
+    // No --cpu and no --mem at either level: the defaults are what is under test.
+    let (mut l1_child, l1_pid) = common::spawn_fcvm(&[
+        "podman",
+        "run",
+        "--name",
+        &l1_name,
+        "--network",
+        "bridged",
+        "--kernel-profile",
+        "nested",
+        "--privileged",
+        "--map",
+        "/mnt/fcvm-btrfs:/mnt/fcvm-btrfs",
+        "--map",
+        &fcvm_volume,
+        "--map",
+        &config_mount,
+        common::TEST_IMAGE,
+    ])
+    .await
+    .context("spawning L1")?;
+
+    let result = async {
+        common::poll_health_by_pid(l1_pid, 180)
+            .await
+            .context("L1 did not become healthy")?;
+        let start_l2 = r#"
+            export PATH=/opt/fcvm:/mnt/fcvm-btrfs/bin:$PATH HOME=/root
+            modprobe tun 2>/dev/null; mkdir -p /dev/net
+            mknod /dev/net/tun c 10 200 2>/dev/null; chmod 666 /dev/net/tun
+            NESTED_DATA=/mnt/fcvm-btrfs/nd/$(cut -c1-8 /proc/sys/kernel/random/uuid)
+            mkdir -p $NESTED_DATA/state $NESTED_DATA/vm-disks
+            cd /mnt/fcvm-btrfs
+            FCVM_NO_SNAPSHOT=1 FCVM_DATA_DIR=$NESTED_DATA setsid nohup fcvm podman run \
+                --name l2 --network bridged --cmd "sleep 7200" \
+                public.ecr.aws/nginx/nginx:alpine >/root/l2.log 2>&1 </dev/null &
+            echo "L2_STARTED $NESTED_DATA"
+            grep -E 'MemTotal|MemAvailable' /proc/meminfo
+            "#;
+        let out = common::exec_in_vm(l1_pid, &[start_l2]).await?;
+        println!("   L1 before L2:\n{out}");
+        let data = out
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("L2_STARTED /mnt/fcvm-btrfs/nd/"))
+            .with_context(|| format!("starting L2 in L1: {out}"))?;
+        let nested_data = nested_data
+            .insert(format!("/mnt/fcvm-btrfs/nd/{data}"))
+            .clone();
+
+        let in_l2 = |command: &str| {
+            format!(
+                r#"
+                export PATH=/opt/fcvm:/mnt/fcvm-btrfs/bin:$PATH HOME=/root
+                export FCVM_DATA_DIR={nested_data}
+                P=$(fcvm ls --json | jq -r '.[] | select(.name == "l2") | .pid')
+                [ -n "$P" ] || {{ echo "no L2 in $FCVM_DATA_DIR"; tail -20 /root/l2.log; exit 3; }}
+                timeout 100 fcvm exec --pid "$P" --vm -- sh -c '{command}'
+                "#
+            )
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        loop {
+            match common::exec_in_vm(l1_pid, &[in_l2("echo L2_UP").as_str()]).await {
+                Ok(out) if out.contains("L2_UP") => break,
+                result if std::time::Instant::now() < deadline => {
+                    println!("   L2 not answering yet: {result:?}");
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
+                result => anyhow::bail!("L2 never answered: {result:?}"),
+            }
+        }
+
+        // 768 MiB of page cache in a 1024 MiB L2: L2 uses most of its memory.
+        let fill = common::exec_in_vm(
+            l1_pid,
+            &[in_l2("dd if=/dev/zero of=/fill bs=1M count=768 2>&1 && sync && echo FILLED").as_str()],
+        )
+        .await;
+        let report = common::exec_in_vm(
+            l1_pid,
+            &[r#"grep -E 'MemTotal|MemAvailable' /proc/meminfo; ps -eo rss,comm --sort=-rss | head -8
+                 dmesg | grep -E 'Out of memory|oom-kill' || echo NO_OOM"#],
+        )
+        .await?;
+        println!("   fill in L2: {fill:?}\n   L1 after:\n{report}");
+        anyhow::ensure!(
+            report.contains("NO_OOM"),
+            "L1's kernel OOM-killed a process while a default-size L2 filled its memory (#2490):\n{report}"
+        );
+        let fill = fill.context("filling L2's memory (#2490)")?;
+        anyhow::ensure!(fill.contains("FILLED"), "the fill in L2 did not finish: {fill}");
+        let after = common::exec_in_vm(l1_pid, &[in_l2("echo L2_UP").as_str()])
+            .await
+            .context("L2 does not answer after filling its memory (#2490)")?;
+        anyhow::ensure!(after.contains("L2_UP"), "L2 did not answer after the fill: {after}");
+        Ok(())
+    }
+    .await;
+
+    common::kill_process(l1_pid).await;
+    let _ = l1_child.wait().await;
+    if let Some(nested_data) = nested_data {
+        let _ = std::fs::remove_dir_all(&nested_data);
+    }
+    result
+}
+
 /// L2's per-CPU `arch_timer` interrupt counts, read from L1 (`vm_pid`) through the inner
 /// fcvm's exec, bounded to 30 s.
 #[cfg(target_arch = "aarch64")]

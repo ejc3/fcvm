@@ -318,6 +318,11 @@ sudo ./fcvm podman run --name outer --network bridged \
     /opt/fcvm/fcvm podman run --name inner --network bridged alpine:latest echo "nested!"
 ```
 
+A `--kernel-profile nested` VM started with no `--mem` gets 2048 MiB (the profile's
+`default_mem_mib`): an inner VM of the default 1024 MiB is anonymous memory in the outer one,
+so the outer VM needs room for it and for what it runs itself. Give the outer VM more for a
+larger inner VM or several.
+
 L2 VMs have ~5-7x FUSE overhead. See [NESTED.md](NESTED.md) for details.
 
 ---
@@ -552,7 +557,7 @@ See [`Containerfile`](Containerfile) for the complete dependency list used in CI
 --setup               Auto-setup if assets missing (rootless only)
 --health-check <URL>  Create startup snapshot after health passes
 --startup-snapshot    Snapshot the running container at its first Healthy (off by default)
---cpu <N> --mem <MB>  CPU count and memory
+--cpu <N> --mem <MB>  CPU count and memory (default 2 and 1024; 2048 MiB with --kernel-profile nested)
 --hugepages           Use 2MB hugepages (pre-allocate pool first)
 --guest-thp <MODE>    Guest transparent huge pages: always, madvise or never (default: the guest kernel's); applied at boot and at every restore, not in the snapshot key, inherited by `snapshot run`
 --balloon <MIB>       Balloon device target; runs that differ only in the target share the pre-start snapshot

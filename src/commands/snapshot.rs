@@ -6767,7 +6767,7 @@ fn run_args_from_snapshot_metadata(
         dns: meta.source_dns_override().map(str::to_string),
         name,
         cpu,
-        mem,
+        mem: Some(mem),
         rootfs_size: "10G".to_string(),
         map,
         disk: vec![],

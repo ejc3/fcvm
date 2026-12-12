@@ -1445,6 +1445,10 @@ pub struct PrepareArgs {
     pub run: RunArgs,
 }
 
+/// The memory of a `podman run` guest given no `--mem` whose kernel profile names no
+/// `default_mem_mib`, in MiB.
+pub const DEFAULT_MEM_MIB: u32 = 1024;
+
 #[derive(Args, Debug)]
 pub struct RunArgs {
     /// VM name (required)
@@ -1455,9 +1459,10 @@ pub struct RunArgs {
     #[arg(long, default_value = "2", value_parser = parse_cpu)]
     pub cpu: u8,
 
-    /// Memory in MiB, or "unlimited" to use all host memory (default: 1024)
-    #[arg(long, default_value = "1024", value_parser = parse_mem)]
-    pub mem: u32,
+    /// Memory in MiB, or "unlimited" to use all host memory (default: 1024, or the kernel
+    /// profile's `default_mem_mib`: 2048 for `--kernel-profile nested`)
+    #[arg(long, value_parser = parse_mem)]
+    pub mem: Option<u32>,
 
     /// Enable 2MB hugepage-backed VM memory for improved TLB performance.
     /// Requires pre-allocated hugepage pool on the host.
@@ -1835,6 +1840,14 @@ pub struct RunArgs {
     /// confines every start. Not part of any snapshot key.
     #[arg(long)]
     pub confine: bool,
+}
+
+impl RunArgs {
+    /// The guest's memory in MiB. The podman launch sets `mem` from `--mem` or the kernel
+    /// profile's default before anything reads it (`podman::resolve_mem`).
+    pub fn mem_mib(&self) -> u32 {
+        self.mem.unwrap_or(DEFAULT_MEM_MIB)
+    }
 }
 
 // ============================================================================

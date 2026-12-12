@@ -563,7 +563,7 @@ pub(super) fn build_firecracker_config(
         },
         machine_config: MachineConfig {
             vcpu_count: args.cpu,
-            mem_size_mib: args.mem,
+            mem_size_mib: args.mem_mib(),
             huge_pages: if args.hugepages {
                 Some("2M".to_string())
             } else {
