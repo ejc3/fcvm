@@ -941,7 +941,7 @@ dependencies = [
 [[package]]
 name = "fuse-backend-core"
 version = "0.14.0"
-source = "git+https://github.com/ejc3/fuse-backend-rs.git?rev=13b29bfedee8bc1b58a8be67a593ead3dd73eb3f#13b29bfedee8bc1b58a8be67a593ead3dd73eb3f"
+source = "git+https://github.com/ejc3/fuse-backend-rs.git?rev=5aafdfae24f25f53f1c35e85d8fa6a48d5309e0b#5aafdfae24f25f53f1c35e85d8fa6a48d5309e0b"
 dependencies = [
  "bitflags 2.13.2",
  "libc",
@@ -952,7 +952,7 @@ dependencies = [
 [[package]]
 name = "fuse-backend-fusedev"
 version = "0.14.0"
-source = "git+https://github.com/ejc3/fuse-backend-rs.git?rev=13b29bfedee8bc1b58a8be67a593ead3dd73eb3f#13b29bfedee8bc1b58a8be67a593ead3dd73eb3f"
+source = "git+https://github.com/ejc3/fuse-backend-rs.git?rev=5aafdfae24f25f53f1c35e85d8fa6a48d5309e0b#5aafdfae24f25f53f1c35e85d8fa6a48d5309e0b"
 dependencies = [
  "fuse-backend-core",
  "libc",
@@ -966,7 +966,7 @@ dependencies = [
 [[package]]
 name = "fuse-backend-overlayfs"
 version = "0.14.0"
-source = "git+https://github.com/ejc3/fuse-backend-rs.git?rev=13b29bfedee8bc1b58a8be67a593ead3dd73eb3f#13b29bfedee8bc1b58a8be67a593ead3dd73eb3f"
+source = "git+https://github.com/ejc3/fuse-backend-rs.git?rev=5aafdfae24f25f53f1c35e85d8fa6a48d5309e0b#5aafdfae24f25f53f1c35e85d8fa6a48d5309e0b"
 dependencies = [
  "fuse-backend-core",
  "libc",
@@ -978,7 +978,7 @@ dependencies = [
 [[package]]
 name = "fuse-backend-passthrough"
 version = "0.14.0"
-source = "git+https://github.com/ejc3/fuse-backend-rs.git?rev=13b29bfedee8bc1b58a8be67a593ead3dd73eb3f#13b29bfedee8bc1b58a8be67a593ead3dd73eb3f"
+source = "git+https://github.com/ejc3/fuse-backend-rs.git?rev=5aafdfae24f25f53f1c35e85d8fa6a48d5309e0b#5aafdfae24f25f53f1c35e85d8fa6a48d5309e0b"
 dependencies = [
  "bitflags 1.3.2",
  "caps",
@@ -992,7 +992,7 @@ dependencies = [
 [[package]]
 name = "fuse-backend-rs"
 version = "0.14.0"
-source = "git+https://github.com/ejc3/fuse-backend-rs.git?rev=13b29bfedee8bc1b58a8be67a593ead3dd73eb3f#13b29bfedee8bc1b58a8be67a593ead3dd73eb3f"
+source = "git+https://github.com/ejc3/fuse-backend-rs.git?rev=5aafdfae24f25f53f1c35e85d8fa6a48d5309e0b#5aafdfae24f25f53f1c35e85d8fa6a48d5309e0b"
 dependencies = [
  "fuse-backend-core",
  "fuse-backend-fusedev",
@@ -1004,7 +1004,7 @@ dependencies = [
 [[package]]
 name = "fuse-backend-vfs"
 version = "0.14.0"
-source = "git+https://github.com/ejc3/fuse-backend-rs.git?rev=13b29bfedee8bc1b58a8be67a593ead3dd73eb3f#13b29bfedee8bc1b58a8be67a593ead3dd73eb3f"
+source = "git+https://github.com/ejc3/fuse-backend-rs.git?rev=5aafdfae24f25f53f1c35e85d8fa6a48d5309e0b#5aafdfae24f25f53f1c35e85d8fa6a48d5309e0b"
 dependencies = [
  "arc-swap",
  "fuse-backend-core",
