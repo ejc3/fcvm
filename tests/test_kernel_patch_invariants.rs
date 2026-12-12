@@ -543,8 +543,9 @@ const DEBUG_OWNERSHIP_PATCH: &str = "nv-debug-ownership-needs-debug-enabled.vm.p
 /// above it switched all its debug registers on each entry and exit. On a Graviton4 host
 /// L4 did not come up within 54 minutes of L3 starting it; with the patch
 /// `test_nested_l4` passed in 1227 and 1424 s. The harness fails on two rows without the
-/// patch; the others pin the load-time rule and host ownership, which it leaves as they
-/// were. Only the guest kernel carries the patch: the host's patch set does not.
+/// patch; the others pin the load-time rule, the hand-over when the trapped write itself
+/// enables debug, and host ownership, which it leaves as they were. Only the guest kernel
+/// carries the patch: the host's patch set does not.
 #[test]
 fn a_trapped_debug_access_hands_the_registers_over_only_while_debug_is_enabled() {
     let port = nested_arm64_ports(DEBUG_OWNERSHIP_PATCH, "nv-debug-ownership")

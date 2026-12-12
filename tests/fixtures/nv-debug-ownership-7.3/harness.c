@@ -120,7 +120,8 @@ static const char *owner_name(enum vcpu_debug_owner owner)
 
 struct row {
 	const char *name;
-	u64 mdscr;
+	/* MDSCR_EL1 at vcpu load, and when the trapped access has been emulated. */
+	u64 mdscr, mdscr_at_trap;
 	unsigned int guest_debug;
 	bool os_lock;
 	/* What kvm_vcpu_load_debug() decides, then what a trapped access leaves. */
@@ -129,17 +130,21 @@ struct row {
 
 static const struct row rows[] = {
 	{ "debug exceptions disabled, a trapped MDSCR_EL1 access (guest hypervisor world switch)",
-	  0, 0, false, VCPU_DEBUG_FREE, VCPU_DEBUG_FREE },
+	  0, 0, 0, false, VCPU_DEBUG_FREE, VCPU_DEBUG_FREE },
 	{ "MDSCR_EL1.SS alone, a trapped access",
-	  MDSCR_EL1_SS, 0, false, VCPU_DEBUG_FREE, VCPU_DEBUG_FREE },
+	  MDSCR_EL1_SS, MDSCR_EL1_SS, 0, false, VCPU_DEBUG_FREE, VCPU_DEBUG_FREE },
 	{ "MDSCR_EL1.MDE set, a trapped access",
-	  MDSCR_EL1_MDE, 0, false, VCPU_DEBUG_GUEST_OWNED, VCPU_DEBUG_GUEST_OWNED },
+	  MDSCR_EL1_MDE, MDSCR_EL1_MDE, 0, false, VCPU_DEBUG_GUEST_OWNED, VCPU_DEBUG_GUEST_OWNED },
 	{ "MDSCR_EL1.KDE set, a trapped access",
-	  MDSCR_EL1_KDE, 0, false, VCPU_DEBUG_GUEST_OWNED, VCPU_DEBUG_GUEST_OWNED },
+	  MDSCR_EL1_KDE, MDSCR_EL1_KDE, 0, false, VCPU_DEBUG_GUEST_OWNED, VCPU_DEBUG_GUEST_OWNED },
+	{ "debug disabled at load, the trapped MDSCR_EL1 write sets MDE",
+	  0, MDSCR_EL1_MDE, 0, false, VCPU_DEBUG_FREE, VCPU_DEBUG_GUEST_OWNED },
+	{ "debug disabled at load, the trapped MDSCR_EL1 write sets KDE",
+	  0, MDSCR_EL1_KDE, 0, false, VCPU_DEBUG_FREE, VCPU_DEBUG_GUEST_OWNED },
 	{ "userspace uses hardware breakpoints",
-	  0, KVM_GUESTDBG_USE_HW, false, VCPU_DEBUG_HOST_OWNED, VCPU_DEBUG_HOST_OWNED },
+	  0, 0, KVM_GUESTDBG_USE_HW, false, VCPU_DEBUG_HOST_OWNED, VCPU_DEBUG_HOST_OWNED },
 	{ "the guest holds the OS Lock",
-	  MDSCR_EL1_MDE, 0, true, VCPU_DEBUG_HOST_OWNED, VCPU_DEBUG_HOST_OWNED },
+	  MDSCR_EL1_MDE, MDSCR_EL1_MDE, 0, true, VCPU_DEBUG_HOST_OWNED, VCPU_DEBUG_HOST_OWNED },
 };
 
 int main(int argc, char **argv)
@@ -153,6 +158,7 @@ int main(int argc, char **argv)
 	for (unsigned int i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
 		const struct row *r = &rows[i];
 		struct kvm kvm = { 0 };
+		int calls;
 		struct kvm_vcpu vcpu = {
 			.kvm = &kvm,
 			.guest_debug = r->guest_debug,
@@ -167,10 +173,17 @@ int main(int argc, char **argv)
 			failures++;
 			continue;
 		}
+		/* The trap handler writes the emulated register before this hook runs. */
+		vcpu.mdscr_el1 = r->mdscr_at_trap;
+		calls = vcpu.setup_mdcr_calls;
 		kvm_debug_set_guest_ownership(&vcpu);
 		if (vcpu.arch.debug_owner != r->after_trap) {
 			fprintf(stderr, "%s: %s after the trap, expected %s\n", r->name,
 				owner_name(vcpu.arch.debug_owner), owner_name(r->after_trap));
+			failures++;
+		} else if (r->at_load != r->after_trap && vcpu.setup_mdcr_calls != calls + 1) {
+			fprintf(stderr, "%s: ownership changed without a new MDCR_EL2 setup\n",
+				r->name);
 			failures++;
 		}
 	}
