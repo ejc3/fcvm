@@ -11,7 +11,10 @@
 //!
 //! The record is written by the child before it execs, so no command runs unrecorded: an
 //! agent that dies between the fork and the exec leaves a record or a child that never
-//! runs the command. The start time tells a recorded process from a later one that got its
+//! runs the command. Until its record is written the child is ended with the agent
+//! (`PR_SET_PDEATHSIG`, and a look at its parent), so a child that the scheduler holds
+//! back past the next agent's look for records cannot record itself after that look and
+//! run on unrecorded. The start time tells a recorded process from a later one that got its
 //! PID. The ending signals through a pidfd it opened before that check, and the group by
 //! the pidfd too (`PIDFD_SIGNAL_PROCESS_GROUP`), never by number: a number can be taken by
 //! another process once the last one using it is reaped, and a pidfd cannot.
@@ -27,13 +30,50 @@ pub const DIR: &str = "/run/fcvm/exec-sessions";
 
 /// Make `cmd`'s child record itself in `dir` before it execs. A child that cannot fails
 /// its spawn: an unrecorded command would outlive an agent that died.
+///
+/// The record is written by the child, so an agent that dies after the fork and before the
+/// record is written leaves no record of a child that may still go on to run its command,
+/// after the next agent has looked for records. The child therefore asks for SIGKILL when
+/// the thread that forked it ends (`PR_SET_PDEATHSIG`; that thread is in `spawn`, waiting
+/// for the exec), then exits if the agent that forked it is no longer its parent, writes its
+/// record, and only then gives the signal up. An agent that dies before the record is
+/// written ends the child; one that dies after it leaves a record for the next agent.
 pub fn record_in_child(cmd: &mut tokio::process::Command, dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let dir = dir.as_os_str().as_bytes().to_vec();
-    // SAFETY: the closure makes only getpid, open, read, write and close system calls, on
-    // memory that was allocated before the fork.
+    // SAFETY: getpid has no preconditions.
+    let agent = unsafe { libc::getpid() };
+    // SAFETY: the closure makes only prctl, getppid, getpid, open, read, write and close
+    // system calls, on memory that was allocated before the fork.
     unsafe {
-        cmd.pre_exec(move || write_record(&dir));
+        cmd.pre_exec(move || record_while_the_agent_lives(&dir, agent));
+    }
+    Ok(())
+}
+
+/// In the child, between fork and exec: write the record only while the agent `agent` that
+/// forked the child is alive, and be ended with it until the record is there.
+fn record_while_the_agent_lives(dir: &[u8], agent: libc::pid_t) -> std::io::Result<()> {
+    // SAFETY: prctl with integer arguments, getppid with none.
+    unsafe {
+        if libc::prctl(
+            libc::PR_SET_PDEATHSIG,
+            libc::SIGKILL as libc::c_ulong,
+            0,
+            0,
+            0,
+        ) < 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        if libc::getppid() != agent {
+            return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+        }
+    }
+    write_record(dir)?;
+    // SAFETY: prctl with integer arguments.
+    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, 0 as libc::c_ulong, 0, 0, 0) } < 0 {
+        return Err(std::io::Error::last_os_error());
     }
     Ok(())
 }
@@ -480,6 +520,137 @@ mod tests {
         );
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
         other.kill().await.unwrap();
+    }
+
+    /// The environment that makes [`the_agent_of_the_record_race`] act: the record
+    /// directory and the file its command would make.
+    const RACE_DIR: &str = "FC_AGENT_RECORD_RACE_DIR";
+    const RACE_MARKER: &str = "FC_AGENT_RECORD_RACE_MARKER";
+
+    /// Not a test of its own: the agent of
+    /// [`a_child_held_until_its_agent_died_neither_runs_nor_is_recorded`], run in a process
+    /// of its own that that test kills. Run without its environment it does nothing.
+    #[tokio::test]
+    async fn the_agent_of_the_record_race() {
+        let (Some(dir), Some(marker)) = (std::env::var_os(RACE_DIR), std::env::var_os(RACE_MARKER))
+        else {
+            return;
+        };
+        let mut cmd = tokio::process::Command::new("touch");
+        cmd.arg(&marker);
+        // Before the record's own pre_exec, which std runs after this one: the child says
+        // `HELD <pid>` on stdout and waits for a byte on stdin, as a child the scheduler
+        // does not run until after its agent died would.
+        // SAFETY: getpid, write and read on memory allocated before the fork.
+        unsafe {
+            cmd.pre_exec(|| {
+                let mut line = [0u8; 32];
+                line[..5].copy_from_slice(b"HELD ");
+                let at = push_decimal(&mut line, 5, libc::getpid() as u64).unwrap();
+                line[at] = b'\n';
+                libc::write(1, line.as_ptr().cast(), at + 1);
+                let mut byte = [0u8; 1];
+                libc::read(0, byte.as_mut_ptr().cast(), 1);
+                Ok(())
+            });
+        }
+        record_in_child(&mut cmd, Path::new(&dir)).unwrap();
+        // Blocks in the wait for the exec until the test kills this process.
+        let _ = cmd.spawn();
+    }
+
+    /// A child the agent forked, held between the fork and its record until that agent has
+    /// died (and the next agent could have looked for records), does not record itself and
+    /// does not run its command (#2305, the record race).
+    /// RED WITHOUT THE PARENT CHECK: the child writes its record after the agent's death and
+    /// runs `touch`, so the marker and the record are both there.
+    #[test]
+    fn a_child_held_until_its_agent_died_neither_runs_nor_is_recorded() {
+        use std::io::{BufRead, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let records = dir.path().join("records");
+        let marker = dir.path().join("ran");
+        let mut agent = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "exec_record::tests::the_agent_of_the_record_race",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(RACE_DIR, &records)
+            .env(RACE_MARKER, &marker)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // libtest's own lines share the pipe, and `HELD` can end one of them.
+        let mut lines = std::io::BufReader::new(agent.stdout.take().unwrap()).lines();
+        let held: libc::pid_t = loop {
+            let line = lines
+                .next()
+                .expect("the agent ended before its child was held")
+                .unwrap();
+            if let Some(at) = line.find("HELD ") {
+                break line[at + 5..].trim().parse().unwrap();
+            }
+        };
+        let pidfd = pidfd_open(held).unwrap();
+        // Taken first: `wait` closes the stdin it still holds.
+        let mut release = agent.stdin.take().unwrap();
+        agent.kill().unwrap();
+        agent.wait().unwrap();
+        // The agent is gone: let the child go on to its record.
+        release.write_all(b"g").unwrap();
+        drop(release);
+        // Its exit, by its pidfd, with a hang guard.
+        let mut poll = libc::pollfd {
+            fd: std::os::fd::AsRawFd::as_raw_fd(&pidfd),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one pollfd we own.
+        let ready = unsafe { libc::poll(&mut poll, 1, 120_000) };
+        assert_eq!(
+            ready, 1,
+            "the held child still runs 120 s after it was let go"
+        );
+        assert!(
+            !marker.exists(),
+            "the command ran after the agent that forked it died"
+        );
+        let left = std::fs::read_dir(&records).map_or(0, |entries| entries.count());
+        assert_eq!(left, 0, "the child recorded itself after its agent died");
+    }
+
+    /// The child asks to be ended with its agent before it looks at its parent, and gives
+    /// that up only once its record is written: an agent that dies at any point before the
+    /// record is there ends the child.
+    #[test]
+    fn the_child_is_ended_with_its_agent_until_its_record_is_written() {
+        let body = include_str!("exec_record.rs");
+        let code = &body[..body.find("#[cfg(test)]\nmod tests {").unwrap()];
+        let child = &code[code.find("fn record_while_the_agent_lives(").unwrap()..];
+        // Whatever rustfmt makes of the calls' lines.
+        let child = child[..child.find("\n}\n").unwrap()]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let order = [
+            "libc::PR_SET_PDEATHSIG, libc::SIGKILL",
+            "libc::getppid() != agent",
+            "write_record(dir)?",
+            "libc::PR_SET_PDEATHSIG, 0",
+        ];
+        let at: Vec<usize> = order
+            .iter()
+            .map(|step| child.find(step).unwrap_or_else(|| panic!("no {step}")))
+            .collect();
+        assert!(
+            at.windows(2).all(|w| w[0] < w[1]),
+            "steps out of order: {at:?}"
+        );
+        assert!(code.contains("cmd.pre_exec(move || record_while_the_agent_lives(&dir, agent))"));
     }
 
     /// A record is given up only when its process is known to be gone: a look that fails
