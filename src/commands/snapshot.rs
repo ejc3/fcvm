@@ -416,6 +416,10 @@ enum ImplicitUffdReason {
     Nv2,
     /// `FCVM_FORCE_UFFD`, for debugging and tests.
     Forced,
+    /// `snapshot create`'s probe (`--write-set-probe`): its server records the snapshot's
+    /// working set and tracks which pages the clone writes (`uffd::WriteTracker`), so one
+    /// restore gives the snapshot both its working set and its write set.
+    WriteSetProbe,
     /// The snapshot's guest reports free pages, and on the File backend each reported
     /// block can become a mapping of its own, more than `vm.max_map_count` allows. Copy
     /// mode's guest memory is anonymous, so Firecracker discards a reported block with
@@ -429,6 +433,7 @@ impl std::fmt::Display for ImplicitUffdReason {
             Self::Hugepages => f.write_str("hugepages require UFFD"),
             Self::Nv2 => f.write_str("NV2 guests avoid the File backend's copy-on-write"),
             Self::Forced => f.write_str("FCVM_FORCE_UFFD"),
+            Self::WriteSetProbe => f.write_str("the write-set probe tracks its clone's writes"),
             Self::MapCount(shortfall) => write!(f, "{shortfall}"),
         }
     }
@@ -1085,8 +1090,17 @@ fn spawn_refill(refill: &PrefillRefill) {
 }
 
 /// How long `snapshot create`'s write-set probe may run: a hang guard, not a budget. The
-/// probe records two seconds after its output connects and stops itself.
+/// probe publishes its write set [`crate::storage::write_set::RECORD_AFTER`] after its output
+/// connects and stops itself [`PROBE_HOLD`] after it is healthy.
 const WRITE_SET_PROBE_GUARD: Duration = Duration::from_secs(300);
+
+/// How long `snapshot create`'s probe stays up once healthy, so its server records the pages a
+/// clone touches in its first seconds of service as the snapshot's working set. Measured at
+/// 2000 clones of a 256 MiB nginx guest, 512 at once (c9gd.metal-48xl): replaying a set
+/// recorded with this hold cost 0.165 and 0.160 CPU-s a start and 155 and 97 demand faults a
+/// clone, against 0.194 and 0.195 CPU-s and 1,800 and 2,015 faults for a set recorded up to
+/// healthy, and 0.167 and 0.153 CPU-s for the union over a whole burst.
+const PROBE_HOLD: Duration = Duration::from_secs(5);
 
 /// Whether `snapshot create` records the new snapshot's write set with a probe before it
 /// returns: only for a Firecracker memory image that got no set from its parent. Never for a
@@ -1095,8 +1109,8 @@ const WRITE_SET_PROBE_GUARD: Duration = Duration::from_secs(300);
 /// snapshots), a GPU-warm snapshot, or a create whose GPU recovery failed.
 /// A snapshot whose parent had a set inherits it instead ([`give_parent_write_set`]), at no
 /// cost to the create. The podman snapshot cache's creates (`commands::podman::snapshot`)
-/// never record one: the probe costs the create about 2 s, which on the cache's miss path is
-/// the first run's own wait.
+/// never record one: the probe costs the create a restore and [`PROBE_HOLD`] once healthy,
+/// which on the cache's miss path is the first run's own wait.
 fn create_records_write_set(
     memory_published: bool,
     inherited: bool,
@@ -1141,11 +1155,34 @@ fn refuse_write_set_probe(
     Ok(())
 }
 
+/// Refuses a write-set probe whose restore would not run on a write-tracking server: hugepage
+/// memory (hugetlb refuses the zero copies the tracking installs, and its restores take no
+/// write set) and NV2 guests (copy mode's write-protect faults are untried under nested
+/// virtualization).
+fn refuse_write_set_probe_memory(
+    write_set_probe: bool,
+    direct: DirectRestoreMemory,
+    snapshot_name: &str,
+) -> Result<()> {
+    if write_set_probe
+        && direct != DirectRestoreMemory::ImplicitUffd(ImplicitUffdReason::WriteSetProbe)
+    {
+        bail!(
+            "a write-set probe has nothing to record: '{snapshot_name}' restores into hugepage \
+             or NV2 memory ({direct:?}), which the probe's write tracking does not serve"
+        );
+    }
+    Ok(())
+}
+
 /// Restore the snapshot just created once, with a probe clone (`snapshot run
-/// --write-set-probe`) that records a provisional write set (`storage::write_set`) and stops
-/// itself, so the snapshot's first clones start with a set. The first clone after it records
-/// the generation's own set, which replaces the probe's. A probe that records nothing is
-/// logged and the snapshot stands: the set is a hint.
+/// --write-set-probe`) on a write-tracking memory server, and stop it [`PROBE_HOLD`] after it
+/// is healthy. Its server records the snapshot's UFFD working set, and the pages it wrote are
+/// published as a provisional write set (`storage::write_set`), so the snapshot's first
+/// clones replay a working set and its first File-backend clones populate a write set. The
+/// first File-backend clone after it records the generation's own write set, which replaces
+/// the probe's. A probe that records nothing is logged and the snapshot stands: both sets are
+/// hints.
 async fn record_write_set_by_probe(
     snapshot_name: &str,
     snapshot_dir: &Path,
@@ -1188,14 +1225,22 @@ async fn record_write_set_by_probe(
                 "the write-set probe recorded the set but did not stop cleanly"
             );
         }
-        Ok(std::fs::read_to_string(&provisional)?.lines().count())
+        let working_set_pages = open_snapshot_working_set(snapshot_dir)
+            .map(|(store, _)| store.to_prefetch().len())
+            .unwrap_or(0);
+        Ok((
+            std::fs::read_to_string(&provisional)?.lines().count(),
+            working_set_pages,
+        ))
     };
     match probe.await {
-        Ok(ranges) => info!(
+        Ok((ranges, working_set_pages)) => info!(
             snapshot = %snapshot_name,
             ranges,
+            working_set_pages,
             elapsed_ms = started.elapsed().as_millis() as u64,
-            "recorded a provisional write set; the snapshot's first clone records its own"
+            "recorded a provisional write set and the working set; the snapshot's first \
+             File-backend clone records its own write set"
         ),
         Err(error) => warn!(
             snapshot = %snapshot_name,
@@ -1215,16 +1260,23 @@ async fn record_write_set_by_probe(
 /// `map_count` is set when the File backend could take more mappings than `vm.max_map_count`
 /// allows (`restore_map_count_shortfall`). Such a restore runs on a copy-mode server instead
 /// of failing, so a cache hit restores wherever the cold boot that made the snapshot ran.
+///
+/// `probe` says this restore is `snapshot create`'s probe (`--write-set-probe`), which
+/// restores through a server that tracks its writes. A hugepage or NV2 probe keeps that reason
+/// and is refused ([`refuse_write_set_probe_memory`]).
 fn direct_restore_memory(
     hugepages: bool,
     nv2: bool,
     forced: bool,
+    probe: bool,
     map_count: Option<MapCountShortfall>,
 ) -> DirectRestoreMemory {
     if hugepages {
         DirectRestoreMemory::ImplicitUffd(ImplicitUffdReason::Hugepages)
     } else if nv2 {
         DirectRestoreMemory::ImplicitUffd(ImplicitUffdReason::Nv2)
+    } else if probe {
+        DirectRestoreMemory::ImplicitUffd(ImplicitUffdReason::WriteSetProbe)
     } else if forced {
         DirectRestoreMemory::ImplicitUffd(ImplicitUffdReason::Forced)
     } else if let Some(shortfall) = map_count {
@@ -2943,6 +2995,7 @@ async fn cmd_snapshot_serve(args: SnapshotServeArgs) -> Result<()> {
             replay_threads,
             replay_limit,
             nv2,
+            track_writes: None,
         },
     )
     .await
@@ -3786,6 +3839,7 @@ async fn cmd_snapshot_run_inner(
                     .as_deref()
                     .is_some_and(crate::setup::firecracker_args_enable_nv2),
                 std::env::var("FCVM_FORCE_UFFD").is_ok(),
+                args.write_set_probe,
                 map_count,
             );
             if prefill_gpu_memory(
@@ -4522,6 +4576,9 @@ async fn cmd_snapshot_run_inner(
     // The recording's claim, taken before the restore by the one clone that records the
     // generation's set: that clone is restored without a set, provisional or recorded.
     let mut write_set_claim: Option<crate::storage::write_set::Claim> = None;
+    // `snapshot create`'s probe: the writes its implicit server tracks, which it publishes as
+    // the write set.
+    let mut write_tracker: Option<Arc<crate::uffd::WriteTracker>> = None;
     let memory_backend = if is_ch {
         // Unused by the CH restore path (it reads ch/memory-ranges via --restore); a
         // placeholder so the shared RestoreParams shape is satisfied.
@@ -4579,8 +4636,14 @@ async fn cmd_snapshot_run_inner(
             hugepages,
             nv2,
             std::env::var("FCVM_FORCE_UFFD").is_ok(),
+            args.write_set_probe,
             map_count,
         );
+        setup_try!(refuse_write_set_probe_memory(
+            args.write_set_probe,
+            direct_memory,
+            &snapshot_name
+        ));
         // The prefill started beside the setup, on the same inputs as this choice.
         let prefilled = match early_prefill.take() {
             Some(early) => {
@@ -4633,9 +4696,44 @@ async fn cmd_snapshot_run_inner(
                 );
             }
             let backing = within;
+            // The probe's server tracks the clone's writes (`uffd::WriteTracker`), which only
+            // copy mode with no fault-around serves; FCVM_UFFD_MODE and the fault-around
+            // setting are for clones. The probe also claims the generation's write-set
+            // recording, which it publishes from the tracker.
+            let probe = reason == ImplicitUffdReason::WriteSetProbe;
+            let backing = if probe { UffdBacking::Copy } else { backing };
+            if probe {
+                write_set_claim = write_set_for_restore(
+                    super::common::find_firecracker_with_version(&runtime_config)
+                        .ok()
+                        .map(|(_, version)| version),
+                    &paths::snapshot_dir().join(&snapshot_name),
+                    &snapshot_config.memory_path,
+                )
+                .and_then(|target| {
+                    target
+                        .reserve()
+                        .map_err(|error| {
+                            debug!(error = %format!("{error:#}"), "not recording the write set")
+                        })
+                        .ok()
+                        .flatten()
+                });
+                let image_len = setup_try!(std::fs::metadata(&snapshot_config.memory_path)
+                    .with_context(|| format!(
+                        "reading the size of {}",
+                        snapshot_config.memory_path.display()
+                    )))
+                .len();
+                write_tracker = Some(crate::uffd::WriteTracker::new(image_len));
+            }
             let prefetch = setup_try!(Prefetch::from_env());
             let record_window = setup_try!(record_window_from_env());
-            let fault_around = setup_try!(FaultAround::from_env());
+            let fault_around = if probe {
+                FaultAround::OFF
+            } else {
+                setup_try!(FaultAround::from_env())
+            };
             let replay_threads = setup_try!(ReplayThreads::from_env());
             let replay_limit = setup_try!(ReplayLimit::from_env());
             info!(
@@ -4673,6 +4771,7 @@ async fn cmd_snapshot_run_inner(
                     replay_threads,
                     replay_limit,
                     nv2,
+                    track_writes: write_tracker.clone(),
                 },
             )
             .await
@@ -4751,11 +4850,12 @@ async fn cmd_snapshot_run_inner(
             }
         }
     };
-    if args.write_set_probe && write_set_claim.is_none() {
+    if args.write_set_probe && (write_set_claim.is_none() || write_tracker.is_none()) {
         setup_try!(Err(anyhow::anyhow!(
             "a write-set probe has nothing to record: this restore of '{snapshot_name}' is not \
-             on the File backend of a Firecracker that takes a write set, or its generation \
-             already has a set, is marked unrecordable, or is being recorded by another clone"
+             on a write-tracking server of a Firecracker that takes a write set, or its \
+             generation already has a set, is marked unrecordable, or is being recorded by \
+             another clone"
         )));
     }
 
@@ -5358,8 +5458,20 @@ async fn cmd_snapshot_run_inner(
     let (startup_tx, mut startup_rx): (
         Option<tokio::sync::oneshot::Sender<crate::health::StartupSnapshotAck>>,
         Option<tokio::sync::oneshot::Receiver<crate::health::StartupSnapshotAck>>,
-    ) = if args.startup_snapshot_base_key.is_some() || args.prepare.is_some() {
+    ) = if args.startup_snapshot_base_key.is_some()
+        || args.prepare.is_some()
+        || args.write_set_probe
+    {
         let (tx, rx) = tokio::sync::oneshot::channel();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
+    // `snapshot create`'s probe stops once its write set is published and it has been healthy
+    // for PROBE_HOLD: the first is sent when the publication is over, the second is the
+    // startup trigger above.
+    let (mut probe_write_set_done, mut probe_write_set_published) = if args.write_set_probe {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         (Some(tx), Some(rx))
     } else {
         (None, None)
@@ -5436,53 +5548,68 @@ async fn cmd_snapshot_run_inner(
         super::common::request_process_shutdown();
     }
     if output_connected {
-        // One clone per generation records its write set: the one that claimed the recording
-        // before its restore opens its VMM's maps and pagemap now, then reads them
-        // RECORD_AFTER later.
-        let claimed = match (write_set_claim, vm_manager.pid()) {
-            (Some(claim), Ok(vmm_pid)) => claim.open(vmm_pid).map_or_else(
-                |error| {
-                    debug!(error = %format!("{error:#}"), "not recording the write set");
-                    None
-                },
-                Some,
-            ),
-            _ => None,
-        };
-        if let Some(recording) = claimed {
-            let cancel = health_cancel_token.clone();
-            tokio::spawn(async move {
-                tokio::select! {
-                    _ = cancel.cancelled() => return,
-                    _ = tokio::time::sleep(crate::storage::write_set::RECORD_AFTER) => {}
-                }
-                // A probe's set is provisional: the generation's first clone records its own.
-                let recorded = tokio::task::spawn_blocking(move || {
-                    if write_set_probe {
-                        recording.record_provisional()
-                    } else {
-                        recording.record()
+        if write_set_probe {
+            // The probe's server tracked its writes; RECORD_AFTER after the restore completed,
+            // they are published as the generation's provisional write set. The probe then
+            // stops once it has also been healthy for PROBE_HOLD (the startup arm below),
+            // which gives its server the working set.
+            if let (Some(claim), Some(tracker), Some(done)) = (
+                write_set_claim,
+                write_tracker.clone(),
+                probe_write_set_done.take(),
+            ) {
+                let cancel = health_cancel_token.clone();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        _ = tokio::time::sleep(crate::storage::write_set::RECORD_AFTER) => {}
+                    }
+                    let runs = tracker.runs();
+                    match tokio::task::spawn_blocking(move || claim.publish_provisional(runs)).await
+                    {
+                        Ok(Ok(ranges)) => {
+                            info!(ranges, "recorded a provisional write set for this snapshot")
+                        }
+                        Ok(Err(error)) => warn!(
+                            error = %format!("{error:#}"),
+                            "recorded no write set for this snapshot generation"
+                        ),
+                        Err(error) => warn!(%error, "the write-set recording task failed"),
+                    }
+                    let _ = done.send(());
+                });
+            }
+        } else {
+            // One clone per generation records its write set: the one that claimed the
+            // recording before its restore opens its VMM's maps and pagemap now, then reads
+            // them RECORD_AFTER later.
+            let claimed = match (write_set_claim, vm_manager.pid()) {
+                (Some(claim), Ok(vmm_pid)) => claim.open(vmm_pid).map_or_else(
+                    |error| {
+                        debug!(error = %format!("{error:#}"), "not recording the write set");
+                        None
+                    },
+                    Some,
+                ),
+                _ => None,
+            };
+            if let Some(recording) = claimed {
+                let cancel = health_cancel_token.clone();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        _ = tokio::time::sleep(crate::storage::write_set::RECORD_AFTER) => {}
+                    }
+                    match tokio::task::spawn_blocking(move || recording.record()).await {
+                        Ok(Ok(ranges)) => info!(ranges, "recorded the snapshot's write set"),
+                        Ok(Err(error)) => warn!(
+                            error = %format!("{error:#}"),
+                            "recorded no write set for this snapshot generation"
+                        ),
+                        Err(error) => warn!(%error, "the write-set recording task failed"),
                     }
                 });
-                match recorded.await {
-                    Ok(Ok(ranges)) if write_set_probe => {
-                        info!(ranges, "recorded a provisional write set for this snapshot")
-                    }
-                    Ok(Ok(ranges)) => info!(ranges, "recorded the snapshot's write set"),
-                    Ok(Err(error)) => warn!(
-                        error = %format!("{error:#}"),
-                        "recorded no write set for this snapshot generation"
-                    ),
-                    Err(error) => warn!(%error, "the write-set recording task failed"),
-                }
-                // A probe (`snapshot create`'s write-set probe) has done its work.
-                if write_set_probe {
-                    super::common::request_process_shutdown();
-                }
-            });
-        } else if write_set_probe {
-            warn!("the write-set probe could not open its recording; stopping it");
-            super::common::request_process_shutdown();
+            }
         }
         let console_lines = vm_manager.console_line_counter();
         let backend = vm_manager.backend();
@@ -6119,6 +6246,16 @@ async fn cmd_snapshot_run_inner(
                     // resumed — let the health monitor publish Healthy. The break/abort
                     // paths above drop `startup_ack`, which unblocks it the same way.
                     let _ = startup_ack.send(());
+                    // The probe has been healthy for PROBE_HOLD once this sleep ends, and its
+                    // server has recorded the working set of that time; it stops once its
+                    // write set is published too.
+                    if let Some(published) = probe_write_set_published.take() {
+                        tokio::spawn(async move {
+                            tokio::time::sleep(PROBE_HOLD).await;
+                            let _ = published.await;
+                            super::common::request_process_shutdown();
+                        });
+                    }
                     // Continue waiting for VM exit or signals
                 }
             }
@@ -10461,6 +10598,77 @@ mod tests {
         );
     }
 
+    /// Only `snapshot create`'s probe restores through a write-tracking server: every other
+    /// restore keeps its memory backend, and a hugepage or NV2 probe keeps its own reason and is
+    /// refused rather than served untracked.
+    #[test]
+    fn only_the_write_set_probe_restores_on_a_write_tracking_server() {
+        let probe = DirectRestoreMemory::ImplicitUffd(ImplicitUffdReason::WriteSetProbe);
+        for (hugepages, nv2, forced) in [
+            (false, false, false),
+            (false, false, true),
+            (true, false, false),
+            (false, true, false),
+        ] {
+            assert_ne!(
+                direct_restore_memory(hugepages, nv2, forced, false, None),
+                probe,
+                "a restore that is not the probe chose the probe's server"
+            );
+        }
+        assert_eq!(direct_restore_memory(false, false, true, true, None), probe);
+        assert!(refuse_write_set_probe_memory(true, probe, "tag").is_ok());
+        for (hugepages, nv2) in [(true, false), (false, true)] {
+            let memory = direct_restore_memory(hugepages, nv2, false, true, None);
+            assert_ne!(memory, probe);
+            assert!(refuse_write_set_probe_memory(true, memory, "tag").is_err());
+        }
+        assert!(refuse_write_set_probe_memory(false, DirectRestoreMemory::File, "tag").is_ok());
+    }
+
+    /// Write-protection stays in the probe. `ServeShape::track_writes` is the one way a server
+    /// registers it (`uffd::server`'s `register_write_tracking`), and in this file it is set
+    /// in one place only: the implicit server's, from `write_tracker`, which is assigned only
+    /// for the probe's reason. `snapshot serve` and every other restore pass None.
+    #[test]
+    fn write_tracking_is_set_only_for_the_write_set_probe() {
+        let code = include_str!("snapshot.rs");
+        let code = &code[..code.find("\n#[cfg(test)]").expect("the test module")];
+        let set: Vec<&str> = code
+            .lines()
+            .filter(|line| line.trim_start().starts_with("track_writes:"))
+            .map(str::trim)
+            .collect();
+        assert_eq!(
+            set,
+            [
+                "track_writes: None,",
+                "track_writes: write_tracker.clone(),"
+            ],
+            "a server outside the probe may track writes"
+        );
+        let serve = &code[code.find("async fn cmd_snapshot_serve(").unwrap()..];
+        let serve = &serve[..serve.find("\n}\n").unwrap()];
+        assert!(serve.contains("track_writes: None,"));
+        let assigned: Vec<usize> = code
+            .match_indices("write_tracker = Some(")
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(
+            assigned.len(),
+            1,
+            "write_tracker is assigned outside the probe"
+        );
+        let before = &code[..assigned[0]];
+        let gate = before.rfind("if probe {").expect("the probe's gate");
+        assert!(
+            before[..gate]
+                .rfind("let probe = reason == ImplicitUffdReason::WriteSetProbe;")
+                .is_some_and(|at| gate - at < 400),
+            "write_tracker is not gated on the probe's reason"
+        );
+    }
+
     #[tokio::test]
     async fn restore_resolves_the_profile_binary_when_the_recorded_one_is_gone() {
         let gone = PathBuf::from("/nonexistent/firecracker-default-older.bin");
@@ -10587,7 +10795,7 @@ mod tests {
             .as_deref()
             .is_some_and(crate::setup::firecracker_args_enable_nv2);
         assert_eq!(
-            direct_restore_memory(false, nv2, false, None),
+            direct_restore_memory(false, nv2, false, false, None),
             DirectRestoreMemory::ImplicitUffd(ImplicitUffdReason::Nv2)
         );
     }
@@ -10617,7 +10825,7 @@ mod tests {
             .as_deref()
             .is_some_and(crate::setup::firecracker_args_enable_nv2);
         assert_eq!(
-            direct_restore_memory(false, nv2, false, None),
+            direct_restore_memory(false, nv2, false, false, None),
             DirectRestoreMemory::ImplicitUffd(ImplicitUffdReason::Nv2)
         );
     }
@@ -10625,18 +10833,18 @@ mod tests {
     #[test]
     fn restores_that_are_not_nv2_keep_their_memory_transport() {
         assert_eq!(
-            direct_restore_memory(false, false, false, None),
+            direct_restore_memory(false, false, false, false, None),
             DirectRestoreMemory::File
         );
         assert_eq!(
-            direct_restore_memory(false, false, true, None),
+            direct_restore_memory(false, false, true, false, None),
             DirectRestoreMemory::ImplicitUffd(ImplicitUffdReason::Forced)
         );
         // An NV2 hugepage snapshot reports the hugepage reason; uffd_backing_for still
         // pins it to copy mode.
         for nv2 in [false, true] {
             assert_eq!(
-                direct_restore_memory(true, nv2, false, None),
+                direct_restore_memory(true, nv2, false, false, None),
                 DirectRestoreMemory::ImplicitUffd(ImplicitUffdReason::Hugepages)
             );
         }
@@ -10712,20 +10920,20 @@ mod tests {
             order: 9,
         };
         assert_eq!(
-            direct_restore_memory(false, false, false, Some(shortfall)),
+            direct_restore_memory(false, false, false, false, Some(shortfall)),
             DirectRestoreMemory::ImplicitUffd(ImplicitUffdReason::MapCount(shortfall))
         );
         assert_eq!(
-            direct_restore_memory(false, false, false, None),
+            direct_restore_memory(false, false, false, false, None),
             DirectRestoreMemory::File
         );
         // Restores that already page in through UFFD keep their reason.
         assert_eq!(
-            direct_restore_memory(false, true, false, Some(shortfall)),
+            direct_restore_memory(false, true, false, false, Some(shortfall)),
             DirectRestoreMemory::ImplicitUffd(ImplicitUffdReason::Nv2)
         );
         assert_eq!(
-            direct_restore_memory(false, false, true, Some(shortfall)),
+            direct_restore_memory(false, false, true, false, Some(shortfall)),
             DirectRestoreMemory::ImplicitUffd(ImplicitUffdReason::Forced)
         );
 

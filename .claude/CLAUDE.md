@@ -3995,7 +3995,10 @@ separately.
   by the time replay reaches it is stepped over. In copy mode a recorded page that is a
   hole in the memory file is filled with zeros without reading the file. A hole the
   snapshot generation's write set names (`storage::write_set`: the pages a clone writes
-  soon after restore, which the create's probe records) gets a private copy of zeros. Any
+  soon after restore) gets a private copy of zeros. `snapshot create` records both sets
+  for a cold snapshot with one probe clone, restored through a copy-mode server that
+  records the working set and tracks the clone's writes with userfaultfd write-protection
+  (`uffd::WriteTracker`); write-protection is registered for that probe only. Any
   other recorded hole is mapped to the kernel's shared zero page with one
   `UFFDIO_ZEROPAGE`, as a read fault on a hole is, so a replaying clone holds no memory
   for zeros it only reads. A write to the zero page is a copy-on-write fault, and on arm64

@@ -9975,8 +9975,10 @@ async fn a_snapshot_into_the_tag_its_clone_was_restored_from_keeps_the_tags_writ
 }
 
 /// `snapshot create` of a cold-booted source, which has no parent set to inherit, returns with
-/// a provisional write set recorded by a probe clone of its own, with no flag asked. The probe
-/// stops itself once it has recorded, well inside its hang guard, and leaves no VM behind. Its
+/// a provisional write set and a UFFD working set, both recorded by one probe clone of its own,
+/// with no flag asked. The probe restores through a memory server that records the working set
+/// and tracks the clone's writes. It stops itself once it has recorded, well inside its hang
+/// guard, and leaves no VM behind. Its
 /// set acts as an inherited one: a clone that does not hold the recording's claim is restored
 /// with it, and the next clone to take the claim restores with no set, records the generation's
 /// own, which every later restore takes. (A source whose parent has a set inherits it and runs
@@ -10027,6 +10029,12 @@ async fn a_cold_snapshot_has_its_write_set_before_its_first_clone() -> Result<()
         anyhow::ensure!(
             !sidecar.exists(),
             "the probe's set is the generation's own, so no clone would record one"
+        );
+        let (_, working_set) = snapshot_working_set(&snapshot_name)?;
+        anyhow::ensure!(
+            !working_set.is_empty(),
+            "the create returned without a working set, so the snapshot's first clones fault \
+             every page in on demand: {said}"
         );
         let probes: Vec<Option<String>> = fcvm::state::StateManager::new(fcvm::paths::state_dir())
             .list_vms()
