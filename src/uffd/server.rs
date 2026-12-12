@@ -876,8 +876,9 @@ struct FileHoles(std::sync::OnceLock<Option<HoleMap>>);
 /// a guest block read that lands there pays the same in the VMM's I/O thread. A recorded hole
 /// the write set names is written soon after restore, so replay gives it private zeros, which
 /// take no copy-on-write. Measured at 2000 clones of a 256 MiB guest, 512 at once, replaying
-/// one recorded set: 673 clones a second with every recorded hole on the zero page, 901 with
-/// the write set's holes private, at the same private memory per clone (9,510 and 9,496 pages).
+/// one recorded set, on a c9gd.metal-48xl with main's host kernel, in two rounds: 717 and 756
+/// clones a second with every recorded hole on the zero page, 886 and 908 with the write set's
+/// holes private, at the same private memory per clone (9,554 and 9,550 pages in round 1).
 #[derive(Debug, Default)]
 struct WrittenPages(Vec<(u64, u64)>);
 
