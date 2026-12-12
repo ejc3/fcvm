@@ -270,8 +270,9 @@ build)
   as_user "cd $SRC && make build"
   as_user "cd $SRC && make setup-gpu"
   as_user "cd $SRC && make -C fleet/renderer image TAG=fleet"
-  # fcvm finds fc-agent (the guest agent, musl) beside its own executable.
-  for b in fcvm fc-agent; do install -m 0755 "$(as_user "cd $SRC && readlink -f target/release/$b")" /usr/local/bin/$b; done
+  # fcvm and fc-agent, and the config this build wrote for them, which the installed fcvm reads
+  # before any user's (a builder from an earlier image keeps that build's ~/.config/fcvm).
+  bash "$HERE/../common/install-fcvm.sh" "$(as_user "cd $SRC && readlink -f target/release")" /usr/local/bin
   # One GPU VM to first frame, as fleet/tools/gpurun.sh warms a host: exports the renderer
   # image into the store and leaves the pre-start snapshot that later starts restore from.
   G0=
@@ -283,10 +284,9 @@ build)
   as_user "bash $HERE/warm.sh $G0 $L/warm.log"
   # The tile AMI loads this export; build-ami.sh uploads it with a fresh presigned URL.
   as_user "podman save --format oci-archive localhost/fcvm-renderer:fleet -o /mnt/fcvm-btrfs/renderer.oci.tar"
-  # The agent runs as root (routed VMs): root's podman store needs the image, and root's fcvm
-  # the same config as the build user's.
+  # The agent runs as root (routed VMs): root's podman store needs the image. Its fcvm, the one
+  # installed above, reads the config installed beside it.
   podman load -q -i /mnt/fcvm-btrfs/renderer.oci.tar
-  install -D -m 0644 "$UH/.config/fcvm/rootfs-config.toml" /root/.config/fcvm/rootfs-config.toml
   # One GPU VM as root, launched as the agent launches a slot: the pre-start snapshot the
   # agent's restores hit, and the list of root volume files the prefetch reads at boot.
   bash "$HERE/warm-root.sh" "$G0" /etc/fcvm-fleet/prefetch.list

@@ -849,6 +849,43 @@ class PipelineTests(unittest.TestCase):
         self.assertIn("warm: ok=0", result.stdout)
         self.assertIn("Error: example reason the warm VM stopped", result.stdout)
 
+    def test_the_installed_fcvm_reads_the_config_its_build_wrote(self):
+        # `make build` writes its config beside its own binary (target/release/build-config, #2288)
+        # and fcvm reads that file before any user's. An fcvm installed elsewhere without it read
+        # the ~/.config/fcvm a base image carried: on 2026-12-12 the host build's warm VM failed on
+        # one written on 2026-12-02 by an older build (ejc3/aws#1315).
+        rootfs = (HERE.parent.parent / "src/setup/rootfs.rs").read_text()
+        self.assertIn('exe.parent()?.join("build-config").join(CONFIG_FILE)', rootfs)
+        for build in ("host/build.sh", "renders/build.sh"):
+            with self.subTest(build=build), tempfile.TemporaryDirectory(prefix="fleet-install-fcvm-") as directory:
+                root = Path(directory)
+                release, dest = root / "src/target/release", root / "bin"
+                (release / "build-config").mkdir(parents=True)
+                dest.mkdir()
+                for name in ("fcvm", "fc-agent"):
+                    (release / name).write_text("#!/bin/sh\n")
+                    (release / name).chmod(0o755)
+                (release / "build-config/rootfs-config.toml").write_text("# this build's config\n")
+                source = (HERE / build).read_text()
+                steps = [line for line in source.splitlines()
+                         if "target/release" in line and "/usr/local/bin" in line and not line.lstrip().startswith("#")]
+                self.assertEqual(len(steps), 1, steps)
+                script = "\n".join([
+                    "set -euo pipefail",
+                    f"HERE={shlex.quote(str((HERE / build).parent))}",
+                    f"SRC={shlex.quote(str(root / 'src'))}",
+                    'as_user() { bash -c "$1"; }',
+                    steps[0].replace("/usr/local/bin", str(dest)),
+                ])
+                result = subprocess.run(["bash", "-c", script], env={"PATH": "/usr/bin:/bin"},
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for name in ("fcvm", "fc-agent"):
+                    self.assertTrue(os.access(dest / name, os.X_OK), name)
+                installed = dest / "build-config/rootfs-config.toml"
+                self.assertTrue(installed.is_file(), "no config beside the installed fcvm")
+                self.assertEqual(installed.read_text(), "# this build's config\n")
+
     def test_build_user_can_open_only_its_private_warm_log_under_the_actual_preamble(self):
         source = (HERE / "host/build.sh").read_text()
         preamble, _ = source.split('\ncase "$PHASE" in\n', 1)
