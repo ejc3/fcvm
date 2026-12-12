@@ -936,6 +936,15 @@ pub struct PastaNetwork {
     // The forwarder task over the TUN, from `post_start` until cleanup, and what stops it.
     forwarder: Option<tokio::task::JoinHandle<Result<()>>>,
     forwarder_cancel: Option<tokio_util::sync::CancellationToken>,
+    // With the TUN stack, fcvm forwards the published ports itself (`start_publish`): the
+    // host listeners of the TCP mappings, which a restore in this process may take over
+    // (`take_port_listeners`); listeners a torn-down VM handed this one
+    // (`with_port_listeners`); the host sockets of the UDP mappings; and the relays.
+    port_listeners: super::tcp_proxy::PortListeners,
+    handed_listeners: super::tcp_proxy::PortListeners,
+    udp_sockets: Vec<std::net::UdpSocket>,
+    publish_relays: Vec<super::tcp_proxy::Relay>,
+    publish_limit_per_source: Option<usize>,
 }
 
 impl PastaNetwork {
@@ -1057,6 +1066,11 @@ impl PastaNetwork {
             tun: false,
             forwarder: None,
             forwarder_cancel: None,
+            port_listeners: Default::default(),
+            handed_listeners: Default::default(),
+            udp_sockets: Vec::new(),
+            publish_relays: Vec::new(),
+            publish_limit_per_source: None,
         }
     }
 
@@ -1067,6 +1081,23 @@ impl PastaNetwork {
     /// socket. The guest's addresses, gateways and MTU are the ones pasta gives it.
     pub fn with_tun_stack(mut self) -> Self {
         self.tun = true;
+        self
+    }
+
+    /// Listeners a VM torn down in this process handed over
+    /// ([`NetworkManager::take_port_listeners`]). With the TUN stack a TCP mapping listens
+    /// on the one bound to its address instead of binding again, so the port stays open
+    /// across the teardown. Under pasta, which binds its own, they are closed at setup.
+    pub fn with_port_listeners(mut self, listeners: super::tcp_proxy::PortListeners) -> Self {
+        self.handed_listeners = listeners;
+        self
+    }
+
+    /// `--publish-limit-per-source`: with the TUN stack, which relays published TCP ports
+    /// through fcvm, each source holds at most this many connections on them
+    /// (`tcp_proxy::SourceCap`). pasta has no such limit.
+    pub fn with_publish_limit_per_source(mut self, limit: Option<usize>) -> Self {
+        self.publish_limit_per_source = limit;
         self
     }
 
@@ -2014,6 +2045,100 @@ impl PastaNetwork {
         }
     }
 
+    /// With the TUN stack, bind the host side of every published port: a listener per TCP
+    /// mapping and a socket per UDP mapping, each on its HOSTIP or on the VM's loopback
+    /// address, or the one `handed` holds for that address. An IPv6 one takes IPv6 clients
+    /// only, as pasta's do, which is what `PortMapping::require_bindable` checks rootless
+    /// mappings against. Bound
+    /// at setup, before any VM starts, so a port another process holds fails the launch
+    /// as it does under pasta.
+    fn bind_publish(&mut self, handed: super::tcp_proxy::PortListeners) -> Result<()> {
+        let loopback = self.loopback_ip.as_deref().unwrap_or("127.0.0.1");
+        let tcp: Vec<PortMapping> = self
+            .port_mappings
+            .iter()
+            .filter(|mapping| mapping.proto == Protocol::Tcp)
+            .cloned()
+            .collect();
+        let mut listeners = super::tcp_proxy::bind_port_forwards_as(loopback, &tcp, handed, true)?;
+        self.udp_sockets =
+            super::udp_publish::bind_udp_forwards(loopback, &self.port_mappings, &mut listeners)?;
+        // What the torn-down VM handed over and no mapping took is closed here.
+        self.port_listeners = listeners.with_udp(Vec::new());
+        Ok(())
+    }
+
+    /// The guest address a published port is forwarded to: the guest's IPv6 address for a
+    /// mapping bound to an IPv6 address, as pasta targets it, and its IPv4 address
+    /// otherwise. The connection leaves the namespace's bridge, so the guest sees it come
+    /// from 10.0.2.1 or fd00::1.
+    fn publish_target(&self, mapping: &PortMapping) -> std::net::SocketAddr {
+        let loopback = self.loopback_ip.as_deref().unwrap_or("127.0.0.1");
+        let bound_v6 = mapping
+            .host_ip
+            .as_deref()
+            .unwrap_or(loopback)
+            .parse::<Ipv6Addr>()
+            .is_ok_and(|address| address.to_ipv4_mapped().is_none());
+        let guest: IpAddr = if bound_v6 {
+            self.guest_ipv6.parse().expect("the guest's IPv6 address")
+        } else {
+            self.guest_ip.parse().expect("the guest's IPv4 address")
+        };
+        std::net::SocketAddr::new(guest, mapping.guest_port)
+    }
+
+    /// With the TUN stack, relay the published ports ([`Self::bind_publish`]) to the guest,
+    /// through sockets the namespace holder makes in the namespace: a TCP connection per
+    /// client connection, and a UDP flow per client address ([`super::udp_publish`]).
+    fn start_publish(&mut self, holder_pid: u32) -> Result<()> {
+        if self.port_mappings.is_empty() {
+            return Ok(());
+        }
+        let agent = super::netns_agent::client(holder_pid).with_context(|| {
+            format!("this process holds no channel to the namespace holder (PID {holder_pid})")
+        })?;
+        let tcp: Vec<PortMapping> = self
+            .port_mappings
+            .iter()
+            .filter(|mapping| mapping.proto == Protocol::Tcp)
+            .cloned()
+            .collect();
+        let tcp_agent = agent.clone();
+        let mut relays = super::tcp_proxy::start_port_forwards_with(
+            &self.port_listeners,
+            &tcp,
+            |mapping| self.publish_target(mapping),
+            self.publish_limit_per_source,
+            move |target: std::net::SocketAddr| {
+                let agent = tcp_agent.clone();
+                async move {
+                    let socket = agent.tcp_socket(&target.ip()).await?;
+                    socket
+                        .connect(target)
+                        .await
+                        .with_context(|| format!("connecting to the guest at {target}"))
+                }
+            },
+        )?;
+        relays.extend(super::udp_publish::start_udp_forwards_with(
+            &self.udp_sockets,
+            &self.port_mappings,
+            |mapping| self.publish_target(mapping),
+            move |target: std::net::SocketAddr| {
+                let agent = agent.clone();
+                async move { agent.udp_socket(&target.ip()).await }
+            },
+        )?);
+        self.publish_relays = relays;
+        info!(
+            vm_id = %self.vm_id,
+            mappings = self.port_mappings.len(),
+            "forwarding the published ports through the namespace holder's sockets"
+        );
+        Ok(())
+    }
+
     /// Start the forwarder over the namespace's TUN, which the holder made in
     /// [`Self::build_namespace`] and hands over as a copy.
     async fn start_forwarder(&mut self, holder_pid: u32) -> Result<()> {
@@ -2298,14 +2423,10 @@ impl NetworkManager for PastaNetwork {
                 ..Default::default()
             });
         }
-        if self.tun && !self.port_mappings.is_empty() {
-            anyhow::bail!(
-                "--publish is not supported with --rootless-stack tun yet; use the default \
-                 stack (pasta) for a VM with published ports"
-            );
-        }
+        let handed = std::mem::take(&mut self.handed_listeners);
         if self.tun {
             info!(vm_id = %self.vm_id, "setting up rootless networking with fcvm's TUN forwarder (no pasta)");
+            self.bind_publish(handed)?;
         } else {
             info!(vm_id = %self.vm_id, "setting up rootless networking with pasta (bridge mode)");
         }
@@ -2417,7 +2538,8 @@ impl NetworkManager for PastaNetwork {
             return Ok(());
         }
         if self.tun {
-            return self.start_forwarder(holder_pid).await;
+            self.start_forwarder(holder_pid).await?;
+            return self.start_publish(holder_pid);
         }
 
         info!(
@@ -2512,6 +2634,9 @@ impl NetworkManager for PastaNetwork {
             return Ok(());
         }
         if self.tun {
+            super::tcp_proxy::stop_relays(self.publish_relays.drain(..)).await;
+            self.port_listeners = Default::default();
+            self.udp_sockets.clear();
             return self.stop_forwarder().await;
         }
         info!(vm_id = %self.vm_id, "cleaning up pasta resources");
@@ -2572,6 +2697,10 @@ impl NetworkManager for PastaNetwork {
 
     fn tap_device(&self) -> &str {
         &self.tap_device
+    }
+
+    fn take_port_listeners(&mut self) -> super::tcp_proxy::PortListeners {
+        std::mem::take(&mut self.port_listeners).with_udp(std::mem::take(&mut self.udp_sockets))
     }
 
     async fn open_restore_udp_gate(&mut self) -> Result<()> {
@@ -4595,22 +4724,107 @@ mod tests {
         assert!(!net.with_tun_stack().poolable());
     }
 
-    /// Published ports come in a later change; until then the TUN stack refuses them
-    /// before it builds anything.
+    /// With the TUN stack fcvm forwards the published ports itself, so setup binds a
+    /// listener per TCP mapping and a socket per UDP mapping on its host address, and a
+    /// restore in this process can take the TCP listeners over.
     #[tokio::test]
-    async fn the_tun_stack_refuses_published_ports() {
-        let mapping = PortMapping::parse("8080:80").unwrap();
-        let mut net = PastaNetwork::new(
+    async fn the_tun_stack_binds_its_published_ports_at_setup() {
+        let mappings = vec![
+            PortMapping::parse("127.0.0.1:0:80").unwrap(),
+            PortMapping::parse("127.0.0.1:0:53/udp").unwrap(),
+        ];
+        let mut net = PastaNetwork::new("vm-test123".to_string(), "tap-fc".to_string(), mappings)
+            .with_tun_stack();
+        net.setup().await.unwrap();
+        let tcp = net.port_listeners[0].local_addr().unwrap();
+        assert_eq!(tcp.ip().to_string(), "127.0.0.1");
+        assert_ne!(tcp.port(), 0);
+        assert_eq!(net.udp_sockets.len(), 1);
+        assert_eq!(
+            net.udp_sockets[0].local_addr().unwrap().ip().to_string(),
+            "127.0.0.1"
+        );
+        let taken = net.take_port_listeners();
+        assert_eq!(taken[0].local_addr().unwrap(), tcp);
+        net.cleanup().await.unwrap();
+    }
+
+    /// A TUN-stack VM torn down and restored in one process hands its TCP listeners and UDP
+    /// sockets to the restore, which uses them instead of binding again: the ports stay
+    /// held in between, and a second bind of a held address would fail.
+    #[tokio::test]
+    async fn the_tun_stack_publishes_on_handed_over_sockets() {
+        let mut first = PastaNetwork::new(
             "vm-test123".to_string(),
             "tap-fc".to_string(),
-            vec![mapping],
+            vec![
+                PortMapping::parse("127.0.0.1:0:80").unwrap(),
+                PortMapping::parse("127.0.0.1:0:53/udp").unwrap(),
+            ],
         )
         .with_tun_stack();
-        let error = net.setup().await.unwrap_err();
+        first.setup().await.unwrap();
+        let tcp = first.port_listeners[0].local_addr().unwrap();
+        let udp = first.udp_sockets[0].local_addr().unwrap();
+        let mut handed = first.take_port_listeners();
+        first.cleanup().await.unwrap();
         assert!(
-            format!("{error:#}").contains("--publish is not supported with --rootless-stack tun"),
-            "{error:#}"
+            handed.take_udp(udp).is_some(),
+            "the UDP socket was not handed over"
         );
+        let handed = handed.with_udp(vec![std::net::UdpSocket::bind(udp).unwrap()]);
+        let mut restore = PastaNetwork::new(
+            "vm-test123".to_string(),
+            "tap-fc".to_string(),
+            vec![
+                PortMapping::parse(&format!("127.0.0.1:{}:80", tcp.port())).unwrap(),
+                PortMapping::parse(&format!("127.0.0.1:{}:53/udp", udp.port())).unwrap(),
+            ],
+        )
+        .with_tun_stack()
+        .with_port_listeners(handed);
+        restore
+            .setup()
+            .await
+            .expect("setup publishes on the handed-over sockets");
+        assert_eq!(restore.port_listeners[0].local_addr().unwrap(), tcp);
+        assert_eq!(restore.udp_sockets[0].local_addr().unwrap(), udp);
+        restore.cleanup().await.unwrap();
+    }
+
+    /// Under the TUN stack a mapping on `[::]` takes IPv6 clients only, as pasta's does, so
+    /// it and a mapping on an IPv4 address with the same host port bind together, which is
+    /// what `PortMapping::require_bindable` lets through for rootless networking.
+    #[tokio::test]
+    async fn a_tun_stack_ipv6_wildcard_mapping_leaves_the_ipv4_port_free() {
+        let mut wildcard = PastaNetwork::new(
+            "vm-test123".to_string(),
+            "tap-fc".to_string(),
+            vec![
+                PortMapping::parse("[::]:0:80").unwrap(),
+                PortMapping::parse("[::]:0:53/udp").unwrap(),
+            ],
+        )
+        .with_tun_stack();
+        wildcard.setup().await.unwrap();
+        let tcp = wildcard.port_listeners[0].local_addr().unwrap().port();
+        let udp = wildcard.udp_sockets[0].local_addr().unwrap().port();
+        let mappings = vec![
+            PortMapping::parse(&format!("127.0.0.1:{tcp}:81")).unwrap(),
+            PortMapping::parse(&format!("127.0.0.1:{udp}:54/udp")).unwrap(),
+        ];
+        PortMapping::require_bindable(
+            &[wildcard.port_mappings.clone(), mappings.clone()].concat(),
+            crate::firecracker::FcNetworkMode::Rootless,
+        )
+        .expect("rootless networking's check lets the pair through");
+        let mut ipv4 = PastaNetwork::new("vm-test456".to_string(), "tap-fc".to_string(), mappings)
+            .with_tun_stack();
+        ipv4.setup()
+            .await
+            .expect("the IPv4 port is free beside the [::] mapping");
+        ipv4.cleanup().await.unwrap();
+        wildcard.cleanup().await.unwrap();
     }
 
     /// An isolated namespace (a raw VM) has the VM's TAP on the bridge with the pinned MAC

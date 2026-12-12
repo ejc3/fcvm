@@ -523,3 +523,184 @@ async fn test_pasta_carries_gateway_tcp_and_its_refusal() -> Result<()> {
     tcp.abort();
     result
 }
+
+/// One HTTP GET of `/` from `addr`, returning the whole response.
+async fn http_get(addr: &str) -> Result<String> {
+    let mut stream = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::net::TcpStream::connect(addr),
+    )
+    .await
+    .with_context(|| format!("connecting to {addr} timed out"))?
+    .with_context(|| format!("connecting to {addr}"))?;
+    stream
+        .write_all(b"GET / HTTP/1.0\r\nHost: tun\r\n\r\n")
+        .await?;
+    let mut response = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        stream.read_to_end(&mut response),
+    )
+    .await
+    .with_context(|| format!("reading the response from {addr} timed out"))??;
+    Ok(String::from_utf8_lossy(&response).into_owned())
+}
+
+/// Sends `ping` to the published UDP address `addr` once a second until an answer comes
+/// back from that address, and returns the answer.
+async fn udp_exchange(addr: &str) -> Result<String> {
+    let target: std::net::SocketAddr = addr.parse()?;
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let mut buffer = [0u8; 256];
+    for _ in 0..20 {
+        socket.send_to(b"ping\n", target).await?;
+        if let Ok(received) = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            socket.recv_from(&mut buffer),
+        )
+        .await
+        {
+            let (len, from) = received?;
+            anyhow::ensure!(from == target, "the answer came from {from}, not {target}");
+            return Ok(String::from_utf8_lossy(&buffer[..len]).into_owned());
+        }
+    }
+    anyhow::bail!("no answer from {addr} in 20 s")
+}
+
+/// The guest's services for the publish test: nginx on port 80, and on UDP port 5000 a
+/// listener that logs what it receives and answers each client with `pong`. busybox `nc`
+/// answers one client and exits a second after its input ends, so it runs in a loop.
+const PUBLISH_GUEST: &str = "while :; do echo pong | nc -lu -p 5000 -w 1 >> /tmp/udp.log; done & \
+     exec nginx -g 'daemon off;'";
+
+/// `--publish` with the TUN stack: fcvm forwards the ports, TCP and UDP, with no pasta.
+///
+/// The run uses the snapshot cache with a variable unique to it, so it boots cold and its
+/// published ports are checked after the pre-start and startup snapshots have paused it. A
+/// snapshot of the VM then restores as a clone that publishes the same guest ports on other
+/// host ports (`snapshot run --publish`).
+#[tokio::test]
+async fn test_tun_stack_publishes_tcp_and_udp_ports() -> Result<()> {
+    let (vm_name, clone_name, snapshot_name, _) = common::unique_names("tun-pub");
+    let (_held, ports) = common::test_ports::reserved_ports_in_a_row(4);
+    let port = |index: u16| ports.port() + index;
+    let unique = format!("TUN_TEST_RUN={vm_name}");
+    let publish_tcp = format!("{}:80", port(0));
+    let publish_udp = format!("{}:5000/udp", port(1));
+
+    let (mut child, pid, log) = common::spawn_fcvm_snapshots_enabled_with_env_and_log_path(
+        &[
+            "podman",
+            "run",
+            "--name",
+            &vm_name,
+            "--network",
+            "rootless",
+            "--rootless-stack",
+            "tun",
+            "--env",
+            &unique,
+            "--publish",
+            &publish_tcp,
+            "--publish",
+            &publish_udp,
+            "--health-check",
+            "http://localhost:80",
+            common::TEST_IMAGE,
+            "sh",
+            "-c",
+            PUBLISH_GUEST,
+        ],
+        &[],
+    )
+    .await
+    .context("spawn fcvm")?;
+
+    let result = async {
+        common::poll_health_by_pid(pid, 180)
+            .await
+            .context("VM never became healthy")?;
+        anyhow::ensure!(
+            children_named(pid, "pasta").is_empty(),
+            "pasta ran for a tun VM"
+        );
+        let choices = common::cache_choices(&log);
+        anyhow::ensure!(
+            choices.len() == 1 && choices[0].0 == "cold boot",
+            "the run was not one cold boot: {choices:?}"
+        );
+        let loopback = common::get_loopback_ip(pid).await?;
+        let page = http_get(&format!("{loopback}:{}", port(0))).await?;
+        anyhow::ensure!(
+            page.contains("200 OK") && page.contains("nginx"),
+            "TCP through {loopback}:{}: {page:?}",
+            port(0)
+        );
+        let answer = udp_exchange(&format!("{loopback}:{}", port(1))).await?;
+        anyhow::ensure!(
+            answer.trim() == "pong",
+            "UDP through {loopback}:{}: {answer:?}",
+            port(1)
+        );
+        let received = common::exec_in_container(pid, &["cat", "/tmp/udp.log"]).await?;
+        anyhow::ensure!(
+            received.contains("ping"),
+            "the guest's UDP log: {received:?}"
+        );
+        common::create_snapshot_by_pid(pid, &snapshot_name).await
+    }
+    .await;
+    common::kill_process(pid).await;
+    let _ = child.wait().await;
+    result?;
+
+    let clone_tcp = format!("{}:80", port(2));
+    let clone_udp = format!("{}:5000/udp", port(3));
+    let (mut child, pid, _log) = common::spawn_fcvm_with_env_and_log_path(
+        &[
+            "snapshot",
+            "run",
+            "--snapshot",
+            &snapshot_name,
+            "--name",
+            &clone_name,
+            "--rootless-stack",
+            "tun",
+            "--publish",
+            &clone_tcp,
+            "--publish",
+            &clone_udp,
+        ],
+        &[],
+    )
+    .await
+    .context("spawn the clone")?;
+    let result = async {
+        common::poll_health_by_pid(pid, 180)
+            .await
+            .context("the clone never became healthy")?;
+        anyhow::ensure!(
+            children_named(pid, "pasta").is_empty(),
+            "pasta ran for a tun clone"
+        );
+        let loopback = common::get_loopback_ip(pid).await?;
+        let page = http_get(&format!("{loopback}:{}", port(2))).await?;
+        anyhow::ensure!(
+            page.contains("200 OK") && page.contains("nginx"),
+            "the clone's TCP through {loopback}:{}: {page:?}",
+            port(2)
+        );
+        let answer = udp_exchange(&format!("{loopback}:{}", port(3))).await?;
+        anyhow::ensure!(
+            answer.trim() == "pong",
+            "the clone's UDP through {loopback}:{}: {answer:?}",
+            port(3)
+        );
+        Ok(())
+    }
+    .await;
+    common::kill_process(pid).await;
+    let _ = child.wait().await;
+    result
+}

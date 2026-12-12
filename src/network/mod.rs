@@ -16,6 +16,7 @@ pub mod tcp_proxy;
 pub mod tun_forward;
 pub mod types;
 pub mod udp_gate;
+pub mod udp_publish;
 pub mod veth;
 
 pub use bridged::BridgedNetwork;

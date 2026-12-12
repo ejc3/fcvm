@@ -285,8 +285,9 @@ impl Forwarder {
     /// Serve any packet source and sink.
     pub async fn run_io<I: PacketIo>(self, io: I, cancel: CancellationToken) -> Result<()> {
         let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(OUTBOUND_QUEUE);
-        // Published UDP ports (a later change) inject their datagrams through a clone of
-        // `out_tx`: the TUN has one writer, this loop.
+        // Every reply reaches the TUN through `out_tx`: the TUN has one writer, this loop.
+        // Published ports do not pass through the forwarder; they reach the guest through
+        // sockets in the namespace (`udp_publish`, `tcp_proxy`).
         let mut state = State {
             config: self.config.clone(),
             counters: self.counters.clone(),

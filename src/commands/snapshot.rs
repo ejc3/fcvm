@@ -4339,7 +4339,8 @@ async fn cmd_snapshot_run_inner(
         )
         .for_launch(network_mode, &[]),
     );
-    // Handed-over listeners are routed's only; another mode closes them below.
+    // Handed-over listeners serve routed mode and the rootless TUN stack; bridged mode
+    // and pasta close them.
     let mut port_listeners = Some(port_listeners);
     // Setup networking based on mode - reuse guest_ip from snapshot if available
     let network: Box<dyn NetworkManager> = match network_mode {
@@ -4411,6 +4412,8 @@ async fn cmd_snapshot_run_inner(
                 .with_loopback_ip(loopback_ip)
                 .with_dns_server(resolvers.mode_server.clone())
                 .with_restore_mode()
+                .with_publish_limit_per_source(args.publish_limit_per_source.map(|n| n as usize))
+                .with_port_listeners(port_listeners.take().unwrap_or_default())
                 .with_pooling(clone_may_pool(
                     vmm_takes_a_tap_queue,
                     vm_state.confinement.is_some(),
