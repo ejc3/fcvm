@@ -4250,8 +4250,8 @@ pub async fn ensure_profile_firecracker_from(
 // Unlike firecracker, which is per kernel profile, it is one global binary built
 // from the `[cloud_hypervisor]` config (repo + commit) by
 // `fcvm setup --cloud-hypervisor`. The binary's name is a hash of the repo, the
-// commit, the architecture and the libc, so `find_cloud_hypervisor()` computes
-// the name of the configured build and runs that file or nothing.
+// commit, the architecture, the libc and the Rust toolchain, so `find_cloud_hypervisor()`
+// computes the name of the configured build and runs that file or nothing.
 
 /// Content-addressed name of the Cloud Hypervisor build of `commit` from `repo`.
 ///
@@ -4259,12 +4259,25 @@ pub async fn ensure_profile_firecracker_from(
 /// arch-specific, dynamically-linked ELF, so an assets_dir copied or shared between
 /// an x86_64 and an aarch64 builder must not resolve the same name (the second
 /// arch would see a cache hit and run an `Exec format error` binary).
-fn cloud_hypervisor_file_name(repo: &str, commit: &str, arch: &str, libc_tag: &str) -> String {
+///
+/// Includes the Rust toolchain the build uses (fcvm's own pin, [`pinned_rust_toolchain`]):
+/// the Cloud Hypervisor tree pins none, so moving fcvm's toolchain changes the bytes of the
+/// same commit. Without it, vmm.yml rebuilt a published name with another compiler, found
+/// the release holding other bytes, and stopped before publishing anything after it.
+fn cloud_hypervisor_file_name(
+    repo: &str,
+    commit: &str,
+    arch: &str,
+    libc_tag: &str,
+    toolchain: &str,
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(repo.as_bytes());
     hasher.update(commit.as_bytes());
     hasher.update(arch.as_bytes());
     hasher.update(libc_tag.as_bytes());
+    hasher.update(b"\0toolchain\0");
+    hasher.update(toolchain.as_bytes());
     let result = hasher.finalize();
     format!("cloud-hypervisor-{}.bin", hex::encode(&result[..6]))
 }
@@ -4281,6 +4294,7 @@ pub(crate) fn cloud_hypervisor_path_in(
         &config.commit,
         std::env::consts::ARCH,
         &libc_version_tag(),
+        &pinned_rust_toolchain()?,
     )))
 }
 
@@ -4979,22 +4993,23 @@ mod tests {
     }
 
     /// The name of a Cloud Hypervisor build covers everything that changes its bytes: the
-    /// repository, the commit, the architecture and the libc.
+    /// repository, the commit, the architecture, the libc and the Rust toolchain.
     #[test]
-    fn a_cloud_hypervisor_build_is_named_for_its_repo_commit_arch_and_libc() {
+    fn a_cloud_hypervisor_build_is_named_for_its_repo_commit_arch_libc_and_toolchain() {
         let name = cloud_hypervisor_file_name;
         let (a, b) = ("a".repeat(40), "b".repeat(40));
-        let base = name("o/r", &a, "aarch64", "libc-2.39");
-        assert_eq!(base, name("o/r", &a, "aarch64", "libc-2.39"));
+        let base = name("o/r", &a, "aarch64", "libc-2.39", "1.100.1");
+        assert_eq!(base, name("o/r", &a, "aarch64", "libc-2.39", "1.100.1"));
         assert!(
             base.starts_with("cloud-hypervisor-") && base.ends_with(".bin"),
             "{base}"
         );
         for other in [
-            name("o/fork", &a, "aarch64", "libc-2.39"),
-            name("o/r", &b, "aarch64", "libc-2.39"),
-            name("o/r", &a, "x86_64", "libc-2.39"),
-            name("o/r", &a, "aarch64", "libc-2.41"),
+            name("o/fork", &a, "aarch64", "libc-2.39", "1.100.1"),
+            name("o/r", &b, "aarch64", "libc-2.39", "1.100.1"),
+            name("o/r", &a, "x86_64", "libc-2.39", "1.100.1"),
+            name("o/r", &a, "aarch64", "libc-2.41", "1.100.1"),
+            name("o/r", &a, "aarch64", "libc-2.39", "1.96.0"),
         ] {
             assert_ne!(base, other);
         }
@@ -8255,7 +8270,13 @@ cp vmlinux arch/arm64/boot/Image
                     );
                 }
                 if let Some(ch) = plan.cloud_hypervisor.as_ref() {
-                    let name = cloud_hypervisor_file_name(&ch.repo, &ch.commit, arch, libc);
+                    let name = cloud_hypervisor_file_name(
+                        &ch.repo,
+                        &ch.commit,
+                        arch,
+                        libc,
+                        &pinned_rust_toolchain().unwrap(),
+                    );
                     check("Cloud Hypervisor", &ch.commit, arch, libc, name);
                 }
             }
@@ -8337,6 +8358,7 @@ cp vmlinux arch/arm64/boot/Image
                 &ch.commit,
                 arch,
                 "libc-9.99",
+                &pinned_rust_toolchain().unwrap(),
             ));
         }
         assert!(!names.is_empty());
