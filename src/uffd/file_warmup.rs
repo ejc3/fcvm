@@ -23,10 +23,19 @@
 //!   lock file in the runtime directory, named after the memory file's device, inode, length
 //!   and modification time (so a new generation of the snapshot has a lock of its own). A
 //!   restore that cannot take it without waiting does nothing. The reader keeps the lock for
-//!   as long as its process runs, not only while it reads: a running restore holds the
-//!   memory file in use (`uffd::release`), so its pages stay cached unless memory runs short,
-//!   and the restores that start meanwhile skip at the cost of one refused `flock`. When the
-//!   reader exits, the next restore takes the lock and reads what is no longer cached.
+//!   as long as its VMM runs, not only while it reads: a running restore holds the memory
+//!   file in use (`uffd::release`), so its pages stay cached unless memory runs short, and
+//!   the restores that start meanwhile skip at the cost of one refused `flock`. When the
+//!   reader's VMM ends, the next restore takes the lock and reads what is no longer cached.
+//! - **Owned by the VMM.** The VM manager holds the [`Reader`] beside its in-use mark, and
+//!   ends both when the VMM process ends: exits, is killed and reaped, or is replaced. A load
+//!   Firecracker rejects ends in a kill, after which the cache path deletes the snapshot and
+//!   cold-boots in the same process; the kill stops the read and releases the lock first,
+//!   so nothing reads the deleted file through the cold boot.
+//! - **The store owner's directory.** The lock directory is made in the runtime directory
+//!   by `runtime_dir::make_store_dir`, which gives it to the store's owner when root makes
+//!   it, and the locks are opened read-only (a `flock` needs no write access), so a lock
+//!   root made first does not refuse the owner's restores.
 //! - **Nothing waits for it.** The read runs on a thread of its own, started after the
 //!   memory file is marked in use and before the snapshot load, and the restore goes on at
 //!   once. Its pages arrive while Firecracker loads and the guest runs.
@@ -47,8 +56,8 @@ use std::fs::File;
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use tracing::{debug, info, warn};
@@ -71,15 +80,16 @@ pub(crate) struct Pass {
 }
 
 /// Walk `[0, len)` in [`REQUEST_BYTES`] requests in ascending offset: skip each one
-/// `resident` reports cached, and `advise` the others.
+/// `resident` reports cached, and `advise` the others. Ends early once `stop` is set.
 pub(crate) fn pass(
     len: u64,
+    stop: &AtomicBool,
     mut resident: impl FnMut(Request) -> bool,
     mut advise: impl FnMut(Request) -> std::io::Result<()>,
 ) -> Pass {
     let mut out = Pass::default();
     let mut offset = 0;
-    while offset < len {
+    while offset < len && !stop.load(Ordering::Relaxed) {
         let request = Request {
             offset,
             len: REQUEST_BYTES.min(len - offset),
@@ -112,14 +122,16 @@ fn lock_path(dir: &Path, meta: &std::fs::Metadata) -> PathBuf {
     ))
 }
 
-/// Take the reader's lock for the memory file `meta` describes, without waiting. `None` when
-/// another process holds it.
+/// Take the reader's lock for the memory file `meta` describes, in the existing directory
+/// `dir`, without waiting. `None` when another process holds it. The lock is opened
+/// read-only: a `flock` needs no write access, so a lock file another user made (root, for
+/// the store owner's store) does not refuse this one.
 fn claim(dir: &Path, meta: &std::fs::Metadata) -> std::io::Result<Option<File>> {
-    std::fs::create_dir_all(dir)?;
+    use std::os::unix::fs::OpenOptionsExt;
     let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
+        .read(true)
+        .custom_flags(libc::O_CREAT | libc::O_CLOEXEC)
+        .mode(0o644)
         .open(lock_path(dir, meta))?;
     match lock.try_lock().map_err(std::io::Error::from) {
         Ok(()) => Ok(Some(lock)),
@@ -128,19 +140,52 @@ fn claim(dir: &Path, meta: &std::fs::Metadata) -> std::io::Result<Option<File>> 
     }
 }
 
-/// Start reading `memory` ahead on a thread of its own, holding the reader's lock under
-/// `lock_dir`. Returns at once.
-pub fn start(memory: &Path, lock_dir: &Path) {
-    let (memory, lock_dir) = (memory.to_path_buf(), lock_dir.to_path_buf());
-    let spawned = std::thread::Builder::new()
-        .name("fcvm-file-warm".to_string())
-        .spawn(move || run(&memory, &lock_dir));
-    if let Err(error) = spawned {
-        warn!(%error, "could not start reading the memory file ahead");
+/// One restore's read-ahead of its memory file. Dropping it stops the read, waits for its
+/// thread, and releases the reader's lock, so the VM manager that holds it ends all three
+/// with the VMM.
+pub struct Reader {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    lock: Arc<Mutex<Option<File>>>,
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        self.lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
     }
 }
 
-fn run(memory: &Path, lock_dir: &Path) {
+/// Start reading `memory` ahead on a thread of its own, holding the reader's lock in the
+/// existing directory `lock_dir`. Returns at once; `None` when the thread could not start.
+pub fn start(memory: &Path, lock_dir: &Path) -> Option<Reader> {
+    let (memory, lock_dir) = (memory.to_path_buf(), lock_dir.to_path_buf());
+    let stop = Arc::new(AtomicBool::new(false));
+    let lock = Arc::new(Mutex::new(None));
+    let (thread_stop, thread_lock) = (Arc::clone(&stop), Arc::clone(&lock));
+    let spawned = std::thread::Builder::new()
+        .name("fcvm-file-warm".to_string())
+        .spawn(move || run(&memory, &lock_dir, &thread_stop, &thread_lock));
+    match spawned {
+        Ok(thread) => Some(Reader {
+            stop,
+            thread: Some(thread),
+            lock,
+        }),
+        Err(error) => {
+            warn!(%error, "could not start reading the memory file ahead");
+            None
+        }
+    }
+}
+
+fn run(memory: &Path, lock_dir: &Path, stop: &AtomicBool, held: &Mutex<Option<File>>) {
     let started = Instant::now();
     let file = match File::open(memory) {
         Ok(file) => file,
@@ -173,13 +218,12 @@ fn run(memory: &Path, lock_dir: &Path) {
         let mut probe = Probe::new(Arc::clone(&file));
         let mut paced = Probe::new(Arc::clone(&file));
         let mut pacer = Pacer::new(IN_FLIGHT_BYTES, move |request| paced.resident(request));
-        // Never set: the pass ends with the file, or with the process.
-        let stop = AtomicBool::new(false);
         let done = pass(
             meta.len(),
+            stop,
             |request| probe.resident(request),
             |request| {
-                pacer.wait_for_room(request, &stop);
+                pacer.wait_for_room(request, stop);
                 request_read(&file, request)?;
                 pacer.issued(request);
                 Ok(())
@@ -191,11 +235,13 @@ fn run(memory: &Path, lock_dir: &Path) {
             bytes = done.bytes,
             failures = done.failures,
             elapsed_ms = started.elapsed().as_millis() as u64,
+            stopped = stop.load(Ordering::Relaxed),
             "read the memory file ahead"
         );
     }
-    // Kept for the life of the process: the restores that start while this one runs skip.
-    std::mem::forget(lock);
+    // Kept while the VMM runs, by the Reader its manager holds: the restores that start
+    // meanwhile skip. The Reader's drop sets `stop`, joins this thread, then takes the lock.
+    *held.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(lock);
 }
 
 #[cfg(test)]
@@ -214,6 +260,7 @@ mod tests {
         let mut asked = Vec::new();
         let done = pass(
             len,
+            &AtomicBool::new(false),
             |r| r == cached,
             |r| {
                 asked.push(r);
@@ -251,7 +298,12 @@ mod tests {
     /// A file that is already cached is read no further.
     #[test]
     fn a_cached_file_is_not_asked_for() {
-        let done = pass(64 * REQUEST_BYTES, |_| true, |_| panic!("asked"));
+        let done = pass(
+            64 * REQUEST_BYTES,
+            &AtomicBool::new(false),
+            |_| true,
+            |_| panic!("asked"),
+        );
         assert_eq!(done.cached, 64);
         assert_eq!(done.requests, 0);
     }
@@ -265,6 +317,7 @@ mod tests {
         std::fs::write(&memory, vec![0u8; 8192]).unwrap();
         let meta = std::fs::metadata(&memory).unwrap();
         let locks = dir.path().join("locks");
+        std::fs::create_dir(&locks).unwrap();
         let first = claim(&locks, &meta)
             .unwrap()
             .expect("the first reader takes the lock");
@@ -290,7 +343,96 @@ mod tests {
         std::fs::write(&memory, vec![0u8; 16384]).unwrap();
         let new = std::fs::metadata(&memory).unwrap();
         let locks = dir.path().join("locks");
+        std::fs::create_dir(&locks).unwrap();
         let _held = claim(&locks, &old).unwrap().unwrap();
         assert!(claim(&locks, &new).unwrap().is_some());
+    }
+
+    /// A lock file this process cannot write, as one root made in the store owner's
+    /// directory is to the owner, still takes the lock. RED BEFORE THE FIX (Codex on #2532,
+    /// src/uffd/file_warmup.rs:122): the lock was opened for writing, so the owner's
+    /// restores got EACCES and lost the read-ahead.
+    #[test]
+    fn a_lock_file_the_reader_cannot_write_still_locks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let memory = dir.path().join("memory.bin");
+        std::fs::write(&memory, vec![0u8; 8192]).unwrap();
+        let meta = std::fs::metadata(&memory).unwrap();
+        let locks = dir.path().join("locks");
+        std::fs::create_dir(&locks).unwrap();
+        let path = lock_path(&locks, &meta);
+        std::fs::write(&path, b"").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        // root opens anything, so the case only holds for another user
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(
+                std::fs::OpenOptions::new().write(true).open(&path).is_err(),
+                "control: the lock file is not writable here"
+            );
+        }
+        let first = claim(&locks, &meta)
+            .expect("a lock file that is not writable refused the reader")
+            .expect("the lock is free");
+        assert!(
+            claim(&locks, &meta).unwrap().is_none(),
+            "the lock does not lock"
+        );
+        drop(first);
+    }
+
+    /// Dropping the Reader, as the VM manager does when its VMM is killed after a rejected
+    /// load, stops the read, closes the memory file and releases the lock before it returns.
+    /// RED BEFORE THE FIX (Codex on #2532, src/uffd/file_warmup.rs:182): the reader was
+    /// detached, its stop flag was never set, and its lock was kept for the life of the
+    /// process, so it read the deleted generation through the cold boot.
+    #[test]
+    fn dropping_the_reader_stops_it_and_releases_its_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let memory = dir.path().join("memory.bin");
+        std::fs::write(&memory, vec![1u8; 4 * REQUEST_BYTES as usize]).unwrap();
+        let meta = std::fs::metadata(&memory).unwrap();
+        let locks = dir.path().join("locks");
+        std::fs::create_dir(&locks).unwrap();
+        let reader = start(&memory, &locks).expect("the reader thread starts");
+        // The read is in the page cache already, so the pass ends at once; the reader then
+        // holds the lock for as long as it lives.
+        let guard = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while reader.lock.lock().unwrap().is_none() {
+            assert!(
+                std::time::Instant::now() < guard,
+                "the reader never took its lock"
+            );
+            std::thread::yield_now();
+        }
+        assert!(
+            claim(&locks, &meta).unwrap().is_none(),
+            "control: the reader holds the lock"
+        );
+        drop(reader);
+        assert!(
+            claim(&locks, &meta).unwrap().is_some(),
+            "the lock outlived the reader"
+        );
+        let open = std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .flatten()
+            .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|target| target == memory));
+        assert!(
+            !open,
+            "the memory file is still open after the reader was dropped"
+        );
+    }
+
+    /// A pass that is told to stop asks for nothing more.
+    #[test]
+    fn a_stopped_pass_asks_for_nothing() {
+        let done = pass(
+            64 * REQUEST_BYTES,
+            &AtomicBool::new(true),
+            |_| false,
+            |_| panic!("asked"),
+        );
+        assert_eq!(done, Pass::default());
     }
 }

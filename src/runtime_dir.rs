@@ -94,6 +94,10 @@ const BOOT_PREFIX: &str = "boot-";
 /// (`crate::paths::vm_runtime_dir`).
 pub const VM_DIR: &str = "vm";
 
+/// The runtime directory's directory of File restores' read-ahead locks
+/// (`uffd::file_warmup`), made by [`make_store_dir`].
+pub const FILE_WARMUP_DIR: &str = "file-warmup";
+
 /// The directory of the data directory that holds the store's markers: the layout number,
 /// the binding and its lock. Earlier layouts kept the states here.
 const STORE_MARKERS: &str = "state";
@@ -779,7 +783,14 @@ mod give_away_hook {
 /// base of their own for a store someone else owns). A root start makes each VM's directory
 /// in it.
 pub fn make_vm_dir(data_dir: &Path, runtime_dir: &Path) -> Result<PathBuf> {
-    let dir = runtime_dir.join(VM_DIR);
+    make_store_dir(data_dir, runtime_dir, VM_DIR)
+}
+
+/// Make `runtime_dir`'s directory `name`, shared by root's and the store owner's commands,
+/// as [`make_vm_dir`] makes [`VM_DIR`]: mode 0755 when missing, given to the owner of
+/// `data_dir` when root makes it, and one that exists held to [`check_dir`].
+pub fn make_store_dir(data_dir: &Path, runtime_dir: &Path, name: &str) -> Result<PathBuf> {
+    let dir = runtime_dir.join(name);
     let owner = store_owner(data_dir)?;
     if std::fs::symlink_metadata(&dir).is_err() {
         make_dir(&dir, 0o755, owner, &Host::current()?)?;
@@ -1585,6 +1596,29 @@ mod tests {
             vm,
             "made when missing"
         );
+    }
+
+    /// Root making the read-ahead lock directory for a store another user owns gives it to
+    /// that user, so the owner's File restores can make their locks in it. RED BEFORE THE FIX
+    /// (Codex on #2532, src/uffd/file_warmup.rs:122): the directory was made with
+    /// `create_dir_all` by whoever restored first, so after a root restore it was root's
+    /// and the owner's restores got EACCES.
+    #[cfg(feature = "privileged-tests")]
+    #[test]
+    fn root_makes_the_read_ahead_lock_directory_for_the_store_owner() {
+        use std::os::unix::fs::MetadataExt;
+        let data = tempfile::tempdir().unwrap();
+        std::os::unix::fs::chown(data.path(), Some(54321), Some(54321)).unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let dir = make_store_dir(data.path(), runtime.path(), FILE_WARMUP_DIR).unwrap();
+        let meta = std::fs::metadata(&dir).unwrap();
+        assert_eq!(
+            (meta.uid(), meta.gid()),
+            (54321, 54321),
+            "owner of {}",
+            dir.display()
+        );
+        assert_eq!(meta.mode() & 0o7777, 0o755);
     }
 
     /// A user who names a runtime base of their own for a store someone else owns makes `vm/`

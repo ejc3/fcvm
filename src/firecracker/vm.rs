@@ -412,6 +412,9 @@ pub struct VmManager {
     /// its page cache alone. It belongs to the VMM process, not to fcvm: it is dropped when
     /// that process exits or is reaped, and when [`Self::start`] launches another one.
     memory_in_use: Option<std::fs::File>,
+    /// The read-ahead of the memory file this VMM maps (`uffd::file_warmup`), ended with
+    /// the mark by [`Self::release_memory`].
+    memory_read_ahead: Option<crate::uffd::file_warmup::Reader>,
     /// Repeats the running VMM's ERROR lines from its log ([`FirecrackerLogFollower`]); stopped
     /// with the process, after one last read.
     log_follower: Option<(
@@ -449,6 +452,7 @@ impl VmManager {
             console_lines: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             client: None,
             memory_in_use: None,
+            memory_read_ahead: None,
             log_follower: None,
         }
     }
@@ -474,6 +478,21 @@ impl VmManager {
             .with_context(|| format!("marking {} in use", memory_path.display()))?;
         self.memory_in_use = Some(file);
         Ok(())
+    }
+
+    /// Read the memory file this VMM maps into the page cache, once per memory file across
+    /// restores (`uffd::file_warmup`), holding the read-ahead lock in `lock_dir` for as long
+    /// as this VMM process runs. Ends with the process, as the in-use mark does, so a cold
+    /// boot after a rejected load does not keep reading the deleted file.
+    pub fn read_memory_ahead(&mut self, memory_path: &Path, lock_dir: &Path) {
+        self.memory_read_ahead = crate::uffd::file_warmup::start(memory_path, lock_dir);
+    }
+
+    /// End the in-use mark and the read-ahead of the memory file: the VMM process that maps
+    /// it exited, was reaped, or is being replaced.
+    fn release_memory(&mut self) {
+        self.memory_in_use = None;
+        self.memory_read_ahead = None;
     }
 
     /// Counter of guest serial console lines seen since the Firecracker child
@@ -613,7 +632,7 @@ impl VmManager {
             }
         };
         // A relaunch is another VMM process, and it maps no snapshot the previous one did.
-        self.memory_in_use = None;
+        self.release_memory();
         self.stop_log_follower();
         if let Some(log_path) = &self.log_path {
             clear_log_before_launch(log_path)?;
@@ -1096,7 +1115,7 @@ impl VmManager {
             {
                 Some(status) => {
                     self.process = None;
-                    self.memory_in_use = None;
+                    self.release_memory();
                     self.stop_log_follower();
                     self.report_confinement_stop_now();
                     Ok(Some(status))
@@ -1120,7 +1139,7 @@ impl VmManager {
                 .context("waiting for Firecracker process")?;
             // Process exited naturally, clear the handle
             self.process = None;
-            self.memory_in_use = None;
+            self.release_memory();
             self.stop_log_follower();
             self.report_confinement_stop().await;
             Ok(status)
@@ -1193,7 +1212,7 @@ impl VmManager {
         } else {
             false
         };
-        self.memory_in_use = None;
+        self.release_memory();
         self.stop_log_follower();
         if reaped {
             self.report_confinement_stop().await;
@@ -2184,6 +2203,45 @@ mod tests {
 
         vm.kill().await.expect("kill");
         assert!(!marked(&memory), "the mark outlived the killed VMM");
+        assert!(!open_here(&memory), "the memory file is still open");
+    }
+
+    /// Whether this process has a descriptor open on anything in `dir`.
+    fn open_in(dir: &Path) -> bool {
+        let dir = dir.canonicalize().expect("canonical directory");
+        std::fs::read_dir("/proc/self/fd")
+            .expect("list this process's descriptors")
+            .flatten()
+            .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|target| target.starts_with(&dir)))
+    }
+
+    /// The memory file's read-ahead ends with the VMM, as the mark does: a load Firecracker
+    /// rejects ends in this kill, and the cache path then deletes the snapshot and cold-boots
+    /// in the same process. RED BEFORE THE FIX (Codex on #2532, src/uffd/file_warmup.rs:182):
+    /// the reader was detached and kept its lock, open, for the life of the process.
+    #[tokio::test]
+    async fn the_read_ahead_ends_when_the_vmm_is_killed() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let memory = memory_file(dir.path());
+        let locks = dir.path().join("locks");
+        std::fs::create_dir(&locks).expect("lock directory");
+        let mut vm = manager_with_live_child(dir.path().join("api.sock"));
+        vm.mark_memory_in_use(&memory).await.expect("mark");
+        vm.read_memory_ahead(&memory, &locks);
+        let guard = std::time::Instant::now() + Duration::from_secs(120);
+        while !open_in(&locks) {
+            assert!(
+                std::time::Instant::now() < guard,
+                "the read-ahead never took its lock"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        vm.kill().await.expect("kill");
+        assert!(
+            !open_in(&locks),
+            "the read-ahead's lock outlived the killed VMM"
+        );
         assert!(!open_here(&memory), "the memory file is still open");
     }
 
