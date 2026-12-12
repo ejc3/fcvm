@@ -2391,7 +2391,7 @@ echo "L{level}: Starting L{next_level} VM..."
 # and separate PID namespaces reuse numbers (see AGENTS.md on the cross-VM
 # cache race).
 # Short on purpose. AF_UNIX sun_path is 108 bytes and the VM's sockets sit in its runtime
-# directory, <data>/run/boot-<16 hex>/vm/<16 hex>/ when there is no tmpfs base, with names up
+# directory, <data>/run/boot-<16 hex>/vm/<bucket>/<12 hex>/ when there is no tmpfs base, with names up
 # to vsock.sock_inode_tables.
 # A full uuid here produced a 128 byte path, bind() failed, and the L2's
 # VolumeServer died with "channel closed". That is almost certainly what was
@@ -2456,7 +2456,7 @@ echo "L{level}: Starting L{next_level} VM..."
 # and separate PID namespaces reuse numbers (see AGENTS.md on the cross-VM
 # cache race).
 # Short on purpose. AF_UNIX sun_path is 108 bytes and the VM's sockets sit in its runtime
-# directory, <data>/run/boot-<16 hex>/vm/<16 hex>/ when there is no tmpfs base, with names up
+# directory, <data>/run/boot-<16 hex>/vm/<bucket>/<12 hex>/ when there is no tmpfs base, with names up
 # to vsock.sock_inode_tables.
 # A full uuid here produced a 128 byte path, bind() failed, and the L2's
 # VolumeServer died with "channel closed". That is almost certainly what was
@@ -2519,7 +2519,7 @@ echo "L{level}: Starting L{next_level} VM..."
 # and separate PID namespaces reuse numbers (see AGENTS.md on the cross-VM
 # cache race).
 # Short on purpose. AF_UNIX sun_path is 108 bytes and the VM's sockets sit in its runtime
-# directory, <data>/run/boot-<16 hex>/vm/<16 hex>/ when there is no tmpfs base, with names up
+# directory, <data>/run/boot-<16 hex>/vm/<bucket>/<12 hex>/ when there is no tmpfs base, with names up
 # to vsock.sock_inode_tables.
 # A full uuid here produced a 128 byte path, bind() failed, and the L2's
 # VolumeServer died with "channel closed". That is almost certainly what was

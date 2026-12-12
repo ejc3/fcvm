@@ -2548,7 +2548,7 @@ read -r stat < /proc/$$/stat; stat=${{stat##*) }}; read -ra fields <<< "$stat"
 vm=vm-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \\n')
 sp=$(fixture_state_path {state_dir} "$vm")
 # The clone's runtime directory, where fcvm makes it beside the state directory.
-rt={os.path.dirname(state_dir)}/vm/${{vm:3:16}}
+rt={os.path.dirname(state_dir)}/vm/$(printf %s "$vm" | sha256sum | cut -c1-2)/${{vm:3:12}}
 mkdir -p "$rt"
 printf '{{"vm_id":"%s","name":"%s","pid":%d,"pid_start_time":%d,"lifecycle_ready":true,"config":{{"vm_runtime_dir":"%s","network":{{"loopback_ip":"127.0.0.1"}}}}}}\\n' \\
     "$vm" "$name" $$ "${{fields[19]}}" "$rt" > "$sp.tmp"

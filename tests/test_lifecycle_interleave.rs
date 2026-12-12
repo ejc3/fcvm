@@ -384,7 +384,10 @@ fn artifacts_for_name(vm_name: &str) -> Result<Option<VmArtifacts>> {
         );
         anyhow::ensure!(
             data_dir == fcvm::paths::vm_runtime_dir(&state.vm_id)
-                && data_dir.parent().and_then(std::path::Path::file_name)
+                && data_dir
+                    .parent()
+                    .and_then(std::path::Path::parent)
+                    .and_then(std::path::Path::file_name)
                     == Some(std::ffi::OsStr::new("vm")),
             "refusing to treat {} as one VM's runtime directory",
             data_dir.display()

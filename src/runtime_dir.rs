@@ -1,5 +1,5 @@
 //! The runtime directory: where a data directory's VM states, namespace pool and VMs'
-//! runtime directories (`vm/<v>`: sockets and markers, `crate::paths::vm_runtime_dir`) live.
+//! runtime directories (`vm/<bucket>/<v>`: sockets and markers, `crate::paths::vm_runtime_dir`) live.
 //!
 //! All of them describe running processes and nothing else: a VM's state names an fcvm process by
 //! PID and start time, and that process dies with the host. So they are kept apart from
@@ -791,11 +791,34 @@ pub fn make_vm_dir(data_dir: &Path, runtime_dir: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Make one VM's runtime directory `dir` in [`VM_DIR`], exclusively (one that exists is
-/// another VM's whose id starts with the same 16 digits), mode 0755 whatever the umask: its
+/// Make one VM's runtime directory `dir` (`<runtime>/vm/<bucket>/<digits>`,
+/// `crate::paths::vm_runtime_dir`), exclusively (one that exists is another VM's of the same
+/// bucket whose id starts with the same 12 digits), mode 0755 whatever the umask: its
 /// sockets and markers are read by other commands, and no one but its owner may add to them
-/// (a `container-exit` someone else wrote would read as a stopped container).
+/// (a `container-exit` someone else wrote would read as a stopped container). Its bucket is
+/// made first when it is missing, with the permission bits and the owner of [`VM_DIR`]
+/// (`crate::store_buckets`), so a start takes the lock of its bucket and not of `vm/`.
 pub fn make_own_vm_dir(dir: &Path) -> Result<()> {
+    let (Some(vm_dir), Some(bucket)) = (
+        dir.parent().and_then(Path::parent),
+        dir.parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str()),
+    ) else {
+        bail!(
+            "{} is not a VM's runtime directory in a bucket",
+            dir.display()
+        );
+    };
+    crate::store_buckets::ensure(vm_dir, bucket)
+        .with_context(|| format!("making the bucket of {}", dir.display()))?;
+    // A bucket that was there already is held to the rule `vm/` is held to: `ensure` only
+    // looks that an entry exists, so a link or a directory someone else can write would
+    // take the VM's sockets and markers out of the checked hierarchy.
+    let holder = std::fs::symlink_metadata(vm_dir)
+        .with_context(|| format!("reading {}", vm_dir.display()))?
+        .uid();
+    check_dir(&vm_dir.join(bucket), &[holder, 0])?;
     std::fs::DirBuilder::new()
         .mode(0o755)
         .create(dir)
@@ -1592,7 +1615,8 @@ mod tests {
     #[test]
     fn a_vms_runtime_directory_is_0755_whatever_the_umask() {
         let runtime = tempfile::tempdir().unwrap();
-        let dir = runtime.path().join("0123456789abcdef");
+        let vm = make_vm_dir(Path::new("/"), runtime.path()).unwrap();
+        let dir = vm.join("ab").join("0123456789ab");
         let old = nix::sys::stat::umask(nix::sys::stat::Mode::empty());
         let made = make_own_vm_dir(&dir);
         nix::sys::stat::umask(old);
@@ -1603,6 +1627,35 @@ mod tests {
             make_own_vm_dir(&dir).is_err(),
             "an existing directory is another VM's"
         );
+    }
+
+    /// A bucket that is a link, or a directory others can write, is refused before the VM's
+    /// directory is made in it: `store_buckets::ensure` accepts any entry at the bucket's name.
+    ///
+    /// RED ON THE PREVIOUS TREE: the VM's directory was made through the link, in the
+    /// directory it pointed at.
+    #[test]
+    fn a_vms_runtime_directory_is_not_made_in_an_unsafe_bucket() {
+        let runtime = tempfile::tempdir().unwrap();
+        let vm = make_vm_dir(Path::new("/"), runtime.path()).unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), vm.join("ab")).unwrap();
+        let err = make_own_vm_dir(&vm.join("ab").join("0123456789ab"))
+            .expect_err("a bucket that is a link");
+        assert!(format!("{err:#}").contains("refusing"), "{err:#}");
+        assert!(
+            std::fs::read_dir(elsewhere.path())
+                .unwrap()
+                .next()
+                .is_none(),
+            "the VM's directory was made through the link"
+        );
+
+        let open = vm.join("cd");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(make_own_vm_dir(&open.join("0123456789cd")).is_err());
+        assert!(!open.join("0123456789cd").exists());
     }
 
     /// A PID no process has: this test's own child, reaped.

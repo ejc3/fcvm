@@ -1393,7 +1393,7 @@ class TeardownReapsBothVmDirectories(unittest.TestCase):
         runtime = os.path.join(d, "run", "boot-0123456789abcdef")
         state = os.path.join(runtime, "state", "vms", "a", f"{self.VM}.json")
         os.makedirs(os.path.dirname(state))
-        vm_runtime = os.path.join(runtime, "vm", self.VM[3:19])
+        vm_runtime = os.path.join(runtime, "vm", reqbench.bucket_of(self.VM), self.VM[3:15])
         os.makedirs(vm_runtime)
         with open(os.path.join(vm_runtime, "pasta.pid"), "w") as f:
             f.write("1\n")
