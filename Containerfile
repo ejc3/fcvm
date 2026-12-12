@@ -1,4 +1,4 @@
-FROM docker.io/library/rust:1.83-bookworm
+FROM docker.io/library/rust:1.100.1-bookworm
 
 # Install Rust toolchain from rust-toolchain.toml
 COPY rust-toolchain.toml /tmp/rust-toolchain.toml
