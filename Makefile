@@ -81,7 +81,6 @@ FUSER ?= /home/ubuntu/fuser
 
 # Container settings
 CONTAINER_TAG := fcvm-test:latest
-CONTAINER_ARCH ?= $(shell uname -m)
 
 # Per-mode data directories (prevents UID conflicts between test modes)
 ROOT_DATA_DIR := /mnt/fcvm-btrfs/root
@@ -134,9 +133,9 @@ endif
 #                                       the kernel's, 17 to 110 s (arm64; #2249)
 # Skipped in CI (still run locally): test_nested_l2_fuse (FUSE path is covered by large_files),
 # test_nested_l2_network_fuse / _network_nfs (iperf throughput — the slowest AND flakiest under
-# any contention), test_utimensat_pjdfstest_nested_kernel, the three L3 tests (627 to 810 s
-# each, #660) and test_podman_load_over_fuse. test_nested_l4 and the benchmark test are
-# #[ignore]'d.
+# any contention), test_utimensat_pjdfstest_nested_kernel, the three L3 tests (97 to 225 s
+# each), test_nested_l4 (1227 to 1424 s) and test_podman_load_over_fuse. The benchmark test
+# is #[ignore]'d.
 # Gated on CI=true (set by GitHub Actions). Override anytime with an explicit FILTER=...
 # Scoped to package(fcvm) so fuse-pipe's fast test_nested_file unit test is NOT excluded.
 # Mutually exclusive with IPV6_FILTER in practice — CI runners have an IPv4 route, so
@@ -988,9 +987,9 @@ CACHE_TO_FLAG := $(shell podman login --get-login ghcr.io >/dev/null 2>&1 && ech
 container-build:
 	@sudo mkdir -p /mnt/fcvm-btrfs 2>/dev/null || true
 	@mkdir -p /tmp/fcvm-container-target
-	podman build $(PODMAN_BUILD_PROXY) -t $(CONTAINER_TAG) -f Containerfile --build-arg ARCH=$(CONTAINER_ARCH) \
+	podman build $(PODMAN_BUILD_PROXY) -t $(CONTAINER_TAG) -f Containerfile \
 		--layers --cache-from $(CONTAINER_CACHE_REPO) $(CACHE_TO_FLAG) . \
-	|| podman build $(PODMAN_BUILD_PROXY) -t $(CONTAINER_TAG) -f Containerfile --build-arg ARCH=$(CONTAINER_ARCH) \
+	|| podman build $(PODMAN_BUILD_PROXY) -t $(CONTAINER_TAG) -f Containerfile \
 		--layers --cache-from $(CONTAINER_CACHE_REPO) .
 
 container-shell: cargo-target-link container-build
@@ -1081,6 +1080,9 @@ setup-default: build setup-btrfs
 	@# previous rootfs under sudo (root keeps the stale SHA).
 	$(SUDO_FCVM) ./target/release/fcvm setup --generate-config --force
 	./target/release/fcvm setup --kernel-profile default --build-kernels --config "$(CURDIR)/rootfs-config.toml"
+	@# VM states on tmpfs (/run/fcvm-<uid>, remade at every boot by a tmpfiles.d rule).
+	@# Without it the store keeps them in <data_dir>/run, and starts are slower.
+	$(SUDO_FCVM) ./target/release/fcvm setup --runtime-dir --config "$(CURDIR)/rootfs-config.toml"
 
 # The default kernel as a publishable release artifact.
 #

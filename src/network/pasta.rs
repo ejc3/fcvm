@@ -812,6 +812,33 @@ fn guest_unanswered_error(
     }
 }
 
+/// Run the TUN forwarder over `tun` on a task of its own, until `cancel` fires or the TUN
+/// fails. `lease`, for a namespace lent by the pool, is a descriptor of its lease, which the
+/// task keeps open for as long as it runs. The pool lends a namespace again only once every
+/// descriptor of its lease is closed, so a forwarder that outlives its network (dropped
+/// without a cleanup, in a process that goes on) still keeps the next clone's guest off the
+/// TUN it reads.
+fn spawn_forwarder(
+    tun: std::os::fd::OwnedFd,
+    cancel: tokio_util::sync::CancellationToken,
+    lease: Option<std::os::fd::OwnedFd>,
+) -> tokio::task::JoinHandle<Result<()>> {
+    let config = super::tun_forward::ForwarderConfig::default();
+    tokio::spawn(async move {
+        let _lease = lease;
+        super::tun_forward::run(tun, config, cancel).await
+    })
+}
+
+/// What a VM reports when its TUN forwarder ended, from the forwarder task's outcome.
+fn forwarder_ended(outcome: Result<Result<()>, tokio::task::JoinError>) -> String {
+    match outcome {
+        Ok(Ok(())) => "the TUN forwarder stopped".to_string(),
+        Ok(Err(error)) => format!("the TUN forwarder failed: {error:#}"),
+        Err(error) => format!("the TUN forwarder's task ended: {error}"),
+    }
+}
+
 fn pasta_pid_file(vm_id: &str) -> PathBuf {
     paths::vm_runtime_dir(vm_id).join("pasta.pid")
 }
@@ -936,6 +963,15 @@ pub struct PastaNetwork {
     // The forwarder task over the TUN, from `post_start` until cleanup, and what stops it.
     forwarder: Option<tokio::task::JoinHandle<Result<()>>>,
     forwarder_cancel: Option<tokio_util::sync::CancellationToken>,
+    // With the TUN stack, fcvm forwards the published ports itself (`start_publish`): the
+    // host listeners of the TCP mappings, which a restore in this process may take over
+    // (`take_port_listeners`); listeners a torn-down VM handed this one
+    // (`with_port_listeners`); the host sockets of the UDP mappings; and the relays.
+    port_listeners: super::tcp_proxy::PortListeners,
+    handed_listeners: super::tcp_proxy::PortListeners,
+    udp_sockets: Vec<std::net::UdpSocket>,
+    publish_relays: Vec<super::tcp_proxy::Relay>,
+    publish_limit_per_source: Option<usize>,
 }
 
 impl PastaNetwork {
@@ -1057,6 +1093,11 @@ impl PastaNetwork {
             tun: false,
             forwarder: None,
             forwarder_cancel: None,
+            port_listeners: Default::default(),
+            handed_listeners: Default::default(),
+            udp_sockets: Vec::new(),
+            publish_relays: Vec::new(),
+            publish_limit_per_source: None,
         }
     }
 
@@ -1068,6 +1109,30 @@ impl PastaNetwork {
     pub fn with_tun_stack(mut self) -> Self {
         self.tun = true;
         self
+    }
+
+    /// Listeners a VM torn down in this process handed over
+    /// ([`NetworkManager::take_port_listeners`]). With the TUN stack a TCP mapping listens
+    /// on the one bound to its address instead of binding again, so the port stays open
+    /// across the teardown. Under pasta, which binds its own, they are closed at setup.
+    pub fn with_port_listeners(mut self, listeners: super::tcp_proxy::PortListeners) -> Self {
+        self.handed_listeners = listeners;
+        self
+    }
+
+    /// `--publish-limit-per-source`: with the TUN stack, which relays published TCP ports
+    /// through fcvm, each source holds at most this many connections on them
+    /// (`tcp_proxy::SourceCap`). pasta has no such limit.
+    pub fn with_publish_limit_per_source(mut self, limit: Option<usize>) -> Self {
+        self.publish_limit_per_source = limit;
+        self
+    }
+
+    /// Whether the TUN stack's forwarder is running.
+    pub fn is_forwarding(&self) -> bool {
+        self.forwarder
+            .as_ref()
+            .is_some_and(|forwarder| !forwarder.is_finished())
     }
 
     /// Whether this namespace's way out is a TUN device ([`Self::with_tun_stack`]).
@@ -1119,6 +1184,19 @@ impl PastaNetwork {
     /// nothing changes a link.
     pub async fn reset_pasta(&self) -> Result<()> {
         super::pesto::reset(&self.control_socket()?).await
+    }
+
+    /// After a pooled namespace's lease: have its way out forget the last guest. pasta is
+    /// reset through its control socket ([`Self::reset_pasta`]). A TUN namespace's way out
+    /// is the forwarder of the clone it is lent to, which ended with the clone's lease, so
+    /// there is nothing to reset: its flows and their host sockets went with it, and the
+    /// holder empties the TUN's queue before the next lessee can read it (`netns_agent`,
+    /// `adopt`).
+    pub async fn reset_way_out(&self) -> Result<()> {
+        if self.tun {
+            return Ok(());
+        }
+        self.reset_pasta().await
     }
 
     /// Build the namespace with the VMM's TAP attached, its queue held by the holder
@@ -1178,23 +1256,28 @@ impl PastaNetwork {
         shape.tap = String::new();
         // A pooled namespace's TAP is attached, whatever this VM would build for itself.
         shape.tap_attached = true;
+        let mut hash = sha2::Sha256::new();
+        hash.update(serde_json::to_vec(&shape).expect("a shape is plain data"));
+        // Who the holder's user namespace maps: a namespace a root pool built for one sudo
+        // invoker does not map another's uid, and that clone's VMM could not open what
+        // its own namespace would let it.
+        hash.update([0u8]);
+        hash.update(host.id_maps.as_bytes());
+        if self.tun {
+            // A TUN namespace runs no pasta, and its forwarder is the clone's own: nothing
+            // in it was made from pasta's command line or the host's resolver files.
+            return hex::encode(hash.finalize());
+        }
         let args = self.build_pasta_args(
             Path::new("/"),
             0,
             host.ipv6.as_deref(),
             nix::unistd::geteuid().is_root(),
         );
-        let mut hash = sha2::Sha256::new();
-        hash.update(serde_json::to_vec(&shape).expect("a shape is plain data"));
         for arg in &args {
             hash.update([0u8]);
             hash.update(arg.as_encoded_bytes());
         }
-        // Who the holder's user namespace maps: a namespace a root pool built for one sudo
-        // invoker does not map another's uid, and that clone's VMM could not open what
-        // its own namespace would let it.
-        hash.update([0u8]);
-        hash.update(host.id_maps.as_bytes());
         // The resolver file pasta read when it started.
         hash.update([0u8]);
         hash.update(host.resolv_conf.as_bytes());
@@ -1202,14 +1285,10 @@ impl PastaNetwork {
     }
 
     /// Whether this VM asks a pool for its namespace: its caller allowed it
-    /// ([`Self::with_pooling`]), and it is a restored VM with pasta and no published port.
-    /// A pooled pasta has no forwards, and a cold boot keeps its own namespace.
+    /// ([`Self::with_pooling`]), and it is a restored VM with no published port, on either
+    /// stack. A pooled namespace has no forwards, and a cold boot keeps its own namespace.
     fn poolable(&self) -> bool {
-        self.pooling
-            && self.restore_mode
-            && !self.isolated
-            && !self.tun
-            && self.port_mappings.is_empty()
+        self.pooling && self.restore_mode && !self.isolated && self.port_mappings.is_empty()
     }
 
     /// A namespace with no way out, for a raw VM (`fcvm vm run`): the holder's user and
@@ -2014,6 +2093,100 @@ impl PastaNetwork {
         }
     }
 
+    /// With the TUN stack, bind the host side of every published port: a listener per TCP
+    /// mapping and a socket per UDP mapping, each on its HOSTIP or on the VM's loopback
+    /// address, or the one `handed` holds for that address. An IPv6 one takes IPv6 clients
+    /// only, as pasta's do, which is what `PortMapping::require_bindable` checks rootless
+    /// mappings against. Bound
+    /// at setup, before any VM starts, so a port another process holds fails the launch
+    /// as it does under pasta.
+    fn bind_publish(&mut self, handed: super::tcp_proxy::PortListeners) -> Result<()> {
+        let loopback = self.loopback_ip.as_deref().unwrap_or("127.0.0.1");
+        let tcp: Vec<PortMapping> = self
+            .port_mappings
+            .iter()
+            .filter(|mapping| mapping.proto == Protocol::Tcp)
+            .cloned()
+            .collect();
+        let mut listeners = super::tcp_proxy::bind_port_forwards_as(loopback, &tcp, handed, true)?;
+        self.udp_sockets =
+            super::udp_publish::bind_udp_forwards(loopback, &self.port_mappings, &mut listeners)?;
+        // What the torn-down VM handed over and no mapping took is closed here.
+        self.port_listeners = listeners.with_udp(Vec::new());
+        Ok(())
+    }
+
+    /// The guest address a published port is forwarded to: the guest's IPv6 address for a
+    /// mapping bound to an IPv6 address, as pasta targets it, and its IPv4 address
+    /// otherwise. The connection leaves the namespace's bridge, so the guest sees it come
+    /// from 10.0.2.1 or fd00::1.
+    fn publish_target(&self, mapping: &PortMapping) -> std::net::SocketAddr {
+        let loopback = self.loopback_ip.as_deref().unwrap_or("127.0.0.1");
+        let bound_v6 = mapping
+            .host_ip
+            .as_deref()
+            .unwrap_or(loopback)
+            .parse::<Ipv6Addr>()
+            .is_ok_and(|address| address.to_ipv4_mapped().is_none());
+        let guest: IpAddr = if bound_v6 {
+            self.guest_ipv6.parse().expect("the guest's IPv6 address")
+        } else {
+            self.guest_ip.parse().expect("the guest's IPv4 address")
+        };
+        std::net::SocketAddr::new(guest, mapping.guest_port)
+    }
+
+    /// With the TUN stack, relay the published ports ([`Self::bind_publish`]) to the guest,
+    /// through sockets the namespace holder makes in the namespace: a TCP connection per
+    /// client connection, and a UDP flow per client address ([`super::udp_publish`]).
+    fn start_publish(&mut self, holder_pid: u32) -> Result<()> {
+        if self.port_mappings.is_empty() {
+            return Ok(());
+        }
+        let agent = super::netns_agent::client(holder_pid).with_context(|| {
+            format!("this process holds no channel to the namespace holder (PID {holder_pid})")
+        })?;
+        let tcp: Vec<PortMapping> = self
+            .port_mappings
+            .iter()
+            .filter(|mapping| mapping.proto == Protocol::Tcp)
+            .cloned()
+            .collect();
+        let tcp_agent = agent.clone();
+        let mut relays = super::tcp_proxy::start_port_forwards_with(
+            &self.port_listeners,
+            &tcp,
+            |mapping| self.publish_target(mapping),
+            self.publish_limit_per_source,
+            move |target: std::net::SocketAddr| {
+                let agent = tcp_agent.clone();
+                async move {
+                    let socket = agent.tcp_socket(&target.ip()).await?;
+                    socket
+                        .connect(target)
+                        .await
+                        .with_context(|| format!("connecting to the guest at {target}"))
+                }
+            },
+        )?;
+        relays.extend(super::udp_publish::start_udp_forwards_with(
+            &self.udp_sockets,
+            &self.port_mappings,
+            |mapping| self.publish_target(mapping),
+            move |target: std::net::SocketAddr| {
+                let agent = agent.clone();
+                async move { agent.udp_socket(&target.ip()).await }
+            },
+        )?);
+        self.publish_relays = relays;
+        info!(
+            vm_id = %self.vm_id,
+            mappings = self.port_mappings.len(),
+            "forwarding the published ports through the namespace holder's sockets"
+        );
+        Ok(())
+    }
+
     /// Start the forwarder over the namespace's TUN, which the holder made in
     /// [`Self::build_namespace`] and hands over as a copy.
     async fn start_forwarder(&mut self, holder_pid: u32) -> Result<()> {
@@ -2024,13 +2197,15 @@ impl PastaNetwork {
             .tun()
             .await
             .context("getting the namespace's TUN from its holder")?;
+        // A leased namespace's forwarder holds the lease for as long as it runs.
+        let lease = self
+            .lease
+            .as_ref()
+            .map(crate::netpool::client::Lease::try_clone_connection)
+            .transpose()
+            .context("duplicating the lease's descriptor for the forwarder")?;
         let cancel = tokio_util::sync::CancellationToken::new();
-        let config = super::tun_forward::ForwarderConfig::default();
-        self.forwarder = Some(tokio::spawn(super::tun_forward::run(
-            tun,
-            config,
-            cancel.clone(),
-        )));
+        self.forwarder = Some(spawn_forwarder(tun, cancel.clone(), lease));
         self.forwarder_cancel = Some(cancel);
         info!(
             holder_pid = holder_pid,
@@ -2050,7 +2225,12 @@ impl PastaNetwork {
         };
         let waited = tokio::time::timeout(std::time::Duration::from_secs(5), &mut forwarder).await;
         if waited.is_err() {
+            // The aborted task is dropped at its next await, and with it the TUN and the
+            // lease it holds; the handle resolves once that has happened. Its flows'
+            // receive tasks are tasks of their own: each keeps its host socket until its
+            // next datagram, whose handover to the gone forwarder fails and ends it.
             forwarder.abort();
+            let _ = forwarder.await;
         }
         match waited {
             Ok(Ok(Ok(()))) => {
@@ -2242,19 +2422,25 @@ fn port_forward_deadline_error(addr: &str, budget: std::time::Duration) -> anyho
 impl NetworkManager for PastaNetwork {
     async fn companion_exited(&mut self) -> std::io::Result<std::process::ExitStatus> {
         if let Some(lease) = &self.lease {
-            lease.ended().await;
-            return Err(std::io::Error::other(LEASE_ENDED));
+            // A leased TUN namespace's way out is this process's forwarder: its end is the
+            // companion's end too.
+            let Some(forwarder) = self.forwarder.as_mut() else {
+                lease.ended().await;
+                return Err(std::io::Error::other(LEASE_ENDED));
+            };
+            let outcome = tokio::select! {
+                () = lease.ended() => return Err(std::io::Error::other(LEASE_ENDED)),
+                outcome = forwarder => outcome,
+            };
+            self.forwarder = None;
+            return Err(std::io::Error::other(forwarder_ended(outcome)));
         }
         if let Some(forwarder) = self.forwarder.as_mut() {
             // Awaiting the handle through a reference is cancel-safe: a select that drops
             // this future leaves the task and its handle as they were.
             let outcome = forwarder.await;
             self.forwarder = None;
-            return Err(std::io::Error::other(match outcome {
-                Ok(Ok(())) => "the TUN forwarder stopped".to_string(),
-                Ok(Err(error)) => format!("the TUN forwarder failed: {error:#}"),
-                Err(error) => format!("the TUN forwarder's task ended: {error}"),
-            }));
+            return Err(std::io::Error::other(forwarder_ended(outcome)));
         }
         let Some(child) = self.pasta_process.as_mut() else {
             return std::future::pending().await;
@@ -2298,14 +2484,10 @@ impl NetworkManager for PastaNetwork {
                 ..Default::default()
             });
         }
-        if self.tun && !self.port_mappings.is_empty() {
-            anyhow::bail!(
-                "--publish is not supported with --rootless-stack tun yet; use the default \
-                 stack (pasta) for a VM with published ports"
-            );
-        }
+        let handed = std::mem::take(&mut self.handed_listeners);
         if self.tun {
             info!(vm_id = %self.vm_id, "setting up rootless networking with fcvm's TUN forwarder (no pasta)");
+            self.bind_publish(handed)?;
         } else {
             info!(vm_id = %self.vm_id, "setting up rootless networking with pasta (bridge mode)");
         }
@@ -2405,9 +2587,14 @@ impl NetworkManager for PastaNetwork {
     async fn post_start(&mut self, holder_pid: u32) -> Result<()> {
         self.holder_pid = Some(holder_pid);
         if let Some(lease) = &self.lease {
-            // The pool built the namespace and runs its pasta. What this process needs is
+            // The pool built the namespace, and runs its pasta. What this process needs is
             // its channel to the holder, where every other user of a holder looks for it.
             super::netns_agent::register(holder_pid, lease.agent.clone());
+            if self.tun {
+                // A TUN namespace's way out is a forwarder, which the clone runs for its
+                // own guest as an unpooled clone does: the pool runs none.
+                return self.start_forwarder(holder_pid).await;
+            }
             info!(holder_pid = holder_pid, "pasta + bridge setup complete");
             return Ok(());
         }
@@ -2417,7 +2604,8 @@ impl NetworkManager for PastaNetwork {
             return Ok(());
         }
         if self.tun {
-            return self.start_forwarder(holder_pid).await;
+            self.start_forwarder(holder_pid).await?;
+            return self.start_publish(holder_pid);
         }
 
         info!(
@@ -2505,13 +2693,21 @@ impl NetworkManager for PastaNetwork {
 
     async fn cleanup(&mut self) -> Result<()> {
         if let Some(lease) = self.lease.take() {
+            // The forwarder reads the namespace's TUN, so it stops before the namespace is
+            // given back: a forwarder that outlived the lease would read the next guest's
+            // packets.
+            let stopped = self.stop_forwarder().await;
             // Giving the namespace back is closing the lease. The pool resets it once the
             // VMM, which holds the lease too, is gone.
             super::netns_agent::forget(lease.grant.holder_pid);
             info!(vm_id = %self.vm_id, slot = lease.grant.slot, "returned the pooled namespace");
-            return Ok(());
+            drop(lease);
+            return stopped;
         }
         if self.tun {
+            super::tcp_proxy::stop_relays(self.publish_relays.drain(..)).await;
+            self.port_listeners = Default::default();
+            self.udp_sockets.clear();
             return self.stop_forwarder().await;
         }
         info!(vm_id = %self.vm_id, "cleaning up pasta resources");
@@ -2572,6 +2768,10 @@ impl NetworkManager for PastaNetwork {
 
     fn tap_device(&self) -> &str {
         &self.tap_device
+    }
+
+    fn take_port_listeners(&mut self) -> super::tcp_proxy::PortListeners {
+        std::mem::take(&mut self.port_listeners).with_udp(std::mem::take(&mut self.udp_sockets))
     }
 
     async fn open_restore_udp_gate(&mut self) -> Result<()> {
@@ -3775,6 +3975,106 @@ mod tests {
         assert_eq!(Some(network.pool_key()), network.pool_key_now());
     }
 
+    /// A leased namespace's forwarder holds its lease for as long as it runs, and only that
+    /// long. Its handle dropped, as when its network is dropped without a cleanup, the
+    /// forwarder runs on and the pool's end of the lease sees no close, so the pool cannot
+    /// lend the namespace to another clone while the forwarder reads its TUN; once it
+    /// stops, the lease is closed. A socket pair stands in for the TUN.
+    #[tokio::test]
+    async fn a_leased_forwarder_holds_its_lease_while_it_runs() {
+        use std::os::unix::net::{UnixDatagram, UnixStream};
+        let closed = |pools_end: &UnixStream| {
+            let mut ready = libc::pollfd {
+                fd: std::os::fd::AsRawFd::as_raw_fd(pools_end),
+                events: libc::POLLIN | libc::POLLRDHUP,
+                revents: 0,
+            };
+            // SAFETY: one pollfd, and a timeout of zero: the call returns at once.
+            assert!(unsafe { libc::poll(&mut ready, 1, 0) } >= 0);
+            ready.revents & (libc::POLLHUP | libc::POLLRDHUP) != 0
+        };
+        let (tun, _guest_side) = UnixDatagram::pair().unwrap();
+        let (lease, pools_end) = UnixStream::pair().unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let forwarder = spawn_forwarder(tun.into(), cancel.clone(), Some(lease.into()));
+        drop(forwarder);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            !closed(&pools_end),
+            "the lease ended while its forwarder ran"
+        );
+        cancel.cancel();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !closed(&pools_end) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the forwarder stopped and kept its lease"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// The forwarder of a namespace lent by the pool is given its lease
+    /// (`a_leased_forwarder_holds_its_lease_while_it_runs` shows what that buys).
+    #[test]
+    fn the_forwarder_of_a_leased_namespace_is_given_its_lease() {
+        let source = include_str!("pasta.rs");
+        let body = &source[source.find("    async fn start_forwarder(").unwrap()..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        let cloned = body
+            .find("Lease::try_clone_connection")
+            .expect("the lease is not duplicated");
+        let spawned = body
+            .find("spawn_forwarder(tun, cancel.clone(), lease)")
+            .expect("the forwarder is not spawned with the lease");
+        assert!(cloned < spawned, "{body}");
+    }
+
+    /// A clone in a pooled TUN namespace stops its forwarder before it gives the namespace
+    /// back: the forwarder reads the namespace's TUN, and one that outlived the lease would
+    /// read the next guest's packets.
+    #[test]
+    fn a_leased_tun_forwarder_stops_before_the_lease_is_returned() {
+        let source = include_str!("pasta.rs");
+        let body = &source[source.find("    async fn cleanup(&mut self)").unwrap()..];
+        let leased = &body[..body.find("        if self.tun {").unwrap()];
+        let stop = leased
+            .find("self.stop_forwarder().await")
+            .expect("the lease branch stops no forwarder");
+        let forget = leased.find("netns_agent::forget(").unwrap();
+        let returned = leased
+            .find("drop(lease);")
+            .expect("the lease is not given back in the branch");
+        assert!(stop < forget && forget < returned, "{leased}");
+    }
+
+    /// A TUN namespace's key holds who the holder maps and not pasta's inputs: no pasta
+    /// runs in it, so a change of the host's address or resolvers leaves its pool usable.
+    #[test]
+    fn a_tun_key_holds_the_id_maps_and_not_pastas_inputs() {
+        let host = |id_maps: &str, ipv6: Option<&str>, resolv_conf: &str| PoolHost {
+            ipv6: ipv6.map(str::to_string),
+            id_maps: id_maps.to_string(),
+            resolv_conf: resolv_conf.to_string(),
+        };
+        let network = default_clone().with_tun_stack();
+        let key = |host: &PoolHost| network.pool_key_of(host);
+        let base = host("uid=0 gid=0 invoker=1000:1000", None, "aa");
+        assert_eq!(
+            key(&base),
+            key(&host(
+                "uid=0 gid=0 invoker=1000:1000",
+                Some("2001:db8::1"),
+                "bb"
+            ))
+        );
+        assert_ne!(
+            key(&base),
+            key(&host("uid=0 gid=0 invoker=1001:1001", None, "aa"))
+        );
+        assert_ne!(key(&base), default_clone().pool_key_of(&base));
+    }
+
     /// A clone whose pasta would be started differently does not match: here one that
     /// bakes its own resolver.
     #[test]
@@ -4585,32 +4885,134 @@ mod tests {
         assert_eq!(GUEST_GATEWAY_V6.to_string(), GUEST_IPV6_GATEWAY);
     }
 
-    /// A pool keeps namespaces with pasta in them, so a TUN-stack clone never asks one.
+    /// A restored clone with no published port may ask a pool for its namespace under
+    /// either stack; one with a published port, a cold boot and an isolated namespace never
+    /// do.
     #[test]
-    fn a_tun_stack_clone_is_never_pooled() {
-        let net = PastaNetwork::new("vm-test123".to_string(), "tap-fc".to_string(), vec![])
-            .with_restore_mode()
-            .with_pooling(true);
-        assert!(net.poolable());
-        assert!(!net.with_tun_stack().poolable());
-    }
-
-    /// Published ports come in a later change; until then the TUN stack refuses them
-    /// before it builds anything.
-    #[tokio::test]
-    async fn the_tun_stack_refuses_published_ports() {
-        let mapping = PortMapping::parse("8080:80").unwrap();
-        let mut net = PastaNetwork::new(
+    fn a_restored_clone_without_published_ports_may_pool_on_either_stack() {
+        let net = || {
+            PastaNetwork::new("vm-test123".to_string(), "tap-fc".to_string(), vec![])
+                .with_restore_mode()
+                .with_pooling(true)
+        };
+        assert!(net().poolable());
+        assert!(net().with_tun_stack().poolable());
+        let published = PastaNetwork::new(
             "vm-test123".to_string(),
             "tap-fc".to_string(),
-            vec![mapping],
+            vec![PortMapping::parse("8080:80").unwrap()],
+        )
+        .with_restore_mode()
+        .with_pooling(true)
+        .with_tun_stack();
+        assert!(!published.poolable());
+        let cold = PastaNetwork::new("vm-test123".to_string(), "tap-fc".to_string(), vec![])
+            .with_pooling(true)
+            .with_tun_stack();
+        assert!(!cold.poolable());
+    }
+
+    /// With the TUN stack fcvm forwards the published ports itself, so setup binds a
+    /// listener per TCP mapping and a socket per UDP mapping on its host address, and a
+    /// restore in this process can take the TCP listeners over.
+    #[tokio::test]
+    async fn the_tun_stack_binds_its_published_ports_at_setup() {
+        let mappings = vec![
+            PortMapping::parse("127.0.0.1:0:80").unwrap(),
+            PortMapping::parse("127.0.0.1:0:53/udp").unwrap(),
+        ];
+        let mut net = PastaNetwork::new("vm-test123".to_string(), "tap-fc".to_string(), mappings)
+            .with_tun_stack();
+        net.setup().await.unwrap();
+        let tcp = net.port_listeners[0].local_addr().unwrap();
+        assert_eq!(tcp.ip().to_string(), "127.0.0.1");
+        assert_ne!(tcp.port(), 0);
+        assert_eq!(net.udp_sockets.len(), 1);
+        assert_eq!(
+            net.udp_sockets[0].local_addr().unwrap().ip().to_string(),
+            "127.0.0.1"
+        );
+        let taken = net.take_port_listeners();
+        assert_eq!(taken[0].local_addr().unwrap(), tcp);
+        net.cleanup().await.unwrap();
+    }
+
+    /// A TUN-stack VM torn down and restored in one process hands its TCP listeners and UDP
+    /// sockets to the restore, which uses them instead of binding again: the ports stay
+    /// held in between, and a second bind of a held address would fail.
+    #[tokio::test]
+    async fn the_tun_stack_publishes_on_handed_over_sockets() {
+        let mut first = PastaNetwork::new(
+            "vm-test123".to_string(),
+            "tap-fc".to_string(),
+            vec![
+                PortMapping::parse("127.0.0.1:0:80").unwrap(),
+                PortMapping::parse("127.0.0.1:0:53/udp").unwrap(),
+            ],
         )
         .with_tun_stack();
-        let error = net.setup().await.unwrap_err();
+        first.setup().await.unwrap();
+        let tcp = first.port_listeners[0].local_addr().unwrap();
+        let udp = first.udp_sockets[0].local_addr().unwrap();
+        let mut handed = first.take_port_listeners();
+        first.cleanup().await.unwrap();
         assert!(
-            format!("{error:#}").contains("--publish is not supported with --rootless-stack tun"),
-            "{error:#}"
+            handed.take_udp(udp).is_some(),
+            "the UDP socket was not handed over"
         );
+        let handed = handed.with_udp(vec![std::net::UdpSocket::bind(udp).unwrap()]);
+        let mut restore = PastaNetwork::new(
+            "vm-test123".to_string(),
+            "tap-fc".to_string(),
+            vec![
+                PortMapping::parse(&format!("127.0.0.1:{}:80", tcp.port())).unwrap(),
+                PortMapping::parse(&format!("127.0.0.1:{}:53/udp", udp.port())).unwrap(),
+            ],
+        )
+        .with_tun_stack()
+        .with_port_listeners(handed);
+        restore
+            .setup()
+            .await
+            .expect("setup publishes on the handed-over sockets");
+        assert_eq!(restore.port_listeners[0].local_addr().unwrap(), tcp);
+        assert_eq!(restore.udp_sockets[0].local_addr().unwrap(), udp);
+        restore.cleanup().await.unwrap();
+    }
+
+    /// Under the TUN stack a mapping on `[::]` takes IPv6 clients only, as pasta's does, so
+    /// it and a mapping on an IPv4 address with the same host port bind together, which is
+    /// what `PortMapping::require_bindable` lets through for rootless networking.
+    #[tokio::test]
+    async fn a_tun_stack_ipv6_wildcard_mapping_leaves_the_ipv4_port_free() {
+        let mut wildcard = PastaNetwork::new(
+            "vm-test123".to_string(),
+            "tap-fc".to_string(),
+            vec![
+                PortMapping::parse("[::]:0:80").unwrap(),
+                PortMapping::parse("[::]:0:53/udp").unwrap(),
+            ],
+        )
+        .with_tun_stack();
+        wildcard.setup().await.unwrap();
+        let tcp = wildcard.port_listeners[0].local_addr().unwrap().port();
+        let udp = wildcard.udp_sockets[0].local_addr().unwrap().port();
+        let mappings = vec![
+            PortMapping::parse(&format!("127.0.0.1:{tcp}:81")).unwrap(),
+            PortMapping::parse(&format!("127.0.0.1:{udp}:54/udp")).unwrap(),
+        ];
+        PortMapping::require_bindable(
+            &[wildcard.port_mappings.clone(), mappings.clone()].concat(),
+            crate::firecracker::FcNetworkMode::Rootless,
+        )
+        .expect("rootless networking's check lets the pair through");
+        let mut ipv4 = PastaNetwork::new("vm-test456".to_string(), "tap-fc".to_string(), mappings)
+            .with_tun_stack();
+        ipv4.setup()
+            .await
+            .expect("the IPv4 port is free beside the [::] mapping");
+        ipv4.cleanup().await.unwrap();
+        wildcard.cleanup().await.unwrap();
     }
 
     /// An isolated namespace (a raw VM) has the VM's TAP on the bridge with the pinned MAC

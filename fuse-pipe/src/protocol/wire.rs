@@ -106,8 +106,8 @@ impl WireRequest {
 
     /// Serialize to bytes with length prefix.
     pub fn encode(&self) -> io::Result<Vec<u8>> {
-        let payload =
-            bincode::serialize(self).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let payload = crate::protocol::to_bytes(self)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
         if payload.len() > MAX_MESSAGE_SIZE {
             return Err(io::Error::new(
@@ -124,7 +124,7 @@ impl WireRequest {
 
     /// Deserialize from bytes (without length prefix).
     pub fn decode(data: &[u8]) -> io::Result<Self> {
-        bincode::deserialize(data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        crate::protocol::from_bytes(data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 }
 
@@ -274,8 +274,8 @@ impl WireResponse {
 
     /// Serialize to bytes with length prefix.
     pub fn encode(&self) -> io::Result<Vec<u8>> {
-        let payload =
-            bincode::serialize(self).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let payload = crate::protocol::to_bytes(self)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
         if payload.len() > MAX_MESSAGE_SIZE {
             return Err(io::Error::new(
@@ -292,7 +292,7 @@ impl WireResponse {
 
     /// Deserialize from bytes (without length prefix).
     pub fn decode(data: &[u8]) -> io::Result<Self> {
-        bincode::deserialize(data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        crate::protocol::from_bytes(data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 }
 
@@ -373,6 +373,54 @@ pub async fn write_message_async<W: tokio::io::AsyncWriteExt + Unpin>(
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    fn sample_request() -> WireRequest {
+        WireRequest::with_groups(
+            0x0102_0304_0506_0708,
+            7,
+            VolumeRequest::Lookup {
+                parent: 1,
+                name: b"hello".to_vec(),
+                uid: 1000,
+                gid: 1000,
+                pid: 4242,
+            },
+            vec![27, 1000],
+        )
+    }
+
+    fn sample_response() -> WireResponse {
+        WireResponse::new(
+            0x0102_0304_0506_0708,
+            7,
+            VolumeResponse::Data {
+                data: b"abc".to_vec(),
+            },
+        )
+    }
+
+    /// The frames keep the bytes bincode 1's `serialize` wrote for them, captured from fcvm
+    /// before the move to bincode 2. An encoding with variable-width integers (bincode 2's
+    /// standard configuration) changes them.
+    #[test]
+    fn frames_keep_bincode_1s_encoding() {
+        let request: &[u8] = &[
+            0, 0, 0, 66, 8, 7, 6, 5, 4, 3, 2, 1, 7, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 5,
+            0, 0, 0, 0, 0, 0, 0, 104, 101, 108, 108, 111, 232, 3, 0, 0, 232, 3, 0, 0, 146, 16, 0,
+            0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 27, 0, 0, 0, 232, 3, 0, 0,
+        ];
+        let response: &[u8] = &[
+            0, 0, 0, 28, 8, 7, 6, 5, 4, 3, 2, 1, 7, 0, 0, 0, 3, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0,
+            97, 98, 99, 0,
+        ];
+        assert_eq!(sample_request().encode().unwrap(), request);
+        assert_eq!(sample_response().encode().unwrap(), response);
+        let decoded = WireRequest::decode(&request[4..]).unwrap();
+        assert_eq!(decoded.unique, 0x0102_0304_0506_0708);
+        assert_eq!(decoded.supplementary_groups, vec![27, 1000]);
+        let decoded = WireResponse::decode(&response[4..]).unwrap();
+        assert_eq!(decoded.reader_id, 7);
+    }
 
     #[test]
     fn test_wire_request_encode_decode() {

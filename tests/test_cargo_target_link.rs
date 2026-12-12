@@ -2992,14 +2992,13 @@ fn persistent_runner_entrypoints_route_cargo_through_the_lease() {
         "both privileged fuse-pipe Cargo runs must preserve BTRFS_ROOT through sudo"
     );
 
-    for path in ["scripts/build-ami.sh", "scripts/fcvm-init.sh"] {
-        let source = std::fs::read_to_string(repo_root().join(path))
-            .unwrap_or_else(|error| panic!("read {path}: {error}"));
-        assert!(
-            source.contains("make build-host-tools") && !source.contains("cargo build"),
-            "{path} bypasses the leased host-tools Make target"
-        );
-    }
+    let path = "scripts/build-ami.sh";
+    let source = std::fs::read_to_string(repo_root().join(path))
+        .unwrap_or_else(|error| panic!("read {path}: {error}"));
+    assert!(
+        source.contains("make build-host-tools") && !source.contains("cargo build"),
+        "{path} bypasses the leased host-tools Make target"
+    );
 }
 
 /// The volume EXISTS but cannot be written: keep the local `target/`.

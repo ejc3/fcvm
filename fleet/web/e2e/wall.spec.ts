@@ -2182,9 +2182,46 @@ test("a probe that lands while the renderers are not accepting yet tries again: 
 });
 
 test("the line under the title and the What is this? control", async ({ page }) => {
+  // The Wall moves the line from its header to under the image when `(max-width: 700px)` starts
+  // to match, on the media query's change event, some time after the resize. Here the page sees
+  // the new value only once the landing panel opens or 2 s have passed, so checks that do not wait
+  // for the phone layout open the panel on the header's copy, which the swap then removes with
+  // its panel. In CI the same race read the box of a header copy React had just removed (null).
+  await page.addInitScript(() => {
+    const query = "(max-width: 700px)";
+    const real = window.matchMedia.bind(window);
+    // What the page is told: the query's value as of the last release, so a render that a resize
+    // causes before the change event still sees the old layout.
+    let shown = real(query).matches;
+    const listeners = new Set<(e: MediaQueryListEvent) => void>();
+    const release = () => {
+      if (shown === real(query).matches) return;
+      shown = real(query).matches;
+      for (const fn of listeners) fn({ matches: shown, media: query } as MediaQueryListEvent);
+    };
+    real(query).addEventListener("change", () => setTimeout(release, 2000));
+    new MutationObserver(() => {
+      if (document.querySelector('[data-testid="landing-panel"]')) release();
+    }).observe(document, { childList: true, subtree: true });
+    window.matchMedia = (q: string) => {
+      const m = real(q);
+      if (q !== query) return m;
+      return new Proxy(m, {
+        get(target, key) {
+          if (key === "matches") return shown;
+          if (key === "addEventListener") return (_: string, fn: (e: MediaQueryListEvent) => void) => listeners.add(fn);
+          if (key === "removeEventListener") return (_: string, fn: (e: MediaQueryListEvent) => void) => listeners.delete(fn);
+          const v = Reflect.get(target, key);
+          return typeof v === "function" ? v.bind(target) : v;
+        },
+      });
+    };
+  });
   await openWall(page, 1);
   await expectLanding(page, { phone: false });
   await page.setViewportSize({ width: 360, height: 800 });
+  // The phone layout is in place: the line sits under the image.
+  await expect(page.locator(".phone").getByTestId("landing-line")).toBeVisible();
   await expectLanding(page, { phone: true });
 });
 

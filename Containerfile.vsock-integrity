@@ -13,7 +13,7 @@
 #   2. L1 runs echo server + starts L2
 #   3. L2 runs vsock client, tests data integrity
 
-FROM docker.io/library/rust:1.83-slim AS builder
+FROM docker.io/library/rust:1.100.1-slim-bookworm AS builder
 
 # Install the native musl target for static linking (L2 runs alpine).
 # Derived from the build arch — a hardcoded aarch64 target broke the

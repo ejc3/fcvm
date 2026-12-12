@@ -1148,7 +1148,12 @@ const NO_PORTS: [&str; 2] = ["--publish", "none"];
 
 impl Fixture {
     async fn new(slots: usize) -> Self {
-        let pool = Pool::start(slots).await;
+        Self::new_with(slots, &[]).await
+    }
+
+    /// [`Self::new`] with `pool_env` in the pool's environment.
+    async fn new_with(slots: usize, pool_env: &[(&str, &str)]) -> Self {
+        let pool = Pool::start_with(slots, pool_env).await;
         let env = vec![(
             "FCVM_DATA_DIR".to_string(),
             pool.data_dir.to_string_lossy().into_owned(),
@@ -1247,6 +1252,74 @@ impl Fixture {
         args.extend_from_slice(extra);
         self.run(&args, extra_env).await
     }
+}
+
+/// A pool started with `--rootless-stack tun` (here through FCVM_ROOTLESS_STACK) lends its
+/// namespaces to TUN-stack clones. The pool runs no forwarder and holds no TUN; the clone
+/// runs the forwarder over the namespace's TUN, and its guest reaches a UDP service on the
+/// host's loopback through the gateway with no pasta anywhere. After the first clone stops,
+/// the next gets the same namespace, recycled, and reaches the service too.
+#[tokio::test]
+async fn a_tun_clone_runs_in_a_pooled_tun_namespace() {
+    let fixture = Fixture::new_with(1, &[("FCVM_ROOTLESS_STACK", "tun")]).await;
+    let data_dir = fixture.pool.data_dir.clone();
+    let service = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = service.local_addr().unwrap().port();
+    let echo = tokio::spawn(async move {
+        let mut buffer = [0u8; 256];
+        while let Ok((len, from)) = service.recv_from(&mut buffer).await {
+            let mut reply = b"reply:".to_vec();
+            reply.extend_from_slice(&buffer[..len]);
+            let _ = service.send_to(&reply, from).await;
+        }
+    });
+    let udp = format!(
+        "exec 3<>/dev/udp/10.0.2.2/{port}; printf hello >&3; timeout 5 head -c 11 <&3; echo"
+    );
+    let tun = ["--rootless-stack", "tun", NO_PORTS[0], NO_PORTS[1]];
+    for (name, generation) in [("tun-first", 1), ("tun-second", 2)] {
+        let (mut clone, pid) = fixture.clone(name, &tun, &[]).await;
+        let state = healthy(&data_dir, name, &mut clone).await;
+        assert_eq!(state["netpool"]["generation"], generation, "{state}");
+        let said = fixture.exec(pid, &["/usr/bin/bash", "-c", &udp]).await;
+        assert_eq!(
+            said.as_deref().map(str::trim),
+            Ok("reply:hello"),
+            "UDP from {name} to 10.0.2.2:{port}"
+        );
+        assert!(
+            !fixture.pool.children().iter().any(|child| {
+                std::fs::read_to_string(format!("/proc/{child}/comm"))
+                    .is_ok_and(|comm| comm.trim() == "pasta")
+            }),
+            "a TUN pool ran pasta"
+        );
+        assert!(holds_a_tun(pid), "{name} runs no forwarder over the TUN");
+        assert!(!holds_a_tun(fixture.pool.pid), "the pool holds a TUN");
+        common::kill_process(pid).await;
+        let _ = clone.wait().await;
+        fixture
+            .pool
+            .wait_for("its namespace free again", |s| s.ready == 1)
+            .await;
+    }
+    echo.abort();
+    fixture.pool.stop().await;
+}
+
+/// Whether process `pid` holds a descriptor attached to the namespace's TUN, `tun0`. The
+/// TAP's queue is a descriptor of the same device node, so the device it is attached to
+/// is read from the kernel's `iff:` line for it.
+fn holds_a_tun(pid: u32) -> bool {
+    std::fs::read_dir(format!("/proc/{pid}/fdinfo"))
+        .unwrap_or_else(|error| panic!("reading /proc/{pid}/fdinfo: {error}"))
+        .filter_map(|entry| std::fs::read_to_string(entry.ok()?.path()).ok())
+        .any(|info| {
+            info.lines().any(|line| {
+                line.strip_prefix("iff:")
+                    .is_some_and(|name| name.trim() == "tun0")
+            })
+        })
 }
 
 /// A clone is never worse off because a pool exists. The pool is stopped (SIGSTOP) and does

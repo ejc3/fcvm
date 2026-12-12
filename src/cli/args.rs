@@ -70,10 +70,18 @@ pub enum NetpoolCommands {
 
 #[derive(Args, Debug)]
 pub struct NetpoolServeArgs {
-    /// Namespaces the pool keeps. Each is a holder process, a pasta process and a network
-    /// namespace with a bridge and two TAPs, whether lent or not
+    /// Namespaces the pool keeps. Each is a holder process and a network namespace with a
+    /// bridge and the VMM's TAP, whether lent or not, and its way out: a pasta process and
+    /// its TAP, or with --rootless-stack tun a TUN device, whose forwarder the clone a
+    /// namespace is lent to runs.
     #[arg(long)]
     pub slots: usize,
+
+    /// What carries the pool's namespaces out (`RootlessStack`). A clone takes a pooled
+    /// namespace only when it runs on the same stack: under `fcvm snapshot run
+    /// --rootless-stack tun`, a pool started with tun.
+    #[arg(long, value_enum, default_value_t = RootlessStack::Pasta, env = "FCVM_ROOTLESS_STACK")]
+    pub rootless_stack: RootlessStack,
 }
 
 // ============================================================================
@@ -1445,6 +1453,10 @@ pub struct PrepareArgs {
     pub run: RunArgs,
 }
 
+/// The memory of a `podman run` guest given no `--mem` whose kernel profile names no
+/// `default_mem_mib`, in MiB.
+pub const DEFAULT_MEM_MIB: u32 = 1024;
+
 #[derive(Args, Debug)]
 pub struct RunArgs {
     /// VM name (required)
@@ -1455,9 +1467,10 @@ pub struct RunArgs {
     #[arg(long, default_value = "2", value_parser = parse_cpu)]
     pub cpu: u8,
 
-    /// Memory in MiB, or "unlimited" to use all host memory (default: 1024)
-    #[arg(long, default_value = "1024", value_parser = parse_mem)]
-    pub mem: u32,
+    /// Memory in MiB, or "unlimited" to use all host memory (default: 1024, or the kernel
+    /// profile's `default_mem_mib`: 2048 for `--kernel-profile nested`)
+    #[arg(long, value_parser = parse_mem)]
+    pub mem: Option<u32>,
 
     /// Enable 2MB hugepage-backed VM memory for improved TLB performance.
     /// Requires pre-allocated hugepage pool on the host.
@@ -1586,13 +1599,13 @@ pub struct RunArgs {
     #[arg(long, action = clap::ArgAction::Append, value_delimiter=',')]
     pub publish: Vec<String>,
 
-    /// Routed networking: refuse a client of a published port, by closing it without a byte,
-    /// while its source holds N connections on this VM's published ports. A source is an
-    /// IPv4 address or an IPv6 /64. Loopback, private (10/8, 172.16/12, 192.168/16,
-    /// 100.64/10, fc00::/7) and link-local sources are not counted: they are this host's
-    /// own relays. The guest sees every relayed client come from the relay, so it cannot
-    /// count them itself. Not part of any snapshot key. The other network modes, which do
-    /// not relay published ports through fcvm, ignore it.
+    /// Routed networking and the rootless TUN stack (`--rootless-stack tun`), which relay
+    /// published TCP ports through fcvm: refuse a client of a published port, by closing it
+    /// without a byte, while its source holds N connections on this VM's published ports. A
+    /// source is an IPv4 address or an IPv6 /64. Loopback, private (10/8, 172.16/12,
+    /// 192.168/16, 100.64/10, fc00::/7) and link-local sources are not counted: they are this
+    /// host's own relays. The guest sees every relayed client come from the relay, so it
+    /// cannot count them itself. Not part of any snapshot key. The other modes ignore it.
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     pub publish_limit_per_source: Option<u32>,
 
@@ -1835,6 +1848,14 @@ pub struct RunArgs {
     /// confines every start. Not part of any snapshot key.
     #[arg(long)]
     pub confine: bool,
+}
+
+impl RunArgs {
+    /// The guest's memory in MiB. The podman launch sets `mem` from `--mem` or the kernel
+    /// profile's default before anything reads it (`podman::resolve_mem`).
+    pub fn mem_mib(&self) -> u32 {
+        self.mem.unwrap_or(DEFAULT_MEM_MIB)
+    }
 }
 
 // ============================================================================
@@ -2205,13 +2226,13 @@ pub struct SnapshotRunArgs {
     #[arg(long, action = clap::ArgAction::Append, value_delimiter = ',')]
     pub publish: Vec<String>,
 
-    /// Routed networking: refuse a client of a published port, by closing it without a byte,
-    /// while its source holds N connections on the clone's published ports. A source is an
-    /// IPv4 address or an IPv6 /64. Loopback, private (10/8, 172.16/12, 192.168/16,
-    /// 100.64/10, fc00::/7) and link-local sources are not counted: they are this host's
-    /// own relays. The guest sees every relayed client come from the relay, so it cannot
-    /// count them itself. Not part of any snapshot key. The other network modes, which do
-    /// not relay published ports through fcvm, ignore it.
+    /// Routed networking and the rootless TUN stack (`--rootless-stack tun`), which relay
+    /// published TCP ports through fcvm: refuse a client of a published port, by closing it
+    /// without a byte, while its source holds N connections on the clone's published ports. A
+    /// source is an IPv4 address or an IPv6 /64. Loopback, private (10/8, 172.16/12,
+    /// 192.168/16, 100.64/10, fc00::/7) and link-local sources are not counted: they are this
+    /// host's own relays. The guest sees every relayed client come from the relay, so it
+    /// cannot count them itself. Not part of any snapshot key. The other modes ignore it.
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     pub publish_limit_per_source: Option<u32>,
 

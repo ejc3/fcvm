@@ -1420,9 +1420,19 @@ sudo usermod -aG kvm $USER
 #     to, that is a boundary you are removing for them too. fcvm cannot run
 #     rootless without it, so the answer for a shared host is a separate box,
 #     not a narrower sysctl.
+#
+#     net.ipv4.ping_group_range lets every group open unprivileged ping
+#     sockets (IPv6 included), which the TUN forwarder sends a guest's echo
+#     requests through. The kernel default, "1 0", allows no group: fcvm logs
+#     "this host refuses unprivileged ping sockets" and
+#     test_tun_stack_reaches_host_loopback_through_the_gateway fails with
+#     `ping 10.0.2.2: "PING-FAILED"`. ci.yml sets the same range on every
+#     runner (lines 1028, 1388 and 1659). It is host-wide too: any local user
+#     can then send ICMP echo requests without a raw socket.
 sudo tee /etc/sysctl.d/99-fcvm.conf >/dev/null <<'SYSCTL'
 kernel.unprivileged_userns_clone=1
 kernel.apparmor_restrict_unprivileged_userns=0
+net.ipv4.ping_group_range=0 2147483647
 SYSCTL
 sudo sysctl -p /etc/sysctl.d/99-fcvm.conf
 
@@ -1507,11 +1517,16 @@ git clone https://github.com/ejc3/fuser.git
 #    build to link, into the assets directory; nothing is installed on the host.
 cd ~/src/fcvm && make build && make setup-fcvm
 
-# 8. VM states on tmpfs. Without this step a user's VM states are kept in the data
-#    directory, which works and is slower. Makes /run/fcvm-<uid> and
-#    /etc/tmpfiles.d/fcvm-<uid>.conf, which makes it at every boot (remove that file to
-#    undo). Takes effect for a data directory at its first start after the next boot, or
-#    at once on a box that has started no VM yet.
+# 8. VM states on tmpfs. `make setup-default`, and `make setup-fcvm` through it, ends
+#    with `sudo fcvm setup --runtime-dir`, which makes /run/fcvm-<uid> and
+#    /etc/tmpfiles.d/fcvm-<uid>.conf, the rule that makes it at every boot (remove that
+#    file to undo). Without it a user's VM states are kept in the data directory on the
+#    store, and the first start of each boot logs a WARN saying so. On one
+#    c9gd.metal-48xl boot, two bursts of 2000 File restores at concurrency 512 started at
+#    613 and 609 clones/s with the states on btrfs, against 1005 and 1011 clones/s on
+#    tmpfs; agent-to-healthy p50 was 22.8 and 22.4 ms against 2.6 and 2.4 ms. It takes
+#    effect for a data directory at its first start after the next boot, or at once on a
+#    box that has started no VM yet. Setup run outside make does it with:
 sudo ./target/release/fcvm setup --runtime-dir
 ```
 

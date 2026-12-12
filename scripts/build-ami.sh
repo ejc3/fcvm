@@ -501,16 +501,6 @@ aws ec2 create-tags --resources $INSTANCE_ID --tags "Key=KernelVersion,Value=$BO
 # The boot test runs the same check on the kernel that booted.
 install -m 0755 scripts/check-bridge-teardown-kernel.sh /usr/local/sbin/check-bridge-teardown-kernel.sh
 
-# Firecracker
-FIRECRACKER_VERSION="v1.14.0"
-curl --fail -L -o /tmp/firecracker.tgz \
-  "https://github.com/firecracker-microvm/firecracker/releases/download/${FIRECRACKER_VERSION}/firecracker-${FIRECRACKER_VERSION}-${MACHINE}.tgz"
-tar -xzf /tmp/firecracker.tgz -C /usr/local/bin --strip-components=1 \
-  "release-${FIRECRACKER_VERSION}-${MACHINE}/firecracker-${FIRECRACKER_VERSION}-${MACHINE}" \
-  "release-${FIRECRACKER_VERSION}-${MACHINE}/jailer-${FIRECRACKER_VERSION}-${MACHINE}"
-mv "/usr/local/bin/firecracker-${FIRECRACKER_VERSION}-${MACHINE}" /usr/local/bin/firecracker
-mv "/usr/local/bin/jailer-${FIRECRACKER_VERSION}-${MACHINE}" /usr/local/bin/jailer
-
 # Podman rootless
 echo "ubuntu:100000:65536" >> /etc/subuid
 echo "ubuntu:100000:65536" >> /etc/subgid

@@ -75,9 +75,6 @@ jobs:
       - name: Build passt from source
         working-directory: fcvm
         run: ./scripts/build-passt.sh
-      - name: Install Firecracker
-        working-directory: fcvm
-        run: ./scripts/ci-install-firecracker.sh
       - name: Setup KVM and networking
         run: |
           sudo chmod 666 /dev/kvm

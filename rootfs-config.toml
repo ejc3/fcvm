@@ -44,10 +44,12 @@ allow_seccomp_log = false
 # namespace sent to the guest.
 # It also contains 3f57f0382f6a, the addr_seen fix for issue #661: overheard
 # bridge traffic must not retarget inbound port forwarding away from the guest.
-# fcvm carries six patches on top of it (scripts/passt-*.patch): a fix that
-# keeps flow_log_() from reading the state of a NULL flow, and for the pastas
-# of a namespace pool `--no-neigh-notify` and a four-patch series that gives
-# the control socket a reset request answered with a status.
+# And it contains e055de0, which keeps flow_log_() from reading the state of a
+# NULL flow, so a published UDP port's listening socket cannot crash pasta on a
+# socket error. fcvm carried that fix as a patch until upstream merged it.
+# fcvm carries five patches on top of it (scripts/passt-*.patch), for the
+# pastas of a namespace pool: `--no-neigh-notify`, and a four-patch series
+# that gives the control socket a reset request answered with a status.
 # `fcvm setup` builds pasta into a content-addressed binary. Rootless VMs require
 # that binary while this section is present.
 #
@@ -60,10 +62,10 @@ allow_seccomp_log = false
 # here and in scripts/build-passt.sh, and run it again to upload.
 [pasta]
 repo = "https://passt.top/passt"
-commit = "3fb600a18e75c2635328e5bbd21a1ba95fe770f6"
-archive_sha256 = "17c532f549c56a725ac636c1fb5c6ad8b919eb431721fa595252d1d5b49576d7"
+commit = "f65ebe0cb0ae6f7c1cfa75721b749c4a8368d919"
+archive_sha256 = "31b880a7f1758688b11c7944979a04a6ec509a155ae00bc18db87676cb44adb4"
 archives = [
-    "https://github.com/ejc3/fcvm/releases/download/passt-3fb600a18e75/passt-3fb600a18e75c2635328e5bbd21a1ba95fe770f6-fcvm-c84ebce41194.tar.xz",
+    "https://github.com/ejc3/fcvm/releases/download/passt-f65ebe0cb0ae/passt-f65ebe0cb0ae6f7c1cfa75721b749c4a8368d919-fcvm-27720e36dd54.tar.xz",
 ]
 
 # Pinned libseccomp, linked into every Firecracker that `fcvm setup` builds.
@@ -96,7 +98,7 @@ archives = [
 # Default Firecracker binary, for every kernel profile that does not set its
 # own firecracker_repo.
 # Built from the fork's patch chain on upstream Firecracker's main branch
-# (2a8d0138c, 2026-11-25, 1.19.0-dev). The branch is named for its upstream base
+# (9b58cc993, 2026-12-10, 1.19.0-dev). The branch is named for its upstream base
 # and only grows; a later base gets a new branch. What the chain adds to upstream:
 # - vsock: 16384 connections and a 2048-entry kill queue, for the egress proxy;
 # - the UffdMinor memory backend: clones map one sealed file of the snapshot's
@@ -164,13 +166,13 @@ archives = [
 #   entry (#2132) unless it carries the patch that keeps it (kernel/README.md):
 #   every x86_64 kernel below that builds KVM does, the host kernel and the guest
 #   kernels that run KVM themselves, and no distribution kernel does. The gpu
-#   and phone profiles pin the same fix on their own branches, and
+#   and phone profiles build this chain with their own commits on top, and
 #   every_x86_64_firecracker_pin_kicks_runnable_vcpus_on_restore fails when one
 #   of these pins moves to a commit that is not listed as carrying it.
 # - on x86_64 a snapshot holds each vCPU's nested virtualization state
 #   (KVM_GET_NESTED_STATE). Without it a restored guest that runs KVM itself
 #   comes back outside VMX operation and its own VMs never start (#664). Only
-#   the nested profile's guests use it;
+#   the nested and phone profiles' guests use it;
 # - on arm64 the VMM owns the VM's counter offset: the guest's counter starts at
 #   zero at boot, goes on at a snapshot load from where it stopped when its
 #   source was paused, however long the save took and however long the VM stays
@@ -190,7 +192,7 @@ archives = [
 # `--version` names what fcvm reads before it uses a field or flag:
 # +fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.block-queues.
 # Snapshots: upstream's format is 13.0.0, and the chain ends every state file
-# with a mark of its own layout (4 at this commit), checked before anything is
+# with a mark of its own layout (5 at this commit), checked before anything is
 # decoded. A file
 # without the mark, which is every file an earlier build wrote (formats 10, 12
 # and the nested builds' 13), and a file of another layout are refused with
@@ -198,8 +200,9 @@ archives = [
 # (SnapshotMetadata::firecracker_bin) while that file exists. A snapshot whose
 # binary is gone, or that records none, is loaded with this build, is refused,
 # and the error says to re-create it or pass --firecracker-bin. An earlier
-# build refuses a file of this one: its decode fails ("bitcode error" from the
-# v1.17.0-based builds, default and nested).
+# build refuses a file of this one: the chain on 2a8d0138c (layout 4) by its
+# mark, and the v1.17.0-based builds, default and nested, when the decode fails
+# ("bitcode error").
 # `fcvm setup` builds this automatically; `find_firecracker()` uses it.
 # `commit` is required. Setup keeps a binary already built for it without
 # contacting the remote. Otherwise it fetches the commit by its hash, which
@@ -216,7 +219,7 @@ commit = "a44ebfbeb12b7624f4d8f1b307051db83913b8a7"
 
 # Cloud Hypervisor backend (#632), optional VMM selected via --hypervisor cloud-hypervisor.
 # Built on demand with `fcvm setup --cloud-hypervisor`. This is upstream's main branch at
-# `commit` (v55.0 plus 728 commits), with no patch of fcvm's own: the restore options fcvm
+# `commit` (v55.0 plus 750 commits), with no patch of fcvm's own: the restore options fcvm
 # passes are upstream's (memory_restore_mode=copyonwrite since v54.0, and
 # clock_restore_mode=preserve, which is on main and in no release yet).
 # `commit` is required. The binary's name is a hash of the repo, the commit, the
@@ -225,7 +228,7 @@ commit = "a44ebfbeb12b7624f4d8f1b307051db83913b8a7"
 # it, so moving this pin means every Cloud Hypervisor snapshot is created again.
 [cloud_hypervisor]
 repo = "cloud-hypervisor/cloud-hypervisor"
-commit = "8cd99e14abb99f6cacf46fd53c9f1393bdac443d"
+commit = "a42bc5231d447ac3c2dd852e0218b2850bc6e95c"
 
 # Published builds of the pinned VMMs above (src/setup/vmm_artifacts.rs). vmm.yml builds each
 # Firecracker pin of a published kernel profile and the Cloud Hypervisor pin from source, per
@@ -536,15 +539,26 @@ build_inputs = [
 kernel_config = "kernel/gpu.conf"
 patches_dir = "kernel/patches-gpu-7.3"
 base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecracker/03b096f3bde2c7f4a54bbdcc0ccdb9c6b2986781/resources/guest_configs/microvm-kernel-ci-aarch64-6.1.config"
-# Device passthrough (PUT /device-passthrough and LoadSnapshot
-# device_passthrough) on the PCI transport. A detach keeps the VFIO device open,
-# so guest memory stays mapped for DMA until the device is attached again: on a
-# g5g.metal (SMMUv3 without range invalidation) unmapping it took 9.8 s of a
-# 6 GiB guest's detach (DESIGN.md "arm64: g5g.metal", #1317). amd64 stays on the
-# previous commit until the change is measured on a g4dn.metal.
+# The [firecracker] chain with four commits of the gpu and phone profiles on top, one
+# branch for both architectures:
+# - LoadSnapshot takes device_passthrough and attaches each device to the paused VM's
+#   primary PCI bus before any vCPU runs, so a snapshot taken without the GPU restores
+#   with it;
+# - in a VM without PCIe root ports (fcvm configures none), PUT /device-passthrough/{id}
+#   after boot attaches to the primary bus and DELETE detaches at once, the guest having
+#   removed the device itself. A detach keeps the VFIO device open, so guest memory stays
+#   mapped for DMA until the device is attached again: on a g5g.metal (SMMUv3 without range
+#   invalidation) unmapping it took 9.8 s of a 6 GiB guest's detach (DESIGN.md "arm64:
+#   g5g.metal", #1317). Upstream's own runtime attach needs a free root port;
+# - guest memory is faulted in (MADV_POPULATE_WRITE, on up to 8 threads) before the DMA
+#   map pins it, so an attach to a VM restored over UFFD waits for the handler instead of
+#   failing with EFAULT;
+# - the Prefilled memory backend: the load maps a file that already holds guest memory
+#   (prefilled hugepages, crate::storage::hugepage_spares) MAP_SHARED.
+# The rest of VFIO passthrough is upstream's own on this base.
 firecracker_repo = "ejc3/firecracker"
-firecracker_branch = "agent/vfio-keep-dma-on-detach-gic-clear-restore"
-firecracker_commit = "dcc039b57484f3d80ff980e61654b6f856db54e5"
+firecracker_branch = "fcvm/gpu-phone-9b58cc99"
+firecracker_commit = "1e71936faf981e61f78c0718ff7565143475b775"
 firecracker_args = "--enable-pci"
 # On the PCI transport the guest's virtio-net NIC is a PCI device, which udev renames
 # to enp0s<slot>; fc-agent and fcvm configure "eth0" (IPv6, routes, the snapshot gate),
@@ -590,11 +604,10 @@ build_inputs = [
 kernel_config = "kernel/gpu-x86.conf"
 patches_dir = "kernel/patches-gpu-7.3"
 base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecracker/03b096f3bde2c7f4a54bbdcc0ccdb9c6b2986781/resources/guest_configs/microvm-kernel-ci-x86_64-6.1.config"
-# The fork's VFIO branch (agent/vfio-uffd-populate) plus the paravirtual kick a snapshot
-# load gives every runnable vCPU (#2131, see [firecracker]).
+# The gpu.arm64 build (see there).
 firecracker_repo = "ejc3/firecracker"
-firecracker_branch = "agent/vfio-pv-kick-restore"
-firecracker_commit = "525f7f5543efd2bb25cc61f430f025af61da0a4d"
+firecracker_branch = "fcvm/gpu-phone-9b58cc99"
+firecracker_commit = "1e71936faf981e61f78c0718ff7565143475b775"
 firecracker_args = "--enable-pci"
 # On the PCI transport the guest's virtio-net NIC is a PCI device, which udev renames
 # to enp0s<slot>; fc-agent and fcvm configure "eth0" (IPv6, routes, the snapshot gate),
@@ -641,12 +654,12 @@ kernel_config = "kernel/phone-x86.conf"
 # completion (kernel/README.md, #2132).
 patches_dir = "kernel/patches-phone-7.3"
 base_config_url = "https://raw.githubusercontent.com/firecracker-microvm/firecracker/03b096f3bde2c7f4a54bbdcc0ccdb9c6b2986781/resources/guest_configs/microvm-kernel-ci-x86_64-6.1.config"
-# The fork's VFIO branch with the nested state in snapshots (ejc3/firecracker#23) and the
-# Prefilled memory backend (ejc3/firecracker#24) merged, plus the paravirtual kick a
-# snapshot load gives every runnable vCPU (#2131, see [firecracker]).
+# The gpu.arm64 build (see there). Its base, the [firecracker] chain, saves the guest's
+# nested virtualization state in a snapshot and gives every runnable vCPU a paravirtual kick
+# at a snapshot load (#2131).
 firecracker_repo = "ejc3/firecracker"
-firecracker_branch = "agent/vfio-pv-kick-restore"
-firecracker_commit = "525f7f5543efd2bb25cc61f430f025af61da0a4d"
+firecracker_branch = "fcvm/gpu-phone-9b58cc99"
+firecracker_commit = "1e71936faf981e61f78c0718ff7565143475b775"
 firecracker_args = "--enable-pci"
 boot_args = "net.ifnames=0"
 
@@ -666,10 +679,14 @@ cuda_checkpoint_sha256 = "707fa7f54136824d6c1d6dd724b9b1717610f831033c00d06da474
 description = "Nested virtualization support for running VMs inside VMs"
 # The guest runs KVM itself: its snapshots restore only under the host kernel that took them.
 guest_kvm = true
+# Memory of a guest of this profile started with no --mem: an inner VM of the default 1024
+# MiB plus what this guest runs itself. An inner VM's memory is anonymous memory here, and
+# one of 1024 MiB in a guest of 1024 MiB was OOM-killed once it used most of it (#2490).
+default_mem_mib = 2048
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
-kernel_sha = "1ed1be523a6e"
-kernel_artifact_sha256 = "9a36db30ba5d1d4f7680daa52a45b34a7990572b84d64e1503aff7e2fccecc22"
+kernel_sha = "a003cee66031"
+kernel_artifact_sha256 = "1ac8d14956bcd4c350bd6d2fac7ff95b1167e5fa60007a8936b210ac8aa503b0"
 
 # Build configuration - these files determine when kernel needs rebuilding
 # SHA is computed from contents of all files matching these patterns
@@ -734,6 +751,10 @@ build_inputs = [
 description = "Nested virtualization support for running VMs inside VMs (x86_64)"
 # The guest runs KVM itself: its snapshots restore only under the host kernel that took them.
 guest_kvm = true
+# Memory of a guest of this profile started with no --mem: an inner VM of the default 1024
+# MiB plus what this guest runs itself. An inner VM's memory is anonymous memory here, and
+# one of 1024 MiB in a guest of 1024 MiB was OOM-killed once it used most of it (#2490).
+default_mem_mib = 2048
 kernel_version = "7.3.8"
 kernel_repo = "ejc3/fcvm"
 kernel_sha = "5ae34522f29a"

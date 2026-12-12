@@ -337,7 +337,7 @@ async fn request_reader<H: FilesystemHandler + 'static>(
         total_bytes_read += len as u64;
 
         // Deserialize
-        let wire_req: WireRequest = match bincode::deserialize(&req_buf) {
+        let wire_req: WireRequest = match crate::protocol::from_bytes(&req_buf) {
             Ok(r) => r,
             Err(e) => {
                 // Log detailed diagnostics for stream corruption debugging
@@ -499,7 +499,7 @@ async fn response_writer(
             None => WireResponse::new(unique, reader_id, response),
         };
 
-        let resp_buf = match bincode::serialize(&wire_resp) {
+        let resp_buf = match crate::protocol::to_bytes(&wire_resp) {
             Ok(b) => b,
             Err(e) => {
                 error!(target: "fuse-pipe::server", unique, "response serialization failed: {}", e);
@@ -642,7 +642,7 @@ mod tests {
 
         let reader_task = tokio::spawn(request_reader(read_half, handler, tx));
 
-        // 16-byte invalid bincode payload.
+        // 16-byte payload that does not decode as a WireRequest.
         let bad_payload = [0xffu8; 16];
         let bad_len = (bad_payload.len() as u32).to_be_bytes();
         client.write_all(&bad_len).await.unwrap();

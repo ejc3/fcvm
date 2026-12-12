@@ -228,11 +228,22 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "bincode"
-version = "1.3.3"
+version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1f45e9417d87227c7a56d22e471c6206462cba514c7590c09aff4cf6d1ddcad"
+checksum = "36eaf5d7b090263e8150820482d5d93cd964a81e4019913c972f4edcc6edb740"
 dependencies = [
+ "bincode_derive",
  "serde",
+ "unty",
+]
+
+[[package]]
+name = "bincode_derive"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf95709a440f45e986983918d0e8a1f30a9b1df04918fc828670606804ac3c09"
+dependencies = [
+ "virtue",
 ]
 
 [[package]]
@@ -940,8 +951,8 @@ dependencies = [
 
 [[package]]
 name = "fuse-backend-core"
-version = "0.14.0"
-source = "git+https://github.com/ejc3/fuse-backend-rs.git?rev=13b29bfedee8bc1b58a8be67a593ead3dd73eb3f#13b29bfedee8bc1b58a8be67a593ead3dd73eb3f"
+version = "0.14.0-fcvm.2"
+source = "git+https://github.com/ejc3/fuse-backend-rs.git?rev=1ce91b2f3f9318a616530362a0b8e5b60c8df0cc#1ce91b2f3f9318a616530362a0b8e5b60c8df0cc"
 dependencies = [
  "bitflags 2.13.2",
  "libc",
@@ -951,8 +962,8 @@ dependencies = [
 
 [[package]]
 name = "fuse-backend-fusedev"
-version = "0.14.0"
-source = "git+https://github.com/ejc3/fuse-backend-rs.git?rev=13b29bfedee8bc1b58a8be67a593ead3dd73eb3f#13b29bfedee8bc1b58a8be67a593ead3dd73eb3f"
+version = "0.14.0-fcvm.2"
+source = "git+https://github.com/ejc3/fuse-backend-rs.git?rev=1ce91b2f3f9318a616530362a0b8e5b60c8df0cc#1ce91b2f3f9318a616530362a0b8e5b60c8df0cc"
 dependencies = [
  "fuse-backend-core",
  "libc",
@@ -965,8 +976,8 @@ dependencies = [
 
 [[package]]
 name = "fuse-backend-overlayfs"
-version = "0.14.0"
-source = "git+https://github.com/ejc3/fuse-backend-rs.git?rev=13b29bfedee8bc1b58a8be67a593ead3dd73eb3f#13b29bfedee8bc1b58a8be67a593ead3dd73eb3f"
+version = "0.14.0-fcvm.2"
+source = "git+https://github.com/ejc3/fuse-backend-rs.git?rev=1ce91b2f3f9318a616530362a0b8e5b60c8df0cc#1ce91b2f3f9318a616530362a0b8e5b60c8df0cc"
 dependencies = [
  "fuse-backend-core",
  "libc",
@@ -977,8 +988,8 @@ dependencies = [
 
 [[package]]
 name = "fuse-backend-passthrough"
-version = "0.14.0"
-source = "git+https://github.com/ejc3/fuse-backend-rs.git?rev=13b29bfedee8bc1b58a8be67a593ead3dd73eb3f#13b29bfedee8bc1b58a8be67a593ead3dd73eb3f"
+version = "0.14.0-fcvm.2"
+source = "git+https://github.com/ejc3/fuse-backend-rs.git?rev=1ce91b2f3f9318a616530362a0b8e5b60c8df0cc#1ce91b2f3f9318a616530362a0b8e5b60c8df0cc"
 dependencies = [
  "bitflags 1.3.2",
  "caps",
@@ -991,8 +1002,8 @@ dependencies = [
 
 [[package]]
 name = "fuse-backend-rs"
-version = "0.14.0"
-source = "git+https://github.com/ejc3/fuse-backend-rs.git?rev=13b29bfedee8bc1b58a8be67a593ead3dd73eb3f#13b29bfedee8bc1b58a8be67a593ead3dd73eb3f"
+version = "0.14.0-fcvm.2"
+source = "git+https://github.com/ejc3/fuse-backend-rs.git?rev=1ce91b2f3f9318a616530362a0b8e5b60c8df0cc#1ce91b2f3f9318a616530362a0b8e5b60c8df0cc"
 dependencies = [
  "fuse-backend-core",
  "fuse-backend-fusedev",
@@ -1003,8 +1014,8 @@ dependencies = [
 
 [[package]]
 name = "fuse-backend-vfs"
-version = "0.14.0"
-source = "git+https://github.com/ejc3/fuse-backend-rs.git?rev=13b29bfedee8bc1b58a8be67a593ead3dd73eb3f#13b29bfedee8bc1b58a8be67a593ead3dd73eb3f"
+version = "0.14.0-fcvm.2"
+source = "git+https://github.com/ejc3/fuse-backend-rs.git?rev=1ce91b2f3f9318a616530362a0b8e5b60c8df0cc#1ce91b2f3f9318a616530362a0b8e5b60c8df0cc"
 dependencies = [
  "arc-swap",
  "fuse-backend-core",
@@ -1038,8 +1049,8 @@ dependencies = [
 
 [[package]]
 name = "fuser"
-version = "0.19.0"
-source = "git+https://github.com/ejc3/fuser.git?rev=154a9739f3dfaafcaa3d346b3a1b72505a71097a#154a9739f3dfaafcaa3d346b3a1b72505a71097a"
+version = "0.19.0-fcvm.2"
+source = "git+https://github.com/ejc3/fuser.git?rev=ebc69e04729d818484e737ed286227782c0de857#ebc69e04729d818484e737ed286227782c0de857"
 dependencies = [
  "bitflags 2.13.2",
  "libc",
@@ -3238,6 +3249,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
+name = "unty"
+version = "0.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6d49784317cd0d1ee7ec5c716dd598ec5b4483ea832a2dced265471cc0f690ae"
+
+[[package]]
 name = "url"
 version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3318,6 +3335,12 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "virtue"
+version = "0.0.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "051eb1abcf10076295e815102942cc58f9d5e3b4560e46e53c21e8ff6f3af7b1"
 
 [[package]]
 name = "vm-memory"

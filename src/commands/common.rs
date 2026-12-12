@@ -1760,7 +1760,9 @@ pub fn require_confined_filter(
 /// 1. `RuntimeConfig.firecracker_bin` (from --firecracker-bin, the binary a snapshot
 ///    recorded, or the kernel profile / [firecracker] config)
 /// 2. `FCVM_FIRECRACKER_BIN` env var
-/// 3. PATH lookup (system firecracker)
+///
+/// With neither, it fails: PATH is never searched, because a system-wide
+/// Firecracker is not one of fcvm's builds.
 pub fn find_firecracker(config: &RuntimeConfig) -> Result<std::path::PathBuf> {
     find_firecracker_with_version(config).map(|(firecracker_bin, _)| firecracker_bin)
 }
@@ -1781,7 +1783,7 @@ pub(crate) fn find_firecracker_with_version(
         }
         p
     } else {
-        which::which("firecracker").context("firecracker not found in PATH")?
+        anyhow::bail!("no Firecracker is configured: rootfs-config.toml has no [firecracker] section and no kernel profile names a firecracker_repo; add one, or set FCVM_FIRECRACKER_BIN")
     };
 
     // Check version. Cached per binary identity (path + mtime + size): this runs
@@ -1819,7 +1821,7 @@ pub(crate) fn find_firecracker_with_version(
     Ok((firecracker_bin, version))
 }
 
-/// What `<cloud-hypervisor> --version` prints, trimmed (`cloud-hypervisor v55.0-728-g8cd99e14abb9`).
+/// What `<cloud-hypervisor> --version` prints, trimmed (`cloud-hypervisor v55.0-750-ga42bc5231d44`).
 /// Cached per binary identity, and only when the probe succeeds, so a binary that cannot
 /// run here keeps failing.
 pub(crate) fn cloud_hypervisor_version(bin: &std::path::Path) -> Option<String> {
@@ -6860,11 +6862,16 @@ fn thaw_guest_filesystems_command_in(
 /// `sh -c script` that a restarted fc-agent leaves running when the agent that ran it died
 /// (`exec_proto::outlives_its_agent`): a freeze or thaw of the guest's filesystems, whose
 /// lock and cancel mark order it against the other, and which must not be ended halfway.
+///
+/// The script ignores SIGPIPE. Its stdout and stderr are pipes the agent reads, and they
+/// close with an agent that dies: a write to one then fails with EPIPE where SIGPIPE would
+/// have ended the script, as it did a thaw that reported a failure on stderr before its
+/// unfreezes.
 fn outliving_script(script: String) -> Vec<String> {
     vec![
         "sh".to_string(),
         "-c".to_string(),
-        format!("{}{script}", exec_proto::OUTLIVES_ITS_AGENT),
+        format!("{}trap '' PIPE; {script}", exec_proto::OUTLIVES_ITS_AGENT),
     ]
 }
 
@@ -13120,6 +13127,54 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         );
         guest.run(&command).wait().unwrap();
         assert_eq!(guest.frozen(), Vec::<String>::new());
+    }
+
+    /// A thaw whose agent died, and with it the reader of its stderr, still unfreezes after
+    /// it reports a failure there (#2305): the report fails with EPIPE instead of SIGPIPE
+    /// ending the script before its unfreezes.
+    /// RED WITHOUT `trap '' PIPE`: the shell dies of SIGPIPE on its `echo ... >&2` and
+    /// `frozen._` stays.
+    #[test]
+    fn a_thaw_whose_stderr_reader_is_gone_still_unfreezes() {
+        use std::os::fd::FromRawFd;
+        let guest = FakeFreezeGuest::new();
+        std::fs::write(guest.dir.path().join("frozen._"), "").unwrap();
+        let mut ends = [0; 2];
+        // SAFETY: a pipe into an array of two descriptors.
+        assert_eq!(
+            unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) },
+            0
+        );
+        // SAFETY: both descriptors were just made and are owned here.
+        let (read, write) = unsafe {
+            (
+                std::os::fd::OwnedFd::from_raw_fd(ends[0]),
+                std::os::fd::OwnedFd::from_raw_fd(ends[1]),
+            )
+        };
+        drop(read);
+        // The mark cannot be written, so the thaw reports it on stderr.
+        let command = thaw_guest_filesystems_command_in(
+            "/proc/no-such-dir/fcvm",
+            Some("t"),
+            GUEST_FREEZE_LOCK_WAIT_SECS,
+        );
+        let status = guest
+            .command(&command)
+            .stderr(std::process::Stdio::from(write))
+            .status()
+            .unwrap();
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            None,
+            "the thaw was ended by a signal: {status}"
+        );
+        assert_eq!(
+            guest.frozen(),
+            Vec::<String>::new(),
+            "log: {:?}",
+            guest.log()
+        );
     }
 
     /// A thaw that cannot write its mark says so in its exit status, and a freeze of the
