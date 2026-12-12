@@ -7484,7 +7484,9 @@ mod tests {
     /// Only the File backend carries a write set: its sidecar is named in the branch that
     /// chooses the File backend, after the implicit UFFD server that hugepage and NV2
     /// snapshots restore through (direct_restore_memory, pinned by the tests of that
-    /// function), and the restore passes it to Firecracker in the File arm alone.
+    /// function), and the restore passes it to Firecracker in the File arm alone. The one
+    /// other lookup is `snapshot create`'s probe, in the implicit server's branch, which
+    /// takes the recording's claim and gives Firecracker no set.
     #[test]
     fn only_a_file_backend_restore_takes_the_write_set() {
         let source = include_str!("snapshot.rs");
@@ -7503,7 +7505,20 @@ mod tests {
             implicit < named && named < file,
             "the write set is taken outside the File branch"
         );
-        assert_eq!(inner.matches("write_set_for_restore(").count(), 1);
+        assert_eq!(inner.matches("write_set_for_restore(").count(), 2);
+        let probe = inner
+            .find("write_set_claim = write_set_for_restore(")
+            .expect("the probe's claim");
+        let gate = inner
+            .find("let probe = reason == ImplicitUffdReason::WriteSetProbe;")
+            .expect("the probe's gate");
+        let server = inner
+            .find(".context(\"creating implicit UFFD server\")")
+            .expect("the implicit server");
+        assert!(
+            gate < probe && probe < server && server < named,
+            "the probe's write-set claim is outside the implicit server's branch"
+        );
         let common = include_str!("common.rs");
         assert_eq!(common.matches("write_set_path: write_set.map(").count(), 1);
         let file_arm = common
