@@ -1,0 +1,98 @@
+#!/bin/bash
+# Build the guest's container runtime inside $BUILDER_IMAGE (ubuntu:noble). Run by
+# scripts/container-runtime-build.sh, which mounts this directory read-only at /in and an
+# empty directory at /out, and packs /out/root afterwards.
+#
+# /out/root gets:
+#   usr/bin/podman, usr/bin/crun, usr/bin/conmon
+#   usr/libexec/podman/netavark          (podman 6 looks for it on every start)
+#   etc/containers/policy.json           (`podman load` refuses to run without one)
+#   usr/share/fcvm-container-runtime/needed-packages   the noble packages whose shared
+#       libraries the binaries load, one per line, for the rootfs to install
+set -euxo pipefail
+. /in/pins.env
+arch=$(uname -m)
+case "$arch" in
+    x86_64) goarch=amd64 ;;
+    aarch64) goarch=arm64 ;;
+    *) echo "no Go pin for $arch" >&2; exit 2 ;;
+esac
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -q
+apt-get install -y -q --no-install-recommends \
+    build-essential ca-certificates curl git pkg-config xz-utils \
+    autoconf automake libtool python3 \
+    libseccomp-dev libcap-dev libsystemd-dev libyajl-dev libglib2.0-dev \
+    libgpgme-dev libassuan-dev libbtrfs-dev libsqlite3-dev libapparmor-dev libsubid-dev \
+    protobuf-compiler
+
+work=/tmp/build
+mkdir -p "$work"
+go_sha_var="GO_SHA256_$goarch"
+curl -fsSL --retry 5 -o "$work/go.tgz" "https://go.dev/dl/go${GO_VERSION}.linux-${goarch}.tar.gz"
+echo "${!go_sha_var}  $work/go.tgz" | sha256sum -c -
+tar -C /usr/local -xzf "$work/go.tgz"
+rust_sha_var="RUST_SHA256_$arch"
+curl -fsSL --retry 5 -o "$work/rust.tar.xz" \
+    "https://static.rust-lang.org/dist/rust-${RUST_VERSION}-${arch}-unknown-linux-gnu.tar.xz"
+echo "${!rust_sha_var}  $work/rust.tar.xz" | sha256sum -c -
+mkdir "$work/rust"
+tar -C "$work/rust" -xJf "$work/rust.tar.xz" --strip-components=1
+"$work/rust/install.sh" --prefix=/usr/local --components="rustc,cargo,rust-std-${arch}-unknown-linux-gnu"
+export PATH=/usr/local/go/bin:/usr/local/bin:$PATH GOTOOLCHAIN=local GOFLAGS=-trimpath
+
+# fetch <repo> <commit> <dir>: exactly <commit>, with its submodules.
+fetch() {
+    git init -q "$3"
+    git -C "$3" fetch -q --depth 1 "$1" "$2"
+    git -C "$3" checkout -q FETCH_HEAD
+    git -C "$3" submodule update -q --init --recursive --depth 1
+    [ "$(git -C "$3" rev-parse HEAD)" = "$2" ]
+}
+fetch "$PODMAN_REPO" "$PODMAN_COMMIT" "$work/podman"
+fetch "$CRUN_REPO" "$CRUN_COMMIT" "$work/crun"
+fetch "$CONMON_REPO" "$CONMON_COMMIT" "$work/conmon"
+fetch "$NETAVARK_REPO" "$NETAVARK_COMMIT" "$work/netavark"
+
+root=/out/root
+install -d "$root/usr/bin" "$root/usr/libexec/podman" "$root/etc/containers" \
+    "$root/usr/share/fcvm-container-runtime"
+
+# Each build dates itself from its commit, not from the clock.
+epoch() { git -C "$1" log -1 --format=%ct; }
+
+( cd "$work/podman"
+  SOURCE_DATE_EPOCH=$(epoch .) make bin/podman
+  install -m 0755 bin/podman "$root/usr/bin/podman" )
+
+( cd "$work/crun"
+  export SOURCE_DATE_EPOCH=$(epoch .)
+  ./autogen.sh
+  ./configure --prefix=/usr
+  make -j"$(nproc)" crun
+  install -m 0755 crun "$root/usr/bin/crun" )
+
+( cd "$work/conmon"
+  patch -p1 --fuzz=0 --no-backup-if-mismatch < /in/conmon-exec-console-race.patch
+  SOURCE_DATE_EPOCH=$(epoch .) make bin/conmon
+  install -m 0755 bin/conmon "$root/usr/bin/conmon" )
+
+( cd "$work/netavark"
+  export SOURCE_DATE_EPOCH=$(epoch .)
+  cargo build --release --locked --bin netavark
+  install -m 0755 target/release/netavark "$root/usr/libexec/podman/netavark" )
+
+install -m 0644 /in/policy.json "$root/etc/containers/policy.json"
+
+# The packages that own every shared library the binaries load.
+for bin in "$root/usr/bin/"* "$root/usr/libexec/podman/"*; do
+    ldd "$bin" | awk '/=> \// {print $3}'
+done | sort -u | while read -r lib; do
+    dpkg -S "$(readlink -f "$lib")" 2>/dev/null || dpkg -S "$lib"
+done | cut -d: -f1 | sort -u > "$root/usr/share/fcvm-container-runtime/needed-packages"
+cat "$root/usr/share/fcvm-container-runtime/needed-packages"
+"$root/usr/bin/podman" --version
+"$root/usr/bin/crun" --version
+"$root/usr/bin/conmon" --version
+"$root/usr/libexec/podman/netavark" --version

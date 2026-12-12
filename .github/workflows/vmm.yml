@@ -11,10 +11,17 @@ name: VMM builds
 # The builds run on GitHub-hosted runners: they need no KVM, and the job that holds
 # `contents: write` then never shares an instance with a pull request's jobs (#2223).
 # Rebuilding an existing release's asset is refused unless the bytes are the same.
+#
+# The host legs also build the guest's container runtime (podman, crun, conmon and netavark,
+# scripts/container-runtime-build.sh), published and recorded the same way. A pull request that
+# changes its inputs runs the builds without publishing, so both architectures are built before
+# the change lands.
 on:
   push:
     branches: [main]
-    paths: [rootfs-config.toml]
+    paths: [rootfs-config.toml, scripts/container-runtime/**, scripts/container-runtime-build.sh]
+  pull_request:
+    paths: [scripts/container-runtime/**, scripts/container-runtime-build.sh, scripts/vmm-build.sh, .github/workflows/vmm.yml]
   workflow_dispatch:
 
 permissions: {}

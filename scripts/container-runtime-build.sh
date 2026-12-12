@@ -1,0 +1,40 @@
+#!/bin/bash
+# Build the guest's container runtime (podman, crun, conmon and netavark from upstream, see
+# scripts/container-runtime/pins.env) for this machine's architecture, and pack it.
+#
+#   scripts/container-runtime-build.sh --name   prints the archive's name and exits
+#   scripts/container-runtime-build.sh OUT_DIR  builds OUT_DIR/<name> and prints "<name> <sha256>"
+#
+# The name is container-runtime-<key>-<arch>.tar.xz, where <key> is the first 12 hex digits
+# of the SHA-256 over every file in scripts/container-runtime/ (its name, a NUL, its bytes,
+# a NUL, in name order). Those files are the whole build's input: the source and toolchain
+# pins, the builder image, the conmon patch and the build steps. The build runs in the pinned
+# ubuntu:noble image under $CONTAINER_ENGINE (default podman); it needs network, no KVM.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+in=scripts/container-runtime
+
+key=$(cd "$in" && LC_ALL=C ls | while read -r f; do printf '%s\0' "$f"; cat "$f"; printf '\0'; done |
+    sha256sum | cut -c1-12)
+name="container-runtime-${key}-$(uname -m).tar.xz"
+if [ "${1:-}" = --name ]; then
+    echo "$name"
+    exit 0
+fi
+out=${1:?usage: $0 --name | OUT_DIR}
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+
+. "$in/pins.env"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/out"
+"${CONTAINER_ENGINE:-podman}" run --rm --network=host \
+    -v "$PWD/$in:/in:ro" -v "$work/out:/out" \
+    "$BUILDER_IMAGE" /in/build-in-container.sh
+
+# Names sorted, one time, owner and mode bits for every member: the bytes depend only on the
+# tree (and the tar and xz versions), as scripts/publish-passt-archive.sh packs passt.
+LC_ALL=C tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+    --mode=u+rwX,go=rX --format=gnu -C "$work/out/root" -cf - . | xz -T1 -6 -c > "$out/$name"
+echo "$name $(sha256sum "$out/$name" | cut -d' ' -f1)"
