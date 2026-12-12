@@ -1091,16 +1091,8 @@ fn spawn_refill(refill: &PrefillRefill) {
 
 /// How long `snapshot create`'s write-set probe may run: a hang guard, not a budget. The
 /// probe publishes its write set [`crate::storage::write_set::RECORD_AFTER`] after its output
-/// connects and stops itself [`PROBE_HOLD`] after it is healthy.
+/// connects and stops itself once that is done and it is healthy.
 const WRITE_SET_PROBE_GUARD: Duration = Duration::from_secs(300);
-
-/// How long `snapshot create`'s probe stays up once healthy, so its server records the pages a
-/// clone touches in its first seconds of service as the snapshot's working set. Measured at
-/// 2000 clones of a 256 MiB nginx guest, 512 at once (c9gd.metal-48xl): replaying a set
-/// recorded with this hold cost 0.165 and 0.160 CPU-s a start and 155 and 97 demand faults a
-/// clone, against 0.194 and 0.195 CPU-s and 1,800 and 2,015 faults for a set recorded up to
-/// healthy, and 0.167 and 0.153 CPU-s for the union over a whole burst.
-const PROBE_HOLD: Duration = Duration::from_secs(5);
 
 /// Whether `snapshot create` records the new snapshot's write set with a probe before it
 /// returns: only for a Firecracker memory image that got no set from its parent. Never for a
@@ -1109,8 +1101,8 @@ const PROBE_HOLD: Duration = Duration::from_secs(5);
 /// snapshots), a GPU-warm snapshot, or a create whose GPU recovery failed.
 /// A snapshot whose parent had a set inherits it instead ([`give_parent_write_set`]), at no
 /// cost to the create. The podman snapshot cache's creates (`commands::podman::snapshot`)
-/// never record one: the probe costs the create a restore and [`PROBE_HOLD`] once healthy,
-/// which on the cache's miss path is the first run's own wait.
+/// never record one: the probe costs the create a restore, which on the cache's miss path is
+/// the first run's own wait.
 fn create_records_write_set(
     memory_published: bool,
     inherited: bool,
@@ -1176,9 +1168,16 @@ fn refuse_write_set_probe_memory(
 }
 
 /// Restore the snapshot just created once, with a probe clone (`snapshot run
-/// --write-set-probe`) on a write-tracking memory server, and stop it [`PROBE_HOLD`] after it
-/// is healthy. Its server records the snapshot's UFFD working set, and the pages it wrote are
-/// published as a provisional write set (`storage::write_set`), so the snapshot's first
+/// --write-set-probe`) on a write-tracking memory server, and stop it once it is healthy and
+/// its write set is published, which is [`crate::storage::write_set::RECORD_AFTER`] after its
+/// output connects. Holding the probe up longer after healthy did not help the first burst:
+/// with holds of 0, 1, 2, 3 and 5 s (two creates each; 2000 clones of a 256 MiB nginx guest,
+/// 512 at once, UFFD, c9gd.metal-48xl) the creates took 2.39, 2.40, 2.40, 3.40 and 5.41 s,
+/// and the first bursts on them ran 950.1 and 935.5, 856.9 and 952.3, 879.9 and 874.4, 862.9
+/// and 896.0, and 917.7 and 902.9 clones/s, at 0.149 to 0.164 CPU-s a start.
+///
+/// Its server records the snapshot's UFFD working set, and the pages it wrote are published
+/// as a provisional write set (`storage::write_set`), so the snapshot's first
 /// clones replay a working set and its first File-backend clones populate a write set. The
 /// first File-backend clone after it records the generation's own write set, which replaces
 /// the probe's. A probe that records nothing is logged and the snapshot stands: both sets are
@@ -5467,9 +5466,8 @@ async fn cmd_snapshot_run_inner(
     } else {
         (None, None)
     };
-    // `snapshot create`'s probe stops once its write set is published and it has been healthy
-    // for PROBE_HOLD: the first is sent when the publication is over, the second is the
-    // startup trigger above.
+    // `snapshot create`'s probe stops once its write set is published and it is healthy: the
+    // first is sent when the publication is over, the second is the startup trigger above.
     let (mut probe_write_set_done, mut probe_write_set_published) = if args.write_set_probe {
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         (Some(tx), Some(rx))
@@ -5551,8 +5549,8 @@ async fn cmd_snapshot_run_inner(
         if write_set_probe {
             // The probe's server tracked its writes; RECORD_AFTER after the restore completed,
             // they are published as the generation's provisional write set. The probe then
-            // stops once it has also been healthy for PROBE_HOLD (the startup arm below),
-            // which gives its server the working set.
+            // stops once it is also healthy (the startup arm below); its server has recorded
+            // the working set by then.
             if let (Some(claim), Some(tracker), Some(done)) = (
                 write_set_claim,
                 write_tracker.clone(),
@@ -6246,12 +6244,9 @@ async fn cmd_snapshot_run_inner(
                     // resumed — let the health monitor publish Healthy. The break/abort
                     // paths above drop `startup_ack`, which unblocks it the same way.
                     let _ = startup_ack.send(());
-                    // The probe has been healthy for PROBE_HOLD once this sleep ends, and its
-                    // server has recorded the working set of that time; it stops once its
-                    // write set is published too.
+                    // The probe is healthy now; it stops once its write set is published too.
                     if let Some(published) = probe_write_set_published.take() {
                         tokio::spawn(async move {
-                            tokio::time::sleep(PROBE_HOLD).await;
                             let _ = published.await;
                             super::common::request_process_shutdown();
                         });

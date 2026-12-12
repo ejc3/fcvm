@@ -2345,8 +2345,8 @@ pub struct SnapshotRunArgs {
     /// Run as `snapshot create`'s probe: restore through a copy-mode memory server that
     /// records the snapshot's working set and tracks the clone's writes with userfaultfd
     /// write-protection, claim the write-set recording, publish the pages written as the
-    /// generation's provisional write set, and stop once that is published and the clone has
-    /// been healthy for a few seconds.
+    /// generation's provisional write set, and stop once that is published and the clone is
+    /// healthy.
     /// Refused when this restore would not record one. A serve's clone (`--pid`) never
     /// records one; `requires = "snapshot"` would not refuse it, because clap waives a
     /// requirement that conflicts with an argument given.
