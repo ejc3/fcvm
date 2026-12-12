@@ -72,7 +72,7 @@ disabled region"), until upstream took it as 81d99abe2bd8, which 6.18.59 and
 every later release carry.
 
 The host kernels (`make install-host-kernel`) apply the `patches_dir` of their
-own `host_kernel` table, minus the `.vm.patch` files, both on 7.3.6:
+own `host_kernel` table, minus the `.vm.patch` files, both on 7.3.8:
 `kernel/patches-x86-host` on x86_64, which links the 7.3 fuse patches and holds the KVM
 patch below, and
 `kernel/patches-arm64-host` on arm64, which links the patches it shares with the
