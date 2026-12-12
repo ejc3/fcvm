@@ -185,6 +185,8 @@ def measure(job, sha, kind):
     for name in ("renders.jsonl", "samples.jsonl", "summary.json", "teardown.json", "host-record.txt"):
         if os.path.exists(os.path.join(out, name)):
             shutil.copy(os.path.join(out, name), res_dir)
+    if os.path.isdir(os.path.join(out, "logs", "clones")):
+        shutil.copytree(os.path.join(out, "logs", "clones"), os.path.join(res_dir, "clones"), dirs_exist_ok=True)
     json.dump(analysis, open(os.path.join(res_dir, "analysis.json"), "w"), indent=1)
     json.dump(result, open(os.path.join(res_dir, "result.json"), "w"), indent=1)
     os.sync()

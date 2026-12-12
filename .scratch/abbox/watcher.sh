@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # abbox watcher (systemd --user unit ab-watch.service, enabled: it outlives the Claude session and a reboot of this
 # host, and picks the same instance up again from box.env by its id). Every 60 s: copy the box's logs and kept records
-# ($W/logs, $W/results, $W/done, bisect.json) to cb/, and take the box down by instance id at JOB-END-R, a failed bring-up, an
+# ($W/logs, $W/results, $W/done, bisect.json) to cb/ and every run's kept clone log to cb/runs/, and take the box down by instance id at JOB-END-R, a failed bring-up, an
 # unreachable box or the deadline. When the box is down it disables itself.
 H=$(dirname "$(readlink -f "$0")"); cd "$H"
 log() { echo "$(date -u +%FT%TZ) $*"; }
@@ -10,7 +10,9 @@ source box.env
 W=/mnt/work/ab-$RUN; C=$H/cb; mkdir -p "$C"
 SSH="ssh -i $HOME/.ssh/dev_hop -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10 -o ServerAliveInterval=15 -o BatchMode=yes"
 state() { aws ec2 describe-instances --region "$REGION" --instance-ids "$ID" --query 'Reservations[0].Instances[0].[State.Name,PublicIpAddress]' --output text 2>/dev/null; }
-sync() { timeout 900 rsync -a --partial --timeout=300 --exclude payload -e "$SSH" "ubuntu@${IP}:$W/" "$C/"; }
+sync() { timeout 900 rsync -a --partial --timeout=300 --exclude payload -e "$SSH" "ubuntu@${IP}:$W/" "$C/" && runs; }
+# One clone's debug log per run (renders_bench keeps it under logs/clones), for the restore's per-step timings.
+runs() { mkdir -p "$C/runs"; timeout 600 rsync -a --timeout=300 --prune-empty-dirs --include='*/' --include='*/logs/clones/**' --exclude='*' -e "$SSH" "ubuntu@${IP}:/mnt/fcvm-btrfs/ab-runs/" "$C/runs/" || true; }
 finish() { systemctl --user disable ab-watch.service 2>/dev/null; log WATCHER-EXIT; exit 0; }
 down() {
   log "taking the box down: $1"
