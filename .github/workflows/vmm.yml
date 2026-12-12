@@ -26,9 +26,11 @@ on:
 
 permissions: {}
 
+# Publishing runs one at a time. A pull request's runs only build, so they get a group of their
+# own, where a new push replaces the run in progress, and never queue ahead of main's.
 concurrency:
-  group: vmm-builds
-  cancel-in-progress: false
+  group: ${{ github.event_name == 'pull_request' && format('vmm-pr-{0}', github.ref) || 'vmm-builds' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # One job per architecture, each with a GitHub-hosted runner label written out: libc "host" is
