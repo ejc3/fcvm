@@ -6860,11 +6860,16 @@ fn thaw_guest_filesystems_command_in(
 /// `sh -c script` that a restarted fc-agent leaves running when the agent that ran it died
 /// (`exec_proto::outlives_its_agent`): a freeze or thaw of the guest's filesystems, whose
 /// lock and cancel mark order it against the other, and which must not be ended halfway.
+///
+/// The script ignores SIGPIPE. Its stdout and stderr are pipes the agent reads, and they
+/// close with an agent that dies: a write to one then fails with EPIPE where SIGPIPE would
+/// have ended the script, as it did a thaw that reported a failure on stderr before its
+/// unfreezes.
 fn outliving_script(script: String) -> Vec<String> {
     vec![
         "sh".to_string(),
         "-c".to_string(),
-        format!("{}{script}", exec_proto::OUTLIVES_ITS_AGENT),
+        format!("{}trap '' PIPE; {script}", exec_proto::OUTLIVES_ITS_AGENT),
     ]
 }
 
@@ -13120,6 +13125,54 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         );
         guest.run(&command).wait().unwrap();
         assert_eq!(guest.frozen(), Vec::<String>::new());
+    }
+
+    /// A thaw whose agent died, and with it the reader of its stderr, still unfreezes after
+    /// it reports a failure there (#2305): the report fails with EPIPE instead of SIGPIPE
+    /// ending the script before its unfreezes.
+    /// RED WITHOUT `trap '' PIPE`: the shell dies of SIGPIPE on its `echo ... >&2` and
+    /// `frozen._` stays.
+    #[test]
+    fn a_thaw_whose_stderr_reader_is_gone_still_unfreezes() {
+        use std::os::fd::FromRawFd;
+        let guest = FakeFreezeGuest::new();
+        std::fs::write(guest.dir.path().join("frozen._"), "").unwrap();
+        let mut ends = [0; 2];
+        // SAFETY: a pipe into an array of two descriptors.
+        assert_eq!(
+            unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) },
+            0
+        );
+        // SAFETY: both descriptors were just made and are owned here.
+        let (read, write) = unsafe {
+            (
+                std::os::fd::OwnedFd::from_raw_fd(ends[0]),
+                std::os::fd::OwnedFd::from_raw_fd(ends[1]),
+            )
+        };
+        drop(read);
+        // The mark cannot be written, so the thaw reports it on stderr.
+        let command = thaw_guest_filesystems_command_in(
+            "/proc/no-such-dir/fcvm",
+            Some("t"),
+            GUEST_FREEZE_LOCK_WAIT_SECS,
+        );
+        let status = guest
+            .command(&command)
+            .stderr(std::process::Stdio::from(write))
+            .status()
+            .unwrap();
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            None,
+            "the thaw was ended by a signal: {status}"
+        );
+        assert_eq!(
+            guest.frozen(),
+            Vec::<String>::new(),
+            "log: {:?}",
+            guest.log()
+        );
     }
 
     /// A thaw that cannot write its mark says so in its exit status, and a freeze of the
