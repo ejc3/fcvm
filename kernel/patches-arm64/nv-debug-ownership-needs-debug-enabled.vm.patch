@@ -1,0 +1,88 @@
+From e970a2c8b42ba1bd4aae790b7668d8080b3b912c Mon Sep 17 00:00:00 2001
+From: ejc3 <ejc3@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 08:06:14 +0000
+Subject: [PATCH] KVM: arm64: Hand debug registers to the guest only while it
+ enables debug
+
+A trapped access to a breakpoint, watchpoint or MDSCR_EL1 register made
+the debug registers guest-owned, so every later world switch saved and
+restored all of them until the next vcpu_load(). kvm_vcpu_load_debug()
+grants the same ownership only when MDSCR_EL1 has KDE or MDE set.
+
+In nested virtualization this rule compounds. Without FEAT_FGT, KVM sets
+MDCR_EL2.TDA for a vCPU at virtual EL2, and a VHE guest hypervisor saves
+and restores MDSCR_EL1 on every entry to and exit from its own guest. Each
+of those accesses traps, and the trap makes that vCPU's debug registers
+guest-owned in the level above. That level then reads and writes 42 debug
+registers on each entry and each exit, and when it is a guest hypervisor
+itself, every one of those accesses traps to L0. On a host without FGT,
+booting an L4 guest kept L0 at about 1.2 million sysreg traps a second,
+94% of all exits, almost all from L1 running __debug_save_state() and
+__debug_restore_state().
+
+Apply the load-time rule here too. Breakpoints and watchpoints cannot
+fire with KDE and MDE clear, and trapped accesses are emulated against
+the saved state, which is loaded once the guest enables debug.
+---
+ arch/arm64/kvm/debug.c | 26 ++++++++++++++++++++------
+ 1 file changed, 20 insertions(+), 6 deletions(-)
+
+diff --git a/arch/arm64/kvm/debug.c b/arch/arm64/kvm/debug.c
+index f4d7b12..25eb146 100644
+--- a/arch/arm64/kvm/debug.c
++++ b/arch/arm64/kvm/debug.c
+@@ -149,10 +149,17 @@ static void setup_external_mdscr(struct kvm_vcpu *vcpu)
+ 	vcpu->arch.external_mdscr_el1 = mdscr;
+ }
+ 
+-void kvm_vcpu_load_debug(struct kvm_vcpu *vcpu)
++/*
++ * Breakpoints and watchpoints can only fire while the guest has debug
++ * exceptions enabled in MDSCR_EL1.
++ */
++static bool kvm_guest_debug_enabled(struct kvm_vcpu *vcpu)
+ {
+-	u64 mdscr;
++	return vcpu_read_sys_reg(vcpu, MDSCR_EL1) & (MDSCR_EL1_KDE | MDSCR_EL1_MDE);
++}
+ 
++void kvm_vcpu_load_debug(struct kvm_vcpu *vcpu)
++{
+ 	/* Must be called before kvm_vcpu_load_vhe() */
+ 	KVM_BUG_ON(vcpu_get_flag(vcpu, SYSREGS_ON_CPU), vcpu->kvm);
+ 
+@@ -192,9 +199,7 @@ void kvm_vcpu_load_debug(struct kvm_vcpu *vcpu)
+ 				*vcpu_cpsr(vcpu) &= ~DBG_SPSR_SS;
+ 		}
+ 	} else {
+-		mdscr = vcpu_read_sys_reg(vcpu, MDSCR_EL1);
+-
+-		if (mdscr & (MDSCR_EL1_KDE | MDSCR_EL1_MDE))
++		if (kvm_guest_debug_enabled(vcpu))
+ 			vcpu->arch.debug_owner = VCPU_DEBUG_GUEST_OWNED;
+ 		else
+ 			vcpu->arch.debug_owner = VCPU_DEBUG_FREE;
+@@ -231,10 +236,19 @@ void kvm_vcpu_put_debug(struct kvm_vcpu *vcpu)
+  * breakpoint/watchpoint register. Host ownership of the debug registers is of
+  * strictly higher priority, and it is the responsibility of the VMM to emulate
+  * guest debug exceptions in this configuration.
++ *
++ * The registers are only handed to the guest while it has debug exceptions
++ * enabled, as kvm_vcpu_load_debug() does. Until then a trapped access is
++ * emulated against the saved state, which is loaded once the guest enables
++ * debug. A VHE guest hypervisor saves and restores MDSCR_EL1 on every entry
++ * to and exit from its own guest, and without FEAT_FGT those accesses trap at
++ * virtual EL2. Granting ownership for them made the level above switch every
++ * breakpoint and watchpoint register on each of its own entries and exits,
++ * and when that level is a guest hypervisor too, each of those accesses traps.
+  */
+ void kvm_debug_set_guest_ownership(struct kvm_vcpu *vcpu)
+ {
+-	if (kvm_host_owns_debug_regs(vcpu))
++	if (kvm_host_owns_debug_regs(vcpu) || !kvm_guest_debug_enabled(vcpu))
+ 		return;
+ 
+ 	vcpu->arch.debug_owner = VCPU_DEBUG_GUEST_OWNED;
+-- 
+2.43.0
+
