@@ -37,7 +37,7 @@ tracing-log = "0.2"  # Bridge log crate to tracing
 # fuse-backend-rs for passthrough filesystem (Cloud Hypervisor's production-grade FUSE backend)
 # The rev pins the fork (fbsource vendors git dependencies only at a commit); Make's FUSE_BACKEND_RS_OVERRIDE opts into local development.
 # Both forks are versioned `<release>-fcvm.N`: fbsource vendors them beside the crates.io release they fork, and refuses two packages with one name and version.
-fuse-backend-rs = { git = "https://github.com/ejc3/fuse-backend-rs.git", rev = "d9f4e5abd4908f5e0dde7ed54c5fcb484943223e", default-features = false, features = ["fusedev"] }
+fuse-backend-rs = { git = "https://github.com/ejc3/fuse-backend-rs.git", rev = "1ce91b2f3f9318a616530362a0b8e5b60c8df0cc", default-features = false, features = ["fusedev"] }
 
 # FUSE client: upstream fuser master a64c2c8 (which has clone_fd and n_threads) plus
 # FUSE_REMAP_FILE_RANGE, and each reader's 16 MiB request buffer mapped MAP_NORESERVE so it

@@ -70,16 +70,21 @@ fn mmds_client_needs_no_legacy_h2_or_advisory_exemption() {
 /// fbsource vendors each pinned fork beside the crates.io release it forks, and refuses two
 /// packages with one name and version ("multiple packages resolve to vendored directory"). So
 /// every fork fcvm pins carries a version of its own, `<release>-fcvm.N`.
+///
+/// `make ... FUSE_BACKEND_RS_OVERRIDE=<checkout>` patches the fork with a path, and Cargo then
+/// rewrites the working tree's Cargo.lock with no source on the fork's packages (that lock is
+/// never committed: `make lint` refuses the override). A package with no source stands for
+/// the fork it patches, and its version is checked the same way.
 fn assert_forks_versioned_apart(names: &[&str]) {
     let lock: toml::Value = toml::from_str(include_str!("../Cargo.lock")).unwrap();
     let mut seen = Vec::new();
     let mut findings = Vec::new();
     for package in lock["package"].as_array().unwrap() {
         let name = package["name"].as_str().unwrap();
-        let from_fork = package
-            .get("source")
-            .and_then(|source| source.as_str())
-            .is_some_and(|source| source.starts_with("git+https://github.com/ejc3/"));
+        let from_fork = match package.get("source").and_then(|source| source.as_str()) {
+            Some(source) => source.starts_with("git+https://github.com/ejc3/"),
+            None => true,
+        };
         if !from_fork || !names.contains(&name) {
             continue;
         }
@@ -105,4 +110,16 @@ fn assert_forks_versioned_apart(names: &[&str]) {
 #[test]
 fn the_fuser_fork_is_versioned_apart_from_crates_io() {
     assert_forks_versioned_apart(&["fuser"]);
+}
+
+#[test]
+fn the_fuse_backend_rs_fork_is_versioned_apart_from_crates_io() {
+    assert_forks_versioned_apart(&[
+        "fuse-backend-core",
+        "fuse-backend-fusedev",
+        "fuse-backend-overlayfs",
+        "fuse-backend-passthrough",
+        "fuse-backend-rs",
+        "fuse-backend-vfs",
+    ]);
 }
