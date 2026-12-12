@@ -269,6 +269,20 @@ libc = "libc-2.36"
 sha256 = "ee3a2404809479043e999872b9ca000c4f30ff1f4804b34d0c1f4b9d01c61c0e"
 
 [[vmm_artifacts.files]]
+name = "container-runtime-0d9d4296fe77-aarch64.tar.xz"
+commit = "3471162efb28760529d852706c493c29245def6d"
+arch = "aarch64"
+libc = "libc-2.39"
+sha256 = "f068688962261097fc4db9784986af5ef708b6c5d06873a78152e1f34c1e1089"
+
+[[vmm_artifacts.files]]
+name = "container-runtime-0d9d4296fe77-x86_64.tar.xz"
+commit = "3471162efb28760529d852706c493c29245def6d"
+arch = "x86_64"
+libc = "libc-2.39"
+sha256 = "e2119019235387e4e16302ec58f62b3acbd5ecfa8ea04e3654c07ffccaf3f9b1"
+
+[[vmm_artifacts.files]]
 name = "firecracker-default-2fc071a3587e.bin"
 commit = "a44ebfbeb12b7624f4d8f1b307051db83913b8a7"
 arch = "x86_64"
