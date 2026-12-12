@@ -4079,6 +4079,29 @@ branch = "agent/nv2"
         }
     }
 
+    /// The guest image runs no job on the wall clock. cron and a calendar timer run the jobs a
+    /// restore skipped over soon after the restore, at a moment that depends on when the
+    /// snapshot was taken, so no clone of it can have them recorded ahead.
+    ///
+    /// RED BEFORE THE FIX: cron.service and logrotate.timer were left enabled.
+    #[test]
+    fn the_guest_image_runs_no_wall_clock_jobs() {
+        let plan: Plan = toml::from_str(EMBEDDED_CONFIG).unwrap();
+        let script = generate_setup_script(&plan);
+        for unit in ["cron.service", "logrotate.timer"] {
+            assert!(
+                plan.services.disable.iter().any(|s| s == unit),
+                "{unit} is not in [services] disable"
+            );
+            assert!(
+                script.contains(&format!(
+                    "find /etc/systemd/system -name '{unit}' -type l -delete"
+                )),
+                "the setup script does not remove {unit}'s enablement"
+            );
+        }
+    }
+
     /// The guest boot does not wait for network-online.target. fc-agent configures the
     /// guest's network itself, so networkd never reports it online and the wait ran into its
     /// 2 min timeout on every boot. A snapshot taken during that wait carried it into every
