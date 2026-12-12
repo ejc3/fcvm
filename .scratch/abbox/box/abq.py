@@ -145,7 +145,10 @@ def measure(job, sha, kind):
     if FAKE:  # a dry run of the order and the bisect: ABQ_FAKE=<index of the first bad first-parent commit>
         allfp = [OLD] + git("rev-list", "--first-parent", "--reverse", f"{OLD}..{NEW}").split()
         ms = 300.0 + (100.0 if allfp.index(sha) >= int(FAKE) else 0.0) + (5.0 if kind == "alone" else 0.0)
-        log(f"RATE {job} {sha[:9]} {kind}: median {ms} ms (fake)")
+        if os.environ.get("ABQ_FAKE_KERNEL") and uname().startswith("7.3.8"):
+            ms += 100.0
+        log(f"RATE {job} {sha[:9]} {kind}: median {ms} ms on {uname()} (fake)")
+        state.setdefault("fake_kab", {})[job] = {"median_ms": ms}
         return {"median_ms": ms}
     res_dir = os.path.join(W, "results", job)
     if os.path.exists(os.path.join(W, "done", job)):
@@ -192,6 +195,72 @@ def measure(job, sha, kind):
     return result
 
 
+
+K736 = "7.3.6-fcvm-7cd36237ae64"  # the renders-20261128 host kernel, which 6bb1c47c7's install-host-kernel builds
+
+
+def uname():
+    if FAKE:
+        return state.get("fake_kernel") or open(os.path.join(W, "expected-kernel")).read().strip()
+    return os.uname().release
+
+
+def kernel_ab():
+    """O (6bb1c47c7) on 7.3.6 against O on 7.3.8, one boot each, 7.3.6, 7.3.8, 7.3.6, 7.3.8, the one and
+    alone regimes on each. A boot whose jobs are not done and that runs another kernel makes GRUB's default
+    that boot's kernel (kboot.sh: GRUB_DEFAULT, renders.conf's boot line, update-grub, and a check of the
+    entry GRUB will boot), writes $W/boot-expect for ab.sh's kernel check, enables ab-job.service and
+    reboots; ab.sh starts this queue again after the boot, and the jobs already done are read back."""
+    k738 = open(os.path.join(W, "expected-kernel")).read().strip()
+    plan = [(1, K736), (2, k738), (3, K736), (4, k738)]
+    if not FAKE and not os.path.exists(f"/boot/vmlinuz-{K736}"):
+        if not prep(OLD):
+            end("6bb1c47c7 does not build; no kernel A/B")
+        log(f"=== KERNEL install {K736} from 6bb1c47c7's tree")
+        rc = sh("make install-host-kernel", "kinstall-736.log", cwd=tree(OLD))
+        if rc != 0 or not os.path.exists(f"/boot/vmlinuz-{K736}"):
+            end(f"STEP-FAILED install of {K736} rc={rc}")
+        log(f"STEP-OK installed {K736}")
+    for n, ver in plan:
+        jobs = [(f"kab{n}-{kind}", kind) for kind in ("one", "alone")]
+        if all(os.path.exists(os.path.join(W, "done", j)) for j, _ in jobs):
+            continue
+        if uname() != ver:
+            log(f"=== KERNEL boot {n}: rebooting into {ver} (running {uname()})")
+            with open(os.path.join(W, "boot-expect"), "w") as f:
+                f.write(ver + "\n")
+            if FAKE:
+                state["fake_kernel"] = ver
+                save()
+            else:
+                rc = sh(f"bash {os.path.dirname(os.path.abspath(__file__))}/kboot.sh {M} {ver}", "kboot.log")
+                if rc != 0:
+                    end(f"STEP-FAILED kboot.sh {ver} rc={rc}")
+                subprocess.run(["sudo", "systemctl", "enable", "ab-job.service"], check=True)
+                save()
+                os.sync()
+                log(f"STEP-OK rebooting into {ver} for kernel boot {n}")
+                subprocess.run(["sudo", "systemctl", "reboot"])
+                sys.exit(0)
+        for job, kind in jobs:
+            if measure(job, OLD, kind) is None:
+                end(f"kernel A/B job {job} failed")
+    med = {}
+    for n, ver in plan:
+        r = json.load(open(os.path.join(W, "results", f"kab{n}-one", "result.json"))) if not FAKE else state["fake_kab"][f"kab{n}-one"]
+        med.setdefault(ver, []).append(r["median_ms"])
+    kgap = statistics.fmean(med[k738]) - statistics.fmean(med[K736])
+    state.update({"kernel_one_ms": med, "kernel_gap_ms": round(kgap, 1)})
+    save()
+    log(f"BISECT kernel A/B, fcvm 6bb1c47c7, one-fcvm medians: {K736} {med[K736]}, {k738} {med[k738]}, gap {kgap:.1f} ms")
+    if kgap >= 40:
+        log(f"BISECT the kernel moves the median: bisect Linux v7.3.6..v7.3.8 (stable) together with fcvm's host "
+            f"patches and config between 6bb1c47c7 and 8f213f769 (kernel/patches-arm64-host, kernel/*host*, "
+            f"rootfs-config.toml [kernel_profiles.nested.arm64.host_kernel])")
+    else:
+        log("BISECT neither the source nor the kernel alone moves the one-fcvm median by 40 ms on this box")
+    end("queue finished (kernel A/B)")
+
 # 1. A/B
 med = {"O": [], "N": []}
 for rnd in (1, 2):
@@ -208,7 +277,9 @@ state.update({"old_one_ms": med["O"], "new_one_ms": med["N"], "gap_ms": round(ga
 save()
 log(f"BISECT A/B one-fcvm medians: O {med['O']} N {med['N']}, gap {gap:.1f} ms")
 if gap < 40:
-    end(f"no one-fcvm regression of 40 ms or more between {OLD[:9]} and {NEW[:9]}: gap {gap:.1f} ms")
+    log(f"BISECT no one-fcvm regression of 40 ms or more between {OLD[:9]} and {NEW[:9]} on this kernel "
+        f"(gap {gap:.1f} ms): the kernel A/B follows")
+    kernel_ab()
 thr = old + gap / 2
 state["threshold_ms"] = round(thr, 1)
 save()

@@ -58,7 +58,8 @@ M=/mnt/fcvm-btrfs/rr-fcvm
 # This queue may take over a box that already runs an older host kernel of fcvm's: forget that kernel once, so
 # stage 1 installs the one main names now, and keep a marker of its own against a reboot loop.
 mkdir -p "$W/done"
-want=$(cat "$W/expected-kernel" 2>/dev/null)
+# The kernel this boot must run: the kernel A/B (abq.py) names each of its boots in boot-expect.
+want=$(cat "$W/boot-expect" 2>/dev/null || cat "$W/expected-kernel" 2>/dev/null)
 if [ -z "$want" ] || [ "$(uname -r)" != "$want" ]; then
   # This instance already installed and rebooted once: a second time would loop.
   [ -e /var/tmp/ab-stage1-done ] && { echo "STEP-FAILED kernel: running $(uname -r) after an install on this instance, #2506's host kernel is $want"; echo "JOB-END-R (wrong kernel) $(date -u)"; exit 1; }
@@ -115,10 +116,10 @@ fi
 store; host
 MAINC=8f213f7695d259b149570249eb824c59b247bf59
 REV=f964846eb3cf3437abe93a64cd858c0f71938200
-want=$(cat "$W/expected-kernel"); have=$(uname -r)
-if [ "$want" != "$have" ]; then echo "STEP-FAILED kernel: running $have, #2506's host kernel is $want"; echo "JOB-END-R (wrong kernel) $(date -u)"; exit 1; fi
-case "$have" in 7.3.8-fcvm-*) ;; *) echo "STEP-FAILED kernel: running $have, not a 7.3.8 host kernel"; echo "JOB-END-R (wrong kernel) $(date -u)"; exit 1;; esac
-echo "STEP-OK kernel $have is #2506's host kernel ($(date -u +%T)) | cmdline kept: $(tr ' ' '\n' < /proc/cmdline | grep -E '^(kvm-arm.mode|arm64.nv2|numa)' | tr '\n' ' ')"
+want=$(cat "$W/boot-expect" 2>/dev/null || cat "$W/expected-kernel"); have=$(uname -r)
+if [ "$want" != "$have" ]; then echo "STEP-FAILED kernel: running $have, this boot's kernel is $want"; echo "JOB-END-R (wrong kernel) $(date -u)"; exit 1; fi
+case "$have" in 7.3.8-fcvm-*|7.3.6-fcvm-7cd36237ae64) ;; *) echo "STEP-FAILED kernel: running $have, neither a 7.3.8 host kernel nor the renders-20261128 one"; echo "JOB-END-R (wrong kernel) $(date -u)"; exit 1;; esac
+echo "STEP-OK kernel $have is this boot's host kernel ($(date -u +%T)) | cmdline kept: $(tr ' ' '\n' < /proc/cmdline | grep -E '^(kvm-arm.mode|arm64.nv2|numa)' | tr '\n' ' ')"
 sudo systemctl disable ab-job.service
 mkdir -p "$W/test-logs" "$W/done"
 # The instance type, asked of the instance: the campaign's records name it, and the pin wants m8gd.metal-24xl.

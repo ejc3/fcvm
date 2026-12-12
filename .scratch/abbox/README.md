@@ -13,6 +13,12 @@ What runs (box/ab.sh, then box/abq.py; the docstring of abq.py is the plan):
 - if N's one-fcvm median is 40 ms or more above O's: bisect the first-parent commits on the one-fcvm
   median, #2211's merge (901d453c1) and its parent first (jobs bi-<sha9>-N), then confirm the first
   bad merge C against its parent P (cf{1,2}-{P,C}-one).
+- if N's one-fcvm median is within 40 ms of O's, a kernel A/B follows by itself: O on
+  7.3.6-fcvm-7cd36237ae64 (renders-20261128's host kernel, installed with 6bb1c47c7's
+  install-host-kernel) against O on 7.3.8, one boot each, 7.3.6, 7.3.8, 7.3.6, 7.3.8 (jobs
+  kab{1..4}-{one,alone}). box/kboot.sh sets GRUB's default for each boot and checks it with
+  scripts/grub-boot-kernel.sh; $W/boot-expect names the kernel ab.sh must find after the reboot.
+  The last BISECT lines say whether the kernel moves the median and which range to bisect;
 - every revision is built in its own worktree on the box, with its own guest kernel, rootfs,
   Firecracker and snapshot (TAG=ab-<sha9>), after a 60 s warm-up run that is not scored.
 
@@ -33,4 +39,4 @@ Reading the results:
 - Analysis of a run: `python3 bench/chromium/renders_analyze.py cb/results/<job> --skip-s 30`.
 
 Launch (done once): `systemd-run --user --unit=ab-session --setenv=PBOX_OWNER=... bash session.sh 8 a1`.
-Dry run of the order: `ABQ_FAKE=<first bad index> ABQ_SRCROOT=/tmp/x ABQ_RUNROOT=/tmp/y python3 box/abq.py <W> <fcvm checkout> m8gd.metal-24xl`.
+Dry run of the order (put the 7.3.8 release in <W>/expected-kernel first): `ABQ_FAKE=<first bad index> [ABQ_FAKE_KERNEL=1] ABQ_SRCROOT=/tmp/x ABQ_RUNROOT=/tmp/y python3 box/abq.py <W> <fcvm checkout> m8gd.metal-24xl`.
