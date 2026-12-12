@@ -4354,8 +4354,8 @@ branch = "agent/nv2"
     const RESTORE_KICK_COMMITS: [&str; 2] = [
         // [firecracker]: the default, btrfs, mountinfo and nested profiles.
         "a44ebfbeb12b7624f4d8f1b307051db83913b8a7",
-        // gpu.amd64 and phone.amd64.
-        "525f7f5543efd2bb25cc61f430f025af61da0a4d",
+        // gpu.amd64 and phone.amd64: the [firecracker] chain with the gpu commits on top.
+        "1e71936faf981e61f78c0718ff7565143475b775",
     ];
 
     /// The fork commits whose arm64 snapshot load writes the complement of the saved bits to
@@ -4368,8 +4368,8 @@ branch = "agent/nv2"
         // carries the fix as its own commit (e44284280, firecracker#6486), not as a descendant
         // of the v1.17.0-based branches' commit.
         "a44ebfbeb12b7624f4d8f1b307051db83913b8a7",
-        // gpu.arm64.
-        "dcc039b57484f3d80ff980e61654b6f856db54e5",
+        // gpu.arm64: the [firecracker] chain with the gpu commits on top.
+        "1e71936faf981e61f78c0718ff7565143475b775",
     ];
 
     /// A pin that moves to a commit without that fix brings #2172 back, and only a test that
