@@ -1038,8 +1038,8 @@ dependencies = [
 
 [[package]]
 name = "fuser"
-version = "0.19.0"
-source = "git+https://github.com/ejc3/fuser.git?rev=acdc4645a13c627028ecce408c49a69b02192245#acdc4645a13c627028ecce408c49a69b02192245"
+version = "0.19.0-fcvm.2"
+source = "git+https://github.com/ejc3/fuser.git?rev=ebc69e04729d818484e737ed286227782c0de857#ebc69e04729d818484e737ed286227782c0de857"
 dependencies = [
  "bitflags 2.13.2",
  "libc",
