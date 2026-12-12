@@ -1,0 +1,54 @@
+2026-12-12T16:05:16.061007Z DEBUG fcvm::cgroup: staying in the cgroup fcvm was started in reason=FCVM_CGROUP_PARENT=none
+2026-12-12T16:05:16.061203Z DEBUG fcvm::state::manager: load_state_by_pid: searching for VM pid=1561894
+2026-12-12T16:05:16.061521Z  INFO fcvm::commands::snapshot: Cloning VM from serve PID 1561894 (snapshot: ab-8f213f769)
+2026-12-12T16:05:16.061592Z DEBUG fcvm::commands::common: acquired per-snapshot lock lock=/mnt/fcvm-btrfs/snapshots/ab-8f213f769.lock exclusive=false
+2026-12-12T16:05:16.061749Z  INFO fcvm::commands::snapshot: loaded snapshot configuration snapshot=ab-8f213f769 image=localhost/chromium-bench-req vcpu=4 mem_mib=1024
+2026-12-12T16:05:16.062093Z  INFO fcvm::setup::rootfs: loaded rootfs config config_file=/mnt/fcvm-btrfs/cargo-target/8f213f769-ff34309b/release/build-config/rootfs-config.toml config_sha=3b87dde78503
+2026-12-12T16:05:16.062390Z  INFO fcvm::setup::rootfs: loaded rootfs config config_file=/mnt/fcvm-btrfs/cargo-target/8f213f769-ff34309b/release/build-config/rootfs-config.toml config_sha=3b87dde78503
+2026-12-12T16:05:16.063044Z  INFO fcvm::setup::rootfs: loaded rootfs config config_file=/mnt/fcvm-btrfs/cargo-target/8f213f769-ff34309b/release/build-config/rootfs-config.toml config_sha=3b87dde78503
+2026-12-12T16:05:16.065532Z DEBUG fcvm::version_cache: binary derivation cache hit (disk) bin=/mnt/fcvm-btrfs/image-cache/a44df12b645180125ccd029032d91bce972172bdc36428a532389e78da5089ec.storage-v2.img namespace="image-disk-sha256-v1:a5682524e848262b6eb769e2633ab557"
+2026-12-12T16:05:16.065751Z DEBUG fcvm::state::manager: save_state: starting save vm_id=vm-59020178d360423a8038439470b52dec pid=Some(1735815) state_dir=/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/state
+2026-12-12T16:05:16.065957Z DEBUG fcvm::state::manager: save_state: successfully saved state vm_id=vm-59020178d360423a8038439470b52dec pid=Some(1735815) path=/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/state/vms/b7/vm-59020178d360423a8038439470b52dec.json
+2026-12-12T16:05:16.066146Z  INFO fcvm::commands::snapshot: connecting to memory server uffd_socket=/mnt/fcvm-btrfs/uffd-ab-8f213f769-1561894-341156.sock serve_pid=1561894
+2026-12-12T16:05:16.066265Z  INFO fcvm::commands::podman::listeners: Output listener started socket=/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/vm/59020178d360423a/vsock.sock_4997
+2026-12-12T16:05:16.066313Z DEBUG fcvm::version_cache: binary derivation cache hit (disk) bin=/mnt/fcvm-btrfs/firecracker/firecracker-default-dc43889ae449.bin namespace=""
+2026-12-12T16:05:16.066701Z DEBUG fcvm::commands::common: Found Firecracker 1.19.0 at "/mnt/fcvm-btrfs/firecracker/firecracker-default-dc43889ae449.bin"
+2026-12-12T16:05:16.066722Z  INFO fcvm::network::pasta: setting up rootless networking with pasta (bridge mode) vm_id=vm-59020178d360423a8038439470b52dec
+2026-12-12T16:05:16.066727Z  INFO fcvm::network::pasta: network configuration (pasta bridge mode, nsenter health checks) guest_ip=10.0.2.100 gateway=10.0.2.2 loopback_ip=Some("127.0.73.90")
+2026-12-12T16:05:16.066783Z  INFO fcvm::commands::snapshot: network configured for clone tap=tap-vm-59020 mac=02:d3:56:8e:1d:6c
+2026-12-12T16:05:16.066886Z  INFO fcvm::commands::podman::listeners: Boot-plan listener started (vsock) socket=/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/vm/59020178d360423a/vsock.sock_4995 bytes=284
+2026-12-12T16:05:16.066914Z  INFO fcvm::commands::podman::listeners: Restore-completion listener started (vsock) socket=/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/vm/59020178d360423a/vsock.sock_4994 expected_epoch=c8db1df8-e6cb-4abd-8161-b324dbbcfdbb
+2026-12-12T16:05:16.067022Z DEBUG fcvm::commands::common: #608 coverage check passed embedded_vm_ids=["vm-6271c6db13a3435c9e186c21a5b97c70"] covered_dirs=["/mnt/fcvm-btrfs/vm-disks/52/vm-6271c6db13a3435c9e186c21a5b97c70"] data_dir=/mnt/fcvm-btrfs
+2026-12-12T16:05:16.067177Z  INFO fcvm::commands::podman::listeners: Status listener started socket=/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/vm/59020178d360423a/vsock.sock_4999
+2026-12-12T16:05:16.067286Z DEBUG fcvm::commands::common: Found Firecracker 1.19.0 at "/mnt/fcvm-btrfs/firecracker/firecracker-default-dc43889ae449.bin"
+2026-12-12T16:05:16.067304Z  INFO fcvm::commands::common: restoring on Firecracker firecracker_bin=/mnt/fcvm-btrfs/firecracker/firecracker-default-dc43889ae449.bin reason="recorded by the snapshot"
+2026-12-12T16:05:16.067381Z  INFO fcvm::commands::common: spawning namespace holder for rootless networking
+2026-12-12T16:05:16.066279Z  INFO fcvm::network::egress_proxy: egress proxy started socket=/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/vm/59020178d360423a/vsock.sock_52000
+2026-12-12T16:05:16.068195Z  INFO fcvm::commands::common: namespace holder started holder_pid=1735921
+2026-12-12T16:05:16.072262Z  INFO fcvm::commands::common: extended UID/GID mappings (0-65535) pid=1735921
+2026-12-12T16:05:16.072352Z  INFO fcvm::commands::common: namespace holder ready holder_pid=1735921 holder_ready_ms=4 unshared_ms=1 mapped_ms=4
+2026-12-12T16:05:16.072376Z  INFO fcvm::storage::disk: creating CoW disk vm_id=vm-59020178d360423a8038439470b52dec
+2026-12-12T16:05:16.078027Z  INFO fcvm::storage::disk: created the disk directory as a btrfs subvolume snapshot of the snapshot's base=/mnt/fcvm-btrfs/snapshots/ab-8f213f769/disk/disk.raw disk=/mnt/fcvm-btrfs/vm-disks/b7/vm-59020178d360423a8038439470b52dec/disks/rootfs.raw duration_ms=5
+2026-12-12T16:05:16.078049Z  INFO fcvm::commands::common: CoW disk prepared from snapshot rootfs=/mnt/fcvm-btrfs/vm-disks/b7/vm-59020178d360423a8038439470b52dec/disks/rootfs.raw source_disk=/mnt/fcvm-btrfs/snapshots/ab-8f213f769/disk/disk.raw
+2026-12-12T16:05:16.078056Z  INFO fcvm::commands::common: parallel disk + network setup complete holder_pid=1735921
+2026-12-12T16:05:16.078065Z  INFO fcvm::commands::common: the snapshot load overrides every source path; the VMM runs without a mount namespace
+2026-12-12T16:05:16.080450Z  INFO fcvm::firecracker::vm: Firecracker Child.id() returned: Some(1735935)
+2026-12-12T16:05:16.080483Z  INFO fcvm::network::pasta: starting pasta for rootless networking holder_pid=1735921
+2026-12-12T16:05:16.080573Z  INFO fcvm::network::pasta: starting pasta for rootless networking namespace_pid=1735921 pasta_tap=pasta0 pid_file=/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/vm/59020178d360423a/pasta.pid host_ipv6=Some("2600:1f16:10c7:8301:87dd:3560:e725:c4d5") port_mappings=1
+2026-12-12T16:05:16.080981Z  INFO fcvm::setup::rootfs: loaded rootfs config config_file=/mnt/fcvm-btrfs/cargo-target/8f213f769-ff34309b/release/build-config/rootfs-config.toml config_sha=3b87dde78503
+2026-12-12T16:05:16.082178Z  INFO fcvm::network::pasta: resolved pasta binary pasta_bin=/mnt/fcvm-btrfs/pasta/pasta-0609b0cba1f2.bin
+2026-12-12T16:05:16.082200Z  INFO fcvm::network::pasta: adding port forward proto=Tcp host_ip=127.0.73.90 host_port=9222 guest=10.0.2.100:9222
+2026-12-12T16:05:16.082207Z DEBUG fcvm::network::pasta: pasta arguments pasta_args=["--foreground", "--quiet", "-P", "/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/vm/59020178d360423a/pasta.pid", "--ns-ifname", "pasta0", "-a", "10.0.2.100", "-n", "255.255.255.0", "-g", "10.0.2.2", "--no-dhcp", "-m", "65520", "-a", "fd00::100", "-g", "fd00::2", "-o", "2600:1f16:10c7:8301:87dd:3560:e725:c4d5", "--no-ra", "--no-dhcpv6", "-D", "none", "-t", "127.0.73.90/9222:9222", "-u", "none", "-T", "none", "-U", "none", "1735921"]
+2026-12-12T16:05:16.082221Z DEBUG fcvm::network::pasta: pasta command cmd=Command { std: "/mnt/fcvm-btrfs/pasta/pasta-0609b0cba1f2.bin" "--foreground" "--quiet" "-P" "/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/vm/59020178d360423a/pasta.pid" "--ns-ifname" "pasta0" "-a" "10.0.2.100" "-n" "255.255.255.0" "-g" "10.0.2.2" "--no-dhcp" "-m" "65520" "-a" "fd00::100" "-g" "fd00::2" "-o" "2600:1f16:10c7:8301:87dd:3560:e725:c4d5" "--no-ra" "--no-dhcpv6" "-D" "none" "-t" "127.0.73.90/9222:9222" "-u" "none" "-T" "none" "-U" "none" "1735921", kill_on_drop: false }
+2026-12-12T16:05:16.088843Z  INFO fcvm::network::pasta: pasta ready (PID file created)
+2026-12-12T16:05:16.091469Z  INFO fcvm::network::pasta: pasta + bridge setup complete holder_pid=1735921
+2026-12-12T16:05:16.091486Z  INFO fcvm::commands::common: loading snapshot with UFFD MINOR backend (shared memfd + UFFDIO_CONTINUE) uffd_socket=/mnt/fcvm-btrfs/uffd-ab-8f213f769-1561894-341156.sock
+2026-12-12T16:05:16.094680Z  INFO fcvm::commands::common: snapshot load completed duration_ms=3 track_dirty_pages=false
+2026-12-12T16:05:16.094855Z  INFO fcvm::commands::common: balloon target settled on the restored VM duration_us=144 balloon_mib=None free_page_reporting=false set_by_caller=false
+2026-12-12T16:05:16.095223Z  INFO fcvm::commands::common: VM resume completed duration_ms=0 total_snapshot_ms=3
+2026-12-12T16:05:16.095468Z  INFO fcvm::commands::common: signaled fc-agent via MMDS restore_epoch=c8db1df8-e6cb-4abd-8161-b324dbbcfdbb clone_ipv6=None
+2026-12-12T16:05:16.095495Z  INFO fcvm::commands::common: Saving fcvm PID: 1735815
+2026-12-12T16:05:16.095534Z DEBUG fcvm::state::manager: save_state: starting save vm_id=vm-59020178d360423a8038439470b52dec pid=Some(1735815) state_dir=/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/state
+2026-12-12T16:05:16.095826Z DEBUG fcvm::state::manager: save_state: successfully saved state vm_id=vm-59020178d360423a8038439470b52dec pid=Some(1735815) path=/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/state/vms/b7/vm-59020178d360423a8038439470b52dec.json
+2026-12-12T16:05:16.095858Z  INFO fcvm::firecracker::vm: Firecracker Child.id() returned: Some(1735935)
+2026-12-12T16:05:16.100191Z  INFO fcvm::network::egress_proxy: egress proxy: new multiplexed session

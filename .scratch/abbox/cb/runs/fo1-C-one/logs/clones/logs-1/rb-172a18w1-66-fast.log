@@ -1,0 +1,24 @@
+2026-12-12T16:29:35.987513Z DEBUG fcvm::cgroup: staying in the cgroup fcvm was started in reason=FCVM_CGROUP_PARENT=none
+2026-12-12T16:29:35.987703Z DEBUG fcvm::state::manager: load_state_by_pid: searching for VM pid=2080917
+2026-12-12T16:29:35.987960Z  INFO fcvm::commands::snapshot: Cloning VM from serve PID 2080917 (snapshot: ab-f69d10878)
+2026-12-12T16:29:35.988008Z DEBUG fcvm::commands::common: acquired per-snapshot lock lock=/mnt/fcvm-btrfs/snapshots/ab-f69d10878.lock exclusive=false
+2026-12-12T16:29:35.988128Z  INFO fcvm::commands::snapshot: loaded snapshot configuration snapshot=ab-f69d10878 image=localhost/chromium-bench-req vcpu=4 mem_mib=1024
+2026-12-12T16:29:35.988433Z  INFO fcvm::setup::rootfs: loaded rootfs config config_file=/mnt/fcvm-btrfs/cargo-target/f69d10878-3a5307ad/release/build-config/rootfs-config.toml config_sha=8f88f6c8f86a
+2026-12-12T16:29:35.988711Z  INFO fcvm::setup::rootfs: loaded rootfs config config_file=/mnt/fcvm-btrfs/cargo-target/f69d10878-3a5307ad/release/build-config/rootfs-config.toml config_sha=8f88f6c8f86a
+2026-12-12T16:29:36.016477Z DEBUG fcvm::reclaim: swept owner records dir=/mnt/fcvm-btrfs/reclaim/1000 owners_seen=0 directories=257 elapsed_us=1100
+2026-12-12T16:29:36.017252Z DEBUG fcvm::reclaim: undone owner=vm-ca5a448d45e145e39b00ee90b36d8f81 resource=VM directory /mnt/fcvm-btrfs/vm-disks/1d/vm-ca5a448d45e145e39b00ee90b36d8f81
+2026-12-12T16:29:36.017273Z DEBUG fcvm::reclaim: undone owner=vm-ca5a448d45e145e39b00ee90b36d8f81 resource=VM directory /mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/vm/ca5a448d45e145e3
+2026-12-12T16:29:36.017602Z DEBUG fcvm::reclaim: undone owner=vm-b91f2ccdd801499b96a605f40890a79a resource=VM directory /mnt/fcvm-btrfs/vm-disks/50/vm-b91f2ccdd801499b96a605f40890a79a
+2026-12-12T16:29:36.017617Z DEBUG fcvm::reclaim: undone owner=vm-b91f2ccdd801499b96a605f40890a79a resource=VM directory /mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/vm/b91f2ccdd801499b
+2026-12-12T16:29:36.019433Z DEBUG fcvm::reclaim: undone owner=vm-5f225b8219c84a40902f898a82e2e7de resource=VM directory /mnt/fcvm-btrfs/vm-disks/c1/vm-5f225b8219c84a40902f898a82e2e7de
+2026-12-12T16:29:36.019644Z DEBUG fcvm::reclaim: undone owner=vm-5f225b8219c84a40902f898a82e2e7de resource=VM directory /mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/vm/5f225b8219c84a40
+2026-12-12T16:29:36.020022Z DEBUG fcvm::reclaim: swept owner records dir=/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/reclaim/1000 owners_seen=3 directories=257 elapsed_us=2969
+2026-12-12T16:29:36.020028Z  INFO fcvm::reclaim: reclaimed resources of fcvm processes that exited without teardown owners=3 resources=6 remaining=0
+2026-12-12T16:29:36.020599Z  INFO fcvm::setup::rootfs: loaded rootfs config config_file=/mnt/fcvm-btrfs/cargo-target/f69d10878-3a5307ad/release/build-config/rootfs-config.toml config_sha=8f88f6c8f86a
+2026-12-12T16:29:36.022950Z DEBUG fcvm::version_cache: binary derivation cache hit (disk) bin=/mnt/fcvm-btrfs/image-cache/a44df12b645180125ccd029032d91bce972172bdc36428a532389e78da5089ec.storage-v2.img namespace="image-disk-sha256-v1:a5682524e848262b6eb769e2633ab557"
+2026-12-12T16:29:36.023088Z DEBUG fcvm::state::manager: save_state: starting save vm_id=vm-26d18ae30a7e4eb184861a4cc292f2b5 pid=Some(2089925) state_dir=/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/state
+2026-12-12T16:29:36.023245Z DEBUG fcvm::state::manager: save_state: successfully saved state vm_id=vm-26d18ae30a7e4eb184861a4cc292f2b5 pid=Some(2089925) path=/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/state/vms/6e/vm-26d18ae30a7e4eb184861a4cc292f2b5.json
+2026-12-12T16:29:36.023349Z  INFO fcvm::commands::snapshot: connecting to memory server uffd_socket=/mnt/fcvm-btrfs/uffd-ab-f69d10878-2080917-491137.sock serve_pid=2080917
+2026-12-12T16:29:36.023402Z DEBUG fcvm::version_cache: binary derivation cache hit (disk) bin=/mnt/fcvm-btrfs/firecracker/firecracker-default-dc43889ae449.bin namespace=""
+2026-12-12T16:29:36.023443Z  INFO fcvm::commands::podman::listeners: Output listener started socket=/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/vm/26d18ae30a7e4eb1/vsock.sock_4997
+2026-12-12T16:29:36.023486Z  INFO fcvm::network::egress_proxy: egress proxy started socket=/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/vm/26d18ae30a7e4eb1/vsock.sock_52000

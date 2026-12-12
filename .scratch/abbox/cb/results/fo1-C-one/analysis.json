@@ -1,0 +1,100 @@
+{
+ "out": "/mnt/fcvm-btrfs/ab-runs/fo1-C-one",
+ "window_s": 149.0,
+ "sides": {
+  "fcvm": {
+   "in_flight_median": 1.0,
+   "in_flight_range": [
+    1,
+    1
+   ],
+   "renders": 271,
+   "failed": 0,
+   "renders_per_s": 1.82,
+   "page_mean_ms": 543.8,
+   "median_ms": 380.2,
+   "p90_ms": 1145.1,
+   "mean_ms": 543.9,
+   "cores_busy": 2.0,
+   "cpu_pressure": 0.0,
+   "cpu_ms_per_render": 1084.9,
+   "pool_waits": 0,
+   "image_sizes": [
+    "1280x720"
+   ],
+   "errors": [],
+   "page_median_ms": {
+    "blog.cloudflare.com": 409.0,
+    "developer.mozilla.org-en-us": 409.1,
+    "developers.cloudflare.com": 475.8,
+    "en.wikipedia.org": 423.7,
+    "example.com": 244.0,
+    "news.ycombinator.com": 285.3,
+    "todomvc.com-examples-angular-dist-browser": 337.1,
+    "todomvc.com-examples-javascript-es6-dist": 297.0,
+    "todomvc.com-examples-preact-dist": 282.3,
+    "todomvc.com-examples-react-dist-index.html": 316.0,
+    "todomvc.com-examples-vue-dist": 300.2,
+    "www.elmundo.es": 1994.8,
+    "www.rtp.pt-noticias": 1141.8,
+    "www.theguardian.com-international": 696.5
+   }
+  },
+  "kitesurf": {
+   "in_flight_median": 0.0,
+   "in_flight_range": [
+    0,
+    0
+   ],
+   "renders": 0,
+   "failed": 0,
+   "renders_per_s": 0.0,
+   "page_mean_ms": null,
+   "median_ms": null,
+   "p90_ms": null,
+   "mean_ms": null,
+   "cores_busy": 0.0,
+   "cpu_pressure": 0.0,
+   "cpu_ms_per_render": null,
+   "pool_waits": 0,
+   "image_sizes": [],
+   "errors": [],
+   "page_median_ms": {}
+  }
+ },
+ "recycles": 0,
+ "harness": {
+  "parts": {
+   "drivers": {
+    "cpu_pressure": 0.0,
+    "cores_busy": 0.05
+   },
+   "replay-engines": {
+    "cpu_pressure": 0.0,
+    "cores_busy": 0.05
+   },
+   "replay-fcvm": {
+    "cpu_pressure": 0.0,
+    "cores_busy": 0.12
+   }
+  },
+  "replay_ms_median": {
+   "fcvm": 0.46,
+   "kitesurf": 0.49
+  },
+  "replay_ms_p90": {
+   "fcvm": 0.52,
+   "kitesurf": 0.53
+  },
+  "replay_unanswered": {
+   "fcvm": 0,
+   "kitesurf": 0
+  },
+  "cpu_pressure": 0.0,
+  "cores_busy": 0.2,
+  "replay_ms_max": {
+   "fcvm": 0.5963999999999999,
+   "kitesurf": 0.603974
+  }
+ }
+}

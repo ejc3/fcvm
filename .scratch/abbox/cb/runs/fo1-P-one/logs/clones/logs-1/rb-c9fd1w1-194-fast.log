@@ -1,0 +1,36 @@
+2026-12-12T16:19:52.106252Z DEBUG fcvm::cgroup: staying in the cgroup fcvm was started in reason=FCVM_CGROUP_PARENT=none
+2026-12-12T16:19:52.106447Z DEBUG fcvm::state::manager: load_state_by_pid: searching for VM pid=2039937
+2026-12-12T16:19:52.106698Z  INFO fcvm::commands::snapshot: Cloning VM from serve PID 2039937 (snapshot: ab-e4af86b23)
+2026-12-12T16:19:52.106745Z DEBUG fcvm::commands::common: acquired per-snapshot lock lock=/mnt/fcvm-btrfs/snapshots/ab-e4af86b23.lock exclusive=false
+2026-12-12T16:19:52.106869Z  INFO fcvm::commands::snapshot: loaded snapshot configuration snapshot=ab-e4af86b23 image=localhost/chromium-bench-req vcpu=4 mem_mib=1024
+2026-12-12T16:19:52.107168Z  INFO fcvm::setup::rootfs: loaded rootfs config config_file=/mnt/fcvm-btrfs/cargo-target/e4af86b23-2f68c24b/release/build-config/rootfs-config.toml config_sha=8f88f6c8f86a
+2026-12-12T16:19:52.107453Z  INFO fcvm::setup::rootfs: loaded rootfs config config_file=/mnt/fcvm-btrfs/cargo-target/e4af86b23-2f68c24b/release/build-config/rootfs-config.toml config_sha=8f88f6c8f86a
+2026-12-12T16:19:52.129465Z DEBUG fcvm::reclaim: swept owner records dir=/mnt/fcvm-btrfs/reclaim/1000 owners_seen=0 directories=257 elapsed_us=1090
+2026-12-12T16:19:52.130233Z DEBUG fcvm::reclaim: undone owner=vm-4c0c8d7f9436421895e4beec75104df1 resource=VM directory /mnt/fcvm-btrfs/vm-disks/16/vm-4c0c8d7f9436421895e4beec75104df1
+2026-12-12T16:19:52.130251Z DEBUG fcvm::reclaim: undone owner=vm-4c0c8d7f9436421895e4beec75104df1 resource=VM directory /mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/vm/4c0c8d7f94364218
+2026-12-12T16:19:52.130461Z DEBUG fcvm::reclaim: undone owner=vm-8aaf2851ef804e0094823788401fe53f resource=VM directory /mnt/fcvm-btrfs/vm-disks/2a/vm-8aaf2851ef804e0094823788401fe53f
+2026-12-12T16:19:52.130475Z DEBUG fcvm::reclaim: undone owner=vm-8aaf2851ef804e0094823788401fe53f resource=VM directory /mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/vm/8aaf2851ef804e00
+2026-12-12T16:19:52.131568Z DEBUG fcvm::reclaim: undone owner=vm-bdef2cca6b854972b262b1036c8136f9 resource=VM directory /mnt/fcvm-btrfs/vm-disks/36/vm-bdef2cca6b854972b262b1036c8136f9
+2026-12-12T16:19:52.131721Z DEBUG fcvm::reclaim: undone owner=vm-bdef2cca6b854972b262b1036c8136f9 resource=VM directory /mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/vm/bdef2cca6b854972
+2026-12-12T16:19:52.132668Z DEBUG fcvm::reclaim: swept owner records dir=/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/reclaim/1000 owners_seen=3 directories=257 elapsed_us=2619
+2026-12-12T16:19:52.132673Z  INFO fcvm::reclaim: reclaimed resources of fcvm processes that exited without teardown owners=3 resources=6 remaining=0
+2026-12-12T16:19:52.133227Z  INFO fcvm::setup::rootfs: loaded rootfs config config_file=/mnt/fcvm-btrfs/cargo-target/e4af86b23-2f68c24b/release/build-config/rootfs-config.toml config_sha=8f88f6c8f86a
+2026-12-12T16:19:52.135577Z DEBUG fcvm::version_cache: binary derivation cache hit (disk) bin=/mnt/fcvm-btrfs/image-cache/a44df12b645180125ccd029032d91bce972172bdc36428a532389e78da5089ec.storage-v2.img namespace="image-disk-sha256-v1:a5682524e848262b6eb769e2633ab557"
+2026-12-12T16:19:52.135720Z DEBUG fcvm::state::manager: save_state: starting save vm_id=vm-f83a42599ef645e092e4755f9b5d99a0 pid=Some(2065540) state_dir=/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/state
+2026-12-12T16:19:52.135896Z DEBUG fcvm::state::manager: save_state: successfully saved state vm_id=vm-f83a42599ef645e092e4755f9b5d99a0 pid=Some(2065540) path=/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/state/vms/0b/vm-f83a42599ef645e092e4755f9b5d99a0.json
+2026-12-12T16:19:52.136000Z  INFO fcvm::commands::snapshot: connecting to memory server uffd_socket=/mnt/fcvm-btrfs/uffd-ab-e4af86b23-2039937-422061.sock serve_pid=2039937
+2026-12-12T16:19:52.136040Z DEBUG fcvm::version_cache: binary derivation cache hit (disk) bin=/mnt/fcvm-btrfs/firecracker/firecracker-default-dc43889ae449.bin namespace=""
+2026-12-12T16:19:52.136077Z  INFO fcvm::commands::podman::listeners: Output listener started socket=/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/vm/f83a42599ef645e0/vsock.sock_4997
+2026-12-12T16:19:52.136100Z  INFO fcvm::network::egress_proxy: egress proxy started socket=/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/vm/f83a42599ef645e0/vsock.sock_52000
+2026-12-12T16:19:52.136374Z DEBUG fcvm::commands::common: Found Firecracker 1.19.0 at "/mnt/fcvm-btrfs/firecracker/firecracker-default-dc43889ae449.bin"
+2026-12-12T16:19:52.136390Z  INFO fcvm::network::pasta: setting up rootless networking with pasta (bridge mode) vm_id=vm-f83a42599ef645e092e4755f9b5d99a0
+2026-12-12T16:19:52.136394Z  INFO fcvm::network::pasta: network configuration (pasta bridge mode, nsenter health checks) guest_ip=10.0.2.100 gateway=10.0.2.2 loopback_ip=Some("127.0.173.246")
+2026-12-12T16:19:52.136443Z  INFO fcvm::commands::snapshot: network configured for clone tap=tap-vm-f83a4 mac=02:cb:0c:cd:d4:da
+2026-12-12T16:19:52.136516Z  INFO fcvm::commands::podman::listeners: Status listener started socket=/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/vm/f83a42599ef645e0/vsock.sock_4999
+2026-12-12T16:19:52.136535Z  INFO fcvm::commands::podman::listeners: Boot-plan listener started (vsock) socket=/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/vm/f83a42599ef645e0/vsock.sock_4995 bytes=247
+2026-12-12T16:19:52.136565Z  INFO fcvm::commands::podman::listeners: Restore-completion listener started (vsock) socket=/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/vm/f83a42599ef645e0/vsock.sock_4994 expected_epoch=0d2e15f9-ca96-4a39-9f95-d138a61e0412
+2026-12-12T16:19:52.136674Z DEBUG fcvm::commands::common: #608 coverage check passed embedded_vm_ids=["vm-304de3bc3a3545e19d7a8488f5021a3e"] covered_dirs=["/mnt/fcvm-btrfs/vm-disks/50/vm-304de3bc3a3545e19d7a8488f5021a3e"] data_dir=/mnt/fcvm-btrfs
+2026-12-12T16:19:52.136908Z DEBUG fcvm::commands::common: Found Firecracker 1.19.0 at "/mnt/fcvm-btrfs/firecracker/firecracker-default-dc43889ae449.bin"
+2026-12-12T16:19:52.136915Z  INFO fcvm::commands::common: restoring on Firecracker firecracker_bin=/mnt/fcvm-btrfs/firecracker/firecracker-default-dc43889ae449.bin reason="recorded by the snapshot"
+2026-12-12T16:19:52.136967Z  INFO fcvm::commands::common: spawning namespace holder for rootless networking
+2026-12-12T16:19:52.137495Z  INFO fcvm::commands::common: namespace holder started holder_pid=2065544

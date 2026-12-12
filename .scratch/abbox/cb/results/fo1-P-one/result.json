@@ -1,0 +1,30 @@
+{
+ "job": "fo1-P-one",
+ "sha": "e4af86b23037c30dc007744f4f3926ae85859402",
+ "kind": "one",
+ "arguments": "MAX_FCVM=4 MAX_ENGINES=0 LEVELS=1,0 SECONDS_RUN=180",
+ "skip_s": 30,
+ "median_ms": 303.2,
+ "p90_ms": 1067.6,
+ "mean_ms": 461.5,
+ "renders": 325,
+ "renders_per_s": 2.17,
+ "failed": 0,
+ "cpu_ms_per_render": 1082.5,
+ "page_median_ms": {
+  "blog.cloudflare.com": 313.2,
+  "developer.mozilla.org-en-us": 342.9,
+  "developers.cloudflare.com": 404.2,
+  "en.wikipedia.org": 332.0,
+  "example.com": 145.0,
+  "news.ycombinator.com": 187.7,
+  "todomvc.com-examples-angular-dist-browser": 257.3,
+  "todomvc.com-examples-javascript-es6-dist": 205.0,
+  "todomvc.com-examples-preact-dist": 190.5,
+  "todomvc.com-examples-react-dist-index.html": 216.2,
+  "todomvc.com-examples-vue-dist": 227.8,
+  "www.elmundo.es": 1917.4,
+  "www.rtp.pt-noticias": 1063.7,
+  "www.theguardian.com-international": 605.3
+ }
+}

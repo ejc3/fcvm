@@ -1,0 +1,969 @@
++ date -u
+Sat Dec 12 14:43:37 UTC 2026
++ uname -r
+7.0.0-1018-aws
++ cat /proc/cmdline
+BOOT_IMAGE=/vmlinuz-7.0.0-1018-aws root=PARTUUID=4a97390b-26c9-47aa-b101-9ba89402987b ro console=tty1 console=ttyS0 nvme_core.io_timeout=4294967295 panic=-1
++ export DEBIAN_FRONTEND=noninteractive
++ DEBIAN_FRONTEND=noninteractive
+++ seq 1 300
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ sleep 1
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ break
++ mountpoint -q /mnt/nvme
++ echo '/mnt/nvme mounted after 180 s'
+/mnt/nvme mounted after 180 s
++ BIG=/mnt/nvme/ab-a1
++ sudo mkdir -p /mnt/nvme/ab-a1
++ sudo chown ubuntu:ubuntu /mnt/nvme/ab-a1
+++ grep -a -c -E '^(STEP-OK|STEP-FAILED) ' /mnt/work/ab-a1/logs/job.log
++ N=0
++ touch /mnt/work/ab-a1/.pbox-keep
++ KBUILD=/mnt/fcvm-btrfs/kernel-build-host
++ M=/mnt/fcvm-btrfs/rr-fcvm
++ mkdir -p /mnt/work/ab-a1/done
+++ cat /mnt/work/ab-a1/expected-kernel
++ want=
++ '[' -z '' ']'
++ '[' -e /var/tmp/ab-stage1-done ']'
++ cloud-init status --wait
+......................status: done
++ sudo apt-get -o DPkg::Lock::Timeout=900 update -q
+Hit:1 http://us-east-2.ec2.ports.ubuntu.com/ubuntu-ports noble InRelease
+Hit:2 http://us-east-2.ec2.ports.ubuntu.com/ubuntu-ports noble-updates InRelease
+Hit:3 http://us-east-2.ec2.ports.ubuntu.com/ubuntu-ports noble-backports InRelease
+Hit:4 http://ports.ubuntu.com/ubuntu-ports noble-security InRelease
+Reading package lists...
++ sudo apt-get -o DPkg::Lock::Timeout=900 install -y -q build-essential git jq pkg-config uidmap slirp4netns btrfs-progs fuse3 libfuse3-dev libclang-dev clang musl-tools iproute2 iptables passt dnsmasq qemu-utils e2fsprogs parted patch podman skopeo busybox-static cpio zstd autoconf automake libtool cmake libseccomp-dev nfs-kernel-server iperf3 auditd flex bison bc libelf-dev libssl-dev sysstat libdw-dev debhelper rsync kmod dpkg-dev
++ sudo usermod -aG kvm ubuntu
++ sudo loginctl enable-linger ubuntu
++ store
++ mountpoint -q /mnt/fcvm-btrfs
++ sudo mkdir -p /mnt/fcvm-btrfs
++ '[' -f /mnt/nvme/ab-a1/fcvm-btrfs.img ']'
++ sudo truncate -s 1400G /mnt/nvme/ab-a1/fcvm-btrfs.img
++ sudo mkfs.btrfs -q -f /mnt/nvme/ab-a1/fcvm-btrfs.img
++ sudo mount -o loop /mnt/nvme/ab-a1/fcvm-btrfs.img /mnt/fcvm-btrfs
++ sudo chown ubuntu:ubuntu /mnt/fcvm-btrfs
++ host
++ sudo tee /etc/sysctl.d/99-fcvm.conf
++ sudo sysctl -q -p /etc/sysctl.d/99-fcvm.conf
++ grep -Eq '^[[:space:]]*user_allow_other[[:space:]]*$' /etc/fuse.conf
++ echo user_allow_other
++ sudo tee -a /etc/fuse.conf
+user_allow_other
++ '[' -e /dev/userfaultfd ']'
++ sudo chmod 666 /dev/userfaultfd /dev/kvm
++ sudo sysctl -q -w vm.unprivileged_userfaultfd=1
++ cat /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
+0
++ ip -6 -o addr show
++ awk '{print $2, "scope", $6}'
++ sort
++ uniq -c
+      1 enP3s41 scope global
+      1 enP3s41 scope link
+      1 lo scope host
++ command -v cargo
++ '[' -x /home/ubuntu/.cargo/bin/cargo ']'
++ curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs
++ sh -s -- -y
+info: downloading installer
+info: profile set to default
+info: default host tuple is aarch64-unknown-linux-gnu
+info: syncing channel updates for stable-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-27 for version 1.100.1 (20ddd0171 2026-11-25)
+info: downloading 6 components
+info: default toolchain set to stable-aarch64-unknown-linux-gnu
+
+  stable-aarch64-unknown-linux-gnu installed - rustc 1.100.1 (20ddd0171 2026-11-25)
+
+
+Rust is installed now. Great!
+
+To get started you may need to restart your current shell.
+This would reload your PATH environment variable to include
+Cargo's bin directory ($HOME/.cargo/bin).
+
+To configure your current shell, you need to source the
+corresponding env file under $HOME/.cargo.
+
+Consider running the right command for your shell (note the leading DOT):
+. "$HOME/.cargo/env" # For sh/ash/dash/pdksh/bash
+cargo:rerun-if-env-changed=CC_aarch64-unknown-linux-gnu
+CC_aarch64-unknown-linux-gnu = None
+cargo:rerun-if-env-changed=CC_aarch64_unknown_linux_gnu
+CC_aarch64_unknown_linux_gnu = None
+cargo:rerun-if-env-changed=HOST_CC
+HOST_CC = None
+cargo:rerun-if-env-changed=CC
+CC = None
+cargo:rerun-if-env-changed=CC_ENABLE_DEBUG_OUTPUT
+cargo:rerun-if-env-changed=CPATH
+cargo:rerun-if-env-changed=C_INCLUDE_PATH
+cargo:rerun-if-env-changed=CPLUS_INCLUDE_PATH
+cargo:rerun-if-env-changed=OBJC_INCLUDE_PATH
+cargo:rerun-if-env-changed=OBJCPLUS_INCLUDE_PATH
+cargo:rerun-if-env-changed=COMPILER_PATH
+cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH
+cargo:rerun-if-env-changed=GCC_EXEC_PREFIX
+cargo:rerun-if-env-changed=CRATE_CC_NO_DEFAULTS
+CRATE_CC_NO_DEFAULTS = None
+cargo:rerun-if-env-changed=CFLAGS
+CFLAGS = None
+cargo:rerun-if-env-changed=HOST_CFLAGS
+HOST_CFLAGS = None
+cargo:rerun-if-env-changed=CFLAGS_aarch64_unknown_linux_gnu
+CFLAGS_aarch64_unknown_linux_gnu = None
+cargo:rerun-if-env-changed=CFLAGS_aarch64-unknown-linux-gnu
+CFLAGS_aarch64-unknown-linux-gnu = None
++ '[' -d /mnt/fcvm-btrfs/rr-fcvm ']'
++ git clone -q https://github.com/ejc3/fcvm.git /mnt/fcvm-btrfs/rr-fcvm
++ pkill -f 'l3/prep[.]sh'
++ pkill -x cargo
++ pkill -x rustc
++ sleep 2
++ cd /mnt/fcvm-btrfs/rr-fcvm
++ git fetch -q origin
++ git checkout -q -f 8f213f7695d259b149570249eb824c59b247bf59
+++ git -C /mnt/fcvm-btrfs/rr-fcvm rev-parse HEAD
++ '[' 8f213f7695d259b149570249eb824c59b247bf59 = 8f213f7695d259b149570249eb824c59b247bf59 ']'
++ cd /mnt/fcvm-btrfs/rr-fcvm
++ git log --oneline -1
+8f213f76 Docs: give the filter that selects the nested tests
++ python3 scripts/check-runner-kernel.py --print-expected
++ tee /mnt/work/ab-a1/expected-kernel
+7.3.8-fcvm-9314919b1a46
++ case "$(cat "$W/expected-kernel")" in
+++ cat /mnt/work/ab-a1/expected-kernel
++ step install-host-kernel 'cd /mnt/fcvm-btrfs/rr-fcvm && make install-host-kernel'
++ '[' -e /mnt/work/ab-a1/logs/RECLAIM ']'
++ N=1
++ local name=install-host-kernel
++ shift
++ local rc=0
+++ date -u +%T
++ echo '=== STEP 1 install-host-kernel: cd /mnt/fcvm-btrfs/rr-fcvm && make install-host-kernel (14:47:26)'
+=== STEP 1 install-host-kernel: cd /mnt/fcvm-btrfs/rr-fcvm && make install-host-kernel (14:47:26)
++ bash -c '. /home/ubuntu/.cargo/env; cd /mnt/fcvm-btrfs/rr-fcvm && make install-host-kernel'
+++ printf %02d 1
++ '[' 0 -eq 0 ']'
+++ date -u +%T
++ echo 'STEP-OK 1 install-host-kernel (15:01:12)'
+STEP-OK 1 install-host-kernel (15:01:12)
++ cat /proc/loadavg
+25.63 39.45 21.61 1/1131 470991
++ df -h /mnt/fcvm-btrfs
++ tail -1
+/dev/loop3      1.4T   19G  1.4T   2% /mnt/fcvm-btrfs
++ mkdir -p /mnt/work/ab-a1/done /mnt/work/ab-a1/test-logs
+++ date -u +%F_%T
+++ uname -r
++ echo 'rc=0 2026-12-12_15:01:12 7.0.0-1018-aws'
+++ sudo ls -A /tmp/fcvm-test-logs
++ '[' -n '' ']'
++ return 0
++ step boot-line 'bash /mnt/work/ab-a1/payload/bootline.sh /mnt/fcvm-btrfs/rr-fcvm'
++ '[' -e /mnt/work/ab-a1/logs/RECLAIM ']'
++ N=2
++ local name=boot-line
++ shift
++ local rc=0
+++ date -u +%T
++ echo '=== STEP 2 boot-line: bash /mnt/work/ab-a1/payload/bootline.sh /mnt/fcvm-btrfs/rr-fcvm (15:01:12)'
+=== STEP 2 boot-line: bash /mnt/work/ab-a1/payload/bootline.sh /mnt/fcvm-btrfs/rr-fcvm (15:01:12)
++ bash -c '. /home/ubuntu/.cargo/env; bash /mnt/work/ab-a1/payload/bootline.sh /mnt/fcvm-btrfs/rr-fcvm'
+++ printf %02d 2
++ '[' 0 -eq 0 ']'
+++ date -u +%T
++ echo 'STEP-OK 2 boot-line (15:01:12)'
+STEP-OK 2 boot-line (15:01:12)
++ cat /proc/loadavg
+25.63 39.45 21.61 1/1131 471641
++ df -h /mnt/fcvm-btrfs
++ tail -1
+/dev/loop3      1.4T   19G  1.4T   2% /mnt/fcvm-btrfs
++ mkdir -p /mnt/work/ab-a1/done /mnt/work/ab-a1/test-logs
+++ date -u +%F_%T
+++ uname -r
++ echo 'rc=0 2026-12-12_15:01:12 7.0.0-1018-aws'
+++ sudo ls -A /tmp/fcvm-test-logs
++ '[' -n '' ']'
++ return 0
++ step boot-entry 'ls /boot | grep -E '\''vmlinuz|Image'\''; sudo grub-editenv list; grep -E '\''^GRUB_(DEFAULT|CMDLINE)'\'' /etc/default/grub /etc/default/grub.d/* 2>/dev/null'
++ '[' -e /mnt/work/ab-a1/logs/RECLAIM ']'
++ N=3
++ local name=boot-entry
++ shift
++ local rc=0
+++ date -u +%T
++ echo '=== STEP 3 boot-entry: ls /boot | grep -E '\''vmlinuz|Image'\''; sudo grub-editenv list; grep -E '\''^GRUB_(DEFAULT|CMDLINE)'\'' /etc/default/grub /etc/default/grub.d/* 2>/dev/null (15:01:12)'
+=== STEP 3 boot-entry: ls /boot | grep -E 'vmlinuz|Image'; sudo grub-editenv list; grep -E '^GRUB_(DEFAULT|CMDLINE)' /etc/default/grub /etc/default/grub.d/* 2>/dev/null (15:01:12)
++ bash -c '. /home/ubuntu/.cargo/env; ls /boot | grep -E '\''vmlinuz|Image'\''; sudo grub-editenv list; grep -E '\''^GRUB_(DEFAULT|CMDLINE)'\'' /etc/default/grub /etc/default/grub.d/* 2>/dev/null'
+++ printf %02d 3
++ '[' 0 -eq 0 ']'
+++ date -u +%T
++ echo 'STEP-OK 3 boot-entry (15:01:12)'
+STEP-OK 3 boot-entry (15:01:12)
++ cat /proc/loadavg
+25.63 39.45 21.61 1/1131 471659
++ df -h /mnt/fcvm-btrfs
++ tail -1
+/dev/loop3      1.4T   19G  1.4T   2% /mnt/fcvm-btrfs
++ mkdir -p /mnt/work/ab-a1/done /mnt/work/ab-a1/test-logs
+++ date -u +%F_%T
+++ uname -r
++ echo 'rc=0 2026-12-12_15:01:12 7.0.0-1018-aws'
+++ sudo ls -A /tmp/fcvm-test-logs
++ '[' -n '' ']'
++ return 0
++ grep -q ' /mnt/nvme ' /etc/fstab
++ sudo tee -a /etc/fstab
++++ findmnt -no SOURCE /mnt/nvme
+++ sudo blkid -s UUID -o value /dev/md127
++ echo 'UUID=9d7b06c1-e2b4-45b7-8296-fc4854a14c9b /mnt/nvme ext4 defaults,nofail 0 2'
+UUID=9d7b06c1-e2b4-45b7-8296-fc4854a14c9b /mnt/nvme ext4 defaults,nofail 0 2
++ sudo tee /etc/systemd/system/ab-job.service
+++ id -u
+++ id -u
+++ id -u
++ sudo systemctl daemon-reload
++ sudo systemctl enable ab-job.service
+Created symlink /etc/systemd/system/multi-user.target.wants/ab-job.service → /etc/systemd/system/ab-job.service.
++ date -u
++ sudo touch /var/tmp/ab-stage1-done
++ sync
+++ date -u +%T
++ echo 'STEP-OK 4 rebooting (15:01:13)'
+STEP-OK 4 rebooting (15:01:13)
++ sudo systemctl reboot
++ exit 0
++ date -u
+Sat Dec 12 15:06:35 UTC 2026
++ uname -r
+7.3.8-fcvm-9314919b1a46
++ cat /proc/cmdline
+BOOT_IMAGE=/vmlinuz-7.3.8-fcvm-9314919b1a46 root=PARTUUID=4a97390b-26c9-47aa-b101-9ba89402987b ro console=tty1 console=ttyS0 nvme_core.io_timeout=4294967295 kvm-arm.mode=nested numa=off arm64.nv2 panic=-1
++ export DEBIAN_FRONTEND=noninteractive
++ DEBIAN_FRONTEND=noninteractive
+++ seq 1 300
++ for i in $(seq 1 300)
++ mountpoint -q /mnt/nvme
++ break
++ mountpoint -q /mnt/nvme
++ echo '/mnt/nvme mounted after 1 s'
+/mnt/nvme mounted after 1 s
++ BIG=/mnt/nvme/ab-a1
++ sudo mkdir -p /mnt/nvme/ab-a1
++ sudo chown ubuntu:ubuntu /mnt/nvme/ab-a1
+++ grep -a -c -E '^(STEP-OK|STEP-FAILED) ' /mnt/work/ab-a1/logs/job.log
++ N=4
++ touch /mnt/work/ab-a1/.pbox-keep
++ KBUILD=/mnt/fcvm-btrfs/kernel-build-host
++ M=/mnt/fcvm-btrfs/rr-fcvm
++ mkdir -p /mnt/work/ab-a1/done
+++ cat /mnt/work/ab-a1/boot-expect
+++ cat /mnt/work/ab-a1/expected-kernel
++ want=7.3.8-fcvm-9314919b1a46
++ '[' -z 7.3.8-fcvm-9314919b1a46 ']'
+++ uname -r
++ '[' 7.3.8-fcvm-9314919b1a46 '!=' 7.3.8-fcvm-9314919b1a46 ']'
++ . /home/ubuntu/.cargo/env
+++ case ":${PATH}:" in
+++ export PATH=/home/ubuntu/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/snap/bin
+++ PATH=/home/ubuntu/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/snap/bin
++ store
++ mountpoint -q /mnt/fcvm-btrfs
++ sudo mkdir -p /mnt/fcvm-btrfs
++ '[' -f /mnt/nvme/ab-a1/fcvm-btrfs.img ']'
++ sudo mount -o loop /mnt/nvme/ab-a1/fcvm-btrfs.img /mnt/fcvm-btrfs
++ sudo chown ubuntu:ubuntu /mnt/fcvm-btrfs
++ host
++ sudo tee /etc/sysctl.d/99-fcvm.conf
++ sudo sysctl -q -p /etc/sysctl.d/99-fcvm.conf
+sysctl: cannot stat /proc/sys/kernel/unprivileged_userns_clone: No such file or directory
+sysctl: cannot stat /proc/sys/kernel/apparmor_restrict_unprivileged_userns: No such file or directory
++ grep -Eq '^[[:space:]]*user_allow_other[[:space:]]*$' /etc/fuse.conf
++ '[' -e /dev/userfaultfd ']'
++ sudo chmod 666 /dev/userfaultfd /dev/kvm
++ sudo sysctl -q -w vm.unprivileged_userfaultfd=1
++ cat /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
+0
++ ip -6 -o addr show
++ awk '{print $2, "scope", $6}'
++ sort
++ uniq -c
+      1 enP3s41 scope link
+      1 lo scope host
++ MAINC=8f213f7695d259b149570249eb824c59b247bf59
++ REV=f964846eb3cf3437abe93a64cd858c0f71938200
+++ cat /mnt/work/ab-a1/boot-expect
+++ cat /mnt/work/ab-a1/expected-kernel
++ want=7.3.8-fcvm-9314919b1a46
+++ uname -r
++ have=7.3.8-fcvm-9314919b1a46
++ '[' 7.3.8-fcvm-9314919b1a46 '!=' 7.3.8-fcvm-9314919b1a46 ']'
++ case "$have" in
+++ date -u +%T
+++ tr ' ' '\n'
+++ grep -E '^(kvm-arm.mode|arm64.nv2|numa)'
+++ tr '\n' ' '
++ echo 'STEP-OK kernel 7.3.8-fcvm-9314919b1a46 is this boot'\''s host kernel (15:06:36) | cmdline kept: kvm-arm.mode=nested numa=off arm64.nv2 '
+STEP-OK kernel 7.3.8-fcvm-9314919b1a46 is this boot's host kernel (15:06:36) | cmdline kept: kvm-arm.mode=nested numa=off arm64.nv2 
++ sudo systemctl disable ab-job.service
+Removed "/etc/systemd/system/multi-user.target.wants/ab-job.service".
++ mkdir -p /mnt/work/ab-a1/test-logs /mnt/work/ab-a1/done
+++ curl -fsS -m 3 -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 300' http://169.254.169.254/latest/api/token
++ tok=AQAEAATxFjm0CAP1a6jytI9YmWs8vKFKl5WWJaedxkktXl7JeH8Zyg==
+++ curl -fsS -m 3 -H 'X-aws-ec2-metadata-token: AQAEAATxFjm0CAP1a6jytI9YmWs8vKFKl5WWJaedxkktXl7JeH8Zyg==' http://169.254.169.254/latest/meta-data/instance-type
++ ITYPE=m8gd.metal-24xl
++ '[' m8gd.metal-24xl = m8gd.metal-24xl ']'
++ for try in 1 2 3
+++ cat /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
++ '[' 0 = 34000 ']'
++ '[' 1 = 1 ']'
++ echo 34000
++ sudo tee /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
+++ cat /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
++ got=34000
++ '[' 34000 = 34000 ']'
++ break
++ '[' 34000 = 34000 ']'
++ sudo tee /etc/sysctl.d/98-fcvm-renders.conf
++ sudo sysctl -q -p /etc/sysctl.d/98-fcvm-renders.conf
+++ python3 -c 'import sys; sys.path.insert(0, '\''/mnt/fcvm-btrfs/rr-fcvm/bench/chromium'\''); import renders_host_record as r; print(r.kept_parameters(open('\''/proc/cmdline'\'').read()))'
++ kept='kvm-arm.mode=nested numa=off arm64.nv2'
++ '[' 'kvm-arm.mode=nested numa=off arm64.nv2' = 'kvm-arm.mode=nested numa=off arm64.nv2' ']'
+++ nproc
+++ awk '/MemTotal/{printf "%.0f GiB", $2/1048576}' /proc/meminfo
+++ cut '-d ' -f1-3 /proc/loadavg
++ echo 'VALIDATE host: m8gd.metal-24xl | kernel 7.3.8-fcvm-9314919b1a46 | huge pages 34000 | 96 CPUs | 377 GiB | load 0.08 0.02 0.01'
+VALIDATE host: m8gd.metal-24xl | kernel 7.3.8-fcvm-9314919b1a46 | huge pages 34000 | 96 CPUs | 377 GiB | load 0.08 0.02 0.01
+++ date -u +%T
++ echo 'VALIDATE host ready; the queue takes over (15:06:37)'
+VALIDATE host ready; the queue takes over (15:06:37)
++ exec python3 -u /mnt/work/ab-a1/payload/abq.py /mnt/work/ab-a1 /mnt/fcvm-btrfs/rr-fcvm m8gd.metal-24xl
+=== PREP 6bb1c47c7: build, setup-default, image, warm-up (15:06:38)
+STEP-OK prep 6bb1c47c7 rc=0 in 609 s (15:16:47)
+VALIDATE quiet before ab1-O-one: idle 99.94% of 96 CPUs over the 60 s ending 2026-12-12T15:17:47Z; load average 1.60 1.98 1.38; fcvm or firecracker processes 0; free 2 MiB pages 34000 (15:17:47)
+=== RUN ab1-O-one (6bb1c47c7 one, try 1): MAX_FCVM=4 MAX_ENGINES=0 LEVELS=1,0 SECONDS_RUN=180 (15:17:47)
+RATE ab1-O-one 6bb1c47c7 one: median 296.0 ms, p90 1090.2 ms, 2.15/s, 322 renders, 0 failed (15:20:49)
+VALIDATE quiet before ab1-O-alone: idle 99.99% of 96 CPUs over the 60 s ending 2026-12-12T15:21:49Z; load average 1.09 2.00 1.57; fcvm or firecracker processes 0; free 2 MiB pages 34000 (15:21:49)
+=== RUN ab1-O-alone (6bb1c47c7 alone, try 1): MAX_FCVM=40 MAX_ENGINES=0 LEVELS=16,0 SECONDS_RUN=300 (15:21:49)
+RATE ab1-O-alone 6bb1c47c7 alone: median 369.5 ms, p90 1331.7 ms, 27.09/s, 6501 renders, 0 failed (15:26:51)
+=== PREP 8f213f769: build, setup-default, image, warm-up (15:26:52)
+REQUEUE stopping the queue after ab1-O-alone (15:26:53)
+REQUEUE started abq.py again as ab-q2 (15:26:53)
+=== PREP 8f213f769: build, setup-default, image, warm-up (15:26:53)
+STEP-OK prep 8f213f769 rc=0 in 554 s (15:36:07)
+VALIDATE quiet before ab1-N-one: idle 99.99% of 96 CPUs over the 60 s ending 2026-12-12T15:37:07Z; load average 0.85 5.60 8.46; fcvm or firecracker processes 0; free 2 MiB pages 34000 (15:37:07)
+=== RUN ab1-N-one (8f213f769 one, try 1): MAX_FCVM=4 MAX_ENGINES=0 LEVELS=1,0 SECONDS_RUN=180 (15:37:07)
+RATE ab1-N-one 8f213f769 one: median 373.4 ms, p90 1151.5 ms, 1.82/s, 273 renders, 0 failed (15:40:09)
+VALIDATE quiet before ab1-N-alone: idle 99.99% of 96 CPUs over the 60 s ending 2026-12-12T15:41:09Z; load average 0.64 3.16 6.82; fcvm or firecracker processes 0; free 2 MiB pages 34000 (15:41:09)
+=== RUN ab1-N-alone (8f213f769 alone, try 1): MAX_FCVM=40 MAX_ENGINES=0 LEVELS=16,0 SECONDS_RUN=300 (15:41:09)
+RATE ab1-N-alone 8f213f769 alone: median 420.3 ms, p90 1337.3 ms, 25.45/s, 6108 renders, 0 failed (15:46:11)
+VALIDATE quiet before ab2-O-one: idle 100.00% of 96 CPUs over the 60 s ending 2026-12-12T15:47:11Z; load average 16.54 22.84 15.40; fcvm or firecracker processes 0; free 2 MiB pages 34000 (15:47:11)
+=== RUN ab2-O-one (6bb1c47c7 one, try 1): MAX_FCVM=4 MAX_ENGINES=0 LEVELS=1,0 SECONDS_RUN=180 (15:47:11)
+STEP-FAILED ab2-O-one try 1 rc=2: discarded whole, run again (15:47:12)
+REQUEUE stopped the queue by hand: ab2-O-one cannot run, the state layout (15:5x)
+REQUEUE started abq.py again as ab-q3, with the VM state reset before each run (15:48:15)
+VALIDATE quiet before ab2-O-one: idle 100.00% of 96 CPUs over the 60 s ending 2026-12-12T15:49:15Z; load average 2.06 15.04 13.46; fcvm or firecracker processes 0; free 2 MiB pages 34000 (15:49:15)
+VALIDATE ab2-O-one: removed the empty VM state directory /mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/state (layout 3) (15:49:15)
+=== RUN ab2-O-one (6bb1c47c7 one, try 1): MAX_FCVM=4 MAX_ENGINES=0 LEVELS=1,0 SECONDS_RUN=180 (15:49:15)
+RATE ab2-O-one 6bb1c47c7 one: median 283.5 ms, p90 1077.7 ms, 2.15/s, 322 renders, 0 failed (15:52:16)
+VALIDATE quiet before ab2-O-alone: idle 99.99% of 96 CPUs over the 60 s ending 2026-12-12T15:53:17Z; load average 1.01 7.71 10.83; fcvm or firecracker processes 0; free 2 MiB pages 34000 (15:53:17)
+VALIDATE ab2-O-alone: removed the empty VM state directory /mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/state (layout 2) (15:53:17)
+=== RUN ab2-O-alone (6bb1c47c7 alone, try 1): MAX_FCVM=40 MAX_ENGINES=0 LEVELS=16,0 SECONDS_RUN=300 (15:53:17)
+RATE ab2-O-alone 6bb1c47c7 alone: median 366.2 ms, p90 1330.4 ms, 27.08/s, 6500 renders, 0 failed (15:58:19)
+VALIDATE quiet before ab2-N-one: idle 99.99% of 96 CPUs over the 60 s ending 2026-12-12T15:59:19Z; load average 17.61 27.39 19.88; fcvm or firecracker processes 0; free 2 MiB pages 34000 (15:59:19)
+VALIDATE ab2-N-one: removed the empty VM state directory /mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/state (layout 2) (15:59:19)
+=== RUN ab2-N-one (8f213f769 one, try 1): MAX_FCVM=4 MAX_ENGINES=0 LEVELS=1,0 SECONDS_RUN=180 (15:59:19)
+RATE ab2-N-one 8f213f769 one: median 382.1 ms, p90 1156.0 ms, 1.82/s, 273 renders, 0 failed (16:02:21)
+VALIDATE quiet before ab2-N-alone: idle 99.99% of 96 CPUs over the 60 s ending 2026-12-12T16:03:21Z; load average 1.06 13.14 15.74; fcvm or firecracker processes 0; free 2 MiB pages 34000 (16:03:21)
+VALIDATE ab2-N-alone: removed the empty VM state directory /mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/state (layout 3) (16:03:21)
+=== RUN ab2-N-alone (8f213f769 alone, try 1): MAX_FCVM=40 MAX_ENGINES=0 LEVELS=16,0 SECONDS_RUN=300 (16:03:21)
+RATE ab2-N-alone 8f213f769 alone: median 421.1 ms, p90 1332.8 ms, 25.58/s, 6139 renders, 0 failed (16:08:23)
+BISECT A/B one-fcvm medians: O [296.0, 283.5] N [373.4, 382.1], gap 88.0 ms (16:08:23)
+=== PREP e4af86b23: build, setup-default, image, warm-up (16:08:24)
+VALIDATE prep e4af86b23: removed the empty VM state directory /mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/state (layout 3) (16:14:45)
+STEP-OK prep e4af86b23 rc=0 in 447 s (16:15:50)
+VALIDATE quiet before fo1-P-one: idle 100.00% of 96 CPUs over the 60 s ending 2026-12-12T16:16:50Z; load average 0.82 6.68 13.62; fcvm or firecracker processes 0; free 2 MiB pages 34000 (16:16:50)
+VALIDATE fo1-P-one: removed the empty VM state directory /mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/state (layout 3) (16:16:50)
+=== RUN fo1-P-one (e4af86b23 one, try 1): MAX_FCVM=4 MAX_ENGINES=0 LEVELS=1,0 SECONDS_RUN=180 (16:16:50)
+RATE fo1-P-one e4af86b23 one: median 303.2 ms, p90 1067.6 ms, 2.17/s, 325 renders, 0 failed (16:19:52)
+=== PREP f69d10878: build, setup-default, image, warm-up (16:19:52)
+VALIDATE prep f69d10878: removed the empty VM state directory /mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/state (layout 3) (16:26:15)
+STEP-OK prep f69d10878 rc=0 in 449 s (16:27:21)
+VALIDATE quiet before fo1-C-one: idle 99.99% of 96 CPUs over the 60 s ending 2026-12-12T16:28:21Z; load average 0.80 2.10 7.44; fcvm or firecracker processes 0; free 2 MiB pages 34000 (16:28:21)
+VALIDATE fo1-C-one: removed the empty VM state directory /mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/state (layout 3) (16:28:21)
+=== RUN fo1-C-one (f69d10878 one, try 1): MAX_FCVM=4 MAX_ENGINES=0 LEVELS=1,0 SECONDS_RUN=180 (16:28:21)
+RATE fo1-C-one f69d10878 one: median 380.2 ms, p90 1145.1 ms, 1.82/s, 271 renders, 0 failed (16:31:23)
+VALIDATE quiet before fo2-P-one: idle 99.99% of 96 CPUs over the 60 s ending 2026-12-12T16:32:23Z; load average 3.27 2.92 6.54; fcvm or firecracker processes 0; free 2 MiB pages 34000 (16:32:23)
+VALIDATE fo2-P-one: removed the empty VM state directory /mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/state (layout 3) (16:32:23)
+=== RUN fo2-P-one (e4af86b23 one, try 1): MAX_FCVM=4 MAX_ENGINES=0 LEVELS=1,0 SECONDS_RUN=180 (16:32:23)
+RATE fo2-P-one e4af86b23 one: median 291.5 ms, p90 1066.8 ms, 2.15/s, 323 renders, 0 failed (16:35:24)
+VALIDATE quiet before fo2-C-one: idle 99.99% of 96 CPUs over the 60 s ending 2026-12-12T16:36:24Z; load average 1.02 2.33 5.50; fcvm or firecracker processes 0; free 2 MiB pages 34000 (16:36:24)
+VALIDATE fo2-C-one: removed the empty VM state directory /mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/state (layout 3) (16:36:24)
+=== RUN fo2-C-one (f69d10878 one, try 1): MAX_FCVM=4 MAX_ENGINES=0 LEVELS=1,0 SECONDS_RUN=180 (16:36:24)
+RATE fo2-C-one f69d10878 one: median 382.9 ms, p90 1150.1 ms, 1.81/s, 270 renders, 0 failed (16:39:27)
+BISECT focus f69d10878 against its parent e4af86b23: one-fcvm P [303.2, 291.5] C [380.2, 382.9], C minus P 84.2 ms of the A/B's 88.0 ms (16:39:27)
+BISECT named: f69d10878 accounts for 84.2 of 88.0 ms; the rest of the bisect is skipped (16:39:27)
+BISECT first bad first-parent commit f69d10878 (Merge pull request #2469 from ejc3/pasta-free); last good e4af86b23 (16:39:27)
+VALIDATE quiet before fx1-N-one: idle 99.99% of 96 CPUs over the 60 s ending 2026-12-12T16:40:27Z; load average 0.59 1.71 4.54; fcvm or firecracker processes 0; free 2 MiB pages 34000 (16:40:27)
+VALIDATE fx1-N-one: removed the empty VM state directory /mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/state (layout 3) (16:40:27)
+=== RUN fx1-N-one (8f213f769 one, try 1): MAX_FCVM=4 MAX_ENGINES=0 LEVELS=1,0 SECONDS_RUN=180 (16:40:27)
+RATE fx1-N-one 8f213f769 one: median 365.4 ms, p90 1178.1 ms, 1.81/s, 272 renders, 0 failed (16:43:29)
+=== PREP fcac68b4d: build, setup-default, image, warm-up (16:43:29)
+VALIDATE prep fcac68b4d: removed the empty VM state directory /mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/state (layout 3) (16:49:51)
+STEP-OK prep fcac68b4d rc=0 in 447 s (16:50:57)
+VALIDATE quiet before fx1-F-one: idle 99.99% of 96 CPUs over the 60 s ending 2026-12-12T16:51:57Z; load average 0.79 1.58 3.05; fcvm or firecracker processes 0; free 2 MiB pages 34000 (16:51:57)
+VALIDATE fx1-F-one: removed the empty VM state directory /mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/state (layout 3) (16:51:57)
+=== RUN fx1-F-one (fcac68b4d one, try 1): MAX_FCVM=4 MAX_ENGINES=0 LEVELS=1,0 SECONDS_RUN=180 (16:51:57)
+RATE fx1-F-one fcac68b4d one: median 297.1 ms, p90 1072.9 ms, 2.16/s, 324 renders, 0 failed (16:54:59)
+VALIDATE quiet before fx2-N-one: idle 100.00% of 96 CPUs over the 60 s ending 2026-12-12T16:55:59Z; load average 0.85 1.61 2.75; fcvm or firecracker processes 0; free 2 MiB pages 34000 (16:55:59)
+VALIDATE fx2-N-one: removed the empty VM state directory /mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/state (layout 3) (16:55:59)
+=== RUN fx2-N-one (8f213f769 one, try 1): MAX_FCVM=4 MAX_ENGINES=0 LEVELS=1,0 SECONDS_RUN=180 (16:55:59)
+RATE fx2-N-one 8f213f769 one: median 374.4 ms, p90 1160.4 ms, 1.82/s, 273 renders, 0 failed (16:59:01)
+VALIDATE quiet before fx2-F-one: idle 99.99% of 96 CPUs over the 60 s ending 2026-12-12T17:00:01Z; load average 0.69 1.52 2.48; fcvm or firecracker processes 0; free 2 MiB pages 34000 (17:00:01)
+VALIDATE fx2-F-one: removed the empty VM state directory /mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/state (layout 3) (17:00:01)
+=== RUN fx2-F-one (fcac68b4d one, try 1): MAX_FCVM=4 MAX_ENGINES=0 LEVELS=1,0 SECONDS_RUN=180 (17:00:01)
+RATE fx2-F-one fcac68b4d one: median 299.3 ms, p90 1064.2 ms, 2.17/s, 325 renders, 0 failed (17:03:02)
+BISECT fix fcac68b4d against N 8f213f769: one-fcvm N [365.4, 374.4] F [297.1, 299.3] (17:03:02)
+JOB-END-R (queue finished) Sat Dec 12 17:03:02 2026 (17:03:02)

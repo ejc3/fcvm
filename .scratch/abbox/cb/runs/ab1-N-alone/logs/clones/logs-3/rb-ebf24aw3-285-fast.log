@@ -1,0 +1,111 @@
+2026-12-12T15:45:07.234680Z DEBUG fcvm::cgroup: staying in the cgroup fcvm was started in reason=FCVM_CGROUP_PARENT=none
+2026-12-12T15:45:07.234884Z DEBUG fcvm::state::manager: load_state_by_pid: searching for VM pid=581768
+2026-12-12T15:45:07.235162Z  INFO fcvm::commands::snapshot: Cloning VM from serve PID 581768 (snapshot: ab-8f213f769)
+2026-12-12T15:45:07.235225Z DEBUG fcvm::commands::common: acquired per-snapshot lock lock=/mnt/fcvm-btrfs/snapshots/ab-8f213f769.lock exclusive=false
+2026-12-12T15:45:07.235355Z  INFO fcvm::commands::snapshot: loaded snapshot configuration snapshot=ab-8f213f769 image=localhost/chromium-bench-req vcpu=4 mem_mib=1024
+2026-12-12T15:45:07.235676Z  INFO fcvm::setup::rootfs: loaded rootfs config config_file=/mnt/fcvm-btrfs/cargo-target/8f213f769-ff34309b/release/build-config/rootfs-config.toml config_sha=3b87dde78503
+2026-12-12T15:45:07.235954Z  INFO fcvm::setup::rootfs: loaded rootfs config config_file=/mnt/fcvm-btrfs/cargo-target/8f213f769-ff34309b/release/build-config/rootfs-config.toml config_sha=3b87dde78503
+2026-12-12T15:45:07.236596Z  INFO fcvm::setup::rootfs: loaded rootfs config config_file=/mnt/fcvm-btrfs/cargo-target/8f213f769-ff34309b/release/build-config/rootfs-config.toml config_sha=3b87dde78503
+2026-12-12T15:45:07.239013Z DEBUG fcvm::version_cache: binary derivation cache hit (disk) bin=/mnt/fcvm-btrfs/image-cache/a44df12b645180125ccd029032d91bce972172bdc36428a532389e78da5089ec.storage-v2.img namespace="image-disk-sha256-v1:a5682524e848262b6eb769e2633ab557"
+2026-12-12T15:45:07.239192Z DEBUG fcvm::state::manager: save_state: starting save vm_id=vm-edcd41526b954a8fa7c8878f38a47096 pid=Some(944527) state_dir=/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/state
+2026-12-12T15:45:07.239414Z DEBUG fcvm::state::manager: save_state: successfully saved state vm_id=vm-edcd41526b954a8fa7c8878f38a47096 pid=Some(944527) path=/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/state/vms/30/vm-edcd41526b954a8fa7c8878f38a47096.json
+2026-12-12T15:45:07.239607Z  INFO fcvm::commands::snapshot: connecting to memory server uffd_socket=/mnt/fcvm-btrfs/uffd-ab-8f213f769-581768-207903.sock serve_pid=581768
+2026-12-12T15:45:07.239669Z DEBUG fcvm::version_cache: binary derivation cache hit (disk) bin=/mnt/fcvm-btrfs/firecracker/firecracker-default-dc43889ae449.bin namespace=""
+2026-12-12T15:45:07.239686Z  INFO fcvm::commands::podman::listeners: Output listener started socket=/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/vm/edcd41526b954a8f/vsock.sock_4997
+2026-12-12T15:45:07.239737Z  INFO fcvm::network::egress_proxy: egress proxy started socket=/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/vm/edcd41526b954a8f/vsock.sock_52000
+2026-12-12T15:45:07.240050Z DEBUG fcvm::commands::common: Found Firecracker 1.19.0 at "/mnt/fcvm-btrfs/firecracker/firecracker-default-dc43889ae449.bin"
+2026-12-12T15:45:07.240071Z  INFO fcvm::network::pasta: setting up rootless networking with pasta (bridge mode) vm_id=vm-edcd41526b954a8fa7c8878f38a47096
+2026-12-12T15:45:07.240077Z  INFO fcvm::network::pasta: network configuration (pasta bridge mode, nsenter health checks) guest_ip=10.0.2.100 gateway=10.0.2.2 loopback_ip=Some("127.0.231.47")
+2026-12-12T15:45:07.240130Z  INFO fcvm::commands::snapshot: network configured for clone tap=tap-vm-edcd4 mac=02:4e:41:7b:b5:30
+2026-12-12T15:45:07.240226Z  INFO fcvm::commands::podman::listeners: Boot-plan listener started (vsock) socket=/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/vm/edcd41526b954a8f/vsock.sock_4995 bytes=284
+2026-12-12T15:45:07.240234Z  INFO fcvm::commands::podman::listeners: Status listener started socket=/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/vm/edcd41526b954a8f/vsock.sock_4999
+2026-12-12T15:45:07.240253Z  INFO fcvm::commands::podman::listeners: Restore-completion listener started (vsock) socket=/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/vm/edcd41526b954a8f/vsock.sock_4994 expected_epoch=53f14133-1f83-449b-b519-9e10ae2b046f
+2026-12-12T15:45:07.240373Z DEBUG fcvm::commands::common: #608 coverage check passed embedded_vm_ids=["vm-6271c6db13a3435c9e186c21a5b97c70"] covered_dirs=["/mnt/fcvm-btrfs/vm-disks/52/vm-6271c6db13a3435c9e186c21a5b97c70"] data_dir=/mnt/fcvm-btrfs
+2026-12-12T15:45:07.240648Z DEBUG fcvm::commands::common: Found Firecracker 1.19.0 at "/mnt/fcvm-btrfs/firecracker/firecracker-default-dc43889ae449.bin"
+2026-12-12T15:45:07.240661Z  INFO fcvm::commands::common: restoring on Firecracker firecracker_bin=/mnt/fcvm-btrfs/firecracker/firecracker-default-dc43889ae449.bin reason="recorded by the snapshot"
+2026-12-12T15:45:07.240721Z  INFO fcvm::commands::common: spawning namespace holder for rootless networking
+2026-12-12T15:45:07.241455Z  INFO fcvm::commands::common: namespace holder started holder_pid=944563
+2026-12-12T15:45:07.244839Z  INFO fcvm::commands::common: extended UID/GID mappings (0-65535) pid=944563
+2026-12-12T15:45:07.244903Z  INFO fcvm::commands::common: namespace holder ready holder_pid=944563 holder_ready_ms=3 unshared_ms=1 mapped_ms=3
+2026-12-12T15:45:07.244915Z  INFO fcvm::storage::disk: creating CoW disk vm_id=vm-edcd41526b954a8fa7c8878f38a47096
+2026-12-12T15:45:07.248372Z  INFO fcvm::storage::disk: created the disk directory as a btrfs subvolume snapshot of the snapshot's base=/mnt/fcvm-btrfs/snapshots/ab-8f213f769/disk/disk.raw disk=/mnt/fcvm-btrfs/vm-disks/30/vm-edcd41526b954a8fa7c8878f38a47096/disks/rootfs.raw duration_ms=3
+2026-12-12T15:45:07.248398Z  INFO fcvm::commands::common: CoW disk prepared from snapshot rootfs=/mnt/fcvm-btrfs/vm-disks/30/vm-edcd41526b954a8fa7c8878f38a47096/disks/rootfs.raw source_disk=/mnt/fcvm-btrfs/snapshots/ab-8f213f769/disk/disk.raw
+2026-12-12T15:45:07.248404Z  INFO fcvm::commands::common: parallel disk + network setup complete holder_pid=944563
+2026-12-12T15:45:07.248415Z  INFO fcvm::commands::common: the snapshot load overrides every source path; the VMM runs without a mount namespace
+2026-12-12T15:45:07.250744Z  INFO fcvm::firecracker::vm: Firecracker Child.id() returned: Some(944575)
+2026-12-12T15:45:07.250783Z  INFO fcvm::network::pasta: starting pasta for rootless networking holder_pid=944563
+2026-12-12T15:45:07.250874Z  INFO fcvm::network::pasta: starting pasta for rootless networking namespace_pid=944563 pasta_tap=pasta0 pid_file=/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/vm/edcd41526b954a8f/pasta.pid host_ipv6=Some("2600:1f16:10c7:8301:87dd:3560:e725:c4d5") port_mappings=1
+2026-12-12T15:45:07.251260Z  INFO fcvm::setup::rootfs: loaded rootfs config config_file=/mnt/fcvm-btrfs/cargo-target/8f213f769-ff34309b/release/build-config/rootfs-config.toml config_sha=3b87dde78503
+2026-12-12T15:45:07.252467Z  INFO fcvm::network::pasta: resolved pasta binary pasta_bin=/mnt/fcvm-btrfs/pasta/pasta-0609b0cba1f2.bin
+2026-12-12T15:45:07.252492Z  INFO fcvm::network::pasta: adding port forward proto=Tcp host_ip=127.0.231.47 host_port=9222 guest=10.0.2.100:9222
+2026-12-12T15:45:07.252500Z DEBUG fcvm::network::pasta: pasta arguments pasta_args=["--foreground", "--quiet", "-P", "/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/vm/edcd41526b954a8f/pasta.pid", "--ns-ifname", "pasta0", "-a", "10.0.2.100", "-n", "255.255.255.0", "-g", "10.0.2.2", "--no-dhcp", "-m", "65520", "-a", "fd00::100", "-g", "fd00::2", "-o", "2600:1f16:10c7:8301:87dd:3560:e725:c4d5", "--no-ra", "--no-dhcpv6", "-D", "none", "-t", "127.0.231.47/9222:9222", "-u", "none", "-T", "none", "-U", "none", "944563"]
+2026-12-12T15:45:07.252512Z DEBUG fcvm::network::pasta: pasta command cmd=Command { std: "/mnt/fcvm-btrfs/pasta/pasta-0609b0cba1f2.bin" "--foreground" "--quiet" "-P" "/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/vm/edcd41526b954a8f/pasta.pid" "--ns-ifname" "pasta0" "-a" "10.0.2.100" "-n" "255.255.255.0" "-g" "10.0.2.2" "--no-dhcp" "-m" "65520" "-a" "fd00::100" "-g" "fd00::2" "-o" "2600:1f16:10c7:8301:87dd:3560:e725:c4d5" "--no-ra" "--no-dhcpv6" "-D" "none" "-t" "127.0.231.47/9222:9222" "-u" "none" "-T" "none" "-U" "none" "944563", kill_on_drop: false }
+2026-12-12T15:45:07.258743Z  INFO fcvm::network::pasta: pasta ready (PID file created)
+2026-12-12T15:45:07.259306Z  INFO fcvm::network::pasta: pasta + bridge setup complete holder_pid=944563
+2026-12-12T15:45:07.259322Z  INFO fcvm::commands::common: loading snapshot with UFFD MINOR backend (shared memfd + UFFDIO_CONTINUE) uffd_socket=/mnt/fcvm-btrfs/uffd-ab-8f213f769-581768-207903.sock
+2026-12-12T15:45:07.263722Z  INFO fcvm::commands::common: snapshot load completed duration_ms=4 track_dirty_pages=false
+2026-12-12T15:45:07.263904Z  INFO fcvm::commands::common: balloon target settled on the restored VM duration_us=154 balloon_mib=None free_page_reporting=false set_by_caller=false
+2026-12-12T15:45:07.264525Z  INFO fcvm::commands::common: VM resume completed duration_ms=0 total_snapshot_ms=4
+2026-12-12T15:45:07.264694Z  INFO fcvm::commands::common: signaled fc-agent via MMDS restore_epoch=53f14133-1f83-449b-b519-9e10ae2b046f clone_ipv6=None
+2026-12-12T15:45:07.264724Z  INFO fcvm::commands::common: Saving fcvm PID: 944527
+2026-12-12T15:45:07.264765Z DEBUG fcvm::state::manager: save_state: starting save vm_id=vm-edcd41526b954a8fa7c8878f38a47096 pid=Some(944527) state_dir=/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/state
+2026-12-12T15:45:07.265024Z DEBUG fcvm::state::manager: save_state: successfully saved state vm_id=vm-edcd41526b954a8fa7c8878f38a47096 pid=Some(944527) path=/mnt/fcvm-btrfs/runtime/boot-f233c1234eab4ef9/state/vms/30/vm-edcd41526b954a8fa7c8878f38a47096.json
+2026-12-12T15:45:07.265051Z  INFO fcvm::firecracker::vm: Firecracker Child.id() returned: Some(944575)
+2026-12-12T15:45:07.269717Z  INFO fcvm::network::egress_proxy: egress proxy: new multiplexed session
+2026-12-12T15:45:07.356361Z DEBUG fcvm::commands::podman::listeners: Output connection established vm_id=vm-edcd41526b954a8fa7c8878f38a47096 connection_count=1
+2026-12-12T15:45:07.356361Z  INFO fcvm::commands::snapshot: fc-agent acknowledged exact restore generation vm_id=vm-edcd41526b954a8fa7c8878f38a47096 restore_epoch=53f14133-1f83-449b-b519-9e10ae2b046f guest_phases={"ack_connect_ms":2.571,"clock_ms":2.822,"egress_wait_ms":0.002,"exec_wait_ms":0.0,"gpu_ms":0.0,"gpus":0,"ipv6_ms":0.0,"neighbor_ms":0.197,"neighbour_pin_ms":2.334,"nfs_ms":0.001,"nfs_renew_failed":false,"nfs_renew_ms":0.0,"tcp_already_gone":0,"tcp_barrier_ms":0.301,"tcp_begin_console_ms":0.014,"tcp_cleanup_ms":1.604,"tcp_cleanup_untimed_ms":0.044,"tcp_complete_console_ms":0.015,"tcp_construct_ms":0.001,"tcp_destroy_datagrams":1,"tcp_destroy_ms":0.397,"tcp_destroyed":9,"tcp_egress_open_ms":0.102,"tcp_gate_arm_ms":0.467,"tcp_gate_egress_commit_ms":0.034,"tcp_gate_egress_read_ms":0.067,"tcp_gate_ingress_commit_ms":0.065,"tcp_gate_ingress_read_ms":0.153,"tcp_gate_netlink":true,"tcp_gate_udp_ipv4_ms":0.46,"tcp_gate_udp_ipv6_ms":0.0,"tcp_gate_verify_ipv4_ms":0.124,"tcp_gate_verify_ipv6_ms":0.105,"tcp_hook_ms":0.001,"tcp_lock_wait_ms":0.017,"tcp_reassert_ms":0.0,"tcp_reopen_ms":0.238,"tcp_verified":true,"tcp_verify_ms":0.246,"total_ms":80.118}
+2026-12-12T15:45:07.356498Z DEBUG fcvm::commands::common: acquired per-VM snapshot lock lock=/mnt/fcvm-btrfs/vm-disks/30/vm-edcd41526b954a8fa7c8878f38a47096/snapshot.lock
+2026-12-12T15:45:07.356863Z  INFO fcvm::commands::snapshot: VM cloned with UFFD memory vm_id=vm-edcd41526b954a8fa7c8878f38a47096 vm_name=rb-ebf24aw3-285-fast
+✓ VM 'rb-ebf24aw3-285-fast' cloned from snapshot 'ab-8f213f769' (UFFD mode)
+  Memory pages served on-demand by UFFD serve process
+  Disk uses CoW overlay
+{"ack_ms":116,"backend":"uffd","guest_phases":{"ack_connect_ms":2.571,"clock_ms":2.822,"egress_wait_ms":0.002,"exec_wait_ms":0.0,"gpu_ms":0.0,"gpus":0,"ipv6_ms":0.0,"neighbor_ms":0.197,"neighbour_pin_ms":2.334,"nfs_ms":0.001,"nfs_renew_failed":false,"nfs_renew_ms":0.0,"tcp_already_gone":0,"tcp_barrier_ms":0.301,"tcp_begin_console_ms":0.014,"tcp_cleanup_ms":1.604,"tcp_cleanup_untimed_ms":0.044,"tcp_complete_console_ms":0.015,"tcp_construct_ms":0.001,"tcp_destroy_datagrams":1,"tcp_destroy_ms":0.397,"tcp_destroyed":9,"tcp_egress_open_ms":0.102,"tcp_gate_arm_ms":0.467,"tcp_gate_egress_commit_ms":0.034,"tcp_gate_egress_read_ms":0.067,"tcp_gate_ingress_commit_ms":0.065,"tcp_gate_ingress_read_ms":0.153,"tcp_gate_netlink":true,"tcp_gate_udp_ipv4_ms":0.46,"tcp_gate_udp_ipv6_ms":0.0,"tcp_gate_verify_ipv4_ms":0.124,"tcp_gate_verify_ipv6_ms":0.105,"tcp_hook_ms":0.001,"tcp_lock_wait_ms":0.017,"tcp_reassert_ms":0.0,"tcp_reopen_ms":0.238,"tcp_verified":true,"tcp_verify_ms":0.246,"total_ms":80.118},"hypervisor":"firecracker","name":"rb-ebf24aw3-285-fast","snapshot":"ab-8f213f769","status":"restored","vm_id":"vm-edcd41526b954a8fa7c8878f38a47096"}
+2026-12-12T15:45:07.356933Z  INFO fcvm::commands::snapshot: fc-agent output connected, exec server ready vm_id=vm-edcd41526b954a8fa7c8878f38a47096
+2026-12-12T15:45:07.356944Z  INFO fcvm::firecracker::vm: Firecracker Child.id() returned: Some(944575)
+2026-12-12T15:45:07.357110Z DEBUG fcvm::commands::podman::listeners: Output line received vm_id=vm-edcd41526b954a8fa7c8878f38a47096 lines_read=1 bytes=74
+2026-12-12T15:45:07.357144Z  INFO fcvm::agent: [fc-agent] output vsock EPOLLERR (transport reset) logged=2026-12-12T15:45:07.273303Z
+2026-12-12T15:45:07.357150Z DEBUG fcvm::commands::podman::listeners: Output line received vm_id=vm-edcd41526b954a8fa7c8878f38a47096 lines_read=2 bytes=124
+2026-12-12T15:45:07.357156Z  INFO fcvm::agent: [fc-agent] egress proxy session ended: vsock EPOLLERR (transport reset) (1881ms since session start) logged=2026-12-12T15:45:07.273303Z
+2026-12-12T15:45:07.357160Z DEBUG fcvm::commands::podman::listeners: Output line received vm_id=vm-edcd41526b954a8fa7c8878f38a47096 lines_read=3 bytes=83
+2026-12-12T15:45:07.357164Z  INFO fcvm::agent: [fc-agent] egress proxy vsock disconnected, reconnecting... logged=2026-12-12T15:45:07.273303Z
+2026-12-12T15:45:07.357167Z  INFO fcvm::agent: [fc-agent] egress proxy vsock connected (gen=2) logged=2026-12-12T15:45:07.273303Z
+2026-12-12T15:45:07.357170Z  INFO fcvm::agent: [fc-agent] detected restore-epoch: 53f14133-1f83-449b-b519-9e10ae2b046f logged=2026-12-12T15:45:07.273303Z
+2026-12-12T15:45:07.357173Z  INFO fcvm::agent: [fc-agent] console hold released after restore (held since the snapshot boundary) logged=2026-12-12T15:45:07.273303Z
+2026-12-12T15:45:07.357176Z  INFO fcvm::agent: [fc-agent] transparent huge pages: always logged=2026-12-12T15:45:07.273603Z
+2026-12-12T15:45:07.357179Z  INFO fcvm::agent: [fc-agent] handling restore (epoch=53f14133-1f83-449b-b519-9e10ae2b046f) logged=2026-12-12T15:45:07.274260Z
+2026-12-12T15:45:07.357181Z  INFO fcvm::agent: [fc-agent] restore: dropped the cached attributes of 0 mapped files logged=2026-12-12T15:45:07.275769Z
+2026-12-12T15:45:07.357184Z  INFO fcvm::agent: [fc-agent] exec server: vsock transport reset (flag), re-registering listener logged=2026-12-12T15:45:07.276323Z
+2026-12-12T15:45:07.357187Z  INFO fcvm::agent: [fc-agent] exec server: re-registered on vsock port 4998 logged=2026-12-12T15:45:07.276323Z
+2026-12-12T15:45:07.357189Z  INFO fcvm::agent: [fc-agent] flushed 3 inherited neighbours on eth0 (restored clone) logged=2026-12-12T15:45:07.277338Z
+2026-12-12T15:45:07.357192Z  INFO fcvm::agent: [fc-agent] pinned 10.0.2.1 to 02:fc:00:00:02:01 (permanent) logged=2026-12-12T15:45:07.278331Z
+2026-12-12T15:45:07.357195Z  INFO fcvm::agent: [fc-agent] guest TCP to the gateway goes through pasta logged=2026-12-12T15:45:07.346960Z
+2026-12-12T15:45:07.357197Z  INFO fcvm::agent: [fc-agent] no proxy settings configured logged=2026-12-12T15:45:07.347089Z
+2026-12-12T15:45:07.357200Z  INFO fcvm::agent: [fc-agent] restore phase=host-identity epoch=53f14133-1f83-449b-b519-9e10ae2b046f elapsed_ms=0.151 logged=2026-12-12T15:45:07.347123Z
+2026-12-12T15:45:07.357203Z  INFO fcvm::agent: [fc-agent] gateway 10.0.2.2 ARP probe sent from 10.0.2.100 (eth0) logged=2026-12-12T15:45:07.347674Z
+2026-12-12T15:45:07.357205Z  INFO fcvm::agent: [fc-agent] restore phase=tcp-cleanup epoch=53f14133-1f83-449b-b519-9e10ae2b046f begin logged=2026-12-12T15:45:07.347674Z
+2026-12-12T15:45:07.357208Z  INFO fcvm::agent: [fc-agent] snapshot network cleanup complete: destroyed=9 already_gone=0 verified_armed=true link=UNTOUCHED gate=egress-open unlisted=0 listing_ms=0.322 logged=2026-12-12T15:45:07.348942Z
+2026-12-12T15:45:07.357211Z  INFO fcvm::agent: [fc-agent] restore phase=tcp-cleanup epoch=53f14133-1f83-449b-b519-9e10ae2b046f complete elapsed_ms=1.604 destroyed=9 already_gone=0 logged=2026-12-12T15:45:07.348942Z
+2026-12-12T15:45:07.357220Z  INFO fcvm::agent: [fc-agent] host clock round trips [1.050933ms, 868.148µs, 847.135µs]; stepping to the 847.135µs one logged=2026-12-12T15:45:07.351808Z
+2026-12-12T15:45:07.357230Z  INFO fcvm::agent: [fc-agent] received host time: 1797090307351297645 ns (read 444.183µs ago) logged=2026-12-12T15:45:07.351808Z
+2026-12-12T15:45:07.357233Z  INFO fcvm::agent: [fc-agent] system clock synchronized from host (stepped +601.207721 s) logged=2026-12-12T15:45:07.351808Z
+2026-12-12T15:45:07.357236Z  INFO fcvm::agent: [fc-agent] egress proxy reconnected after restore (gen=2) logged=2026-12-12T15:45:07.351808Z
+2026-12-12T15:45:07.357238Z  INFO fcvm::agent: [fc-agent] exec re-registered after restore logged=2026-12-12T15:45:07.351808Z
+2026-12-12T15:45:07.357241Z  INFO fcvm::agent: [fc-agent] thawed 1 container cgroup(s) logged=2026-12-12T15:45:07.353660Z
+2026-12-12T15:45:07.357243Z  INFO fcvm::agent: [fc-agent] snapshot network published: destroyed=9 already_gone=0 verified_armed=true link=UNTOUCHED gate=open logged=2026-12-12T15:45:07.356358Z
+2026-12-12T15:45:07.357246Z  INFO fcvm::agent: [fc-agent] restore phases complete (epoch=53f14133-1f83-449b-b519-9e10ae2b046f): exec + egress ready elapsed_ms=80.118 logged=2026-12-12T15:45:07.356358Z
+2026-12-12T15:45:07.357249Z  INFO fcvm::agent: [fc-agent] restore-completion ACK connect syscall took 0 ms logged=2026-12-12T15:45:07.356582Z
+2026-12-12T15:45:07.357251Z  INFO fcvm::agent: [fc-agent] restore-completion ACK connected in 3 ms logged=2026-12-12T15:45:07.356582Z
+2026-12-12T15:45:07.357254Z  INFO fcvm::agent: [fc-agent] output vsock reconnect (flag) logged=2026-12-12T15:45:07.356639Z
+2026-12-12T15:45:07.357256Z  INFO fcvm::agent: [fc-agent] output vsock reconnected logged=2026-12-12T15:45:07.356730Z
+2026-12-12T15:45:07.357263Z  INFO fcvm::console: [fc-agent] restore: 32 progress lines queued for the host over vsock
+2026-12-12T15:45:07.358391Z  INFO fcvm::commands::podman::listeners: Container ready notification received vm_id=vm-edcd41526b954a8fa7c8878f38a47096 healthcheck=true
+2026-12-12T15:45:07.358567Z  INFO fcvm::agent: [fc-agent] container started, notified host via vsock logged=2026-12-12T15:45:07.358802Z
+2026-12-12T15:45:07.358587Z  INFO fcvm::agent: [fc-agent] vsock transport reset observed; reading the restore document logged=2026-12-12T15:45:07.358802Z
+2026-12-12T15:45:07.360456Z  INFO fcvm::agent: [fc-agent] restore document read after the transport reset (restore_epoch=Some("53f14133-1f83-449b-b519-9e10ae2b046f")) logged=2026-12-12T15:45:07.360451Z
+2026-12-12T15:45:07.361850Z  INFO fcvm::network::pasta: guest answered and its MAC is resolved guest_ip="10.0.2.100" probe_port=9222 readiness_ms=4.89247 rounds=1 stalled_attempts=0 neighbor=10.0.2.100 lladdr 02:86:2e:8f:c6:e8 DELAY
+2026-12-12T15:45:07.364843Z  INFO fcvm::agent: [fc-agent] chronyd restarted after restore (epoch=53f14133-1f83-449b-b519-9e10ae2b046f) with 4 NTP source(s) logged=2026-12-12T15:45:07.365036Z
+2026-12-12T15:45:07.373904Z DEBUG fcvm::network::pasta: port forward ready addr=127.0.231.47:9222
+2026-12-12T15:45:07.374536Z  INFO fcvm::commands::common: VM lifecycle ready vm_id=vm-edcd41526b954a8fa7c8878f38a47096
+2026-12-12T15:45:07.378787Z  INFO fcvm::agent: [fc-agent] exec server: accepted connection on vsock port 4998 logged=2026-12-12T15:45:07.378980Z
+2026-12-12T15:45:07.432009Z  INFO fcvm::agent: [fc-agent] exec server: accepted connection on vsock port 4998 logged=2026-12-12T15:45:07.432254Z
+2026-12-12T15:45:07.657014Z  WARN fcvm::pasta: Flow 0 (TCP connection (spliced)): shutdown() on HOST: Transport endpoint is not connected
