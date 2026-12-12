@@ -294,15 +294,12 @@ pub async fn compose(
     assemble(&parts)
 }
 
-/// The poster's one pixel grid: [`TILE_IMAGE_HEIGHT`] lines, as wide as the first part's
-/// whole image is at that height (even).
+/// The poster's one pixel grid: the first part's whole image.
 fn poster_grid(first: &Header) -> (u32, u32) {
-    let (fw, fh) = (
+    (
         first.full_width.max(first.width),
         first.full_height.max(first.height),
-    );
-    let w = (fw as f64 * TILE_IMAGE_HEIGHT as f64 / fh as f64).round() as u32;
-    (w & !1, TILE_IMAGE_HEIGHT)
+    )
 }
 
 /// Resample a part's inner rectangle onto the poster grid (nearest neighbour) and give it
