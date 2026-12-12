@@ -1,0 +1,55 @@
+From a364ea23f1128fa577e8105c81c2d0dc2a5e69d5 Mon Sep 17 00:00:00 2001
+From: ejc3 <ejc3@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 06:26:59 +0000
+Subject: [PATCH] KVM: arm64: nv: Load a shadow stage-2 for a vCPU restored in
+ a nested context
+
+kvm_arch_vcpu_create() points vcpu->arch.hw_mmu at the VM's canonical
+stage-2 MMU, and kvm_vcpu_load_hw_mmu() keeps any MMU a vCPU already
+holds. A vCPU normally reaches its nested guest's context through a
+put, which drops the MMU, so the next load takes a shadow stage-2 from
+get_s2_mmu_nested(). A vCPU that userspace restores in its nested
+guest's context and runs for the first time has had no put: the load
+keeps the canonical MMU and the nested guest runs on the guest
+hypervisor's own stage-2.
+
+Seen with fcvm (#2179) on 7.3.6: an L1 Firecracker VM with NV2 is
+snapshotted while two of its vCPUs run an L2 guest, and restored. On
+those two vCPUs the first load happens with PSTATE at EL0, HCR_EL2.TGE
+clear and hw_mmu at the canonical MMU, and keeps it. Their first exits,
+stage-2 faults at L2's own PC, are handled on that MMU; L2 then enters
+its EL1 synchronous vector and stays there, exiting only on timer
+interrupts, until a put and a load in L1's context. L2 never recovers
+and does not answer any request. In the same VM before the snapshot,
+every exit from the nested guest is on a shadow MMU.
+
+Take a shadow MMU when a vCPU in a nested context holds the canonical
+one. The canonical MMU holds no reference, so there is nothing to drop.
+---
+ arch/arm64/kvm/nested.c | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/kvm/nested.c b/arch/arm64/kvm/nested.c
+index 59d2bbe..ae58c27 100644
+--- a/arch/arm64/kvm/nested.c
++++ b/arch/arm64/kvm/nested.c
+@@ -998,7 +998,15 @@ void kvm_vcpu_load_hw_mmu(struct kvm_vcpu *vcpu)
+ 		if (!vcpu->arch.hw_mmu)
+ 			vcpu->arch.hw_mmu = &vcpu->kvm->arch.mmu;
+ 	} else {
+-		if (!vcpu->arch.hw_mmu) {
++		/*
++		 * A vCPU that has not run yet holds the canonical MMU that
++		 * kvm_arch_vcpu_create() gave it, which is right only for a
++		 * hypervisor context. Userspace may have restored the vCPU in
++		 * a nested context, which needs a shadow stage-2 like any
++		 * other entry into it.
++		 */
++		if (!vcpu->arch.hw_mmu ||
++		    !kvm_is_nested_s2_mmu(vcpu->kvm, vcpu->arch.hw_mmu)) {
+ 			scoped_guard(write_lock, &vcpu->kvm->mmu_lock)
+ 				vcpu->arch.hw_mmu = get_s2_mmu_nested(vcpu);
+ 		}
+-- 
+2.43.0
+

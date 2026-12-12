@@ -220,12 +220,13 @@ fn isolated_config_mounts_the_active_xdg_config_into_nested_guests() {
         source.contains("join(\"fcvm\")"),
         "the mounted host path must be XDG_CONFIG_HOME/fcvm"
     );
+    let nested = nested_test_source();
+    let mounts = nested.matches(":/root/.config/fcvm:ro").count();
+    assert!(mounts >= 2, "the nested launch paths mount no config");
     assert_eq!(
-        nested_test_source()
-            .matches("common::active_fcvm_config_dir()")
-            .count(),
-        2,
-        "both nested launch paths must share the active config resolver"
+        nested.matches("common::active_fcvm_config_dir()").count(),
+        mounts,
+        "every nested launch path must mount the config the active resolver names"
     );
     let vsock = std::fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/test_vsock_integrity.rs"),

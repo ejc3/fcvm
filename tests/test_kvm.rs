@@ -1640,6 +1640,185 @@ fn drive_topology_failures(log: &str) -> Vec<String> {
     failures
 }
 
+/// A clone of a nested-profile VM snapshotted while its inner VM's vCPUs run must leave the
+/// inner VM taking interrupts (#2179).
+///
+/// L1 (nested profile, 4 vCPUs) runs L2 (2 vCPUs) whose container keeps both vCPUs busy
+/// with `yes`, so at the pause each L2 vCPU is loaded on an L1 vCPU. The snapshot of L1 is
+/// restored and the source stopped first; then L2's per-CPU `arch_timer` counts are read
+/// through `fcvm exec`, from L1, twice, five seconds apart, in the source and in the
+/// clone. In the clone every count must move.
+///
+/// It needs the host kernel's
+/// `kernel/patches-arm64-host/nv-load-shadow-s2-for-a-vcpu-restored-in-nested-context.patch`.
+/// Without it a clone vCPU restored inside L2 keeps the canonical stage-2 MMU it was created
+/// with, runs L2 on L1's own stage-2, and L2 faults into its EL1 vector and answers no exec.
+#[cfg(target_arch = "aarch64")]
+#[tokio::test]
+async fn test_nested_clone_of_l1_snapshotted_while_l2_runs_keeps_l2_interrupts() -> Result<()> {
+    let fcvm_path = common::find_fcvm_binary()?;
+    let fcvm_dir = fcvm_path
+        .parent()
+        .context("the fcvm binary has no parent directory")?;
+    let (l1_name, clone_name, snapshot_name, _) = common::unique_names("nested-busy-l2");
+    let fcvm_volume = format!("{}:/opt/fcvm", fcvm_dir.display());
+    let config_dir = common::active_fcvm_config_dir();
+    let config_mount = format!("{}:/root/.config/fcvm:ro", config_dir.display());
+    // L2's data directory on the mapped store, made by the script that starts L2.
+    let mut nested_data: Option<String> = None;
+    let (mut l1_child, l1_pid) = common::spawn_fcvm(&[
+        "podman",
+        "run",
+        "--name",
+        &l1_name,
+        "--network",
+        "bridged",
+        "--kernel-profile",
+        "nested",
+        "--privileged",
+        "--cpu",
+        "4",
+        "--mem",
+        "8192",
+        "--map",
+        "/mnt/fcvm-btrfs:/mnt/fcvm-btrfs",
+        "--map",
+        &fcvm_volume,
+        "--map",
+        &config_mount,
+        common::TEST_IMAGE,
+    ])
+    .await
+    .context("spawning L1")?;
+    let mut clone: Option<(tokio::process::Child, u32)> = None;
+    let mut snapshot_created = false;
+
+    let result = async {
+        common::poll_health_by_pid(l1_pid, 180)
+            .await
+            .context("L1 did not become healthy")?;
+        let start_l2 = format!(
+            r#"
+            export PATH=/opt/fcvm:/mnt/fcvm-btrfs/bin:$PATH HOME=/root
+            modprobe tun 2>/dev/null; mkdir -p /dev/net
+            mknod /dev/net/tun c 10 200 2>/dev/null; chmod 666 /dev/net/tun
+            NESTED_DATA=/mnt/fcvm-btrfs/nd/$(cut -c1-8 /proc/sys/kernel/random/uuid)
+            mkdir -p $NESTED_DATA/state $NESTED_DATA/vm-disks
+            cd /mnt/fcvm-btrfs
+            FCVM_NO_SNAPSHOT=1 FCVM_DATA_DIR=$NESTED_DATA setsid nohup fcvm podman run \
+                --name l2 --network bridged --cpu 2 \
+                --cmd "sh -c 'yes >/dev/null & yes >/dev/null & exec nginx -g \"daemon off;\"'" \
+                public.ecr.aws/nginx/nginx:alpine >/root/l2.log 2>&1 </dev/null &
+            echo "L2_STARTED $NESTED_DATA"
+            "#
+        );
+        let out = common::exec_in_vm(l1_pid, &[start_l2.as_str()]).await?;
+        let data = out
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("L2_STARTED /mnt/fcvm-btrfs/nd/"))
+            .with_context(|| format!("starting L2 in L1: {out}"))?;
+        let nested_data = nested_data
+            .insert(format!("/mnt/fcvm-btrfs/nd/{data}"))
+            .clone();
+
+        // The source: L2 answers and its timer ticks on both CPUs.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        let first = loop {
+            match l2_timer_counts(l1_pid, &nested_data).await {
+                Ok(counts) => break counts,
+                Err(error) if std::time::Instant::now() < deadline => {
+                    println!("   L2 not answering yet: {error:#}");
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
+                Err(error) => return Err(error.context("L2 never answered in the source")),
+            }
+        };
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        let second = l2_timer_counts(l1_pid, &nested_data).await?;
+        println!("   source L2 arch_timer: {first:?} -> {second:?}");
+        anyhow::ensure!(
+            first.len() == 2 && first.iter().zip(&second).all(|(a, b)| b > a),
+            "L2's timer does not tick in the source: {first:?} -> {second:?}"
+        );
+
+        common::create_snapshot_by_pid(l1_pid, &snapshot_name).await?;
+        snapshot_created = true;
+        // The clone shares L2's disk on the mapped store with the source: stop the source.
+        common::kill_process(l1_pid).await;
+        let (clone_child, clone_pid) = common::spawn_fcvm(&[
+            "snapshot",
+            "run",
+            "--snapshot",
+            &snapshot_name,
+            "--name",
+            &clone_name,
+        ])
+        .await
+        .context("restoring the clone of L1")?;
+        clone = Some((clone_child, clone_pid));
+        common::poll_health_by_pid(clone_pid, 180)
+            .await
+            .context("the clone of L1 did not become healthy")?;
+
+        let first = l2_timer_counts(clone_pid, &nested_data)
+            .await
+            .context("L2 in the clone of L1 does not answer exec (#2179)")?;
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        let second = l2_timer_counts(clone_pid, &nested_data)
+            .await
+            .context("L2 in the clone of L1 does not answer exec (#2179)")?;
+        println!("   clone L2 arch_timer: {first:?} -> {second:?}");
+        anyhow::ensure!(
+            first.len() == 2 && first.iter().zip(&second).all(|(a, b)| b > a),
+            "L2's timer does not tick on every CPU in the clone (#2179): {first:?} -> {second:?}"
+        );
+        Ok(())
+    }
+    .await;
+
+    if let Some((mut child, pid)) = clone {
+        common::kill_process(pid).await;
+        let _ = child.wait().await;
+    }
+    common::kill_process(l1_pid).await;
+    let _ = l1_child.wait().await;
+    if snapshot_created {
+        let _ = tokio::process::Command::new(&fcvm_path)
+            .args(["snapshots", "delete", "--force", &snapshot_name])
+            .output()
+            .await;
+    }
+    if let Some(nested_data) = nested_data {
+        let _ = std::fs::remove_dir_all(&nested_data);
+    }
+    result
+}
+
+/// L2's per-CPU `arch_timer` interrupt counts, read from L1 (`vm_pid`) through the inner
+/// fcvm's exec, bounded to 30 s.
+#[cfg(target_arch = "aarch64")]
+async fn l2_timer_counts(vm_pid: u32, nested_data: &str) -> Result<Vec<u64>> {
+    let script = format!(
+        r#"
+        export PATH=/opt/fcvm:/mnt/fcvm-btrfs/bin:$PATH HOME=/root
+        export FCVM_DATA_DIR={nested_data}
+        P=$(fcvm ls --json | jq -r '.[] | select(.name == "l2") | .pid')
+        [ -n "$P" ] || {{ echo "no L2 in $FCVM_DATA_DIR"; exit 3; }}
+        timeout 30 fcvm exec --pid "$P" --vm -- cat /proc/interrupts
+        "#
+    );
+    let out = common::exec_in_vm(vm_pid, &[script.as_str()]).await?;
+    let line = out
+        .lines()
+        .find(|line| line.contains("arch_timer"))
+        .with_context(|| format!("no arch_timer line in L2's /proc/interrupts:\n{out}"))?;
+    Ok(line
+        .split_whitespace()
+        .skip(1)
+        .map_while(|word| word.parse::<u64>().ok())
+        .collect())
+}
+
 /// Benchmark mode for nested tests
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum BenchmarkMode {

@@ -1269,6 +1269,76 @@ fn quiet_vgic_exits_leave_ich_hcr_el2_programmed_without_a_host_maintenance_inte
     );
 }
 
+const LOAD_HW_MMU_FILES: [&str; 2] = [
+    "arch/arm64/kvm/nested.c",
+    "arch/arm64/include/asm/kvm_mmu.h",
+];
+
+const LOAD_HW_MMU_PATCH: &str = "nv-load-shadow-s2-for-a-vcpu-restored-in-nested-context.patch";
+
+/// Run the arm64 host kernel's `kvm_vcpu_load_hw_mmu()` with its own
+/// `nv-load-shadow-s2-for-a-vcpu-restored-in-nested-context.patch` applied, in a C harness
+/// that loads a vCPU in each context holding each MMU it can hold (fcvm #2179).
+///
+/// `kvm_arch_vcpu_create()` gives a vCPU the VM's canonical stage-2 MMU, and the load keeps
+/// any MMU the vCPU holds. A vCPU that userspace restores in its nested guest's context (an
+/// L1 snapshotted while L2 runs) therefore enters L2 on L1's own stage-2. Without the patch
+/// the harness fails on that row; the others pin the shadow MMU taken after a put, the one
+/// kept across a preemption with no second reference, and the guest hypervisor's context.
+/// `test_nested_clone_of_l1_snapshotted_while_l2_runs_keeps_l2_interrupts` is the runtime side.
+#[test]
+fn a_vcpu_restored_in_its_nested_guests_context_loads_a_shadow_stage_2() {
+    let (release, patch, fixture) = host_kernel_port(LOAD_HW_MMU_PATCH, "nv-load-hw-mmu");
+    let temp = tempfile::tempdir().expect("create the load_hw_mmu fixture directory");
+    for file in LOAD_HW_MMU_FILES {
+        let text = fs::read_to_string(fixture.join(file)).unwrap_or_else(|e| {
+            panic!(
+                "the arm64 host pins Linux {release}, and {} has no {file} excerpt: {e}",
+                fixture.display()
+            )
+        });
+        assert!(
+            text.contains(&format!("Linux v{release} {file}")),
+            "{}/{file} is not cut from Linux {release}, which the arm64 host kernel pins. Cut \
+             the same line range again from that release and record its SHA-256 in the header.",
+            fixture.display()
+        );
+        let dest = temp.path().join(file);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&dest, text).unwrap();
+    }
+    // Without the patch, run the release's own function and fail on what it loads.
+    let patched = patch.exists();
+    if patched {
+        let applied = Command::new("patch")
+            .args(["--batch", "--forward", "--fuzz=0", "-p1", "-i"])
+            .arg(&patch)
+            .current_dir(temp.path())
+            .output()
+            .expect("run patch");
+        assert!(
+            applied.status.success(),
+            "{} does not apply to the {release} excerpts:\n{}{}",
+            patch.display(),
+            String::from_utf8_lossy(&applied.stdout),
+            String::from_utf8_lossy(&applied.stderr)
+        );
+    }
+    fs::copy(fixture.join("harness.c"), temp.path().join("harness.c")).unwrap();
+    let harness = SanitizedHarness::build(
+        &temp.path().join("harness.c"),
+        &["-g", "-I", temp.path().to_str().unwrap()],
+        &format!("the {release} load_hw_mmu harness"),
+    );
+    let result = harness.run(&["matrix"]);
+    assert!(
+        result.status.success(),
+        "Linux {release} with{} {LOAD_HW_MMU_PATCH}:\n{}",
+        if patched { "" } else { "out" },
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
 const PV_KICK_FILES: [&str; 2] = ["arch/x86/kvm/x86.c", "arch/x86/kvm/x86.h"];
 
 const PV_KICK_PATCH: &str = "0003-kvm-x86-keep-a-pending-pv-kick-across-async-page-ready.patch";
