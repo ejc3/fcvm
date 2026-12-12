@@ -7,7 +7,7 @@
 //!   (`vm_disk_dir`, `vm-disks/<bucket>/<vm_id>`), which holds its disks and logs.
 //! - The runtime directory (`runtime_dir`, `crate::runtime_dir`), on tmpfs where it can be:
 //!   what describes running processes only. VM states, the namespace pool, and each VM's
-//!   runtime directory (`vm_runtime_dir`, `<runtime>/vm/<16 hex digits of the id>`), which
+//!   runtime directory (`vm_runtime_dir`, `<runtime>/vm/<bucket>/<12 hex digits of the id>`), which
 //!   holds its sockets and markers. A start creates a dozen entries there; on the store each
 //!   create waited for the btrfs transaction commit that clone disk snapshots start.
 //!
