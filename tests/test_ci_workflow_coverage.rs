@@ -6285,3 +6285,103 @@ fn vmm_pull_request_jobs_hold_no_secret_and_no_write_permission() {
     );
     assert!(problems.is_empty(), "{problems:#?}");
 }
+
+/// vmm-build.sh runs the container runtime build as a plain command, so a failed build fails
+/// the job. Read through a process substitution (`read < <(build | tail -1)`), a crun
+/// configure error left the job green with no archive: bash does not see the exit status of
+/// a process substitution, and `set -e` cannot act on it.
+#[test]
+fn vmm_build_fails_when_the_container_runtime_build_fails() {
+    let script = std::fs::read_to_string(repo_root().join("scripts/vmm-build.sh")).unwrap();
+    let calls: Vec<&str> = script
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter(|l| l.contains("container-runtime-build.sh"))
+        .collect();
+    assert_eq!(
+        calls.len(),
+        1,
+        "expected one call of the runtime build: {calls:?}"
+    );
+    let call = calls[0];
+    for hiding in ["<(", "$(", "`", "|", "||", "&&", ";"] {
+        assert!(
+            !call.contains(hiding),
+            "the runtime build's exit status can be lost through {hiding:?}: {call}"
+        );
+    }
+}
+
+/// Runs scripts/container-runtime-build.sh with `engine` as $CONTAINER_ENGINE, into a fresh
+/// directory. Returns (success, output directory, stdout).
+fn run_container_runtime_build(engine: &str) -> (bool, tempfile::TempDir, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let stub = dir.path().join("engine");
+    std::fs::write(&stub, format!("#!/bin/bash\n{engine}")).unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = dir.path().join("out");
+    let run = std::process::Command::new("bash")
+        .arg(repo_root().join("scripts/container-runtime-build.sh"))
+        .arg(&out)
+        .env("CONTAINER_ENGINE", &stub)
+        .output()
+        .unwrap();
+    (
+        run.status.success(),
+        dir,
+        String::from_utf8_lossy(&run.stdout).into_owned(),
+    )
+}
+
+/// A failed build leaves no archive and no manifest behind it, and fails.
+#[test]
+fn a_failed_container_runtime_build_records_nothing() {
+    let (ok, dir, _) = run_container_runtime_build("exit 1\n");
+    assert!(!ok, "the build script passed although the engine failed");
+    let left: Vec<_> = std::fs::read_dir(dir.path().join("out"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "a failed build left {left:?}");
+}
+
+/// A build that succeeds records the archive it packed: manifest.json names it, with its
+/// SHA-256, the podman commit and this machine's architecture.
+#[test]
+fn a_container_runtime_build_records_the_archive_it_packed() {
+    // The stub engine stands in for the builder container: it writes one file where the
+    // container would mount /out.
+    let engine = r#"for a in "$@"; do case "$a" in *:/out) o=${a%:/out};; esac; done
+mkdir -p "$o/root/usr/bin" && echo stub > "$o/root/usr/bin/podman"
+"#;
+    let (ok, dir, stdout) = run_container_runtime_build(engine);
+    assert!(ok, "the build failed: {stdout}");
+    let (name, sha) = stdout.trim().split_once(' ').expect("prints name and sha");
+    let archive = std::fs::read(dir.path().join("out").join(name)).unwrap();
+    use sha2::Digest;
+    assert_eq!(sha, hex::encode(sha2::Sha256::digest(&archive)));
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("out/manifest.json")).unwrap())
+            .unwrap();
+    let pins =
+        std::fs::read_to_string(repo_root().join("scripts/container-runtime/pins.env")).unwrap();
+    let podman = pins
+        .lines()
+        .find_map(|l| l.strip_prefix("PODMAN_COMMIT="))
+        .unwrap();
+    assert_eq!(
+        manifest,
+        serde_json::json!([{
+            "name": name,
+            "commit": podman,
+            "arch": std::env::consts::ARCH,
+            "libc": "libc-2.39",
+            "sha256": sha,
+        }])
+    );
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}

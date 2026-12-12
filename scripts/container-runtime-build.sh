@@ -3,7 +3,9 @@
 # scripts/container-runtime/pins.env) for this machine's architecture, and pack it.
 #
 #   scripts/container-runtime-build.sh --name   prints the archive's name and exits
-#   scripts/container-runtime-build.sh OUT_DIR  builds OUT_DIR/<name> and prints "<name> <sha256>"
+#   scripts/container-runtime-build.sh OUT_DIR  builds OUT_DIR/<name>, writes OUT_DIR/manifest.json
+#                                               (fcvm setup's [vmm_artifacts] entry for it) and
+#                                               prints "<name> <sha256>"
 #
 # The name is container-runtime-<key>-<arch>.tar.xz, where <key> is the first 12 hex digits
 # of the SHA-256 over every file in scripts/container-runtime/ (its name, a NUL, its bytes,
@@ -37,4 +39,9 @@ mkdir "$work/out"
 # tree (and the tar and xz versions), as scripts/publish-passt-archive.sh packs passt.
 LC_ALL=C tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
     --mode=u+rwX,go=rX --format=gnu -C "$work/out/root" -cf - . | xz -T1 -6 -c > "$out/$name"
-echo "$name $(sha256sum "$out/$name" | cut -d' ' -f1)"
+sha=$(sha256sum "$out/$name" | cut -d' ' -f1)
+# libc is Ubuntu 24.04's, the builder image's. Every value is a name or hex digits, so it
+# needs no JSON escaping.
+printf '[{"name":"%s","commit":"%s","arch":"%s","libc":"libc-2.39","sha256":"%s"}]\n' \
+    "$name" "$PODMAN_COMMIT" "$(uname -m)" "$sha" > "$out/manifest.json"
+echo "$name $sha"

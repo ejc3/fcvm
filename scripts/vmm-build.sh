@@ -21,11 +21,8 @@ case "$libc" in
     bash -c "$build"
     # The guest's container runtime (podman, crun, conmon, netavark) is built in its own
     # ubuntu:noble container, so one leg per architecture publishes it: this one.
-    rt=/out/builds/container-runtime
-    read -r name sha < <(CONTAINER_ENGINE=docker scripts/container-runtime-build.sh "$rt" | tail -1)
-    commit=$(sed -n 's/^PODMAN_COMMIT=//p' scripts/container-runtime/pins.env)
-    jq -n --arg name "$name" --arg commit "$commit" --arg arch "$arch" --arg sha "$sha" \
-      '[{name: $name, commit: $commit, arch: $arch, libc: "libc-2.39", sha256: $sha}]' > "$rt/manifest.json"
+    # A plain command, so a failed build fails this step.
+    CONTAINER_ENGINE=docker scripts/container-runtime-build.sh /out/builds/container-runtime
     ;;
   container)
     docker build -t fcvm-vmm -f Containerfile --build-arg "ARCH=$arch" .

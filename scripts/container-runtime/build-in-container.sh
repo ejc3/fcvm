@@ -10,6 +10,9 @@
 #   usr/share/fcvm-container-runtime/needed-packages   the noble packages whose shared
 #       libraries the binaries load, one per line, for the rootfs to install
 set -euxo pipefail
+# The engine may run this as the host's root (docker): give what it wrote to /out's owner,
+# so the caller can pack it and remove it, also after a failed build.
+trap 'chown -R --reference=/out /out' EXIT
 . /in/pins.env
 arch=$(uname -m)
 case "$arch" in
@@ -23,7 +26,7 @@ apt-get update -q
 apt-get install -y -q --no-install-recommends \
     build-essential ca-certificates curl git pkg-config xz-utils \
     autoconf automake libtool python3 \
-    libseccomp-dev libcap-dev libsystemd-dev libyajl-dev libglib2.0-dev \
+    libseccomp-dev libcap-dev libsystemd-dev libjson-c-dev libglib2.0-dev \
     libgpgme-dev libassuan-dev libbtrfs-dev libsqlite3-dev libapparmor-dev libsubid-dev \
     protobuf-compiler
 
