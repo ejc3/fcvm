@@ -171,6 +171,12 @@ struct S2Port {
 /// from rootfs-config.toml, so the harness runs the patch the build applies,
 /// against excerpts of the release the build compiles.
 fn s2_ports() -> Vec<S2Port> {
+    nested_arm64_ports("nv2-targeted-shadow-s2-unmap.patch", "nv2-s2-tracking")
+}
+
+/// The arm64 nested guest kernel and its host kernel, each with `patch` from its own
+/// `patches_dir` and the fixture `tests/fixtures/<fixture>-<major>.<minor>` of its release.
+fn nested_arm64_ports(patch: &str, fixture: &str) -> Vec<S2Port> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let config: toml::Value = toml::from_str(
         &fs::read_to_string(root.join("rootfs-config.toml")).expect("read rootfs-config.toml"),
@@ -196,10 +202,8 @@ fn s2_ports() -> Vec<S2Port> {
         let series = release.splitn(3, '.').take(2).collect::<Vec<_>>().join(".");
         S2Port {
             table,
-            patch: root
-                .join(patches_dir)
-                .join("nv2-targeted-shadow-s2-unmap.patch"),
-            fixture: root.join(format!("tests/fixtures/nv2-s2-tracking-{series}")),
+            patch: root.join(patches_dir).join(patch),
+            fixture: root.join(format!("tests/fixtures/{fixture}-{series}")),
             release,
         }
     })
@@ -419,6 +423,110 @@ fn run_s2_tracking_harness(port: &S2Port) -> Vec<String> {
         }
     }
     failures
+}
+
+/// The kernel files `nv-treat-s1ptw-permission-faults-specially.patch` changes or calls into,
+/// excerpted in `tests/fixtures/nv-s1ptw-perm-<major>.<minor>`.
+const S1PTW_FILES: [&str; 4] = [
+    "arch/arm64/kvm/nested.c",
+    "arch/arm64/include/asm/kvm_emulate.h",
+    "arch/arm64/include/asm/kvm_nested.h",
+    "arch/arm64/include/asm/esr.h",
+];
+
+const S1PTW_PATCH: &str = "nv-treat-s1ptw-permission-faults-specially.patch";
+
+#[test]
+fn the_s1ptw_fixture_is_cut_from_the_pinned_arm64_kernels() {
+    for port in nested_arm64_ports(S1PTW_PATCH, "nv-s1ptw-perm") {
+        for file in S1PTW_FILES {
+            let text = fs::read_to_string(port.fixture.join(file)).unwrap_or_else(|e| {
+                panic!(
+                    "[{}] pins Linux {}, and {} has no {file} excerpt: {e}",
+                    port.table,
+                    port.release,
+                    port.fixture.display()
+                )
+            });
+            assert!(
+                text.contains(&format!("Linux v{} {file}", port.release)),
+                "{}/{file} is not cut from Linux {}, which [{}] pins. Cut the same line ranges \
+                 again from that release and record its SHA-256 in the header.",
+                port.fixture.display(),
+                port.release,
+                port.table
+            );
+        }
+    }
+}
+
+/// Run each pinned arm64 kernel's `kvm_s2_handle_perm_fault()`, with its own
+/// `nv-treat-s1ptw-permission-faults-specially.patch` applied to the excerpts in
+/// `tests/fixtures/nv-s1ptw-perm-<series>`, in a C harness that decides one stage-2
+/// permission fault of a nested guest per row (fcvm #2476).
+///
+/// A permission fault on L2's stage-1 walk (ESR_EL2.S1PTW) is on the page holding L2's
+/// descriptors, so L1's read and write permissions for that page decide whether L1 gets
+/// it. Without the patch an instruction abort with S1PTW set is checked against L1's
+/// exec permission instead: on a descriptor page L1 maps R|X the host keeps the fault,
+/// relaxes its shadow entry to R|X, which changes nothing, and L2 faults again (ESR
+/// 0x8200008f, about 950k host exits per second on an m7g.metal host). The harness
+/// fails on three rows without the patch; the other rows pin the instruction aborts
+/// without S1PTW and the data aborts, which the patch leaves as they were.
+#[test]
+fn an_s1ptw_permission_fault_goes_to_the_guest_hypervisor_when_its_stage_2_forbids_the_walk() {
+    let mut failures = Vec::new();
+    let mut ports = nested_arm64_ports(S1PTW_PATCH, "nv-s1ptw-perm");
+    // The host's patch is a link to the guest's: run each patch text and fixture once.
+    ports.dedup_by(|a, b| {
+        a.fixture == b.fixture && fs::read(&a.patch).ok() == fs::read(&b.patch).ok()
+    });
+    for port in ports {
+        let release = port.release.as_str();
+        let temp = tempfile::tempdir().expect("create the S1PTW fixture directory");
+        for file in S1PTW_FILES {
+            let dest = temp.path().join(file);
+            fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            fs::copy(port.fixture.join(file), &dest)
+                .unwrap_or_else(|e| panic!("copy the {file} excerpt: {e}"));
+        }
+        // Without the patch, run the release's own function and fail on what it decides.
+        if port.patch.exists() {
+            let applied = Command::new("patch")
+                .args(["--batch", "--forward", "--fuzz=0", "-p1", "-i"])
+                .arg(&port.patch)
+                .current_dir(temp.path())
+                .output()
+                .expect("run patch");
+            assert!(
+                applied.status.success(),
+                "{} does not apply to the {release} excerpts:\n{}{}",
+                port.patch.display(),
+                String::from_utf8_lossy(&applied.stdout),
+                String::from_utf8_lossy(&applied.stderr)
+            );
+        }
+        fs::copy(
+            port.fixture.join("harness.c"),
+            temp.path().join("harness.c"),
+        )
+        .unwrap();
+        let harness = SanitizedHarness::build(
+            &temp.path().join("harness.c"),
+            &["-g", "-Werror=incompatible-pointer-types"],
+            &format!("the {release} S1PTW permission fault harness"),
+        );
+        let result = harness.run(&["matrix"]);
+        if !result.status.success() {
+            failures.push(format!(
+                "[{}] Linux {release} with{} {S1PTW_PATCH}:\n{}",
+                port.table,
+                if port.patch.exists() { "" } else { "out" },
+                String::from_utf8_lossy(&result.stderr)
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// Committing the whole kernel tree leaves tens of thousands of loose objects, so
