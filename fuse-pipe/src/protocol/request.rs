@@ -671,8 +671,8 @@ mod tests {
             pid: 1234,
         };
 
-        let encoded = bincode::serialize(&req).unwrap();
-        let decoded: VolumeRequest = bincode::deserialize(&encoded).unwrap();
+        let encoded = crate::protocol::to_bytes(&req).unwrap();
+        let decoded: VolumeRequest = crate::protocol::from_bytes(&encoded).unwrap();
         assert_eq!(req, decoded);
     }
 }
