@@ -427,6 +427,19 @@ enum ImplicitUffdReason {
     MapCount(MapCountShortfall),
 }
 
+impl ImplicitUffdReason {
+    /// Whether this restore's server first drops idle snapshots' memory files from the page
+    /// cache (#1066, `uffd::release`). Not for `snapshot create`'s probe: it restores a
+    /// snapshot whose memory file the create has just written, so there is nothing of its own
+    /// to protect, and every create would otherwise drop the cache of every other idle
+    /// snapshot. A File-backend restore of one of those then reads its memory file from disk:
+    /// 2000 File restores at 512 at once ran 531 to 537 clones/s at 0.30 CPU-s a start with
+    /// the memory file dropped, against 932 to 953 clones/s at 0.15 to 0.16 with it cached.
+    fn releases_idle_snapshots(&self) -> bool {
+        !matches!(self, Self::WriteSetProbe)
+    }
+}
+
 impl std::fmt::Display for ImplicitUffdReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -4744,7 +4757,9 @@ async fn cmd_snapshot_run_inner(
                 "starting implicit UFFD server for snapshot restore"
             );
 
-            release_idle_snapshot_memory(&snapshot_name);
+            if reason.releases_idle_snapshots() {
+                release_idle_snapshot_memory(&snapshot_name);
+            }
 
             // The socket goes in `data_dir`, this VM's own runtime directory
             // (`<runtime>/vm/<v>/`), which no other server uses, under the short private name
@@ -8647,6 +8662,47 @@ mod tests {
             from = at;
         }
     }
+    /// `snapshot create`'s probe does not drop other snapshots' memory files from the page
+    /// cache; every other implicit server does, as `snapshot serve` does.
+    #[test]
+    fn only_the_create_probe_leaves_idle_snapshots_cached() {
+        assert!(!ImplicitUffdReason::WriteSetProbe.releases_idle_snapshots());
+        for reason in [
+            ImplicitUffdReason::Hugepages,
+            ImplicitUffdReason::Nv2,
+            ImplicitUffdReason::Forced,
+        ] {
+            assert!(reason.releases_idle_snapshots(), "{reason}");
+        }
+    }
+
+    /// The implicit server's release pass is gated on the restore's reason, so the create's
+    /// probe skips it.
+    ///
+    /// RED ON THE PREVIOUS TREE: the probe's implicit server ran the pass, so each create
+    /// dropped every other idle snapshot's memory file, and the next File-backend burst of one
+    /// of them read it from disk (0.30 against 0.15 CPU-s a start).
+    #[test]
+    fn the_implicit_servers_release_pass_is_gated_on_its_reason() {
+        let source = include_str!("snapshot.rs");
+        let code = source.split("#[cfg(test)]").next().unwrap();
+        let start = code
+            .find("\"starting implicit UFFD server for snapshot restore\"")
+            .expect("the implicit server's start");
+        let rest = &code[start..];
+        let call = rest
+            .find("release_idle_snapshot_memory(&snapshot_name);")
+            .expect("the implicit server's release pass");
+        let gate = rest[..call]
+            .rfind("if reason.releases_idle_snapshots() {")
+            .expect("the implicit server releases idle snapshots without asking its reason");
+        assert!(
+            !rest[gate..call].contains('}'),
+            "the release pass is not inside the reason's gate:\n{}",
+            &rest[gate..call]
+        );
+    }
+
     use crate::storage::snapshot::SnapshotVolumeConfig;
     use crate::storage::SnapshotKind;
 
