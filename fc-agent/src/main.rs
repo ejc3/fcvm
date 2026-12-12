@@ -33,6 +33,7 @@ mod proxy;
 mod relay_socket;
 mod restore;
 mod restore_nudge;
+mod restore_warmup;
 mod retired_address;
 mod snapshot_flush;
 mod snapshot_network;
@@ -190,6 +191,14 @@ async fn main() {
                     ))
                 }
                 Ok(token) => {
+                    // Read the files a restored clone execs into the page cache first, and
+                    // to the end, so the snapshot holds them and the gated period is not
+                    // longer for it (restore_warmup). It cannot fail the prepare.
+                    if let Err(error) =
+                        tokio::task::spawn_blocking(restore_warmup::warm_restore_files).await
+                    {
+                        eprintln!("[fc-agent] restore warm-up did not finish: {error}");
+                    }
                     snapshot_network::prepare_snapshot_network(token, payload_freeze::freeze)
                         .await
                         .map_err(|failure| {
@@ -360,6 +369,30 @@ mod tests {
     /// restore is under way froze nothing: the freeze it would undo is the restore's
     /// (#2138). A resume that could not open the gate leaves the container frozen for the
     /// resume that does (#2142).
+    /// The prepare reads the restore's files through, and waits for that, before it calls the
+    /// network prepare: before the freeze, the gate and the cookie dump, and so before the
+    /// host pauses the VM, which it does only once the prepare has returned.
+    #[test]
+    fn the_restore_warm_up_finishes_before_the_prepare_closes_the_gate() {
+        let main = include_str!("main.rs");
+        let main = &main[..main.find("#[cfg(test)]\nmod tests {").unwrap()];
+        let squeezed: String = main.split_whitespace().collect();
+        let prepare = squeezed
+            .find("Some(\"--prepare-snapshot-network\")=>{")
+            .expect("no prepare one-shot");
+        let arm = &squeezed[prepare..];
+        let warm = arm
+            .find("tokio::task::spawn_blocking(restore_warmup::warm_restore_files).await")
+            .expect("the prepare does not run the restore warm-up to the end");
+        let network = arm
+            .find("snapshot_network::prepare_snapshot_network(token,")
+            .expect("no network prepare");
+        assert!(
+            warm < network,
+            "warm-up at {warm}, network prepare at {network}"
+        );
+    }
+
     #[test]
     fn the_container_is_frozen_across_the_boundary_and_thawed_on_every_way_out() {
         let main = include_str!("main.rs");
