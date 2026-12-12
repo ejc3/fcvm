@@ -4757,9 +4757,7 @@ async fn cmd_snapshot_run_inner(
                 "starting implicit UFFD server for snapshot restore"
             );
 
-            if reason.releases_idle_snapshots() {
-                release_idle_snapshot_memory(&snapshot_name);
-            }
+            release_idle_snapshot_memory(&snapshot_name);
 
             // The socket goes in `data_dir`, this VM's own runtime directory
             // (`<runtime>/vm/<v>/`), which no other server uses, under the short private name
