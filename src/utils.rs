@@ -121,6 +121,25 @@ pub fn open_shared_lock_file(path: &std::path::Path) -> std::io::Result<std::fs:
     }
 }
 
+/// Open or create a lock file that root and the store's owner both open, whichever of them
+/// creates it: mode 0666 set by fchmod after the open, so the umask does not decide it (only
+/// the file's creator, or root, can change it; for anyone else the fchmod fails and changes
+/// nothing). Never truncated: a lock file holds nothing, and an O_TRUNC open takes the inode
+/// lock for writing and changes the file. Every start and stop of a VM opened the host-wide
+/// lock of an earlier layout that way, and at the teardown of 1000 clones that queued 1,075
+/// waiters for 6 s each.
+pub fn open_lock_file_for_all_users(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o666)
+        .open(path)?;
+    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o666));
+    Ok(file)
+}
+
 /// The host clock as time since the Unix epoch.
 pub fn host_clock_now() -> Duration {
     std::time::SystemTime::now()

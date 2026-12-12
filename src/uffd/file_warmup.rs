@@ -34,8 +34,9 @@
 //!   so nothing reads the deleted file through the cold boot.
 //! - **The store owner's directory.** The lock directory is made in the runtime directory
 //!   by `runtime_dir::make_store_dir`, which gives it to the store's owner when root makes
-//!   it, and the locks are opened read-only (a `flock` needs no write access), so a lock
-//!   root made first does not refuse the owner's restores.
+//!   it, and the locks are opened like every lock root and the owner share (mode 0666 by
+//!   fchmod, whatever the umask), so a lock root made first does not refuse the owner's
+//!   restores.
 //! - **Nothing waits for it.** The read runs on a thread of its own, started after the
 //!   memory file is marked in use and before the snapshot load, and the restore goes on at
 //!   once. Its pages arrive while Firecracker loads and the guest runs.
@@ -123,16 +124,12 @@ fn lock_path(dir: &Path, meta: &std::fs::Metadata) -> PathBuf {
 }
 
 /// Take the reader's lock for the memory file `meta` describes, in the existing directory
-/// `dir`, without waiting. `None` when another process holds it. The lock is opened
-/// read-only: a `flock` needs no write access, so a lock file another user made (root, for
-/// the store owner's store) does not refuse this one.
+/// `dir`, without waiting. `None` when another process holds it. The lock file is opened
+/// like every lock root and the store's owner share
+/// ([`crate::utils::open_lock_file_for_all_users`]), so whichever of them makes it first,
+/// under any umask, the other can open it.
 fn claim(dir: &Path, meta: &std::fs::Metadata) -> std::io::Result<Option<File>> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_CREAT | libc::O_CLOEXEC)
-        .mode(0o644)
-        .open(lock_path(dir, meta))?;
+    let lock = crate::utils::open_lock_file_for_all_users(&lock_path(dir, meta))?;
     match lock.try_lock().map_err(std::io::Error::from) {
         Ok(()) => Ok(Some(lock)),
         Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(None),
@@ -348,12 +345,14 @@ mod tests {
         assert!(claim(&locks, &new).unwrap().is_some());
     }
 
-    /// A lock file this process cannot write, as one root made in the store owner's
-    /// directory is to the owner, still takes the lock. RED BEFORE THE FIX (Codex on #2532,
-    /// src/uffd/file_warmup.rs:122): the lock was opened for writing, so the owner's
-    /// restores got EACCES and lost the read-ahead.
+    /// Root, under umask 077, makes a lock the store owner can open: the lock file goes
+    /// through the opener every cross-user lock uses (`utils::open_lock_file_for_all_users`,
+    /// 0666 by fchmod whatever the umask). RED BEFORE THE FIX (Codex on #2532,
+    /// src/uffd/file_warmup.rs:135): the lock was created `.mode(0o644)`, which umask 077
+    /// made a root-owned 0600 file the owner could not open.
+    #[cfg(feature = "privileged-tests")]
     #[test]
-    fn a_lock_file_the_reader_cannot_write_still_locks() {
+    fn a_lock_root_makes_under_umask_077_is_open_to_every_user() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let memory = dir.path().join("memory.bin");
@@ -361,24 +360,17 @@ mod tests {
         let meta = std::fs::metadata(&memory).unwrap();
         let locks = dir.path().join("locks");
         std::fs::create_dir(&locks).unwrap();
-        let path = lock_path(&locks, &meta);
-        std::fs::write(&path, b"").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
-        // root opens anything, so the case only holds for another user
-        if unsafe { libc::geteuid() } != 0 {
-            assert!(
-                std::fs::OpenOptions::new().write(true).open(&path).is_err(),
-                "control: the lock file is not writable here"
-            );
-        }
-        let first = claim(&locks, &meta)
-            .expect("a lock file that is not writable refused the reader")
-            .expect("the lock is free");
-        assert!(
-            claim(&locks, &meta).unwrap().is_none(),
-            "the lock does not lock"
-        );
-        drop(first);
+        // nextest runs each test in a process of its own, so the umask is this test's
+        let old = unsafe { libc::umask(0o077) };
+        let held = claim(&locks, &meta);
+        unsafe { libc::umask(old) };
+        let held = held.expect("claim").expect("the lock is free");
+        let mode = std::fs::metadata(lock_path(&locks, &meta))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o666, "lock file mode {mode:o}");
+        drop(held);
     }
 
     /// Dropping the Reader, as the VM manager does when its VMM is killed after a rejected

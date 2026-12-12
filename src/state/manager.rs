@@ -349,25 +349,10 @@ fn lease_prefix() -> String {
 #[cfg(test)]
 static TEST_LEASE_PREFIX: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-/// Open or create a lock file with world-readable/writable permissions.
-/// Uses fchmod after creation to ensure permissions are set regardless of umask.
-/// This allows both root and non-root processes to coordinate via flock.
-///
-/// Never truncated: a lock file holds nothing, and an O_TRUNC open takes the inode lock for
-/// writing and changes the file. Every start and stop of a VM opened the host-wide lock of
-/// an earlier layout that way, and at the teardown of 1000 clones that queued 1,075 waiters
-/// for 6 s each.
+/// The state files' locks, which root and the store's owner both take
+/// ([`crate::utils::open_lock_file_for_all_users`]).
 fn open_lock_file(path: &Path) -> Result<std::fs::File> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .mode(0o666)
-        .open(path)?;
-    // Force permissions regardless of umask (only effective if we own the file or are root)
-    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o666));
-    Ok(file)
+    Ok(crate::utils::open_lock_file_for_all_users(path)?)
 }
 
 fn lock_state_file(path: &Path, arg: FlockArg) -> Result<Flock<std::fs::File>> {
