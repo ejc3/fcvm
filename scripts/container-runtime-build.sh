@@ -31,7 +31,9 @@ out=$(cd "$out" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/out"
-"${CONTAINER_ENGINE:-podman}" run --rm --network=host \
+# No pids limit: podman's default of 2048 stopped Go's compile of podman with "fork/exec ...
+# resource temporarily unavailable" on a 96-core host.
+"${CONTAINER_ENGINE:-podman}" run --rm --network=host --pids-limit=-1 \
     -v "$PWD/$in:/in:ro" -v "$work/out:/out" \
     "$BUILDER_IMAGE" /in/build-in-container.sh
 

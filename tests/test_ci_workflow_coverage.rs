@@ -6351,8 +6351,10 @@ fn a_failed_container_runtime_build_records_nothing() {
 #[test]
 fn a_container_runtime_build_records_the_archive_it_packed() {
     // The stub engine stands in for the builder container: it writes one file where the
-    // container would mount /out.
-    let engine = r#"for a in "$@"; do case "$a" in *:/out) o=${a%:/out};; esac; done
+    // container would mount /out. It refuses a run with a pids limit: podman's default (2048)
+    // stopped the parallel Go build on a 96-core host.
+    let engine = r#"case " $* " in *" --pids-limit=-1 "*) ;; *) echo "no --pids-limit=-1: $*" >&2; exit 1;; esac
+for a in "$@"; do case "$a" in *:/out) o=${a%:/out};; esac; done
 mkdir -p "$o/root/usr/bin" && echo stub > "$o/root/usr/bin/podman"
 "#;
     let (ok, dir, stdout) = run_container_runtime_build(engine);
