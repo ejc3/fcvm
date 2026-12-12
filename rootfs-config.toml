@@ -321,8 +321,10 @@ url = "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-arm64
 url = "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img"
 
 [packages]
-# Container runtime
-runtime = ["podman", "crun", "fuse-overlayfs", "skopeo", "uidmap"]
+# Container runtime. podman, crun, conmon and netavark are not packages: they come from the
+# upstream build in [vmm_artifacts] (scripts/container-runtime-build.sh), and the download
+# step adds the packages its shared libraries need. uidmap gives rootless podman newuidmap.
+runtime = ["fuse-overlayfs", "skopeo", "uidmap"]
 
 # FUSE support for overlay filesystem
 fuse = ["fuse3"]
@@ -345,21 +347,12 @@ enable = [
 ]
 
 # Services to disable
-# podman services race with fc-agent: they run `podman start --all` at boot,
-# which initializes db.sql before fc-agent writes storage.conf, causing
-# "database graph driver does not match" errors.
 disable = [
     "multipathd",
     "snapd",
     "cloud-init",
     "cloud-config",
     "cloud-final",
-    "podman.service",
-    "podman.socket",
-    "podman-restart.service",
-    "podman-auto-update.service",
-    "podman-auto-update.timer",
-    "podman-clean-transient.service",
     # Periodic maintenance of a long-lived Ubuntu server. Restored clones fire them together
     # on the wall clock, in guests of a few hundred MiB: fwupd-refresh started fwupd, which
     # grew to 121 MiB of anonymous memory in a 256 MiB player guest until the guest's OOM

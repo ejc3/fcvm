@@ -298,15 +298,6 @@ pub fn mount_overlay_image(
     );
     std::fs::write(&conf_path, &storage_conf).context("writing storage.conf")?;
 
-    // Write containers.conf to disable netavark (VM uses --network=host)
-    let containers_conf_path = if username.is_some() {
-        // User-level containers.conf lives alongside storage.conf
-        conf_path.replace("storage.conf", "containers.conf")
-    } else {
-        "/etc/containers/containers.conf".to_string()
-    };
-    write_containers_conf(&containers_conf_path);
-
     eprintln!(
         "[fc-agent] overlay image mounted at {}, configured as additional image store (conf: {})",
         mount_path, conf_path
@@ -437,27 +428,6 @@ pub fn write_early_storage_conf() {
     }
 }
 
-/// Write containers.conf to disable netavark requirement.
-///
-/// The VM always uses `--network=host` for containers, so podman never needs
-/// netavark for container networking. However, podman 4.x checks for netavark
-/// at startup even with `--network=host`. The rootfs may not have netavark
-/// installed (it's not required for our use case), so we configure podman to
-/// skip the check by setting `network_backend = "cni"`.
-fn write_containers_conf(conf_path: &str) {
-    let containers_conf = "[network]\nnetwork_backend = \"cni\"\n";
-    let conf_dir = std::path::Path::new(conf_path).parent();
-    if let Some(dir) = conf_dir {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Err(e) = std::fs::write(conf_path, containers_conf) {
-        eprintln!(
-            "[fc-agent] WARNING: failed to write containers.conf at {}: {}",
-            conf_path, e
-        );
-    }
-}
-
 /// Global command prefix for running podman commands as the target user.
 /// Set once during setup, used by exec server and health checks.
 /// Empty when running as root (no user mapping).
@@ -526,8 +496,6 @@ pub fn write_btrfs_storage_conf(conf_path: &str, graphroot: &str, runroot: &str)
             conf_path, e
         );
     }
-    let containers_conf = conf_path.replace("storage.conf", "containers.conf");
-    write_containers_conf(&containers_conf);
 }
 
 /// Get the total size of the filesystem containing `path` in bytes.
@@ -2248,7 +2216,6 @@ fn setup_user_btrfs_storage(uid: &str, gid: &str, username: &str) {
         );
         return;
     }
-    write_containers_conf(&format!("{}/containers.conf", user_config_dir));
     // Ensure the user owns their config
     let _ = std::process::Command::new("chown")
         .args([

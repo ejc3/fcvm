@@ -1199,10 +1199,10 @@ async fn run_exec_with_pty_interrupt(
 /// `wait4()` delayed by three seconds, and detaches from crun at its `execve` so
 /// crun itself runs at full speed and finishes inside the delay; podman runs under
 /// strace with every `connect()` delayed by one second, so conmon's first poll
-/// always precedes the attach connection. The rootfs carries a rebuilt conmon
-/// (`scripts/conmon-exec-console-race.patch`) that accepts a console and attach
-/// connections still queued when the loop exits. With the archive's conmon this
-/// test fails with no token and "Runtime did not set up terminal" in the journal;
+/// always precedes the attach connection. The rootfs carries an upstream conmon
+/// built with `scripts/container-runtime/conmon-exec-console-race.patch`, which
+/// accepts a console and attach connections still queued when the loop exits.
+/// With an unpatched conmon this test fails with no token and "Runtime did not set up terminal" in the journal;
 /// with a conmon that accepts only the late console it fails with rc=0 and no
 /// token.
 #[tokio::test]
