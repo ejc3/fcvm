@@ -2693,6 +2693,13 @@ impl ParkedFaults {
         self.by_page.is_empty()
     }
 
+    /// Whether a fault parked before `instant` is still parked.
+    fn parked_before(&self, instant: std::time::Instant) -> bool {
+        self.by_page
+            .values()
+            .any(|parked| parked.parked_at < instant)
+    }
+
     /// Park a fault whose resolving ioctl returned EAGAIN, keeping the trace interval OPEN.
     ///
     /// A fault already parked keeps its original start: the vCPU has been blocked
@@ -5906,6 +5913,59 @@ fn retry_parked_faults(ctx: &VmContext<'_>, uffd: &Uffd, state: &mut VmState) ->
     Ok(true)
 }
 
+/// How long [`retry_parked_faults_while_the_flag_drops`] keeps retrying when no new event
+/// arrives. The thread inside `madvise` normally queues its next REMOVE within a few
+/// microseconds of the read, which ends the spin first; this bounds what a thread that is slow
+/// to wake costs the rest of the batch. After it the handler's loops retry as before.
+const PARKED_SPIN_AFTER_REMOVE: Duration = Duration::from_micros(50);
+
+/// Retry the parked faults in a tight loop right after a read that returned a REMOVE, until
+/// none is parked, the next event is queued, or [`PARKED_SPIN_AFTER_REMOVE`] has passed.
+/// `Ok(false)` when the clone's address space is gone.
+///
+/// The read wakes the thread inside `madvise`, which lowers `mmap_changing`, zaps, returns,
+/// and raises the flag again with its next `madvise`. Traced against back-to-back single-page
+/// `madvise` calls (#2489): that thread left `madvise` 1.0 us after the handler's read
+/// returned and entered the next one 0.6 us later, so the flag is down for about a
+/// microsecond, which ends under 2 us after the read. A retry made only after the batch has
+/// been handled, as the loops make it, lands in that window only when the handler gets there
+/// sooner. An optimised handler retried 1.2 us after the read and got through. An
+/// unoptimised build retried 3.1 us after it, after the flag was up again, every time: the
+/// retry is made right after the read that wakes the thread, so the two stay in step, and a
+/// fault stayed parked for 5 to 38 s while the balloon ran, freed when something else on one
+/// of the two CPUs shifted the step. Retrying from here, before the batch's events are
+/// handled, makes the first retry cost only the REMOVEs' recording, and the retries after it
+/// cover the window whatever comes after the read. It does not help a build whose path from
+/// the read to here is itself longer than the window: the unoptimised build took 2.6 us to
+/// reach its first retry from here, and its balloon tests still fail. The optimised build is
+/// what ships and what `make test-unit` runs.
+///
+/// The next event being queued ends the spin: if it is the thread's next REMOVE the flag is up
+/// again and only reading it lowers it, and any other event is the guest's and is not kept
+/// waiting.
+///
+/// `drain_events` spins only while a fault parked before the drain began is still parked: one
+/// that has had the retry the handler's loops make after a drain, and missed. A fault parked
+/// in this drain gets that retry first, as before.
+fn retry_parked_faults_while_the_flag_drops(
+    uffd: &Uffd,
+    ctx: &VmContext<'_>,
+    state: &mut VmState,
+) -> Result<bool> {
+    let until = std::time::Instant::now() + PARKED_SPIN_AFTER_REMOVE;
+    loop {
+        if !retry_parked_faults(ctx, uffd, state)? {
+            return Ok(false);
+        }
+        if state.parked_faults.is_empty() || std::time::Instant::now() >= until {
+            return Ok(true);
+        }
+        if readable_now(uffd.as_raw_fd()) {
+            return Ok(true);
+        }
+    }
+}
+
 /// How a drain_events pass ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DrainOutcome {
@@ -6002,6 +6062,7 @@ fn record_remove(ctx: &VmContext<'_>, state: &mut VmState, start: usize, end: us
 /// A read error is a service failure, not proof of process exit: the pidfd is the sole
 /// authoritative exit signal. Propagating it enters the fail-closed kill path.
 fn drain_events(uffd: &Uffd, ctx: &VmContext<'_>, state: &mut VmState) -> Result<DrainOutcome> {
+    let drain_started = std::time::Instant::now();
     let vm_id = ctx.vm_id;
     let mappings = ctx.mappings;
     let source = ctx.source;
@@ -6051,12 +6112,22 @@ fn drain_events(uffd: &Uffd, ctx: &VmContext<'_>, state: &mut VmState) -> Result
                     break; // No more events ready
                 }
                 read_len = batch.len();
+                let mut read_a_remove = false;
                 for event in &batch {
                     if let Event::Remove { start, end } = event {
                         record_remove(ctx, state, *start as usize, *end as usize);
+                        read_a_remove = true;
                     }
                 }
                 gate.take();
+                if read_a_remove
+                    && state.parked_faults.parked_before(drain_started)
+                    && !retry_parked_faults_while_the_flag_drops(uffd, ctx, state)?
+                {
+                    return Ok(DrainOutcome::VmExited);
+                }
+                #[cfg(test)]
+                tests::slow_handler::after_a_read();
             }
             let Some(event) = batch.pop_front() else {
                 break;
@@ -6797,6 +6868,40 @@ mod tests {
 
     use super::*;
     use nix::fcntl::{Flock, FlockArg};
+
+    /// A handler slower between a read and its next step than an optimised build is, for the
+    /// test thread that sets it: every read of events is followed by a busy wait. An
+    /// unoptimised build took 3.1 us from a read to its retry (#2489).
+    pub(super) mod slow_handler {
+        use std::cell::Cell;
+        use std::time::{Duration, Instant};
+
+        thread_local! {
+            static AFTER_A_READ: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+        }
+
+        pub(in crate::uffd::server) fn after_a_read() {
+            let wait = AFTER_A_READ.get();
+            if !wait.is_zero() {
+                let started = Instant::now();
+                while started.elapsed() < wait {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+
+        /// Slow this thread's handler down until the guard is dropped.
+        pub(in crate::uffd::server) fn by(wait: Duration) -> impl Drop {
+            struct Restore;
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    AFTER_A_READ.set(Duration::ZERO);
+                }
+            }
+            AFTER_A_READ.set(wait);
+            Restore
+        }
+    }
 
     /// The progress report's queue check sees an event waiting and an empty queue.
     #[test]
@@ -10720,6 +10825,84 @@ mod tests {
             longest < MAX_PARKED_WAIT / 8,
             "a fault was blocked for {longest:?} (median {median:?}) across {madvise_calls} \
              madvise calls; every fault has to resolve far inside the {MAX_PARKED_WAIT:?} bound"
+        );
+        clone.unmap();
+    }
+
+    /// #2489. The same traffic against `serve_faults`, with a handler that takes 10 us after
+    /// each read before it goes on. The thread inside `madvise` lowers the flag about 1 us
+    /// after the read that wakes it and raises it again under 2 us after it, so a handler that
+    /// retries only once the batch has been handled always retries with the flag up, and the
+    /// two stay in step: in an unoptimised build, which took 3.1 us, faults stayed parked for
+    /// 5 to 38 s while the balloon ran. A parked fault has to resolve far inside the bound
+    /// however long the handler takes after a read. The handler and the balloon are pinned to
+    /// two different CPUs, as in the tests above.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_parked_fault_resolves_behind_an_inflating_balloon_however_slow_the_handler() {
+        const FAULTS: usize = 20;
+        let (handler_cpu, balloon_cpu) = two_cpus();
+        let _pinned = PinnedThread::to(handler_cpu);
+        let _slow = slow_handler::by(Duration::from_micros(10));
+        let (clone, uffd) = BalloonedCopyClone::new(64);
+        let ctx = clone.ctx();
+        let mut state = BalloonedCopyClone::state();
+        let async_uffd = register_uffd(uffd).expect("registering the userfaultfd");
+        // serve_faults ends when its peer does. Pin this process, which outlives the test.
+        let peer = PeerVmm::from_pid(std::process::id()).expect("pinning this process");
+        let async_peer_pidfd =
+            register_peer_pidfd(&peer.pidfd).expect("registering the peer pidfd");
+
+        let balloon = clone.inflate_until_stopped(16, balloon_cpu, None);
+        wait_for_uffd_event(async_uffd.get_ref(), "the balloon's first REMOVE event");
+        let pages: Vec<usize> = (32..32 + FAULTS).map(|index| clone.page(index)).collect();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let vcpu = std::thread::spawn(move || {
+            let blocked: Vec<Duration> = pages
+                .iter()
+                .map(|&addr| {
+                    let started = std::time::Instant::now();
+                    // SAFETY: `addr` is inside a mapping that outlives this thread.
+                    unsafe { std::ptr::read_volatile(addr as *const u8) };
+                    started.elapsed()
+                })
+                .collect();
+            done_tx.send(()).ok();
+            blocked
+        });
+
+        // A handler in step with the balloon leaves a fault parked for seconds. Stop serving
+        // under the balloon after 5 s, so the assertion below reports it rather than the
+        // test running until something shifts the step.
+        let ended_early = tokio::select! {
+            ended = serve_faults(&ctx, &async_uffd, &async_peer_pidfd, peer.pid, &mut state) => {
+                Some(ended)
+            }
+            _ = done_rx => None,
+            _ = tokio::time::sleep(Duration::from_secs(5)) => None,
+        };
+
+        let madvise_calls = balloon.stop(async_uffd.get_ref(), &ctx, &mut state);
+        serve_until(async_uffd.get_ref(), &ctx, &mut state, || {
+            vcpu.is_finished()
+        });
+        let mut blocked = vcpu.join().expect("vCPU thread");
+        blocked.sort();
+        let (median, longest) = (blocked[blocked.len() / 2], blocked[blocked.len() - 1]);
+        println!(
+            "serving under a REMOVE stream with a slow handler: {} faults blocked for a median \
+             of {median:?} and at most {longest:?} across {madvise_calls} madvise calls; ended \
+             early: {ended_early:?}",
+            blocked.len()
+        );
+
+        assert!(
+            ended_early.is_none(),
+            "serve_faults must keep serving while a balloon keeps inflating: {ended_early:?}"
+        );
+        assert!(
+            longest < MAX_PARKED_WAIT / 8,
+            "a fault was blocked for {longest:?} (median {median:?}) across {madvise_calls} \
+             madvise calls with a handler slower after a read than the balloon's window"
         );
         clone.unmap();
     }
