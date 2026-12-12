@@ -15,4 +15,5 @@ for _ in $(seq 1 1800); do
 done
 echo "warm: ok=$ok first_frame_ms=$(( ($(date +%s%N) - t0) / 1000000 )) gpu=$G"
 kill -TERM $WP 2>/dev/null; wait $WP
-[ $ok = 1 ]
+# $LOG is not archived with the phase log; a failure prints the VM's last lines there.
+[ $ok = 1 ] || { tail -n 40 "$LOG"; exit 1; }
