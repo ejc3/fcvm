@@ -1297,13 +1297,9 @@ pub fn load_config(explicit_path: Option<&str>) -> Result<(Plan, String, String)
 /// Resolve the Firecracker binary for the rootfs setup VM.
 ///
 /// Order: `FCVM_FIRECRACKER_BIN`, then the Firecracker fcvm built for this
-/// kernel profile, then PATH. The environment variable is a deliberate
-/// override, so it wins. The profile's binary is the one fcvm goes on to run
-/// VMs with, so it beats an unrelated system-wide Firecracker of a different
-/// version. PATH is the last resort, and used to be the only one after the
-/// override: `fcvm setup` on a host that has never installed Firecracker
-/// system-wide failed with "firecracker not found in PATH" immediately after
-/// printing the path of the Firecracker it had just built for the profile.
+/// kernel profile. The environment variable is a deliberate override, so it
+/// wins. The profile's binary is the one fcvm goes on to run VMs with. PATH is
+/// never searched: a system-wide Firecracker is not one of fcvm's builds.
 async fn setup_vm_firecracker_bin(profile_name: &str) -> Result<PathBuf> {
     // Resolving a profile's Firecracker reads the config and fails when the
     // profile names a build this host has not made. An override wins outright,
@@ -1349,25 +1345,20 @@ async fn profile_firecracker_for_setup_vm(profile_name: &str) -> Result<Option<P
 /// Split out from [`setup_vm_firecracker_bin`] so the order is asserted
 /// without a config file or an assets directory.
 ///
-/// This reads the two process-globals the order depends on and hands them to
+/// This reads the process-global the order depends on and hands it to
 /// [`setup_vm_firecracker_bin_resolved`], which is the whole rule as a pure
-/// function. Making PATH an argument is what lets the order test say "nothing
-/// on PATH" without emptying the real one: the library suite shares one
-/// process under plain `cargo test`, and an empty PATH there breaks every
-/// sibling test that spawns a program by bare name.
+/// function.
 fn setup_vm_firecracker_bin_from(profile_firecracker: Option<PathBuf>) -> Result<PathBuf> {
     setup_vm_firecracker_bin_resolved(
         std::env::var_os("FCVM_FIRECRACKER_BIN"),
         profile_firecracker,
-        std::env::var_os("PATH"),
     )
 }
 
-/// `FCVM_FIRECRACKER_BIN`, then the profile's Firecracker, then `search_path`.
+/// `FCVM_FIRECRACKER_BIN`, then the profile's Firecracker.
 fn setup_vm_firecracker_bin_resolved(
     env_override: Option<std::ffi::OsString>,
     profile_firecracker: Option<PathBuf>,
-    search_path: Option<std::ffi::OsString>,
 ) -> Result<PathBuf> {
     if let Some(path) = env_override {
         let p = PathBuf::from(&path);
@@ -1379,13 +1370,7 @@ fn setup_vm_firecracker_bin_resolved(
     if let Some(path) = profile_firecracker {
         return Ok(path);
     }
-    // `which_in` takes a cwd, but consults it only for a binary name that
-    // contains a path separator; "firecracker" never does.
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-    which::which_in("firecracker", search_path, cwd).context(
-        "firecracker not found in PATH; set FCVM_FIRECRACKER_BIN to the binary \
-         fcvm built under <assets_dir>/firecracker/",
-    )
+    bail!("no Firecracker is configured: rootfs-config.toml has no [firecracker] section and no kernel profile names a firecracker_repo; add one, or set FCVM_FIRECRACKER_BIN")
 }
 
 /// Apply the global Firecracker selection to explicit default profiles.
@@ -4515,46 +4500,24 @@ firecracker_commit = "27305f49ab3a5d862dc56b5108713b6536d2baa7"
     }
 
     /// The whole resolution order, asserted without touching the process
-    /// environment: the override and the search path are both arguments.
+    /// environment: the override is an argument.
     ///
     /// The profile arm is the one a fresh host depends on. `fcvm setup` builds
     /// a Firecracker under the assets directory and then boots the rootfs setup
-    /// VM, so consulting PATH alone failed with "firecracker not found in PATH"
-    /// on a box with no system-wide Firecracker, immediately after printing the
-    /// path of the binary it had just built.
-    ///
-    /// RED BEFORE THE FIX: this test set `PATH=""` process-wide, so the bare
-    /// `sh` spawn below died with
-    /// `spawning sh by name must keep working while this test runs:
-    /// Os { code: 2, kind: NotFound, message: "No such file or directory" }`.
-    /// That spawn is what every sibling test doing the same thing hits when it
-    /// lands in the window, which is the defect: nextest gives each test its
-    /// own process, plain `cargo test` gives the library suite one.
+    /// VM with it.
     #[test]
-    fn setup_vm_firecracker_bin_prefers_env_then_profile_then_path() {
+    fn setup_vm_firecracker_bin_prefers_env_then_profile() {
         let real = std::env::current_exe().expect("test binary path");
         // Stands in for <assets_dir>/firecracker/firecracker-default-<sha>.bin,
         // the binary `fcvm setup` builds just before booting the setup VM.
         let assets = tempfile::tempdir().expect("temp assets dir");
         let built = assets.path().join("firecracker-default-0123456789ab.bin");
         std::fs::write(&built, b"#!/bin/sh\nexit 0\n").expect("write stub");
-
-        // A search path holding one empty directory removes whatever
-        // system-wide Firecracker this box may have, so the assertions below
-        // observe the profile arm. It is an argument, not the process PATH, so
-        // no sibling test can see it.
-        let empty_dir = tempfile::tempdir().expect("temp search dir");
-        let nothing_on_path = || Some(std::ffi::OsString::from(empty_dir.path()));
         let override_of = |p: &std::path::Path| Some(std::ffi::OsString::from(p));
 
         // Set and existing: returned as-is, ahead of the profile's binary.
         assert_eq!(
-            setup_vm_firecracker_bin_resolved(
-                override_of(&real),
-                Some(built.clone()),
-                nothing_on_path()
-            )
-            .unwrap(),
+            setup_vm_firecracker_bin_resolved(override_of(&real), Some(built.clone())).unwrap(),
             real
         );
 
@@ -4563,7 +4526,6 @@ firecracker_commit = "27305f49ab3a5d862dc56b5108713b6536d2baa7"
         let err = setup_vm_firecracker_bin_resolved(
             override_of(std::path::Path::new("/nonexistent/firecracker")),
             Some(built.clone()),
-            nothing_on_path(),
         )
         .unwrap_err()
         .to_string();
@@ -4572,39 +4534,54 @@ firecracker_commit = "27305f49ab3a5d862dc56b5108713b6536d2baa7"
             "error should name the variable, got: {err}"
         );
 
-        // Unset, a Firecracker built for the profile, nothing on PATH: the
-        // built binary is used rather than the setup failing.
+        // Unset, a Firecracker built for the profile: the built binary is used.
         assert_eq!(
-            setup_vm_firecracker_bin_resolved(None, Some(built.clone()), nothing_on_path())
+            setup_vm_firecracker_bin_resolved(None, Some(built.clone()))
                 .expect("the Firecracker fcvm built must satisfy the setup VM"),
             built
         );
 
-        // Unset, nothing built, nothing on PATH: still an error, and it names
-        // the override so the reader has somewhere to go.
-        let err = setup_vm_firecracker_bin_resolved(None, None, nothing_on_path())
+        // Unset, nothing configured: an error that says what to configure.
+        let err = setup_vm_firecracker_bin_resolved(None, None)
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("FCVM_FIRECRACKER_BIN"),
-            "error should name the override, got: {err}"
+            err.contains("[firecracker]") && err.contains("FCVM_FIRECRACKER_BIN"),
+            "error should name the config section and the override, got: {err}"
         );
+    }
 
-        // The process the suite shares is untouched: PATH still resolves a
-        // bare program name, which is what ~20 sibling tests rely on.
-        let sh = std::process::Command::new("sh")
-            .args(["-c", "exit 0"])
-            .status()
-            .expect("spawning sh by name must keep working while this test runs");
-        assert!(sh.success(), "sh -c 'exit 0' should succeed");
+    /// No Firecracker resolver searches PATH. A system-wide Firecracker is not
+    /// one of fcvm's builds (none of the fork's patches, another snapshot
+    /// format), so the three places that pick the binary use the configured
+    /// build or `FCVM_FIRECRACKER_BIN` and otherwise fail.
+    #[test]
+    fn no_firecracker_resolver_searches_path() {
+        for (file, source) in [
+            ("src/setup/rootfs.rs", include_str!("rootfs.rs")),
+            ("src/setup/kernel.rs", include_str!("kernel.rs")),
+            (
+                "src/commands/common.rs",
+                include_str!("../commands/common.rs"),
+            ),
+        ] {
+            for needle in [
+                ["which::which(", "\"firecracker\")"].concat(),
+                ["which::which_in(", "\"firecracker\""].concat(),
+            ] {
+                assert!(
+                    !source.contains(&needle),
+                    "{file} searches PATH for Firecracker ({needle})"
+                );
+            }
+        }
     }
 
     /// Tells a re-executed copy of this test binary to run the child arm of
     /// `setup_vm_firecracker_bin_from_reads_the_environment_override`.
     const FIRECRACKER_WRAPPER_CHILD: &str = "FCVM_TEST_FIRECRACKER_WRAPPER_CHILD";
 
-    /// The wrapper reads the two process globals and the resolver applies
-    /// them.
+    /// The wrapper reads the process global and the resolver applies it.
     ///
     /// `FCVM_FIRECRACKER_BIN` is set on a CHILD with `Command::env`, and this
     /// test re-executes its own binary to be that child. Setting it here

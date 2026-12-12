@@ -25,14 +25,6 @@ RUN apt-get update && apt-get install -y \
 COPY scripts/build-passt.sh /tmp/
 RUN /tmp/build-passt.sh && rm -rf /tmp/passt-build* /tmp/build-passt.sh
 
-# Install Firecracker
-ARG ARCH=aarch64
-RUN curl -fsSL -o /tmp/fc.tgz \
-    https://github.com/firecracker-microvm/firecracker/releases/download/v1.14.0/firecracker-v1.14.0-${ARCH}.tgz \
-    && tar --no-same-owner -xzf /tmp/fc.tgz -C /tmp \
-    && mv /tmp/release-v1.14.0-${ARCH}/firecracker-v1.14.0-${ARCH} /usr/local/bin/firecracker \
-    && rm -rf /tmp/fc.tgz /tmp/release-v1.14.0-${ARCH}
-
 # Setup testuser with sudo and namespace support
 RUN echo "user_allow_other" >> /etc/fuse.conf \
     && groupadd -f fuse && groupadd -f kvm \

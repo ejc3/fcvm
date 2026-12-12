@@ -101,20 +101,6 @@ systemctl enable --now runner-disk-guard.timer
 rm -rf /tmp/fcvm-passt /tmp/passt-build-*
 cd /
 
-# Firecracker (upstream baseline - CI overrides with custom fork from rootfs-config.toml)
-# CI's "Install custom Firecracker" step builds from the btrfs profile's firecracker_repo
-# and installs the custom binary. This baseline is only used during initial setup.
-FIRECRACKER_VERSION="v1.14.0"
-ARCH=$(uname -m)
-curl --fail -L -o /tmp/firecracker.tgz \
-  "https://github.com/firecracker-microvm/firecracker/releases/download/${FIRECRACKER_VERSION}/firecracker-${FIRECRACKER_VERSION}-${ARCH}.tgz"
-tar -xzf /tmp/firecracker.tgz -C /usr/local/bin --strip-components=1 \
-  "release-${FIRECRACKER_VERSION}-${ARCH}/firecracker-${FIRECRACKER_VERSION}-${ARCH}" \
-  "release-${FIRECRACKER_VERSION}-${ARCH}/jailer-${FIRECRACKER_VERSION}-${ARCH}"
-mv "/usr/local/bin/firecracker-${FIRECRACKER_VERSION}-${ARCH}" /usr/local/bin/firecracker
-mv "/usr/local/bin/jailer-${FIRECRACKER_VERSION}-${ARCH}" /usr/local/bin/jailer
-rm -f /tmp/firecracker.tgz
-
 # Podman rootless
 grep -q "ubuntu:100000:65536" /etc/subuid || echo "ubuntu:100000:65536" >> /etc/subuid
 grep -q "ubuntu:100000:65536" /etc/subgid || echo "ubuntu:100000:65536" >> /etc/subgid

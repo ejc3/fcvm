@@ -1760,7 +1760,9 @@ pub fn require_confined_filter(
 /// 1. `RuntimeConfig.firecracker_bin` (from --firecracker-bin, the binary a snapshot
 ///    recorded, or the kernel profile / [firecracker] config)
 /// 2. `FCVM_FIRECRACKER_BIN` env var
-/// 3. PATH lookup (system firecracker)
+///
+/// With neither, it fails: PATH is never searched, because a system-wide
+/// Firecracker is not one of fcvm's builds.
 pub fn find_firecracker(config: &RuntimeConfig) -> Result<std::path::PathBuf> {
     find_firecracker_with_version(config).map(|(firecracker_bin, _)| firecracker_bin)
 }
@@ -1781,7 +1783,7 @@ pub(crate) fn find_firecracker_with_version(
         }
         p
     } else {
-        which::which("firecracker").context("firecracker not found in PATH")?
+        anyhow::bail!("no Firecracker is configured: rootfs-config.toml has no [firecracker] section and no kernel profile names a firecracker_repo; add one, or set FCVM_FIRECRACKER_BIN")
     };
 
     // Check version. Cached per binary identity (path + mtime + size): this runs

@@ -1491,33 +1491,6 @@ async fn fetch_plan() -> Result<Plan> {
 }
 ```
 
-### Rootless Podman Support
-
-The guest is configured to support rootless Podman:
-
-1. **User setup** (`create-rootfs-debian.sh`):
-   ```bash
-   # Create podman user
-   useradd -m -s /bin/bash podman
-
-   # Setup subuid/subgid ranges
-   echo "podman:100000:65536" >> /etc/subuid
-   echo "podman:100000:65536" >> /etc/subgid
-   ```
-
-2. **Podman configuration**:
-   ```bash
-   # Enable unprivileged port binding
-   sysctl -w net.ipv4.ip_unprivileged_port_start=0
-
-   # Use crun runtime (faster than runc)
-   podman --runtime=crun
-   ```
-
-3. **fc-agent runs as**:
-   - Root: When `podman.rootless = false`
-   - podman user: When `podman.rootless = true`
-
 ---
 
 ## Exec Sessions, TTY & Interactive Mode
