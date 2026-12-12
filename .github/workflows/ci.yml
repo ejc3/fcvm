@@ -969,9 +969,6 @@ jobs:
       - name: Build passt from source
         working-directory: fcvm
         run: ./scripts/build-passt.sh
-      - name: Install Firecracker
-        working-directory: fcvm
-        run: ./scripts/ci-install-firecracker.sh
       - name: Restore cargo tools cache
         id: cache-cargo-tools
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
@@ -1366,9 +1363,6 @@ jobs:
       - name: Build passt from source
         working-directory: fcvm
         run: ./scripts/build-passt.sh
-      - name: Install Firecracker
-        working-directory: fcvm
-        run: ./scripts/ci-install-firecracker.sh
       - name: Restore cargo tools cache
         id: cache-cargo-tools
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
@@ -1595,7 +1589,6 @@ jobs:
     permissions:
       packages: write
     env:
-      CONTAINER_ARCH: ${{ matrix.arch == 'arm64' && 'aarch64' || 'x86_64' }}
       # The CI build profile; the Makefile passes it into the container.
       FCVM_CI_PROFILE: light
     steps:

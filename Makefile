@@ -81,7 +81,6 @@ FUSER ?= /home/ubuntu/fuser
 
 # Container settings
 CONTAINER_TAG := fcvm-test:latest
-CONTAINER_ARCH ?= $(shell uname -m)
 
 # Per-mode data directories (prevents UID conflicts between test modes)
 ROOT_DATA_DIR := /mnt/fcvm-btrfs/root
@@ -988,9 +987,9 @@ CACHE_TO_FLAG := $(shell podman login --get-login ghcr.io >/dev/null 2>&1 && ech
 container-build:
 	@sudo mkdir -p /mnt/fcvm-btrfs 2>/dev/null || true
 	@mkdir -p /tmp/fcvm-container-target
-	podman build $(PODMAN_BUILD_PROXY) -t $(CONTAINER_TAG) -f Containerfile --build-arg ARCH=$(CONTAINER_ARCH) \
+	podman build $(PODMAN_BUILD_PROXY) -t $(CONTAINER_TAG) -f Containerfile \
 		--layers --cache-from $(CONTAINER_CACHE_REPO) $(CACHE_TO_FLAG) . \
-	|| podman build $(PODMAN_BUILD_PROXY) -t $(CONTAINER_TAG) -f Containerfile --build-arg ARCH=$(CONTAINER_ARCH) \
+	|| podman build $(PODMAN_BUILD_PROXY) -t $(CONTAINER_TAG) -f Containerfile \
 		--layers --cache-from $(CONTAINER_CACHE_REPO) .
 
 container-shell: cargo-target-link container-build

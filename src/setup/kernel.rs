@@ -3149,8 +3149,8 @@ fn offline_cached_firecracker_resolution_in(
 
 /// Get the firecracker binary path for a kernel profile.
 ///
-/// Returns the custom firecracker from the profile if configured (firecracker_repo),
-/// otherwise falls back to the system firecracker via which.
+/// Returns the Firecracker the profile configures (firecracker_repo), and an
+/// error when it configures none: PATH is never searched.
 ///
 /// This is the canonical way to get the firecracker path for a profile.
 pub async fn get_firecracker_for_profile(
@@ -3169,8 +3169,7 @@ pub async fn get_firecracker_for_profile(
         return Ok(custom_fc);
     }
 
-    // Fall back to system firecracker
-    which::which("firecracker").context("firecracker not found in PATH")
+    bail!("no Firecracker is configured: rootfs-config.toml has no [firecracker] section and no kernel profile names a firecracker_repo; add one, or set FCVM_FIRECRACKER_BIN")
 }
 
 /// Resolve a profile's explicitly configured Firecracker, if it has one.
