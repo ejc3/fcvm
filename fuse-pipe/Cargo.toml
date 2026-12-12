@@ -18,7 +18,7 @@ integration-slow = []  # Gate slow tests (pjdfstest)
 # Core
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0"
-bincode = "1.3"
+bincode = { version = "2", features = ["serde"] }
 libc = "0.2"
 anyhow = "1"
 thiserror = "2"
@@ -36,14 +36,13 @@ tracing-log = "0.2"  # Bridge log crate to tracing
 
 # fuse-backend-rs for passthrough filesystem (Cloud Hypervisor's production-grade FUSE backend)
 # The rev pins the fork (fbsource vendors git dependencies only at a commit); Make's FUSE_BACKEND_RS_OVERRIDE opts into local development.
-# The fork is versioned 0.14.0-fcvm.N: fbsource vendors it beside the crates.io releases, and
-# refuses two packages with one name and version (tests/test_dependency_policy.rs).
+# Both forks are versioned `<release>-fcvm.N`: fbsource vendors them beside the crates.io release they fork, and refuses two packages with one name and version.
 fuse-backend-rs = { git = "https://github.com/ejc3/fuse-backend-rs.git", rev = "1ce91b2f3f9318a616530362a0b8e5b60c8df0cc", default-features = false, features = ["fusedev"] }
 
 # FUSE client: upstream fuser master 5654258 (which has clone_fd and n_threads) plus
 # FUSE_REMAP_FILE_RANGE, and each reader's 16 MiB request buffer mapped MAP_NORESERVE so it
 # is not commit-accounted (fuse-pipe/tests/integration.rs reader_buffers_are_not_commit_accounted)
-fuser = { git = "https://github.com/ejc3/fuser.git", rev = "154a9739f3dfaafcaa3d346b3a1b72505a71097a" }
+fuser = { git = "https://github.com/ejc3/fuser.git", rev = "18050fdda0d89c0089b6f305efbdab156a8e34ce" }
 
 # Concurrent data structures
 dashmap = "6"

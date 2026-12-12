@@ -40,6 +40,13 @@ impl Lease {
         self.connection.get_ref().as_raw_fd()
     }
 
+    /// A second descriptor of the lease's connection, close-on-exec. The lease lasts until
+    /// every descriptor of it is closed, so whatever holds this one holds the lease.
+    pub fn try_clone_connection(&self) -> std::io::Result<OwnedFd> {
+        use std::os::fd::AsFd;
+        self.connection.get_ref().as_fd().try_clone_to_owned()
+    }
+
     /// The queue of the namespace's TAP, for the VMM to inherit and use the device through
     /// ([`crate::network::rtnl::add_attached_tap`]).
     pub fn tap_fd(&self) -> RawFd {

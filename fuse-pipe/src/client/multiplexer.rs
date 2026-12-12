@@ -245,7 +245,7 @@ impl Multiplexer {
             WireRequest::with_groups(unique, 0, request, supplementary_groups)
         };
 
-        let body = match bincode::serialize(&wire) {
+        let body = match crate::protocol::to_bytes(&wire) {
             Ok(b) => b,
             Err(_) => return VolumeResponse::error(libc::EIO),
         };
@@ -308,7 +308,7 @@ impl Multiplexer {
 
         let wire = WireRequest::with_groups(unique, 0, request, Vec::new());
 
-        let body = match bincode::serialize(&wire) {
+        let body = match crate::protocol::to_bytes(&wire) {
             Ok(b) => b,
             Err(_) => return,
         };
@@ -810,7 +810,7 @@ fn reader_loop_reconnectable(
             tracing::info!(target: "fuse-pipe::mux", count, pending_count = pending.len(), "reader[reconnectable]: received response");
         }
 
-        match bincode::deserialize::<WireResponse>(&resp_buf) {
+        match crate::protocol::from_bytes::<WireResponse>(&resp_buf) {
             Ok(wire) => {
                 let mut span = wire.span;
                 if let Some(ref mut s) = span {
@@ -867,7 +867,7 @@ fn reader_loop(mut socket: UnixStream, pending: Arc<DashMap<u64, PendingEntry>>)
         }
 
         // Deserialize and route to waiting reader (lock-free lookup + remove)
-        match bincode::deserialize::<WireResponse>(&resp_buf) {
+        match crate::protocol::from_bytes::<WireResponse>(&resp_buf) {
             Ok(wire) => {
                 // Mark client receive time on the span
                 let mut span = wire.span;
@@ -985,14 +985,14 @@ mod tests {
             let len = u32::from_be_bytes(len_buf) as usize;
             let mut buf = vec![0u8; len];
             server.read_exact(&mut buf).unwrap();
-            let wire: WireRequest = bincode::deserialize(&buf).unwrap();
+            let wire: WireRequest = crate::protocol::from_bytes(&buf).unwrap();
             requests.push((wire.unique, wire.reader_id));
         }
 
         // Respond out of order to ensure correct routing
         for (unique, reader_id) in requests.iter().rev() {
             let wire_resp = WireResponse::new(*unique, *reader_id, VolumeResponse::Ok);
-            let body = bincode::serialize(&wire_resp).unwrap();
+            let body = crate::protocol::to_bytes(&wire_resp).unwrap();
             let len = (body.len() as u32).to_be_bytes();
             server.write_all(&len).unwrap();
             server.write_all(&body).unwrap();
@@ -1107,7 +1107,7 @@ mod tests {
         let len = u32::from_be_bytes(len_buf) as usize;
         let mut body = vec![0u8; len];
         server1.read_exact(&mut body).unwrap();
-        let wire1: WireRequest = bincode::deserialize(&body).unwrap();
+        let wire1: WireRequest = crate::protocol::from_bytes(&body).unwrap();
 
         // Kill server1 to simulate disconnect (don't respond)
         drop(server1);
@@ -1125,14 +1125,14 @@ mod tests {
         let len2 = u32::from_be_bytes(len_buf2) as usize;
         let mut body2 = vec![0u8; len2];
         server2.read_exact(&mut body2).unwrap();
-        let wire2: WireRequest = bincode::deserialize(&body2).unwrap();
+        let wire2: WireRequest = crate::protocol::from_bytes(&body2).unwrap();
 
         // Same unique ID — it's a re-send of the same request
         assert_eq!(wire2.unique, wire1.unique);
 
         // Now respond on server2
         let wire_resp = WireResponse::new(wire2.unique, 0, VolumeResponse::Ok);
-        let resp_body = bincode::serialize(&wire_resp).unwrap();
+        let resp_body = crate::protocol::to_bytes(&wire_resp).unwrap();
         let resp_len = (resp_body.len() as u32).to_be_bytes();
         server2.write_all(&resp_len).unwrap();
         server2.write_all(&resp_body).unwrap();

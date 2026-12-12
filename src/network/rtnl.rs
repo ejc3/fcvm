@@ -915,17 +915,18 @@ pub fn add_tun(name: &str) -> io::Result<OwnedFd> {
     )
 }
 
-/// Read and discard every frame waiting in the TAP queue `queue`, and say how many there
-/// were. The queue holds frames the namespace sent towards the VMM that the VMM had not
-/// read; with the queue kept open across VMMs the kernel never purges them (it does at the
-/// close of a queue), so they would be the next VMM's first frames.
+/// Read and discard every frame waiting in the TAP or TUN queue `queue`, and say how many
+/// there were. A TAP's queue holds frames the namespace sent towards the VMM that the VMM
+/// had not read, and a TUN's the packets routed towards the host that no forwarder read;
+/// with the queue kept open across lessees the kernel never purges them (it does at the
+/// close of a queue), so they would be the next lessee's first frames.
 ///
 /// This never waits. Non-blocking mode is a flag of the open file description, which
 /// every VMM that inherited the queue shares with the holder: one that cleared it would
 /// leave a plain read here waiting on an empty queue for ever, with the holder's one
 /// thread in it. So the flag is set again first, and each read follows a poll that says a
 /// frame is there.
-pub fn drain_tap(queue: &OwnedFd) -> io::Result<usize> {
+pub fn drain_queue(queue: &OwnedFd) -> io::Result<usize> {
     let mut on: libc::c_int = 1;
     // SAFETY: FIONBIO reads one int through the pointer, which outlives the call.
     if unsafe { libc::ioctl(queue.as_raw_fd(), libc::FIONBIO as _, &mut on) } != 0 {
@@ -953,7 +954,7 @@ pub fn drain_tap(queue: &OwnedFd) -> io::Result<usize> {
         }
         if ready.revents & libc::POLLIN == 0 {
             return Err(io::Error::other(format!(
-                "the TAP queue polls as {:#x}",
+                "the queue polls as {:#x}",
                 ready.revents
             )));
         }
@@ -1012,7 +1013,7 @@ mod tests {
 
         let (done, result) = std::sync::mpsc::channel();
         let drained = queue.try_clone().unwrap();
-        std::thread::spawn(move || done.send(drain_tap(&drained)));
+        std::thread::spawn(move || done.send(drain_queue(&drained)));
         let count = result
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("the drain waited on an empty queue")
@@ -1023,7 +1024,7 @@ mod tests {
             0,
             "the queue is left non-blocking"
         );
-        assert_eq!(drain_tap(&queue).unwrap(), 0);
+        assert_eq!(drain_queue(&queue).unwrap(), 0);
     }
 
     /// One netlink message: header and payload, padded.
