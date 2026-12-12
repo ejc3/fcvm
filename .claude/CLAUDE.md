@@ -3992,12 +3992,24 @@ separately.
   planned. The plan is an iterator over the recorded bitmap, so planning costs no memory, its
   work is bounded by the image size, and no cap drops part of a large guest's set when it
   fragments into millions of runs. A recorded page the clone's balloon has given back
-  by the time replay reaches it is stepped over. In copy mode a run of recorded pages
-  that are holes in the memory file is mapped to the kernel's shared zero page with one
+  by the time replay reaches it is stepped over. In copy mode a recorded page that is a
+  hole in the memory file is filled with zeros without reading the file. A hole the
+  snapshot generation's write set names (`storage::write_set`: the pages a clone writes
+  soon after restore, which the create's probe records) gets a private copy of zeros. Any
+  other recorded hole is mapped to the kernel's shared zero page with one
   `UFFDIO_ZEROPAGE`, as a read fault on a hole is, so a replaying clone holds no memory
-  for zeros it only reads and a later write is the kernel's own copy-on-write. An NV2
-  clone, and hugetlb memory, get private copies of zeros instead. `hole_zero_filled_pages`
-  on the replay line counts them (also in `prefetched_pages`), `hole_map_at_start` says
+  for zeros it only reads. A write to the zero page is a copy-on-write fault, and on arm64
+  its MMU-notifier invalidate unmaps the page from stage 2 and flushes the VM's TLB, in the
+  vCPU or in the VMM thread whose block read lands there. Replaying one recorded set of a
+  256 MiB guest at 2000 clones, 512 at once, with the zero page for every hole: 673
+  clones a second, 0.219 CPU-s a start. With the write set's holes private: 901 a second,
+  0.147 CPU-s, and 9,496 private pages a clone against 9,510; the set named 181 of the 203
+  holes a clone wrote. A generation with no write set (one from before the create's probe,
+  or one whose create recorded none) gives every recorded hole the zero page. An NV2
+  clone, and hugetlb memory, get private copies of zeros for every hole.
+  `hole_zero_filled_pages` on the replay line counts the recorded holes filled with zeros
+  either way (also in `prefetched_pages`), `hole_written_private_pages` those of them the
+  write set named, given private zeros, `hole_map_at_start` says
   whether the hole map was published when replay started (before it is, a recorded hole
   is replayed from the file), and the faults on holes are `hole_zero_filled` on the `VM
   exited` line. In minor mode on shmem the backing memfd

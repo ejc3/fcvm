@@ -831,6 +831,10 @@ enum PageSource {
         /// runs as root (`storage::inherit::may_ask_residency`). For another user's file it
         /// reports every page resident, so a fault is not copied on the handler on its word.
         residency: bool,
+        /// The pages of the memory file the snapshot generation's write set names
+        /// (`storage::write_set`), or None when the generation has no set. Replay gives a
+        /// recorded hole among them private zeros instead of the shared zero page.
+        written: Option<Arc<WrittenPages>>,
     },
     /// A memfd holding the whole snapshot image. Handed to each Firecracker over
     /// `SCM_RIGHTS`; faults are resolved in place with `UFFDIO_CONTINUE`. `holes` lists the
@@ -862,6 +866,87 @@ impl PageSource {
 /// whole map, never part of one, and needs no lock.
 #[derive(Default)]
 struct FileHoles(std::sync::OnceLock<Option<HoleMap>>);
+
+/// The byte ranges of the memory file that the snapshot generation's write set names: the pages
+/// a clone of it writes soon after its restore (`storage::write_set`), sorted and disjoint.
+///
+/// Replay maps a recorded hole in the memory file to the kernel's shared zero page, so a clone
+/// holds no memory for zeros it only reads. A write to that page is a copy-on-write fault, and
+/// on arm64 its MMU-notifier invalidate unmaps the page from stage 2 and flushes the VM's TLB;
+/// a guest block read that lands there pays the same in the VMM's I/O thread. A recorded hole
+/// the write set names is written soon after restore, so replay gives it private zeros, which
+/// take no copy-on-write. Measured at 2000 clones of a 256 MiB guest, 512 at once, replaying
+/// one recorded set: 673 clones a second with every recorded hole on the zero page, 901 with
+/// the write set's holes private, at the same private memory per clone (9,510 and 9,496 pages).
+#[derive(Debug, Default)]
+struct WrittenPages(Vec<(u64, u64)>);
+
+impl WrittenPages {
+    /// The write set a restore of this generation would populate (`Target::for_restore`: its
+    /// own, else the provisional one its create recorded or inherited), or None when it has
+    /// none or it cannot be read. Without one every recorded hole gets the zero page.
+    fn of_generation(memory: &Path, config: &Path) -> Option<Arc<Self>> {
+        let read = || -> Result<Option<Self>> {
+            let dir = memory
+                .parent()
+                .context("the memory file has no directory")?;
+            let target = crate::storage::write_set::Target::at_restore(dir, memory, config)?;
+            let Some(path) = target.for_restore() else {
+                return Ok(None);
+            };
+            let text = std::fs::read_to_string(&path)
+                .with_context(|| format!("reading {}", path.display()))?;
+            Self::parse(&text).map(Some)
+        };
+        match read() {
+            Ok(Some(set)) => {
+                info!(
+                    target: "uffd",
+                    ranges = set.0.len(),
+                    bytes = set.0.iter().map(|(start, end)| end - start).sum::<u64>(),
+                    "replay gives the write set's recorded holes private zeros"
+                );
+                Some(Arc::new(set))
+            }
+            Ok(None) => None,
+            Err(error) => {
+                warn!(
+                    target: "uffd",
+                    error = %format!("{error:#}"),
+                    "could not read the generation's write set; recorded holes get the zero page"
+                );
+                None
+            }
+        }
+    }
+
+    /// The set from its sidecar's text ([`crate::storage::write_set::parse`]).
+    fn parse(text: &str) -> Result<Self> {
+        let mut ranges = Vec::new();
+        for (offset, length) in crate::storage::write_set::parse(text)? {
+            let end = offset
+                .checked_add(length)
+                .context("a write set range past u64")?;
+            ranges.push((offset, end));
+        }
+        ranges.sort_unstable();
+        Ok(Self(ranges))
+    }
+
+    /// Whether the set names the page at file offset `at`, and how many bytes from `at`, up to
+    /// `len` and in whole pages of `page`, get the same answer.
+    fn run_at(&self, at: usize, len: usize, page: usize) -> (bool, usize) {
+        let (at, end) = (at as u64, (at + len) as u64);
+        let i = self.0.partition_point(|&(_, range_end)| range_end <= at);
+        let (named, edge) = match self.0.get(i) {
+            Some(&(start, range_end)) if start <= at => (true, range_end.min(end)),
+            Some(&(start, _)) => (false, start.min(end)),
+            None => (false, end),
+        };
+        let run = ((edge - at) as usize).div_ceil(page) * page;
+        (named, run.clamp(page.min(len), len))
+    }
+}
 
 impl FileHoles {
     /// The map, once it is published. `None` while it is being built, and for good when it
@@ -1474,6 +1559,7 @@ impl UffdServer {
                 // Asked once: whether a fault may be copied on the handler because its page
                 // is cached rests on mincore answering for this file.
                 let residency = crate::storage::inherit::may_ask_residency(mem_file_path);
+                let written = WrittenPages::of_generation(mem_file_path, generation_config_path);
                 (
                     PageSource::Copy {
                         mmap: Arc::new(mmap),
@@ -1483,6 +1569,7 @@ impl UffdServer {
                         holes,
                         nv2,
                         residency,
+                        written,
                     },
                     Some(Arc::clone(&mem_file)),
                     hole_walk,
@@ -4772,6 +4859,7 @@ async fn replay_working_set(
         filled_holes_mapped = ran.filled_holes_mapped,
         hole_skipped_mib = ran.hole_skipped / (1024 * 1024),
         hole_zero_filled_pages = ran.hole_zero_filled,
+        hole_written_private_pages = ran.hole_written_private,
         hole_map_at_start = ran.hole_map_at_start,
         replay_limited = ran.limited,
         hole_queries_failed = ran.hole_queries_failed,
@@ -4801,6 +4889,8 @@ struct ReplayedSegments {
     filled_holes_mapped: u64,
     hole_skipped: u64,
     hole_zero_filled: u64,
+    /// Of `hole_zero_filled`, the holes the write set names, given private zeros.
+    hole_written_private: u64,
     hole_queries_failed: u64,
     yields: u64,
     hole_map_at_start: &'static str,
@@ -4983,6 +5073,7 @@ async fn replay_segments(
     let mut filled_holes_mapped = 0u64;
     let mut hole_skipped = 0u64;
     let mut hole_zero_filled = 0u64;
+    let mut hole_written_private = 0u64;
     let mut hole_queries_failed = 0u64;
     let mut refused = 0u64;
     let mut segments = 0u64;
@@ -5033,6 +5124,7 @@ async fn replay_segments(
                             filled_holes_mapped,
                             hole_skipped,
                             hole_zero_filled,
+                            hole_written_private,
                             hole_queries_failed,
                             yields,
                             hole_map_at_start,
@@ -5050,6 +5142,7 @@ async fn replay_segments(
                                 filled_holes_mapped,
                                 hole_skipped,
                                 hole_zero_filled,
+                                hole_written_private,
                                 hole_queries_failed,
                                 yields,
                                 hole_map_at_start,
@@ -5086,7 +5179,7 @@ async fn replay_segments(
             // `UFFDIO_CONTINUE` to map. The kernel refuses it, which would give up the rest of
             // the segment, and the guest's own touch fills the hole. Replay steps over it. A
             // hole an earlier clone has filled is a page now, and replay maps and counts it.
-            let (hole, filled, run) = match (zero, holes) {
+            let (hole, filled, mut run) = match (zero, holes) {
                 (None, Some(holes)) => match holes.run_at(&mut resident, at, run, ctx.page_size) {
                     MemfdRun::Pages(run) => (false, false, run),
                     MemfdRun::Filled(run) => (false, true, run),
@@ -5098,16 +5191,26 @@ async fn replay_segments(
                 },
                 _ => (false, false, run),
             };
-            // A run of holes is filled as a read fault on one is ([`VmContext::zero_fill`]):
-            // with the kernel's shared zero page, so the clone holds no memory for zeros it
-            // only reads and a later write is the kernel's own copy-on-write, or with private
-            // zeros copied from the zero granule for an NV2 clone and on hugetlb memory.
+            // A run of holes the generation's write set names ([`WrittenPages`]) gets private
+            // zeros, because the clone writes it soon. Any other run of holes is filled as a
+            // read fault on one is ([`VmContext::zero_fill`]): with the kernel's shared zero
+            // page, so the clone holds no memory for zeros it only reads, or with private zeros
+            // for an NV2 clone and on hugetlb memory. The set splits the run at its edges.
             // Without a granule to copy from, the run is left to demand faults.
+            let mut written = false;
             let zeros = match zero {
-                Some(ZeroReason::Hole) => match ctx.zero_fill(false, state.zero_page_refused) {
-                    ZeroFill::SharedZeroPage => Some(prefetch::Source::ZeroPage),
-                    ZeroFill::PrivateCopy => zero_granule().ok().map(prefetch::Source::Copy),
-                },
+                Some(ZeroReason::Hole) => {
+                    if let PageSource::Copy {
+                        written: Some(set), ..
+                    } = ctx.source
+                    {
+                        (written, run) = set.run_at(at, run, ctx.page_size);
+                    }
+                    match ctx.zero_fill(written, state.zero_page_refused) {
+                        ZeroFill::SharedZeroPage => Some(prefetch::Source::ZeroPage),
+                        ZeroFill::PrivateCopy => zero_granule().ok().map(prefetch::Source::Copy),
+                    }
+                }
                 _ => None,
             };
             if (zero.is_some() && zeros.is_none()) || hole {
@@ -5176,6 +5279,7 @@ async fn replay_segments(
                             filled_holes_mapped,
                             hole_skipped,
                             hole_zero_filled,
+                            hole_written_private,
                             hole_queries_failed,
                             yields,
                             hole_map_at_start,
@@ -5214,6 +5318,9 @@ async fn replay_segments(
                     }
                     if zeros.is_some() {
                         hole_zero_filled += (populated / ctx.page_size) as u64;
+                        if written {
+                            hole_written_private += (populated / ctx.page_size) as u64;
+                        }
                     }
                     if pacer.populated(progress) {
                         yields += 1;
@@ -5230,6 +5337,7 @@ async fn replay_segments(
                         filled_holes_mapped,
                         hole_skipped,
                         hole_zero_filled,
+                        hole_written_private,
                         hole_queries_failed,
                         yields,
                         hole_map_at_start,
@@ -5257,6 +5365,7 @@ async fn replay_segments(
         filled_holes_mapped,
         hole_skipped,
         hole_zero_filled,
+        hole_written_private,
         hole_queries_failed,
         yields,
         hole_map_at_start,
@@ -9288,6 +9397,7 @@ mod tests {
             holes: FileHoles::default(),
             nv2: false,
             residency: true,
+            written: None,
         });
         std::fs::remove_file(&snap_path).ok();
 
@@ -9382,6 +9492,7 @@ mod tests {
             holes: FileHoles::default(),
             nv2: false,
             residency: true,
+            written: None,
         });
         std::fs::remove_file(&snap_path).ok();
 
@@ -9867,6 +9978,7 @@ mod tests {
                     holes: FileHoles::default(),
                     nv2: false,
                     residency: true,
+                    written: None,
                 },
                 mappings: [GuestRegionUffdMapping {
                     base_host_virt_addr: base as u64,
@@ -10986,6 +11098,7 @@ mod tests {
             holes: FileHoles::default(),
             nv2: false,
             residency: true,
+            written: None,
         };
         let ctx = |page_size: usize| VmContext {
             vm_id: "fault-around-page-size",
@@ -11150,6 +11263,7 @@ mod tests {
                     holes: FileHoles::default(),
                     nv2: false,
                     residency: true,
+                    written: None,
                 },
                 mappings: [GuestRegionUffdMapping {
                     base_host_virt_addr: (base + guard_pages * Self::PAGE) as u64,
@@ -11484,6 +11598,7 @@ mod tests {
                     holes: FileHoles::default(),
                     nv2: false,
                     residency: true,
+                    written: None,
                 }),
                 source_uffd,
                 source_base,
@@ -14459,6 +14574,7 @@ mod tests {
             holes: FileHoles::default(),
             nv2: false,
             residency: true,
+            written: None,
         };
         // Region A is four pages that hold file pages 8 to 11. Region B follows it in the
         // address space and holds file pages 40 to 43. Only the arithmetic is under test:
@@ -14537,6 +14653,19 @@ mod tests {
         for page in file_pages {
             map.insert(page * PAGE, PAGE);
         }
+    }
+
+    /// Give a COPY source a write set naming `file_pages` of its memory file.
+    fn give_write_set(source: &mut PageSource, file_pages: &[usize]) {
+        const PAGE: u64 = 4096;
+        let PageSource::Copy { written, .. } = source else {
+            panic!("only a COPY source replays holes");
+        };
+        let text: String = file_pages
+            .iter()
+            .map(|page| format!("{} {PAGE}\n", *page as u64 * PAGE))
+            .collect();
+        *written = Some(Arc::new(WrittenPages::parse(&text).expect("a write set")));
     }
 
     /// Serve a COPY source as a server whose clones run with `--enable-nv2` does.
@@ -14871,7 +15000,9 @@ mod tests {
     /// write is the kernel's own copy-on-write. An NV2 clone gets private pages of zeros
     /// ([`VmContext::zero_fill`]). A recorded page the balloon has given back is stepped over
     /// as before. Here a given-back page and a hole meet, and a second recorded run is all
-    /// holes.
+    /// holes. The source has no write set (a generation from before the create's probe, or one
+    /// whose create recorded none), so every recorded hole of an ordinary clone gets the zero
+    /// page.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn replay_maps_recorded_snapshot_holes_to_the_zero_page_and_nv2_gets_private_zeros() {
         const PAGE: usize = BalloonedCopyClone::PAGE;
@@ -14955,6 +15086,96 @@ mod tests {
             drop(async_uffd);
             clone.unmap();
         }
+    }
+
+    /// A recorded hole the generation's write set names is written soon after restore, so
+    /// replay gives it private zeros: a write to the zero page would be a copy-on-write whose
+    /// stage-2 unmap flushes the VM's TLB. A recorded hole the set does not name keeps the zero
+    /// page. Holes 6, 10 and 11 are recorded and the set names 10 alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replay_gives_the_write_sets_recorded_holes_private_zeros() {
+        const PAGE: usize = BalloonedCopyClone::PAGE;
+        let (mut clone, uffd) = BalloonedCopyClone::new(16);
+        mark_holes(&mut clone.source, &[6, 10, 11]);
+        give_write_set(&mut clone.source, &[10, 13]);
+        let ctx = clone.ctx();
+        let mut state = BalloonedCopyClone::state();
+        let async_uffd = register_uffd(uffd).expect("registering the userfaultfd");
+        let mut recorded = PageSet::empty(clone.mem_size as u64);
+        recorded.insert_range((4 * PAGE) as u64, (5 * PAGE) as u64);
+        recorded.insert_range((10 * PAGE) as u64, (2 * PAGE) as u64);
+
+        let outcome = replay_working_set(
+            &ctx,
+            &async_uffd,
+            std::sync::Arc::new(recorded.by_first_touch()),
+            &mut state,
+        )
+        .await
+        .expect("replay");
+        assert_eq!(
+            outcome,
+            Replay::Finished {
+                refused_segments: 0,
+                filled_holes_mapped: 0,
+            }
+        );
+        assert_eq!(resident_pages(clone.base, 16), vec![4, 5, 6, 7, 8, 10, 11]);
+        assert_eq!(
+            pagemap_flags(clone.page(10)),
+            (true, true),
+            "the recorded hole the write set names gets a private page of zeros"
+        );
+        for page in [6, 11] {
+            assert_eq!(
+                pagemap_flags(clone.page(page)),
+                (true, false),
+                "the recorded hole at page {page}, which the write set does not name, gets the \
+                 kernel's zero page"
+            );
+        }
+        for page in [6, 10, 11] {
+            assert!(resident_bytes(clone.page(page))
+                .iter()
+                .all(|byte| *byte == 0));
+        }
+        assert_eq!(state.fault_count, 0, "nothing faulted");
+        drop(async_uffd);
+        clone.unmap();
+    }
+
+    /// The write set splits a run of holes where a range of it begins or ends.
+    #[test]
+    fn the_write_set_splits_a_hole_run_at_its_edges() {
+        const P: usize = 4096;
+        let set = WrittenPages::parse(&format!("{} {}\n{} {}\n", 6 * P, P, 2 * P, 2 * P)).unwrap();
+        assert_eq!(set.run_at(0, 8 * P, P), (false, 2 * P));
+        assert_eq!(set.run_at(2 * P, 6 * P, P), (true, 2 * P));
+        assert_eq!(set.run_at(3 * P, P, P), (true, P));
+        assert_eq!(set.run_at(4 * P, 4 * P, P), (false, 2 * P));
+        assert_eq!(set.run_at(6 * P, 2 * P, P), (true, P));
+        assert_eq!(set.run_at(7 * P, 4 * P, P), (false, 4 * P));
+        assert!(WrittenPages::parse("4096\n").is_err());
+    }
+
+    /// The serve reads the set a restore of the generation would populate: none without a
+    /// sidecar, the provisional one its create recorded, and none for a sidecar it cannot
+    /// parse, so every recorded hole then gets the zero page.
+    #[test]
+    fn the_serve_reads_the_generations_write_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let memory = dir.path().join("memory.bin");
+        let config = dir.path().join("config.json");
+        std::fs::write(&memory, vec![0u8; 16 * 4096]).unwrap();
+        std::fs::write(&config, b"{}").unwrap();
+        assert!(WrittenPages::of_generation(&memory, &config).is_none());
+        let target =
+            crate::storage::write_set::Target::at_restore(dir.path(), &memory, &config).unwrap();
+        std::fs::write(target.provisional(), "40960 8192\n4096 4096\n").unwrap();
+        let set = WrittenPages::of_generation(&memory, &config).expect("the provisional set");
+        assert_eq!(set.0, vec![(4096, 8192), (40960, 49152)]);
+        std::fs::write(target.provisional(), "40960\n").unwrap();
+        assert!(WrittenPages::of_generation(&memory, &config).is_none());
     }
 
     /// Fault-around steps over a hole in the memory file inside another fault's granule. The
@@ -15121,6 +15342,7 @@ mod tests {
             holes: FileHoles::default(),
             nv2,
             residency: true,
+            written: None,
         };
         let (plain, nv2) = (source(false), source(true));
         let base = usize::try_from(host_page_size()).expect("a host page size");
@@ -15369,6 +15591,7 @@ mod tests {
             holes: FileHoles::default(),
             nv2: false,
             residency: true,
+            written: None,
         };
         let mut state = clone.state();
 

@@ -364,6 +364,17 @@ pub fn parent_set(parent: &Target) -> Result<Option<String>> {
     Ok(Some(text))
 }
 
+/// The `(offset, length)` byte ranges of a set's text, one `<offset> <length>` line each.
+pub fn parse(text: &str) -> Result<Vec<(u64, u64)>> {
+    text.lines()
+        .map(|line| {
+            line.split_once(' ')
+                .and_then(|(offset, length)| Some((offset.parse().ok()?, length.parse().ok()?)))
+                .with_context(|| format!("a malformed write set line {line:?}"))
+        })
+        .collect()
+}
+
 /// Gives the new generation `child` the set `parent_text` of its parent, whose memory image is
 /// `parent_len` bytes, as its provisional set. Written while the create still holds the new
 /// generation's lock exclusively, so no restore of it starts before the set is there. Returns
@@ -377,12 +388,7 @@ pub fn inherit(parent_text: &str, parent_len: u64, child: &Target) -> Result<usi
          parent's offsets do not name the same guest pages"
     );
     let mut ranges = 0;
-    for line in parent_text.lines() {
-        let range = line.split_once(' ').and_then(|(offset, length)| {
-            Some((offset.parse::<u64>().ok()?, length.parse::<u64>().ok()?))
-        });
-        let (offset, length) = range
-            .with_context(|| format!("the parent's write set has a malformed line {line:?}"))?;
+    for (offset, length) in parse(parent_text).context("reading the parent's write set")? {
         anyhow::ensure!(
             offset % PAGE == 0
                 && length % PAGE == 0
