@@ -216,6 +216,12 @@ pub struct RestoreIdentity {
     /// proxy of the run that made the snapshot (`system::apply_proxy_settings`).
     #[serde(default)]
     pub proxy: RestoreProxy,
+    /// Whether eth0 has an IPv6 default route via the boot's gateway: true when the
+    /// restoring host reaches beyond the gateway, false when the gateway is all it
+    /// reaches (the boot's `local`). None, outside rootless and routed networking,
+    /// keeps the route the snapshot's guest had (`network::apply_ipv6_default_route`).
+    #[serde(rename = "ipv6-default-route", default)]
+    pub ipv6_default_route: Option<bool>,
 }
 
 /// The proxy settings a guest is given, at boot (the plan's fields) or at a restore.
@@ -315,6 +321,17 @@ mod tests {
         let bare: LatestMetadata =
             serde_json::from_str(r#"{"host-time-ns": "1", "host-ipv6": null}"#).unwrap();
         assert!(bare.identity.host_ipv6.is_none() && bare.identity.dns.is_none());
+        assert_eq!(
+            bare.identity.ipv6_default_route, None,
+            "no IPv6 mode named keeps the snapshot's route"
+        );
+        for (written, read) in [("true", Some(true)), ("false", Some(false))] {
+            let document = format!(
+                r#"{{"host-time-ns": "1", "host-ipv6": null, "ipv6-default-route": {written}}}"#
+            );
+            let metadata: LatestMetadata = serde_json::from_str(&document).unwrap();
+            assert_eq!(metadata.identity.ipv6_default_route, read);
+        }
         assert_eq!(
             bare.identity.proxy,
             RestoreProxy::default(),

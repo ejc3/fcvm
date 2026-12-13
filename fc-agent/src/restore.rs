@@ -551,6 +551,17 @@ pub async fn handle_clone_restore(
     )
     .await
     .context("restore phase host-identity proxies")?;
+    // The IPv6 default route the restoring host's mode needs: via the gateway when the
+    // host has global IPv6, none when it has not. The boot set it from the preparing
+    // host's mode, which a later host need not share (#2549). Before egress opens, so a
+    // daemon reconnecting then finds the route this host serves.
+    if let Some(want) = identity.ipv6_default_route {
+        network::off_the_runtime("the IPv6 default route", move || {
+            network::apply_ipv6_default_route(want)
+        })
+        .await
+        .context("restore phase host-identity IPv6 default route")?;
+    }
     eprintln!(
         "[fc-agent] restore phase=host-identity epoch={restore_epoch} elapsed_ms={:.3}",
         elapsed_ms(identity_started)
@@ -1858,6 +1869,13 @@ mod tests {
         let proxy = body
             .find("crate::system::apply_proxy_settings(&proxy);")
             .expect("the restore path no longer gives the guest the restoring run's proxies");
+        let ipv6_route = body.find("network::apply_ipv6_default_route(want)").expect(
+            "the restore path no longer gives eth0 the IPv6 default route of the \
+                 restoring host's mode (#2549)",
+        );
+        let ipv6_route_fail_closed = body
+            .find(".context(\"restore phase host-identity IPv6 default route\")?")
+            .expect("the restore path no longer fails closed when it cannot set the IPv6 route");
         let boundary = body
             .find("crate::snapshot_network::restore_snapshot_network(")
             .expect("the restore path no longer runs the snapshot boundary");
@@ -1872,12 +1890,14 @@ mod tests {
                 && fail_closed < boundary
                 && dns < boundary
                 && proxy < boundary
+                && ipv6_route < ipv6_route_fail_closed
+                && ipv6_route_fail_closed < boundary
                 && boundary < clock
                 && clock < publish,
             "the host identity and resolvers must be replaced before the boundary opens \
              egress, the clock steps and the hook runs: identity={identity} \
-             fail_closed={fail_closed} dns={dns} proxy={proxy} boundary={boundary} \
-             clock={clock} publish={publish}"
+             fail_closed={fail_closed} dns={dns} proxy={proxy} ipv6_route={ipv6_route} \
+             boundary={boundary} clock={clock} publish={publish}"
         );
     }
 
@@ -1914,6 +1934,7 @@ mod tests {
             "std::process::Command",
             "network::apply_guest_mtu(",
             "network::refresh_gateway_arp(",
+            "network::apply_ipv6_default_route(",
             "crate::system::apply_proxy_settings(",
             "crate::payload_freeze::thaw(",
             "crate::mounts::fresh_nfs_client_identity(",
