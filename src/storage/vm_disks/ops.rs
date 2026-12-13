@@ -58,6 +58,15 @@ pub(super) trait SubvolumeOps: Send + Sync {
     fn boot_id(&self) -> std::io::Result<String>;
     /// Take `lock` exclusively (`flock`) without waiting. False when another holds it.
     fn try_flock(&self, lock: &std::fs::File) -> std::io::Result<bool>;
+    /// The UUID of `dir` when it is a subvolume this process may snapshot into a disk it
+    /// owns (a pool source); `None` otherwise.
+    fn source_uuid(&self, dir: &Path) -> Option<[u8; 16]>;
+    /// Make `dest`, which must not exist, a subvolume snapshot of `src`.
+    fn snapshot(&self, src: &Path, dest: &Path) -> std::io::Result<()>;
+    /// The UUID of the subvolume `dir`'s subvolume was snapshotted from.
+    fn parent_uuid(&self, dir: &Path) -> std::io::Result<[u8; 16]>;
+    /// Rename `from` to `to`, replacing `to` only when it is an empty directory.
+    fn rename_over_empty(&self, from: &Path, to: &Path) -> std::io::Result<()>;
 }
 
 /// Apply an OFD lock of `kind` (`F_RDLCK`, `F_WRLCK`, `F_UNLCK`) to byte `index` of `file`,
@@ -244,6 +253,26 @@ impl SubvolumeOps for RealOps {
             .trim()
             .to_string())
     }
+
+    fn source_uuid(&self, dir: &Path) -> Option<[u8; 16]> {
+        (crate::storage::disk::is_btrfs_subvolume(dir)
+            && crate::storage::disk::can_own_subvolume_snapshot_of(dir))
+        .then(|| crate::storage::disk::subvolume_ids(dir).ok())
+        .flatten()
+        .map(|ids| ids.uuid)
+    }
+
+    fn snapshot(&self, src: &Path, dest: &Path) -> std::io::Result<()> {
+        crate::storage::disk::snapshot_subvolume_blocking(src, dest)
+    }
+
+    fn parent_uuid(&self, dir: &Path) -> std::io::Result<[u8; 16]> {
+        crate::storage::disk::subvolume_ids(dir).map(|ids| ids.parent_uuid)
+    }
+
+    fn rename_over_empty(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::rename(from, to)
+    }
 }
 
 #[cfg(test)]
@@ -256,6 +285,10 @@ pub(super) mod fake {
     //! With [`FakeOps::model`] set, every operation checks the trash's invariant after it
     //! ran: every trash entry's bucket is marked. The operations that change the trash or the
     //! marks run one at a time with that check, so it sees one state, not a mix of two.
+    //!
+    //! A fake subvolume is a directory holding [`ID_FILE`]: its own UUID and the UUID it was
+    //! snapshotted from, in hex. A snapshot copies the source's files and logs when it
+    //! begins and ends.
 
     use super::*;
     use std::path::PathBuf;
@@ -266,6 +299,50 @@ pub(super) mod fake {
         Begin(PathBuf),
         End(PathBuf),
         Wake,
+        SnapBegin(PathBuf),
+        SnapEnd(PathBuf),
+    }
+
+    /// The file that makes a directory a fake subvolume.
+    pub const ID_FILE: &str = ".fake-subvolume";
+
+    /// Make `dir` a fake subvolume with a fresh UUID, and return it.
+    pub fn make_subvolume(dir: &Path) -> [u8; 16] {
+        std::fs::create_dir_all(dir).unwrap();
+        let uuid = *uuid::Uuid::new_v4().as_bytes();
+        write_ids(dir, uuid, [0; 16]);
+        uuid
+    }
+
+    fn write_ids(dir: &Path, uuid: [u8; 16], parent: [u8; 16]) {
+        std::fs::write(
+            dir.join(ID_FILE),
+            format!("{} {}", hex(&uuid), hex(&parent)),
+        )
+        .unwrap();
+    }
+
+    fn hex(bytes: &[u8; 16]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn read_ids(dir: &Path) -> std::io::Result<([u8; 16], [u8; 16])> {
+        let text = std::fs::read_to_string(dir.join(ID_FILE))?;
+        let parse = |field: &str| -> std::io::Result<[u8; 16]> {
+            let mut out = [0u8; 16];
+            for (at, byte) in out.iter_mut().enumerate() {
+                *byte = field
+                    .get(at * 2..at * 2 + 2)
+                    .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+                    .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+            }
+            Ok(out)
+        };
+        let mut fields = text.split(' ');
+        Ok((
+            parse(fields.next().unwrap_or(""))?,
+            parse(fields.next().unwrap_or(""))?,
+        ))
     }
 
     #[derive(Default)]
@@ -323,6 +400,8 @@ pub(super) mod fake {
         pub violations: Mutex<Vec<String>>,
         /// Serialises the operations that change the trash or the marks with the model check.
         world: Mutex<()>,
+        /// When set, the first snapshot tells `.0` it began and waits on `.1`.
+        pub hold_snapshot: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     }
 
     impl FakeOps {
@@ -466,8 +545,28 @@ pub(super) mod fake {
                         assert!(open <= 1, "two destroys overlapped: {:?}", self.events());
                     }
                     Event::End(_) => open -= 1,
+                    _ => {}
+                }
+            }
+        }
+
+        /// The model invariant of the pool: no snapshot is made while a destroy runs, and no
+        /// destroy runs while a snapshot is made (the refill and destroy phases alternate).
+        pub fn assert_refill_and_destroy_never_overlap(&self) {
+            let (mut destroys, mut snapshots) = (0usize, 0usize);
+            for event in self.events() {
+                match event {
+                    Event::Begin(_) => destroys += 1,
+                    Event::End(_) => destroys -= 1,
+                    Event::SnapBegin(_) => snapshots += 1,
+                    Event::SnapEnd(_) => snapshots -= 1,
                     Event::Wake => {}
                 }
+                assert!(
+                    destroys == 0 || snapshots == 0,
+                    "a snapshot and a destroy overlapped: {:?}",
+                    self.events()
+                );
             }
         }
     }
@@ -627,6 +726,47 @@ pub(super) mod fake {
                 self.boot.load(std::sync::atomic::Ordering::SeqCst)
             ))
         }
+
+        fn source_uuid(&self, dir: &Path) -> Option<[u8; 16]> {
+            read_ids(dir).ok().map(|(uuid, _)| uuid)
+        }
+
+        fn snapshot(&self, src: &Path, dest: &Path) -> std::io::Result<()> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(Event::SnapBegin(dest.to_path_buf()));
+            let held = self.hold_snapshot.lock().unwrap().take();
+            if let Some((began, wait)) = held {
+                began.send(()).unwrap();
+                wait.recv().unwrap();
+            }
+            let result = (|| {
+                let (uuid, _) = read_ids(src)?;
+                std::fs::create_dir(dest)?;
+                for entry in std::fs::read_dir(src)? {
+                    let entry = entry?;
+                    if entry.file_name() != ID_FILE && entry.file_type()?.is_file() {
+                        std::fs::copy(entry.path(), dest.join(entry.file_name()))?;
+                    }
+                }
+                write_ids(dest, *uuid::Uuid::new_v4().as_bytes(), uuid);
+                Ok(())
+            })();
+            self.log
+                .lock()
+                .unwrap()
+                .push(Event::SnapEnd(dest.to_path_buf()));
+            result
+        }
+
+        fn parent_uuid(&self, dir: &Path) -> std::io::Result<[u8; 16]> {
+            read_ids(dir).map(|(_, parent)| parent)
+        }
+
+        fn rename_over_empty(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            RealOps.rename_over_empty(from, to)
+        }
     }
 }
 
@@ -722,6 +862,58 @@ mod tests {
         crate::storage::disk::remove_snapshot_dir(&source)
             .await
             .unwrap();
+    }
+
+    /// A subvolume this process made is a pool source, and a snapshot of it names it as its
+    /// parent (`source_uuid`, `snapshot`, `parent_uuid` on a real btrfs store).
+    #[tokio::test]
+    async fn a_snapshot_names_its_source_as_its_parent() {
+        let root = btrfs_tempdir();
+        let source = root.path().join("disk");
+        crate::storage::disk::create_dir_or_subvolume(&source)
+            .await
+            .unwrap();
+        std::fs::write(source.join("disk.raw"), b"disk").unwrap();
+        let uuid = RealOps
+            .source_uuid(&source)
+            .expect("a subvolume this process made");
+        assert!(
+            RealOps.source_uuid(root.path()).is_none(),
+            "a plain directory"
+        );
+        let dest = root.path().join("copy");
+        RealOps.snapshot(&source, &dest).unwrap();
+        assert_eq!(RealOps.parent_uuid(&dest).unwrap(), uuid);
+        assert_eq!(std::fs::read(dest.join("disk.raw")).unwrap(), b"disk");
+        for dir in [&dest, &source] {
+            crate::storage::disk::remove_snapshot_dir(dir)
+                .await
+                .unwrap();
+        }
+    }
+
+    /// A lend's rename replaces the empty directory a start made, and never a full one.
+    #[test]
+    fn a_rename_replaces_an_empty_directory_only() {
+        let root = tempfile::tempdir().unwrap();
+        let (entry, other, empty) = (
+            root.path().join(".pool-x"),
+            root.path().join(".pool-y"),
+            root.path().join("vm"),
+        );
+        for dir in [&entry, &other, &empty] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        std::fs::write(entry.join("rootfs.raw"), b"disk").unwrap();
+        std::fs::write(other.join("rootfs.raw"), b"other").unwrap();
+        RealOps.rename_over_empty(&entry, &empty).unwrap();
+        assert_eq!(std::fs::read(empty.join("rootfs.raw")).unwrap(), b"disk");
+        let refused = RealOps.rename_over_empty(&other, &empty).unwrap_err();
+        assert!(
+            matches!(refused.raw_os_error(), Some(libc::ENOTEMPTY | libc::EEXIST)),
+            "{refused}"
+        );
+        assert!(other.exists());
     }
 
     /// The rename never replaces: a second rename onto the same name is refused and both

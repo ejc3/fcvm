@@ -268,8 +268,8 @@ jobs:
           sudo rm -rf /mnt/fcvm-btrfs/state/runtime /mnt/fcvm-btrfs/*/state/runtime 2>/dev/null || true
           sudo rm -rf /mnt/fcvm-btrfs/state/vms /mnt/fcvm-btrfs/state/names /mnt/fcvm-btrfs/state/pids 2>/dev/null || true
           sudo rm -rf /mnt/fcvm-btrfs/snapshots/bench-* 2>/dev/null || true
-          # Clean up old benchmark VM disks
-          sudo rm -rf /mnt/fcvm-btrfs/vm-disks/*/vm-* /mnt/fcvm-btrfs/vm-disks/*/.trash-* 2>/dev/null || true
+          # Clean up old benchmark VM disks, their trash, and pool entries (no serve runs now)
+          sudo rm -rf /mnt/fcvm-btrfs/vm-disks/*/vm-* /mnt/fcvm-btrfs/vm-disks/*/.trash-* /mnt/fcvm-btrfs/vm-disks/*/.pool-* 2>/dev/null || true
       - name: Run VM benchmarks
         working-directory: fcvm
         env:

@@ -2148,6 +2148,14 @@ pub struct SnapshotServeArgs {
     #[arg(long, value_name = "MiB", env = "FCVM_UFFD_PREFETCH_MAX_MIB")]
     pub uffd_prefetch_max_mib: Option<u64>,
 
+    /// Clone disk directories to keep made ahead of time while the server runs, spread over
+    /// the store's 256 buckets (at least one in each), so a clone's start makes no subvolume.
+    /// Applies when the snapshot's disks are a btrfs subvolume this user may snapshot; one
+    /// process per store and user makes them, and they are deleted once no server asks for
+    /// them. 0 keeps none. Default: 256.
+    #[arg(long, value_name = "N", env = "FCVM_DISK_POOL", default_value_t = 256)]
+    pub disk_pool: usize,
+
     /// Disable swap for the memory server: memory.swap.max=0 on its own cgroup, which
     /// fcvm enters before it maps the snapshot (see `FCVM_CGROUP_PARENT`). In minor mode
     /// this keeps the shared memfd every clone maps out of swap. Needs root, or an unprivileged

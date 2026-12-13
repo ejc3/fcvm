@@ -8,12 +8,15 @@
 //!   and orphan removal).
 //! - [`VmDiskStore::reclaim`] deletes what earlier retires left (the reclaim sweep).
 //! - [`VmDiskStore::is_internal`] names what a scanner of `vm-disks` must skip.
+//! - [`VmDiskStore::serve_owner`] keeps disk directories of a snapshot made ahead of time
+//!   while `snapshot serve` runs, so its clones' starts make none (`pool`).
 //!
 //! How a retired directory is deleted (a trash in each bucket, one drain lock per user,
 //! one subvolume delete per entry or file by file where the kernel refuses it) is private to
 //! the module, as are the filesystem operations themselves ([`ops::SubvolumeOps`]).
 
 mod ops;
+mod pool;
 mod trash;
 
 use crate::storage::disk::Made;
@@ -76,6 +79,10 @@ pub enum Origin {
     Snapshot,
     /// A reflink copy of the source disk.
     Reflink,
+    /// A disk directory the store's pool made ahead of time.
+    Pooled,
+    /// A disk directory the pool's owner made for this start when none was ready.
+    Queued,
 }
 
 impl Origin {
@@ -84,6 +91,8 @@ impl Origin {
         match self {
             Origin::Snapshot => "snapshot",
             Origin::Reflink => "reflink",
+            Origin::Pooled => "pooled",
+            Origin::Queued => "queued",
         }
     }
 }
@@ -102,6 +111,31 @@ pub struct Reclaimed {
     /// The marks could not be read, so which buckets hold retired directories is not known:
     /// the next retire or reclaim reads them again.
     pub marks_unread: bool,
+}
+
+/// What a `snapshot serve` asks the store to keep ready: disk directories made from
+/// `source`, the snapshot's root disk (the path its clones pass to [`VmDiskStore::take`]).
+pub struct Demand {
+    source: PathBuf,
+    depth: usize,
+}
+
+impl Demand {
+    /// `depth` disk directories of `source` kept ready, spread over the store's buckets
+    /// (at least one in each); 0 keeps none.
+    pub fn new(source: &Path, depth: usize) -> Self {
+        Self {
+            source: source.to_path_buf(),
+            depth,
+        }
+    }
+}
+
+/// A held [`Demand`]. Dropping it ends the demand; what the store made for it is deleted
+/// later, by the store's owner or the next [`VmDiskStore::reclaim`].
+pub struct OwnerGuard {
+    #[cfg_attr(not(test), allow(dead_code))]
+    inner: Option<pool::Guard>,
 }
 
 impl VmDiskStore {
@@ -134,18 +168,50 @@ impl VmDiskStore {
     }
 
     /// Give VM `vm_id` its own copy-on-write disks in its disk directory, made from `source`,
-    /// a disk image. `source` may be any path; when it is in a snapshot's disk subvolume the
-    /// disks are one subvolume snapshot of that subvolume ([`Origin::Snapshot`]), and which
-    /// subvolume that is, and whether it is still the one `source` was taken from, is this
-    /// module's to establish, not the caller's. Otherwise, and when the snapshot is refused
-    /// (a store that is not btrfs, or btrfs behind a FUSE map), the disk is reflinked
+    /// a disk image. When `source` is the root disk of a snapshot that a `snapshot serve`
+    /// keeps a pool for ([`VmDiskStore::serve_owner`]), the disk directory is one made ahead
+    /// of time ([`Origin::Pooled`]), or one the pool's owner makes for this start when none is
+    /// ready ([`Origin::Queued`]); either was snapshotted from that same generation of
+    /// `source`. Otherwise, when `source` is in a snapshot's disk subvolume the disks are one
+    /// subvolume snapshot of that subvolume ([`Origin::Snapshot`]), and when the snapshot is
+    /// refused (a store that is not btrfs, or btrfs behind a FUSE map) the disk is reflinked
     /// ([`Origin::Reflink`]). A disk already there (a retried start) is returned as it is.
     ///
     /// Errors: no space, `source` missing, a reflink refused. The disk directory itself is the
-    /// caller's to have made (`crate::paths::create_vm_disk_dir`).
+    /// caller's to have made (`crate::paths::create_vm_disk_dir`), empty.
     pub async fn take(&self, vm_id: &str, source: &Path) -> anyhow::Result<VmDisk> {
         let dir = self.disk_dir(vm_id)?;
         let disks = dir.join(ops::DISKS);
+        let lent = {
+            let (ops, vm_disks, uid) = (self.ops.clone(), self.vm_disks(), self.uid);
+            let (vm_dir, source) = (dir.clone(), source.to_path_buf());
+            let bucket = Self::bucket(vm_id)?;
+            tokio::task::spawn_blocking(move || {
+                pool::lend(ops.as_ref(), &vm_disks, uid, bucket, &vm_dir, &source)
+            })
+            .await
+            .context("the pool lend task")?
+        };
+        match lent {
+            pool::Lent::Pooled | pool::Lent::Queued => {
+                return Ok(VmDisk {
+                    rootfs: disks.join("rootfs.raw"),
+                    origin: if lent == pool::Lent::Pooled {
+                        Origin::Pooled
+                    } else {
+                        Origin::Queued
+                    },
+                })
+            }
+            pool::Lent::Inline(Some(reason)) => {
+                tracing::info!(
+                    vm_id,
+                    reason,
+                    "no pooled disk directory; making the disks inline"
+                );
+            }
+            pool::Lent::Inline(None) => {}
+        }
         let (rootfs, made) = crate::storage::disk::DiskManager::new(
             vm_id.to_string(),
             source.to_path_buf(),
@@ -183,6 +249,31 @@ impl VmDiskStore {
         Ok(VmDisk { rootfs, origin })
     }
 
+    /// Keep disk directories of `demand`'s source made ahead of time in this store while the
+    /// returned guard lives, for [`VmDiskStore::take`] to lend. One process per store and
+    /// user, elected among the holders, makes them and deletes what lost its demand; no
+    /// subvolume is made while the store deletes one. Does nothing (and is no error) when
+    /// the source cannot be pooled: not a snapshot's `disk/disk.raw` in a subvolume this
+    /// user may snapshot, a depth of 0, or a store opened for another user.
+    ///
+    /// Errors when the store's `.pool` cannot be used for a source that can be pooled.
+    pub fn serve_owner(&self, demand: Demand) -> anyhow::Result<OwnerGuard> {
+        let inner = pool::serve(
+            self.ops.clone(),
+            &self.vm_disks(),
+            self.uid,
+            &demand.source,
+            demand.depth,
+        )
+        .with_context(|| format!("keeping a disk pool in {}", self.vm_disks().display()))?;
+        Ok(OwnerGuard { inner })
+    }
+
+    fn bucket(vm_id: &str) -> anyhow::Result<usize> {
+        usize::from_str_radix(&crate::paths::vm_bucket(vm_id), 16)
+            .context("a VM's bucket is two hex digits")
+    }
+
     /// Take VM `vm_id`'s disk directory away: it leaves its name at once, and is deleted by
     /// this call or a later retire or reclaim. At most one deletion runs on the store at a
     /// time; this call does not wait for one another process runs.
@@ -196,8 +287,7 @@ impl VmDiskStore {
     /// gone is not an error, and a failed deletion is never one: what it left goes later.
     pub async fn retire(&self, vm_id: &str) -> anyhow::Result<()> {
         let dir = self.disk_dir(vm_id)?;
-        let bucket = usize::from_str_radix(&crate::paths::vm_bucket(vm_id), 16)
-            .context("a VM's bucket is two hex digits")?;
+        let bucket = Self::bucket(vm_id)?;
         let (ops, vm_disks, uid) = (self.ops.clone(), self.vm_disks(), self.uid);
         let path = dir.clone();
         tokio::task::spawn_blocking(move || {
@@ -210,10 +300,15 @@ impl VmDiskStore {
 
     /// Delete what earlier retires of this user left, in the buckets a retire marked. Every
     /// retired directory's bucket is marked until a drain proves it empty, so no reclaim
-    /// reads every bucket. Returns at once when another deletion runs on the store.
+    /// reads every bucket. Returns at once when another deletion runs on the store. When no
+    /// pool owner runs for this user and one left disk directories made ahead of time (its
+    /// process was killed), those are retired and deleted too.
     pub async fn reclaim(&self) -> Reclaimed {
         let (ops, vm_disks, uid) = (self.ops.clone(), self.vm_disks(), self.uid);
         tokio::task::spawn_blocking(move || {
+            if vm_disks.is_dir() {
+                pool::reclaim_orphans(ops.as_ref(), &vm_disks, uid);
+            }
             let done = trash::reclaim(ops.as_ref(), &vm_disks, uid);
             Reclaimed {
                 deleted: done.subvolumes + done.files,
@@ -284,14 +379,17 @@ mod tests {
     }
 
     /// Nothing under `vm-disks` but the store's own entries and the buckets.
-    fn only_internal_left(data: &Path) -> Vec<PathBuf> {
+    /// What the buckets hold but the pool's ready entries: VM directories and trash.
+    fn left_but_pool_entries(data: &Path) -> Vec<PathBuf> {
         let mut left = Vec::new();
         for bucket in std::fs::read_dir(data.join("vm-disks")).unwrap().flatten() {
             if VmDiskStore::is_internal(&bucket.file_name()) {
                 continue;
             }
             for entry in std::fs::read_dir(bucket.path()).unwrap().flatten() {
-                left.push(entry.path());
+                if !entry.file_name().to_string_lossy().starts_with(".pool-") {
+                    left.push(entry.path());
+                }
             }
         }
         left
@@ -305,7 +403,7 @@ mod tests {
         store.retire(ID_A).await.unwrap();
         assert!(!dir.exists());
         assert_eq!(ops.destroyed().len(), 1, "{:?}", ops.events());
-        assert!(only_internal_left(root.path()).is_empty());
+        assert!(left_but_pool_entries(root.path()).is_empty());
         // Gone already: not an error.
         store.retire(ID_A).await.unwrap();
     }
@@ -359,7 +457,7 @@ mod tests {
         first.await.unwrap().unwrap();
         assert!(!a.exists());
         assert!(
-            only_internal_left(root.path()).is_empty(),
+            left_but_pool_entries(root.path()).is_empty(),
             "a retired directory was left (same bucket: {same_bucket})"
         );
         ops.assert_one_destroy_at_a_time();
@@ -433,7 +531,7 @@ mod tests {
             .reclaim()
             .await;
         ops.assert_one_destroy_at_a_time();
-        assert!(only_internal_left(root.path()).is_empty());
+        assert!(left_but_pool_entries(root.path()).is_empty());
         assert_eq!(ops.destroyed().len(), ids.len());
     }
 
@@ -449,6 +547,353 @@ mod tests {
         assert!(ops.events().is_empty());
         assert!(!root.path().join("vm-disks").join(".pool").exists());
         assert_eq!(store.reclaim().await, Reclaimed::default());
+    }
+
+    // The pool: a snapshot's root disk in a fake `disk/` subvolume, and the store's view of it.
+
+    fn pool_source(data: &Path) -> (PathBuf, pool::Src) {
+        let disk = data.join("snapshots").join("snap").join("disk");
+        let src = ops::fake::make_subvolume(&disk);
+        std::fs::write(disk.join(pool::ROOT_NAME), b"disk").unwrap();
+        (disk.join(pool::ROOT_NAME), src)
+    }
+
+    /// The empty disk directory a start makes before it takes its disks.
+    fn empty_vm_dir(data: &Path, id: &str) -> PathBuf {
+        let dir = crate::paths::vm_disk_dir_under(data, id);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The pool entries (`.pool-*`, half-made ones included) in every bucket.
+    fn pool_entries(data: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let Ok(buckets) = std::fs::read_dir(data.join("vm-disks")) else {
+            return found;
+        };
+        for bucket in buckets.flatten() {
+            if VmDiskStore::is_internal(&bucket.file_name()) {
+                continue;
+            }
+            for entry in std::fs::read_dir(bucket.path()).unwrap().flatten() {
+                if entry.file_name().to_string_lossy().starts_with(".pool-") {
+                    found.push(entry.path());
+                }
+            }
+        }
+        found
+    }
+
+    fn owner(guard: &OwnerGuard) -> &pool::Guard {
+        guard.inner.as_ref().expect("the source can be pooled")
+    }
+
+    /// The model invariant on a lent disk: it was snapshotted from the source asked for.
+    fn assert_from(ops: &FakeOps, disk: &VmDisk, src: pool::Src) {
+        let disks = disk.rootfs.parent().unwrap();
+        assert_eq!(
+            ops::SubvolumeOps::parent_uuid(ops, disks).unwrap(),
+            src,
+            "{} was not snapshotted from the source",
+            disks.display()
+        );
+        assert!(disk.rootfs.is_file());
+    }
+
+    /// The start path makes no subvolume when an entry is ready: every snapshot the fake saw
+    /// was the owner's, into a half-made entry.
+    fn assert_only_the_owner_snapshots(ops: &FakeOps) {
+        for event in ops.events() {
+            if let ops::fake::Event::SnapBegin(dest) = event {
+                let parent = dest.parent().unwrap().file_name().unwrap();
+                assert!(
+                    parent.to_string_lossy().starts_with(".pool-tmp-"),
+                    "a snapshot outside the owner's batch: {}",
+                    dest.display()
+                );
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_start_takes_a_ready_entry_and_makes_no_subvolume() {
+        let root = tempfile::tempdir().unwrap();
+        let (ops, store) = fake(root.path());
+        let (source, src) = pool_source(root.path());
+        let guard = store.serve_owner(Demand::new(&source, 256)).unwrap();
+        owner(&guard).wait_passes(1);
+        assert_eq!(
+            pool_entries(root.path()).len(),
+            256,
+            "one entry in each bucket"
+        );
+        empty_vm_dir(root.path(), ID_A);
+        let disk = store.take(ID_A, &source).await.unwrap();
+        assert_eq!(disk.origin, Origin::Pooled);
+        assert_from(&ops, &disk, src);
+        assert_only_the_owner_snapshots(&ops);
+        drop(guard);
+    }
+
+    /// Two starts in one bucket and one entry, with no owner: the rename is the claim, so one
+    /// start gets the entry and the other does not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_starts_for_one_entry_one_takes_it() {
+        let root = tempfile::tempdir().unwrap();
+        let (ops, _) = fake(root.path());
+        let (source, src) = pool_source(root.path());
+        let other = another_id(ID_A, true);
+        let bucket = crate::paths::vm_disk_dir_under(root.path(), ID_A)
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        std::fs::create_dir_all(&bucket).unwrap();
+        let entry = bucket.join(format!(".pool-{}-{}-0", euid(), hex(&src)));
+        std::fs::create_dir(&entry).unwrap();
+        ops::SubvolumeOps::snapshot(ops.as_ref(), source.parent().unwrap(), &entry.join("disks"))
+            .unwrap();
+        std::fs::rename(entry.join("disks/disk.raw"), entry.join("disks/rootfs.raw")).unwrap();
+        empty_vm_dir(root.path(), ID_A);
+        empty_vm_dir(root.path(), &other);
+        let takes = [ID_A.to_string(), other].map(|id| {
+            let store = VmDiskStore::with_ops(root.path(), euid(), ops.clone());
+            let source = source.clone();
+            tokio::spawn(async move { store.take(&id, &source).await })
+        });
+        let mut pooled = 0;
+        for take in takes {
+            if let Ok(Ok(disk)) = take.await {
+                if disk.origin == Origin::Pooled {
+                    assert_from(&ops, &disk, src);
+                    pooled += 1;
+                }
+            }
+        }
+        assert_eq!(pooled, 1, "one entry was lent {pooled} times");
+    }
+
+    fn hex(src: &pool::Src) -> String {
+        src.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    /// An entry named for the source but snapshotted from another subvolume (a refill that
+    /// raced a new generation) is never lent, and goes to the trash.
+    #[tokio::test]
+    async fn an_entry_not_snapshotted_from_the_source_is_never_lent() {
+        let root = tempfile::tempdir().unwrap();
+        let (ops, store) = fake(root.path());
+        let (source, src) = pool_source(root.path());
+        let stranger = root.path().join("snapshots").join("other").join("disk");
+        ops::fake::make_subvolume(&stranger);
+        std::fs::write(stranger.join(pool::ROOT_NAME), b"other").unwrap();
+        let vm_dir = empty_vm_dir(root.path(), ID_A);
+        let entry = vm_dir
+            .parent()
+            .unwrap()
+            .join(format!(".pool-{}-{}-0", euid(), hex(&src)));
+        std::fs::create_dir(&entry).unwrap();
+        ops::SubvolumeOps::snapshot(ops.as_ref(), &stranger, &entry.join("disks")).unwrap();
+        std::fs::rename(entry.join("disks/disk.raw"), entry.join("disks/rootfs.raw")).unwrap();
+        let taken = store.take(ID_A, &source).await;
+        assert!(
+            !taken
+                .as_ref()
+                .is_ok_and(|disk| disk.origin == Origin::Pooled),
+            "an entry of another source was lent: {taken:?}"
+        );
+        assert!(!entry.exists(), "the wrong entry stayed in the pool");
+        assert!(pool_entries(root.path()).is_empty());
+    }
+
+    /// A start that finds no ready entry asks the owner, which makes one for it: the start
+    /// itself makes no subvolume.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_start_with_no_ready_entry_gets_one_the_owner_makes() {
+        let root = tempfile::tempdir().unwrap();
+        let (ops, store) = fake(root.path());
+        let (source, src) = pool_source(root.path());
+        let guard = store.serve_owner(Demand::new(&source, 1)).unwrap();
+        owner(&guard).wait_passes(1);
+        let vm_dir = empty_vm_dir(root.path(), ID_A);
+        // Take the bucket's entry away behind the owner's back, so it counts the bucket full.
+        for entry in pool_entries(root.path()) {
+            if entry.parent() == vm_dir.parent() {
+                std::fs::remove_dir_all(entry).unwrap();
+            }
+        }
+        let disk = store.take(ID_A, &source).await.unwrap();
+        assert_eq!(disk.origin, Origin::Queued);
+        assert_from(&ops, &disk, src);
+        assert_only_the_owner_snapshots(&ops);
+        drop(guard);
+    }
+
+    /// A refill and a destroy never overlap: a retire while the owner's batch makes a
+    /// snapshot leaves its directory to the owner's drain instead of destroying beside it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_refill_and_a_destroy_never_overlap() {
+        let root = tempfile::tempdir().unwrap();
+        let (ops, store) = fake(root.path());
+        let (source, _) = pool_source(root.path());
+        let dir = started(root.path(), ID_A);
+        let (began, holding) = std::sync::mpsc::channel::<()>();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        *ops.hold_snapshot.lock().unwrap() = Some((began, wait));
+        let guard = store.serve_owner(Demand::new(&source, 1)).unwrap();
+        tokio::task::spawn_blocking(move || holding.recv().unwrap())
+            .await
+            .unwrap();
+        store.retire(ID_A).await.unwrap();
+        assert!(!dir.exists());
+        let destroyed_beside = !ops.destroyed().is_empty();
+        release.send(()).unwrap();
+        owner(&guard).wait_passes(1);
+        assert!(!destroyed_beside, "a destroy ran while a snapshot was made");
+        ops.assert_refill_and_destroy_never_overlap();
+        assert!(
+            left_but_pool_entries(root.path()).is_empty(),
+            "the owner's drain left the retired directory"
+        );
+        drop(guard);
+    }
+
+    /// The entries of a source whose `disk/` is replaced (a new generation, a new UUID) are
+    /// deleted at the owner's next pass, and none is made for the old source again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_entries_of_a_replaced_source_are_deleted() {
+        let root = tempfile::tempdir().unwrap();
+        let (ops, store) = fake(root.path());
+        let (source, _) = pool_source(root.path());
+        let guard = store.serve_owner(Demand::new(&source, 256)).unwrap();
+        owner(&guard).wait_passes(1);
+        assert_eq!(pool_entries(root.path()).len(), 256);
+        ops::fake::make_subvolume(source.parent().unwrap());
+        owner(&guard).wait_passes(2);
+        assert!(
+            pool_entries(root.path()).is_empty(),
+            "entries of the replaced source survived: {:?}",
+            pool_entries(root.path())
+        );
+        assert_eq!(ops.destroyed().len(), 256);
+        ops.assert_refill_and_destroy_never_overlap();
+        drop(guard);
+    }
+
+    /// Dropping the last guard of a source ends its demand: the owner deletes its entries on
+    /// its own thread, and leaves no marker for reclaim.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dropping_the_guard_deletes_its_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let (ops, store) = fake(root.path());
+        let (source, _) = pool_source(root.path());
+        let guard = store.serve_owner(Demand::new(&source, 256)).unwrap();
+        owner(&guard).wait_passes(1);
+        let ended = owner(&guard).ended();
+        drop(guard);
+        ended.wait();
+        assert!(pool_entries(root.path()).is_empty());
+        assert_eq!(ops.destroyed().len(), 256);
+        assert!(!root
+            .path()
+            .join(format!("vm-disks/.pool/pooled-{}", euid()))
+            .exists());
+        ops.assert_refill_and_destroy_never_overlap();
+    }
+
+    /// A reclaim with no owner deletes what a killed owner left, named by its marker.
+    #[tokio::test]
+    async fn reclaim_deletes_what_a_killed_owner_left() {
+        let root = tempfile::tempdir().unwrap();
+        let (ops, store) = fake(root.path());
+        let (source, src) = pool_source(root.path());
+        let vm_dir = empty_vm_dir(root.path(), ID_A);
+        let entry = vm_dir
+            .parent()
+            .unwrap()
+            .join(format!(".pool-{}-{}-0", euid(), hex(&src)));
+        std::fs::create_dir(&entry).unwrap();
+        ops::SubvolumeOps::snapshot(ops.as_ref(), source.parent().unwrap(), &entry.join("disks"))
+            .unwrap();
+        let pool = trash::pool_dir(ops.as_ref(), &root.path().join("vm-disks")).unwrap();
+        std::fs::write(pool.join(format!("pooled-{}", euid())), b"").unwrap();
+        store.reclaim().await;
+        assert!(
+            pool_entries(root.path()).is_empty(),
+            "the orphan entry was left"
+        );
+        assert!(!pool.join(format!("pooled-{}", euid())).exists());
+    }
+
+    /// A new owner deletes a half-made entry a killed owner left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_new_owner_deletes_a_half_made_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, store) = fake(root.path());
+        let (source, _) = pool_source(root.path());
+        let bucket = root.path().join("vm-disks").join("07");
+        let half = bucket.join(format!(".pool-tmp-{}-0", euid()));
+        std::fs::create_dir_all(half.join("disks")).unwrap();
+        let guard = store.serve_owner(Demand::new(&source, 256)).unwrap();
+        owner(&guard).wait_passes(1);
+        assert!(!half.exists());
+        assert!(!bucket
+            .join(format!(".trash-pool-tmp-{}-0", euid()))
+            .exists());
+        drop(guard);
+    }
+
+    /// A bucket the owner cannot list keeps the count it had: the refill does not read the
+    /// failure as an empty bucket and make its entries again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_bucket_that_cannot_be_counted_is_not_filled_again() {
+        let root = tempfile::tempdir().unwrap();
+        let (ops, store) = fake(root.path());
+        let (source, _) = pool_source(root.path());
+        let guard = store.serve_owner(Demand::new(&source, 256)).unwrap();
+        owner(&guard).wait_passes(1);
+        let vm_disks = root.path().join("vm-disks");
+        let bucket = vm_disks.join("3c");
+        let in_bucket = || {
+            pool_entries(root.path())
+                .into_iter()
+                .filter(|entry| entry.parent() == Some(bucket.as_path()))
+                .count()
+        };
+        assert_eq!(in_bucket(), 1);
+        *ops.fail_list.lock().unwrap() = Some((bucket.clone(), 0));
+        let passes = owner(&guard).passes();
+        pool::wake(
+            &trash::pool_dir(ops.as_ref(), &vm_disks).unwrap(),
+            euid(),
+            0x3c,
+        );
+        owner(&guard).wait_passes(passes + 2);
+        assert!(
+            ops.fail_list.lock().unwrap().is_none(),
+            "the owner did not count the bucket again"
+        );
+        assert_eq!(in_bucket(), 1, "the refill made the bucket's entry again");
+        drop(guard);
+    }
+
+    /// A source that is not a snapshot's root disk in a subvolume starts no owner.
+    #[test]
+    fn a_source_that_cannot_be_pooled_starts_no_owner() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, store) = fake(root.path());
+        let plain = root.path().join("layer2.raw");
+        std::fs::write(&plain, b"disk").unwrap();
+        assert!(store
+            .serve_owner(Demand::new(&plain, 256))
+            .unwrap()
+            .inner
+            .is_none());
+        let (source, _) = pool_source(root.path());
+        assert!(store
+            .serve_owner(Demand::new(&source, 0))
+            .unwrap()
+            .inner
+            .is_none());
     }
 
     #[test]
@@ -491,6 +936,10 @@ mod tests {
         assert!(
             weekly.contains(&format!("/mnt/fcvm-btrfs/vm-disks/*/{}*", TRASH_PREFIX)),
             "weekly.yml no longer removes the trash"
+        );
+        assert!(
+            weekly.contains("/mnt/fcvm-btrfs/vm-disks/*/.pool-*"),
+            "weekly.yml no longer removes the pool's entries"
         );
     }
 }
