@@ -240,6 +240,7 @@ case "$args" in
   *" ec2 run-instances "*)
     [ -z "${FAKE_RUN_FAIL:-}" ] || { echo launched > "$FAKE_LOG.launched"; echo "An error occurred (InternalError)" >&2; exit 254; }
     case "$args" in *MarketType=spot*) echo spot ;; *) echo on-demand ;; esac > "$FAKE_LOG.launched"
+    prev=""; for a in "$@"; do [ "$prev" != --user-data ] || printf '%s' "$a" > "$FAKE_LOG.userdata"; prev=$a; done
     echo i-fakebox ;;
   *" ec2 terminate-instances "*) [ -z "${FAKE_TERMINATE_FAIL:-}" ] || exit 254 ;;
   *" ec2 describe-instance-types "*)
@@ -593,6 +594,44 @@ class GpuboxWallReserve(unittest.TestCase):
 
     def gpubox(self, *args, **kw):
         return self.up(cmd=["bash", os.path.join(HERE, "gpubox.sh"), *args], **kw)
+
+    def test_the_first_boot_gives_the_host_its_prefixs_first_address(self):
+        # #2201: EC2 gave the box a delegated prefix and no address, so the host had no global
+        # IPv6 address and two VM tests that need one failed only on a gpubox.
+        import tempfile
+        r, launches, _ = self.up(GPUBOX_REGION="us-west-2")
+        self.assertEqual((r.returncode, len(launches)), (0, 1), r.stderr)
+        with open(r.log + ".userdata") as f:
+            userdata = f.read()
+        marker = "# gpubox host address"
+        self.assertIn(marker, userdata)
+        self.assertLess(userdata.index("gpubox-lease.timer"), userdata.index(marker),
+                        "the lease is set up before anything that can fail")
+        d = tempfile.mkdtemp()
+        calls = os.path.join(d, "ip.calls")
+        stubs = {
+            # IMDS gives the prefix written out in full, as EC2 does.
+            "curl": """case "$*" in
+  *api/token*) echo token ;;
+  *meta-data/mac) echo 0a:00:00:00:00:01 ;;
+  *macs/0a:00:00:00:00:01/ipv6-prefix) echo 2001:db8:1:2:3:0:0:0/80 ;;
+  *) exit 22 ;;
+esac""",
+            "ip": f"""echo "$*" >> {calls}
+case "$*" in
+  "-6 route show default") echo "default via fe80::1 dev ens5 proto ra metric 100 expires 1799sec pref medium" ;;
+esac""",
+        }
+        for name, body in stubs.items():
+            with open(os.path.join(d, name), "w") as f:
+                f.write("#!/bin/bash\n" + body + "\n")
+            os.chmod(os.path.join(d, name), 0o755)
+        part = "#!/bin/bash\n" + userdata[userdata.index(marker):]
+        out = subprocess.run(["bash", "-c", part], env=dict(os.environ, PATH=f"{d}:{os.environ['PATH']}"),
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        with open(calls) as f:
+            self.assertIn("-6 addr replace 2001:db8:1:2:3::1/128 dev ens5 nodad", f.read().splitlines(), out.stderr)
 
     def test_a_box_in_us_west_2_never_consults_the_staging_reserve(self):
         # Both markets full by the staging region's reserve; us-west-2 has no wall to leave room for.
