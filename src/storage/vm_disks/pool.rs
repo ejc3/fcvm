@@ -418,7 +418,7 @@ pub(super) fn serve(
     let Some((disk, src)) = source_of(ops.as_ref(), source) else {
         return Ok(None);
     };
-    std::fs::create_dir_all(vm_disks)?;
+    crate::paths::ensure_dir(vm_disks)?;
     let pool = trash::pool_dir(ops.as_ref(), vm_disks)?;
     let name = format!("want-{uid}-{}", hex(&src));
     let demand = loop {

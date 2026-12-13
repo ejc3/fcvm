@@ -260,7 +260,7 @@ pub(super) mod fake {
 
     /// Make `dir` a fake subvolume with a fresh UUID, and return it.
     pub fn make_subvolume(dir: &Path) -> [u8; 16] {
-        std::fs::create_dir_all(dir).unwrap();
+        crate::paths::ensure_dir(dir).unwrap();
         let uuid = *uuid::Uuid::new_v4().as_bytes();
         write_ids(dir, uuid, [0; 16]);
         uuid
