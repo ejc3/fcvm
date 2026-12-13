@@ -182,6 +182,8 @@ while IFS= read -r f; do
     # It runs `make -pq` against this file, so a Makefile-only change
     # is exactly the class that can break it.
     Makefile) code=true; bench=true; echo "makefile: $f" ;;
+    # The Makefile runs it on every make, so whatever runs make reads it (bench-tests among them).
+    scripts/ci-trust-class.sh) code=true; bench=true; echo "the Makefile runs it: $f" ;;
     # bench/start-rate/pieces is a workspace member: lint builds and formats it.
     bench/start-rate/pieces/*) code=true; bench=true; echo "code path (workspace member): $f" ;;
     # The recorded renders campaign: fleet/ami/test_pipeline.py (test_the_flavor_runs_the_recorded_campaigns_configuration,
@@ -236,7 +238,7 @@ while IFS= read -r f; do
   # failing in it. The job's last step (scripts/ci-trigger-paths.py check) fails when a
   # tracked file its tests opened is not sent here.
   case "$f" in
-    src/*|fuse-pipe/*|failpoint/*|exec-proto/*|Cargo.toml|.cargo/*|Makefile|rootfs-config.toml|.github/workflows/*|scripts/cargo-target-*.sh|scripts/ci-pr-scope.sh|scripts/test-ci-stack-scope.py|scripts/cached-download.sh|scripts/phone/*|scripts/podman-build-proxy-args.sh|docs/fleet/minecraft.md|fleet/core/*|fleet/potato/*|fleet/web/core/layout.ts|fleet/web/scripts/*|.claude/skills/nightly-dogfood/*|bench/chromium/results/renders-*|bench/chromium/renders_*|bench/chromium/kitesurf_*|bench/chromium/corpus_campaign.sh)
+    src/*|fuse-pipe/*|failpoint/*|exec-proto/*|Cargo.toml|.cargo/*|Makefile|rootfs-config.toml|.github/workflows/*|scripts/cargo-target-*.sh|scripts/ci-trust-class.sh|scripts/ci-pr-scope.sh|scripts/test-ci-stack-scope.py|scripts/cached-download.sh|scripts/phone/*|scripts/podman-build-proxy-args.sh|docs/fleet/minecraft.md|fleet/core/*|fleet/potato/*|fleet/web/core/layout.ts|fleet/web/scripts/*|.claude/skills/nightly-dogfood/*|bench/chromium/results/renders-*|bench/chromium/renders_*|bench/chromium/kitesurf_*|bench/chromium/corpus_campaign.sh)
       fleet=true; echo "the fleet renderer's tests read it: $f" ;;
   esac
   # A fourth: whether the bench harness's tests read it. They pin constants, texts and
