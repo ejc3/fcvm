@@ -2855,6 +2855,24 @@ mod tests {
         }
     }
 
+    /// A stop budget the pool's clock cannot add to an instant is refused at parse time.
+    #[test]
+    fn a_netpool_stop_budget_beyond_the_maximum_is_refused_at_parse_time() {
+        let parse = |budget: &str| {
+            Cli::try_parse_from([
+                "fcvm",
+                "netpool",
+                "serve",
+                "--slots",
+                "1",
+                "--stop-budget-secs",
+                budget,
+            ])
+        };
+        assert!(parse("30").is_ok());
+        assert!(parse(&u64::MAX.to_string()).is_err());
+    }
+
     #[test]
     fn prepare_accepts_the_run_configuration_shape() {
         let args = parse_prepare(&[
