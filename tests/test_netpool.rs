@@ -472,6 +472,11 @@ impl Pool {
 
     /// [`Self::start`] with `env` in the pool's environment.
     async fn start_with(slots: usize, env: &[(&str, &str)]) -> Self {
+        Self::start_full(slots, &[], env).await
+    }
+
+    /// [`Self::start`] with `args` after `--slots` and `env` in the pool's environment.
+    async fn start_full(slots: usize, args: &[&str], env: &[(&str, &str)]) -> Self {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         // Short: a VM's deepest socket is in its runtime directory, at most
         // <data>/run/boot-<16 hex>/vm/<16 hex>/vsock.sock_inode_tables, and AF_UNIX paths
@@ -485,6 +490,7 @@ impl Pool {
         let mut command = tokio::process::Command::new(common::find_fcvm_binary().unwrap());
         command
             .args(["netpool", "serve", "--slots", &slots.to_string()])
+            .args(args)
             .env("FCVM_DATA_DIR", &data_dir)
             .envs(env.iter().copied());
         common::set_test_pdeathsig(&mut command);
@@ -1002,6 +1008,44 @@ async fn a_killed_pool_leaves_no_process_and_ends_every_lease() {
     unsafe { libc::kill(pool.pid as i32, libc::SIGKILL) };
     pool.child.wait().await.unwrap();
     all_gone(&children, "after the pool was killed").await;
+    for lease in &leases {
+        tokio::time::timeout(Duration::from_secs(10), lease.ended())
+            .await
+            .expect("a lease outlived its pool");
+    }
+    let _ = std::fs::remove_dir_all(&pool.data_dir);
+}
+
+/// A pool told to stop (SIGTERM) while some namespaces are lent and others ready exits
+/// with status 0: it destroys all of them, leaves no holder and no pasta, and ends every
+/// lease. How long the destroys take against the stop budget is
+/// `a_stopping_pool_destroys_its_namespaces_within_its_budget` (src/netpool/server.rs),
+/// on a paused clock.
+#[tokio::test(flavor = "current_thread")]
+async fn a_terminated_pool_with_lent_and_ready_namespaces_exits_cleanly() {
+    let mut pool = Pool::start_full(6, &["--stop-budget-secs", "2"], &[]).await;
+    let leases = [pool.claim().await.unwrap(), pool.claim().await.unwrap()];
+    pool.wait_for("two leases and four ready", |s| {
+        s.leased == 2 && s.ready == 4
+    })
+    .await;
+    let children = pool.children();
+    assert_eq!(
+        children.len(),
+        12,
+        "six holders and six pastas: {children:?}"
+    );
+
+    let asked = Instant::now();
+    // SAFETY: kill takes no pointers; the pid is this test's own child.
+    unsafe { libc::kill(pool.pid as i32, libc::SIGTERM) };
+    let status = tokio::time::timeout(Duration::from_secs(120), pool.child.wait())
+        .await
+        .expect("the pool did not exit within 120 s of SIGTERM")
+        .unwrap();
+    eprintln!("the pool exited {:?} after SIGTERM", asked.elapsed());
+    assert!(status.success(), "the pool ended with {status}");
+    all_gone(&children, "after the pool stopped").await;
     for lease in &leases {
         tokio::time::timeout(Duration::from_secs(10), lease.ended())
             .await

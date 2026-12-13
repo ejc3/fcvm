@@ -126,6 +126,104 @@ const BTRFS_IOC_SNAP_CREATE_V2: libc::c_ulong = ioc_write(
     std::mem::size_of::<BtrfsIoctlVolArgsV2>(),
 );
 
+/// `struct btrfs_ioctl_defrag_range_args` from linux/btrfs.h, 48 bytes.
+#[repr(C)]
+// The kernel reads the fields; Rust only writes them.
+#[allow(dead_code)]
+struct BtrfsIoctlDefragRangeArgs {
+    start: u64,
+    len: u64,
+    flags: u64,
+    extent_thresh: u32,
+    compress_type: u32,
+    unused: [u32; 4],
+}
+
+/// `BTRFS_IOC_DEFRAG_RANGE`: `_IOW(BTRFS_IOCTL_MAGIC, 16, struct btrfs_ioctl_defrag_range_args)`.
+const BTRFS_IOC_DEFRAG_RANGE: libc::c_ulong = ioc_write(
+    BTRFS_IOCTL_MAGIC,
+    16,
+    std::mem::size_of::<BtrfsIoctlDefragRangeArgs>(),
+);
+
+/// `BTRFS_DEFRAG_RANGE_START_IO`: write the rewritten range out before the ioctl returns.
+const BTRFS_DEFRAG_RANGE_START_IO: u64 = 2;
+
+/// The extents of `file`, as `FS_IOC_FIEMAP` counts them after a sync.
+pub(crate) fn extent_count(file: &std::fs::File) -> std::io::Result<u32> {
+    use std::os::fd::AsRawFd;
+    #[repr(C)]
+    struct Fiemap {
+        start: u64,
+        length: u64,
+        flags: u32,
+        mapped_extents: u32,
+        extent_count: u32,
+        reserved: u32,
+    }
+    // _IOWR('f', 11, struct fiemap)
+    const FS_IOC_FIEMAP: libc::c_ulong = 0xC020_660B;
+    const FIEMAP_FLAG_SYNC: u32 = 1;
+    let mut map = Fiemap {
+        start: 0,
+        length: u64::MAX,
+        flags: FIEMAP_FLAG_SYNC,
+        mapped_extents: 0,
+        extent_count: 0,
+        reserved: 0,
+    };
+    // SAFETY: `map` is a struct fiemap with no extent array, which asks for the count.
+    let rc = unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_FIEMAP as _, &mut map) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(map.mapped_extents)
+}
+
+/// Rewrite the file at `path` in as few extents as btrfs makes (one
+/// `BTRFS_IOC_DEFRAG_RANGE` over the whole file, every extent under 256 MiB rewritten),
+/// and sync it. Its bytes and holes are unchanged. Returns its extents before and after,
+/// or `None` when the filesystem refuses the rewrite (one that is not btrfs). A failed sync
+/// is an error: the file's data may not be on disk.
+///
+/// The file is synced first: defragmentation rewrites the extents a file has, and data
+/// still in the page cache has none yet.
+///
+/// For a base image every clone reflinks (Layer 2): a reflink costs one item per extent of
+/// the source, and the setup VM's writes leave the image in thousands of them. The Layer 2
+/// image of #2524 had 1676 extents, and a potato snapshot's disk cloned from it 2746; with
+/// the image rewritten, a clone's reflink at 8 restores at once went from 28 to 9 ms at the
+/// median, and a wake from 162.9 to 129.6 ms (#2546). Fails on a store that is not btrfs.
+pub(crate) fn write_contiguously(path: &Path) -> std::io::Result<Option<(u32, u32)>> {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?;
+    file.sync_all()?;
+    let Ok(before) = extent_count(&file) else {
+        return Ok(None);
+    };
+    let args = BtrfsIoctlDefragRangeArgs {
+        start: 0,
+        len: u64::MAX,
+        flags: BTRFS_DEFRAG_RANGE_START_IO,
+        extent_thresh: 256 * 1024 * 1024,
+        compress_type: 0,
+        unused: [0; 4],
+    };
+    // SAFETY: `args` is a valid btrfs_ioctl_defrag_range_args that outlives the call.
+    let rc = unsafe { libc::ioctl(file.as_raw_fd(), BTRFS_IOC_DEFRAG_RANGE as _, &args) };
+    if rc != 0 {
+        // A rewrite that stopped part way (EIO, ENOSPC) can leave pages it dirtied:
+        // they are written out, or the error fails the caller.
+        file.sync_all()?;
+        return Ok(None);
+    }
+    file.sync_all()?;
+    Ok(extent_count(&file).ok().map(|after| (before, after)))
+}
+
 /// Make `dest`, which must not exist, a read-write snapshot of the btrfs subvolume `src`
 /// with one `BTRFS_IOC_SNAP_CREATE_V2` on `dest`'s parent directory, in this process: the
 /// ioctl `btrfs subvolume snapshot` makes, without a fork and an exec of the btrfs tool for
@@ -2061,6 +2159,7 @@ mod snapshot_dir_tests {
         assert_eq!(size_of::<[u8; BTRFS_SUBVOL_NAME_MAX + 1]>(), 4040);
         assert_eq!(BTRFS_IOC_SNAP_CREATE_V2, 0x5000_9417);
         assert_eq!(BTRFS_IOC_SNAP_DESTROY_V2, 0x5000_943f);
+        assert_eq!(BTRFS_IOC_DEFRAG_RANGE, 0x4030_9410);
         // The encoding against a request whose number is known: FICLONE is
         // _IOW(0x94, 9, int).
         assert_eq!(ioc_write(0x94, 9, size_of::<libc::c_int>()), FICLONE);
@@ -2080,6 +2179,76 @@ mod snapshot_dir_tests {
         // shares: each test process keeps its own.
         crate::storage::creates_in_flight::use_private_marks();
         dir
+    }
+
+    /// A rewrite the filesystem stops part way still syncs the file before it reports the
+    /// refusal, so a page it dirtied and could not write fails the caller (#2559 review).
+    #[test]
+    fn a_refused_rewrite_syncs_before_it_returns() {
+        let source = include_str!("disk.rs");
+        let at = source
+            .find("pub(crate) fn write_contiguously(")
+            .expect("write_contiguously is gone");
+        let body = &source[at..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let refused = body.find("if rc != 0 {").expect("no refusal arm");
+        let arm = &body[refused..];
+        let arm = &arm[..arm
+            .find("return Ok(None);")
+            .expect("the refusal returns None")];
+        assert!(
+            arm.contains("file.sync_all()?;"),
+            "a refused rewrite returns without syncing the pages it dirtied"
+        );
+    }
+
+    /// A file written in scattered small writes, as the setup VM writes Layer 2, is left in
+    /// a few extents with its bytes and holes unchanged.
+    #[test]
+    fn a_fragmented_image_is_rewritten_in_few_extents() {
+        use std::os::unix::fs::FileExt;
+        let dir = btrfs_tempdir();
+        let path = dir.path().join("layer2.raw");
+        let file = std::fs::File::create(&path).unwrap();
+        // 8 MiB of data after a 1 MiB hole, then every other 4 KiB block rewritten with a
+        // sync between, so each rewrite is an extent of its own.
+        // Incompressible, so a store mounted with compress-force keeps it in extents of
+        // more than 128 KiB.
+        let mut expect = vec![0u8; 9 << 20];
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for byte in expect[1 << 20..].iter_mut() {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *byte = state as u8 | 1;
+        }
+        file.write_all_at(&expect[1 << 20..], 1 << 20).unwrap();
+        file.sync_all().unwrap();
+        for block in (256..2304u64).step_by(2) {
+            let at = (block * 4096) as usize;
+            expect[at..at + 4096].fill(0x5a);
+            file.write_all_at(&expect[at..at + 4096], at as u64)
+                .unwrap();
+            file.sync_data().unwrap();
+        }
+        let before = extent_count(&file).unwrap();
+        assert!(before >= 256, "control: the file has only {before} extents");
+
+        let counted = write_contiguously(&path)
+            .unwrap()
+            .expect("btrfs rewrites the file");
+
+        let after = extent_count(&file).unwrap();
+        assert_eq!(counted, (before, after));
+        assert!(
+            after <= 4,
+            "{after} extents after the rewrite, {before} before"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), expect);
+        // SAFETY: lseek on a descriptor this test owns.
+        let data =
+            unsafe { libc::lseek(std::os::fd::AsRawFd::as_raw_fd(&file), 0, libc::SEEK_DATA) };
+        assert_eq!(data, 1 << 20, "the leading hole was filled");
     }
 
     /// A btrfs subvolume at `path`, made as a snapshot's disk directory is.

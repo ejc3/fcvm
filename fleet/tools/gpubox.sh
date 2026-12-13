@@ -36,6 +36,9 @@
 # 4 hours, at most 24; `extend` moves it. Only instances tagged Purpose=fcvm-fleet-gpubox are
 # acted on, so the fleet's own hosts, groups and services are never touched.
 #
+# IPv6: the interface gets a delegated /80 and no address, so the first boot gives the host
+# <prefix>::1 as its global address (tests that need the host to have one fail without it, #2201).
+#
 # Credentials: assumes fcvm-fleet-terraform (named in SSM /infra/fcvm-fleet, us-west-1) unless
 # the environment already holds that role's credentials (or GPUBOX_USE_ENV=1 says to use them).
 # That role may only drive gpuboxes, and a box runs as fcvm-fleet-gpubox, which reads the
@@ -201,6 +204,28 @@ WantedBy=timers.target
 X
 systemctl daemon-reload
 systemctl enable --now gpubox-lease.timer
+EOF
+  cat <<'EOF'
+# gpubox host address: <prefix>::1 of the IPv6 prefix EC2 delegates to the interface. The box
+# is launched with Ipv6PrefixCount=1, which gives the interface a prefix and no address, so the
+# host had no global IPv6 address and tests that need one failed only here (#2201). A fleet host's
+# agent puts the same address there for its aggregator (src/fleet/agent/addr.rs); fcvm never gives
+# a VM a prefix's address 0 or 1.
+t=$(curl -fsS -m 5 -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 300' http://169.254.169.254/latest/api/token)
+imds() { curl -fsS -m 5 -H "X-aws-ec2-metadata-token: $t" "http://169.254.169.254/latest/meta-data/$1"; }
+pfx=$(imds "network/interfaces/macs/$(imds mac)/ipv6-prefix" | head -1)
+a=$(python3 -c 'import ipaddress,sys; print(ipaddress.ip_network(sys.argv[1], strict=False).network_address + 1)' "$pfx")
+dev=""
+for _ in $(seq 1 120); do
+  dev=$(ip -6 route show default | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}')
+  [ -n "$dev" ] && break
+  sleep 1
+done
+if [ -n "$a" ] && [ -n "$dev" ] && ip -6 addr replace "$a/128" dev "$dev" nodad; then
+  echo "gpubox: host address $a on $dev"
+else
+  echo "gpubox: no host IPv6 address (prefix '$pfx', interface '$dev')" >&2
+fi
 EOF
 }
 

@@ -3009,5 +3009,105 @@ class KernelPurgeTests(unittest.TestCase):
             self.assertEqual(len(list((root / "boot").iterdir())), 17)
 
 
+
+class HostBootPrefetchTests(unittest.TestCase):
+    """The GPU host reads its boot's root volume pieces from init= (host/boot-init.c), issue #2344."""
+
+    def recipe(self, phase):
+        text = (HERE / "host/build.sh").read_text()
+        return text.split("\n" + phase + ")\n", 1)[1].split("\n  ;;", 1)[0].splitlines()
+
+    def boot_list(self):
+        spec = importlib.util.spec_from_file_location("boot_list", HERE / "host/boot-list.py")
+        value = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(value)
+        return value
+
+    def test_the_boot_line_names_boot_init_only_after_prep_built_it(self):
+        prep = self.recipe("prep")
+        def at(pattern):
+            found = [i for i, line in enumerate(prep) if re.search(pattern, line)]
+            self.assertTrue(found, pattern)
+            return found[0]
+        built = max(at(r"gcc .*-static .*-o /usr/local/lib/fcvm-fleet/boot-init .*boot-init\.c"),
+                    at(r"gcc .*-static .*-o /usr/local/lib/fcvm-fleet/prefetch .*prefetch\.c"))
+        named = at(r"init=/usr/local/lib/fcvm-fleet/boot-init\"' > /etc/default/grub\.d/")
+        self.assertLess(built, named)
+        self.assertLess(named, at(r"^  update-grub$"))
+        # The reboot after prep records the boot's reads: it must not prefetch a base image's list.
+        self.assertTrue(any("rm -f /etc/fcvm-fleet/boot-prefetch.list" in line for line in prep))
+
+    def test_the_build_phase_records_the_boot_before_it_reads_anything_else(self):
+        build = self.recipe("build")
+        settled = next(i for i, line in enumerate(build) if line.strip().startswith("store_settled"))
+        commands = [line.strip() for line in build[settled + 1:] if line.strip() and not line.strip().startswith("#")]
+        self.assertIn('/resident.py" "$S/boot-pieces.list" / ', commands[0])
+        self.assertEqual(commands[1], 'python3 "$HERE/boot-list.py" order "$S/boot-pieces.list"')
+        self.assertTrue(any('warm-root.sh" "$G0" "$S/launch-files.list"' in line for line in build))
+        bake = "\n".join(self.recipe("bake"))
+        self.assertIn('boot-list.py" assemble "$S/boot-pieces.list" "$S/launch-files.list" /etc/fcvm-fleet/boot-prefetch.list', bake)
+        self.assertNotIn("fcvm-fleet-prefetch.service", bake)
+        source = (HERE / "host/boot-init.c").read_text()
+        self.assertIn('#define LIST "/etc/fcvm-fleet/boot-prefetch.list"', source)
+
+    def test_the_boot_list_puts_systemd_first_and_covers_the_store_and_the_launch(self):
+        boot_list = self.boot_list()
+        pieces = [("/usr/lib/python3/dist-packages/botocore/data/endpoints.json", 0, 4096),
+                  ("/usr/bin/zstd", 0, 8192), ("/usr/lib/python3.12/os.py", 0, 4096),
+                  ("/usr/lib/systemd/system/fcvm-fleet-store.service", 0, 4096),
+                  ("/usr/lib/systemd/systemd", 0, 65536), ("/usr/bin/tar", 0, 4096),
+                  ("/usr/bin/mkfs.btrfs", 0, 4096), ("/usr/local/lib/fcvm-fleet/s3-cat.py", 0, 4096)]
+        ordered = [p[0] for p in boot_list.order(pieces)]
+        self.assertEqual(ordered[:3], ["/usr/lib/systemd/systemd", "/usr/lib/systemd/system/fcvm-fleet-store.service",
+                                       "/usr/lib/python3.12/os.py"])
+        self.assertEqual(boot_list.missing_store_tools(pieces), [])
+        self.assertEqual(boot_list.missing_store_tools(pieces[2:5]), ["s3-cat.py", "zstd", "tar", "mkfs.btrfs", "botocore"])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            launch = root / "fcvm"; launch.write_bytes(b"x" * 5000)
+            (root / "pieces").write_text("".join(f"{n}\t{o}\t{l}\n" for n, o, l in pieces))
+            (root / "launch").write_text(f"{launch}\n{root / 'gone'}\n")
+            run = lambda env: subprocess.run([sys.executable, "-B", str(HERE / "host/boot-list.py"), "assemble",
+                                              str(root / "pieces"), str(root / "launch"), str(root / "out")],
+                                             capture_output=True, text=True, env=env)
+            done = run({k: v for k, v in os.environ.items() if k != "BOOT_LIST_WITHOUT_STORE"})
+            self.assertEqual(done.returncode, 0, done.stderr)
+            lines = (root / "out").read_text().splitlines()
+            self.assertEqual(len(lines), len(pieces) + 1)
+            self.assertEqual(lines[-1], f"{launch}\t0\t5000")
+            (root / "pieces").write_text("/usr/lib/systemd/systemd\t0\t4096\n")
+            refused = run({k: v for k, v in os.environ.items() if k != "BOOT_LIST_WITHOUT_STORE"})
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("did not restore the store", refused.stderr)
+
+    def test_the_first_image_override_reaches_the_assembler_from_the_build_env(self):
+        # build-ami.sh env writes plain assignments to /var/lib/fleet-ami/env, which build.sh
+        # sources without exporting: the bake's assembler must be handed the override itself.
+        line = next(l.strip() for l in self.recipe("bake") if 'boot-list.py" assemble' in l)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "boot-pieces.list").write_text("/usr/lib/systemd/systemd\t0\t4096\n")
+            (root / "launch-files.list").write_text(f"{HERE / 'host/boot-list.py'}\n")
+            (root / "env").write_text("BOOT_LIST_WITHOUT_STORE='1'\n")
+            script = (f'set -e; HERE={HERE / "host"}; S={root}; . "$S/env"\n'
+                      + line.replace("/etc/fcvm-fleet/boot-prefetch.list", str(root / "out")) + "\n")
+            done = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                                  env={k: v for k, v in os.environ.items() if k != "BOOT_LIST_WITHOUT_STORE"})
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(len((root / "out").read_text().splitlines()), 2)
+
+    def test_boot_init_execs_init_with_the_kernels_arguments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            init = root / "init"; seen = root / "seen"
+            init.write_text(f"#!/bin/sh\necho \"$0 $*\" > {seen}\n"); init.chmod(0o755)
+            built = subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-static", f'-DINIT="{init}"',
+                                    f'-DPREFETCH="{root}/none"', "-o", str(root / "boot-init"),
+                                    str(HERE / "host/boot-init.c")], capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stderr)
+            subprocess.run([str(root / "boot-init"), "splash", "single"], check=True, timeout=30)
+            self.assertEqual(seen.read_text(), f"{init} splash single\n")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

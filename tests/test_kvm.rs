@@ -979,6 +979,26 @@ except OSError as e:
          in the guest (e.g. printf '%s_%s') instead of inlining it."
     );
 
+    // The marker alone is not a pass: the inner fcvm can print it and then never exit, and
+    // its run ends only at `timeout 600` with 124 (#2476, CI job 149648361470). The L1
+    // script prints the inner fcvm's status on a line of its own, in stdout, where fcvm's
+    // echo of the argv (which holds `=$rc`, not a number) does not go.
+    let inner_exit = stdout
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("INNER_FCVM_EXIT_CODE="))
+        .map(str::to_owned);
+    if inner_exit.as_deref() != Some("0") {
+        bail!(
+            "the inner fcvm did not exit 0 (INNER_FCVM_EXIT_CODE={}); its log, L1's dmesg \
+             and the stall capture are in the output above\n\
+             Got stdout: {}\n\
+             Got stderr: {}",
+            inner_exit.as_deref().unwrap_or("<missing>"),
+            stdout,
+            stderr
+        );
+    }
+
     let combined = format!("{}\n{}", stdout, stderr);
     if combined.contains(NESTED_MARKER) {
         println!("\n✅ NESTED TEST PASSED!");

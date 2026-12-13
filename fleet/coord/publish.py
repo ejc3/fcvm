@@ -40,6 +40,11 @@ class CommandFailed(RuntimeError):
         self.code = code
 
 
+class Failure(RuntimeError):
+    """A failure of this script itself: its message is fixed text and a commit or status token, so the failure line
+    repeats it. Other exceptions print their type only (their messages can carry subprocess output)."""
+
+
 class Held(RuntimeError):
     """The prod releaser held the release: viewers, or no viewer data. Nothing changed."""
 
@@ -84,9 +89,14 @@ def invoke(function, payload, *, attempts=11):
                 time.sleep(60)
                 continue
             if meta.get("FunctionError"):
-                raise RuntimeError("release function failed")
+                # The payload is the function's own error: only its type, when it is a plain token.
+                try:
+                    kind = json.loads(output.read_text()).get("errorType")
+                except (OSError, ValueError, AttributeError):
+                    kind = None
+                raise Failure("release function failed" + (f": {kind}" if isinstance(kind, str) and TOKEN.fullmatch(kind) else ""))
             return json.loads(output.read_text())
-    raise RuntimeError("release function gave no result")
+    raise Failure("release function gave no result")
 
 
 @functools.cache
@@ -165,7 +175,7 @@ def lane_state(function):
         # No commit for the running image (it carries no commit tag): the release cannot be ordered.
         if attribution(result):
             print(json.dumps({"lane": attribution(result)}), flush=True)
-        raise RuntimeError("the release function did not report what the coordinator runs")
+        raise Failure("the release function did not report what the coordinator runs")
     return running, commits
 
 
@@ -182,12 +192,12 @@ def commit_is_ancestor(older, newer):
                               capture_output=True).returncode == 0
     if not on_main(newer):
         if subprocess.run(["git", "fetch", "--quiet", "origin", "main"], capture_output=True).returncode:
-            raise RuntimeError(f"could not fetch main to order this release after {newer}, which staging runs")
+            raise Failure(f"could not fetch main to order this release after {newer}, which staging runs")
         if not on_main(newer):
-            raise RuntimeError(f"staging runs {newer}, which main does not contain: the release cannot be ordered")
+            raise Failure(f"staging runs {newer}, which main does not contain: the release cannot be ordered")
     result = subprocess.run(["git", "merge-base", "--is-ancestor", older, newer], capture_output=True, text=True)
     if result.returncode not in (0, 1):
-        raise RuntimeError(f"git merge-base failed ({result.returncode})")
+        raise Failure(f"git merge-base failed ({result.returncode})")
     return result.returncode == 0
 
 
@@ -228,9 +238,10 @@ def release(function, payload, digest, name):
                                                    or result["lambda_digest"] != payload["lambda_digest"]):
             if attribution(result):
                 print(json.dumps({"release": attribution(result)}), flush=True)
-            raise RuntimeError(f"{name} release did not complete")
+            seen = f" (status {status})" if isinstance(status, str) and TOKEN.fullmatch(status) else ""
+            raise Failure(f"{name} release did not complete{seen}")
         return status
-    raise RuntimeError(f"{name} release did not complete")
+    raise Failure(f"{name} release did not complete")
 
 
 def main():
@@ -273,7 +284,7 @@ def main():
         if any(c != commit and commit_is_ancestor(commit, c) for c in commits):
             # The order step skips such a release before this step runs; finding it here means staging moved
             # in between. Fail rather than conclude success for a release this run did not make.
-            raise RuntimeError(f"staging runs a descendant of {commit}: this release was not made")
+            raise Failure(f"staging runs a descendant of {commit}: this release was not made")
         # The function refuses a lane digest that keep-stage-current does not hold, so the selection
         # comes first; the running digest stays protected as keep-stage-previous.
         selected, before = select_lane("stage", running, commit)
@@ -364,8 +375,10 @@ def run(argv=None):
         # Never repeat subprocess output, request headers or a credential-bearing environment.
         # The lane repository's commands (fleet/lambda/release.py) raise their own CommandFailed, with the same code.
         failed = isinstance(error, (CommandFailed, lane_release().CommandFailed))
+        own = isinstance(error, (Failure, lane_release().Refusal))
         print(json.dumps({"status": "failed", "errorType": type(error).__name__,
-                          **({"code": error.code} if failed and error.code else {})}))
+                          **({"code": error.code} if failed and error.code else {}),
+                          **({"error": str(error)} if own else {})}))
         raise SystemExit(1)
 
 

@@ -417,3 +417,31 @@ fn the_nested_smoke_tests_stall_capture_follows_the_inner_log_and_dmesg() {
          before the stall capture (offsets {exit_code}, {inner_log}, {dmesg}, {stall})"
     );
 }
+
+/// #2476: the smoke test passed whenever the marker appeared, so a run whose inner fcvm
+/// printed it and then hung until `timeout 600` (exit 124, CI job 149648361470) passed in
+/// 612 s. The test has to read the inner fcvm's status and fail on anything but 0.
+///
+/// RED BEFORE THE FIX: the test looked for the marker and never read
+/// `INNER_FCVM_EXIT_CODE`.
+#[test]
+fn the_nested_smoke_test_fails_unless_the_inner_fcvm_exits_zero() {
+    let source = nested_smoke_test_source();
+    let reads = source
+        .find(r#".strip_prefix("INNER_FCVM_EXIT_CODE=")"#)
+        .expect("the nested smoke test must read the inner fcvm's INNER_FCVM_EXIT_CODE line");
+    let requires_zero = source[reads..]
+        .find(r#"if inner_exit.as_deref() != Some("0") {"#)
+        .map(|offset| reads + offset)
+        .expect("the nested smoke test must fail when the inner fcvm's status is not 0");
+    let bails = source[requires_zero..]
+        .find("bail!(")
+        .expect("a nonzero inner status must fail the test");
+    let pass = source
+        .find(r#"println!("\n✅ NESTED TEST PASSED!");"#)
+        .expect("the nested smoke test's pass line is missing");
+    assert!(
+        requires_zero + bails < pass,
+        "the inner fcvm's status must be checked before the test can report a pass"
+    );
+}

@@ -1631,6 +1631,15 @@ believing a result, confirm `readlink -f target` resolves to this worktree's uni
 directory and the `Running` line of the test binary points beneath it (`.../deps/<binary>` before
 Cargo 1.100, `.../build/<package>/<hash>/out/<binary>` from 1.100 on).
 
+In CI the path also carries the trust class of the run (`scripts/ci-trust-class.sh`):
+`-ci-pr` for pull_request events and for anything not on main, `-ci-main` for pushes,
+dispatches, schedules and workflow runs on main. A runner's checkout is the same for every job, so
+without the class a pull_request job's build output was linked by the next main job (#2223).
+Each class keeps its own warm directory. The ghcr layer cache is pushed only outside the `pr` class
+(`CACHE_TO_FLAG`). Tests: `a_pull_request_job_and_a_main_job_never_share_a_target_directory`,
+`the_local_fallback_target_is_not_reused_across_trust_classes`,
+`a_pull_request_run_does_not_push_the_container_layer_cache`.
+
 ### Chromium bench harness is make-driven (bench/chromium)
 
 Drive every bench phase through make — the dependency graph lives in the
@@ -3541,7 +3550,7 @@ fcvm runs two microVM backends behind a pluggable `Hypervisor` trait (`src/hyper
 - Port forwarding via pasta CLI flags (-t/-u)
 - The holder builds every link over netlink in one `build` request from fcvm (`netns_agent::build`, `src/network/rtnl.rs`); both TAPs are persistent, so the VMM and pasta attach to devices that exist. The bridge takes four netlink requests (create, MTU and `addrgenmode none` while it is down, up after its ports have joined, address) and each TAP one
 - IPv6 supported with `--enable-ipv6` and native DNS proxying
-- `fcvm netpool serve --slots N` (`src/netpool/`) keeps N such namespaces and lends each to one restored clone at a time. The lease is the clone's connection to the pool, which the VMM inherits; the pool resets a returned namespace, checks it against the fingerprint taken at build (`src/network/fingerprint.rs`) and destroys one that differs. A pooled namespace's TAP is attached once, by its holder, and the VMM uses it through the queue it inherits (`NetworkConfig::tap_fd`, Firecracker's `host_dev_fd`): nothing may attach to a pooled TAP by name, and a VMM that takes no queue (Cloud Hypervisor, a Firecracker without `tap-fd` in its version) is never pooled. A clone with a published port, a cold boot and a clone with no pool build their own. A pooled clone's `holder_pid` is the pool's process: never signal it from a clone
+- `fcvm netpool serve --slots N` (`src/netpool/`) keeps N such namespaces and lends each to one restored clone at a time. The lease is the clone's connection to the pool, which the VMM inherits; the pool resets a returned namespace, checks it against the fingerprint taken at build (`src/network/fingerprint.rs`) and destroys one that differs. When the host changes under it (IPv6 address, resolver file, invoking user), the first claim for the new key makes it destroy its namespaces and build for the host as it is now; a stopping pool destroys them in batches within `--stop-budget-secs` (30 s by default). A pooled namespace's TAP is attached once, by its holder, and the VMM uses it through the queue it inherits (`NetworkConfig::tap_fd`, Firecracker's `host_dev_fd`): nothing may attach to a pooled TAP by name, and a VMM that takes no queue (Cloud Hypervisor, a Firecracker without `tap-fd` in its version) is never pooled. A clone with a published port, a cold boot and a clone with no pool build their own. A pooled clone's `holder_pid` is the pool's process: never signal it from a clone
 
 **Routed Architecture** (`src/network/routed.rs`):
 - veth pair connects VM namespace to host with native IPv6 kernel routing (no userspace proxy)

@@ -1124,7 +1124,11 @@ Vulkan path is measured on the T4.
   interpolation rounds differently at other window positions, even with vertices snapped to a
   subpixel grid. Blended particles are drawn unscissored (scissored, a few glow pixels blended
   1 level differently), and no two particles start at one point (a leaper's coincident
-  sparkles made the same frame come out two ways from run to run). `scripts/phone/seam.py`
+  sparkles made the same frame come out two ways from run to run). Every particle fragment
+  adds a whole number of 8-bit levels or covers (alpha 0 or 1), so overlapping particles blend
+  to the same bytes in any order: bubbles covered with a fractional alpha until #2550, and one
+  frame captured 89 times on a T4 came out 1 level apart at 3 overlapping-bubble pixels once.
+  `scripts/phone/seam.py`
   allows no pixel apart. It allowed 9 a tile 1 level apart for one glow pixel seen 1 level
   apart in 3 of the first 10 runs of the final rendering; on the emulator built from source
   that pixel came out identical in every later phone-test and in 60 app restarts in a row

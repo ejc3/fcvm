@@ -990,6 +990,106 @@ pub fn configure_ipv6_from_cmdline() {
     }
 }
 
+/// The change a restore makes to eth0's IPv6 default route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Ipv6RouteChange {
+    /// Add the default route via the gateway, as a boot without `local` does.
+    Add,
+    /// Delete the default route via the gateway, as a boot with `local` never adds it.
+    Delete,
+}
+
+/// The default routes on `device` in `/proc/net/ipv6_route`, by gateway. A row is
+/// the destination, its prefix length, the source, its prefix length, the next hop,
+/// the metric, three counters and flags, and the device; addresses are 32 hex digits.
+fn ipv6_default_route_gateways(table: &str, device: &str) -> Vec<Ipv6Addr> {
+    table
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let [destination, destination_len, _, _, next_hop, _, _, _, _, dev] = fields[..] else {
+                return None;
+            };
+            let destination = u128::from_str_radix(destination, 16).ok()?;
+            let destination_len = u8::from_str_radix(destination_len, 16).ok()?;
+            (destination == 0 && destination_len == 0 && dev == device)
+                .then(|| u128::from_str_radix(next_hop, 16).ok().map(Ipv6Addr::from))
+                .flatten()
+        })
+        .collect()
+}
+
+/// What makes eth0's IPv6 default route the one the restoring host's mode needs:
+/// a route via `gateway` when the host reaches beyond the gateway (`want` true), none
+/// when the gateway is all it reaches. None when the route table already says so.
+fn ipv6_default_route_change(
+    table: &str,
+    gateway: Ipv6Addr,
+    want: bool,
+) -> Option<Ipv6RouteChange> {
+    let present = ipv6_default_route_gateways(table, "eth0").contains(&gateway);
+    match (want, present) {
+        (true, false) => Some(Ipv6RouteChange::Add),
+        (false, true) => Some(Ipv6RouteChange::Delete),
+        _ => None,
+    }
+}
+
+/// Give eth0 the IPv6 default route the restoring host's mode needs (#2549). The
+/// boot sets it once from the `ipv6=` parameter: a route via the gateway, or none
+/// with `local`, when the host the snapshot was made on had no global IPv6 address.
+/// A snapshot is restored on hosts whose state differs from that one's, so the
+/// restore sets it from the host that restores it. The gateway is the boot
+/// parameter's, which the restoring namespace has too. Returns whether it changed
+/// the route; a guest booted without `ipv6=` has nothing to change.
+pub fn apply_ipv6_default_route(want: bool) -> anyhow::Result<bool> {
+    let cmdline = std::fs::read_to_string("/proc/cmdline").context("reading /proc/cmdline")?;
+    let Some(param) = cmdline
+        .split_whitespace()
+        .find_map(|s| s.strip_prefix("ipv6="))
+    else {
+        return Ok(false);
+    };
+    let (_, gateway, _) = parse_ipv6_param(param)
+        .with_context(|| format!("the boot's ipv6= parameter {param:?} is malformed"))?;
+    let gateway: Ipv6Addr = gateway
+        .parse()
+        .with_context(|| format!("the boot's IPv6 gateway {gateway:?}"))?;
+    let table =
+        std::fs::read_to_string("/proc/net/ipv6_route").context("reading /proc/net/ipv6_route")?;
+    let Some(change) = ipv6_default_route_change(&table, gateway, want) else {
+        return Ok(false);
+    };
+    let gateway = gateway.to_string();
+    let args: &[&str] = match change {
+        Ipv6RouteChange::Add => &[
+            "-6", "route", "replace", "default", "via", &gateway, "dev", "eth0", "onlink",
+        ],
+        Ipv6RouteChange::Delete => &[
+            "-6", "route", "del", "default", "via", &gateway, "dev", "eth0",
+        ],
+    };
+    let output = std::process::Command::new("ip")
+        .args(args)
+        .output()
+        .context("running ip -6 route")?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "ip {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    eprintln!(
+        "[fc-agent] IPv6 default route via {gateway}: {}",
+        match change {
+            Ipv6RouteChange::Add => "added, the restoring host has global IPv6",
+            Ipv6RouteChange::Delete => "deleted, the restoring host has no global IPv6",
+        }
+    );
+    Ok(true)
+}
+
 const NETLINK_ROUTE: i32 = 0;
 const RTM_NEWADDR: u16 = 20;
 const RTM_DELADDR: u16 = 21;
@@ -2196,6 +2296,46 @@ mod gateway_arp_tests {
         );
         assert_eq!(parse_ipv6_param("fd00::100|fd00::2|global"), None);
         assert_eq!(parse_ipv6_param("fd00::100"), None);
+    }
+
+    /// #2549: a restore gives eth0 the IPv6 default route the restoring host's mode
+    /// needs, whichever mode the snapshot's guest booted in. Rows in the shape of
+    /// /proc/net/ipv6_route in a rootless guest: its /64, the default route via the
+    /// gateway, and lo's unreachable default.
+    #[test]
+    fn a_restore_sets_the_ipv6_default_route_from_the_restoring_hosts_mode() {
+        const NET: &str = "fd000000000000000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001     eth0\n";
+        const DEFAULT: &str = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fd000000000000000000000000000002 00000400 00000001 00000000 00000003     eth0\n";
+        const LO: &str = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 ffffffff 00000001 00000000 00200200       lo\n";
+        let gateway: Ipv6Addr = "fd00::2".parse().unwrap();
+        let booted_local = format!("{NET}{LO}");
+        let booted_global = format!("{NET}{DEFAULT}{LO}");
+
+        assert_eq!(
+            ipv6_default_route_gateways(&booted_global, "eth0"),
+            vec![gateway]
+        );
+        assert!(ipv6_default_route_gateways(&booted_local, "eth0").is_empty());
+
+        // Snapshot from a host without global IPv6, restored on one with it.
+        assert_eq!(
+            ipv6_default_route_change(&booted_local, gateway, true),
+            Some(Ipv6RouteChange::Add)
+        );
+        // Snapshot from a host with global IPv6, restored on one without it.
+        assert_eq!(
+            ipv6_default_route_change(&booted_global, gateway, false),
+            Some(Ipv6RouteChange::Delete)
+        );
+        // The host's mode is the snapshot's: nothing to change, and no process runs.
+        assert_eq!(
+            ipv6_default_route_change(&booted_global, gateway, true),
+            None
+        );
+        assert_eq!(
+            ipv6_default_route_change(&booted_local, gateway, false),
+            None
+        );
     }
 
     #[test]

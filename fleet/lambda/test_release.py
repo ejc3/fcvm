@@ -466,6 +466,7 @@ class Selection(unittest.TestCase):
         with self.assertRaises(RuntimeError) as raised:
             release.paired_build(self.ecr, a, is_ancestor=lambda x, y: (x, y) in {(a, b), (a, a), (b, b)},
                                  changed=lambda x, y: True, clock=lambda: 0.0, sleep=lambda t: None, timeout=60)
+        self.assertIsInstance(raised.exception, release.Refusal)  # CI prints a Refusal's message
         message = str(raised.exception)
         self.assertIn("newer lane build", message)
         self.assertIn("a rerun of this run cannot succeed", message)

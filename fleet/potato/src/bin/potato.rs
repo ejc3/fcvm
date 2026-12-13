@@ -178,6 +178,9 @@ fn throw(player: u32, ball: Ball, flight: Duration, tx: &Sender<Msg>) {
     let start = Instant::now();
     let deadline = start + flight;
     let mut attempts = 0u32;
+    // The last failure that was not a cut: an attempt cut by the window has no answer, and must
+    // not replace the reason the earlier attempts failed for.
+    let mut last_answer: Option<String> = None;
     let last_err = loop {
         attempts += 1;
         let t = Instant::now();
@@ -193,8 +196,15 @@ fn throw(player: u32, ball: Ball, flight: Duration, tx: &Sender<Msg>) {
             c.set_nodelay(true)?;
             c.set_read_timeout(Some(left))?;
             writeln!(c, "{line}")?;
-            let ack = read_line(&c).unwrap_or_default();
-            Reply::ok(&ack).map_err(std::io::Error::other)
+            // A read the window cuts has no answer to decode; it is not a refusal.
+            let ack = read_line(&c).filter(|l| !l.trim().is_empty());
+            match ack {
+                Some(ack) => Reply::ok(&ack).map_err(std::io::Error::other),
+                None => Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "no answer before the flight window ended",
+                )),
+            }
         })();
         match result {
             Ok(()) => {
@@ -213,8 +223,18 @@ fn throw(player: u32, ball: Ball, flight: Duration, tx: &Sender<Msg>) {
                 return;
             }
             Err(e) => {
+                let cut = e.kind() == std::io::ErrorKind::TimedOut
+                    && e.to_string().starts_with("no answer");
+                if !cut {
+                    last_answer = Some(e.to_string());
+                }
                 if Instant::now() + Duration::from_millis(2) >= deadline {
-                    break e.to_string();
+                    break match (cut, last_answer) {
+                        (true, Some(answer)) => {
+                            format!("{answer} (the last attempt was cut by the flight window)")
+                        }
+                        _ => e.to_string(),
+                    };
                 }
                 thread::sleep(Duration::from_millis(2));
             }
