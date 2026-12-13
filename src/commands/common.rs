@@ -3595,6 +3595,22 @@ pub struct RestoreIdentity {
     /// records no proxy, and a guest restored without one must not keep the proxy of
     /// the run that made the snapshot.
     pub proxy: GuestProxy,
+    /// Whether the guest has an IPv6 default route via its gateway: this namespace's
+    /// mode, which a boot gives as `ipv6=...` with or without `|local`
+    /// (`ipv6_default_route`). None, for a guest without IPv6, keeps the snapshot's.
+    pub ipv6_default_route: Option<bool>,
+}
+
+/// The IPv6 mode a restore gives the guest, from the restoring namespace: a default
+/// route via the gateway when it reaches beyond it, none when the gateway is all it
+/// reaches (a rootless namespace on a host without global IPv6). The boot fixed the
+/// mode of the host that made the snapshot, which a later host need not share
+/// (#2549). None for a network without guest IPv6.
+pub fn ipv6_default_route(network_config: &NetworkConfig) -> Option<bool> {
+    network_config
+        .guest_ipv6
+        .as_ref()
+        .map(|_| !network_config.guest_ipv6_local_only)
 }
 
 /// The proxy settings a guest is given (`vm_config::guest_proxy`), at boot in the boot
@@ -3629,6 +3645,9 @@ impl RestoreIdentity {
             "https_proxy": self.proxy.https_proxy,
             "no_proxy": self.proxy.no_proxy,
         });
+        if let Some(default_route) = self.ipv6_default_route {
+            document["ipv6-default-route"] = serde_json::Value::Bool(default_route);
+        }
         // This fcvm's output listener takes fc-agent's own lines (the `agent` stream) and
         // logs them (`run_output_listener`). fc-agent sends a restore's progress lines
         // there only when the document says so; without it, as from an fcvm older than
@@ -10126,6 +10145,7 @@ mod tests {
                 https_proxy: Some("http://10.0.2.2:3129".to_string()),
                 no_proxy: Some("localhost".to_string()),
             },
+            ipv6_default_route: Some(true),
         };
         let mut document = serde_json::json!({ "restore-epoch": "e" });
         identity.write_into(&mut document);
@@ -10140,6 +10160,7 @@ mod tests {
                     "https_proxy": "http://10.0.2.2:3129",
                     "no_proxy": "localhost",
                 },
+                "ipv6-default-route": true,
                 "agent-log": true,
             })
         );
@@ -10165,6 +10186,55 @@ mod tests {
                 super::RESTORE_AGENT_LOG_KEY
             )),
             "fc-agent no longer reads the restore document's agent-log key"
+        );
+    }
+
+    /// #2549: a restore gives the guest the restoring namespace's IPv6 mode, not the
+    /// one the snapshot's guest booted with. A rootless namespace on a host without
+    /// global IPv6 reaches only its gateway (the boot's `|local`), one on a host with
+    /// it reaches beyond; a network without guest IPv6 names no mode.
+    #[test]
+    fn the_restore_document_carries_the_restoring_namespaces_ipv6_mode() {
+        let rootless = |local_only| crate::network::NetworkConfig {
+            guest_ipv6: Some("fd00::100".to_string()),
+            host_ipv6: Some("fd00::2".to_string()),
+            guest_ipv6_local_only: local_only,
+            ..Default::default()
+        };
+        assert_eq!(super::ipv6_default_route(&rootless(true)), Some(false));
+        assert_eq!(super::ipv6_default_route(&rootless(false)), Some(true));
+        assert_eq!(
+            super::ipv6_default_route(&crate::network::NetworkConfig::default()),
+            None
+        );
+
+        for (local_only, written) in [(true, false), (false, true)] {
+            let identity = super::RestoreIdentity {
+                ipv6_default_route: super::ipv6_default_route(&rootless(local_only)),
+                ..Default::default()
+            };
+            let mut document = serde_json::json!({ "restore-epoch": "e" });
+            identity.write_into(&mut document);
+            assert_eq!(
+                document["ipv6-default-route"],
+                serde_json::Value::Bool(written),
+                "local_only={local_only}: {document}"
+            );
+        }
+
+        // The restore builds its identity, which both the vsock document and the MMDS
+        // mirror write, from the namespace it set up for the clone.
+        assert!(
+            include_str!("snapshot.rs").contains(
+                "ipv6_default_route: super::common::ipv6_default_route(&network_config),"
+            ),
+            "the restore no longer gives the guest its namespace's IPv6 mode"
+        );
+        // fc-agent reads the key this side writes.
+        assert!(
+            include_str!("../../fc-agent/src/types.rs")
+                .contains("#[serde(rename = \"ipv6-default-route\", default)]"),
+            "fc-agent no longer reads the restore document's ipv6-default-route key"
         );
     }
 

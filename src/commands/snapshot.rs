@@ -5019,6 +5019,8 @@ async fn cmd_snapshot_run_inner(
         proxy: super::podman::guest_proxy(&network_config, network_mode, |name| {
             std::env::var(name).ok()
         }),
+        // This namespace's IPv6 mode, not the one the snapshot's guest booted with.
+        ipv6_default_route: super::common::ipv6_default_route(&network_config),
     };
     restore_identity.write_into(&mut restore_latest);
     let bootplan_socket = format!(
