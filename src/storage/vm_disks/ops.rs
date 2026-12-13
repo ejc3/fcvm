@@ -145,11 +145,45 @@ pub(super) mod fake {
         pub hold: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
         /// Entries whose destroy fails with EBUSY.
         pub refuse: Mutex<Vec<PathBuf>>,
+        /// An entry whose destroy panics after it began, as a drainer killed mid-delete
+        /// stops: nothing after it runs, and its flock goes with it.
+        pub kill: Mutex<Option<PathBuf>>,
+        /// Destroys that failed.
+        pub failures: std::sync::atomic::AtomicUsize,
     }
 
     impl FakeOps {
         pub fn events(&self) -> Vec<Event> {
             self.log.lock().unwrap().clone()
+        }
+
+        /// The model invariant: a reclaim in which no destroy failed leaves no trash entry
+        /// of this user in `vm_disks`. `failures_before` is [`FakeOps::failures`] read before
+        /// the reclaim.
+        pub fn assert_no_trash_outlives_a_clean_reclaim(
+            &self,
+            vm_disks: &Path,
+            failures_before: usize,
+        ) {
+            if self.failures.load(std::sync::atomic::Ordering::SeqCst) != failures_before {
+                return;
+            }
+            let mut left = Vec::new();
+            for bucket in std::fs::read_dir(vm_disks).into_iter().flatten().flatten() {
+                for entry in std::fs::read_dir(bucket.path())
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                {
+                    if entry.file_name().to_string_lossy().starts_with(".trash-") {
+                        left.push(entry.path());
+                    }
+                }
+            }
+            assert!(
+                left.is_empty(),
+                "trash outlived a reclaim in which no destroy failed: {left:?}"
+            );
         }
 
         pub fn destroyed(&self) -> Vec<PathBuf> {
@@ -198,7 +232,12 @@ pub(super) mod fake {
                 began.send(()).unwrap();
                 wait.recv().unwrap();
             }
+            if self.kill.lock().unwrap().as_deref() == Some(entry) {
+                panic!("killed while destroying {}", entry.display());
+            }
             let result = if self.refuse.lock().unwrap().iter().any(|p| p == entry) {
+                self.failures
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Err(std::io::Error::from_raw_os_error(libc::EBUSY))
             } else {
                 std::fs::remove_dir_all(entry).map(|()| Destroyed::Files)

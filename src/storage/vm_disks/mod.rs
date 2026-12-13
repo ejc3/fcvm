@@ -375,6 +375,10 @@ mod tests {
             census.contains("if not name.startswith(\".\"))"),
             "renders_teardown_check.py no longer skips the store's dot entries"
         );
+        assert!(
+            census.contains("if bucket.startswith(\".\"):"),
+            "renders_teardown_check.py lists the store's `.pool` as a bucket"
+        );
         let weekly = std::fs::read_to_string(root.join(".github/workflows/weekly.yml")).unwrap();
         assert!(
             weekly.contains(&format!("/mnt/fcvm-btrfs/vm-disks/*/{}*", trash::PREFIX)),
