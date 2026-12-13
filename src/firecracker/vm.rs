@@ -454,7 +454,9 @@ impl FirecrackerLogFollower {
             Ok(_) => {
                 if before == 0 {
                     messages.push(format!(
-                        "Firecracker's log passed the {} KiB fcvm keeps of it in the VM's runtime                          directory, so its oldest lines are dropped from here on                          (FCVM_FIRECRACKER_LOG_LEVEL=Debug keeps the whole log on the store)",
+                        "Firecracker's log passed the {} KiB fcvm keeps of it in the VM's runtime \
+                         directory, so its oldest lines are dropped from here on \
+                         (FCVM_FIRECRACKER_LOG_LEVEL=Debug keeps the whole log on the store)",
                         cap.cap >> 10
                     ));
                 }
@@ -464,7 +466,8 @@ impl FirecrackerLogFollower {
                 }
             }
             Err(error) => messages.push(format!(
-                "cannot drop the oldest part of Firecracker's log ({error}), so it is no longer                  held to {} KiB",
+                "cannot drop the oldest part of Firecracker's log ({error}), so it is no longer \
+                 held to {} KiB",
                 cap.cap >> 10
             )),
         }
@@ -503,7 +506,8 @@ impl FirecrackerLogFollower {
                 );
             }
         }
-        self.hold_to_cap(&mut messages);
+        // Read first, then drop: a line Firecracker wrote since the last poll is read before the
+        // drop can reach it, so an error logged in a burst longer than the cap is still repeated.
         if let (false, Some(file)) = (self.failed, self.file.as_mut()) {
             let mut lines = Vec::new();
             let read = if last {
@@ -514,6 +518,7 @@ impl FirecrackerLogFollower {
             self.failed = read.is_err();
             messages.extend(read_messages(lines, read));
         }
+        self.hold_to_cap(&mut messages);
         if let Some(cap) = self.cap.as_ref().filter(|cap| last && cap.dropped > 0) {
             messages.push(format!(
                 "dropped the oldest {} bytes of Firecracker's log to hold it to {} KiB",

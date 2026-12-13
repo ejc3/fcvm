@@ -11066,13 +11066,27 @@ mod tests {
                     if line.starts_with("//") || code[..at].ends_with("fn ") {
                         continue;
                     }
-                    let args = &code[at + callee.len()..];
-                    let named = args
-                        .split([',', ')'])
-                        .nth(argument)
-                        .unwrap_or_default()
-                        .trim()
-                        .to_string();
+                    // Split the call's arguments at top-level commas, so an argument that is
+                    // itself a call (`&vm_state.vm_runtime_dir()`) keeps its parentheses.
+                    let mut depth = 0usize;
+                    let mut parts = vec![String::new()];
+                    for ch in code[at + callee.len()..].chars() {
+                        match ch {
+                            '(' | '[' | '{' => depth += 1,
+                            ')' | ']' | '}' if depth == 0 => break,
+                            ')' | ']' | '}' => depth -= 1,
+                            ',' if depth == 0 => {
+                                parts.push(String::new());
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        parts.last_mut().expect("one part at least").push(ch);
+                    }
+                    let named = parts
+                        .get(argument)
+                        .map(|part| part.trim().to_string())
+                        .unwrap_or_default();
                     calls.push(format!("{name}: {callee}{named}"));
                     assert!(
                         allowed.contains(&named.as_str()),
