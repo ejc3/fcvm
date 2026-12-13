@@ -41,8 +41,15 @@
 //!   memory file is marked in use and before the snapshot load, and the restore goes on at
 //!   once. Its pages arrive while Firecracker loads and the guest runs.
 //! - **Only what is not cached.** Each 128 KiB request is skipped when its pages are already
-//!   in the page cache (`warmup::Probe`), so a file that is already cached costs one pass of
-//!   residency checks and no read.
+//!   in the page cache, so a file that is already cached costs one pass of residency checks
+//!   and no read. The checks are `mincore` on a mapping of the file, one call per 64 MiB
+//!   ([`CachedPages`]), when the process owns the file, may write it or is root
+//!   (`storage::inherit::may_ask_residency`), which a restore of a snapshot fcvm wrote is.
+//!   Otherwise `mincore` reports every page resident, and each request is asked of
+//!   `warmup::Probe`, which reads it into a buffer with `RWF_NOWAIT`. Every potato wake
+//!   restores a generation no restore has read, so it runs the pass: with the probe the pass
+//!   over a cached 256 MiB file read all 256 MiB and took 36 ms at the median, with
+//!   `mincore` it reads nothing and takes 7 to 8 ms (#2546).
 //! - **Paced, and only into free memory.** At most 8 MiB of requests are outstanding
 //!   (`warmup::IN_FLIGHT_BYTES`, the pacing the memory server's warm-up measured), so a page
 //!   the guest faults meanwhile does not queue behind the whole file. A memory file larger
@@ -63,8 +70,10 @@ use std::time::Instant;
 
 use tracing::{debug, info, warn};
 
+use crate::storage::inherit::{may_ask_residency, mincore, RESIDENCY_WINDOW};
 use crate::uffd::warmup::{
-    request_read, unpaced_budget, Pacer, Probe, Request, IN_FLIGHT_BYTES, REQUEST_BYTES,
+    host_page_size, mapped_resident, request_read, unpaced_budget, Pacer, Probe, Request,
+    IN_FLIGHT_BYTES, REQUEST_BYTES,
 };
 
 /// What one pass over a memory file did.
@@ -109,6 +118,63 @@ pub(crate) fn pass(
         }
     }
     out
+}
+
+/// Which pages of a memory file the page cache holds, from `mincore` on a mapping of the
+/// file, asked one [`RESIDENCY_WINDOW`] at a time. Reads no byte of the file.
+struct CachedPages {
+    map: memmap2::Mmap,
+    page: u64,
+    window: Option<u64>,
+    vec: Vec<u8>,
+}
+
+impl CachedPages {
+    /// `None` when `mincore` does not answer for this process: for a file it neither owns
+    /// nor may write, the kernel reports every page resident (`may_ask_residency`). Also
+    /// `None` when the file cannot be mapped.
+    fn new(memory: &Path, file: &File) -> Option<Self> {
+        if !may_ask_residency(memory) {
+            return None;
+        }
+        // SAFETY: the mapping is only passed to mincore, which never reads the pages, so a
+        // file another process truncates cannot fault through it.
+        let map = unsafe { memmap2::Mmap::map(file) }.ok()?;
+        Some(Self {
+            map,
+            page: host_page_size(),
+            window: None,
+            vec: Vec::new(),
+        })
+    }
+
+    /// Whether every page of `request` is cached, as of the `mincore` call over the window
+    /// that holds it. `None` when that call failed or the request leaves its window.
+    fn resident(&mut self, request: Request) -> Option<bool> {
+        let start = request.offset - request.offset % RESIDENCY_WINDOW;
+        if request.offset + request.len > start + RESIDENCY_WINDOW {
+            return None;
+        }
+        if self.window != Some(start) {
+            self.window = None;
+            let len = (self.map.len() as u64)
+                .saturating_sub(start)
+                .min(RESIDENCY_WINDOW);
+            self.vec.clear();
+            self.vec.resize(len.div_ceil(self.page) as usize, 0);
+            mincore(&self.map, start, &mut self.vec).ok()?;
+            self.window = Some(start);
+        }
+        let first = ((request.offset - start) / self.page) as usize;
+        let last = (request.offset + request.len - start).div_ceil(self.page) as usize;
+        Some(self.vec.get(first..last)?.iter().all(|byte| byte & 1 == 1))
+    }
+
+    /// Whether every page of `request` is cached now: one `mincore` over the request alone,
+    /// for the pacer, which asks again about a request it issued until it is read.
+    fn resident_now(&self, request: Request) -> bool {
+        mapped_resident(&self.map, request)
+    }
 }
 
 /// The lock file that names one generation of the memory file `meta` describes.
@@ -212,13 +278,23 @@ fn run(memory: &Path, lock_dir: &Path, stop: &AtomicBool, held: &Mutex<Option<Fi
         );
     } else {
         let file = Arc::new(file);
+        let mut cached = CachedPages::new(memory, &file);
         let mut probe = Probe::new(Arc::clone(&file));
+        let paced_pages = CachedPages::new(memory, &file);
         let mut paced = Probe::new(Arc::clone(&file));
-        let mut pacer = Pacer::new(IN_FLIGHT_BYTES, move |request| paced.resident(request));
+        let mut pacer = Pacer::new(IN_FLIGHT_BYTES, move |request| match &paced_pages {
+            Some(pages) => pages.resident_now(request),
+            None => paced.resident(request),
+        });
         let done = pass(
             meta.len(),
             stop,
-            |request| probe.resident(request),
+            |request| {
+                cached
+                    .as_mut()
+                    .and_then(|pages| pages.resident(request))
+                    .unwrap_or_else(|| probe.resident(request))
+            },
             |request| {
                 pacer.wait_for_room(request, stop);
                 request_read(&file, request)?;
@@ -414,6 +490,88 @@ mod tests {
             !open,
             "the memory file is still open after the reader was dropped"
         );
+    }
+
+    /// Bytes this process has read through read-like syscalls, its threads that have exited
+    /// included (`rchar` in `/proc/self/io`).
+    fn bytes_read() -> u64 {
+        std::fs::read_to_string("/proc/self/io")
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("rchar: "))
+            .expect("no rchar in /proc/self/io")
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    /// The read-ahead of a memory file the page cache already holds, owned by this process,
+    /// reads none of it to find that out. RED BEFORE THE FIX (#2546): the residency probe read
+    /// each 128 KiB request into a scratch buffer, so every restore of a new snapshot
+    /// generation copied the whole cached memory file (256 MiB per potato wake).
+    #[test]
+    fn a_cached_memory_file_is_not_read_to_find_it_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let memory = dir.path().join("memory.bin");
+        let len = 512 * REQUEST_BYTES as usize;
+        // Written back before the pass: a page locked for writeback answers a RWF_NOWAIT
+        // read with EAGAIN, and the probe would then read nothing on the unfixed tree.
+        let mut file = File::create(&memory).unwrap();
+        std::io::Write::write_all(&mut file, &vec![1u8; len]).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let locks = dir.path().join("locks");
+        std::fs::create_dir(&locks).unwrap();
+        let before = bytes_read();
+        let reader = start(&memory, &locks).expect("the reader thread starts");
+        let guard = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while reader.lock.lock().unwrap().is_none() {
+            assert!(std::time::Instant::now() < guard, "the pass never finished");
+            std::thread::yield_now();
+        }
+        drop(reader);
+        let read = bytes_read() - before;
+        assert!(
+            read < len as u64 / 16,
+            "the pass over a cached {len}-byte memory file read {read} bytes"
+        );
+    }
+
+    /// `mincore` tells a memory file's cached requests from those it has dropped, so a cold
+    /// file is still read ahead with the cached case asked this way.
+    #[test]
+    fn cached_pages_report_a_dropped_request_as_not_cached() {
+        use std::io::Write;
+        // In the build's target directory, on a disk: tmpfs (a /tmp of some hosts and
+        // containers) keeps its pages whatever it is advised.
+        let dir = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target")).unwrap();
+        let memory = dir.path().join("memory.bin");
+        let mut file = File::create(&memory).unwrap();
+        file.write_all(&vec![1u8; 4 * REQUEST_BYTES as usize])
+            .unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let file = File::open(&memory).unwrap();
+        let mut pages = CachedPages::new(&memory, &file).expect("this process owns the file");
+        let second = Request {
+            offset: REQUEST_BYTES,
+            len: REQUEST_BYTES,
+        };
+        assert_eq!(
+            pages.resident(second),
+            Some(true),
+            "control: written pages are cached"
+        );
+        nix::fcntl::posix_fadvise(
+            &file,
+            0,
+            0,
+            nix::fcntl::PosixFadviseAdvice::POSIX_FADV_DONTNEED,
+        )
+        .unwrap();
+        let mut fresh = CachedPages::new(&memory, &file).unwrap();
+        assert_eq!(fresh.resident(second), Some(false));
+        assert!(!fresh.resident_now(second));
     }
 
     /// A pass that is told to stop asks for nothing more.
