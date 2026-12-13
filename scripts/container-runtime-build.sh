@@ -42,14 +42,22 @@ stage=$(mktemp -d "$out/.pack.XXXXXX")
 build_secs=${FCVM_CONTAINER_RUNTIME_BUILD_SECS:-1800}
 container=fcvm-runtime-build-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
 # timeout stops the engine's client; the container can outlive it, so it is removed by name.
-trap 'rm -rf "$work" "$stage"; "${CONTAINER_ENGINE:-podman}" rm -f "$container" >/dev/null 2>&1 || true' EXIT
+# The container goes first: under set -e a failed rm (a tree the builder left owned by another
+# user) would end the trap before it.
+trap '"${CONTAINER_ENGINE:-podman}" rm -f "$container" >/dev/null 2>&1 || true; rm -rf "$work" "$stage"' EXIT
 mkdir "$work/out"
 # The host's proxy, and with it the host's CA bundle, reach the builder as they reach fcvm
 # setup's package download (src/setup/rootfs.rs, apt_transport): build-in-container.sh points
-# apt at the archive over HTTPS through the proxy when both are there.
+# apt at the archive over HTTPS through the proxy when both are there. Each variable goes by
+# name, and the engine reads its value from this script's environment (container_env in
+# src/setup/mod.rs does the same): a proxy URL can carry credentials, and an argument is
+# readable by every local user.
 engine_args=()
 for var in http_proxy HTTP_PROXY https_proxy HTTPS_PROXY no_proxy NO_PROXY; do
-    if [ -n "${!var:-}" ]; then engine_args+=(-e "$var=${!var}"); fi
+    if [ -n "${!var:-}" ]; then
+        export "${var?}"
+        engine_args+=(-e "$var")
+    fi
 done
 if [ ${#engine_args[@]} -gt 0 ]; then
     for ca in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt; do

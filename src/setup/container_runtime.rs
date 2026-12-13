@@ -324,7 +324,10 @@ mod tests {
     /// With a host proxy set, the driver hands the builder the proxy and the host's CA bundle,
     /// and the builder points apt at the archive over HTTPS through it before its first
     /// `apt-get update`, as fcvm setup's package download does: a proxy that only tunnels
-    /// refuses apt's plain-HTTP requests. The engine here records its arguments and fails.
+    /// refuses apt's plain-HTTP requests. The engine here records its arguments and its
+    /// environment and fails. The proxy reaches the engine by name only: a proxy URL can carry
+    /// credentials, and an argument is readable by every local user and printed by anything
+    /// that shows the command line.
     #[test]
     fn the_build_driver_hands_the_host_proxy_to_the_builder() {
         let dir = tempfile::tempdir().unwrap();
@@ -333,8 +336,9 @@ mod tests {
         std::fs::write(
             &engine,
             format!(
-                "#!/bin/sh\n[ \"$1\" = run ] && printf '%s\\n' \"$@\" > {}\nexit 1\n",
-                args.display()
+                "#!/bin/sh\n[ \"$1\" = run ] && printf '%s\\n' \"$@\" > {args} && \\\n\
+                 printf '%s\\n' \"$https_proxy\" > {args}.env\nexit 1\n",
+                args = args.display()
             ),
         )
         .unwrap();
@@ -347,7 +351,7 @@ mod tests {
             .env_remove("http_proxy")
             .env_remove("HTTP_PROXY")
             .env_remove("HTTPS_PROXY")
-            .env("https_proxy", "http://tunnel.example:3128")
+            .env("https_proxy", "http://agent:s3cret@tunnel.example:3128")
             .status()
             .unwrap();
         assert!(!status.success());
@@ -355,8 +359,16 @@ mod tests {
         let args: Vec<&str> = args.lines().collect();
         let passed = |flag: &str, value: &str| args.windows(2).any(|w| w == [flag, value]);
         assert!(
-            passed("-e", "https_proxy=http://tunnel.example:3128"),
-            "{args:?}"
+            !args.iter().any(|arg| arg.contains("s3cret")),
+            "the proxy's credentials are on the engine's command line"
+        );
+        assert!(passed("-e", "https_proxy"), "{args:?}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("args.env"))
+                .unwrap()
+                .trim(),
+            "http://agent:s3cret@tunnel.example:3128",
+            "the engine did not get the proxy in its environment"
         );
         let ca = [
             "/etc/ssl/certs/ca-certificates.crt",
@@ -433,7 +445,10 @@ mod tests {
         std::fs::write(
             &engine,
             format!(
-                "#!/bin/sh\necho \"$*\" >> {calls}\n[ \"$1\" = run ] && exec sleep 600\nexit 0\n",
+                "#!/bin/sh\necho \"$*\" >> {calls}\n[ \"$1\" = run ] || exit 0\n\
+                 for a; do case \"$a\" in *:/out) out=${{a%:/out}};; esac; done\n\
+                 mkdir -p \"$out/locked\" && touch \"$out/locked/f\" && chmod 555 \"$out/locked\"\n\
+                 echo \"$out\" > {calls}.out\nexec sleep 600\n",
                 calls = calls.display()
             ),
         )
@@ -445,6 +460,12 @@ mod tests {
             .arg(dir.path().join("out"))
             .env("CONTAINER_ENGINE", &engine)
             .env("FCVM_CONTAINER_RUNTIME_BUILD_SECS", "1")
+            .env_remove("http_proxy")
+            .env_remove("HTTP_PROXY")
+            .env_remove("https_proxy")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("no_proxy")
+            .env_remove("NO_PROXY")
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
@@ -473,6 +494,16 @@ mod tests {
             stderr.contains("FCVM_CONTAINER_RUNTIME_BUILD_SECS"),
             "{stderr}"
         );
+        // The engine left a directory in the build's work tree the driver cannot remove, as a
+        // builder running as another user can; the container must still be removed.
+        let out = std::fs::read_to_string(calls.with_extension("out")).unwrap();
+        let work = Path::new(out.trim()).parent().unwrap().to_path_buf();
+        let _ = std::process::Command::new("chmod")
+            .arg("-R")
+            .arg("u+w")
+            .arg(&work)
+            .status();
+        let _ = std::fs::remove_dir_all(&work);
         let calls = std::fs::read_to_string(&calls).unwrap();
         let name = calls
             .lines()

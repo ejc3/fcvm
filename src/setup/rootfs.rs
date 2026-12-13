@@ -2928,6 +2928,7 @@ async fn download_packages(plan: &Plan, image_dpkg_status: &[u8]) -> Result<Path
                 let download = super::StoreTemp::new(packages_dir)?;
                 crate::paths::ensure_dir_async(download.path()).await?;
                 let container = format!("fcvm-packages-{}", uuid::Uuid::new_v4().simple());
+                let mut command = download.command("podman")?;
                 let mut podman_args = vec![
                     "run".to_string(),
                     "--rm".to_string(),
@@ -2936,7 +2937,7 @@ async fn download_packages(plan: &Plan, image_dpkg_status: &[u8]) -> Result<Path
                     "--network=host".to_string(),
                 ];
                 for (name, value) in &transport.env {
-                    podman_args.extend(["-e".to_string(), format!("{name}={value}")]);
+                    super::container_env(&mut command, &mut podman_args, name, value);
                 }
                 for (host, guest) in &transport.mounts {
                     podman_args
@@ -2968,7 +2969,6 @@ async fn download_packages(plan: &Plan, image_dpkg_status: &[u8]) -> Result<Path
                     "  → Downloading packages for Ubuntu {codename} (attempt {attempt}/{PACKAGE_DOWNLOAD_ATTEMPTS}, limit {}s)...",
                     limit.as_secs()
                 );
-                let mut command = download.command("podman")?;
                 command.args(&podman_args);
                 // Printed, not logged: setup's log filter hides info, and a stalled download
                 // has to show where it stopped.
@@ -4039,13 +4039,14 @@ mod tests {
                 .as_deref(),
             host_ca_bundle(),
         );
+        let mut podman = std::process::Command::new("podman");
         let mut args = vec![
             "run".to_string(),
             "--rm".to_string(),
             "--network=host".to_string(),
         ];
         for (name, value) in &transport.env {
-            args.extend(["-e".to_string(), format!("{name}={value}")]);
+            crate::setup::container_env(&mut podman, &mut args, name, value);
         }
         for (host, guest) in &transport.mounts {
             args.extend(["-v".to_string(), format!("{}:{guest}:ro", host.display())]);
@@ -4065,10 +4066,7 @@ mod tests {
                 transport.prelude
             ),
         ]);
-        let out = std::process::Command::new("podman")
-            .args(&args)
-            .output()
-            .expect("running podman");
+        let out = podman.args(&args).output().expect("running podman");
         assert!(
             out.status.success(),
             "download step failed: stdout={} stderr={}",
