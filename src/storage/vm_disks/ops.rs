@@ -34,6 +34,8 @@ pub(super) trait SubvolumeOps: Send + Sync {
     fn destroy(&self, entry: &Path) -> std::io::Result<Destroyed>;
     /// Ask the btrfs cleaner to reclaim the subvolumes deleted under `path` now.
     fn wake_cleaner(&self, path: &Path);
+    /// Set byte `index` of the trash's mark file `marks` (`.pool/pending-<uid>`).
+    fn write_mark(&self, marks: &std::fs::File, index: usize) -> std::io::Result<()>;
 }
 
 /// The real operations.
@@ -123,6 +125,11 @@ impl SubvolumeOps for RealOps {
     fn wake_cleaner(&self, path: &Path) {
         crate::storage::cleaner::drop_deleted_subvolumes(path);
     }
+
+    fn write_mark(&self, marks: &std::fs::File, index: usize) -> std::io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        marks.write_all_at(&[1], index as u64)
+    }
 }
 
 #[cfg(test)]
@@ -159,6 +166,8 @@ pub(super) mod fake {
         pub fail_list: Mutex<Option<(PathBuf, usize)>>,
         /// Destroys that failed.
         pub failures: std::sync::atomic::AtomicUsize,
+        /// Every bucket mark fails while set.
+        pub fail_mark: AtomicBool,
     }
 
     impl FakeOps {
@@ -274,6 +283,13 @@ pub(super) mod fake {
 
         fn wake_cleaner(&self, _: &Path) {
             self.log.lock().unwrap().push(Event::Wake);
+        }
+
+        fn write_mark(&self, marks: &std::fs::File, index: usize) -> std::io::Result<()> {
+            if self.fail_mark.load(Ordering::SeqCst) {
+                return Err(std::io::Error::from_raw_os_error(libc::ENOSPC));
+            }
+            RealOps.write_mark(marks, index)
         }
     }
 }

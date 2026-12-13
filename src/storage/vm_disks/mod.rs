@@ -194,15 +194,20 @@ impl VmDiskStore {
     }
 
     /// Whether `name`, an entry of `vm-disks` or of one of its buckets, is the store's own
-    /// rather than a VM's disk directory. Every scanner of `vm-disks` skips what this accepts.
+    /// rather than a VM's disk directory: `.pool` and a retired directory (`.trash-*`),
+    /// exactly. Every scanner of `vm-disks` skips what this accepts; any other name, dot
+    /// names included, may be something a VM was given (a `--disk` under `vm-disks`).
     pub fn is_internal(name: &OsStr) -> bool {
-        name.as_encoded_bytes().starts_with(b".")
+        let name = name.as_encoded_bytes();
+        name == trash::POOL_DIR.as_bytes() || name.starts_with(trash::PREFIX.as_bytes())
     }
 
     /// VM `vm_id`'s disk directory in this store.
     fn disk_dir(&self, vm_id: &str) -> anyhow::Result<PathBuf> {
         anyhow::ensure!(
-            !vm_id.is_empty() && !vm_id.contains('/') && !Self::is_internal(OsStr::new(vm_id)),
+            !matches!(vm_id, "" | "." | "..")
+                && !vm_id.contains('/')
+                && !Self::is_internal(OsStr::new(vm_id)),
             "{vm_id:?} is not a VM id"
         );
         Ok(crate::paths::vm_disk_dir_under(&self.data_dir, vm_id))
@@ -275,7 +280,7 @@ mod tests {
     async fn an_id_that_is_no_vm_is_refused() {
         let root = tempfile::tempdir().unwrap();
         let (_, store) = fake(root.path());
-        for bad in ["", "..", ".pool", "a/b"] {
+        for bad in ["", ".", "..", ".pool", ".trash-x", "a/b"] {
             assert!(store.retire(bad).await.is_err(), "{bad:?}");
             assert!(store.take(bad, root.path()).await.is_err(), "{bad:?}");
         }
@@ -407,10 +412,10 @@ mod tests {
 
     #[test]
     fn the_store_names_its_own_entries_internal() {
-        for internal in [".pool", ".trash-vm-x", ".pool-1000-0123-0"] {
+        for internal in [".pool", ".trash-vm-x"] {
             assert!(VmDiskStore::is_internal(OsStr::new(internal)), "{internal}");
         }
-        for vm in [ID_A, "3c", "vm-lockpair"] {
+        for vm in [ID_A, "3c", "vm-lockpair", ".mydisks", ".poolx", ".trash"] {
             assert!(!VmDiskStore::is_internal(OsStr::new(vm)), "{vm}");
         }
         assert!(VmDiskStore::is_internal(OsStr::new(trash::PREFIX)));

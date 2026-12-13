@@ -166,7 +166,19 @@ impl<'a> Trash<'a> {
 
     /// Mark bucket `index` pending.
     pub fn mark(&self, index: usize) -> std::io::Result<()> {
-        self.pending.write_all_at(&[1], index as u64)
+        self.ops.write_mark(&self.pending, index)
+    }
+
+    /// Forget that this boot's full scan ran, so the next reclaim scans every bucket again:
+    /// what a mark that failed leaves unnamed. An unlink needs no free space.
+    fn forget_scan(&self) {
+        match std::fs::remove_file(self.scanned_path()) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                debug!(vm_disks = %self.vm_disks.display(), %error,
+                    "cannot forget the trash scan of this boot");
+            }
+            _ => {}
+        }
     }
 
     /// The buckets marked pending, or in flight in a drain that did not finish them.
@@ -494,7 +506,8 @@ pub(super) fn retire(
     }
     if let Err(error) = trash.mark(bucket) {
         debug!(vm_disks = %vm_disks.display(), %error,
-            "cannot mark the bucket's trash; the first reclaim of the next boot deletes it");
+            "cannot mark the bucket's trash; the next reclaim scans every bucket");
+        trash.forget_scan();
     }
     let drained = trash.drain(before_release);
     if drained.kept > 0 {
@@ -667,6 +680,33 @@ mod tests {
         reclaim(&ops, &vm_disks, euid(), Some("boot-c"));
         assert!(trash.scanned_in("boot-c"));
         ops.assert_one_destroy_at_a_time();
+    }
+
+    /// A retire whose mark failed leaves its entry named by no byte. The next reclaim of the
+    /// same boot scans every bucket again and deletes it.
+    ///
+    /// RED BEFORE THE FIX: the scan of the boot stood, so the entry stayed until the next boot.
+    #[test]
+    fn a_retire_whose_mark_failed_is_drained_by_the_next_reclaim() {
+        let root = tempfile::tempdir().unwrap();
+        let vm_disks = root.path().join("vm-disks");
+        let ops = FakeOps::default();
+        std::fs::create_dir_all(&vm_disks).unwrap();
+        reclaim(&ops, &vm_disks, euid(), Some("boot-a"));
+        let disk_dir = vm_disks.join("3c").join("vm-x");
+        std::fs::create_dir_all(disk_dir.join("disks")).unwrap();
+        ops.fail_mark
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        retire(&ops, &vm_disks, euid(), 0x3c, &disk_dir, &|| ()).unwrap();
+        ops.fail_mark
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let trashed = vm_disks.join("3c").join(".trash-vm-x");
+        assert!(trashed.exists(), "the retire did not reach the trash");
+        reclaim(&ops, &vm_disks, euid(), Some("boot-a"));
+        assert!(
+            !trashed.exists(),
+            "a retire whose mark failed stayed in the trash after a reclaim"
+        );
     }
 
     #[test]

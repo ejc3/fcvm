@@ -3906,14 +3906,15 @@ fn view_children(view: &Path, wanted: fn(&std::fs::FileType) -> bool) -> Result<
         .with_context(|| format!("listing {} for the clone's mount view", view.display()))?
     {
         let entry = entry.with_context(|| format!("listing {}", view.display()))?;
+        // The store's own entries (`VmDiskStore::is_internal`, exact names) are no VM's
+        // directory and never a source path, whatever their kind. Every other name, a dot
+        // name included, may be a disk a VM was given or a directory holding one.
+        if crate::storage::vm_disks::VmDiskStore::is_internal(&entry.file_name()) {
+            continue;
+        }
         let Ok(kind) = entry.file_type() else {
             continue;
         };
-        // The store's own entries are directories, no VM's directory and never a source
-        // path. A regular file is a disk a VM was given, whatever its name.
-        if kind.is_dir() && crate::storage::vm_disks::VmDiskStore::is_internal(&entry.file_name()) {
-            continue;
-        }
         if wanted(&kind) {
             children.push(entry.path());
         }
@@ -10788,20 +10789,16 @@ mod tests {
         );
     }
 
-    /// Retired disk directories (`.trash-<vm_id>`), pool entries (`.pool-*`) and the pool's
-    /// own directory (`vm-disks/.pool`) are no VM's directory and never a source path: the
-    /// mount view binds none of them, each of which would be one more mount per clone.
+    /// Retired disk directories (`.trash-<vm_id>`) and the pool's own directory
+    /// (`vm-disks/.pool`) are no VM's directory and never a source path: the mount view
+    /// binds none of them, each of which would be one more mount per clone.
     #[test]
     fn the_mount_view_keeps_no_dot_entry() {
         let root = tempfile::tempdir().unwrap();
         let view = root.path().join("vm-disks");
         let held = view.join("3c");
         let (source, clone) = (held.join("vm-source"), view.join("a0").join("vm-clone"));
-        let dotted = [
-            held.join(".trash-vm-gone"),
-            held.join(".pool-1000-0123456789abcdef-0"),
-            view.join(".pool"),
-        ];
+        let dotted = [held.join(".trash-vm-gone"), view.join(".pool")];
         for dir in [&source, &clone].into_iter().chain(&dotted) {
             std::fs::create_dir_all(dir).unwrap();
         }
@@ -10859,6 +10856,48 @@ mod tests {
                     .iter()
                     .all(|file| redirects.keep_files.contains(file)),
             "{:?}",
+            redirects.keep_files
+        );
+    }
+
+    /// A directory with a dot name that is not one of the store's own (a read-only `--disk`
+    /// at `vm-disks/.mydisks/data.raw`) is kept in the view like any other directory, and
+    /// the store's own names are skipped whatever their kind: a file named `.pool` or
+    /// `.trash-x` is not kept.
+    ///
+    /// RED BEFORE THE FIX: every dot-named directory was taken for the store's own.
+    #[test]
+    fn a_dot_named_directory_is_kept_and_the_stores_names_are_not() {
+        let root = tempfile::tempdir().unwrap();
+        let view = root.path().join("vm-disks");
+        let (source, clone) = (view.join("vm-source"), view.join("vm-clone"));
+        let mydisks = view.join(".mydisks");
+        for dir in [&source, &clone, &mydisks] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(mydisks.join("data.raw"), b"").unwrap();
+        let (pool, trashed) = (view.join(".pool"), view.join(".trash-x"));
+        for file in [&pool, &trashed] {
+            std::fs::write(file, b"").unwrap();
+        }
+        let redirects = clone_mount_redirects(
+            LoadOverrides::None,
+            &view,
+            vec![(source.clone(), clone.clone())],
+            &clone,
+            &clone,
+        )
+        .unwrap()
+        .expect("a mount view");
+        assert!(
+            redirects.keep.contains(&mydisks),
+            "the view hides {}: {:?}",
+            mydisks.display(),
+            redirects.keep
+        );
+        assert!(
+            !redirects.keep_files.contains(&pool) && !redirects.keep_files.contains(&trashed),
+            "the view keeps a file with the store's name: {:?}",
             redirects.keep_files
         );
     }
