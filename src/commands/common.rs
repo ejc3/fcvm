@@ -4745,6 +4745,21 @@ pub async fn restore_from_snapshot(
                      snapshot may drop its cached pages"
                 );
             }
+            // One restore per memory file reads it into the page cache on a thread of its own
+            // (`firecracker::file_warmup`); this restore does not wait for it. The manager holds the
+            // read, so it ends with this VMM, a kill after a rejected load included. Its lock
+            // directory is the store owner's, whoever makes it first.
+            match crate::runtime_dir::make_store_dir(
+                &crate::paths::data_dir(),
+                &crate::paths::runtime_dir(),
+                crate::runtime_dir::FILE_WARMUP_DIR,
+            ) {
+                Ok(lock_dir) => vm_manager.read_memory_ahead(memory_path, &lock_dir),
+                Err(error) => warn!(
+                    error = %format!("{error:#}"),
+                    "could not make the read-ahead lock directory; the memory file is not read ahead"
+                ),
+            }
         }
 
         let client = vm_manager.client()?;
@@ -12193,7 +12208,10 @@ mod tests {
     /// and closes the file before the cache path deletes the snapshot and cold-boots.
     /// `the_memory_mark_ends_when_the_vmm_is_killed` and its siblings in
     /// `firecracker::vm` pin the manager's side. No fake VMM can drive the restore, so the
-    /// order is pinned by its source.
+    /// order is pinned by its source. The read-ahead of the memory file
+    /// (`VmManager::read_memory_ahead`, which returns at once) starts after the mark, so a
+    /// release pass cannot drop what it reads, and before the load, so its pages arrive while
+    /// Firecracker loads; the kill ends it with the mark.
     #[test]
     fn a_file_backed_restore_marks_its_memory_file_on_the_vmm_manager() {
         let source = include_str!("common.rs");
@@ -12208,6 +12226,7 @@ mod tests {
             ".start(&firecracker_bin, None, firecracker_args.as_deref())",
             "MemoryBackend::File { memory_path, .. } = &restore_config.memory_backend",
             "vm_manager.mark_memory_in_use(memory_path)",
+            "vm_manager.read_memory_ahead(memory_path, &lock_dir)",
             ".load_snapshot(",
             "if let Err(e) = post_start {",
             "Err(kill_err) = vm_manager.kill().await",

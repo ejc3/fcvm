@@ -121,6 +121,149 @@ pub fn open_shared_lock_file(path: &std::path::Path) -> std::io::Result<std::fs:
     }
 }
 
+/// Tests run a step between the opener's open and its check of what it opened, where another
+/// process's cleanup can remove or replace the entry: the lifecycle matrix in
+/// `lock_file_for_all_users_tests` puts each of those there on purpose.
+#[cfg(test)]
+pub(crate) mod lock_open_hook {
+    use std::cell::RefCell;
+    use std::path::Path;
+    type Hook = Box<dyn FnMut(&Path)>;
+    thread_local!(static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) });
+    /// Run `step` after every open this thread's opener makes until the guard drops.
+    pub(crate) fn set(step: impl FnMut(&Path) + 'static) -> Guard {
+        HOOK.with(|h| *h.borrow_mut() = Some(Box::new(step)));
+        Guard
+    }
+    pub(crate) struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            HOOK.with(|h| *h.borrow_mut() = None);
+        }
+    }
+    pub(super) fn run(path: &Path) {
+        let hook = HOOK.with(|h| h.borrow_mut().take());
+        if let Some(mut hook) = hook {
+            hook(path);
+            HOOK.with(|h| {
+                let mut h = h.borrow_mut();
+                if h.is_none() {
+                    *h = Some(hook);
+                }
+            });
+        }
+    }
+}
+
+/// What the opener found behind its descriptor.
+enum OpenedLock {
+    /// The entry the path names now.
+    Current,
+    /// Removed or replaced after the open, by another process's cleanup of the lock: open
+    /// the path again.
+    Gone,
+}
+
+/// The opened entry must be a regular file with no other link (a hard link would let the
+/// fchmod reach another name's file). One with no links left, or no longer the entry at
+/// the path, was removed or replaced under the open, which is the ordinary end of a state
+/// lock (`delete_state` unlinks it), not an attack.
+fn check_opened_lock_file(
+    file: &std::fs::File,
+    path: &std::path::Path,
+) -> std::io::Result<OpenedLock> {
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() || meta.nlink() > 1 {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "{} is not a lock file: not a regular file with at most one link",
+                path.display()
+            ),
+        ));
+    }
+    if meta.nlink() == 0 {
+        return Ok(OpenedLock::Gone);
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(now) if now.dev() == meta.dev() && now.ino() == meta.ino() => Ok(OpenedLock::Current),
+        Ok(_) => Ok(OpenedLock::Gone),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(OpenedLock::Gone),
+        Err(error) => Err(error),
+    }
+}
+
+/// Opens of a lock that may each find it removed or replaced by another process's cleanup
+/// before the opener gives up.
+const LOCK_OPEN_ATTEMPTS: usize = 64;
+
+/// Open or create a lock file that root and the store's owner both open, whichever of them
+/// creates it: mode 0666 set by fchmod after the open, so the umask does not decide it (only
+/// the file's creator, or root, can change it; for anyone else the fchmod fails and changes
+/// nothing).
+///
+/// The directory can be the store owner's, and root opens these locks too, so the last
+/// component is never followed: an existing entry is opened without O_CREAT, with
+/// O_NOFOLLOW (a symlink is refused) and O_NONBLOCK (a FIFO does not block the open), and
+/// is refused unless it is a regular file with at most one link, before the fchmod; a
+/// missing one is created with O_EXCL. Without that, an owner who planted a symlink at a
+/// lock's name had root's fchmod make the link's target 0666. An entry removed or replaced
+/// between the open and that check (a state delete unlinks its lock) is opened again.
+///
+/// An existing lock is opened without O_CREAT for the reason `open_shared_lock_file` gives:
+/// an O_CREAT open takes the directory's inode lock for writing even when the file exists,
+/// so every start opening one lock that way took turns on its directory. Never truncated: a
+/// lock file holds nothing, and an O_TRUNC open takes the inode lock for writing and changes
+/// the file. Every start and stop of a VM opened the host-wide lock of an earlier layout
+/// that way, and at the teardown of 1000 clones that queued 1,075 waiters for 6 s each.
+pub fn open_lock_file_for_all_users(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::io::AsRawFd;
+    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    for _ in 0..LOCK_OPEN_ATTEMPTS {
+        let file = match std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(flags)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o666)
+                    .custom_flags(flags)
+                    .open(path)
+                {
+                    Ok(file) => file,
+                    // Made by another process between the two opens: open what it made.
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        #[cfg(test)]
+        lock_open_hook::run(path);
+        match check_opened_lock_file(&file, path)? {
+            OpenedLock::Gone => continue,
+            OpenedLock::Current => {
+                // Back to blocking I/O: O_NONBLOCK was only for the open.
+                unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, 0) };
+                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o666));
+                return Ok(file);
+            }
+        }
+    }
+    Err(Error::other(format!(
+        "{} was removed or replaced under each of {LOCK_OPEN_ATTEMPTS} opens",
+        path.display()
+    )))
+}
+
 /// The host clock as time since the Unix epoch.
 pub fn host_clock_now() -> Duration {
     std::time::SystemTime::now()
@@ -1537,6 +1680,160 @@ impl TerminalInterrupt {
             "{what} ended with {status}, not the SIGTERM sent to it: a terminal's Ctrl+C \
              reached it (its process group {child_group}, the spawner's {group})"
         );
+    }
+}
+
+#[cfg(test)]
+mod lock_file_for_all_users_tests {
+    use super::{lock_open_hook, open_lock_file_for_all_users};
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Every caller of the opener through a lock's whole life: made when missing, opened by
+    /// many at once, removed and replaced by another process's cleanup between the opener's
+    /// open and its check, and made again after a removal while an earlier holder keeps its
+    /// descriptor. Each call must succeed and hold the lock the path names now.
+    /// RED BEFORE THE FIX (CI on #2532 at e815687ad, `state::manager::tests::
+    /// of_many_claims_released_together_exactly_one_wins` on Host-x64 and both root lanes):
+    /// a lock a state delete unlinked after the open had no links left and was refused as
+    /// "not a lock file", where the opener has to open the path again.
+    #[test]
+    fn every_caller_survives_a_locks_whole_lifecycle() {
+        use std::os::unix::fs::MetadataExt;
+        use std::path::{Path, PathBuf};
+        type Open = fn(&Path) -> anyhow::Result<Option<(std::fs::File, u64)>>;
+        fn opener(path: &Path) -> anyhow::Result<Option<(std::fs::File, u64)>> {
+            let file = open_lock_file_for_all_users(path)?;
+            let ino = file.metadata()?.ino();
+            Ok(Some((file, ino)))
+        }
+        fn state_lock(path: &Path) -> anyhow::Result<Option<(std::fs::File, u64)>> {
+            let guard =
+                crate::state::manager::lock_state_file(path, nix::fcntl::FlockArg::LockExclusive)?;
+            let ino = guard.metadata()?.ino();
+            let file = guard.unlock().map_err(|(_, e)| e)?;
+            Ok(Some((file, ino)))
+        }
+        // The read-ahead names its lock after the memory file; the test's memory file sits
+        // beside the lock directory, so the lock path is the caller's own.
+        fn read_ahead_claim(path: &Path) -> anyhow::Result<Option<(std::fs::File, u64)>> {
+            let (dir, meta) = read_ahead_target(path);
+            Ok(
+                crate::firecracker::file_warmup::claim(&dir, &meta)?.map(|f| {
+                    let ino = f.metadata().unwrap().ino();
+                    (f, ino)
+                }),
+            )
+        }
+        fn read_ahead_target(path: &Path) -> (PathBuf, std::fs::Metadata) {
+            let dir = path.parent().unwrap().to_path_buf();
+            (
+                dir.clone(),
+                std::fs::metadata(dir.join("../memory.bin")).unwrap(),
+            )
+        }
+        let callers: [(&str, Open); 3] = [
+            ("opener", opener),
+            ("state lock", state_lock),
+            ("read-ahead claim", read_ahead_claim),
+        ];
+        for (name, open) in callers {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join("memory.bin"), b"m").unwrap();
+            let dir = root.path().join("locks");
+            std::fs::create_dir(&dir).unwrap();
+            let path = if name == "read-ahead claim" {
+                let (d, meta) = read_ahead_target(&dir.join("x"));
+                crate::firecracker::file_warmup::lock_path(&d, &meta)
+            } else {
+                dir.join("a.lock")
+            };
+            let current = |held: u64, case: &str| {
+                let now = std::fs::metadata(&path).unwrap();
+                assert!(
+                    now.is_file() && now.nlink() == 1,
+                    "{name}, {case}: the path is not one lock file"
+                );
+                assert_eq!(
+                    now.ino(),
+                    held,
+                    "{name}, {case}: the lock held is not the one the path names"
+                );
+            };
+            // made when missing
+            let (_, ino) = open(&path).unwrap().expect("nobody else holds it");
+            current(ino, "create");
+            // opened by many at once
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    let (b, p) = (barrier.clone(), path.clone());
+                    std::thread::spawn(move || {
+                        b.wait();
+                        open(&p).map(|_| ()).map_err(|e| e.to_string())
+                    })
+                })
+                .collect();
+            for t in threads {
+                t.join()
+                    .unwrap()
+                    .unwrap_or_else(|e| panic!("{name}, concurrent open: {e}"));
+            }
+            // removed, then replaced, between the opener's open and its check
+            for case in ["delete while open", "replace while open"] {
+                let mut once = true;
+                let spare = dir.join("spare");
+                let _hook = lock_open_hook::set(move |p: &Path| {
+                    if std::mem::take(&mut once) {
+                        if case == "delete while open" {
+                            std::fs::remove_file(p).unwrap();
+                        } else {
+                            std::fs::write(&spare, b"").unwrap();
+                            std::fs::rename(&spare, p).unwrap();
+                        }
+                    }
+                });
+                let (_, ino) = open(&path)
+                    .unwrap_or_else(|e| panic!("{name}, {case}: {e:#}"))
+                    .expect("nobody else holds it");
+                current(ino, case);
+            }
+            // made again after a removal while an earlier holder keeps its descriptor
+            let (held, old) = open(&path).unwrap().expect("nobody else holds it");
+            std::fs::remove_file(&path).unwrap();
+            let (_, ino) = open(&path)
+                .unwrap()
+                .expect("the old lock is not the path's");
+            assert_ne!(ino, old, "{name}, re-create: opened the removed lock");
+            current(ino, "re-create");
+            drop(held);
+        }
+    }
+
+    /// A symlink planted at a lock's name is refused, and its target keeps its mode.
+    /// RED BEFORE THE FIX (CodeRabbit on #2532, src/uffd/file_warmup.rs:132): the open
+    /// followed the link and the fchmod made the target 0666.
+    #[test]
+    fn a_symlink_at_a_locks_name_is_refused_and_its_target_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("secret");
+        std::fs::write(&target, b"x").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let lock = dir.path().join("a.lock");
+        std::os::unix::fs::symlink(&target, &lock).unwrap();
+        assert!(open_lock_file_for_all_users(&lock).is_err());
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "the link's target is now {mode:o}");
+    }
+
+    /// A missing lock is created 0666, and an existing one is opened as it is.
+    #[test]
+    fn a_lock_is_made_once_and_opened_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("a.lock");
+        drop(open_lock_file_for_all_users(&lock).unwrap());
+        let mode = std::fs::metadata(&lock).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o666);
+        drop(open_lock_file_for_all_users(&lock).unwrap());
     }
 }
 
