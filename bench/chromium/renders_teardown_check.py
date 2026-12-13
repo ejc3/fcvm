@@ -77,11 +77,11 @@ HEX32 = re.compile(r"[0-9a-f]{32}")
 
 def store_internal(name):
     """Whether `name` is one of the names the store keeps for itself
-    (`VmDiskStore::is_internal`), exactly: `.pool`, a retired disk directory (`.trash-vm-` and
-    32 lowercase hex digits) or a staging name of `.pool` (`.trash-pool-` and 32 of them). Any
-    other name, dot names and other `.trash-` names included, may be a VM's or something a VM
-    was given."""
-    if name == ".pool":
+    (`VmDiskStore::is_internal`): `.pool`, a retired disk directory (`.trash-vm-` and 32
+    lowercase hex digits), a staging name of `.pool` (`.trash-pool-` and 32 of them), or a
+    disk directory a pool made ahead of time (`.pool-*`). Any other name, dot names and other
+    `.trash-` names included, may be a VM's or something a VM was given."""
+    if name == ".pool" or name.startswith(".pool-"):
         return True
     return any(name.startswith(prefix) and HEX32.fullmatch(name[len(prefix):])
                for prefix in (".trash-vm-", ".trash-pool-"))

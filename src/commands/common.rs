@@ -10790,9 +10790,9 @@ mod tests {
         );
     }
 
-    /// Retired disk directories (`.trash-<vm_id>`) and the pool's own directory
-    /// (`vm-disks/.pool`) are no VM's directory and never a source path: the mount view
-    /// binds none of them, each of which would be one more mount per clone.
+    /// Retired disk directories (`.trash-<vm_id>`), pool entries (`.pool-*`) and the pool's
+    /// own directory (`vm-disks/.pool`) are no VM's directory and never a source path: the
+    /// mount view binds none of them, each of which would be one more mount per clone.
     #[test]
     fn the_mount_view_keeps_no_dot_entry() {
         let root = tempfile::tempdir().unwrap();
@@ -10803,6 +10803,7 @@ mod tests {
             held.join(".trash-vm-0123456789abcdef0123456789abcdef"),
             view.join(".pool"),
             view.join(".trash-pool-0123456789abcdef0123456789abcdef"),
+            held.join(".pool-1000-0123456789abcdef-0"),
         ];
         for dir in [&source, &clone].into_iter().chain(&dotted) {
             std::fs::create_dir_all(dir).unwrap();
