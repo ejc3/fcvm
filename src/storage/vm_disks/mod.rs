@@ -517,6 +517,17 @@ mod tests {
         (disk.join(pool::ROOT_NAME), src)
     }
 
+    /// A demand file for one entry per bucket of `src`, as a serve writes it, with no serve
+    /// holding it: what a start reads its share from.
+    fn demand_file(data: &Path, src: &pool::Src) {
+        let pool = trash::pool_dir(&ops::RealOps, &data.join("vm-disks")).unwrap();
+        std::fs::write(
+            pool.join(format!("want-{}-{}", euid(), hex(src))),
+            format!("{:020}\n", 1),
+        )
+        .unwrap();
+    }
+
     /// The empty disk directory a start makes before it takes its disks.
     fn empty_vm_dir(data: &Path, id: &str) -> PathBuf {
         let dir = crate::paths::vm_disk_dir_under(data, id);
@@ -612,6 +623,7 @@ mod tests {
         ops::SubvolumeOps::snapshot(ops.as_ref(), source.parent().unwrap(), &entry.join("disks"))
             .unwrap();
         std::fs::rename(entry.join("disks/disk.raw"), entry.join("disks/rootfs.raw")).unwrap();
+        demand_file(root.path(), &src);
         empty_vm_dir(root.path(), ID_A);
         empty_vm_dir(root.path(), &other);
         let takes = [ID_A.to_string(), other].map(|id| {
@@ -653,6 +665,7 @@ mod tests {
         std::fs::create_dir(&entry).unwrap();
         ops::SubvolumeOps::snapshot(ops.as_ref(), &stranger, &entry.join("disks")).unwrap();
         std::fs::rename(entry.join("disks/disk.raw"), entry.join("disks/rootfs.raw")).unwrap();
+        demand_file(root.path(), &src);
         let taken = store.take(ID_A, &source).await;
         assert!(
             !taken
