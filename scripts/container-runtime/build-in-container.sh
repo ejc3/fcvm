@@ -24,6 +24,16 @@ case "$arch" in
 esac
 
 export DEBIAN_FRONTEND=noninteractive
+# The driver mounts the host's CA bundle when the host has a proxy. Every downloader here
+# trusts it, not apt alone: behind a proxy that intercepts TLS with a CA only the host
+# trusts, the Go and Rust downloads, git and cargo fail verification against the image's
+# store. The host's bundle holds the public roots as well.
+if [ -f /run/fcvm-host-ca.crt ]; then
+    export SSL_CERT_FILE=/run/fcvm-host-ca.crt
+    export CURL_CA_BUNDLE=/run/fcvm-host-ca.crt
+    export GIT_SSL_CAINFO=/run/fcvm-host-ca.crt
+    export CARGO_HTTP_CAINFO=/run/fcvm-host-ca.crt
+fi
 # Through a host proxy apt fetches the archive over HTTPS, checked against the host's CA bundle,
 # because a proxy that only tunnels refuses apt's plain-HTTP requests; fcvm setup's package
 # download does the same (src/setup/rootfs.rs, apt_transport). Without a CA bundle apt keeps

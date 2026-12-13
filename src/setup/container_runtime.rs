@@ -390,6 +390,38 @@ mod tests {
         }
     }
 
+    /// With the host's CA bundle mounted, every downloader in the builder trusts it, not apt
+    /// alone: behind a proxy that intercepts TLS with a CA only the host trusts, the Go and
+    /// Rust downloads, git fetches and cargo would otherwise fail verification. Each variable
+    /// is set before the builder's first download.
+    #[test]
+    fn the_builder_trusts_the_mounted_host_ca_for_every_download() {
+        let builder = std::str::from_utf8(
+            INPUTS
+                .iter()
+                .find(|(n, _)| *n == "build-in-container.sh")
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        let first_download = builder.find("apt-get update").unwrap();
+        for var in [
+            "SSL_CERT_FILE",
+            "CURL_CA_BUNDLE",
+            "GIT_SSL_CAINFO",
+            "CARGO_HTTP_CAINFO",
+        ] {
+            let set = format!("export {var}=/run/fcvm-host-ca.crt");
+            let at = builder
+                .find(&set)
+                .unwrap_or_else(|| panic!("the builder never runs `{set}`"));
+            assert!(
+                at < first_download,
+                "the builder sets {var} after its first download"
+            );
+        }
+    }
+
     /// The driver stops a build that outlives its deadline and removes the build container,
     /// so a stalled fetch cannot hold setup, and the rootfs lock setup holds around it, for
     /// good. The engine here records each call; its `run` never returns.
