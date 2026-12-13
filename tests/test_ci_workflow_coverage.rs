@@ -75,8 +75,17 @@ fn daily_benchmarks_require_results_from_the_container_target_mount() {
         .expect("benchmark result upload");
     assert_eq!(
         upload["with"]["path"].as_str(),
-        Some("/tmp/fcvm-container-target/criterion/"),
+        Some("${{ steps.container_target.outputs.dir }}/criterion/"),
         "upload the target directory mounted by container-bench"
+    );
+    let locate = steps
+        .iter()
+        .find(|step| step["id"].as_str() == Some("container_target"))
+        .expect("a step that names the classified container target mount");
+    let run = locate["run"].as_str().expect("locate step runs a command");
+    assert!(
+        run.contains("/tmp/fcvm-container-target-ci-") && run.contains("scripts/ci-trust-class.sh"),
+        "the upload path must follow the Makefile's CONTAINER_TARGET_DIR: {run}"
     );
     assert_eq!(
         upload["with"]["if-no-files-found"].as_str(),
