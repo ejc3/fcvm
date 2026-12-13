@@ -103,9 +103,13 @@ fn bucket_dir(vm_disks: &Path, bucket: usize) -> PathBuf {
     vm_disks.join(format!("{bucket:02x}"))
 }
 
+/// The name prefix of every pool entry, ready (`.pool-<uid>-<src>-<slot>`) or in the
+/// making (`.pool-tmp-<uid>-<key>`).
+pub(super) const ENTRY_PREFIX: &str = ".pool-";
+
 /// The prefix of this user's ready entries of `src`.
 fn entry_prefix(uid: u32, src: &Src) -> String {
-    format!(".pool-{uid}-{}-", hex(src))
+    format!("{ENTRY_PREFIX}{uid}-{}-", hex(src))
 }
 
 /// The name of this user's entry of `src` in `slot`.

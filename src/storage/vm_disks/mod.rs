@@ -289,12 +289,15 @@ impl VmDiskStore {
     }
 
     /// Whether `name`, an entry of `vm-disks` or of one of its buckets, is the store's own
-    /// rather than a VM's disk directory: `.pool` and a retired directory (`.trash-*`),
-    /// exactly. Every scanner of `vm-disks` skips what this accepts; any other name, dot
-    /// names included, may be something a VM was given (a `--disk` under `vm-disks`).
+    /// rather than a VM's disk directory: `.pool`, a retired directory (`.trash-*`) and a
+    /// pool entry (`.pool-*`), exactly. Every scanner of `vm-disks` skips what this accepts;
+    /// any other name, dot names included, may be something a VM was given (a `--disk`
+    /// under `vm-disks`).
     pub fn is_internal(name: &OsStr) -> bool {
         let name = name.as_encoded_bytes();
-        name == trash::POOL_DIR.as_bytes() || name.starts_with(trash::PREFIX.as_bytes())
+        name == trash::POOL_DIR.as_bytes()
+            || name.starts_with(trash::PREFIX.as_bytes())
+            || name.starts_with(pool::ENTRY_PREFIX.as_bytes())
     }
 
     /// VM `vm_id`'s disk directory in this store.
@@ -870,13 +873,19 @@ mod tests {
 
     #[test]
     fn the_store_names_its_own_entries_internal() {
-        for internal in [".pool", ".trash-vm-x"] {
+        for internal in [
+            ".pool",
+            ".trash-vm-x",
+            ".pool-1000-0123-0",
+            ".pool-tmp-1000-0",
+        ] {
             assert!(VmDiskStore::is_internal(OsStr::new(internal)), "{internal}");
         }
         for vm in [ID_A, "3c", "vm-lockpair", ".mydisks", ".poolx", ".trash"] {
             assert!(!VmDiskStore::is_internal(OsStr::new(vm)), "{vm}");
         }
         assert!(VmDiskStore::is_internal(OsStr::new(trash::PREFIX)));
+        assert!(VmDiskStore::is_internal(OsStr::new(pool::ENTRY_PREFIX)));
         assert!(VmDiskStore::is_internal(OsStr::new(trash::POOL_DIR)));
     }
 

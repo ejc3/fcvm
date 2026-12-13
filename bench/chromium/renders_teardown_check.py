@@ -74,10 +74,10 @@ def files_under(root):
 
 def store_internal(name):
     """Whether `name` is the store's own (`VmDiskStore::is_internal`): its `.pool` directory
-    of locks and marks, or a retired disk directory (`.trash-<vm_id>`, which a drain deletes
-    after teardown renamed it), exactly. Any other name, dot names included, may be a VM's
-    or something a VM was given."""
-    return name == ".pool" or name.startswith(".trash-")
+    of locks and marks, a retired disk directory (`.trash-<vm_id>`, which a drain deletes
+    after teardown renamed it), or a disk directory a pool made ahead of time (`.pool-*`),
+    exactly. Any other name, dot names included, may be a VM's or something a VM was given."""
+    return name == ".pool" or name.startswith((".trash-", ".pool-"))
 
 
 def vm_dirs(root):

@@ -81,7 +81,7 @@ class BothVmDirectoriesAreCounted(unittest.TestCase):
             vm_disks = os.path.join(d, "vm-disks")
             os.makedirs(os.path.join(vm_disks, "ab"))
             before = check.vm_dirs(vm_disks)
-            for internal in (".trash-vm-0123", ".pool"):
+            for internal in (".trash-vm-0123", ".pool", ".pool-1000-0123456789abcdef-0"):
                 os.makedirs(os.path.join(vm_disks, "ab", internal))
             os.makedirs(os.path.join(vm_disks, ".pool", "cd"))
             os.makedirs(os.path.join(vm_disks, "ab", ".mydisks"))
