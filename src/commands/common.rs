@@ -3887,11 +3887,15 @@ fn view_children(view: &Path, wanted: fn(&std::fs::FileType) -> bool) -> Result<
         .with_context(|| format!("listing {} for the clone's mount view", view.display()))?
     {
         let entry = entry.with_context(|| format!("listing {}", view.display()))?;
-        // The store's own entries are no VM's directory and never a source path.
-        if crate::storage::vm_disks::VmDiskStore::is_internal(&entry.file_name()) {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        // The store's own entries are directories, no VM's directory and never a source
+        // path. A regular file is a disk a VM was given, whatever its name.
+        if kind.is_dir() && crate::storage::vm_disks::VmDiskStore::is_internal(&entry.file_name()) {
             continue;
         }
-        if entry.file_type().is_ok_and(|kind| wanted(&kind)) {
+        if wanted(&kind) {
             children.push(entry.path());
         }
     }
@@ -10750,7 +10754,7 @@ mod tests {
 
     /// A regular file directly in a bucket the mount view opens (a read-only `--disk` image
     /// a source VM was given at `<vm-disks>/<b>/data.raw`) stays reachable to the clone's
-    /// VMM: the view keeps it, as it keeps a file directly in `vm-disks`.
+    /// VMM: the view keeps it, as it keeps a file directly in `vm-disks`, whatever its name.
     #[test]
     fn a_file_in_an_opened_bucket_is_kept() {
         let root = tempfile::tempdir().unwrap();
@@ -10764,6 +10768,11 @@ mod tests {
         std::fs::write(&disk, b"").unwrap();
         let top = view.join("top.raw");
         std::fs::write(&top, b"").unwrap();
+        // The store's own entries are directories, so a file with a dot name is still a disk.
+        let dotted = [view.join(".external.raw"), held.join(".data.raw")];
+        for file in &dotted {
+            std::fs::write(file, b"").unwrap();
+        }
         let redirects = clone_mount_redirects(
             LoadOverrides::None,
             &view,
@@ -10774,7 +10783,11 @@ mod tests {
         .unwrap()
         .expect("a mount view");
         assert!(
-            redirects.keep_files.contains(&disk) && redirects.keep_files.contains(&top),
+            redirects.keep_files.contains(&disk)
+                && redirects.keep_files.contains(&top)
+                && dotted
+                    .iter()
+                    .all(|file| redirects.keep_files.contains(file)),
             "{:?}",
             redirects.keep_files
         );

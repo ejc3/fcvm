@@ -73,8 +73,12 @@ impl SubvolumeOps for RealOps {
         let mut listed = Vec::new();
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
-            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
-                continue;
+            // An entry renamed or deleted since the read is not there; any other failure
+            // leaves the listing incomplete, which is an error, not an entry less.
+            let meta = match std::fs::symlink_metadata(entry.path()) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
             };
             listed.push(Listed {
                 name: entry.file_name(),
@@ -148,6 +152,11 @@ pub(super) mod fake {
         /// An entry whose destroy panics after it began, as a drainer killed mid-delete
         /// stops: nothing after it runs, and its flock goes with it.
         pub kill: Mutex<Option<PathBuf>>,
+        /// An entry whose destroy panics after the entry is gone, as a drainer killed
+        /// between its last delete and clearing the bucket's mark stops.
+        pub kill_after: Mutex<Option<PathBuf>>,
+        /// `(dir, n)`: the listing of `dir` after `n` more listings of it fails with EIO, once.
+        pub fail_list: Mutex<Option<(PathBuf, usize)>>,
         /// Destroys that failed.
         pub failures: std::sync::atomic::AtomicUsize,
     }
@@ -219,6 +228,17 @@ pub(super) mod fake {
         }
 
         fn list(&self, dir: &Path) -> std::io::Result<Vec<Listed>> {
+            let mut fail = self.fail_list.lock().unwrap();
+            if let Some((failing, n)) = fail.as_mut() {
+                if failing == dir {
+                    if *n == 0 {
+                        *fail = None;
+                        return Err(std::io::Error::from_raw_os_error(libc::EIO));
+                    }
+                    *n -= 1;
+                }
+            }
+            drop(fail);
             RealOps.list(dir)
         }
 
@@ -246,6 +266,9 @@ pub(super) mod fake {
                 .lock()
                 .unwrap()
                 .push(Event::End(entry.to_path_buf()));
+            if self.kill_after.lock().unwrap().as_deref() == Some(entry) {
+                panic!("killed after destroying {}", entry.display());
+            }
             result
         }
 

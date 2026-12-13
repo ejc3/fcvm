@@ -22,16 +22,18 @@
 //! when the holder reads them after its release. A holder stops after [`MAX_ENTRIES`] entries
 //! and leaves the byte of every bucket it did not finish set.
 //!
-//! A mark is durable until the bucket is deleted: the holder sets the bucket's byte of
-//! `.pool/inflight-<uid>` before it clears the pending byte, and clears it only once every
-//! entry it listed there is deleted. An entry it could not delete sets the pending byte again.
-//! A drainer killed mid-delete leaves the in-flight byte, which every drain reads as a mark.
-//! Only the lock holder writes in-flight bytes.
+//! A mark is cleared only on proof that its bucket holds none of this user's trash: a listing
+//! taken after the deletes, that succeeded and shows no entry (a bucket that is not there
+//! holds none). The holder sets the bucket's byte of `.pool/inflight-<uid>` before it clears
+//! the pending byte, and clears it only on that proof, so every other outcome keeps the mark:
+//! a kill, an entry it could not delete, a listing that failed before or after the deletes,
+//! a drain stopped at [`MAX_ENTRIES`]. Every drain reads an in-flight byte as a mark. Only the
+//! lock holder writes in-flight bytes.
 //!
 //! A process killed between its rename and its mark leaves an entry no byte names. The first
-//! reclaim of a boot drains every bucket and only then records the boot id in
-//! `.pool/scanned-<uid>`, so a holder killed during that drain leaves the next reclaim to do
-//! it again.
+//! reclaim of a boot drains every bucket and records the boot id in `.pool/scanned-<uid>` only
+//! on the same proof for every bucket, so a holder killed during that drain, or a bucket it
+//! could not read, leaves the next reclaim to scan again.
 
 use super::ops::{Destroyed, SubvolumeOps};
 use std::collections::HashSet;
@@ -86,6 +88,30 @@ impl Drained {
         self.busy |= other.busy;
         self.full |= other.full;
     }
+}
+
+/// How [`Trash::delete_in`] left a bucket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Deleted {
+    /// It tried every entry it listed.
+    All,
+    /// [`MAX_ENTRIES`] stopped it.
+    Full,
+    /// The bucket could not be listed.
+    Unread,
+}
+
+/// What a listing taken after the deletes shows of a bucket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Proof {
+    /// None of this user's trash: the only outcome that clears a mark.
+    Empty,
+    /// An entry this drain could not delete.
+    Kept,
+    /// Only entries renamed in after the deletes listed the bucket.
+    New,
+    /// The listing failed.
+    Unread,
 }
 
 /// The store-wide lock and one user's marks, opened.
@@ -212,8 +238,9 @@ impl<'a> Trash<'a> {
     }
 
     /// Under the lock: for each marked bucket, set its in-flight byte, clear its pending
-    /// byte, delete its entries, mark it pending again if one could not be deleted, and clear
-    /// the in-flight byte.
+    /// byte, delete its entries, and clear the in-flight byte only when a listing taken after
+    /// the deletes shows the bucket holds none of this user's trash. A bucket whose entries
+    /// this drain could not delete or list stays marked and is not read again by this drain.
     fn drain_marked(
         &self,
         done: &mut Drained,
@@ -229,7 +256,7 @@ impl<'a> Trash<'a> {
             if marked.is_empty() {
                 return;
             }
-            for (at, &index) in marked.iter().enumerate() {
+            for &index in &marked {
                 // A mark that cannot be cleared would be read again for ever; leave the rest
                 // to the next drain.
                 if self.inflight.write_all_at(&[1], index as u64).is_err()
@@ -238,32 +265,44 @@ impl<'a> Trash<'a> {
                     done.full = true;
                     return;
                 }
-                let kept_before = done.kept;
-                let whole = self.delete_in(index, done, kept);
-                if !whole {
-                    for &left in &marked[at..] {
-                        let _ = self.mark(left);
+                // The in-flight byte goes only on proof that the bucket holds no trash.
+                match self.delete_in(index, done, kept) {
+                    Deleted::Full => return,
+                    Deleted::Unread => {
+                        kept_in.insert(index);
+                        continue;
                     }
-                } else if done.kept > kept_before {
-                    let _ = self.mark(index);
-                    kept_in.insert(index);
+                    Deleted::All => {}
                 }
-                // Pending is set again where anything is left, so the in-flight byte can go.
-                let _ = self.inflight.write_all_at(&[0], index as u64);
-                if !whole {
-                    return;
+                match self.proof(index, kept) {
+                    Proof::Empty => {
+                        let _ = self.inflight.write_all_at(&[0], index as u64);
+                    }
+                    Proof::Kept | Proof::Unread => {
+                        kept_in.insert(index);
+                    }
+                    // Renamed in while this drain held the lock: still marked, so the next
+                    // pass deletes it.
+                    Proof::New => {}
                 }
             }
         }
     }
 
-    /// Delete this user's entries in bucket `index`. False when [`MAX_ENTRIES`] stopped it.
-    fn delete_in(&self, index: usize, done: &mut Drained, kept: &mut HashSet<PathBuf>) -> bool {
+    /// Delete this user's entries in bucket `index`, but those in `kept`.
+    fn delete_in(&self, index: usize, done: &mut Drained, kept: &mut HashSet<PathBuf>) -> Deleted {
         let bucket = self.vm_disks.join(format!("{index:02x}"));
-        for entry in self.list(&bucket, kept) {
+        let Some(entries) = self.list(&bucket) else {
+            return Deleted::Unread;
+        };
+        let entries: Vec<PathBuf> = entries
+            .into_iter()
+            .filter(|entry| !kept.contains(entry))
+            .collect();
+        for entry in entries {
             if done.deleted() + done.kept >= MAX_ENTRIES {
                 done.full = true;
-                return false;
+                return Deleted::Full;
             }
             match self.ops.destroy(&entry) {
                 Ok(Destroyed::Subvolume) => done.subvolumes += 1,
@@ -276,12 +315,24 @@ impl<'a> Trash<'a> {
                 }
             }
         }
-        true
+        Deleted::All
+    }
+
+    /// What a fresh listing of bucket `index` shows of this user's trash. A bucket that is
+    /// not there holds none.
+    fn proof(&self, index: usize, kept: &HashSet<PathBuf>) -> Proof {
+        let bucket = self.vm_disks.join(format!("{index:02x}"));
+        match self.list(&bucket) {
+            None => Proof::Unread,
+            Some(entries) if entries.is_empty() => Proof::Empty,
+            Some(entries) if entries.iter().any(|entry| kept.contains(entry)) => Proof::Kept,
+            Some(_) => Proof::New,
+        }
     }
 
     /// Under the lock, every bucket, then the marked ones. Clears no mark it did not drain,
-    /// and marks the bucket it stopped in at [`MAX_ENTRIES`]. Records `boot_id` as scanned
-    /// only when it went through every bucket.
+    /// and marks every bucket it did not prove empty. Records `boot_id` as scanned only when
+    /// a listing after the deletes proved every bucket holds none of this user's trash.
     pub fn drain_every_bucket(&self, boot_id: &str) -> Drained {
         let mut done = Drained::default();
         match self.try_lock() {
@@ -293,17 +344,19 @@ impl<'a> Trash<'a> {
             Err(_) => return done,
         }
         let mut kept = HashSet::new();
+        let mut proven = true;
         for index in 0..BUCKETS {
-            let kept_before = done.kept;
-            if !self.delete_in(index, &mut done, &mut kept) {
+            let deleted = self.delete_in(index, &mut done, &mut kept);
+            let empty = deleted == Deleted::All && self.proof(index, &kept) == Proof::Empty;
+            if !empty {
                 let _ = self.mark(index);
+                proven = false;
+            }
+            if deleted == Deleted::Full {
                 break;
             }
-            if done.kept > kept_before {
-                let _ = self.mark(index);
-            }
         }
-        if !done.full {
+        if proven {
             if let Err(error) = self.record_scanned(boot_id) {
                 debug!(vm_disks = %self.vm_disks.display(), %error,
                     "cannot record the trash scan of this boot; the next reclaim scans again");
@@ -345,17 +398,24 @@ impl<'a> Trash<'a> {
         }
     }
 
-    /// This user's trash entries in `bucket`, but those in `except`.
-    fn list(&self, bucket: &Path, except: &HashSet<PathBuf>) -> Vec<PathBuf> {
-        let Ok(entries) = self.ops.list(bucket) else {
-            return Vec::new();
+    /// This user's trash entries in `bucket`; None when it cannot be read. A bucket that is
+    /// not there holds none.
+    fn list(&self, bucket: &Path) -> Option<Vec<PathBuf>> {
+        let entries = match self.ops.list(bucket) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+            Err(error) => {
+                debug!(bucket = %bucket.display(), %error, "cannot list a bucket of the trash");
+                return None;
+            }
         };
-        entries
-            .into_iter()
-            .filter(|entry| entry.is_dir && entry.uid == self.uid && is_trash_name(&entry.name))
-            .map(|entry| bucket.join(entry.name))
-            .filter(|path| !except.contains(path))
-            .collect()
+        Some(
+            entries
+                .into_iter()
+                .filter(|entry| entry.is_dir && entry.uid == self.uid && is_trash_name(&entry.name))
+                .map(|entry| bucket.join(entry.name))
+                .collect(),
+        )
     }
 }
 
@@ -628,67 +688,121 @@ mod tests {
         assert!(stuck.exists());
     }
 
-    /// A drainer killed while it deletes a bucket's entries leaves that bucket marked: the
-    /// next reclaim (after this boot's scan) deletes what it left.
-    #[test]
-    fn a_drain_killed_mid_delete_leaves_its_bucket_to_the_next_reclaim() {
+    /// Where a drain of a bucket can fail or stop.
+    #[derive(Debug, Clone, Copy)]
+    enum Fault {
+        /// The listing before the deletes fails.
+        FirstList,
+        /// The destroy of the entry fails.
+        Destroy,
+        /// The listing after the deletes, the proof, fails.
+        FinalList,
+        /// The drainer is killed while it destroys the entry.
+        KillIn,
+        /// The drainer is killed after the entry is gone, before it clears the mark.
+        KillAfter,
+    }
+
+    /// The model invariant over every place a drain can fail or stop: one drain of a bucket
+    /// holding one trash entry hits `fault`, and then a reclaim in which nothing fails leaves
+    /// no trash. With `scan` the faulted drain is a boot's first scan, otherwise a drain of
+    /// the marked buckets after this boot's scan.
+    fn no_trash_outlives_a_clean_reclaim_after(fault: Fault, scan: bool) {
         let root = tempfile::tempdir().unwrap();
         let vm_disks = root.path().join("vm-disks");
         let ops = FakeOps::default();
         std::fs::create_dir_all(&vm_disks).unwrap();
-        reclaim(&ops, &vm_disks, euid(), Some("boot-k"));
+        reclaim(&ops, &vm_disks, euid(), Some("boot-1"));
         assert!(Trash::open(&ops, &vm_disks, euid())
             .unwrap()
-            .scanned_in("boot-k"));
-        let killed = entry(&vm_disks, 0x3c, ".trash-vm-killed");
-        let after = entry(&vm_disks, 0x3c, ".trash-vm-after");
-        *ops.kill.lock().unwrap() = Some(killed.clone());
-        std::thread::scope(|scope| {
-            let drained = scope.spawn(|| {
-                let trash = Trash::open(&ops, &vm_disks, euid()).unwrap();
-                trash.mark(0x3c).unwrap();
-                trash.drain(&|| ())
-            });
-            assert!(
-                drained.join().is_err(),
-                "the failpoint did not kill the drain"
-            );
+            .scanned_in("boot-1"));
+        let stuck = entry(&vm_disks, 0x3c, ".trash-vm-x");
+        let bucket = vm_disks.join("3c");
+        match fault {
+            Fault::FirstList => *ops.fail_list.lock().unwrap() = Some((bucket, 0)),
+            Fault::FinalList => *ops.fail_list.lock().unwrap() = Some((bucket, 1)),
+            Fault::Destroy => ops.refuse.lock().unwrap().push(stuck.clone()),
+            Fault::KillIn => *ops.kill.lock().unwrap() = Some(stuck.clone()),
+            Fault::KillAfter => *ops.kill_after.lock().unwrap() = Some(stuck.clone()),
+        }
+        let boot = if scan { "boot-2" } else { "boot-1" };
+        let killed = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    if !scan {
+                        Trash::open(&ops, &vm_disks, euid())
+                            .unwrap()
+                            .mark(0x3c)
+                            .unwrap();
+                    }
+                    reclaim(&ops, &vm_disks, euid(), Some(boot));
+                })
+                .join()
+                .is_err()
         });
+        let fired = match fault {
+            Fault::FirstList | Fault::FinalList => ops.fail_list.lock().unwrap().is_none(),
+            Fault::Destroy => ops.failures.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            Fault::KillIn | Fault::KillAfter => killed,
+        };
+        assert!(fired, "{fault:?} did not happen in the drain");
+        *ops.fail_list.lock().unwrap() = None;
+        ops.refuse.lock().unwrap().clear();
         *ops.kill.lock().unwrap() = None;
+        *ops.kill_after.lock().unwrap() = None;
         let failures = ops.failures.load(std::sync::atomic::Ordering::SeqCst);
-        reclaim(&ops, &vm_disks, euid(), Some("boot-k"));
-        assert!(
-            !killed.exists() && !after.exists(),
-            "the killed drain's bucket was left"
-        );
+        reclaim(&ops, &vm_disks, euid(), Some(boot));
         ops.assert_no_trash_outlives_a_clean_reclaim(&vm_disks, failures);
     }
 
-    /// A destroy that fails leaves its bucket marked, so the next reclaim (after this boot's
-    /// scan) deletes the entry once the destroy succeeds.
+    #[test]
+    fn a_drain_whose_listing_fails_keeps_its_bucket_marked() {
+        no_trash_outlives_a_clean_reclaim_after(Fault::FirstList, false);
+    }
+
     #[test]
     fn a_destroy_that_fails_once_is_retried_by_the_next_reclaim() {
-        let root = tempfile::tempdir().unwrap();
-        let vm_disks = root.path().join("vm-disks");
-        let ops = FakeOps::default();
-        std::fs::create_dir_all(&vm_disks).unwrap();
-        reclaim(&ops, &vm_disks, euid(), Some("boot-f"));
-        assert!(Trash::open(&ops, &vm_disks, euid())
-            .unwrap()
-            .scanned_in("boot-f"));
-        let stuck = entry(&vm_disks, 0x3c, ".trash-vm-stuck");
-        ops.refuse.lock().unwrap().push(stuck.clone());
-        let trash = Trash::open(&ops, &vm_disks, euid()).unwrap();
-        trash.mark(0x3c).unwrap();
-        assert_eq!(trash.drain(&|| ()).kept, 1);
-        ops.refuse.lock().unwrap().clear();
-        let failures = ops.failures.load(std::sync::atomic::Ordering::SeqCst);
-        reclaim(&ops, &vm_disks, euid(), Some("boot-f"));
-        assert!(
-            !stuck.exists(),
-            "the entry whose destroy failed once was left"
-        );
-        ops.assert_no_trash_outlives_a_clean_reclaim(&vm_disks, failures);
+        no_trash_outlives_a_clean_reclaim_after(Fault::Destroy, false);
+    }
+
+    #[test]
+    fn a_drain_whose_proof_listing_fails_keeps_its_bucket_marked() {
+        no_trash_outlives_a_clean_reclaim_after(Fault::FinalList, false);
+    }
+
+    #[test]
+    fn a_drain_killed_mid_delete_leaves_its_bucket_to_the_next_reclaim() {
+        no_trash_outlives_a_clean_reclaim_after(Fault::KillIn, false);
+    }
+
+    #[test]
+    fn a_drain_killed_after_its_deletes_keeps_its_bucket_marked() {
+        no_trash_outlives_a_clean_reclaim_after(Fault::KillAfter, false);
+    }
+
+    #[test]
+    fn a_scan_whose_listing_fails_is_not_recorded() {
+        no_trash_outlives_a_clean_reclaim_after(Fault::FirstList, true);
+    }
+
+    #[test]
+    fn a_scan_whose_destroy_fails_leaves_its_bucket_marked() {
+        no_trash_outlives_a_clean_reclaim_after(Fault::Destroy, true);
+    }
+
+    #[test]
+    fn a_scan_whose_proof_listing_fails_is_not_recorded() {
+        no_trash_outlives_a_clean_reclaim_after(Fault::FinalList, true);
+    }
+
+    #[test]
+    fn a_scan_killed_mid_delete_is_done_again() {
+        no_trash_outlives_a_clean_reclaim_after(Fault::KillIn, true);
+    }
+
+    #[test]
+    fn a_scan_killed_after_its_deletes_is_done_again() {
+        no_trash_outlives_a_clean_reclaim_after(Fault::KillAfter, true);
     }
 
     #[test]
