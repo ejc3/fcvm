@@ -36,6 +36,17 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
+/// Every subprocess these tests start runs as a developer build unless the test sets a CI event
+/// itself: the suite also runs inside GitHub Actions, where the inherited event and ref would
+/// otherwise move the script onto a classified target directory (scripts/ci-trust-class.sh).
+fn ci_clean_command<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env_remove("GITHUB_EVENT_NAME")
+        .env_remove("GITHUB_REF");
+    command
+}
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
@@ -49,9 +60,29 @@ fn repo_root() -> PathBuf {
 /// failing every test here for a reason that has nothing to do with the code.
 /// `makefile_delegates_to_the_script` covers the wiring.
 fn run_link(dir: &Path, btrfs_root: &Path) -> (bool, String) {
-    let out = Command::new(repo_root().join("scripts/cargo-target-link.sh"))
+    let out = ci_clean_command(repo_root().join("scripts/cargo-target-link.sh"))
         .env("BTRFS_ROOT", btrfs_root)
         .env_remove("CARGO_TARGET_LINK_LOCKED")
+        .env_remove("GITHUB_EVENT_NAME")
+        .env_remove("GITHUB_REF")
+        .current_dir(dir)
+        .output()
+        .expect("run scripts/cargo-target-link.sh");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status.success(), text)
+}
+
+/// `run_link` as a CI job of the given event and ref.
+fn run_link_as(dir: &Path, btrfs_root: &Path, event: &str, git_ref: &str) -> (bool, String) {
+    let out = ci_clean_command(repo_root().join("scripts/cargo-target-link.sh"))
+        .env("BTRFS_ROOT", btrfs_root)
+        .env_remove("CARGO_TARGET_LINK_LOCKED")
+        .env("GITHUB_EVENT_NAME", event)
+        .env("GITHUB_REF", git_ref)
         .current_dir(dir)
         .output()
         .expect("run scripts/cargo-target-link.sh");
@@ -155,7 +186,7 @@ fn regular_files_with_mtime_other_than(path: &Path, unix_seconds: u64) -> Vec<Pa
 }
 
 fn run_target_pruner(btrfs_root: &Path, runner_work_root: &Path) -> (bool, String) {
-    let out = Command::new(repo_root().join("scripts/runner-disk-preflight.sh"))
+    let out = ci_clean_command(repo_root().join("scripts/runner-disk-preflight.sh"))
         .arg("--target-dirs-only")
         .env("BTRFS_ROOT", btrfs_root)
         .env("RUNNER_WORK_ROOT", runner_work_root)
@@ -243,7 +274,7 @@ fn cargo_target_link_refuses_inside_a_leased_recipe_line() {
         shell_quote(&repo_root().join("scripts/cargo-target-link.sh"))
     );
     let mut child = ChildGuard(Some(
-        Command::new(repo_root().join("scripts/cargo-target-run.sh"))
+        ci_clean_command(repo_root().join("scripts/cargo-target-run.sh"))
             .args(["-c", &line])
             .env("BTRFS_ROOT", btrfs.path())
             .env_remove("CARGO_TARGET_DIR")
@@ -348,7 +379,7 @@ fn leased_line_and_concurrent_link_take_the_locks_in_one_order() {
         wrapper = shell_quote(&repo_root().join("scripts/cargo-target-run.sh")),
     );
     let mut leased = ChildGuard(Some(
-        Command::new(repo_root().join("scripts/cargo-target-run.sh"))
+        ci_clean_command(repo_root().join("scripts/cargo-target-run.sh"))
             .args(["-c", &line])
             .env("BTRFS_ROOT", btrfs.path())
             .env_remove("CARGO_TARGET_DIR")
@@ -374,7 +405,7 @@ fn leased_line_and_concurrent_link_take_the_locks_in_one_order() {
         thread::sleep(Duration::from_millis(20));
     }
     let mut link = ChildGuard(Some(
-        Command::new(repo_root().join("scripts/cargo-target-link.sh"))
+        ci_clean_command(repo_root().join("scripts/cargo-target-link.sh"))
             .env("BTRFS_ROOT", btrfs.path())
             .env_remove("CARGO_TARGET_LINK_LOCKED")
             .env_remove("FCVM_TARGET_LEASE_HELD")
@@ -460,7 +491,7 @@ fn a_lease_marker_without_its_descriptor_takes_a_lease_of_its_own() {
          {wrapper} bash -c {probe}",
         probe = shell_quote(Path::new(probe)),
     );
-    let output = Command::new(repo_root().join("scripts/cargo-target-run.sh"))
+    let output = ci_clean_command(repo_root().join("scripts/cargo-target-run.sh"))
         .args(["-c", &line])
         .env("BTRFS_ROOT", btrfs.path())
         .env_remove("CARGO_TARGET_DIR")
@@ -601,7 +632,7 @@ fn cargo_target_link_reuses_the_lease_for_a_same_inode_path_alias() {
     );
     std::os::unix::fs::symlink(&aliased, &target).expect("link same inode through path alias");
 
-    let output = Command::new("timeout")
+    let output = ci_clean_command("timeout")
         .args(["--kill-after=1s", "5s"])
         .arg(repo_root().join("scripts/cargo-target-link.sh"))
         .env("BTRFS_ROOT", btrfs.path())
@@ -636,7 +667,7 @@ fn cargo_target_link_force_rotate_provides_a_fresh_logically_clean_target() {
     let old_payload = old_generation.join("build-output");
     std::fs::write(&old_payload, b"old bytes").expect("write old build output");
 
-    let output = Command::new(repo_root().join("scripts/cargo-target-link.sh"))
+    let output = ci_clean_command(repo_root().join("scripts/cargo-target-link.sh"))
         .arg("--rotate")
         .env("BTRFS_ROOT", btrfs.path())
         .current_dir(work.path())
@@ -666,7 +697,7 @@ fn cargo_target_link_force_rotate_provides_a_fresh_logically_clean_target() {
     std::fs::create_dir(&local_target).expect("create unrotatable local target");
     let local_payload = local_target.join("payload");
     std::fs::write(&local_payload, b"local bytes").expect("write local payload");
-    let rejected = Command::new(repo_root().join("scripts/cargo-target-link.sh"))
+    let rejected = ci_clean_command(repo_root().join("scripts/cargo-target-link.sh"))
         .arg("--rotate")
         .env("BTRFS_ROOT", &missing_btrfs)
         .current_dir(local_work.path())
@@ -712,7 +743,7 @@ fn cargo_target_link_never_publishes_a_generation_retired_before_lease() {
     let signals = tempfile::tempdir().expect("generation race signals");
     let ready = signals.path().join("ready.fifo");
     let release = signals.path().join("release.fifo");
-    assert!(Command::new("mkfifo")
+    assert!(ci_clean_command("mkfifo")
         .args([ready.as_os_str(), release.as_os_str()])
         .status()
         .expect("create generation race FIFOs")
@@ -761,7 +792,7 @@ fn cargo_target_link_never_publishes_a_generation_retired_before_lease() {
     .expect("build mktemp shim PATH");
 
     let link = ChildGuard(Some(
-        Command::new(repo_root().join("scripts/cargo-target-link.sh"))
+        ci_clean_command(repo_root().join("scripts/cargo-target-link.sh"))
             .env("BTRFS_ROOT", btrfs.path())
             .env("PATH", shim_path)
             .env("REAL_MKTEMP", real_mktemp)
@@ -925,7 +956,7 @@ fn target_pruner_separates_idle_and_concurrently_active_worktrees() {
     let ready = signals.path().join("ready");
     let release = signals.path().join("release");
     let build = ChildGuard(Some(
-        Command::new(repo_root().join("scripts/cargo-target-run.sh"))
+        ci_clean_command(repo_root().join("scripts/cargo-target-run.sh"))
             .args([
                 "/bin/bash",
                 "-c",
@@ -958,7 +989,7 @@ fn target_pruner_separates_idle_and_concurrently_active_worktrees() {
         active_target.is_dir() && idle_target.is_dir(),
         "pruner removed a leased directory inode and dangled a worktree symlink"
     );
-    let status = Command::new(repo_root().join("scripts/cargo-target-run.sh"))
+    let status = ci_clean_command(repo_root().join("scripts/cargo-target-run.sh"))
         .args(["/bin/sh", "-c", "printf rebuilt >target/after-prune"])
         .env("BTRFS_ROOT", btrfs.path())
         .env("CARGO_TARGET_DIR", "target")
@@ -1003,7 +1034,7 @@ fn target_pruner_retains_an_unrotatable_local_target() {
     std::fs::write(&payload, b"must remain").expect("write local target payload");
     age_file(&payload);
 
-    let output = Command::new(repo_root().join("scripts/prune-cargo-target.sh"))
+    let output = ci_clean_command(repo_root().join("scripts/prune-cargo-target.sh"))
         .args([
             std::ffi::OsStr::new("1 day ago"),
             std::ffi::OsStr::new("0"),
@@ -1070,7 +1101,7 @@ fn target_pruner_fails_closed_when_either_target_root_cannot_be_enumerated() {
             )
         };
 
-        let out = Command::new(repo_root().join("scripts/prune-cargo-target.sh"))
+        let out = ci_clean_command(repo_root().join("scripts/prune-cargo-target.sh"))
             .args([
                 std::ffi::OsStr::new("1 day ago"),
                 std::ffi::OsStr::new("0"),
@@ -1181,7 +1212,7 @@ fn spawn_synchronized_helper(
     });
 
     let helper = ChildGuard(Some(
-        Command::new(repo_root().join("scripts/prune-cargo-target.sh"))
+        ci_clean_command(repo_root().join("scripts/prune-cargo-target.sh"))
             .args([
                 std::ffi::OsStr::new("1 day ago"),
                 std::ffi::OsStr::new("0"),
@@ -1290,7 +1321,7 @@ fn assert_target_pruner_releases_each_completed_candidate_lease(fail_reclaim: bo
         }
     });
 
-    let mut helper_command = Command::new(repo_root().join("scripts/prune-cargo-target.sh"));
+    let mut helper_command = ci_clean_command(repo_root().join("scripts/prune-cargo-target.sh"));
     helper_command
         .args([
             std::ffi::OsStr::new("1 day ago"),
@@ -1317,7 +1348,7 @@ fn assert_target_pruner_releases_each_completed_candidate_lease(fail_reclaim: bo
         released == first || released == second,
         "helper announced an unknown candidate path: {released:?}"
     );
-    let released_probe = Command::new("flock")
+    let released_probe = ci_clean_command("flock")
         .args(["-x", "-n", "-E", "42"])
         .arg(&released)
         .arg("/bin/true")
@@ -1327,7 +1358,7 @@ fn assert_target_pruner_releases_each_completed_candidate_lease(fail_reclaim: bo
         released_probe.success(),
         "completed candidate still held its exclusive lease: {released:?} {released_probe:?}"
     );
-    let retained_probe = Command::new("flock")
+    let retained_probe = ci_clean_command("flock")
         .args(["-x", "-n", "-E", "42"])
         .arg(retained)
         .arg("/bin/true")
@@ -1419,14 +1450,14 @@ fn target_pruner_releases_the_failed_candidate_lease() {
 fn target_pruner_does_not_block_on_a_candidate_fifo() {
     let root = tempfile::tempdir().expect("target root");
     let target = root.path().join("candidate");
-    let mkfifo = Command::new("mkfifo")
+    let mkfifo = ci_clean_command("mkfifo")
         .arg(&target)
         .status()
         .expect("run mkfifo");
     assert!(mkfifo.success(), "mkfifo failed: {mkfifo:?}");
 
     let helper = repo_root().join("scripts/prune-cargo-target.sh");
-    let status = Command::new("/usr/bin/timeout")
+    let status = ci_clean_command("/usr/bin/timeout")
         .args([
             std::ffi::OsStr::new("--kill-after=1s"),
             std::ffi::OsStr::new("5s"),
@@ -1458,7 +1489,7 @@ fn target_pruner_never_follows_a_candidate_symlink() {
         .expect("create candidate symlink");
 
     let helper = repo_root().join("scripts/prune-cargo-target.sh");
-    let status = Command::new("/usr/bin/timeout")
+    let status = ci_clean_command("/usr/bin/timeout")
         .args([
             std::ffi::OsStr::new("--kill-after=1s"),
             std::ffi::OsStr::new("5s"),
@@ -1497,7 +1528,7 @@ fn target_pruner_rejects_a_symlinked_ancestor() {
     age_file(&sentinel);
     std::os::unix::fs::symlink(&real_parent, &linked_parent).expect("create ancestor symlink");
 
-    let status = Command::new(repo_root().join("scripts/prune-cargo-target.sh"))
+    let status = ci_clean_command(repo_root().join("scripts/prune-cargo-target.sh"))
         .args([
             std::ffi::OsStr::new("1 day ago"),
             std::ffi::OsStr::new("0"),
@@ -1523,7 +1554,7 @@ struct BindMountGuard(PathBuf);
 #[cfg(feature = "privileged-tests")]
 impl BindMountGuard {
     fn unmount(mut self) {
-        let status = Command::new("umount").arg(&self.0).status();
+        let status = ci_clean_command("umount").arg(&self.0).status();
         assert!(
             matches!(status, Ok(status) if status.success()),
             "failed to unmount test bind mount {:?}: {status:?}",
@@ -1537,7 +1568,7 @@ impl BindMountGuard {
 impl Drop for BindMountGuard {
     fn drop(&mut self) {
         if !self.0.as_os_str().is_empty() {
-            let _ = Command::new("umount").arg(&self.0).status();
+            let _ = ci_clean_command("umount").arg(&self.0).status();
         }
     }
 }
@@ -1557,7 +1588,7 @@ fn target_pruner_never_deletes_through_a_descendant_bind_mount() {
     let sentinel = source.path().join("must-survive");
     std::fs::write(&sentinel, b"mounted data").expect("write mounted sentinel");
     age_file(&sentinel);
-    let status = Command::new("mount")
+    let status = ci_clean_command("mount")
         .args([
             std::ffi::OsStr::new("--bind"),
             source.path().as_os_str(),
@@ -1568,7 +1599,7 @@ fn target_pruner_never_deletes_through_a_descendant_bind_mount() {
     assert!(status.success(), "bind mount failed: {status:?}");
     let mount = BindMountGuard(mountpoint);
 
-    let status = Command::new(repo_root().join("scripts/prune-cargo-target.sh"))
+    let status = ci_clean_command(repo_root().join("scripts/prune-cargo-target.sh"))
         .args([
             std::ffi::OsStr::new("1 day ago"),
             std::ffi::OsStr::new("0"),
@@ -1603,7 +1634,7 @@ fn target_pruner_rejects_an_exact_target_bind_mount() {
     std::fs::write(&sentinel, b"mounted data").expect("write mounted sentinel");
     age_file(&sentinel);
 
-    let status = Command::new("mount")
+    let status = ci_clean_command("mount")
         .args([
             std::ffi::OsStr::new("--bind"),
             source.path().as_os_str(),
@@ -1614,7 +1645,7 @@ fn target_pruner_rejects_an_exact_target_bind_mount() {
     assert!(status.success(), "bind mount failed: {status:?}");
     let mount = BindMountGuard(target);
 
-    let status = Command::new(repo_root().join("scripts/prune-cargo-target.sh"))
+    let status = ci_clean_command(repo_root().join("scripts/prune-cargo-target.sh"))
         .args([
             std::ffi::OsStr::new("1 day ago"),
             std::ffi::OsStr::new("0"),
@@ -1650,7 +1681,7 @@ fn target_pruner_rejects_a_mounted_candidate_renamed_after_discovery() {
     let sentinel = source.path().join("must-survive");
     std::fs::write(&sentinel, b"mounted data").expect("write mounted sentinel");
     age_file(&sentinel);
-    let status = Command::new("mount")
+    let status = ci_clean_command("mount")
         .args([
             std::ffi::OsStr::new("--bind"),
             source.path().as_os_str(),
@@ -1710,7 +1741,7 @@ fn target_pruner_rejects_a_host_bind_mount_added_after_discovery() {
         .recv_timeout(Duration::from_secs(5))
         .expect("helper did not reach post-enumeration synchronization");
 
-    let status = Command::new("mount")
+    let status = ci_clean_command("mount")
         .args([
             std::ffi::OsStr::new("--bind"),
             source.path().as_os_str(),
@@ -1761,7 +1792,7 @@ fn target_pruner_never_detaches_a_foreign_namespace_mount() {
         .expect("write foreign mounted sentinel");
 
     let mut holder = ChildGuard(Some(
-        Command::new("unshare")
+        ci_clean_command("unshare")
             .args([
                 std::ffi::OsStr::new("--mount"),
                 std::ffi::OsStr::new("--propagation"),
@@ -1794,7 +1825,7 @@ fn target_pruner_never_detaches_a_foreign_namespace_mount() {
         b'M'
     );
 
-    let status = Command::new(repo_root().join("scripts/prune-cargo-target.sh"))
+    let status = ci_clean_command(repo_root().join("scripts/prune-cargo-target.sh"))
         .args([
             std::ffi::OsStr::new("1 day ago"),
             std::ffi::OsStr::new("0"),
@@ -1832,7 +1863,7 @@ fn target_pruner_never_detaches_a_foreign_namespace_mount() {
 
 fn run_cargo_fixture_build(project: &Path, btrfs_root: &Path) -> std::process::Output {
     if !project.join("target").exists() {
-        let link = Command::new(repo_root().join("scripts/cargo-target-link.sh"))
+        let link = ci_clean_command(repo_root().join("scripts/cargo-target-link.sh"))
             .env("BTRFS_ROOT", btrfs_root)
             .current_dir(project)
             .output()
@@ -1844,7 +1875,7 @@ fn run_cargo_fixture_build(project: &Path, btrfs_root: &Path) -> std::process::O
             String::from_utf8_lossy(&link.stderr)
         );
     }
-    Command::new(repo_root().join("scripts/cargo-target-run.sh"))
+    ci_clean_command(repo_root().join("scripts/cargo-target-run.sh"))
         .args(["cargo", "build", "--offline", "--verbose"])
         .env("BTRFS_ROOT", btrfs_root)
         .env("CARGO_TARGET_DIR", "target")
@@ -1891,7 +1922,7 @@ fn run_direct_target_pruner(
     target_root: &Path,
     fail_after_fingerprints: bool,
 ) -> std::process::Output {
-    let mut command = Command::new(repo_root().join("scripts/prune-cargo-target.sh"));
+    let mut command = ci_clean_command(repo_root().join("scripts/prune-cargo-target.sh"));
     command.args([
         std::ffi::OsStr::new(IDLE_CUTOFF),
         std::ffi::OsStr::new("0"),
@@ -2182,7 +2213,7 @@ fn target_pruner_invalidates_cargo_before_reclaiming_hardlinked_payloads() {
         third_generation, second_generation,
         "completed reclaim did not publish a fresh Cargo namespace"
     );
-    let execution = Command::new(third_generation.join("debug/cache-fixture"))
+    let execution = ci_clean_command(third_generation.join("debug/cache-fixture"))
         .output()
         .expect("execute rebuilt Cargo fixture");
     assert!(execution.status.success());
@@ -2218,7 +2249,7 @@ fn target_pruner_blocks_a_leased_link_creator_and_skips_external_aliases() {
     age_file(&payload);
 
     let mut creator = ChildGuard(Some(
-        Command::new("flock")
+        ci_clean_command("flock")
             .args([
                 std::ffi::OsStr::new("-s"),
                 target.as_os_str(),
@@ -2370,7 +2401,7 @@ fn cargo_target_runner_and_link_repoint_share_one_target_lease() {
     std::os::unix::fs::symlink(&old_target, &target).expect("link old target generation");
 
     let mut blocker = ChildGuard(Some(
-        Command::new("flock")
+        ci_clean_command("flock")
             .args(["-x", "target", "/bin/sh", "-c", "printf L; IFS= read -r _"])
             .current_dir(work.path())
             .stdin(Stdio::piped())
@@ -2394,7 +2425,7 @@ fn cargo_target_runner_and_link_repoint_share_one_target_lease() {
     let checkout_attempt_release = signals.path().join("checkout-attempt-release.fifo");
     let target_attempt_signal = signals.path().join("target-attempt.fifo");
     let lock_signal = signals.path().join("target-lock.fifo");
-    let status = Command::new("mkfifo")
+    let status = ci_clean_command("mkfifo")
         .args([
             checkout_signal.as_os_str(),
             checkout_attempt_signal.as_os_str(),
@@ -2471,7 +2502,7 @@ fn cargo_target_runner_and_link_repoint_share_one_target_lease() {
     .expect("build shim PATH");
 
     let mut cargo = ChildGuard(Some(
-        Command::new(repo_root().join("scripts/cargo-target-run.sh"))
+        ci_clean_command(repo_root().join("scripts/cargo-target-run.sh"))
             .args(["/bin/sh", "-c", "printf C; IFS= read -r _"])
             .env("CARGO_TARGET_DIR", "target")
             .env("PATH", &shim_path)
@@ -2501,7 +2532,7 @@ fn cargo_target_runner_and_link_repoint_share_one_target_lease() {
     );
 
     let link = ChildGuard(Some(
-        Command::new(repo_root().join("scripts/cargo-target-link.sh"))
+        ci_clean_command(repo_root().join("scripts/cargo-target-link.sh"))
             .env("BTRFS_ROOT", btrfs.path())
             .env("PATH", &shim_path)
             .env("REAL_FLOCK", &real_flock)
@@ -2522,7 +2553,7 @@ fn cargo_target_runner_and_link_repoint_share_one_target_lease() {
         b'W',
         "link setup never reached the exclusive checkout-lock acquisition"
     );
-    let checkout_probe = Command::new(&real_flock)
+    let checkout_probe = ci_clean_command(&real_flock)
         .args(["-x", "-n", "-E", "42", ".", "/bin/true"])
         .current_dir(work.path())
         .status()
@@ -2602,13 +2633,14 @@ fn cargo_target_runner_and_link_repoint_share_one_target_lease() {
 
 #[test]
 fn disk_preflight_shell_scripts_parse() {
-    let status = Command::new("bash")
+    let status = ci_clean_command("bash")
         .arg("-n")
         .args([
             repo_root().join("scripts/runner-disk-preflight.sh"),
             repo_root().join("scripts/prune-cargo-target.sh"),
             repo_root().join("scripts/install-runner-disk-guard.sh"),
             repo_root().join("scripts/cargo-target-lib.sh"),
+            repo_root().join("scripts/ci-trust-class.sh"),
             repo_root().join("scripts/cargo-target-link.sh"),
             repo_root().join("scripts/cargo-target-run.sh"),
             repo_root().join("scripts/run_fuse_pipe_tests.sh"),
@@ -2700,7 +2732,7 @@ fn fuse_pipe_privileged_cargo_preserves_target_protocol_environment() {
     let mut path = shims.into_os_string();
     path.push(":");
     path.push(inherited_path);
-    let output = Command::new(repo_root().join("scripts/run_fuse_pipe_tests.sh"))
+    let output = ci_clean_command(repo_root().join("scripts/run_fuse_pipe_tests.sh"))
         // This fixture exercises the standalone script's default Git dependency mode.
         .env_remove("FUSE_BACKEND_RS_OVERRIDE")
         .env("PATH", path)
@@ -2746,7 +2778,7 @@ fn fuse_pipe_privileged_cargo_preserves_target_protocol_environment() {
 fn disk_preflight_installs_its_privileged_helper_beside_the_timer_entrypoint() {
     let destination = tempfile::tempdir().expect("installer DESTDIR");
     let root = repo_root();
-    let status = Command::new(root.join("scripts/install-runner-disk-guard.sh"))
+    let status = ci_clean_command(root.join("scripts/install-runner-disk-guard.sh"))
         .args([root.as_os_str(), destination.path().as_os_str()])
         .status()
         .expect("run disk-guard installer");
@@ -3212,7 +3244,7 @@ fn cargo_target_link_drops_a_managed_link_it_cannot_lease() {
     ));
     std::fs::create_dir_all(&generation).expect("retained generation");
     // `set_file_time` opens a FILE; a directory's mtime is pinned with touch.
-    let pinned = std::process::Command::new("touch")
+    let pinned = ci_clean_command("touch")
         .args(["-d", "@1600000000"])
         .arg(&generation)
         .status()
@@ -3291,7 +3323,7 @@ fn run_link_unprivileged(dir: &Path, btrfs_root: &Path) -> (bool, String) {
 
 /// `run_link` with extra script arguments (`--rotate`).
 fn run_link_with(dir: &Path, btrfs_root: &Path, args: &[&str]) -> (bool, String) {
-    let out = Command::new(repo_root().join("scripts/cargo-target-link.sh"))
+    let out = ci_clean_command(repo_root().join("scripts/cargo-target-link.sh"))
         .args(args)
         .env("BTRFS_ROOT", btrfs_root)
         .env_remove("CARGO_TARGET_LINK_LOCKED")
@@ -3410,7 +3442,7 @@ fn cargo_target_link_rotates_a_retired_generation_it_cannot_write() {
     let wt = managed_worktree_dir(checkout.path(), btrfs.path());
     std::fs::create_dir_all(&wt).expect("retired generation");
     // Mark it retired exactly as retire_target does.
-    let marked = Command::new("python3")
+    let marked = ci_clean_command("python3")
         .args([
             "-c",
             "import os, sys; os.setxattr(sys.argv[1], b'user.fcvm.retired', b'v1')",
@@ -3476,7 +3508,7 @@ fn cargo_target_link_waits_for_a_shared_holder_before_dropping_a_managed_link() 
     let held = unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_SH) };
     assert_eq!(held, 0, "take the shared lease");
 
-    let out = Command::new("timeout")
+    let out = ci_clean_command("timeout")
         .arg("4")
         .arg(repo_root().join("scripts/cargo-target-link.sh"))
         .env("BTRFS_ROOT", btrfs.path())
@@ -3711,7 +3743,7 @@ fn cargo_target_link_does_not_touch_a_generation_it_has_not_leased() {
     // (`touch`, not set_file_time: that helper opens for write, which a
     // directory refuses with EISDIR.)
     assert!(
-        Command::new("touch")
+        ci_clean_command("touch")
             .args(["-d", "@1600000000"])
             .arg(&wt)
             .status()
@@ -3721,7 +3753,7 @@ fn cargo_target_link_does_not_touch_a_generation_it_has_not_leased() {
     );
     let before = std::fs::metadata(&wt).expect("stat").mtime();
 
-    let out = Command::new("timeout")
+    let out = ci_clean_command("timeout")
         .arg("4")
         .arg(repo_root().join("scripts/cargo-target-link.sh"))
         .env("BTRFS_ROOT", btrfs.path())
@@ -4113,7 +4145,11 @@ fn run_link_unprivileged_with(dir: &Path, btrfs_root: &Path, args: &[&str]) -> (
     std::fs::set_permissions(tools.path(), std::fs::Permissions::from_mode(0o755)).expect("0755");
     let scripts = tools.path().join("scripts");
     std::fs::create_dir(&scripts).expect("scripts dir");
-    for name in ["cargo-target-link.sh", "cargo-target-lib.sh"] {
+    for name in [
+        "cargo-target-link.sh",
+        "cargo-target-lib.sh",
+        "ci-trust-class.sh",
+    ] {
         std::fs::copy(repo_root().join("scripts").join(name), scripts.join(name)).expect(name);
     }
     std::fs::set_permissions(
@@ -4125,14 +4161,14 @@ fn run_link_unprivileged_with(dir: &Path, btrfs_root: &Path, args: &[&str]) -> (
         if !owned.exists() {
             continue;
         }
-        let chowned = Command::new("chown")
+        let chowned = ci_clean_command("chown")
             .args(["-R", "65534:65534"])
             .arg(owned)
             .status()
             .expect("chown -R");
         assert!(chowned.success(), "hand {} to uid 65534", owned.display());
     }
-    let out = Command::new("setpriv")
+    let out = ci_clean_command("setpriv")
         .args(["--reuid=65534", "--regid=65534", "--clear-groups"])
         .arg(scripts.join("cargo-target-link.sh"))
         .args(args)
@@ -4172,7 +4208,7 @@ fn cargo_target_link_keeps_a_mounted_fallback_after_btrfs_recovery() {
     let before = std::fs::read_link(&target).expect("fallback link");
     let cache = tempfile::tempdir().expect("container cache");
     std::fs::write(cache.path().join("artifact"), b"container cache").expect("cached artifact");
-    let status = Command::new("mount")
+    let status = ci_clean_command("mount")
         .arg("--bind")
         .arg(cache.path())
         .arg(&target)
@@ -4224,7 +4260,7 @@ fn cargo_target_link_refuses_to_reclaim_a_payload_across_a_mount_boundary() {
     std::fs::write(&sentinel, b"mounted data").expect("write mounted sentinel");
     let mountpoint = payload.join("mounted-source");
     std::fs::create_dir_all(&mountpoint).expect("mountpoint inside the payload");
-    let status = Command::new("mount")
+    let status = ci_clean_command("mount")
         .args([
             std::ffi::OsStr::new("--bind"),
             source.path().as_os_str(),
@@ -4279,7 +4315,7 @@ fn cargo_target_link_refuses_to_reclaim_a_payload_owned_by_another_user() {
     std::fs::create_dir(&foreign).expect("foreign payload");
     let sentinel = foreign.join("must-survive");
     std::fs::write(&sentinel, b"another identity's build").expect("write foreign sentinel");
-    let chowned = Command::new("chown")
+    let chowned = ci_clean_command("chown")
         .args(["-R", "65534:65534"])
         .arg(&foreign)
         .status()
@@ -4354,7 +4390,7 @@ os.stat = _stat
 "#
     );
     std::fs::write(hook_dir.path().join("sitecustomize.py"), program).expect("write the hook");
-    let out = Command::new(repo_root().join("scripts/cargo-target-link.sh"))
+    let out = ci_clean_command(repo_root().join("scripts/cargo-target-link.sh"))
         .env("BTRFS_ROOT", btrfs_root)
         .env("PYTHONPATH", hook_dir.path())
         .env_remove("CARGO_TARGET_LINK_LOCKED")
@@ -4466,7 +4502,7 @@ fn cargo_target_link_refuses_a_payload_swapped_for_another_users_tree() {
         b"a tree the reclaim never checked",
     )
     .expect("write the foreign sentinel");
-    let chowned = Command::new("chown")
+    let chowned = ci_clean_command("chown")
         .args(["-R", "65534:65534"])
         .arg(&foreign)
         .status()
@@ -4551,7 +4587,7 @@ fn cargo_target_link_refuses_to_drop_a_link_it_cannot_resolve() {
     std::os::unix::fs::symlink(&generation, &target).expect("managed link");
 
     if unsafe { libc::geteuid() } == 0 {
-        let chowned = Command::new("chown")
+        let chowned = ci_clean_command("chown")
             .args(["-R", "65534:65534"])
             .arg(checkout.path())
             .arg(btrfs.path())
@@ -4600,7 +4636,7 @@ fn cargo_target_link_rotate_refuses_an_unretired_generation_it_cannot_write() {
     let artifact = worktree_dir.join("cargo-cache-entry");
     std::fs::write(&artifact, b"payload the clean claims to remove").expect("artifact");
     if unsafe { libc::geteuid() } == 0 {
-        let chowned = Command::new("chown")
+        let chowned = ci_clean_command("chown")
             .args(["-R", "65534:65534"])
             .arg(checkout.path())
             .arg(btrfs.path())
@@ -4635,7 +4671,7 @@ fn cargo_target_link_rotate_refuses_an_unretired_generation_it_cannot_write() {
 
 /// Mark a generation retired exactly as `retire_target` does.
 fn retire_generation(generation: &Path) {
-    let marked = Command::new("/usr/bin/python3")
+    let marked = ci_clean_command("/usr/bin/python3")
         .args([
             "-c",
             "import os, sys; os.setxattr(sys.argv[1], b'user.fcvm.retired', b'v1')",
@@ -4652,7 +4688,7 @@ fn retire_generation(generation: &Path) {
 
 /// Is `path`'s flock free for the given mode? `flock -n` exits 42 on contention.
 fn lease_is_available(path: &Path, mode: &str) -> bool {
-    let status = Command::new("flock")
+    let status = ci_clean_command("flock")
         .args([mode, "-n", "-E", "42"])
         .arg(path)
         .arg("/bin/true")
@@ -4670,7 +4706,7 @@ fn lease_is_available(path: &Path, mode: &str) -> bool {
 /// stdout, which also carries the rotation notice from the link script.
 fn spawn_leased_recipe_line(checkout: &Path, btrfs_root: &Path, ready: &Path) -> ChildGuard {
     ChildGuard(Some(
-        Command::new(repo_root().join("scripts/cargo-target-run.sh"))
+        ci_clean_command(repo_root().join("scripts/cargo-target-run.sh"))
             .args(["-c", "printf R >\"$READY\"; IFS= read -r _"])
             .env("BTRFS_ROOT", btrfs_root)
             .env("CARGO_TARGET_DIR", "target")
@@ -5040,7 +5076,7 @@ fn hand_tree_to_make_child(root: &Path) {
 }
 
 fn scratch_make(fcvm_dir: &Path, btrfs_root: &Path, args: &[&str]) -> Command {
-    let mut command = Command::new("make");
+    let mut command = ci_clean_command("make");
     command
         .arg("-C")
         .arg(fcvm_dir)
@@ -5062,7 +5098,10 @@ fn write_script(path: &Path, body: &str) {
 }
 
 fn open_fifo(path: &Path) -> std::fs::File {
-    let status = Command::new("mkfifo").arg(path).status().expect("mkfifo");
+    let status = ci_clean_command("mkfifo")
+        .arg(path)
+        .status()
+        .expect("mkfifo");
     assert!(status.success(), "mkfifo {path:?} failed: {status:?}");
     // Read+write so neither end blocks on open and a write outlives its reader.
     OpenOptions::new()
@@ -5157,7 +5196,7 @@ raise SystemExit(child.wait())
     let log_path = scratch.path().join("container.log");
     let log = std::fs::File::create(&log_path).unwrap();
     let mut container = ChildGuard(Some(
-        Command::new("/bin/bash")
+        ci_clean_command("/bin/bash")
             .args(["-c", command])
             .current_dir(&checkout)
             .env("PATH", &path)
@@ -5186,7 +5225,7 @@ raise SystemExit(child.wait())
     );
     let host_leased = !lease_is_available(&generation, "-x");
     let cache_leased = !lease_is_available(&cache, "-x");
-    let republish = Command::new("timeout")
+    let republish = ci_clean_command("timeout")
         .arg("2")
         .arg(repo_root().join("scripts/cargo-target-link.sh"))
         .env("BTRFS_ROOT", &btrfs)
@@ -5246,7 +5285,7 @@ raise SystemExit(child.wait())
 #[test]
 fn make_build_holds_one_generation_lease_across_the_whole_recipe() {
     assert!(
-        Command::new("make").arg("--version").output().is_ok(),
+        ci_clean_command("make").arg("--version").output().is_ok(),
         "BLOCKED: `make` is not runnable, so this test cannot evaluate the recipe it guards"
     );
     let scratch = tempfile::tempdir().expect("scratch tempdir");
@@ -5264,6 +5303,7 @@ fn make_build_holds_one_generation_lease_across_the_whole_recipe() {
         "cargo-target-link.sh",
         "cargo-target-run.sh",
         "cargo-target-lib.sh",
+        "ci-trust-class.sh",
     ] {
         let destination = fcvm_dir.join("scripts").join(name);
         std::fs::copy(repo_root().join("scripts").join(name), &destination).expect(name);
@@ -5357,7 +5397,7 @@ fn make_build_holds_one_generation_lease_across_the_whole_recipe() {
         log()
     );
     let mut waiter = ChildGuard(Some(
-        Command::new("/bin/bash")
+        ci_clean_command("/bin/bash")
             .args([
                 "-c",
                 "exec {fd}<\"$1\"; printf W; flock -x \"$fd\"; : >\"$2\"",
@@ -5423,7 +5463,7 @@ fn make_build_holds_one_generation_lease_across_the_whole_recipe() {
 #[test]
 fn scratch_checkouts_still_run_the_targets_that_stage_no_scripts() {
     assert!(
-        Command::new("make").arg("--version").output().is_ok(),
+        ci_clean_command("make").arg("--version").output().is_ok(),
         "BLOCKED: `make` is not runnable, so this test cannot evaluate the recipes it guards"
     );
     let scratch = tempfile::tempdir().expect("scratch tempdir");
@@ -5501,4 +5541,204 @@ fn cargo_layout_agrees_with_cargo_on_this_builds_profile_directory() {
         exe.display(),
         fcvm.display()
     );
+}
+
+/// A runner's checkout is the same for every job, so a pull_request job and a
+/// push-to-main job on one runner used to link one directory, and the main job
+/// built on what the PR's code had written (#2223). The class is part of the
+/// path: the same checkout resolves to different directories per class, each
+/// class keeps its own (warm) directory, and a directory is never handed to the
+/// other class.
+#[test]
+fn a_pull_request_job_and_a_main_job_never_share_a_target_directory() {
+    let work = tempfile::tempdir().expect("tempdir");
+    let btrfs = tempfile::tempdir().expect("tempdir");
+    let resolve = |event: &str, git_ref: &str| {
+        let (ok, out) = run_link_as(work.path(), btrfs.path(), event, git_ref);
+        assert!(ok, "{event} {git_ref}: cargo-target-link.sh failed:\n{out}");
+        assert_target_usable(work.path(), event);
+        std::fs::canonicalize(work.path().join("target")).expect("target resolves")
+    };
+
+    let pr = resolve("pull_request", "refs/pull/7/merge");
+    std::fs::write(pr.join("planted-by-the-pr"), b"x").unwrap();
+    let main = resolve("push", "refs/heads/main");
+    assert_ne!(
+        pr, main,
+        "a main job was handed the directory a PR job built in"
+    );
+    assert!(
+        !main.join("planted-by-the-pr").exists(),
+        "a main job sees what a PR job wrote"
+    );
+    std::fs::write(main.join("written-by-main"), b"x").unwrap();
+
+    // Each class keeps its own directory: a second PR job (any PR) is warm.
+    let pr_again = resolve("pull_request", "refs/pull/8/merge");
+    assert_eq!(pr, pr_again, "the PR class lost its warm directory");
+    assert!(pr_again.join("planted-by-the-pr").exists());
+    assert!(!pr_again.join("written-by-main").exists());
+    let main_again = resolve("push", "refs/heads/main");
+    assert_eq!(main, main_again, "the main class lost its warm directory");
+
+    // Other main-class events, and kernels.yml's push and dispatch, share main's.
+    for event in ["workflow_dispatch", "workflow_run", "schedule"] {
+        assert_eq!(main, resolve(event, "refs/heads/main"), "{event} on main");
+    }
+    // Code that main has not reviewed is the PR class, whatever the event.
+    for (event, git_ref) in [
+        ("pull_request_target", "refs/heads/main"),
+        ("workflow_dispatch", "refs/heads/some-branch"),
+        ("push", "refs/heads/some-branch"),
+        ("something_new", "refs/heads/main"),
+    ] {
+        assert_eq!(pr, resolve(event, git_ref), "{event} on {git_ref}");
+    }
+
+    // Outside CI nothing changes: the unclassed path of before.
+    let (ok, out) = run_link(work.path(), btrfs.path());
+    assert!(ok, "{out}");
+    let local = std::fs::canonicalize(work.path().join("target")).unwrap();
+    assert!(
+        local != pr && local != main,
+        "a developer build shares a CI directory"
+    );
+    assert!(
+        !local.to_string_lossy().contains("-ci-"),
+        "outside CI the directory name must be unchanged: {local:?}"
+    );
+}
+
+/// With the btrfs volume unusable the target is a payload inside the checkout,
+/// which every class shares: a payload made for one class must not be reused by
+/// the other.
+#[test]
+fn the_local_fallback_target_is_not_reused_across_trust_classes() {
+    let work = tempfile::tempdir().expect("tempdir");
+    let gone = work.path().join("no-such-btrfs");
+    let resolve = |event: &str, git_ref: &str| {
+        let (ok, out) = run_link_as(work.path(), &gone, event, git_ref);
+        assert!(ok, "{event}: cargo-target-link.sh failed:\n{out}");
+        assert_target_usable(work.path(), event);
+        std::fs::canonicalize(work.path().join("target")).expect("target resolves")
+    };
+    let pr = resolve("pull_request", "refs/pull/7/merge");
+    std::fs::write(pr.join("planted-by-the-pr"), b"x").unwrap();
+    let main = resolve("push", "refs/heads/main");
+    assert_ne!(pr, main, "a main job reused the fallback a PR job built in");
+    assert!(!main.join("planted-by-the-pr").exists());
+    assert_eq!(
+        main,
+        resolve("push", "refs/heads/main"),
+        "same class loses its payload"
+    );
+}
+
+/// A pull_request run may pull the ghcr layer cache and must not push it: a later
+/// build on main pulls those layers. The flag is decided by the same script that
+/// keys the target directory.
+#[test]
+fn a_pull_request_run_does_not_push_the_container_layer_cache() {
+    let mk = std::fs::read_to_string(repo_root().join("Makefile")).expect("read Makefile");
+    let line = mk
+        .lines()
+        .find(|l| l.starts_with("CACHE_TO_FLAG"))
+        .expect("Makefile defines CACHE_TO_FLAG");
+    assert!(
+        line.contains("$(CI_TRUST_CLASS)") && line.contains("!= pr"),
+        "CACHE_TO_FLAG must not push from the pr trust class: {line}"
+    );
+    let class = |event: &str, git_ref: &str| {
+        let out = ci_clean_command(repo_root().join("scripts/ci-trust-class.sh"))
+            .env("GITHUB_EVENT_NAME", event)
+            .env("GITHUB_REF", git_ref)
+            .output()
+            .expect("run scripts/ci-trust-class.sh");
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    assert_eq!(class("pull_request", "refs/pull/7/merge"), "pr");
+    assert_eq!(class("push", "refs/heads/main"), "main");
+}
+
+/// Evaluate the Makefile's variables (no recipe runs) as a CI job of the given event.
+fn make_variable(name: &str, event: &str, git_ref: &str, cache_dir: Option<&str>) -> String {
+    let mut command = ci_clean_command("make");
+    command
+        .args(["-pqn", "-C"])
+        .arg(repo_root())
+        .env_remove("CARGO_CACHE_DIR");
+    if !event.is_empty() {
+        command
+            .env("GITHUB_EVENT_NAME", event)
+            .env("GITHUB_REF", git_ref);
+    }
+    if let Some(dir) = cache_dir {
+        command.env("CARGO_CACHE_DIR", dir);
+    }
+    let out = command.output().expect("run make -pqn");
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let prefix = format!("{name} := ");
+    text.lines()
+        .find_map(|l| l.strip_prefix(&prefix))
+        .unwrap_or_else(|| panic!("make does not define {name}"))
+        .to_string()
+}
+
+/// The container jobs mount `$(CARGO_CACHE_DIR)/target` into the container, and the runner
+/// workspace that holds it persists across jobs. The mount is keyed by trust class like the
+/// host's target directory, with and without a cache directory.
+#[test]
+fn the_container_target_mount_is_keyed_by_trust_class() {
+    for cache in [Some("/w/cargo-cache"), None] {
+        let pr = make_variable("TARGET_MOUNT", "pull_request", "refs/pull/7/merge", cache);
+        let main = make_variable("TARGET_MOUNT", "push", "refs/heads/main", cache);
+        let dev = make_variable("TARGET_MOUNT", "", "", cache);
+        assert_ne!(
+            pr, main,
+            "cache {cache:?}: PR and main mount one container target"
+        );
+        assert!(pr.contains("-ci-pr"), "{pr}");
+        assert!(main.contains("-ci-main"), "{main}");
+        assert!(!dev.contains("-ci-"), "outside CI the mount is unchanged");
+    }
+}
+
+/// Once a class's base directory is retired, its warm cache is a generation sibling that only
+/// the checkout's single target symlink remembers. Switching to the other class and back must
+/// find it again, not leave it unreachable and start an empty one each time.
+#[test]
+fn a_class_switch_does_not_strand_the_warm_generation() {
+    let work = tempfile::tempdir().expect("tempdir");
+    let btrfs = tempfile::tempdir().expect("tempdir");
+    let link = |event: &str, git_ref: &str, rotate: bool| {
+        let mut command = ci_clean_command(repo_root().join("scripts/cargo-target-link.sh"));
+        command
+            .env("BTRFS_ROOT", btrfs.path())
+            .env_remove("CARGO_TARGET_LINK_LOCKED")
+            .env("GITHUB_EVENT_NAME", event)
+            .env("GITHUB_REF", git_ref)
+            .current_dir(work.path());
+        if rotate {
+            command.arg("--rotate");
+        }
+        let out = command.output().expect("run link");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::fs::canonicalize(work.path().join("target")).expect("target resolves")
+    };
+    link("pull_request", "refs/pull/7/merge", false);
+    let rotated = link("pull_request", "refs/pull/7/merge", true);
+    std::fs::write(rotated.join("warm-artifact"), b"x").unwrap();
+    let main = link("push", "refs/heads/main", false);
+    assert_ne!(rotated, main);
+    let back = link("pull_request", "refs/pull/8/merge", false);
+    assert_eq!(
+        rotated, back,
+        "the PR class lost its warm generation after the main class ran"
+    );
+    assert!(back.join("warm-artifact").exists());
 }

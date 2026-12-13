@@ -494,7 +494,11 @@ fn fuse_backend_dependency_resolves_without_a_sibling_checkout() {
         ),
     )
     .unwrap();
-    for name in ["cargo-target-run.sh", "cargo-target-lib.sh"] {
+    for name in [
+        "cargo-target-run.sh",
+        "cargo-target-lib.sh",
+        "ci-trust-class.sh",
+    ] {
         fs::copy(
             repo_root().join("scripts").join(name),
             checkout.join("scripts").join(name),

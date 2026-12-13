@@ -68,11 +68,14 @@ jobs:
           export FUSE_BACKEND_RS=${{ github.workspace }}/fuse-backend-rs
           export FUSER=${{ github.workspace }}/fuser
           make container-bench
+      - name: Locate the container target mount
+        id: container_target
+        run: echo "dir=/tmp/fcvm-container-target-ci-$(${{ github.workspace }}/fcvm/scripts/ci-trust-class.sh)" >> "$GITHUB_OUTPUT"
       - name: Upload results
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: benchmark-results-${{ github.run_id }}
-          path: /tmp/fcvm-container-target/criterion/
+          path: ${{ steps.container_target.outputs.dir }}/criterion/
           if-no-files-found: error
 
   # Seeded lifecycle chaos fuzz (tests/test_fuzz_chaos.rs): 20 seeds x 25 ops

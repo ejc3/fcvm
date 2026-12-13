@@ -268,17 +268,24 @@ CRITERION_HOME ?= $(CURDIR)/target/criterion
 # PR_SET_PDEATHSIG; see that script's header for the measurements.
 ROOT_TEST_RUNNER := sudo -E env PATH=$(PATH) $(CURDIR)/scripts/root-test-runner.sh
 
+# Trust class of this run (scripts/ci-trust-class.sh): empty outside CI, else main or pr. The
+# container's target directory is keyed by it like the host's (scripts/cargo-target-link.sh), so a
+# pull_request job's build output is never mounted into a main job.
+CI_TRUST_CLASS := $(shell "$(MAKEFILE_DIR)scripts/ci-trust-class.sh")
+CONTAINER_TARGET_SUFFIX := $(if $(CI_TRUST_CLASS),-ci-$(CI_TRUST_CLASS))
+
 # Optional cargo cache directory (for CI caching)
 CARGO_CACHE_DIR ?=
 ifneq ($(CARGO_CACHE_DIR),)
 # CI mode: use cache directory for both registry and target
+CONTAINER_TARGET_DIR := $(CARGO_CACHE_DIR)/target$(CONTAINER_TARGET_SUFFIX)
 CARGO_CACHE_MOUNT := -v $(CARGO_CACHE_DIR)/registry:/usr/local/cargo/registry
-TARGET_MOUNT := -v $(CARGO_CACHE_DIR)/target:/workspace/fcvm/target
 else
 # Local mode: use temp directory for target (avoids permission conflicts)
+CONTAINER_TARGET_DIR := /tmp/fcvm-container-target$(CONTAINER_TARGET_SUFFIX)
 CARGO_CACHE_MOUNT :=
-TARGET_MOUNT := -v /tmp/fcvm-container-target:/workspace/fcvm/target
 endif
+TARGET_MOUNT := -v $(CONTAINER_TARGET_DIR):/workspace/fcvm/target
 
 # Test log directory (mounted into container)
 TEST_LOG_DIR := /tmp/fcvm-test-logs
@@ -981,12 +988,13 @@ container-test-all: check-disk container-setup-fcvm
 container-test: container-test-all
 
 CONTAINER_CACHE_REPO ?= ghcr.io/ejc3/fcvm-cache
-# Only push cache if authenticated to ghcr.io (CI has login, local dev doesn't)
-CACHE_TO_FLAG := $(shell podman login --get-login ghcr.io >/dev/null 2>&1 && echo "--cache-to $(CONTAINER_CACHE_REPO)" || echo "")
+# Only push cache if authenticated to ghcr.io (CI has login, local dev doesn't), and never
+# from a pull_request run: a later build on main pulls these layers (scripts/ci-trust-class.sh).
+CACHE_TO_FLAG := $(shell [ "$(CI_TRUST_CLASS)" != pr ] && podman login --get-login ghcr.io >/dev/null 2>&1 && echo "--cache-to $(CONTAINER_CACHE_REPO)" || echo "")
 
 container-build:
 	@sudo mkdir -p /mnt/fcvm-btrfs 2>/dev/null || true
-	@mkdir -p /tmp/fcvm-container-target
+	@mkdir -p "$(CONTAINER_TARGET_DIR)"
 	podman build $(PODMAN_BUILD_PROXY) -t $(CONTAINER_TAG) -f Containerfile \
 		--layers --cache-from $(CONTAINER_CACHE_REPO) $(CACHE_TO_FLAG) . \
 	|| podman build $(PODMAN_BUILD_PROXY) -t $(CONTAINER_TAG) -f Containerfile \

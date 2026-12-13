@@ -106,7 +106,13 @@ fi
 p="$(pwd -P)"
 name="$(printf '%s' "$(basename "$p")" | LC_ALL=C tr -c 'A-Za-z0-9._-' '_')"
 hash="$(printf '%s' "$p" | sha256sum | cut -c1-8)"
-WT_TARGET="$BTRFS_ROOT/cargo-target/$name-$hash"
+# The directory a job builds in is keyed by the trust class of its event as well
+# as the checkout (scripts/ci-trust-class.sh): a runner's checkout is the same
+# for every job, and a pull_request job's build output must never be linked by a
+# push-to-main job. The class is part of the path, so no generation is ever
+# reused across classes. Outside CI the class is empty and the path is unchanged.
+TRUST_CLASS="$("$script_dir/ci-trust-class.sh")"
+WT_TARGET="$BTRFS_ROOT/cargo-target/$name-$hash${TRUST_CLASS:+-ci-$TRUST_CLASS}"
 # Fallback payloads sit beside the checkout and are published through target/
 # as a symlink, never as a real target/ dentry. mktemp names each one, so a
 # payload is reachable only while target/ names it.
@@ -424,6 +430,14 @@ publish_target_link() {
 require_writable_local_target() {
 	local payload
 	payload="$(published_fallback)" || payload=""
+	# A fallback payload lives in the checkout, which every class shares, so it
+	# records the class that made it and is not reused by another.
+	if [ -n "$payload" ] &&
+		[ "$(cat -- "$payload/.fcvm-trust-class" 2>/dev/null || true)" != "$TRUST_CLASS" ]; then
+		echo "==> NOTE: dropping the fallback target/ made for another trust class" >&2
+		rm -f -- target
+		payload=""
+	fi
 	if [ -n "$payload" ]; then
 		# A fallback link whose payload was removed keeps its name and gets an
 		# empty payload back.
@@ -449,6 +463,7 @@ require_writable_local_target() {
 			fi
 			# The checkout is mounted at /workspace/fcvm inside containers.
 			# A host-absolute fallback is dangling in that mount namespace.
+			printf '%s' "$TRUST_CLASS" >"$payload/.fcvm-trust-class"
 			publish_target_link "$(basename -- "$payload")"
 			echo "==> Symlinked target/ → $payload (local fallback)" >&2
 		fi
@@ -612,6 +627,29 @@ finally:
 ' "/proc/$$/fd/$fd"
 }
 
+# This class's base directory was retired (pruned) while target/ pointed at another class's
+# directory, so its warm cache lives in a generation sibling that nothing links any more. Take
+# the newest one that is still current, under its exclusive lease, rather than starting an empty
+# one each time the classes alternate. Leaves the lease shared, like a reused candidate.
+adopt_current_generation() {
+	local entry rc probe
+	for entry in $(ls -dt -- "$WT_TARGET".generation-* 2>/dev/null); do
+		[ -d "$entry" ] || continue
+		exec {adopted_lease_fd}<"$entry" || continue
+		flock -x "$adopted_lease_fd"
+		rc=0
+		target_is_retired "$adopted_lease_fd" || rc=$?
+		if [ "$rc" = 3 ] && probe="$(mktemp -p "$entry" .fcvm-write-probe.XXXXXXXX 2>/dev/null)"; then
+			rm -f -- "$probe"
+			flock -s "$adopted_lease_fd"
+			ADOPTED_GENERATION="$entry"
+			return 0
+		fi
+		exec {adopted_lease_fd}<&-
+	done
+	return 1
+}
+
 new_generation() {
 	local retired_rc
 	while :; do
@@ -703,6 +741,7 @@ if [ -e target ] && { [ ! -L target ] || ((mounted_target)); }; then
 fi
 
 candidate="$WT_TARGET"
+link_is_ours=0
 if [ -L target ]; then
 	linked="$(target_link_destination)" || exit 1
 	# target/ is replaced only under an exclusive lease on the generation it
@@ -724,6 +763,7 @@ if [ -L target ]; then
 			case "$linked" in
 				"$WT_TARGET"|"$WT_TARGET".generation-*)
 					candidate="$linked"
+					link_is_ours=1
 					;;
 			esac
 			;;
@@ -767,10 +807,16 @@ if ((FORCE_ROTATE)) && [ "$retired_rc" != 0 ]; then
 fi
 case "$retired_rc" in
 	0)
-		new_generation
-		candidate="$FRESH_GENERATION"
-		final_lease_fd="$fresh_lease_fd"
-		echo "==> Rotating retired target/ → $candidate"
+		if ((!FORCE_ROTATE && !link_is_ours)) && adopt_current_generation; then
+			candidate="$ADOPTED_GENERATION"
+			final_lease_fd="$adopted_lease_fd"
+			echo "==> Reusing the warm generation $candidate (target/ pointed at another class)"
+		else
+			new_generation
+			candidate="$FRESH_GENERATION"
+			final_lease_fd="$fresh_lease_fd"
+			echo "==> Rotating retired target/ → $candidate"
+		fi
 		;;
 	3)
 		# A generation is probed for writability only when it is reused, and
