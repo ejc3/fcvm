@@ -68,6 +68,10 @@ const REKEY_PROBE: Duration = Duration::from_secs(1);
 /// (`fcvm netpool serve --stop-budget-secs`): under systemd's default stop timeout of 90 s.
 pub const STOP_BUDGET_SECS: u64 = 30;
 
+/// The largest stop budget the pool takes, a day: far past any supervisor's patience, and
+/// small enough that the clock can add it to an instant.
+pub const MAX_STOP_BUDGET_SECS: u64 = 86_400;
+
 /// A lease handed to a namespace's task: the claimer's connection and what the table
 /// recorded for it.
 struct Offer {
@@ -330,7 +334,12 @@ impl Namespace {
     /// Hand the namespace to the claimer on `offer`: a channel to the holder of its own,
     /// and the grant with the namespace descriptors. The connection comes back as the
     /// lease to watch.
-    async fn grant(&self, slot: SlotId, offer: Offer) -> Result<AsyncFd<UnixStream>> {
+    ///
+    /// `pool`'s epoch is checked once more after the holder has adopted the lessee's
+    /// channel, just before the send: a rekey during that wait leaves a namespace built for
+    /// the old host, which is given up with the claimer's connection closed (it builds its
+    /// own namespace).
+    async fn grant(&self, pool: &Pool, slot: SlotId, offer: Offer) -> Result<AsyncFd<UnixStream>> {
         let (holder_end, lessee_end) =
             netns_agent::channel().context("creating the lessee's channel")?;
         self.agent
@@ -338,6 +347,10 @@ impl Namespace {
             .await
             .context("giving the holder the lessee's channel")?;
         drop(holder_end);
+        anyhow::ensure!(
+            pool.epoch() == self.epoch,
+            "the host changed while the lessee's channel was being adopted"
+        );
         let reply = serde_json::to_vec(&Reply::Ok(Grant {
             holder_pid: self.holder_pid,
             tap: proto::TAP.to_string(),
@@ -547,8 +560,9 @@ async fn lend(pool: &Pool, slot: SlotId, namespace: &mut Namespace) -> String {
             return STALE.to_string();
         }
         let claimed = offer.claimed;
-        let lease = match namespace.grant(slot, offer).await {
+        let lease = match namespace.grant(pool, slot, offer).await {
             Ok(lease) => lease,
+            Err(_) if pool.epoch() != built_under => return STALE.to_string(),
             // The claimer may have a channel to the holder already: this namespace is not
             // known to be as it was built.
             Err(error) => return format!("its grant failed: {error:#}"),
@@ -644,6 +658,11 @@ async fn slot_task(pool: Rc<Pool>, slot: SlotId) {
         {
             // One at a time, and not faster than the kernel cleans up after each.
             let _turn = pool.destroying.lock().await;
+            // Queued before the stop: the budgeted drain destroys it, in batches.
+            if pool.stopping() {
+                pool.retired.borrow_mut().push(namespace);
+                return;
+            }
             namespace.destroy().await;
             tokio::time::sleep(DESTROY_SPACING).await;
         }
@@ -891,13 +910,21 @@ fn batch_size(left: usize, remaining: Duration) -> usize {
 /// namespace over and ends (one that was building finishes the build first), and the
 /// namespaces are destroyed within `budget` ([`drain`]).
 async fn stop(pool: &Pool, tasks: Vec<tokio::task::JoinHandle<()>>, budget: Duration) {
+    let budget = budget.min(Duration::from_secs(MAX_STOP_BUDGET_SECS));
+    // The budget runs from here: the hand-off below (a destroy already in progress, a
+    // build already running) comes out of it, and the drain gets what is left.
+    let deadline = tokio::time::Instant::now() + budget;
     pool.stop.send_replace(true);
     for task in tasks {
         let _ = task.await;
     }
     let retired = std::mem::take(&mut *pool.retired.borrow_mut());
     let destroyed = retired.len();
-    drain(retired, budget).await;
+    drain(
+        retired,
+        deadline.saturating_duration_since(tokio::time::Instant::now()),
+    )
+    .await;
     pool.counters.borrow_mut().destroys += destroyed as u64;
 }
 
@@ -1286,6 +1313,123 @@ mod tests {
                 drop(leases);
             })
             .await;
+    }
+
+    /// Slots whose namespaces a rekey sent to wait for their serial destroy are already
+    /// queued when the stop begins. They hand their namespaces to the budgeted drain instead
+    /// of destroying them one at a time, 50 ms apart: 24 of them destroyed serially take
+    /// 1.2 s against a budget of 0.3 s. The clock is paused, so the time measured is the
+    /// pool's own waits.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stop_with_destroys_queued_by_a_rekey_stays_within_its_budget() {
+        const SLOTS: usize = 24;
+        const BUDGET: Duration = Duration::from_millis(300);
+        let scratch = tempfile::tempdir().unwrap();
+        let (pool, _host) = test_pool(scratch.path(), SLOTS, fixed_host("queued-destroys"));
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let tasks = spawn_slots(&pool, SLOTS);
+                wait_until(&pool, "every namespace ready", |s| s.ready == SLOTS).await;
+                tokio::time::pause();
+                pool.rekey(Host {
+                    ipv6: None,
+                    key: "queued-destroys-after".to_string(),
+                });
+                // Every task sees the new epoch and queues for the destroy turn: one holds
+                // it, destroying, and the rest wait.
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                let started = tokio::time::Instant::now();
+                stop(&pool, tasks, BUDGET).await;
+                let took = started.elapsed();
+                tokio::time::resume();
+                assert!(
+                    took <= BUDGET + 2 * DESTROY_SPACING,
+                    "the stop took {took:?} against a budget of {BUDGET:?}"
+                );
+                assert_eq!(pool.stats().destroys, SLOTS as u64);
+            })
+            .await;
+    }
+
+    /// A claim that is being adopted when the host changes is refused: the grant is not
+    /// sent, the claimer's connection closes (it builds its own namespace) and the
+    /// namespace is given up. The rekey lands while `grant` waits for the holder.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_claim_adopted_while_the_host_changes_is_refused_not_granted() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut namespace = Namespace::build_with(
+            scratch.path().join("slot"),
+            "rekey-grant".into(),
+            RootlessStack::Pasta,
+            false,
+        )
+        .await
+        .expect("building a namespace as the pool does");
+        let pool = test_pool(scratch.path(), 1, fixed_host("rekey-grant")).0;
+        pool.table.borrow_mut().built(0).unwrap();
+        let (claimer, pools_end) = netns_agent::channel().unwrap();
+        claimer.set_nonblocking(true).unwrap();
+        let claimer = proto::watch(claimer).unwrap();
+        let reason = {
+            let lending = lend(&pool, 0, &mut namespace);
+            tokio::pin!(lending);
+            // One poll: `lend` registers its offer and waits.
+            tokio::select! {
+                biased;
+                reason = &mut lending => panic!("lend ended before a claim: {reason}"),
+                _ = std::future::ready(()) => {}
+            }
+            let claimed = pool
+                .table
+                .borrow_mut()
+                .claim()
+                .expect("the ready namespace");
+            let offer = pool
+                .offers
+                .borrow_mut()
+                .remove(&claimed.slot)
+                .expect("the namespace's offer");
+            assert!(offer
+                .send(Offer {
+                    connection: pools_end,
+                    claimed,
+                })
+                .is_ok());
+            // One poll: `lend` takes the offer, passes its checks and waits in `grant`
+            // for the holder to answer, which the holder cannot do before this task yields.
+            tokio::select! {
+                biased;
+                reason = &mut lending => panic!("lend ended before the rekey: {reason}"),
+                _ = std::future::ready(()) => {}
+            }
+            pool.rekey(Host {
+                ipv6: None,
+                key: "rekey-grant-after".to_string(),
+            });
+            tokio::select! {
+                biased;
+                reason = &mut lending => reason,
+                _ = claimer.readable() => panic!("a grant for the old host was sent"),
+            }
+        };
+        assert!(reason.contains("host changed"), "{reason}");
+        assert_eq!(pool.counters.borrow().grants, 0);
+        assert!(
+            matches!(proto::receive(claimer.get_ref()), Ok(None)),
+            "the claimer was sent something before its connection closed"
+        );
+        namespace.destroy().await;
+    }
+
+    /// A stop budget too large for the clock to add is not a panic: the stop is bounded by
+    /// the largest budget the pool takes.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stop_budget_beyond_the_clock_does_not_panic() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (pool, _host) = test_pool(scratch.path(), 1, fixed_host("huge-budget"));
+        stop(&pool, Vec::new(), Duration::from_secs(u64::MAX)).await;
     }
 
     /// A slot that is waiting for its turn to build when the pool stops builds nothing:

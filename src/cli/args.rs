@@ -87,7 +87,11 @@ pub struct NetpoolServeArgs {
     /// batches, 50 ms apart, each batch as large as finishing within this needs, and
     /// whatever is left when it has passed at once. A pool killed before it finishes leaves
     /// every namespace it still has to the kernel in one batch.
-    #[arg(long, default_value_t = crate::netpool::server::STOP_BUDGET_SECS)]
+    #[arg(
+        long,
+        default_value_t = crate::netpool::server::STOP_BUDGET_SECS,
+        value_parser = clap::value_parser!(u64).range(..=crate::netpool::server::MAX_STOP_BUDGET_SECS)
+    )]
     pub stop_budget_secs: u64,
 }
 
@@ -2853,6 +2857,24 @@ mod tests {
             .to_string();
             assert!(refused.contains("plain HTTP"), "{command}: {refused}");
         }
+    }
+
+    /// A stop budget the pool's clock cannot add to an instant is refused at parse time.
+    #[test]
+    fn a_netpool_stop_budget_beyond_the_maximum_is_refused_at_parse_time() {
+        let parse = |budget: &str| {
+            Cli::try_parse_from([
+                "fcvm",
+                "netpool",
+                "serve",
+                "--slots",
+                "1",
+                "--stop-budget-secs",
+                budget,
+            ])
+        };
+        assert!(parse("30").is_ok());
+        assert!(parse(&u64::MAX.to_string()).is_err());
     }
 
     #[test]
