@@ -14,7 +14,12 @@ For every tile pixel, the whole image's pixel at the same whole-image position m
 same bytes; that makes the tiles stitch into the whole image with no seam. Any pixel apart
 fails. (An allowance of 9 pixels a tile 1 level apart, for one glow pixel seen 1 level apart in
 3 of the first 10 runs of the final rendering, is gone: on the emulator built from source it
-came out identical in every later run and in 60 app restarts in a row, 2026-11-07.) Each `repeats` pair is one rect
+came out identical in every later run and in 60 app restarts in a row, 2026-11-07. On 2026-12-13
+one whole image came out 1 level apart at 5 pixels where two bubbles overlap, and on a T4 one frame
+captured 89 times came out 1 level apart at 3 overlapping-bubble pixels once: a blend rounds to 8
+bits, so overlapping fragments with a fractional alpha gave a result that depended on how the GPU
+ordered their blends. Particles now add whole levels or cover (particle.frag, emit), #2550.)
+Each `repeats` pair is one rect
 drawn twice, which must match byte for byte. Prints a JSON summary with the exact counts,
 writes the whole image and the stitched tiles as PNG into OUTDIR, and exits 1 on a failure.
 """
