@@ -1,18 +1,22 @@
 //! The pool: VM disk directories made ahead of time by one owner per store and user, and lent
 //! to starting VMs by one rename.
 //!
-//! An entry is `vm-disks/<b>/.pool-<uid>-<src>-<k>`, a disk directory whose `disks/` is a
+//! An entry is `vm-disks/<b>/.pool-<uid>-<src>-<slot>`, a disk directory whose `disks/` is a
 //! subvolume snapshot of a snapshot's `disk/` with `disk.raw` already named `rootfs.raw`.
 //! `<src>` is the UUID of that `disk/` subvolume, so a new generation of the snapshot (a new
 //! subvolume, a new UUID) matches none of the old entries.
 //!
-//! - Lend: a start renames an entry of its bucket onto its empty `<vm_id>` directory (same
-//!   parent), then checks that the entry's `disks/` was snapshotted from the source it asked
-//!   for (`parent_uuid`). The rename is the claim: a racing taker gets ENOENT and tries the
-//!   next entry. The start then sends one datagram to `.pool/owner-<uid>.wake` naming its
-//!   bucket, so the owner counts that bucket again.
+//! - Lend: a start reads its source's share (entries per bucket) from the demand file with
+//!   one pread, then renames slot names of its bucket onto its empty `<vm_id>` directory (same
+//!   parent), starting at a slot derived from the vm_id, until one rename succeeds. ENOENT is
+//!   an empty slot. It lists no directory: a bucket also holds the disk directories of every
+//!   VM alive in it, so a listing grows with them. It then checks that the entry's `disks/`
+//!   was snapshotted from the source it asked for (`parent_uuid`). The rename is the claim: a
+//!   racing taker gets ENOENT and tries the next slot. The start then sends one datagram to
+//!   `.pool/owner-<uid>.wake` naming its bucket, so the owner counts that bucket again.
 //! - Miss: with no entry, the start asks the owner over `.pool/owner-<uid>.sock`. The owner
-//!   makes an entry in that bucket first in its next batch and answers its name; the start
+//!   makes an entry in the lowest free slot of that bucket first in its next batch and
+//!   answers its name; the start
 //!   renames it and checks it as a lend. No owner, an answer of no, a connection broken
 //!   twice, or [`QUEUE_GUARD`] with no answer: the start makes its disks itself.
 //! - Owner: the process holding `.pool/owner-<uid>.lock`. Every eligible `snapshot serve`
@@ -55,6 +59,18 @@ const IDLE_WAIT_MS: i32 = 1000;
 /// Every this many passes the owner counts every bucket again, in case a wake was lost.
 const RECOUNT_EVERY: u64 = 30;
 
+/// The most entries of one source an owner keeps in one bucket (a depth over
+/// `MAX_SHARE * BUCKETS` keeps this many). A queued miss may take a slot up to [`SLOTS`].
+const MAX_SHARE: usize = 64;
+
+/// Slots per bucket and source, so the slots present fit one `u128`.
+const SLOTS: usize = 128;
+
+/// Entries per bucket of a demand of `depth`.
+fn share_of(depth: usize) -> usize {
+    depth.div_ceil(BUCKETS).min(MAX_SHARE)
+}
+
 /// A pool source: the UUID of a snapshot's `disk/` subvolume.
 pub(super) type Src = [u8; 16];
 
@@ -92,10 +108,44 @@ fn entry_prefix(uid: u32, src: &Src) -> String {
     format!(".pool-{uid}-{}-", hex(src))
 }
 
+/// The name of this user's entry of `src` in `slot`.
+fn slot_name(uid: u32, src: &Src, slot: usize) -> String {
+    format!("{}{slot}", entry_prefix(uid, src))
+}
+
 /// The source of `name` when it is one of this user's ready entries.
 fn entry_src(uid: u32, name: &OsStr) -> Option<Src> {
     let rest = name.to_str()?.strip_prefix(&format!(".pool-{uid}-"))?;
     parse_hex(rest.get(..32)?).filter(|_| rest.get(32..33) == Some("-"))
+}
+
+/// The slot of `name` when it is one of this user's ready entries with a slot name.
+fn entry_slot(uid: u32, name: &OsStr) -> Option<(Src, usize)> {
+    let src = entry_src(uid, name)?;
+    let slot = name.to_str()?.get(entry_prefix(uid, &src).len()..)?;
+    // Only the name `slot_name` gives: decimal, no sign, no leading zero.
+    let canonical = slot == "0"
+        || (!slot.starts_with('0') && !slot.is_empty() && slot.bytes().all(|b| b.is_ascii_digit()));
+    let slot: usize = slot.parse().ok().filter(|_| canonical)?;
+    (slot < SLOTS).then_some((src, slot))
+}
+
+/// The share of `src`'s demand, from its demand file: one open and one pread, no listing.
+fn demand_share(pool: &Path, uid: u32, src: &Src) -> Option<usize> {
+    let file = trash::open_in(pool, &format!("want-{uid}-{}", hex(src)), false, 0o600).ok()?;
+    let mut bytes = [0u8; 21];
+    let read = file.read_at(&mut bytes, 0).ok()?;
+    let line = bytes[..read].split(|byte| *byte == b'\n').next()?;
+    let depth: usize = std::str::from_utf8(line).ok()?.parse().ok()?;
+    Some(share_of(depth)).filter(|share| *share > 0)
+}
+
+/// The slot a start in `vm_dir` tries first, so starts in one bucket spread over the slots.
+fn first_slot(vm_dir: &Path, share: usize) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    vm_dir.file_name().hash(&mut hasher);
+    (hasher.finish() % share as u64) as usize
 }
 
 fn is_tmp_name(uid: u32, name: &OsStr) -> bool {
@@ -172,7 +222,10 @@ pub(super) fn lend(
         return Lent::Inline(None);
     };
     let pool = vm_disks.join(super::POOL_DIR);
-    match take_entry(ops, vm_disks, uid, bucket, vm_dir, &src, None) {
+    let Some(share) = demand_share(&pool, uid, &src) else {
+        return Lent::Inline(Some("no serve holds a pool demand for this source"));
+    };
+    match take_entry(ops, vm_disks, uid, bucket, vm_dir, &src, Some(share), None) {
         Took::Yes => {
             wake(&pool, uid, bucket);
             return Lent::Pooled;
@@ -192,7 +245,7 @@ pub(super) fn lend(
             }
             Asked::Broken => broken = true,
             Asked::Entry(name) => {
-                match take_entry(ops, vm_disks, uid, bucket, vm_dir, &src, Some(&name)) {
+                match take_entry(ops, vm_disks, uid, bucket, vm_dir, &src, None, Some(&name)) {
                     Took::Yes => {
                         wake(&pool, uid, bucket);
                         return Lent::Queued;
@@ -213,7 +266,9 @@ pub(super) fn lend(
     }))
 }
 
-/// Rename an entry of `src` onto `vm_dir` (`only`, or any of the bucket's), and check it.
+/// Rename an entry of `src` onto `vm_dir` (`only`, or one of the bucket's `share` slots,
+/// starting at [`first_slot`]), and check it. Lists no directory.
+#[allow(clippy::too_many_arguments)]
 fn take_entry(
     ops: &dyn SubvolumeOps,
     vm_disks: &Path,
@@ -221,24 +276,20 @@ fn take_entry(
     bucket: usize,
     vm_dir: &Path,
     src: &Src,
+    share: Option<usize>,
     only: Option<&str>,
 ) -> Took {
     let dir = bucket_dir(vm_disks, bucket);
     let prefix = entry_prefix(uid, src);
-    let names: Vec<OsString> = match only {
-        Some(name) => vec![OsString::from(name)],
-        None => match ops.list(&dir) {
-            Ok(listed) => listed
-                .into_iter()
-                .filter(|entry| {
-                    entry.is_dir
-                        && entry.uid == uid
-                        && entry.name.to_str().is_some_and(|n| n.starts_with(&prefix))
-                })
-                .map(|entry| entry.name)
-                .collect(),
-            Err(_) => Vec::new(),
-        },
+    let names: Vec<OsString> = match (only, share) {
+        (Some(name), _) => vec![OsString::from(name)],
+        (None, Some(share)) => {
+            let first = first_slot(vm_dir, share);
+            (0..share)
+                .map(|at| OsString::from(slot_name(uid, src, (first + at) % share)))
+                .collect()
+        }
+        (None, None) => Vec::new(),
     };
     for name in names {
         if !name.to_str().is_some_and(|n| n.starts_with(&prefix)) {
@@ -503,8 +554,9 @@ struct Owner<'a> {
     trash: Trash<'a>,
     listener: UnixListener,
     wake: UnixDatagram,
-    /// Ready entries of each source, per bucket, as last counted.
-    have: HashMap<Src, [usize; BUCKETS]>,
+    /// The slots holding a ready entry of each source, per bucket, as last counted, with the
+    /// slots of entries this owner made or is making since.
+    have: HashMap<Src, [u128; BUCKETS]>,
     dirty: [bool; BUCKETS],
     queue: Vec<Request>,
     passes: u64,
@@ -655,17 +707,20 @@ impl<'a> Owner<'a> {
                 Err(_) => continue,
             };
             self.dirty[bucket] = false;
-            for counts in self.have.values_mut() {
-                counts[bucket] = 0;
+            for slots in self.have.values_mut() {
+                slots[bucket] = 0;
             }
             for entry in listed {
                 if !entry.is_dir || entry.uid != self.uid {
                     continue;
                 }
-                if let Some(src) = entry_src(self.uid, &entry.name) {
-                    self.have.entry(src).or_insert([0; BUCKETS])[bucket] += 1;
-                } else if is_tmp_name(self.uid, &entry.name) {
-                    // No batch runs while the owner counts, so this is a dead owner's.
+                if let Some((src, slot)) = entry_slot(self.uid, &entry.name) {
+                    self.have.entry(src).or_insert([0; BUCKETS])[bucket] |= 1 << slot;
+                } else if entry_src(self.uid, &entry.name).is_some()
+                    || is_tmp_name(self.uid, &entry.name)
+                {
+                    // An entry no start would try (not a slot name), or a half-made one: no
+                    // batch runs while the owner counts, so the latter is a dead owner's.
                     to_trash(self.ops, Some(&self.trash), bucket, &dir.join(&entry.name));
                 }
             }
@@ -681,15 +736,14 @@ impl<'a> Owner<'a> {
             .copied()
             .collect();
         for src in gone {
-            let counts = self.have.remove(&src).unwrap_or([0; BUCKETS]);
-            let prefix = entry_prefix(self.uid, &src);
-            for (bucket, _) in counts.iter().enumerate().filter(|(_, n)| **n > 0) {
+            let slots = self.have.remove(&src).unwrap_or([0; BUCKETS]);
+            for (bucket, present) in slots.iter().enumerate().filter(|(_, p)| **p != 0) {
                 let dir = bucket_dir(&self.vm_disks, bucket);
-                for entry in self.ops.list(&dir).unwrap_or_default() {
-                    if entry.uid == self.uid
-                        && entry.name.to_str().is_some_and(|n| n.starts_with(&prefix))
-                    {
-                        to_trash(self.ops, Some(&self.trash), bucket, &dir.join(&entry.name));
+                for slot in (0..SLOTS).filter(|slot| present & (1 << slot) != 0) {
+                    let entry = dir.join(slot_name(self.uid, &src, slot));
+                    // A slot a start took since the count is gone: nothing to trash.
+                    if std::fs::symlink_metadata(&entry).is_ok() {
+                        to_trash(self.ops, Some(&self.trash), bucket, &entry);
                     }
                 }
             }
@@ -714,12 +768,23 @@ impl<'a> Owner<'a> {
         };
         for request in std::mem::take(&mut self.queue) {
             match eligible(&request.src) {
-                Some(demand) if jobs.len() < BATCH => jobs.push(Job {
-                    src: request.src,
-                    bucket: request.bucket,
-                    disk: demand.disk.clone(),
-                    reply: Some(request.stream),
-                }),
+                Some(demand) if jobs.len() < BATCH => {
+                    let present =
+                        &mut self.have.entry(request.src).or_insert([0; BUCKETS])[request.bucket];
+                    // The lowest free slot; every slot full means the bucket needs no more.
+                    let Some(slot) = (0..SLOTS).find(|slot| *present & (1 << slot) == 0) else {
+                        answer(request.stream, None);
+                        continue;
+                    };
+                    *present |= 1 << slot;
+                    jobs.push(Job {
+                        src: request.src,
+                        bucket: request.bucket,
+                        slot,
+                        disk: demand.disk.clone(),
+                        reply: Some(request.stream),
+                    });
+                }
                 Some(_) => self.queue.push(request),
                 None => answer(request.stream, None),
             }
@@ -729,17 +794,22 @@ impl<'a> Owner<'a> {
             if eligible(src).is_none() {
                 continue;
             }
-            let share = demand.depth.div_ceil(BUCKETS);
-            let counts = self.have.entry(*src).or_insert([0; BUCKETS]);
-            for (bucket, count) in counts.iter().enumerate() {
-                for _ in *count..share {
+            let share = share_of(demand.depth);
+            let slots = self.have.entry(*src).or_insert([0; BUCKETS]);
+            for (bucket, present) in slots.iter_mut().enumerate() {
+                for slot in 0..share {
+                    if *present & (1 << slot) != 0 {
+                        continue;
+                    }
                     if jobs.len() >= BATCH {
                         self.behind = true;
                         break;
                     }
+                    *present |= 1 << slot;
                     jobs.push(Job {
                         src: *src,
                         bucket,
+                        slot,
                         disk: demand.disk.clone(),
                         reply: None,
                     });
@@ -754,42 +824,49 @@ impl<'a> Owner<'a> {
                 Ok(_) => self.marked = true,
                 Err(error) => {
                     warn!(%error, "cannot record that this store has pool entries; making none");
-                    for job in jobs {
-                        if let Some(stream) = job.reply {
-                            answer(stream, None);
-                        }
-                    }
+                    self.unmade(jobs);
                     return;
                 }
             }
         }
         if let Err(error) = self.trash.lock_wait() {
             warn!(%error, "cannot take the store's phase lock; making no pool entries");
-            for job in jobs {
-                if let Some(stream) = job.reply {
-                    answer(stream, None);
-                }
-            }
+            self.unmade(jobs);
             return;
         }
         let made = self.make_all(&jobs);
         self.trash.unlock();
         for (job, made) in jobs.into_iter().zip(made) {
-            match (job.reply, made) {
-                (Some(stream), made) => answer(stream, made.as_deref()),
-                (None, Some(_)) => {
-                    self.have.entry(job.src).or_insert([0; BUCKETS])[job.bucket] += 1;
+            // A slot that was already taken by an entry (a count gone stale) stays present.
+            if made == Made::Failed {
+                self.have.entry(job.src).or_insert([0; BUCKETS])[job.bucket] &= !(1 << job.slot);
+            }
+            if let Some(stream) = job.reply {
+                match made {
+                    Made::Entry(name) => answer(stream, Some(&name)),
+                    Made::Exists | Made::Failed => answer(stream, None),
                 }
-                (None, None) => {}
             }
         }
     }
 
-    /// Make every job's entry, [`IN_FLIGHT`] at a time. The name of each, or `None`.
-    fn make_all(&self, jobs: &[Job]) -> Vec<Option<String>> {
+    /// Jobs that will not run: free their slots and answer their misses.
+    fn unmade(&mut self, jobs: Vec<Job>) {
+        for job in jobs {
+            self.have.entry(job.src).or_insert([0; BUCKETS])[job.bucket] &= !(1 << job.slot);
+            if let Some(stream) = job.reply {
+                answer(stream, None);
+            }
+        }
+    }
+
+    /// Make every job's entry, [`IN_FLIGHT`] at a time.
+    fn make_all(&self, jobs: &[Job]) -> Vec<Made> {
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let out: Vec<std::sync::Mutex<Option<String>>> =
-            jobs.iter().map(|_| std::sync::Mutex::new(None)).collect();
+        let out: Vec<std::sync::Mutex<Made>> = jobs
+            .iter()
+            .map(|_| std::sync::Mutex::new(Made::Failed))
+            .collect();
         std::thread::scope(|scope| {
             for _ in 0..jobs.len().min(IN_FLIGHT) {
                 scope.spawn(|| loop {
@@ -806,17 +883,17 @@ impl<'a> Owner<'a> {
             .collect()
     }
 
-    /// Make one entry: snapshot into a temporary name, name the root disk, rename into place.
-    fn make(&self, job: &Job) -> Option<String> {
+    /// Make one entry: snapshot into a temporary name, name the root disk, rename into the
+    /// job's slot.
+    fn make(&self, job: &Job) -> Made {
         let bucket = format!("{:02x}", job.bucket);
         let dir = bucket_dir(&self.vm_disks, job.bucket);
         if let Err(error) = crate::store_buckets::ensure(&self.vm_disks, &bucket) {
             debug!(%error, bucket, "cannot make the bucket for a pool entry");
-            return None;
+            return Made::Failed;
         }
-        let k = key();
-        let tmp = dir.join(format!(".pool-tmp-{}-{k}", self.uid));
-        let name = format!("{}{k}", entry_prefix(self.uid, &job.src));
+        let tmp = dir.join(format!(".pool-tmp-{}-{}", self.uid, key()));
+        let name = slot_name(self.uid, &job.src, job.slot);
         let made = std::fs::create_dir(&tmp).and_then(|()| {
             let disks = tmp.join(DISKS);
             self.ops.snapshot(&job.disk, &disks)?;
@@ -824,11 +901,15 @@ impl<'a> Owner<'a> {
             self.ops.rename_noreplace(&tmp, &dir.join(&name))
         });
         match made {
-            Ok(()) => Some(name),
+            Ok(()) => Made::Entry(name),
             Err(error) => {
                 debug!(bucket, %error, "cannot make a pool entry");
                 to_trash(self.ops, Some(&self.trash), job.bucket, &tmp);
-                None
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    Made::Exists
+                } else {
+                    Made::Failed
+                }
             }
         }
     }
@@ -897,7 +978,7 @@ impl<'a> Owner<'a> {
         if self
             .have
             .values()
-            .all(|counts| counts.iter().all(|n| *n == 0))
+            .all(|slots| slots.iter().all(|present| *present == 0))
         {
             let _ = std::fs::remove_file(self.pool.join(marker_name(self.uid)));
         }
@@ -907,8 +988,18 @@ impl<'a> Owner<'a> {
 struct Job {
     src: Src,
     bucket: usize,
+    slot: usize,
     disk: PathBuf,
     reply: Option<UnixStream>,
+}
+
+/// What [`Owner::make`] did with a job.
+#[derive(Debug, PartialEq, Eq)]
+enum Made {
+    Entry(String),
+    /// The job's slot already holds an entry.
+    Exists,
+    Failed,
 }
 
 fn answer(mut stream: UnixStream, name: Option<&str>) {
