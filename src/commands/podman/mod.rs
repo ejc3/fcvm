@@ -1060,7 +1060,7 @@ async fn settle_balloon_check(ctx: &mut VmContext) -> Result<()> {
         return Ok(());
     }
     let client = crate::firecracker::FirecrackerClient::new(ctx.data_dir.join("firecracker.sock"))?;
-    crate::commands::common::require_active_balloon(&client, &ctx.disk_path).await?;
+    crate::commands::common::require_active_balloon(&client, &ctx.data_dir).await?;
     ctx.balloon_check_due = false;
     info!("the guest brought up its balloon device with free page reporting");
     Ok(())
@@ -2800,6 +2800,7 @@ async fn prepare_vm_for_lifecycle(
             args: &args,
             vm_id: &vm_id,
             disk_dir: &disk_dir,
+            runtime_dir: &data_dir,
             base_rootfs: &base_rootfs,
             socket_path: &socket_path,
             kernel_path: &kernel_path,
@@ -3248,7 +3249,7 @@ pub async fn run_vm_loop(ctx: &mut VmContext, cancel: CancellationToken) -> Resu
             _ = watchdog.expired() => {
                 warn!(
                     deadline_s = GUEST_POWEROFF_DEADLINE.as_secs(),
-                    log = %ctx.disk_dir.join("firecracker.log").display(),
+                    log = ?ctx.vm_manager.vmm_log_path(),
                     "the guest did not power off after the container exited; killing the VMM and reporting the container's exit code"
                 );
                 watchdog

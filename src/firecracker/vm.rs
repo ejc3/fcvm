@@ -78,6 +78,51 @@ fn firecracker_log_level(requested: Option<&str>) -> Result<&'static str> {
         })
 }
 
+/// The name of a VM's VMM log, in whichever of its directories [`firecracker_log`] puts it.
+pub const FIRECRACKER_LOG: &str = "firecracker.log";
+
+/// The most of a Firecracker log fcvm keeps in a VM's runtime directory: 1 MiB. The runtime
+/// directory is tmpfs, so the log costs memory, and a host running thousands of VMs holds
+/// thousands of logs. At Info a whole log is far below it (the largest of 382 kept on one test
+/// host was 129 KiB); the follower drops the oldest part of a longer one
+/// ([`FirecrackerLogCap`]).
+pub const FIRECRACKER_LOG_RUNTIME_CAP: u64 = 1 << 20;
+
+/// Where a Firecracker VMM writes its log (`--log-path`), and the most of it fcvm keeps there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirecrackerLog {
+    pub path: PathBuf,
+    /// None: the whole log is kept.
+    pub cap: Option<u64>,
+}
+
+/// Where the Firecracker VMM of the VM with these directories writes its log, at the level
+/// `FCVM_FIRECRACKER_LOG_LEVEL` names.
+///
+/// Below Debug the log goes to the runtime directory (tmpfs), held to
+/// [`FIRECRACKER_LOG_RUNTIME_CAP`]. On the store, every VM start created and wrote the log on
+/// btrfs, where the create joined the running transaction and waited for the commit a clone's
+/// subvolume snapshot starts. At Debug the log stays on the store and is kept whole: Firecracker
+/// writes one line per vsock packet there, gigabytes an hour, which tmpfs cannot hold.
+pub fn firecracker_log(vm_runtime_dir: &Path, vm_disk_dir: &Path) -> Result<FirecrackerLog> {
+    let level = firecracker_log_level(std::env::var(FIRECRACKER_LOG_LEVEL_ENV).ok().as_deref())?;
+    Ok(firecracker_log_at(level, vm_runtime_dir, vm_disk_dir))
+}
+
+fn firecracker_log_at(level: &str, vm_runtime_dir: &Path, vm_disk_dir: &Path) -> FirecrackerLog {
+    if level == "Debug" {
+        FirecrackerLog {
+            path: vm_disk_dir.join(FIRECRACKER_LOG),
+            cap: None,
+        }
+    } else {
+        FirecrackerLog {
+            path: vm_runtime_dir.join(FIRECRACKER_LOG),
+            cap: Some(FIRECRACKER_LOG_RUNTIME_CAP),
+        }
+    }
+}
+
 /// How long the threads of a confined VMM have to install their seccomp filters after
 /// Firecracker reports the VM built ([`VmManager::verify_confined`]). Measured: the check
 /// waited 0 to 6 ms over the 180 confined starts of each architecture's gate run
@@ -264,6 +309,94 @@ fn open_regular_file(path: &Path) -> std::io::Result<Option<std::fs::File>> {
     Ok(Some(file))
 }
 
+/// The granule [`FirecrackerLogCap`] drops in: a page, so a dropped range frees whole pages.
+const FIRECRACKER_LOG_DROP_GRANULE: u64 = 4096;
+
+/// Holds the data in a Firecracker log to a cap by dropping its oldest part.
+///
+/// Firecracker opens its log for writing without `O_APPEND`, keeps the descriptor, and writes
+/// at its own offset, so fcvm cannot truncate the file under it: the next write would land at
+/// the old offset anyway. Instead the start of the file is punched out
+/// (`FALLOC_FL_PUNCH_HOLE`), which frees its pages and keeps the length and Firecracker's
+/// offset. The dropped part reads as zeros, and teardown's copy starts after it
+/// ([`crate::commands::common::publish_log`]). The follower calls this every poll, so the data
+/// held is at most the cap, rounded up to a page, plus what Firecracker writes in one poll
+/// and what the follower has not read yet: nothing is dropped before it is read.
+#[derive(Debug)]
+struct FirecrackerLogCap {
+    cap: u64,
+    /// Bytes from the start of the file dropped so far: the end of the punched range.
+    dropped: u64,
+    writer: Option<std::fs::File>,
+    /// Whether dropping failed, after which nothing more is dropped.
+    failed: bool,
+}
+
+impl FirecrackerLogCap {
+    fn new(cap: u64) -> Self {
+        Self {
+            cap,
+            dropped: 0,
+            writer: None,
+            failed: false,
+        }
+    }
+
+    /// Drops the start of the log at `path` past the last `cap` bytes, in whole pages, and
+    /// never at or past `read`, the bytes of it the reader has consumed: a line is read before
+    /// it can be dropped, however far a backlog runs ahead of one read. Returns the bytes
+    /// this call dropped. A missing log drops nothing.
+    fn enforce(&mut self, path: &Path, read: u64) -> std::io::Result<u64> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        if self.failed {
+            return Ok(0);
+        }
+        if self.writer.is_none() {
+            let file = match std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+                .open(path)
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+                Err(error) => {
+                    self.failed = true;
+                    return Err(error);
+                }
+            };
+            if !file.metadata()?.is_file() {
+                self.failed = true;
+                return Ok(0);
+            }
+            self.writer = Some(file);
+        }
+        let writer = self.writer.as_ref().expect("opened above");
+        let len = writer.metadata()?.len();
+        let end = len.saturating_sub(self.cap).min(read) / FIRECRACKER_LOG_DROP_GRANULE
+            * FIRECRACKER_LOG_DROP_GRANULE;
+        if end <= self.dropped {
+            return Ok(0);
+        }
+        // SAFETY: fallocate on a descriptor this struct owns, with no pointers.
+        let punched = unsafe {
+            libc::fallocate(
+                writer.as_raw_fd(),
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                self.dropped as libc::off_t,
+                (end - self.dropped) as libc::off_t,
+            )
+        };
+        if punched != 0 {
+            self.failed = true;
+            return Err(std::io::Error::last_os_error());
+        }
+        let now = end - self.dropped;
+        self.dropped = end;
+        Ok(now)
+    }
+}
+
 /// The messages for one read of Firecracker's log: each ERROR line it found, then, if the read
 /// failed, that the log cannot be read.
 fn read_messages(lines: Vec<String>, read: std::io::Result<()>) -> Vec<String> {
@@ -294,10 +427,12 @@ struct FirecrackerLogFollower {
     /// Whether the last poll ran. A read the follower's task queued before it was stopped can
     /// run after it, when the log may already hold the next process's lines.
     stopped: bool,
+    /// The cap the log is held to, when it has one ([`FirecrackerLog::cap`]).
+    cap: Option<FirecrackerLogCap>,
 }
 
 impl FirecrackerLogFollower {
-    fn new(path: PathBuf, vm_id: String) -> Self {
+    fn new(path: PathBuf, vm_id: String, cap: Option<u64>) -> Self {
         Self {
             path,
             vm_id,
@@ -306,6 +441,34 @@ impl FirecrackerLogFollower {
             failed: false,
             open_refusal_reported: false,
             stopped: false,
+            cap: cap.map(FirecrackerLogCap::new),
+        }
+    }
+
+    /// Holds the log to its cap, dropping only what was read. Says so the first time
+    /// anything is dropped, and if dropping fails.
+    fn hold_to_cap(&mut self, messages: &mut Vec<String>) {
+        let Some(cap) = self.cap.as_mut() else {
+            return;
+        };
+        let before = cap.dropped;
+        match cap.enforce(&self.path, self.errors.offset) {
+            Ok(0) => {}
+            Ok(_) => {
+                if before == 0 {
+                    messages.push(format!(
+                        "Firecracker's log passed the {} KiB fcvm keeps of it in the VM's runtime \
+                         directory, so its oldest lines are dropped from here on \
+                         (FCVM_FIRECRACKER_LOG_LEVEL=Debug keeps the whole log on the store)",
+                        cap.cap >> 10
+                    ));
+                }
+            }
+            Err(error) => messages.push(format!(
+                "cannot drop the oldest part of Firecracker's log ({error}), so it is no longer \
+                 held to {} KiB",
+                cap.cap >> 10
+            )),
         }
     }
 
@@ -342,6 +505,8 @@ impl FirecrackerLogFollower {
                 );
             }
         }
+        // Read first, then drop: the drop stops at what was read (`FirecrackerLogCap::enforce`),
+        // so reading first lets this poll's drop take what it just read.
         if let (false, Some(file)) = (self.failed, self.file.as_mut()) {
             let mut lines = Vec::new();
             let read = if last {
@@ -351,6 +516,14 @@ impl FirecrackerLogFollower {
             };
             self.failed = read.is_err();
             messages.extend(read_messages(lines, read));
+        }
+        self.hold_to_cap(&mut messages);
+        if let Some(cap) = self.cap.as_ref().filter(|cap| last && cap.dropped > 0) {
+            messages.push(format!(
+                "dropped the oldest {} bytes of Firecracker's log to hold it to {} KiB",
+                cap.dropped,
+                cap.cap >> 10
+            ));
         }
         if last && self.errors.counted > 0 {
             messages.push(format!(
@@ -386,6 +559,8 @@ pub struct VmManager {
     vm_name: Option<String>,
     socket_path: PathBuf,
     log_path: Option<PathBuf>,
+    /// The cap the follower holds the log to ([`FirecrackerLog::cap`]).
+    log_cap: Option<u64>,
     /// What `FCVM_FIRECRACKER_LOG_LEVEL` held when this manager was made, checked in `start`.
     firecracker_log_level: Option<String>,
     namespace_id: Option<String>,
@@ -437,6 +612,7 @@ impl VmManager {
             vm_name: None,
             socket_path,
             log_path,
+            log_cap: None,
             firecracker_log_level: std::env::var(FIRECRACKER_LOG_LEVEL_ENV).ok(),
             namespace_id: None,
             holder_pid: None,
@@ -455,6 +631,23 @@ impl VmManager {
             memory_read_ahead: None,
             log_follower: None,
         }
+    }
+
+    /// [`Self::new`] with the VMM's log where [`firecracker_log`] put it, held to its cap.
+    pub fn with_log(
+        vm_id: String,
+        socket_path: PathBuf,
+        log: FirecrackerLog,
+        decision: crate::confine::Decision,
+    ) -> Self {
+        let mut vm = Self::new(vm_id, socket_path, Some(log.path), decision);
+        vm.log_cap = log.cap;
+        vm
+    }
+
+    /// The file Firecracker writes its log to (`--log-path`), if it has one.
+    pub fn log_path(&self) -> Option<&Path> {
+        self.log_path.as_deref()
     }
 
     /// Mark the snapshot memory file this VMM maps in use for as long as this VMM process
@@ -1157,6 +1350,7 @@ impl VmManager {
         let follower = Arc::new(Mutex::new(FirecrackerLogFollower::new(
             path,
             self.vm_id.clone(),
+            self.log_cap,
         )));
         let polled = Arc::clone(&follower);
         let task = tokio::spawn(async move {
@@ -1512,7 +1706,7 @@ mod tests {
         let path = dir.path().join("firecracker.log");
         std::fs::write(&path, "").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let mut follower = FirecrackerLogFollower::new(path.clone(), "vm-test".to_string());
+        let mut follower = FirecrackerLogFollower::new(path.clone(), "vm-test".to_string(), None);
         let refused = follower.poll(false);
         assert_eq!(refused.len(), 1, "{refused:?}");
         assert!(
@@ -1530,12 +1724,218 @@ mod tests {
     #[test]
     fn the_last_poll_says_when_the_log_never_appeared() {
         let dir = tempfile::tempdir().unwrap();
-        let mut follower =
-            FirecrackerLogFollower::new(dir.path().join("firecracker.log"), "vm-test".to_string());
+        let mut follower = FirecrackerLogFollower::new(
+            dir.path().join("firecracker.log"),
+            "vm-test".to_string(),
+            None,
+        );
         assert!(follower.poll(false).is_empty());
         let last = follower.poll(true);
         assert_eq!(last.len(), 1, "{last:?}");
         assert!(last[0].contains("never created"), "{last:?}");
+    }
+
+    /// Below Debug, Firecracker's log goes to the VM's runtime directory (tmpfs), held to
+    /// [`FIRECRACKER_LOG_RUNTIME_CAP`]. At Debug it stays on the store, whole: Firecracker
+    /// writes one line per vsock packet, gigabytes an hour, which tmpfs cannot hold.
+    #[test]
+    fn each_log_level_puts_firecrackers_log_where_it_belongs() {
+        let runtime = Path::new("/run/fcvm/vm/3c/0123456789ab");
+        let disk = Path::new("/store/vm-disks/3c/vm-0123456789abcdef");
+        let in_runtime = FirecrackerLog {
+            path: runtime.join(FIRECRACKER_LOG),
+            cap: Some(FIRECRACKER_LOG_RUNTIME_CAP),
+        };
+        let on_store = FirecrackerLog {
+            path: disk.join(FIRECRACKER_LOG),
+            cap: None,
+        };
+        // What the environment names, through the parse `firecracker_log` reads it with.
+        for (requested, expected) in [
+            (None, &in_runtime),
+            (Some(""), &in_runtime),
+            (Some("Error"), &in_runtime),
+            (Some("warning"), &in_runtime),
+            (Some("Info"), &in_runtime),
+            (Some("debug"), &on_store),
+            (Some("Debug"), &on_store),
+        ] {
+            let level = firecracker_log_level(requested).unwrap();
+            assert_eq!(
+                &firecracker_log_at(level, runtime, disk),
+                expected,
+                "FCVM_FIRECRACKER_LOG_LEVEL={requested:?}"
+            );
+        }
+    }
+
+    /// A directory on tmpfs when the host has one (the runtime directory is tmpfs), else the
+    /// default temporary directory.
+    fn tmpfs_dir() -> tempfile::TempDir {
+        tempfile::tempdir_in("/dev/shm").unwrap_or_else(|_| tempfile::tempdir().unwrap())
+    }
+
+    /// A log with a cap is held to it while Firecracker keeps writing at its own offset: the
+    /// follower drops the oldest part, says so the first time and at the end, still repeats an
+    /// ERROR line written after the drop, and the teardown copy starts after the dropped part
+    /// with a line that says how much was dropped.
+    ///
+    /// RED BEFORE THE FIX: nothing dropped anything, so the file held all it was written.
+    #[tokio::test]
+    async fn the_follower_holds_a_log_to_its_cap_and_says_so() {
+        use std::io::Write;
+        use std::os::unix::fs::MetadataExt;
+        const CAP: u64 = 64 << 10;
+        let dir = tmpfs_dir();
+        let path = dir.path().join(FIRECRACKER_LOG);
+        // Firecracker's descriptor: opened for writing without O_APPEND, written at its own
+        // offset, never reopened.
+        let mut vmm = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let line = |n: usize| {
+            format!(
+                "2026-12-13T00:00:00.000000000 [anonymous-instance:main:INFO:src/vmm/src/lib.rs:1] \
+                 request {n:08} took 12 us\n"
+            )
+        };
+        let mut written = 0u64;
+        let mut write = |vmm: &mut std::fs::File, text: &str| {
+            vmm.write_all(text.as_bytes()).unwrap();
+            written += text.len() as u64;
+        };
+        for n in 0..8192 {
+            write(&mut vmm, &line(n));
+        }
+        let mut follower =
+            FirecrackerLogFollower::new(path.clone(), "vm-test".to_string(), Some(CAP));
+        let first = follower.poll(false);
+        assert!(
+            first.iter().any(|m| m.contains("passed the 64 KiB")),
+            "{first:?}"
+        );
+        let held = |path: &Path| std::fs::metadata(path).unwrap().blocks() * 512;
+        assert!(
+            held(&path) <= CAP + 2 * FIRECRACKER_LOG_DROP_GRANULE,
+            "{} bytes held of a log capped at {CAP}, {written} written",
+            held(&path)
+        );
+
+        // Firecracker writes on at its offset; an error it logs now is still repeated.
+        write(&mut vmm, &format!("{BLOCK_ENOSPC}\n"));
+        for n in 8192..16384 {
+            write(&mut vmm, &line(n));
+        }
+        let second = follower.poll(false);
+        assert_eq!(
+            second,
+            vec![format!("Firecracker logged an error: {BLOCK_ENOSPC}")],
+            "the first drop is announced once"
+        );
+        assert!(held(&path) <= CAP + 2 * FIRECRACKER_LOG_DROP_GRANULE);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), written);
+        let last = follower.poll(true);
+        assert!(
+            last.iter()
+                .any(|m| m.starts_with("dropped the oldest ") && m.contains("to hold it to 64 KiB")),
+            "{last:?}"
+        );
+
+        // Teardown's copy starts after the dropped part and says how much it was.
+        let dest = dir.path().join("kept.log");
+        crate::commands::common::publish_log(&path, &dest, Some(16 << 20))
+            .await
+            .unwrap();
+        let kept = std::fs::read(&dest).unwrap();
+        assert!(
+            !kept.contains(&0),
+            "the copy holds the dropped part's zeros"
+        );
+        let text = String::from_utf8(kept).unwrap();
+        let mut lines = text.lines();
+        let not_kept = lines.next().unwrap();
+        assert!(
+            not_kept.starts_with("fcvm: the first ")
+                && not_kept.ends_with(&format!(" of this log's {written} bytes were not kept")),
+            "{not_kept}"
+        );
+        let dropped = lines.next().unwrap();
+        assert!(
+            dropped.starts_with("fcvm: ")
+                && dropped.ends_with(
+                    " of them were dropped while the VM ran, to hold the log in the VM's \
+                     runtime directory to its cap"
+                ),
+            "{dropped}"
+        );
+        // Whole lines from there on, to the last one written.
+        let rest: Vec<&str> = lines.collect();
+        assert!(rest.len() > 100, "{} lines kept", rest.len());
+        assert!(
+            rest.iter()
+                .all(|l| l.len() + 1 == line(0).len() && l.ends_with(" took 12 us")),
+            "a kept line is not a whole one"
+        );
+        assert!(text.ends_with(&line(16383)));
+        assert!((text.len() as u64) < CAP + 2 * FIRECRACKER_LOG_DROP_GRANULE + 256);
+    }
+
+    /// The cap drops only what the follower has read. A backlog larger than one read
+    /// ([`FIRECRACKER_LOG_READ_MAX`]) with an ERROR line past the first read: the first poll
+    /// reads 16 MiB, and the drop it makes must stop there, so the next poll still finds the
+    /// error.
+    ///
+    /// RED BEFORE THE FIX: the drop reached the file's last `cap` bytes, past the unread error,
+    /// and moved the reading past it, so the error was never repeated.
+    #[test]
+    fn the_cap_drops_nothing_the_follower_has_not_read() {
+        use std::io::Write;
+        const CAP: u64 = 64 << 10;
+        let dir = tmpfs_dir();
+        let path = dir.path().join(FIRECRACKER_LOG);
+        let mut vmm = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let info =
+            "2026-12-13T00:00:00.000000000 [anonymous-instance:main:INFO:src/vmm/src/lib.rs:1] \
+                    request took 12 us\n";
+        let mut text = String::new();
+        while (text.len() as u64) < FIRECRACKER_LOG_READ_MAX + (1 << 20) {
+            text.push_str(info);
+        }
+        text.push_str(BLOCK_ENOSPC);
+        text.push('\n');
+        for _ in 0..4096 {
+            text.push_str(info);
+        }
+        vmm.write_all(text.as_bytes()).unwrap();
+        let mut follower =
+            FirecrackerLogFollower::new(path.clone(), "vm-test".to_string(), Some(CAP));
+        let first = follower.poll(false);
+        assert!(
+            !first.iter().any(|m| m.contains("Failed to execute")),
+            "the first poll reads only {FIRECRACKER_LOG_READ_MAX} bytes: {first:?}"
+        );
+        let dropped = follower.cap.as_ref().unwrap().dropped;
+        assert!(
+            dropped <= follower.errors.offset,
+            "dropped {dropped} bytes, past the {} the follower read",
+            follower.errors.offset
+        );
+        let second = follower.poll(false);
+        assert!(
+            second
+                .iter()
+                .any(|m| m == &format!("Firecracker logged an error: {BLOCK_ENOSPC}")),
+            "{second:?}"
+        );
     }
 
     #[test]
@@ -1543,7 +1943,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("firecracker.log");
         std::fs::create_dir(&path).unwrap();
-        let mut follower = FirecrackerLogFollower::new(path, "vm-test".to_string());
+        let mut follower = FirecrackerLogFollower::new(path, "vm-test".to_string(), None);
         let first = follower.poll(false);
         assert_eq!(first.len(), 1, "{first:?}");
         assert!(first[0].contains("not a regular file"), "{first:?}");
@@ -1555,7 +1955,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("firecracker.log");
         nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
-        let mut follower = FirecrackerLogFollower::new(path.clone(), "vm-test".to_string());
+        let mut follower = FirecrackerLogFollower::new(path.clone(), "vm-test".to_string(), None);
         let (done, polled) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = done.send(follower.poll(true));
@@ -1594,7 +1994,7 @@ mod tests {
         let backlog = format!("{INFO_LINE}\n")
             .repeat((FIRECRACKER_LOG_READ_MAX as usize / (INFO_LINE.len() + 1)) + 10);
         std::fs::write(&path, format!("{backlog}{BLOCK_ENOSPC}\n")).unwrap();
-        let mut follower = FirecrackerLogFollower::new(path, "vm-test".to_string());
+        let mut follower = FirecrackerLogFollower::new(path, "vm-test".to_string(), None);
         assert_eq!(
             follower.poll(true),
             vec![format!("Firecracker logged an error: {BLOCK_ENOSPC}")]
@@ -1618,7 +2018,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("firecracker.log");
         std::fs::write(&path, format!("{INFO_LINE}\n")).unwrap();
-        let mut follower = FirecrackerLogFollower::new(path.clone(), "vm-test".to_string());
+        let mut follower = FirecrackerLogFollower::new(path.clone(), "vm-test".to_string(), None);
         assert!(follower.poll(true).is_empty());
         // A read the stopped follower's task had already queued runs after the relaunch emptied
         // the log and the next process wrote an error: that error is the new follower's.
@@ -1677,7 +2077,7 @@ mod tests {
             format!("{BLOCK_ENOSPC}\n").repeat(REPEATED_FIRECRACKER_ERRORS + 5),
         )
         .unwrap();
-        let mut follower = FirecrackerLogFollower::new(path, "vm-test".to_string());
+        let mut follower = FirecrackerLogFollower::new(path, "vm-test".to_string(), None);
         assert_eq!(follower.poll(false).len(), REPEATED_FIRECRACKER_ERRORS);
         // Reading a directory fails with EISDIR.
         follower.file = Some(std::fs::File::open(dir.path()).unwrap());

@@ -2237,8 +2237,9 @@ How it works:
 - Path printed at end: `📋 Debug log: /tmp/fcvm-test-logs/{name}-{timestamp}.log`
 - CI uploads `/tmp/fcvm-test-logs/` as artifacts (7 day retention)
 - Tests add `--setup` flag automatically, so missing initrd auto-creates
-- Firecracker's own log (`firecracker.log` in the VM's data directory) is written at `Info`.
-  Teardown copies its last 16 MiB to `/tmp/fcvm-firecracker-<vm_id>.log` only when
+- Firecracker's own log (`firecracker.log`) is written at `Info`, in the VM's runtime
+  directory (tmpfs), where fcvm keeps its last 1 MiB; at `Debug` it is in the VM's disk
+  directory on the store, whole (`firecracker::firecracker_log`). Teardown copies its last 16 MiB to `/tmp/fcvm-firecracker-<vm_id>.log` only when
   `FCVM_KEEP_FIRECRACKER_LOG` is set (the test helpers set it); otherwise every exit would add
   a file to one flat directory, 150,196 files (1.3 GB) on a start-rate host.
   `FCVM_FIRECRACKER_LOG_LEVEL=Debug` raises it, and then the vsock muxer logs one line per
@@ -3291,14 +3292,14 @@ the first of:
   `root_and_the_stores_owner_each_start_on_a_runtime_directory_the_other_made` runs root
   and a store's owner through both, in both orders.
 
-**Layout** (`src/state/manager.rs`, layout 3). No directory takes every VM's writes and no
+**Layout** (`src/state/manager.rs`, layout 4). No directory takes every VM's writes and no
 lock is host-wide: a create or a rename holds its directory's lock exclusively, and with
 every state in one directory under one `names.lock`, clones starting together queued on
 both.
 
 ```
 <runtime_dir>/state/                    # paths::state_dir(), in the runtime directory
-├── layout                              # "3"
+├── layout                              # "4"
 ├── vms/<bb>/vm-abc123.json            # { vm_id, pid, pid_start_time, name, ... }
 ├── vms/<bb>/vm-abc123.json.lock       # per-VM flock; .json.tmp while a write runs
 ├── names/<bb>/<sha256 of name>/       # a name slot: a directory with one token in it
@@ -3363,12 +3364,19 @@ both.
   refused. **A store of layout 2** (marker `2`, the same families in 16 buckets named by
   one hex digit) is refused the same way while a VM of it runs (a state is found through
   its file or its lock file, as in `list_vms`), and a launch with none running writes the
-  marker `3` and then removes what of layout 2 belongs to no running VM, and each
+  marker `4` and then removes what of layout 2 belongs to no running VM, and each
   one-digit bucket that leaves empty (`remove_what_layout_2_left`). A layout 2 build
-  refuses a store marked `3`. One whose launch checked the marker before it changed can
+  refuses a store marked `4`. One whose launch checked the marker before it changed can
   still write a state afterwards: nothing of it is removed, and every layout check looks
   the 16 buckets of `vms/` up by name, so the next command refuses the store while that
-  VM runs. Do not run two fcvm builds of different layouts on one store.
+  VM runs. **A store of layout 3** (marker `3`) has this layout's files; its fcvm takes a
+  VM's snapshot lock in the VM's disk directory, where this layout takes it in the runtime
+  directory, so a snapshot or `fcvm balloon` of this build would not wait for that fcvm's
+  snapshot. Every command refuses it while a VM in `vms/` runs, and a launch with none
+  running writes the marker `4`, which layout 3's build refuses. Nothing is removed: an
+  exited VM's state is the sweep's. A layout 3 launch that checked the marker before it
+  changed writes a state this build cannot tell from its own. Do not run two fcvm builds
+  of different layouts on one store.
 - **Liveness is read from the caller's own /proc** (`process_liveness`): a state directory
   is used from one PID namespace, which holds because each nesting level has its own data
   directory. Only "no such process" (or a zombie, or another start time) is dead; a /proc
@@ -4397,8 +4405,7 @@ data_dir (default: /mnt/fcvm-btrfs, override per nesting level)
 │   ├── disks/                    # CoW reflink copies or a subvolume snapshot, extra disks, --disk-dir images
 │   ├── disk-dir-staging/         # a --disk-dir copy while its image is built
 │   ├── ch-restore/               # a Cloud Hypervisor clone's copy of its snapshot's files
-│   ├── firecracker.log, ch-console.log, container.log  # the VMM log (unbounded), the CH console, a prepare's output
-│   └── snapshot.lock             # the per-VM snapshot lock
+│   └── firecracker.log, ch-console.log, container.log  # Firecracker's log at Debug and Cloud Hypervisor's, the CH console, a prepare's output
 ├── state/{layout,runtime}        # which runtime directory holds this store's VM states
 ├── reclaim/{euid}/<b>/{id}.json   # what a live fcvm made on the host, in buckets; a dead one's is reclaimed by the first launch 1 s or more after the last sweep began, or the next setup, snapshot import or export (src/reclaim.rs)
 ├── pmem/{sha}.img                # --pmem copies, one per image content and owner, read-only
@@ -4411,7 +4418,9 @@ runtime_dir (/run/fcvm-<uid>/<key of data_dir>/boot-<boot>, or <data_dir>/run/bo
 ├── state/vms/<bb>/{vm_id}.json   # VM state files, in 256 buckets
 ├── vm/<16 hex digits of vm_id>/  # a VM's runtime directory, paths::vm_runtime_dir: firecracker.sock,
 │                                 # vsock.sock and vsock.sock_<port>, pasta.pid, container-ready,
-│                                 # container-exit, the memory server's socket and failure note, rdp/
+│                                 # container-exit, the memory server's socket and failure note, rdp/,
+│                                 # snapshot.lock (the per-VM snapshot lock), and Firecracker's
+│                                 # firecracker.log below Debug, held to its last 1 MiB
 └── netpool/<user>/               # the namespace pool's socket and lock
 ```
 

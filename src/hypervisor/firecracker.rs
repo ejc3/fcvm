@@ -38,11 +38,11 @@ impl FirecrackerBackend {
     pub fn new(
         vm_id: String,
         socket_path: PathBuf,
-        log_path: Option<PathBuf>,
+        log: crate::firecracker::vm::FirecrackerLog,
         decision: crate::confine::Decision,
     ) -> Self {
         Self {
-            vm: VmManager::new(vm_id, socket_path, log_path, decision),
+            vm: VmManager::with_log(vm_id, socket_path, log, decision),
             vsock_path: None,
             pci_transport: false,
             drive_queue: api::DriveQueue::VmmThread,
@@ -85,6 +85,10 @@ impl Hypervisor for FirecrackerBackend {
 
     fn capabilities(&self) -> Capabilities {
         Capabilities::firecracker()
+    }
+
+    fn vmm_log_path(&self) -> Option<&std::path::Path> {
+        self.vm.log_path()
     }
 
     async fn spawn(&mut self, spec: &ProcessSpec) -> Result<()> {

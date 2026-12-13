@@ -2049,3 +2049,79 @@ async fn test_first_firecracker_log_line_from_the_api_thread_rootless() -> Resul
     let _ = child.wait().await;
     result
 }
+
+/// Where a VM's Firecracker log is while it runs, at `level`, and that teardown still copies it
+/// to `/tmp/fcvm-firecracker-<vm_id>.log`, where CI collects the VMM logs it uploads. Below
+/// Debug the log is in the VM's runtime directory (tmpfs) and the store holds none; at Debug it
+/// is on the store and the runtime directory holds none.
+async fn firecracker_log_is_placed_and_kept(level: &str, on_store: bool) -> Result<()> {
+    let (vm_name, _, _, _) = common::unique_names(&format!("fclog-{}", level.to_lowercase()));
+    let (mut child, fcvm_pid) = common::spawn_fcvm_with_env(
+        &[
+            "podman",
+            "run",
+            "--name",
+            &vm_name,
+            "--network",
+            "rootless",
+            common::TEST_IMAGE,
+        ],
+        &[("FCVM_FIRECRACKER_LOG_LEVEL", level)],
+    )
+    .await
+    .with_context(|| format!("spawning fcvm podman run with Firecracker logging at {level}"))?;
+    let placed = async {
+        common::poll_health_by_pid(fcvm_pid, 300).await?;
+        let state = fcvm::state::StateManager::new(fcvm::paths::state_dir())
+            .load_state_by_pid(fcvm_pid)
+            .await
+            .with_context(|| format!("loading the state of fcvm process {fcvm_pid}"))?;
+        let in_runtime = state
+            .vm_runtime_dir()
+            .join(fcvm::firecracker::FIRECRACKER_LOG);
+        let in_store = state.vm_disk_dir().join(fcvm::firecracker::FIRECRACKER_LOG);
+        let (placed, absent) = if on_store {
+            (in_store, in_runtime)
+        } else {
+            (in_runtime, in_store)
+        };
+        let log = std::fs::read_to_string(&placed)
+            .with_context(|| format!("reading {} at {level}", placed.display()))?;
+        anyhow::ensure!(
+            log.contains(":INFO:"),
+            "{} holds no INFO line at {level}",
+            placed.display()
+        );
+        anyhow::ensure!(
+            !absent.exists(),
+            "{} exists at {level}, beside {}",
+            absent.display(),
+            placed.display()
+        );
+        Ok(state.vm_id)
+    }
+    .await;
+    common::kill_process(fcvm_pid).await;
+    let _ = child.wait().await;
+    let vm_id = placed?;
+    let kept = std::path::PathBuf::from(format!("/tmp/fcvm-firecracker-{vm_id}.log"));
+    let copy = std::fs::read_to_string(&kept)
+        .with_context(|| format!("teardown kept no Firecracker log at {}", kept.display()));
+    let _ = std::fs::remove_file(&kept);
+    anyhow::ensure!(
+        copy?.contains(":INFO:"),
+        "the copy teardown kept at {} holds no INFO line",
+        kept.display()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_firecracker_log_at_info_is_in_the_runtime_dir_rootless() -> Result<()> {
+    firecracker_log_is_placed_and_kept("Info", false).await
+}
+
+#[tokio::test]
+async fn test_firecracker_log_at_debug_is_on_the_store_rootless() -> Result<()> {
+    firecracker_log_is_placed_and_kept("Debug", true).await
+}

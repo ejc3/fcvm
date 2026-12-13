@@ -4,12 +4,14 @@
 //!   initrds and image exports, shared by every data directory.
 //! - The data directory (`data_dir`), on the store: what outlives a process and a reboot.
 //!   Snapshots, owner records (`crate::reclaim`), and each VM's disk directory
-//!   (`vm_disk_dir`, `vm-disks/<bucket>/<vm_id>`), which holds its disks and logs.
+//!   (`vm_disk_dir`, `vm-disks/<bucket>/<vm_id>`), which holds its disks and the logs its
+//!   runtime directory does not.
 //! - The runtime directory (`runtime_dir`, `crate::runtime_dir`), on tmpfs where it can be:
 //!   what describes running processes only. VM states, the namespace pool, and each VM's
 //!   runtime directory (`vm_runtime_dir`, `<runtime>/vm/<bucket>/<12 hex digits of the id>`), which
-//!   holds its sockets and markers. A start creates a dozen entries there; on the store each
-//!   create waited for the btrfs transaction commit that clone disk snapshots start.
+//!   holds its sockets, markers, snapshot lock and, below Debug, Firecracker's log. A start
+//!   creates a dozen entries there; on the store each create waited for the btrfs transaction
+//!   commit that clone disk snapshots start.
 //!
 //! A VM's two directories are recorded in its state (`VmConfig::vm_runtime_dir`,
 //! `VmConfig::vm_disk_dir`) and with its owner before either is made.
@@ -658,9 +660,10 @@ fn vm_runtime_name(vm_id: &str) -> &str {
 /// Both directories of one VM ([`vm_disk_dir`], [`vm_runtime_dir`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmDirs {
-    /// On tmpfs: sockets, markers, the failure note.
+    /// On tmpfs: sockets, markers, the failure note, the snapshot lock, and Firecracker's log
+    /// below Debug (`crate::firecracker::firecracker_log`).
     pub runtime: PathBuf,
-    /// On the store: disks and logs.
+    /// On the store: disks, and the logs the runtime directory does not hold.
     pub disk: PathBuf,
 }
 

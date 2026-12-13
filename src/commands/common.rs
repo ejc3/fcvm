@@ -2356,7 +2356,8 @@ pub struct CleanupContext {
     pub volume_tables: Vec<crate::volume::TableSource>,
     /// The VM's runtime directory (`paths::vm_runtime_dir`): sockets and markers.
     pub data_dir: PathBuf,
-    /// The VM's disk directory (`paths::vm_disk_dir`): disks and logs.
+    /// The VM's disk directory (`paths::vm_disk_dir`): disks, and the logs the runtime
+    /// directory does not hold.
     pub disk_dir: PathBuf,
     pub health_cancel_token: Option<tokio_util::sync::CancellationToken>,
     pub health_monitor_handle: Option<JoinHandle<()>>,
@@ -2567,26 +2568,37 @@ fn keep_firecracker_log() -> bool {
     std::env::var(KEEP_FIRECRACKER_LOG_ENV).is_ok_and(|v| !v.is_empty() && v != "0")
 }
 
-/// Copy a VM's logs into `dest_dir` as `fcvm-<kind>-<vm_id>.log`: the Firecracker log (only when
-/// `keep_firecracker`, for debugging snapshot restore failures) and the container output a `podman prepare` kept, which it
-/// forwards nowhere else. A Firecracker log that cannot be copied is logged; container output that
-/// cannot be copied is an error, because it is lost once the directory is removed.
+/// Copy a VM's logs into `dest_dir` as `fcvm-<kind>-<vm_id>.log`: the VMM log at `vmm_log`, where
+/// the VMM was told to write it (only when `keep_firecracker`, for debugging snapshot restore
+/// failures), and the container output a `podman prepare` kept in `disk_dir`, which it forwards
+/// nowhere else. A VMM log that cannot be copied is logged; container output that cannot be
+/// copied is an error, because it is lost once the directory is removed.
 async fn save_vm_logs(
-    data_dir: &Path,
+    vmm_log: Option<&Path>,
+    disk_dir: &Path,
     vm_id: &str,
     dest_dir: &Path,
     keep_firecracker: bool,
 ) -> Result<()> {
     let mut lost = Vec::new();
-    for (name, kind) in [
-        ("firecracker.log", "firecracker"),
-        (super::podman::CONTAINER_LOG, "container"),
-        (super::podman::CONTAINER_LOG_ROTATED, "container.1"),
-    ] {
+    let logs = [
+        (vmm_log.map(Path::to_path_buf), "firecracker"),
+        (
+            Some(disk_dir.join(super::podman::CONTAINER_LOG)),
+            "container",
+        ),
+        (
+            Some(disk_dir.join(super::podman::CONTAINER_LOG_ROTATED)),
+            "container.1",
+        ),
+    ];
+    for (src, kind) in logs {
         if kind == "firecracker" && !keep_firecracker {
             continue;
         }
-        let src = data_dir.join(name);
+        let Some(src) = src else {
+            continue;
+        };
         if !src.exists() {
             continue;
         }
@@ -2614,6 +2626,22 @@ async fn save_vm_logs(
 /// level a whole log is far below it (the largest of 382 kept on one test host was 129 KiB).
 pub(crate) const FIRECRACKER_LOG_KEPT: u64 = 16 << 20;
 
+/// Where the data of `file`, `len` bytes long, starts: after the hole at its start, if it has
+/// one. A file that is all hole starts at its end. A filesystem that cannot say
+/// (`SEEK_DATA` refused) is read as having none.
+fn first_data(file: &tokio::fs::File, len: u64) -> u64 {
+    use std::os::fd::AsRawFd;
+    // SAFETY: lseek on a descriptor `file` owns, with no pointers.
+    let at = unsafe { libc::lseek(file.as_raw_fd(), 0, libc::SEEK_DATA) };
+    if at >= 0 {
+        (at as u64).min(len)
+    } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO) {
+        len
+    } else {
+        0
+    }
+}
+
 /// Where teardown copies a VM's log of `kind` (`firecracker`, `container`, `container.1`).
 pub(crate) fn saved_log_path(dest_dir: &Path, kind: &str, vm_id: &str) -> PathBuf {
     dest_dir.join(format!("fcvm-{kind}-{vm_id}.log"))
@@ -2625,7 +2653,10 @@ pub(crate) fn saved_log_path(dest_dir: &Path, kind: &str, vm_id: &str) -> PathBu
 /// so a symlink planted at the name cannot make fcvm (often root) overwrite the file it points to.
 ///
 /// With `keep`, a `src` longer than that many bytes is copied from its end: from the first whole
-/// line in its last `keep` bytes, after a line saying how much was left out.
+/// line in its last `keep` bytes, after a line saying how much was left out. A `src` whose start
+/// was dropped while it was written (a hole, as [`crate::firecracker::vm`]'s cap on a log in the
+/// runtime directory leaves) is copied from the first whole line after the hole, and a second
+/// line says how much was dropped.
 pub(crate) async fn publish_log(
     src: &std::path::Path,
     dest: &std::path::Path,
@@ -2646,11 +2677,13 @@ pub(crate) async fn publish_log(
     let copied = async {
         let mut input = tokio::fs::File::open(src).await?;
         let len = input.metadata().await?.len();
-        match keep {
-            Some(keep) if len > keep => {
+        let dropped = first_data(&input, len);
+        let cut = keep.map_or(0, |keep| len.saturating_sub(keep)).max(dropped);
+        match cut {
+            cut if cut > 0 => {
                 // The byte before the cut says whether the cut lands inside a line: when it is
                 // a newline the kept bytes start with a whole line, and nothing more is skipped.
-                input.seek(std::io::SeekFrom::Start(len - keep - 1)).await?;
+                input.seek(std::io::SeekFrom::Start(cut - 1)).await?;
                 let mut before = [0u8; 1];
                 input.read_exact(&mut before).await?;
                 let mut input = tokio::io::BufReader::new(input);
@@ -2659,14 +2692,17 @@ pub(crate) async fn publish_log(
                     let mut partial = Vec::new();
                     skipped = input.read_until(b'\n', &mut partial).await? as u64;
                 }
-                out.write_all(
-                    format!(
-                        "fcvm: the first {} of this log's {len} bytes were not kept\n",
-                        len - keep + skipped
-                    )
-                    .as_bytes(),
-                )
-                .await?;
+                let mut note = format!(
+                    "fcvm: the first {} of this log's {len} bytes were not kept\n",
+                    cut + skipped
+                );
+                if dropped > 0 {
+                    note.push_str(&format!(
+                        "fcvm: {dropped} of them were dropped while the VM ran, to hold the log \
+                         in the VM's runtime directory to its cap\n"
+                    ));
+                }
+                out.write_all(note.as_bytes()).await?;
                 tokio::io::copy(&mut input, &mut out).await?;
             }
             _ => {
@@ -2707,6 +2743,9 @@ async fn cleanup_vm_inner(
     let cleanup_start = std::time::Instant::now();
     let cpu_before = reaped_children_cpu();
     let mut failures = CleanupFailures::default();
+    // Where the VMM was told to write its log: the runtime or the disk directory
+    // (`crate::firecracker::firecracker_log`).
+    let vmm_log = vm_manager.vmm_log_path().map(Path::to_path_buf);
     info!("cleaning up resources");
 
     // --- Phase 1: signal everything. No `await` until all signals are out. -------------
@@ -2851,6 +2890,7 @@ async fn cleanup_vm_inner(
     let data_dir_removed = async {
         // The logs are copied out BEFORE removing the directory they live in.
         let saved = save_vm_logs(
+            vmm_log.as_deref(),
             &disk_dir,
             &vm_id,
             std::path::Path::new("/tmp"),
@@ -3356,9 +3396,9 @@ fn balloon_target_failure(error: anyhow::Error, target_mib: u32) -> anyhow::Erro
 /// another process has just changed.
 pub(crate) async fn require_active_balloon(
     client: &crate::firecracker::FirecrackerClient,
-    disk_path: &Path,
+    vm_runtime_dir: &Path,
 ) -> Result<()> {
-    let _snapshot_lock = acquire_vm_snapshot_lock(disk_path).await?;
+    let _snapshot_lock = acquire_vm_snapshot_lock(vm_runtime_dir).await?;
     let device = client
         .balloon_device()
         .await
@@ -4615,6 +4655,9 @@ pub async fn restore_from_snapshot(
     let (firecracker_bin, firecracker_version) =
         restore_firecracker_bin(runtime_config, &firecracker_choice, vm_state)?;
     tap_queue_needs_its_capability(network_config.tap_fd, firecracker_version)?;
+    // The log's place depends on FCVM_FIRECRACKER_LOG_LEVEL, which can be invalid for a
+    // library caller (the CLI checks it first): resolve it here too, before the holder exists.
+    let firecracker_log = crate::firecracker::firecracker_log(data_dir, disk_dir)?;
     let clone_vsock_socket_path = vm_state
         .config
         .vsock_socket_path
@@ -4667,11 +4710,10 @@ pub async fn restore_from_snapshot(
     }
     let holder_pid_for_post_start = substrate.holder_pid_for_post_start;
 
-    let fc_log_path = disk_dir.join("firecracker.log");
-    let mut vm_manager = VmManager::new(
+    let mut vm_manager = VmManager::with_log(
         vm_id.to_string(),
         socket_path.to_path_buf(),
-        Some(fc_log_path),
+        firecracker_log,
         decision.clone(),
     );
     vm_manager.set_vm_name(vm_name.to_string());
@@ -6139,8 +6181,12 @@ pub async fn unless_cancelled<T>(
     }
 }
 
-pub async fn acquire_vm_snapshot_lock(disk_path: &Path) -> Result<std::fs::File> {
-    lock_vm_snapshots(disk_path, None)
+/// The per-VM snapshot lock of the VM whose runtime directory is `vm_runtime_dir`, waiting
+/// for it. Every taker passes the directory the VM's state records
+/// ([`crate::state::VmState::vm_runtime_dir`]), which is the one the VM's own fcvm started
+/// it in, so all of them open one file ([`vm_snapshot_lock_path`]).
+pub async fn acquire_vm_snapshot_lock(vm_runtime_dir: &Path) -> Result<std::fs::File> {
+    lock_vm_snapshots(vm_runtime_dir, None)
         .await?
         .context("the wait for the per-VM snapshot lock ended without the lock")
 }
@@ -6151,21 +6197,27 @@ pub async fn acquire_vm_snapshot_lock(disk_path: &Path) -> Result<std::fs::File>
 /// `fcvm balloon` takes it to set a target, and a snapshot of a large VM holds
 /// the lock for minutes.
 pub async fn acquire_vm_snapshot_lock_within(
-    disk_path: &Path,
+    vm_runtime_dir: &Path,
     wait: std::time::Duration,
 ) -> Result<Option<std::fs::File>> {
-    lock_vm_snapshots(disk_path, Some(std::time::Instant::now() + wait)).await
+    lock_vm_snapshots(vm_runtime_dir, Some(std::time::Instant::now() + wait)).await
+}
+
+/// The per-VM snapshot lock's file: `snapshot.lock` in the VM's runtime directory.
+///
+/// It was in the VM's disk directory, `vm-disks/<bucket>/<vm_id>` on the store, where its
+/// create at every start joined the running btrfs transaction and waited for the commit a
+/// clone's subvolume snapshot starts. In the runtime directory (tmpfs) nothing waits. The
+/// lock lives as long as the VM: teardown removes the runtime directory with the VM.
+pub fn vm_snapshot_lock_path(vm_runtime_dir: &Path) -> PathBuf {
+    vm_runtime_dir.join("snapshot.lock")
 }
 
 async fn lock_vm_snapshots(
-    disk_path: &Path,
+    vm_runtime_dir: &Path,
     give_up_at: Option<std::time::Instant>,
 ) -> Result<Option<std::fs::File>> {
-    let vm_dir = disk_path
-        .parent()
-        .and_then(|p| p.parent())
-        .ok_or_else(|| anyhow::anyhow!("cannot derive VM directory from disk path"))?;
-    let lock_path = vm_dir.join("snapshot.lock");
+    let lock_path = vm_snapshot_lock_path(vm_runtime_dir);
     let lock_file = open_lock_file(&lock_path)
         .with_context(|| format!("creating snapshot lock: {}", lock_path.display()))?;
     let mut noted_wait = false;
@@ -6230,7 +6282,7 @@ fn restore_publication_pending(state: &VmState) -> bool {
 /// balloon command) it waits as long as that takes, as it always did. Which of the two it
 /// is waiting behind is read from the VM's state, once a second.
 pub(crate) async fn acquire_vm_snapshot_lock_for_create(
-    disk_path: &Path,
+    vm_runtime_dir: &Path,
     state_manager: &StateManager,
     vm_id: &str,
     publication_limit: std::time::Duration,
@@ -6240,7 +6292,7 @@ pub(crate) async fn acquire_vm_snapshot_lock_for_create(
     let mut said = false;
     loop {
         let slice = LOOK.min(publication_limit.max(std::time::Duration::from_millis(1)));
-        if let Some(lock) = acquire_vm_snapshot_lock_within(disk_path, slice).await? {
+        if let Some(lock) = acquire_vm_snapshot_lock_within(vm_runtime_dir, slice).await? {
             return Ok(lock);
         }
         let Ok(state) = state_manager.load_state(vm_id).await else {
@@ -10544,6 +10596,30 @@ mod tests {
         }
     }
 
+    /// A restore resolves the VMM log's place, which fails on an invalid
+    /// `FCVM_FIRECRACKER_LOG_LEVEL`, before `prepare_clone_substrate` starts the rootless
+    /// holder. A `?` after that point returns past `cleanup_failed_clone_holder`, and the agent
+    /// registry keeps the holder's channel, so the holder outlives the failed restore.
+    ///
+    /// RED BEFORE THE FIX: the log was resolved where the VmManager is built, after the
+    /// substrate.
+    #[test]
+    fn a_restore_resolves_the_vmm_log_before_the_holder_starts() {
+        let source = include_str!("common.rs");
+        let restore = &source[source.find("pub async fn restore_from_snapshot(").unwrap()..];
+        let restore = &restore[..restore.find("\n}\n").unwrap()];
+        let log = restore
+            .find("crate::firecracker::firecracker_log(")
+            .expect("the restore resolves the VMM log");
+        let substrate = restore
+            .find("prepare_clone_substrate(")
+            .expect("the restore prepares the substrate");
+        assert!(
+            log < substrate,
+            "the VMM log is resolved after prepare_clone_substrate starts the holder"
+        );
+    }
+
     /// The extra disks a clone reflinks into its disk directory are made while holding one of
     /// the store's reflink slots, as the root disk's reflink is (#2311).
     #[test]
@@ -10854,15 +10930,15 @@ mod tests {
         use nix::sys::inotify::{AddWatchFlags, InitFlags, Inotify};
         let root = tempfile::tempdir().unwrap();
         let snapshot_dir = root.path().join("snap");
-        let disk = root.path().join("vm").join("disks").join("rootfs.raw");
-        std::fs::create_dir_all(disk.parent().unwrap()).unwrap();
+        let runtime = root.path().join("vm");
+        std::fs::create_dir_all(&runtime).unwrap();
         drop(
             acquire_snapshot_dir_lock(&snapshot_dir, false)
                 .await
                 .unwrap(),
         );
         drop(
-            acquire_vm_snapshot_lock_within(&disk, std::time::Duration::from_secs(1))
+            acquire_vm_snapshot_lock_within(&runtime, std::time::Duration::from_secs(1))
                 .await
                 .unwrap(),
         );
@@ -10876,7 +10952,7 @@ mod tests {
                 .unwrap(),
         );
         drop(
-            acquire_vm_snapshot_lock_within(&disk, std::time::Duration::from_secs(1))
+            acquire_vm_snapshot_lock_within(&runtime, std::time::Duration::from_secs(1))
                 .await
                 .unwrap(),
         );
@@ -10886,6 +10962,176 @@ mod tests {
             Err(error) => panic!("reading inotify events: {error}"),
         };
         assert!(modified.is_empty(), "lock files modified: {modified:?}");
+    }
+
+    const VM_SNAPSHOT_LOCK_CHILD: &str = "FCVM_TEST_VM_SNAPSHOT_LOCK_CHILD";
+    /// The child's exit codes: it got the lock, or it was refused within its wait.
+    const LOCK_TAKEN: i32 = 10;
+    const LOCK_REFUSED: i32 = 11;
+
+    /// Every taker of a VM's snapshot lock opens one file. The VM's own fcvm takes it from the
+    /// runtime directory it started the VM in and recorded; every other process
+    /// (`fcvm snapshot create`, `fcvm balloon`) takes it from the runtime directory the VM's
+    /// state records. Here this process holds the lock as the owner, and a second process
+    /// loads the state from disk and takes the lock as `fcvm balloon` does: it is refused while
+    /// the owner holds it, and gets it once the owner lets go.
+    #[test]
+    fn a_second_process_takes_the_vm_snapshot_lock_the_owner_holds() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        if let Some(root) = std::env::var_os(VM_SNAPSHOT_LOCK_CHILD) {
+            let root = PathBuf::from(root);
+            let taken = runtime.block_on(async {
+                let manager = crate::state::StateManager::new(root.join("state"));
+                let state = manager.load_state("vm-lockpair").await.unwrap();
+                acquire_vm_snapshot_lock_within(
+                    &state.vm_runtime_dir(),
+                    std::time::Duration::from_millis(300),
+                )
+                .await
+                .unwrap()
+            });
+            std::process::exit(if taken.is_some() {
+                LOCK_TAKEN
+            } else {
+                LOCK_REFUSED
+            });
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let vm_runtime_dir = root.path().join("run/vm/3c/lockpair");
+        let vm_disk_dir = root.path().join("store/vm-disks/3c/vm-lockpair");
+        std::fs::create_dir_all(&vm_runtime_dir).unwrap();
+        std::fs::create_dir_all(&vm_disk_dir).unwrap();
+        let held = runtime.block_on(async {
+            let manager = crate::state::StateManager::new(root.path().join("state"));
+            manager.init().await.unwrap();
+            let mut state = VmState::new(
+                "vm-lockpair".to_string(),
+                "alpine:latest".to_string(),
+                1,
+                512,
+            );
+            state.config.vm_runtime_dir = Some(vm_runtime_dir.clone());
+            state.config.vm_disk_dir = Some(vm_disk_dir.clone());
+            manager.save_state(&state).await.unwrap();
+            // The owner, from the directory it recorded.
+            acquire_vm_snapshot_lock(&vm_runtime_dir).await.unwrap()
+        });
+        let second = || {
+            std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "commands::common::tests::a_second_process_takes_the_vm_snapshot_lock_the_owner_holds",
+                    "--nocapture",
+                ])
+                .env(VM_SNAPSHOT_LOCK_CHILD, root.path())
+                .status()
+                .expect("running the second process")
+                .code()
+        };
+        assert_eq!(
+            second(),
+            Some(LOCK_REFUSED),
+            "a second process got the VM's snapshot lock while its owner held it: the two \
+             opened different files"
+        );
+        drop(held);
+        assert_eq!(
+            second(),
+            Some(LOCK_TAKEN),
+            "the second process did not get the lock once the owner let go"
+        );
+        assert!(vm_snapshot_lock_path(&vm_runtime_dir).exists());
+        assert!(
+            std::fs::read_dir(&vm_disk_dir).unwrap().next().is_none(),
+            "the lock was made on the store"
+        );
+    }
+
+    /// Every caller of the per-VM snapshot lock names the VM's runtime directory: as the
+    /// VM's state records it (`vm_state.vm_runtime_dir()`), or as the start that recorded it
+    /// holds it (`data_dir`), so all of them open the file [`vm_snapshot_lock_path`] names,
+    /// and nothing else names that file.
+    #[test]
+    fn every_taker_of_the_vm_snapshot_lock_names_the_runtime_directory() {
+        let sources = [
+            ("common.rs", include_str!("common.rs")),
+            ("snapshot.rs", include_str!("snapshot.rs")),
+            ("podman/snapshot.rs", include_str!("podman/snapshot.rs")),
+            ("podman/mod.rs", include_str!("podman/mod.rs")),
+            ("balloon.rs", include_str!("balloon.rs")),
+        ];
+        // The callee, and which argument names the directory.
+        let callees = [
+            ("acquire_vm_snapshot_lock(", 0),
+            ("acquire_vm_snapshot_lock_within(", 0),
+            ("acquire_vm_snapshot_lock_for_create(", 0),
+            ("require_active_balloon(", 1),
+            ("lock_for_set(", 0),
+        ];
+        let allowed = [
+            "&vm_state.vm_runtime_dir()",
+            "&data_dir",
+            "&ctx.data_dir",
+            "vm_runtime_dir",
+        ];
+        let mut calls = Vec::new();
+        let code_of = |source: &'static str| {
+            &source[..source
+                .find("#[cfg(test)]\nmod tests {")
+                .expect("a test module")]
+        };
+        for (name, source) in sources {
+            let code = code_of(source);
+            for (callee, argument) in callees {
+                for (at, _) in code.match_indices(callee) {
+                    let line_start = code[..at].rfind('\n').map_or(0, |i| i + 1);
+                    let line = code[line_start..at].trim_start();
+                    if line.starts_with("//") || code[..at].ends_with("fn ") {
+                        continue;
+                    }
+                    // Split the call's arguments at top-level commas, so an argument that is
+                    // itself a call (`&vm_state.vm_runtime_dir()`) keeps its parentheses.
+                    let mut depth = 0usize;
+                    let mut parts = vec![String::new()];
+                    for ch in code[at + callee.len()..].chars() {
+                        match ch {
+                            '(' | '[' | '{' => depth += 1,
+                            ')' | ']' | '}' if depth == 0 => break,
+                            ')' | ']' | '}' => depth -= 1,
+                            ',' if depth == 0 => {
+                                parts.push(String::new());
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        parts.last_mut().expect("one part at least").push(ch);
+                    }
+                    let named = parts
+                        .get(argument)
+                        .map(|part| part.trim().to_string())
+                        .unwrap_or_default();
+                    calls.push(format!("{name}: {callee}{named}"));
+                    assert!(
+                        allowed.contains(&named.as_str()),
+                        "{name}: {callee} names {named:?}, not the VM's runtime directory"
+                    );
+                }
+            }
+        }
+        assert!(
+            calls.len() >= 8,
+            "the scan found too few callers: {calls:?}"
+        );
+        let common = code_of(include_str!("common.rs"));
+        assert_eq!(
+            common.matches("\"snapshot.lock\"").count(),
+            1,
+            "the per-VM lock's name appears outside vm_snapshot_lock_path"
+        );
     }
 
     /// `with_extension` would map "app.v1" onto "app.creating", colliding with an
@@ -11283,21 +11529,21 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let manager = crate::state::StateManager::new(tmp.path().join("state"));
         manager.init().await.unwrap();
-        let disk = tmp.path().join("vm-held/disks/rootfs.raw");
-        std::fs::create_dir_all(disk.parent().unwrap()).unwrap();
+        let runtime = tmp.path().join("vm-held");
+        std::fs::create_dir_all(&runtime).unwrap();
         let vm_id = "vm-held";
         let limit = std::time::Duration::from_secs(1);
 
         // The owner: acknowledged, holding the lock, not yet published.
         let mut clone = saved_restoring_clone(&manager, vm_id).await;
-        let held = acquire_vm_snapshot_lock(&disk).await.unwrap();
+        let held = acquire_vm_snapshot_lock(&runtime).await.unwrap();
         publish_restore_acknowledged(&manager, &mut clone)
             .await
             .unwrap();
         let started = std::time::Instant::now();
         let gave_up = tokio::time::timeout(
             limit * 10,
-            acquire_vm_snapshot_lock_for_create(&disk, &manager, vm_id, limit),
+            acquire_vm_snapshot_lock_for_create(&runtime, &manager, vm_id, limit),
         )
         .await
         .expect("a create waited behind an owner that had not published, past its limit")
@@ -11312,7 +11558,7 @@ mod tests {
         );
 
         // Published while the create waits: it gets the lock when the owner lets go.
-        let waiting = acquire_vm_snapshot_lock_for_create(&disk, &manager, vm_id, limit);
+        let waiting = acquire_vm_snapshot_lock_for_create(&runtime, &manager, vm_id, limit);
         let owner = async {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             publish_lifecycle_ready(&manager, &mut clone).await.unwrap();
@@ -11323,7 +11569,7 @@ mod tests {
 
         // Behind another holder (here the lock just taken) there is no limit to run into:
         // the VM is published, so the wait is the ordinary one.
-        let waiting = acquire_vm_snapshot_lock_for_create(&disk, &manager, vm_id, limit);
+        let waiting = acquire_vm_snapshot_lock_for_create(&runtime, &manager, vm_id, limit);
         tokio::pin!(waiting);
         assert!(
             tokio::time::timeout(limit * 3, &mut waiting).await.is_err(),
@@ -17484,7 +17730,15 @@ mod publish_log_tests {
         std::fs::create_dir(&data).unwrap();
         std::fs::write(data.join("firecracker.log"), "fc\n").unwrap();
         assert!(
-            save_vm_logs(&data, "vm-x", &not_a_dir, true).await.is_ok(),
+            save_vm_logs(
+                Some(&data.join("firecracker.log")),
+                &data,
+                "vm-x",
+                &not_a_dir,
+                true
+            )
+            .await
+            .is_ok(),
             "a Firecracker log that cannot be copied is logged, not an error"
         );
         std::fs::write(
@@ -17492,9 +17746,15 @@ mod publish_log_tests {
             "stdout: why\n",
         )
         .unwrap();
-        let error = save_vm_logs(&data, "vm-x", &not_a_dir, true)
-            .await
-            .expect_err("the container output is lost once the directory goes");
+        let error = save_vm_logs(
+            Some(&data.join("firecracker.log")),
+            &data,
+            "vm-x",
+            &not_a_dir,
+            true,
+        )
+        .await
+        .expect_err("the container output is lost once the directory goes");
         assert!(
             format!("{error}").contains("fcvm-container-vm-x.log"),
             "{error}"
@@ -17521,7 +17781,15 @@ mod publish_log_tests {
 
         let out = dir.path().join("tmp");
         std::fs::create_dir(&out).unwrap();
-        save_vm_logs(&data, "vm-x", &out, true).await.unwrap();
+        save_vm_logs(
+            Some(&data.join("firecracker.log")),
+            &data,
+            "vm-x",
+            &out,
+            true,
+        )
+        .await
+        .unwrap();
         let kept = std::fs::read(out.join("fcvm-firecracker-vm-x.log")).unwrap();
         assert!(
             kept.len() as u64 <= FIRECRACKER_LOG_KEPT + 100,
@@ -17549,10 +17817,59 @@ mod publish_log_tests {
 
         // A log under the bound is copied whole, with no note.
         std::fs::write(&log, "short\n").unwrap();
-        save_vm_logs(&data, "vm-y", &out, true).await.unwrap();
+        save_vm_logs(
+            Some(&data.join("firecracker.log")),
+            &data,
+            "vm-y",
+            &out,
+            true,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             std::fs::read_to_string(out.join("fcvm-firecracker-vm-y.log")).unwrap(),
             "short\n"
+        );
+    }
+
+    /// Teardown copies the VMM log from where the VMM was told to write it: below Debug the
+    /// runtime directory, not the disk directory the container output is in. `cleanup_vm_inner`
+    /// asks the VMM where that was before it removes anything.
+    ///
+    /// RED BEFORE THE FIX: the copy read `firecracker.log` from the disk directory only, so at
+    /// the default level no Firecracker log reached /tmp.
+    #[tokio::test]
+    async fn teardown_copies_the_vmm_log_from_where_the_vmm_wrote_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("run");
+        let disk = dir.path().join("disk");
+        let out = dir.path().join("tmp");
+        for d in [&runtime, &disk, &out] {
+            std::fs::create_dir(d).unwrap();
+        }
+        let log = runtime.join(crate::firecracker::FIRECRACKER_LOG);
+        std::fs::write(&log, "boot\n").unwrap();
+        save_vm_logs(Some(&log), &disk, "vm-r", &out, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(super::saved_log_path(&out, "firecracker", "vm-r")).unwrap(),
+            "boot\n"
+        );
+
+        let source = include_str!("common.rs");
+        let body = &source[source.find("async fn cleanup_vm_inner(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let asked = body
+            .find("let vmm_log = vm_manager.vmm_log_path()")
+            .expect("teardown does not ask the VMM where its log is");
+        let copied = body
+            .find("save_vm_logs(\n            vmm_log.as_deref(),")
+            .expect("teardown does not copy the log from where the VMM wrote it");
+        let removed = body.find("remove_vm_dirs(").unwrap();
+        assert!(
+            asked < copied && copied < removed,
+            "{asked} {copied} {removed}"
         );
     }
 
@@ -17568,9 +17885,25 @@ mod publish_log_tests {
         let out = dir.path().join("tmp");
         std::fs::create_dir(&out).unwrap();
 
-        save_vm_logs(&data, "vm-n", &out, false).await.unwrap();
+        save_vm_logs(
+            Some(&data.join("firecracker.log")),
+            &data,
+            "vm-n",
+            &out,
+            false,
+        )
+        .await
+        .unwrap();
         assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
-        save_vm_logs(&data, "vm-n", &out, true).await.unwrap();
+        save_vm_logs(
+            Some(&data.join("firecracker.log")),
+            &data,
+            "vm-n",
+            &out,
+            true,
+        )
+        .await
+        .unwrap();
         assert!(out.join("fcvm-firecracker-vm-n.log").exists());
     }
 
