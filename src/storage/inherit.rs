@@ -44,7 +44,7 @@ use crate::uffd::warmup::{
 };
 
 /// How much of the parent one `mincore` call covers. 64 MiB of 4 KiB pages is a 16 KiB vector.
-const RESIDENCY_WINDOW: u64 = 64 * 1024 * 1024;
+pub(crate) const RESIDENCY_WINDOW: u64 = 64 * 1024 * 1024;
 
 /// Threads that issue the requests, each over every `WORKERS`th window. A `WILLNEED` request
 /// returns once its pages are allocated and their reads submitted, which is CPU time in the
@@ -290,7 +290,7 @@ fn resident_runs(vec: &[u8], offset: u64, page: u64, len: u64) -> Vec<(u64, u64)
 }
 
 /// `mincore` over `vec.len()` pages of `map` from `offset`.
-fn mincore(map: &memmap2::Mmap, offset: u64, vec: &mut [u8]) -> std::io::Result<()> {
+pub(crate) fn mincore(map: &memmap2::Mmap, offset: u64, vec: &mut [u8]) -> std::io::Result<()> {
     let start = usize::try_from(offset).map_err(|_| std::io::ErrorKind::InvalidInput)?;
     let len = (vec.len() * host_page_size() as usize).min(map.len().saturating_sub(start));
     if len == 0 {
