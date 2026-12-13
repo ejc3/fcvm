@@ -1679,23 +1679,28 @@ pub async fn ensure_rootfs(allow_create: bool, rootfs_type: Option<&str>) -> Res
             // Every clone reflinks this image, and a reflink costs one item per extent of
             // it: the setup VM's writes leave thousands (#2546).
             let image = temp_rootfs.path().to_path_buf();
-            match tokio::task::spawn_blocking(move || {
+            let rewrite = tokio::task::spawn_blocking(move || {
                 crate::storage::disk::write_contiguously(&image)
             })
             .await
-            {
-                Ok(Ok((before, after))) => info!(
-                    extents_before = before,
-                    extents_after = after,
-                    "rewrote the Layer 2 rootfs in few extents"
-                ),
-                Ok(Err(error)) => warn!(
-                    %error,
-                    "could not rewrite the Layer 2 rootfs in few extents; clones of it reflink every extent the setup left"
-                ),
-                Err(error) => warn!(%error, "the Layer 2 rootfs rewrite did not finish"),
+            .context("rewriting the Layer 2 rootfs")
+            .and_then(|done| done.context("syncing the Layer 2 rootfs"));
+            match rewrite {
+                Ok(Some((before, after))) => {
+                    info!(
+                        extents_before = before,
+                        extents_after = after,
+                        "rewrote the Layer 2 rootfs in few extents"
+                    );
+                    temp_rootfs.publish(&rootfs_path, "rootfs").await
+                }
+                Ok(None) => {
+                    warn!("the store does not rewrite the Layer 2 rootfs in few extents; clones of it reflink every extent the setup left");
+                    temp_rootfs.publish(&rootfs_path, "rootfs").await
+                }
+                // Not published: the image's data may not be on disk.
+                Err(error) => Err(error),
             }
-            temp_rootfs.publish(&rootfs_path, "rootfs").await
         }
         Err(err) => Err(err),
     };
@@ -3755,6 +3760,12 @@ mod tests {
         assert!(
             rewrite < publish,
             "Layer 2 is published before it is rewritten"
+        );
+        assert!(
+            body.contains(
+                "// Not published: the image's data may not be on disk.\n                Err(error) => Err(error),"
+            ),
+            "a failed sync of Layer 2 still publishes it"
         );
         let hashed = body
             .find("# LAYOUT: ")
