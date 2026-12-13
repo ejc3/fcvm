@@ -271,7 +271,7 @@ pub struct VmConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vm_runtime_dir: Option<std::path::PathBuf>,
     /// This VM's disk directory (`paths::vm_disk_dir` when it started, on the store: its
-    /// disks and logs). None in a state written before the two were apart, whose runtime
+    /// disks, and the logs its runtime directory does not hold). None in a state written before the two were apart, whose runtime
     /// directory held both (`VmState::vm_disk_dir`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vm_disk_dir: Option<std::path::PathBuf>,

@@ -3083,7 +3083,9 @@ async fn vm_snapshot_lock_path(pid: u32) -> Result<PathBuf> {
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         if let Some(state) = ls_vm_by_pid(pid).await? {
-            return Ok(state.vm_disk_dir().join("snapshot.lock"));
+            return Ok(fcvm::commands::common::vm_snapshot_lock_path(
+                &state.vm_runtime_dir(),
+            ));
         }
         anyhow::ensure!(
             Instant::now() < deadline,

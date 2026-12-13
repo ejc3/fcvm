@@ -9,4 +9,7 @@ pub use config::{
     BalloonDevice, BootSource, Drive, FirecrackerConfig, ImageMode, MachineConfig, MmdsRuntime,
     NetworkMode as FcNetworkMode,
 };
-pub use vm::{check_log_level_env, VmManager};
+pub use vm::{
+    check_log_level_env, firecracker_log, FirecrackerLog, VmManager, FIRECRACKER_LOG,
+    FIRECRACKER_LOG_RUNTIME_CAP,
+};

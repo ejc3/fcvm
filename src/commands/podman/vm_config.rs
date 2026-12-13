@@ -1159,9 +1159,12 @@ pub(super) struct VmSetupParams<'a> {
     pub decision: crate::confine::Decision,
     pub args: &'a RunArgs,
     pub vm_id: &'a str,
-    /// The VM's disk directory (`paths::vm_disk_dir`): its disks and VMM log. Its sockets
-    /// are in its runtime directory, which `socket_path` and `vsock_socket_path` name.
+    /// The VM's disk directory (`paths::vm_disk_dir`): its disks, and its VMM log when
+    /// [`crate::firecracker::firecracker_log`] puts it there.
     pub disk_dir: &'a std::path::Path,
+    /// The VM's runtime directory (`paths::vm_runtime_dir`): its sockets, its snapshot lock,
+    /// and its VMM log when [`crate::firecracker::firecracker_log`] puts it there.
+    pub runtime_dir: &'a std::path::Path,
     pub base_rootfs: &'a std::path::Path,
     pub socket_path: &'a std::path::Path,
     pub kernel_path: &'a std::path::Path,
@@ -1884,6 +1887,7 @@ async fn run_vm_setup_inner(
         args,
         vm_id,
         disk_dir,
+        runtime_dir,
         base_rootfs,
         socket_path,
         kernel_path,
@@ -1938,12 +1942,19 @@ async fn run_vm_setup_inner(
 
     let vm_name = args.name.clone();
     info!(vm_name = %vm_name, vm_id = %vm_id, "creating VM manager");
-    // VMM debug log (named firecracker.log for both backends for tooling compatibility).
-    let vmm_log_path = disk_dir.join("firecracker.log");
-    let _ = std::fs::File::create(&vmm_log_path);
-
     // Select the VMM backend (#632) and its binary.
     let backend: Backend = args.hypervisor.into();
+    // The VMM's log, named firecracker.log for both backends. Firecracker's goes where
+    // `firecracker_log` puts it for the level; Cloud Hypervisor's stays on the store, beside
+    // the console log it is named after.
+    let vmm_log = match backend {
+        Backend::Firecracker => crate::firecracker::firecracker_log(runtime_dir, disk_dir)?,
+        Backend::CloudHypervisor => crate::firecracker::FirecrackerLog {
+            path: disk_dir.join(crate::firecracker::FIRECRACKER_LOG),
+            cap: None,
+        },
+    };
+    let _ = std::fs::File::create(&vmm_log.path);
     let vmm_bin = select_vmm_binary(backend, runtime_config, vm_state)?;
 
     // Firecracker extra args (e.g. --enable-nv2 from the kernel profile, or
@@ -1992,13 +2003,13 @@ async fn run_vm_setup_inner(
         Backend::Firecracker => Box::new(FirecrackerBackend::new(
             vm_id.to_string(),
             socket_path.to_path_buf(),
-            Some(vmm_log_path),
+            vmm_log,
             decision.clone(),
         )) as Box<dyn Hypervisor>,
         Backend::CloudHypervisor => Box::new(CloudHypervisorBackend::new(
             vm_id.to_string(),
             socket_path.to_path_buf(),
-            Some(vmm_log_path),
+            Some(vmm_log.path),
             decision.clone(),
         )) as Box<dyn Hypervisor>,
     });

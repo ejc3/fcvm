@@ -3724,7 +3724,11 @@ async fn snapshot_run_direct_test_impl(network: &str) -> Result<()> {
         .await
         .context("loading the clone's state")?;
     if cfg!(target_arch = "x86_64") && clone_state.config.hypervisor.is_firecracker() {
-        let vmm_log_path = clone_state.vm_disk_dir().join("firecracker.log");
+        let vmm_log_path = fcvm::firecracker::firecracker_log(
+            &clone_state.vm_runtime_dir(),
+            &clone_state.vm_disk_dir(),
+        )?
+        .path;
         let vmm_log = std::fs::read_to_string(&vmm_log_path)
             .with_context(|| format!("reading {}", vmm_log_path.display()))?;
         anyhow::ensure!(
@@ -5722,7 +5726,11 @@ async fn test_snapshot_clone_free_page_reporting_reaches_the_page_server() -> Re
             .await
             .context("loading the source VM's state")?
             .vm_id;
-        let vmm_log_path = fcvm::paths::vm_disk_dir(&source_vm_id).join("firecracker.log");
+        let vmm_log_path = fcvm::firecracker::firecracker_log(
+            &fcvm::paths::vm_runtime_dir(&source_vm_id),
+            &fcvm::paths::vm_disk_dir(&source_vm_id),
+        )?
+        .path;
         let vmm_log = std::fs::read_to_string(&vmm_log_path)
             .with_context(|| format!("reading {}", vmm_log_path.display()))?;
         anyhow::ensure!(
@@ -9758,7 +9766,11 @@ async fn a_file_clone_records_its_write_set_and_the_next_clone_populates_it() ->
                 if round > 0 {
                     // The clone's own log, read while it runs: teardown copies nothing to
                     // /tmp unless asked, and removes this directory.
-                    let log_path = fcvm::paths::vm_disk_dir(&vm_id).join("firecracker.log");
+                    let log_path = fcvm::firecracker::firecracker_log(
+                        &fcvm::paths::vm_runtime_dir(&vm_id),
+                        &fcvm::paths::vm_disk_dir(&vm_id),
+                    )?
+                    .path;
                     let log = std::fs::read_to_string(&log_path)
                         .with_context(|| format!("reading {}", log_path.display()))?;
                     anyhow::ensure!(
@@ -9909,7 +9921,11 @@ async fn a_snapshot_starts_with_its_parents_write_set_until_its_first_clone_reco
         await_file(&sidecar, "the new snapshot's first clone").await?;
         // The clone's own Firecracker log, read while it runs: its restore is over once the
         // clone is healthy, so a populate would be in it by now.
-        let path = fcvm::paths::vm_disk_dir(&first_id).join("firecracker.log");
+        let path = fcvm::firecracker::firecracker_log(
+            &fcvm::paths::vm_runtime_dir(&first_id),
+            &fcvm::paths::vm_disk_dir(&first_id),
+        )?
+        .path;
         let log = std::fs::read_to_string(&path)
             .with_context(|| format!("reading {}", path.display()))?;
         anyhow::ensure!(
@@ -10085,7 +10101,11 @@ async fn a_cold_snapshot_has_its_write_set_before_its_first_clone() -> Result<()
                 .load_state_by_pid(pid)
                 .await?
                 .vm_id;
-            let path = fcvm::paths::vm_disk_dir(&vm_id).join("firecracker.log");
+            let path = fcvm::firecracker::firecracker_log(
+                &fcvm::paths::vm_runtime_dir(&vm_id),
+                &fcvm::paths::vm_disk_dir(&vm_id),
+            )?
+            .path;
             let log = std::fs::read_to_string(&path)
                 .with_context(|| format!("reading {}", path.display()))?;
             anyhow::ensure!(

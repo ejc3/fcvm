@@ -377,6 +377,10 @@ impl Hypervisor for CloudHypervisorBackend {
         Capabilities::cloud_hypervisor()
     }
 
+    fn vmm_log_path(&self) -> Option<&Path> {
+        self.log_path.as_deref()
+    }
+
     async fn spawn(&mut self, spec: &ProcessSpec) -> Result<()> {
         anyhow::ensure!(
             self.namespace.decision.confinement().is_none(),

@@ -182,6 +182,9 @@ pub trait Hypervisor: Send {
     /// What this backend supports. The orchestration gates VMM-specific paths on this.
     fn capabilities(&self) -> Capabilities;
 
+    /// The file the VMM writes its log to, if it has one. Teardown copies it from here.
+    fn vmm_log_path(&self) -> Option<&std::path::Path>;
+
     // --- process lifecycle ---
 
     /// Spawn the VMM process with the given binary, args, and namespace isolation,
