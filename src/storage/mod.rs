@@ -12,6 +12,7 @@ pub mod pmem;
 pub mod pmem_store;
 pub mod snapshot;
 pub mod snapshot_archive;
+pub mod vm_disks;
 pub mod volume;
 pub mod write_set;
 

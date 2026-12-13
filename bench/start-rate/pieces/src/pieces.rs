@@ -15,7 +15,7 @@ pub enum Piece {
     Noop,
     /// The clone's state: claim its name, allocate its loopback IP, save its state.
     State,
-    /// The clone's disk directory from the snapshot's (`DiskManager::create_cow_disk`).
+    /// The clone's disks from the snapshot's (`VmDiskStore::take`).
     Disk,
     /// The rootless namespace holder (`spawn_namespace_holder`: the agent process, uid/gid
     /// maps).
@@ -101,7 +101,8 @@ struct Held {
     vm_id: String,
     holder: Option<(tokio::process::Child, u32)>,
     network: Option<PastaNetwork>,
-    disk: Option<fcvm::storage::DiskManager>,
+    /// The store the clone's disks were taken from, so teardown retires them through it.
+    disk: Option<fcvm::storage::vm_disks::VmDiskStore>,
     disk_path: Option<PathBuf>,
     vmm: Option<fcvm::firecracker::VmManager>,
     state: Option<fcvm::state::StateManager>,
@@ -297,11 +298,14 @@ async fn clone_disk(args: &PieceArgs, held: &mut Held) -> Result<PathBuf> {
         }
         None => snapshot_dir(args)?.join("disk").join("disk.raw"),
     };
-    let vm_dir = disk_dir(held).await?.join("disks");
-    let disk = fcvm::storage::DiskManager::new(held.vm_id.clone(), base, vm_dir);
-    let result = disk.create_cow_disk().await;
-    held.disk = Some(disk);
-    let path = result?;
+    disk_dir(held).await?;
+    let store = fcvm::storage::vm_disks::VmDiskStore::open(
+        &fcvm::paths::data_dir(),
+        fcvm::utils::effective_uid(),
+    );
+    let result = store.take(&held.vm_id, &base).await;
+    held.disk = Some(store);
+    let path = result?.rootfs;
     held.disk_path = Some(path.clone());
     Ok(path)
 }
@@ -629,9 +633,10 @@ async fn teardown(held: &mut Held) -> Result<Stages> {
         let _ = child.kill().await;
         stages.push(("holder", ms(t)));
     }
-    if let Some(disk) = held.disk.take() {
+    if let Some(store) = held.disk.take() {
         let t = Instant::now();
-        first.note("disk", disk.cleanup().await);
+        // The whole disk directory, as a clone's teardown retires it.
+        first.note("disk", store.retire(&held.vm_id).await);
         stages.push(("disk", ms(t)));
     }
     if let Some(dir) = held.runtime_dir.take() {

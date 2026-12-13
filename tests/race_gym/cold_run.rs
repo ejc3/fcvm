@@ -347,11 +347,19 @@ impl Scenario for ColdRun {
                 .unwrap_or_default();
             let mut seen: Vec<_> = seen.into_iter().collect();
             seen.sort();
+            // Teardown retires a disk directory through the store, which may leave it for a
+            // later deletion when another one runs; this reclaim is that later one. A
+            // directory of the store's that still names the VM after it was never going to go.
+            let store = fcvm::storage::vm_disks::VmDiskStore::open(
+                &fcvm::paths::data_dir(),
+                fcvm::utils::effective_uid(),
+            );
+            store.reclaim().await;
             for vm_id in seen.iter().filter(|vm_id| !vm_id.is_empty()) {
-                for dir in [
-                    fcvm::paths::vm_disk_dir(vm_id),
-                    fcvm::paths::vm_runtime_dir(vm_id),
-                ] {
+                let disk_dir = fcvm::paths::vm_disk_dir(vm_id);
+                let mut dirs = store_entries_naming(&disk_dir, vm_id);
+                dirs.extend([disk_dir, fcvm::paths::vm_runtime_dir(vm_id)]);
+                for dir in dirs {
                     if path_exists(&dir) {
                         failed.push(Failure::new(
                             "leak",
@@ -388,7 +396,11 @@ impl Scenario for ColdRun {
             }
             // Clean up after the fresh restore: it can recreate a source directory again.
             for vm_id in seen.iter().filter(|vm_id| !vm_id.is_empty()) {
-                let _ = std::fs::remove_dir_all(fcvm::paths::vm_disk_dir(vm_id));
+                let disk_dir = fcvm::paths::vm_disk_dir(vm_id);
+                for dir in store_entries_naming(&disk_dir, vm_id) {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+                let _ = std::fs::remove_dir_all(disk_dir);
                 let _ = std::fs::remove_dir_all(fcvm::paths::vm_runtime_dir(vm_id));
             }
             // The fresh restore's VM is gone too.
@@ -407,4 +419,24 @@ impl Scenario for ColdRun {
             failed
         })
     }
+}
+
+/// The store's own entries beside `disk_dir` (`VmDiskStore::is_internal`) whose names end with
+/// `vm_id`: a retired disk directory of that VM not yet deleted.
+fn store_entries_naming(disk_dir: &std::path::Path, vm_id: &str) -> Vec<std::path::PathBuf> {
+    let Some(bucket) = disk_dir.parent() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(bucket) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            fcvm::storage::vm_disks::VmDiskStore::is_internal(&name)
+                && name.to_string_lossy().ends_with(vm_id)
+        })
+        .map(|entry| entry.path())
+        .collect()
 }

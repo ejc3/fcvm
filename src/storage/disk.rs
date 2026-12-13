@@ -182,6 +182,57 @@ pub fn snapshot_subvolume_blocking(src: &Path, dest: &Path) -> std::io::Result<(
     Ok(())
 }
 
+/// `BTRFS_IOC_SNAP_DESTROY_V2`: `_IOW(BTRFS_IOCTL_MAGIC, 63, struct btrfs_ioctl_vol_args_v2)`.
+const BTRFS_IOC_SNAP_DESTROY_V2: libc::c_ulong = ioc_write(
+    BTRFS_IOCTL_MAGIC,
+    63,
+    std::mem::size_of::<BtrfsIoctlVolArgsV2>(),
+);
+
+/// Delete the subvolume `name` in the directory `parent` with one `BTRFS_IOC_SNAP_DESTROY_V2`
+/// by name, in this process. The subvolume is unlinked at once whatever it holds, and the
+/// btrfs cleaner drops its extents later, so no file in it is unlinked one by one. Refusals:
+/// a parent not on btrfs answers ENOTTY, a directory that is not a subvolume EINVAL, a
+/// rootless caller on a filesystem mounted without `user_subvol_rm_allowed` EPERM, a caller
+/// without write and search on the subvolume's top directory EACCES, a missing name ENOENT.
+pub fn destroy_subvolume_blocking(parent: &Path, name: &std::ffi::OsStr) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let name = name.as_bytes();
+    if name.is_empty()
+        || name.len() > BTRFS_SUBVOL_NAME_MAX
+        || name.contains(&0)
+        || name.contains(&b'/')
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a name a subvolume can have",
+        ));
+    }
+    let parent = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(parent)?;
+    let mut args = BtrfsIoctlVolArgsV2 {
+        fd: 0,
+        transid: 0,
+        flags: 0,
+        unused: [0; 4],
+        name: [0; BTRFS_SUBVOL_NAME_MAX + 1],
+    };
+    args.name[..name.len()].copy_from_slice(name);
+    let request: *mut BtrfsIoctlVolArgsV2 = &mut args;
+    // SAFETY: the descriptor is open for the duration of the call, and `args` is a
+    // `btrfs_ioctl_vol_args_v2` with a NUL-terminated name that outlives it. Zero flags
+    // name the subvolume by `name`, not by id.
+    let rc = unsafe { libc::ioctl(parent.as_raw_fd(), BTRFS_IOC_SNAP_DESTROY_V2 as _, request) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// `_IOR(kind, nr, size)` in the generic encoding: as [`ioc_write`], with direction 2 (read).
 const fn ioc_read(kind: u8, nr: u8, size: usize) -> libc::c_ulong {
     const IOC_READ: libc::c_ulong = 2;
@@ -873,7 +924,7 @@ impl DiskManager {
     ///
     /// Reflinks work through nested FUSE mounts when the kernel has the
     /// FUSE_REMAP_FILE_RANGE patch (kernel 6.18+ with nested profile).
-    pub async fn create_cow_disk(&self) -> Result<PathBuf> {
+    pub(in crate::storage) async fn create_cow_disk(&self) -> Result<PathBuf> {
         info!(vm_id = %self.vm_id, "creating CoW disk");
 
         // Use .raw extension to match the new raw disk format
@@ -1662,7 +1713,7 @@ mod snapshot_dir_tests {
             }
         }
         let source = include_str!("disk.rs");
-        let create = &source[source.find("pub async fn create_cow_disk").unwrap()..];
+        let create = &source[source.find("async fn create_cow_disk(").unwrap()..];
         let create = &create[..create.find("\n    }\n").unwrap()];
         assert!(create.contains("reflink_file(&base, &disk)"));
         assert!(
@@ -1695,7 +1746,7 @@ mod snapshot_dir_tests {
             reflink_max_extents(Some("0"))
         ));
         let source = include_str!("disk.rs");
-        let create = &source[source.find("pub async fn create_cow_disk").unwrap()..];
+        let create = &source[source.find("async fn create_cow_disk(").unwrap()..];
         let create = &create[..create.find("\n    }\n").unwrap()];
         assert!(
             create.contains("if let Some(base_dir) = base_dir {")
@@ -1998,6 +2049,7 @@ mod snapshot_dir_tests {
         assert_eq!(offset_of!(BtrfsIoctlVolArgsV2, name), 56);
         assert_eq!(size_of::<[u8; BTRFS_SUBVOL_NAME_MAX + 1]>(), 4040);
         assert_eq!(BTRFS_IOC_SNAP_CREATE_V2, 0x5000_9417);
+        assert_eq!(BTRFS_IOC_SNAP_DESTROY_V2, 0x5000_943f);
         // The encoding against a request whose number is known: FICLONE is
         // _IOW(0x94, 9, int).
         assert_eq!(ioc_write(0x94, 9, size_of::<libc::c_int>()), FICLONE);

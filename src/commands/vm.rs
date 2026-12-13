@@ -759,11 +759,11 @@ async fn boot_raw_vm(
     let vm_id = vm_state.vm_id.clone();
     // The disk is the VM's own reflink copy, at the path every VM's disk has, which is
     // where `snapshot create` copies it from.
-    let disk =
-        crate::storage::DiskManager::new(vm_id.clone(), args.disk.clone(), disk_dir.join("disks"))
-            .create_cow_disk()
-            .await
-            .context("creating the VM's copy of the disk")?;
+    let disk = crate::commands::common::disk_store_of(disk_dir, &vm_id)?
+        .take(&vm_id, &args.disk)
+        .await
+        .map(|disk| disk.rootfs)
+        .context("creating the VM's copy of the disk")?;
 
     let mut process_spec = ProcessSpec {
         binary: ch_bin.to_path_buf(),
@@ -1580,6 +1580,7 @@ mod tests {
             "cleanup_vm",
             "remove_dir",
             "create_cow_disk",
+            "disk_store_of",
         ] {
             assert!(!relaunch.contains(absent), "the relaunch calls {absent}");
         }

@@ -46,5 +46,20 @@ class BothVmDirectoriesAreCounted(unittest.TestCase):
         self.assertEqual(after - before, {"cd/0123456789ab"})
 
 
+    def test_a_retired_disk_directory_or_a_pool_entry_is_no_clone(self):
+        """RED BEFORE THE FIX: teardown renames a VM's disk directory to `.trash-<vm_id>` in
+        its bucket for a drain to delete, and a pool keeps `.pool-*` entries beside the VMs.
+        The census counted every bucket entry as a VM directory, so either read as a leaked
+        clone."""
+        with tempfile.TemporaryDirectory() as d:
+            vm_disks = os.path.join(d, "vm-disks")
+            os.makedirs(os.path.join(vm_disks, "ab"))
+            before = check.vm_dirs(vm_disks)
+            os.makedirs(os.path.join(vm_disks, "ab", ".trash-vm-0123"))
+            os.makedirs(os.path.join(vm_disks, "ab", ".pool-1000-0123456789abcdef-0"))
+            os.makedirs(os.path.join(vm_disks, "ab", "vm-0456"))
+            after = check.vm_dirs(vm_disks)
+        self.assertEqual(after - before, {"ab/vm-0456"})
+
 if __name__ == "__main__":
     unittest.main()
