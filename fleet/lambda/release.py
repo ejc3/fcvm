@@ -276,6 +276,10 @@ def record(ecr, built, commit=None, is_ancestor=None):
     return {"status": "recorded", BUILT: built}
 
 
+class Refusal(RuntimeError):
+    """A refusal whose message is fixed text and commits: CI prints it (fleet/coord/publish.py)."""
+
+
 class UnknownCommit(RuntimeError):
     def __init__(self, commit):
         super().__init__(f"git does not know {commit}")
@@ -424,24 +428,24 @@ def paired_build(ecr, commit, *, is_ancestor=None, changed=None, inputs=None, cl
             if pairs:
                 return built.digest
             if not held:
-                raise RuntimeError(f"no lane build pairs with {commit}: keep-built holds an image with no "
+                raise Refusal(f"no lane build pairs with {commit}: keep-built holds an image with no "
                                    "rev-<commit> tag")
             # keep-built moves only forward: a build of a later commit (or of another line) with other lane
             # inputs means no build will ever pair with this commit. Only a build behind it is worth waiting on.
             if ahead:
-                raise RuntimeError(
+                raise Refusal(
                     f"no lane build pairs with {commit}: keep-built holds a newer lane build with other lane "
                     "inputs, and it only moves forward, so a rerun of this run cannot succeed. Release staging "
                     "with a workflow_dispatch of fleet-coordinator-deploy.yml at main's head")
             if unknown:
-                raise RuntimeError(
+                raise Refusal(
                     f"no lane build pairs with {commit}: keep-built holds a build of {unknown[0]}, which this "
                     "checkout does not contain (main moved after this run started). A rerun fetches main again; "
                     "or release staging with a workflow_dispatch of fleet-coordinator-deploy.yml at main's head")
         if clock() >= deadline:
             if built is None:
-                raise RuntimeError(f"no lane build is recorded (keep-built) for {commit}")
-            raise RuntimeError(f"no lane build pairs with {commit}: this commit's lane build did not land in time")
+                raise Refusal(f"no lane build is recorded (keep-built) for {commit}")
+            raise Refusal(f"no lane build pairs with {commit}: this commit's lane build did not land in time")
         sleep(30)
 
 

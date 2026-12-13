@@ -1888,6 +1888,57 @@ class ReleaseInvocationTests(unittest.TestCase):
         self.assertEqual(len(sleeps), 10)
 
 
+class FailureLineTests(unittest.TestCase):
+    """Issue 2540: nine staging deploys ended with {"status": "failed", "errorType": "RuntimeError"} and nothing else.
+    The final line repeats the message of this script's own failures and the release function's errorType, and
+    never an arbitrary exception's message."""
+
+    def final_line(self, exception=None, *, payload=None, env=None):
+        out = io.StringIO()
+        env = env or {"GITHUB_SHA": "a" * 40, "COORDINATOR_REPO": "111122223333.dkr.ecr.us-east-2.amazonaws.com/fcvm-fleet/coordinator",
+                      "COORDINATOR_RELEASE": "fcvm-coordinator-release"}
+        def command(args, body=None, env=None, allow_missing=False):
+            if args[1] == "ecr":
+                return json.dumps({"imageDetails": [{"imageDigest": "sha256:" + "c" * 64}]})
+            Path(args[-1]).write_text(json.dumps(payload))
+            return json.dumps({"StatusCode": 200, "FunctionError": "Unhandled"})
+        with patch.dict(os.environ, env), contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            if exception is not None:
+                with patch.object(publish, "main", side_effect=exception):
+                    publish.run([])
+            else:
+                with patch.object(publish, "command", command):
+                    publish.run([])
+        return json.loads(out.getvalue().splitlines()[-1])
+
+    def test_a_function_error_prints_the_functions_error_type(self):
+        line = self.final_line(payload={"errorType": "Sandbox.Timedout", "errorMessage": "secret", "stackTrace": ["x"]})
+        self.assertEqual(line, {"status": "failed", "errorType": "Failure", "error": "release function failed: Sandbox.Timedout"})
+
+    def test_a_function_error_type_that_is_not_a_token_is_not_printed(self):
+        line = self.final_line(payload={"errorType": "has spaces: secret"})
+        self.assertEqual(line["error"], "release function failed")
+
+    def test_a_release_that_stays_busy_says_so(self):
+        lane = ReleaseInvocationTests()
+        lane.DIGEST = ReleaseInvocationTests.DIGEST
+        printed, error, _ = ReleaseInvocationTests.run_publish(lane, [{"status": "busy"}] * 11)
+        self.assertEqual(str(error), "staging release did not complete (status busy)")
+
+    def test_a_staging_that_runs_a_descendant_names_the_commit(self):
+        line = self.final_line(publish.Failure("staging runs a descendant of " + "a" * 40 + ": this release was not made"))
+        self.assertEqual(line["error"], "staging runs a descendant of " + "a" * 40 + ": this release was not made")
+
+    def test_a_newer_lane_build_refusal_prints_its_message(self):
+        refusal = publish.lane_release().Refusal("no lane build pairs with " + "a" * 40 + ": keep-built holds a newer lane build")
+        self.assertEqual(self.final_line(refusal)["error"], str(refusal))
+
+    def test_other_exceptions_print_their_type_only(self):
+        # The lane module's git failure carries git's stderr; a subprocess error carries its output.
+        for error in (RuntimeError("git merge-base failed (128): fatal: /home/secret"), ValueError("secret")):
+            self.assertEqual(self.final_line(error), {"status": "failed", "errorType": type(error).__name__})
+
+
 class LaneReleaseTests(unittest.TestCase):
     """The staging release with the Lambda lane: off (FLEET_LAMBDA_LANE unset or off) it is exactly the release
     without a lane; on, it asks the release function which lane image the coordinator runs, selects the lane build
