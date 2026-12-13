@@ -944,12 +944,13 @@ impl Filesystem for FuseClient {
         &self,
         req: &Request,
         ino: INodeNo,
-        _fh: FileHandle,
+        fh: FileHandle,
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
         let response = self.send_request_sync(VolumeRequest::Readdir {
             ino: ino.into(),
+            fh: fh.into(),
             offset,
             uid: caller_uid(req),
             gid: caller_gid(req),
@@ -958,12 +959,13 @@ impl Filesystem for FuseClient {
 
         match response {
             VolumeResponse::DirEntries { entries } => {
-                for (i, entry) in entries.iter().enumerate() {
-                    let entry_offset = offset + i as u64 + 1;
+                // Each entry carries the server's offset for it, so a READDIR after unlinks in
+                // the directory resumes after the last entry taken, not at a count of entries.
+                for entry in &entries {
                     let ft = protocol_file_type_to_fuser(entry.file_type);
                     if reply.add(
                         INodeNo(entry.ino),
-                        entry_offset,
+                        entry.offset,
                         ft,
                         OsStr::from_bytes(&entry.name),
                     ) {
@@ -998,13 +1000,12 @@ impl Filesystem for FuseClient {
         match response {
             VolumeResponse::DirEntriesPlus { entries } => {
                 let mut stale = Vec::new();
-                for (i, entry) in entries.iter().enumerate() {
-                    let entry_offset = offset + i as u64 + 1;
+                for entry in &entries {
                     let attr = to_fuser_attr(&entry.attr);
                     let ttl = Duration::from_secs(entry.attr_ttl_secs);
                     if reply.add(
                         INodeNo(entry.ino),
-                        entry_offset,
+                        entry.offset,
                         OsStr::from_bytes(&entry.name),
                         &ttl,
                         &attr,

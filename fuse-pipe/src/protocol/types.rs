@@ -64,9 +64,20 @@ impl FileAttr {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DirEntry {
     pub ino: u64,
+    /// Where a READDIR resumes to list the entries after this one: the host directory's own
+    /// cookie (`d_off`), or the server's own `DOT_OFFSET` and `DOTDOT_OFFSET`.
+    pub offset: u64,
     pub name: Vec<u8>,
     pub file_type: u8,
 }
+
+/// The offset of the server's "." entry: a READDIR from it lists ".." and then the host
+/// directory from its start.
+pub const DOT_OFFSET: u64 = 1;
+/// The offset of the server's ".." entry: a READDIR from it lists the host directory from its
+/// start. A host cookie of 1 or 2 would sit before the host's own "..", which no filesystem
+/// that lists "." and ".." first hands out for another entry.
+pub const DOTDOT_OFFSET: u64 = 2;
 
 /// Directory entry with full attributes for readdirplus responses.
 ///
@@ -75,6 +86,8 @@ pub struct DirEntry {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DirEntryPlus {
     pub ino: u64,
+    /// Where a READDIRPLUS resumes to list the entries after this one (`DirEntry::offset`).
+    pub offset: u64,
     pub name: Vec<u8>,
     pub attr: FileAttr,
     pub generation: u64,
@@ -84,9 +97,10 @@ pub struct DirEntryPlus {
 
 impl DirEntry {
     /// Create a new directory entry.
-    pub fn new(ino: u64, name: impl Into<Vec<u8>>, file_type: u8) -> Self {
+    pub fn new(ino: u64, offset: u64, name: impl Into<Vec<u8>>, file_type: u8) -> Self {
         Self {
             ino,
+            offset,
             name: name.into(),
             file_type,
         }
@@ -94,12 +108,12 @@ impl DirEntry {
 
     /// Create a "." entry for the current directory.
     pub fn dot(ino: u64) -> Self {
-        Self::new(ino, b".".to_vec(), file_type::DIR)
+        Self::new(ino, DOT_OFFSET, b".".to_vec(), file_type::DIR)
     }
 
     /// Create a ".." entry for the parent directory.
     pub fn dotdot(parent_ino: u64) -> Self {
-        Self::new(parent_ino, b"..".to_vec(), file_type::DIR)
+        Self::new(parent_ino, DOTDOT_OFFSET, b"..".to_vec(), file_type::DIR)
     }
 }
 
