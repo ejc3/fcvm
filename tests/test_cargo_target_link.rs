@@ -5676,12 +5676,22 @@ fn make_variable(name: &str, event: &str, git_ref: &str, cache_dir: Option<&str>
     if let Some(dir) = cache_dir {
         command.env("CARGO_CACHE_DIR", dir);
     }
+    // The privileged lanes run this binary as root, and the Makefile refuses root on the host.
+    if let Some((uid, gid)) = make_child_identity() {
+        use std::os::unix::process::CommandExt;
+        command.uid(uid).gid(gid);
+    }
     let out = command.output().expect("run make -pqn");
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     let prefix = format!("{name} := ");
     text.lines()
         .find_map(|l| l.strip_prefix(&prefix))
-        .unwrap_or_else(|| panic!("make does not define {name}"))
+        .unwrap_or_else(|| {
+            panic!(
+                "make does not define {name}; make said: {}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+        })
         .to_string()
 }
 
