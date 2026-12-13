@@ -498,4 +498,78 @@ class SceneTest {
             assertEquals("${p.name}.$stage:\n$text", 0, proc.exitValue())
         }
     }
+
+
+    /**
+     * Where particles overlap, the T4 does not always blend their fragments to one result: one
+     * frame captured 89 times came out 1 level apart at 3 pixels of overlapping bubbles once, and the
+     * seam check failed on 5 such pixels (#2550). A blend rounds to 8 bits, so with fractional
+     * alpha or a colour between levels the result depends on the order and grouping of the
+     * blends. particle.frag therefore writes every fragment through emit(): alpha exactly 0 or 1,
+     * the colour a whole number of levels. Pinned on the source, since the GPU's blending needs
+     * the GPU; [exactParticleOutputsBlendTheSameInAnyOrder] shows that outputs of that form blend
+     * the same in every order.
+     */
+    @Test fun everyParticleFragmentLeavesTheBlendExact() {
+        val src = File(System.getProperty("shaderDir") ?: error("shaderDir is not set"), "particle.frag").readText()
+            .lines().filterNot { it.trimStart().startsWith("//") }.joinToString("\n")
+        assertTrue("emit() rounds the colour to whole 8-bit levels and keeps the given alpha",
+            Regex("""vec4 emit\(vec3 rgb, float cover\) \{\s*return vec4\(floor\(clamp\(rgb, 0\.0, 1\.0\) \* 255\.0 \+ 0\.5\) / 255\.0, cover\);\s*\}""").containsMatchIn(src))
+        val writes = Regex("""\bo\s*=[^;]*;""").findAll(src).map { it.value }.toList()
+        assertTrue("particle.frag writes its output", writes.isNotEmpty())
+        for (w in writes) {
+            assertTrue("every write is emit(..., 0.0) or emit(..., 1.0): $w", Regex("""^o = emit\(.*, [01]\.0\);$""").matches(w))
+        }
+        assertFalse("nothing else writes the output's channels", Regex("""\bo\.[rgbaxyzw]+\s*[-+*/]?=""").containsMatchIn(src))
+    }
+
+    /** RGBA8 blending of premultiplied fragments (ONE, ONE_MINUS_SRC_ALPHA), rounded when stored. */
+    private fun store(v: Double) = Math.round(v.coerceIn(0.0, 1.0) * 255.0).toInt()
+    private fun blend(d: Int, s: Double, a: Double) = store(s + d / 255.0 * (1 - a))
+    private fun emitLevel(x: Double) = Math.floor(x.coerceIn(0.0, 1.0) * 255.0 + 0.5) / 255.0
+
+    /**
+     * The fragments blended in turn and with each adjacent pair grouped before the blend, in the
+     * given order and, when [reorder], in every order.
+     */
+    private fun results(d: Int, frags: List<Pair<Double, Double>>, reorder: Boolean): Set<Int> {
+        fun perms(l: List<Pair<Double, Double>>): List<List<Pair<Double, Double>>> =
+            if (l.size <= 1) listOf(l) else l.indices.flatMap { i -> perms(l.filterIndexed { j, _ -> j != i }).map { listOf(l[i]) + it } }
+        val out = HashSet<Int>()
+        for (p in if (reorder) perms(frags) else listOf(frags)) {
+            out.add(p.fold(d) { acc, (s, a) -> blend(acc, s, a) })
+            for (i in 0 until p.size - 1) {
+                val (s1, a1) = p[i]; val (s2, a2) = p[i + 1]
+                val grouped = p.take(i) + listOf((s2 + (1 - a2) * s1) to (1 - (1 - a1) * (1 - a2))) + p.drop(i + 2)
+                out.add(grouped.fold(d) { acc, (s, a) -> blend(acc, s, a) })
+            }
+        }
+        return out
+    }
+
+    @Test fun exactParticleOutputsBlendTheSameInAnyOrder() {
+        val rnd = java.util.Random(2550)
+        // the old bubble: tone(colour) times a fractional alpha, alpha a
+        val c = 0.923
+        var orderMattered = 0
+        var groupingMattered = 0
+        for (d in 0..255) for (k in 0 until 40) {
+            val a1 = rnd.nextDouble() * 0.5; val a2 = rnd.nextDouble() * 0.5
+            val two = listOf(c * a1 to a1, c * a2 to a2)
+            if (results(d, two, reorder = true).size > 1) orderMattered++
+            if (results(d, two, reorder = false).size > 1) groupingMattered++
+        }
+        assertTrue("the model tells blend orders apart for fractional alpha", orderMattered > 0)
+        assertTrue("the model tells blend groupings apart for fractional alpha", groupingMattered > 0)
+        for (d in 0..255) for (k in 0 until 40) {
+            // light only (fireflies, sparkles, halos, bubbles): the same in every order and grouping
+            val light = List(2 + rnd.nextInt(3)) { emitLevel(rnd.nextDouble() * 0.4) to 0.0 }
+            assertEquals("d=$d $light", 1, results(d, light, reorder = true).size)
+            // with confetti, which covers: the same in every grouping of the draw's order
+            val mixed = List(2 + rnd.nextInt(3)) {
+                if (rnd.nextInt(3) == 0) emitLevel(rnd.nextDouble()) to 1.0 else emitLevel(rnd.nextDouble() * 0.4) to 0.0
+            }
+            assertEquals("d=$d $mixed", 1, results(d, mixed, reorder = false).size)
+        }
+    }
 }
