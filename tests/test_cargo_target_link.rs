@@ -5645,7 +5645,7 @@ fn a_pull_request_run_does_not_push_the_container_layer_cache() {
         .find(|l| l.starts_with("CACHE_TO_FLAG"))
         .expect("Makefile defines CACHE_TO_FLAG");
     assert!(
-        line.contains("scripts/ci-trust-class.sh") && line.contains("!= pr"),
+        line.contains("$(CI_TRUST_CLASS)") && line.contains("!= pr"),
         "CACHE_TO_FLAG must not push from the pr trust class: {line}"
     );
     let class = |event: &str, git_ref: &str| {
@@ -5659,4 +5659,86 @@ fn a_pull_request_run_does_not_push_the_container_layer_cache() {
     };
     assert_eq!(class("pull_request", "refs/pull/7/merge"), "pr");
     assert_eq!(class("push", "refs/heads/main"), "main");
+}
+
+/// Evaluate the Makefile's variables (no recipe runs) as a CI job of the given event.
+fn make_variable(name: &str, event: &str, git_ref: &str, cache_dir: Option<&str>) -> String {
+    let mut command = ci_clean_command("make");
+    command
+        .args(["-pqn", "-C"])
+        .arg(repo_root())
+        .env_remove("CARGO_CACHE_DIR");
+    if !event.is_empty() {
+        command
+            .env("GITHUB_EVENT_NAME", event)
+            .env("GITHUB_REF", git_ref);
+    }
+    if let Some(dir) = cache_dir {
+        command.env("CARGO_CACHE_DIR", dir);
+    }
+    let out = command.output().expect("run make -pqn");
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let prefix = format!("{name} := ");
+    text.lines()
+        .find_map(|l| l.strip_prefix(&prefix))
+        .unwrap_or_else(|| panic!("make does not define {name}"))
+        .to_string()
+}
+
+/// The container jobs mount `$(CARGO_CACHE_DIR)/target` into the container, and the runner
+/// workspace that holds it persists across jobs. The mount is keyed by trust class like the
+/// host's target directory, with and without a cache directory.
+#[test]
+fn the_container_target_mount_is_keyed_by_trust_class() {
+    for cache in [Some("/w/cargo-cache"), None] {
+        let pr = make_variable("TARGET_MOUNT", "pull_request", "refs/pull/7/merge", cache);
+        let main = make_variable("TARGET_MOUNT", "push", "refs/heads/main", cache);
+        let dev = make_variable("TARGET_MOUNT", "", "", cache);
+        assert_ne!(
+            pr, main,
+            "cache {cache:?}: PR and main mount one container target"
+        );
+        assert!(pr.contains("-ci-pr"), "{pr}");
+        assert!(main.contains("-ci-main"), "{main}");
+        assert!(!dev.contains("-ci-"), "outside CI the mount is unchanged");
+    }
+}
+
+/// Once a class's base directory is retired, its warm cache is a generation sibling that only
+/// the checkout's single target symlink remembers. Switching to the other class and back must
+/// find it again, not leave it unreachable and start an empty one each time.
+#[test]
+fn a_class_switch_does_not_strand_the_warm_generation() {
+    let work = tempfile::tempdir().expect("tempdir");
+    let btrfs = tempfile::tempdir().expect("tempdir");
+    let link = |event: &str, git_ref: &str, rotate: bool| {
+        let mut command = ci_clean_command(repo_root().join("scripts/cargo-target-link.sh"));
+        command
+            .env("BTRFS_ROOT", btrfs.path())
+            .env_remove("CARGO_TARGET_LINK_LOCKED")
+            .env("GITHUB_EVENT_NAME", event)
+            .env("GITHUB_REF", git_ref)
+            .current_dir(work.path());
+        if rotate {
+            command.arg("--rotate");
+        }
+        let out = command.output().expect("run link");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::fs::canonicalize(work.path().join("target")).expect("target resolves")
+    };
+    link("pull_request", "refs/pull/7/merge", false);
+    let rotated = link("pull_request", "refs/pull/7/merge", true);
+    std::fs::write(rotated.join("warm-artifact"), b"x").unwrap();
+    let main = link("push", "refs/heads/main", false);
+    assert_ne!(rotated, main);
+    let back = link("pull_request", "refs/pull/8/merge", false);
+    assert_eq!(
+        rotated, back,
+        "the PR class lost its warm generation after the main class ran"
+    );
+    assert!(back.join("warm-artifact").exists());
 }
