@@ -215,6 +215,9 @@ pub(crate) fn write_contiguously(path: &Path) -> std::io::Result<Option<(u32, u3
     // SAFETY: `args` is a valid btrfs_ioctl_defrag_range_args that outlives the call.
     let rc = unsafe { libc::ioctl(file.as_raw_fd(), BTRFS_IOC_DEFRAG_RANGE as _, &args) };
     if rc != 0 {
+        // A rewrite that stopped part way (EIO, ENOSPC) can leave pages it dirtied:
+        // they are written out, or the error fails the caller.
+        file.sync_all()?;
         return Ok(None);
     }
     file.sync_all()?;
@@ -2113,6 +2116,27 @@ mod snapshot_dir_tests {
         // shares: each test process keeps its own.
         crate::storage::creates_in_flight::use_private_marks();
         dir
+    }
+
+    /// A rewrite the filesystem stops part way still syncs the file before it reports the
+    /// refusal, so a page it dirtied and could not write fails the caller (#2559 review).
+    #[test]
+    fn a_refused_rewrite_syncs_before_it_returns() {
+        let source = include_str!("disk.rs");
+        let at = source
+            .find("pub(crate) fn write_contiguously(")
+            .expect("write_contiguously is gone");
+        let body = &source[at..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let refused = body.find("if rc != 0 {").expect("no refusal arm");
+        let arm = &body[refused..];
+        let arm = &arm[..arm
+            .find("return Ok(None);")
+            .expect("the refusal returns None")];
+        assert!(
+            arm.contains("file.sync_all()?;"),
+            "a refused rewrite returns without syncing the pages it dirtied"
+        );
     }
 
     /// A file written in scattered small writes, as the setup VM writes Layer 2, is left in
