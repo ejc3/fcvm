@@ -3080,6 +3080,22 @@ class HostBootPrefetchTests(unittest.TestCase):
             self.assertNotEqual(refused.returncode, 0)
             self.assertIn("did not restore the store", refused.stderr)
 
+    def test_the_first_image_override_reaches_the_assembler_from_the_build_env(self):
+        # build-ami.sh env writes plain assignments to /var/lib/fleet-ami/env, which build.sh
+        # sources without exporting: the bake's assembler must be handed the override itself.
+        line = next(l.strip() for l in self.recipe("bake") if 'boot-list.py" assemble' in l)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "boot-pieces.list").write_text("/usr/lib/systemd/systemd\t0\t4096\n")
+            (root / "launch-files.list").write_text(f"{HERE / 'host/boot-list.py'}\n")
+            (root / "env").write_text("BOOT_LIST_WITHOUT_STORE='1'\n")
+            script = (f'set -e; HERE={HERE / "host"}; S={root}; . "$S/env"\n'
+                      + line.replace("/etc/fcvm-fleet/boot-prefetch.list", str(root / "out")) + "\n")
+            done = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                                  env={k: v for k, v in os.environ.items() if k != "BOOT_LIST_WITHOUT_STORE"})
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(len((root / "out").read_text().splitlines()), 2)
+
     def test_boot_init_execs_init_with_the_kernels_arguments(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

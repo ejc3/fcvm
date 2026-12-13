@@ -391,8 +391,9 @@ bake)
   systemctl enable fcvm-fleet-log-ship.service
   # The pieces boot-init.c reads at boot: the boot's own reads (recorded at the build phase's
   # start), then the files a GPU VM launch reads (warm-root.sh), which the agent's first launches
-  # after a wake need. boot-list.py refuses a boot list without the store's tools.
-  python3 "$HERE/boot-list.py" assemble "$S/boot-pieces.list" "$S/launch-files.list" /etc/fcvm-fleet/boot-prefetch.list
+  # after a wake need. boot-list.py refuses a boot list without the store's tools unless the
+  # build env (sourced, not exported) sets BOOT_LIST_WITHOUT_STORE=1 for a lineage's first image.
+  BOOT_LIST_WITHOUT_STORE="${BOOT_LIST_WITHOUT_STORE:-}" python3 "$HERE/boot-list.py" assemble "$S/boot-pieces.list" "$S/launch-files.list" /etc/fcvm-fleet/boot-prefetch.list
   grep -q 'init=/usr/local/lib/fcvm-fleet/boot-init' /proc/cmdline && [ -x /usr/local/lib/fcvm-fleet/boot-init ] ||
     { echo "this boot did not start from /usr/local/lib/fcvm-fleet/boot-init (prep installs it)"; exit 1; }
   [ -s /etc/fcvm-fleet/phone.env ] || { echo "no /etc/fcvm-fleet/phone.env: run the build phase (warm-phone.sh)"; exit 1; }
