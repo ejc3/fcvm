@@ -3887,6 +3887,10 @@ fn view_children(view: &Path, wanted: fn(&std::fs::FileType) -> bool) -> Result<
         .with_context(|| format!("listing {} for the clone's mount view", view.display()))?
     {
         let entry = entry.with_context(|| format!("listing {}", view.display()))?;
+        // The store's own entries are no VM's directory and never a source path.
+        if crate::storage::vm_disks::VmDiskStore::is_internal(&entry.file_name()) {
+            continue;
+        }
         if entry.file_type().is_ok_and(|kind| wanted(&kind)) {
             children.push(entry.path());
         }
