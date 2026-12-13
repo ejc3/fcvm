@@ -7,6 +7,8 @@
 #   usr/bin/podman, usr/bin/crun, usr/bin/conmon
 #   usr/libexec/podman/netavark          (podman 6 looks for it on every start)
 #   etc/containers/policy.json           (`podman load` refuses to run without one)
+#   usr/share/containers/seccomp.json    podman's default profile from its pinned source,
+#       without the AF_VSOCK rules (seccomp-allow-vsock.sh)
 #   usr/share/fcvm-container-runtime/needed-packages   the noble packages whose shared
 #       libraries the binaries load, one per line, for the rootfs to install
 set -euxo pipefail
@@ -22,10 +24,32 @@ case "$arch" in
 esac
 
 export DEBIAN_FRONTEND=noninteractive
+# The driver mounts the host's CA bundle when the host has a proxy. Every downloader here
+# trusts it, not apt alone: behind a proxy that intercepts TLS with a CA only the host
+# trusts, the Go and Rust downloads, git and cargo fail verification against the image's
+# store. The host's bundle holds the public roots as well.
+if [ -f /run/fcvm-host-ca.crt ]; then
+    export SSL_CERT_FILE=/run/fcvm-host-ca.crt
+    export CURL_CA_BUNDLE=/run/fcvm-host-ca.crt
+    export GIT_SSL_CAINFO=/run/fcvm-host-ca.crt
+    export CARGO_HTTP_CAINFO=/run/fcvm-host-ca.crt
+fi
+# Through a host proxy apt fetches the archive over HTTPS, checked against the host's CA bundle,
+# because a proxy that only tunnels refuses apt's plain-HTTP requests; fcvm setup's package
+# download does the same (src/setup/rootfs.rs, apt_transport). Without a CA bundle apt keeps
+# the http:// sources and uses http_proxy. Not traced: a proxy URL can carry credentials.
+set +x
+tunnel=${https_proxy:-${HTTPS_PROXY:-${http_proxy:-${HTTP_PROXY:-}}}}
+if [ -n "$tunnel" ] && [ -f /run/fcvm-host-ca.crt ]; then
+    sed -i 's#http://#https://#g' /etc/apt/sources.list.d/*.sources
+    printf 'Acquire::https::Proxy "%s";\nAcquire::https::CaInfo "/run/fcvm-host-ca.crt";\n' \
+        "$tunnel" > /etc/apt/apt.conf.d/99zz-fcvm-transport
+fi
+set -x
 apt-get update -q
 apt-get install -y -q --no-install-recommends \
     build-essential ca-certificates curl git pkg-config xz-utils \
-    autoconf automake libtool python3 \
+    autoconf automake libtool python3 jq \
     libseccomp-dev libcap-dev libsystemd-dev libjson-c-dev libglib2.0-dev \
     libgpgme-dev libassuan-dev libbtrfs-dev libsqlite3-dev libapparmor-dev libsubid-dev \
     protobuf-compiler
@@ -60,7 +84,7 @@ fetch "$NETAVARK_REPO" "$NETAVARK_COMMIT" "$work/netavark"
 
 root=/out/root
 install -d "$root/usr/bin" "$root/usr/libexec/podman" "$root/etc/containers" \
-    "$root/usr/share/fcvm-container-runtime"
+    "$root/usr/share/containers" "$root/usr/share/fcvm-container-runtime"
 
 # Each build dates itself from its commit, not from the clock.
 epoch() { git -C "$1" log -1 --format=%ct; }
@@ -89,6 +113,9 @@ epoch() { git -C "$1" log -1 --format=%ct; }
   install -m 0755 target/release/netavark "$root/usr/libexec/podman/netavark" )
 
 install -m 0644 /in/policy.json "$root/etc/containers/policy.json"
+bash /in/seccomp-allow-vsock.sh "$work/podman/vendor/go.podman.io/common/pkg/seccomp/seccomp.json" \
+    "$root/usr/share/containers/seccomp.json"
+chmod 0644 "$root/usr/share/containers/seccomp.json"
 
 # The packages that own every shared library the binaries load.
 for bin in "$root/usr/bin/"* "$root/usr/libexec/podman/"*; do

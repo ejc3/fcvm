@@ -4013,9 +4013,9 @@ fn timeout_message(
 ///   container, and the hook hands it to the same `crun exec`.
 ///
 /// podman builds a session's process from the spec in its database, and the
-/// config crun holds is that spec after the start added to it, so two things in
-/// the config are not in a session: `HOSTNAME`, unless the image or the plan
-/// sets it, and some supplementary groups. [`exec_process`] takes both out as
+/// config crun holds is that spec after the start added to it, so the config
+/// differs from a session in its supplementary groups, its rlimits and
+/// `HOSTNAME`. [`exec_process`] makes a session's of each, the last as
 /// [`crate::container::ExecSession`] says, from what the agent gave podman.
 pub struct ContainerRestoreHook {
     pub command: String,
@@ -4134,7 +4134,7 @@ const HOOK_PROCESS_DIR: &str = "/run/fcvm-restore-hook";
 
 /// The OCI process `crun exec` runs for the hook, as podman makes one for an exec
 /// session with no user, directory or environment of its own
-/// (`prepareProcessExec`, podman 4.9): the container's own process, from the
+/// (`prepareProcessExec`, podman 6): the container's own process, from the
 /// `config.json` its runtime holds, with
 ///
 /// - `args` as the command and no terminal;
@@ -4142,10 +4142,16 @@ const HOOK_PROCESS_DIR: &str = "/run/fcvm-restore-hook";
 ///   container's bounding set as effective and permitted and nothing
 ///   inheritable; for any other user the container's effective set as effective,
 ///   permitted, inheritable and ambient;
-/// - the supplementary groups of a session: the container's without the primary
-///   group when the container was created with a user, none when it was created
-///   with none, and none when that is unknown, which is never more than a
-///   session has;
+/// - the supplementary groups of a session: the user's primary group, the
+///   groups the image's `/etc/group` gives the user and those of `--group-add`,
+///   sorted and without repeats. The start gave the container the same groups,
+///   less the primary one when the container has no user, so a session's are
+///   the container's and its primary group;
+/// - only the rlimits the container was created with
+///   ([`crate::container::CONTAINER_ULIMITS`]). The start added RLIMIT_NOFILE and
+///   RLIMIT_NPROC when the container was created without them, and a session
+///   has neither: it keeps the limits of the process that runs it, which for the
+///   hook is the agent, as it is for a `podman exec` the agent runs;
 /// - no `HOSTNAME` when neither the image nor the plan sets one. Unknown keeps
 ///   the variable, which the container's own processes have.
 fn exec_process(
@@ -4191,15 +4197,39 @@ fn exec_process(
         .get_mut("user")
         .and_then(serde_json::Value::as_object_mut)
     {
-        let primary = user.get("gid").cloned();
-        match (session.user_set, user.get_mut("additionalGids")) {
-            (Some(true), Some(serde_json::Value::Array(groups))) => {
-                groups.retain(|group| Some(group) != primary.as_ref());
-            }
-            _ => {
-                user.remove("additionalGids");
-            }
-        }
+        let mut groups: Vec<u64> = user
+            .get("additionalGids")
+            .and_then(serde_json::Value::as_array)
+            .map(|groups| {
+                groups
+                    .iter()
+                    .filter_map(serde_json::Value::as_u64)
+                    .collect()
+            })
+            .unwrap_or_default();
+        groups.push(
+            user.get("gid")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+        );
+        groups.sort_unstable();
+        groups.dedup();
+        user.insert("additionalGids".to_string(), serde_json::json!(groups));
+    }
+    if let Some(rlimits) = process
+        .get_mut("rlimits")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        rlimits.retain(|rlimit| {
+            rlimit
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|kind| {
+                    crate::container::CONTAINER_ULIMITS
+                        .iter()
+                        .any(|(created, _)| *created == kind)
+                })
+        });
     }
     if session.hostname_set == Some(false) {
         if let Some(env) = process
@@ -9020,12 +9050,13 @@ mod tests {
     }
 
     /// The process `crun exec` runs for the hook is the container's own (its
-    /// environment, working directory, user, rlimits and labels, as its runtime
-    /// holds them) with the hook's command and no terminal, and with what podman
-    /// gives an exec session in place of what the start gave the container: the
-    /// session's capability sets, its supplementary groups, and no `HOSTNAME` the
-    /// start added. The configs are what podman 4.9.3 wrote for a root container
-    /// of an Alpine image and for a `--userns=keep-id` one, cut to their process.
+    /// environment, working directory, user and labels, as its runtime holds them)
+    /// with the hook's command and no terminal, and with what podman 6 gives an exec
+    /// session in place of what the start gave the container: the session's
+    /// capability sets, its supplementary groups, no rlimit the container was not
+    /// created with, and no `HOSTNAME` the start added. The configs are the shape
+    /// podman writes for a root container of an Alpine image and for a
+    /// `--userns=keep-id` one, cut to their process.
     #[test]
     fn the_hook_process_is_a_podman_exec_sessions() {
         use crate::container::ExecSession;
@@ -9033,10 +9064,7 @@ mod tests {
             command: "mctile restored".to_string(),
         }
         .args();
-        let session = |user_set, hostname_set| ExecSession {
-            user_set,
-            hostname_set,
-        };
+        let session = |hostname_set| ExecSession { hostname_set };
         let made = |config: &str, session| -> serde_json::Value {
             serde_json::from_str(&exec_process(config.as_bytes(), &args, session).unwrap()).unwrap()
         };
@@ -9047,21 +9075,15 @@ mod tests {
             "user":{{"uid":0,"gid":0,"umask":18,"additionalGids":[0,1,2,3,4,6,10,11,20,26,27]}},
             "args":["sleep","600"],"env":["PATH=/usr/bin","container=podman","FOO=bar","HOME=/root","HOSTNAME=tile"],
             "cwd":"/srv","capabilities":{{"bounding":{caps},"effective":["CAP_KILL"],"permitted":["CAP_KILL"],"inheritable":["CAP_KILL"]}},
-            "rlimits":[{{"type":"RLIMIT_NOFILE","hard":65536,"soft":65536}}],
+            "rlimits":[{{"type":"RLIMIT_NOFILE","hard":65536,"soft":65536}},{{"type":"RLIMIT_NPROC","hard":1048576,"soft":1048576}}],
             "apparmorProfile":"containers-default-0.57.4","oomScoreAdj":0,"noNewPrivileges":true}},
             "root":{{"path":"/merged"}},"hostname":"tile"}}"#
         );
         let config: serde_json::Value = serde_json::from_str(&root).unwrap();
-        let process = made(&root, session(Some(false), Some(false)));
+        let process = made(&root, session(Some(false)));
         assert_eq!(process["args"], serde_json::json!(args));
         assert_eq!(process["terminal"], false);
-        for kept in [
-            "cwd",
-            "rlimits",
-            "apparmorProfile",
-            "oomScoreAdj",
-            "noNewPrivileges",
-        ] {
+        for kept in ["cwd", "apparmorProfile", "oomScoreAdj", "noNewPrivileges"] {
             assert_eq!(process[kept], config["process"][kept], "{kept}");
         }
         let caps: serde_json::Value = serde_json::from_str(caps).unwrap();
@@ -9073,11 +9095,19 @@ mod tests {
             serde_json::json!([])
         );
         assert!(process["capabilities"].get("ambient").is_none());
-        // A session of a container with no user has no supplementary groups, and no
-        // HOSTNAME that only the start set.
+        // The container was created with a nofile ulimit and no nproc one: the
+        // start added RLIMIT_NPROC, and a session carries only the nofile limit.
+        assert_eq!(
+            process["rlimits"],
+            serde_json::json!([{"type": "RLIMIT_NOFILE", "hard": 65536, "soft": 65536}])
+        );
+        // A session of a container with no user has root's primary group and the
+        // groups the image's /etc/group gives root, and no HOSTNAME that only the
+        // start set.
         assert_eq!(
             process["user"],
-            serde_json::json!({"uid": 0, "gid": 0, "umask": 18})
+            serde_json::json!({"uid": 0, "gid": 0, "umask": 18,
+                "additionalGids": [0, 1, 2, 3, 4, 6, 10, 11, 20, 26, 27]})
         );
         assert_eq!(
             process["env"],
@@ -9087,32 +9117,21 @@ mod tests {
         // origin is unknown stays, as the container's own processes have it.
         for hostname_set in [Some(true), None] {
             assert_eq!(
-                made(&root, session(Some(false), hostname_set))["env"],
+                made(&root, session(hostname_set))["env"],
                 config["process"]["env"],
                 "{hostname_set:?}"
             );
         }
-        // An image that names root as its user: the session has root's groups, less
-        // the primary one the start added.
-        assert_eq!(
-            made(&root, session(Some(true), Some(false)))["user"]["additionalGids"],
-            serde_json::json!([1, 2, 3, 4, 6, 10, 11, 20, 26, 27])
-        );
-        // Unknown takes none: never more groups than a session has.
-        assert!(made(&root, session(None, None))["user"]
-            .get("additionalGids")
-            .is_none());
-
         // A container user other than root holds what the container's effective set
-        // holds, here nothing: no exec session of it gets the bounding set. Its
-        // primary group is not among a session's supplementary groups.
+        // holds, here nothing: no exec session of it gets the bounding set. A session
+        // has its primary group and its groups, sorted, as the start gave them.
         let user = r#"{"process":{"user":{"uid":1000,"gid":1000,"umask":18,"additionalGids":[1000,44]},
             "args":["sleep","600"],"env":["HOME=/home/app"],"cwd":"/",
             "capabilities":{"bounding":["CAP_CHOWN","CAP_KILL"]}}}"#;
-        let process = made(user, session(Some(true), Some(false)));
+        let process = made(user, session(Some(false)));
         assert_eq!(
             process["user"],
-            serde_json::json!({"uid": 1000, "gid": 1000, "umask": 18, "additionalGids": [44]})
+            serde_json::json!({"uid": 1000, "gid": 1000, "umask": 18, "additionalGids": [44, 1000]})
         );
         assert_eq!(
             process["capabilities"]["bounding"],

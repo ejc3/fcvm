@@ -1,3 +1,4 @@
+pub mod container_runtime;
 pub mod kernel;
 pub mod libseccomp;
 pub mod nvidia;
@@ -325,6 +326,38 @@ pub(crate) fn run_build_as_sudo_invoker(
         });
     }
     cmd
+}
+
+/// A command whose environment a container engine reads: std's and tokio's `Command`.
+pub(crate) trait EngineCommand {
+    fn set_env(&mut self, name: &str, value: &str);
+}
+
+impl EngineCommand for std::process::Command {
+    fn set_env(&mut self, name: &str, value: &str) {
+        self.env(name, value);
+    }
+}
+
+impl EngineCommand for tokio::process::Command {
+    fn set_env(&mut self, name: &str, value: &str) {
+        self.env(name, value);
+    }
+}
+
+/// Give the container that `engine` runs the variable `name` = `value`, by name only: `-e
+/// <name>` goes into `args` and the value into the engine's own environment, which podman
+/// and docker read for a name given without a value. A proxy URL can carry credentials, and
+/// an argument is readable by every local user (`/proc/<pid>/cmdline`) and shown by anything
+/// that prints the command line.
+pub(crate) fn container_env(
+    engine: &mut impl EngineCommand,
+    args: &mut Vec<String>,
+    name: &str,
+    value: &str,
+) {
+    args.extend(["-e".to_string(), name.to_string()]);
+    engine.set_env(name, value);
 }
 
 /// Create the store directory holding `lock_path` and take an exclusive flock
@@ -736,6 +769,65 @@ mod archive_tests {
             !dest.exists(),
             "a rejected download was left at {}",
             dest.display()
+        );
+    }
+}
+
+#[cfg(test)]
+mod container_env_tests {
+    const PROXY: &str = "http://agent:s3cret@tunnel.example:3128";
+
+    /// `container_env` puts the name on the engine's command line and the value, a proxy URL
+    /// with credentials here, in the engine's environment only.
+    #[test]
+    fn container_env_keeps_the_value_off_the_command_line() {
+        let mut engine = std::process::Command::new("podman");
+        let mut args = vec!["run".to_string()];
+        super::container_env(&mut engine, &mut args, "https_proxy", PROXY);
+        assert_eq!(args, ["run", "-e", "https_proxy"]);
+        assert!(
+            engine
+                .get_envs()
+                .any(|(name, value)| name == "https_proxy"
+                    && value == Some(std::ffi::OsStr::new(PROXY))),
+            "the engine's environment has no https_proxy"
+        );
+    }
+
+    /// Every caller in setup that gives a container a variable goes through `container_env`:
+    /// the package download, its test, and the container runtime build driver, which does the
+    /// same in shell. A `-e` with `name=value` puts the value, a proxy URL's credentials
+    /// included, on the engine's command line. The driver's own run is checked in
+    /// `the_build_driver_hands_the_host_proxy_to_the_builder`.
+    #[test]
+    fn setup_gives_containers_their_environment_by_name_only() {
+        for (file, source) in [
+            ("src/setup/rootfs.rs", include_str!("rootfs.rs")),
+            (
+                "src/setup/container_runtime.rs",
+                include_str!("container_runtime.rs"),
+            ),
+        ] {
+            for (n, line) in source.lines().enumerate() {
+                assert!(
+                    !line.contains(concat!("format!(\"{name}", "={value}\")")),
+                    "{file}:{} passes a container variable with its value: {line}",
+                    n + 1
+                );
+            }
+            let loops = source
+                .matches("for (name, value) in &transport.env")
+                .count();
+            let helper = source.matches("container_env(&mut").count();
+            assert_eq!(
+                loops, helper,
+                "{file}: a transport.env loop does not use container_env"
+            );
+        }
+        let driver = include_str!("../../scripts/container-runtime-build.sh");
+        assert!(
+            !driver.contains("-e \"$var="),
+            "the runtime build driver passes a container variable with its value"
         );
     }
 }

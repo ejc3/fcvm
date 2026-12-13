@@ -496,7 +496,7 @@ brackets, quoted for the shell. `config.port_mappings[].host_ip` records the add
 # Install dependencies
 sudo apt-get update && sudo apt-get install -y \
     fuse3 libfuse3-dev libclang-dev clang musl-tools \
-    iproute2 iptables passt qemu-utils e2fsprogs uidmap
+    iproute2 iptables passt qemu-utils e2fsprogs uidmap jq
 
 # Install Rust
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh

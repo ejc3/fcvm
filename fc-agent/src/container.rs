@@ -298,15 +298,6 @@ pub fn mount_overlay_image(
     );
     std::fs::write(&conf_path, &storage_conf).context("writing storage.conf")?;
 
-    // Write containers.conf to disable netavark (VM uses --network=host)
-    let containers_conf_path = if username.is_some() {
-        // User-level containers.conf lives alongside storage.conf
-        conf_path.replace("storage.conf", "containers.conf")
-    } else {
-        "/etc/containers/containers.conf".to_string()
-    };
-    write_containers_conf(&containers_conf_path);
-
     eprintln!(
         "[fc-agent] overlay image mounted at {}, configured as additional image store (conf: {})",
         mount_path, conf_path
@@ -425,11 +416,8 @@ fn storage_paths(username: Option<&str>) -> (String, String, String) {
 /// driver '' does not match our graph driver 'overlay'". Naming overlay here keeps
 /// every podman invocation consistent with the final configuration.
 pub fn write_early_storage_conf() {
-    let (conf_path, runroot, graphroot) = storage_paths(None);
-    let conf = format!(
-        "[storage]\ndriver = \"overlay\"\nrunroot = \"{runroot}\"\ngraphroot = \"{graphroot}\"\n"
-    );
-    if let Err(e) = std::fs::write(&conf_path, conf) {
+    let (conf_path, _, _) = storage_paths(None);
+    if let Err(e) = std::fs::write(&conf_path, system_storage_conf("overlay")) {
         eprintln!(
             "[fc-agent] WARNING: failed to write early storage.conf: {}",
             e
@@ -437,25 +425,14 @@ pub fn write_early_storage_conf() {
     }
 }
 
-/// Write containers.conf to disable netavark requirement.
-///
-/// The VM always uses `--network=host` for containers, so podman never needs
-/// netavark for container networking. However, podman 4.x checks for netavark
-/// at startup even with `--network=host`. The rootfs may not have netavark
-/// installed (it's not required for our use case), so we configure podman to
-/// skip the check by setting `network_backend = "cni"`.
-fn write_containers_conf(conf_path: &str) {
-    let containers_conf = "[network]\nnetwork_backend = \"cni\"\n";
-    let conf_dir = std::path::Path::new(conf_path).parent();
-    if let Some(dir) = conf_dir {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Err(e) = std::fs::write(conf_path, containers_conf) {
-        eprintln!(
-            "[fc-agent] WARNING: failed to write containers.conf at {}: {}",
-            conf_path, e
-        );
-    }
+/// The text of a system storage.conf (`/etc/containers/storage.conf`): the driver and
+/// nothing else. Podman 6's storage library applies the system file's `runroot` and
+/// `graphroot` to a rootless user too, so naming root's paths there sends a `--user` pull
+/// to /var/lib/containers ("mkdir /var/lib/containers/storage/libpod: permission denied").
+/// Without them, root gets the library's root defaults (/run/containers/storage,
+/// /var/lib/containers/storage) and the user gets its own.
+fn system_storage_conf(driver: &str) -> String {
+    format!("[storage]\ndriver = \"{driver}\"\n")
 }
 
 /// Global command prefix for running podman commands as the target user.
@@ -509,25 +486,19 @@ pub fn podman_cmd_prefix() -> &'static [String] {
     PODMAN_CMD_PREFIX.get().map(|v| v.as_slice()).unwrap_or(&[])
 }
 
-/// Write a btrfs storage.conf for root podman.
-pub fn write_btrfs_storage_conf(conf_path: &str, graphroot: &str, runroot: &str) {
+/// Write a system storage.conf that names the btrfs driver ([`system_storage_conf`]).
+pub fn write_btrfs_storage_conf(conf_path: &str) {
     let _ = std::fs::create_dir_all(
         std::path::Path::new(conf_path)
             .parent()
             .unwrap_or(std::path::Path::new("/etc/containers")),
     );
-    let storage_conf = format!(
-        "[storage]\ndriver = \"btrfs\"\nrunroot = \"{}\"\ngraphroot = \"{}\"\n",
-        runroot, graphroot
-    );
-    if let Err(e) = std::fs::write(conf_path, &storage_conf) {
+    if let Err(e) = std::fs::write(conf_path, system_storage_conf("btrfs")) {
         eprintln!(
             "[fc-agent] WARNING: failed to write storage.conf at {}: {}",
             conf_path, e
         );
     }
-    let containers_conf = conf_path.replace("storage.conf", "containers.conf");
-    write_containers_conf(&containers_conf);
 }
 
 /// Get the total size of the filesystem containing `path` in bytes.
@@ -608,11 +579,7 @@ pub fn setup_btrfs_storage_if_available(
     if grow_btrfs_root() {
         let storage_dir = "/var/lib/containers/storage";
         let _ = std::fs::create_dir_all(storage_dir);
-        write_btrfs_storage_conf(
-            "/etc/containers/storage.conf",
-            storage_dir,
-            "/run/containers/storage",
-        );
+        write_btrfs_storage_conf("/etc/containers/storage.conf");
         return Ok(());
     }
 
@@ -631,11 +598,7 @@ pub fn setup_btrfs_storage_if_available(
             "[fc-agent] btrfs storage already mounted at {}",
             storage_dir
         );
-        write_btrfs_storage_conf(
-            "/etc/containers/storage.conf",
-            storage_dir,
-            "/run/containers/storage",
-        );
+        write_btrfs_storage_conf("/etc/containers/storage.conf");
         return Ok(());
     }
 
@@ -657,11 +620,7 @@ pub fn setup_btrfs_storage_if_available(
                 }
                 let _ =
                     std::fs::set_permissions(storage_dir, std::fs::Permissions::from_mode(0o755));
-                write_btrfs_storage_conf(
-                    "/etc/containers/storage.conf",
-                    storage_dir,
-                    "/run/containers/storage",
-                );
+                write_btrfs_storage_conf("/etc/containers/storage.conf");
                 eprintln!("[fc-agent] mounted existing btrfs storage loopback (clone)");
                 return Ok(());
             }
@@ -756,11 +715,7 @@ pub fn setup_btrfs_storage_if_available(
         let _ = std::fs::set_permissions(storage_dir, std::fs::Permissions::from_mode(0o755));
     }
 
-    write_btrfs_storage_conf(
-        "/etc/containers/storage.conf",
-        storage_dir,
-        "/run/containers/storage",
-    );
+    write_btrfs_storage_conf("/etc/containers/storage.conf");
 
     eprintln!(
         "[fc-agent] btrfs storage configured at {} ({} sparse loopback)",
@@ -841,35 +796,31 @@ pub struct ContainerRuntime {
     pub session: ExecSession,
 }
 
-/// The two things in which a `podman exec` session differs from the process in the
-/// container's `config.json`, and what decides each (podman 4.9, `prepareProcessExec`
-/// against `generateSpec`). podman builds a session from the spec in its database; the
-/// `config.json` is that spec after the start added to it.
+/// The rlimits the container is created with, as the OCI type and `podman run --ulimit`'s
+/// argument. A `podman exec` session carries these and no other: the start adds
+/// RLIMIT_NOFILE and RLIMIT_NPROC to `config.json` when the container was created without
+/// them, and a session, built from the spec without them, inherits those from the process
+/// that runs it (`exec_process` in snapshot_network.rs).
+pub const CONTAINER_ULIMITS: &[(&str, &str)] = &[("RLIMIT_NOFILE", "nofile=65536:65536")];
+
+/// What the agent knows of how a `podman exec` session differs from the process in the
+/// container's `config.json` (podman 6, `prepareProcessExec` against `generateSpec`).
+/// podman builds a session from the spec in its database; the `config.json` is that spec
+/// after the start added to it. The session's groups and rlimits follow from the config
+/// alone (`exec_process` in snapshot_network.rs); its `HOSTNAME` needs this.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ExecSession {
-    /// Whether the container was created with a user: the image's USER, or the user
-    /// rootless podman keeps (`--userns=keep-id`). With one, the start adds the user's
-    /// primary group to its supplementary groups and a session does not. With none, the
-    /// start adds the groups the image's `/etc/group` gives root, and a session has no
-    /// supplementary groups. None: the image's user is unknown.
-    pub user_set: Option<bool>,
     /// Whether the image or the plan sets `HOSTNAME`. When neither does, the start adds
     /// the variable and a session has none. None: the image's environment is unknown.
     pub hostname_set: Option<bool>,
 }
 
 impl ExecSession {
-    /// From what the agent gives podman: the plan's environment, whether podman runs
-    /// rootless, and the image's facts when the inspect returned them.
-    pub fn of(plan: &Plan, rootless: bool, image: Option<&ImageFacts>) -> Self {
-        let image_user = image.and_then(|facts| facts.user.as_deref());
+    /// From what the agent gives podman: the plan's environment, and the image's
+    /// environment when the inspect returned it.
+    pub fn of(plan: &Plan, image: Option<&ImageFacts>) -> Self {
         let image_env = image.and_then(|facts| facts.env.as_deref());
         Self {
-            user_set: if rootless {
-                Some(true)
-            } else {
-                image_user.map(|user| !user.is_empty())
-            },
             hostname_set: if plan.env.contains_key("HOSTNAME") {
                 Some(true)
             } else {
@@ -1281,16 +1232,12 @@ pub struct ImageFacts {
     /// Whether the image defines a HEALTHCHECK. Sent with the start notification, so
     /// the host runs `podman healthcheck` only for images that have one.
     pub healthcheck: bool,
-    /// The image's USER (empty when it sets none), or None when the inspect did not
-    /// print it. With the image's environment below, this is what podman builds an exec
-    /// session from and the container's `config.json` does not show (see
-    /// [`ExecSession`]).
-    pub user: Option<String>,
-    /// The image's environment, or None when the inspect did not print it.
+    /// The image's environment, or None when the inspect did not print it. It says
+    /// whether podman's exec sessions carry a `HOSTNAME` (see [`ExecSession`]).
     pub env: Option<Vec<String>>,
 }
 
-/// Get the digest of a pulled image, whether it defines a HEALTHCHECK, and its user and
+/// Get the digest of a pulled image, whether it defines a HEALTHCHECK, and its
 /// environment, in one `podman image inspect`.
 pub async fn get_image_facts(image: &str, cmd_prefix: &[String]) -> Result<ImageFacts> {
     let (cmd, mut args) = if cmd_prefix.is_empty() {
@@ -1304,7 +1251,7 @@ pub async fn get_image_facts(image: &str, cmd_prefix: &[String]) -> Result<Image
         "image".to_string(),
         "inspect".to_string(),
         "--format".to_string(),
-        "{{.Digest}}\n{{json .HealthCheck}}\n{{json .User}}\n{{json .Config.Env}}".to_string(),
+        "{{.Digest}}\n{{json .HealthCheck}}\n{{json .Config.Env}}".to_string(),
         image.to_string(),
     ]);
 
@@ -1323,10 +1270,10 @@ pub async fn get_image_facts(image: &str, cmd_prefix: &[String]) -> Result<Image
 }
 
 /// Parse the output of `podman image inspect --format
-/// '{{.Digest}}\n{{json .HealthCheck}}\n{{json .User}}\n{{json .Config.Env}}'`.
+/// '{{.Digest}}\n{{json .HealthCheck}}\n{{json .Config.Env}}'`.
 ///
 /// `HEALTHCHECK NONE` is stored as a test of `["NONE"]`, and podman runs no check for it.
-/// A user or environment line that is missing or does not parse leaves that fact unknown
+/// An environment line that is missing or does not parse leaves that fact unknown
 /// and fails nothing: the digest and the healthcheck are what a boot needs.
 fn parse_image_facts(stdout: &str) -> Result<ImageFacts> {
     let mut lines = stdout.trim().lines();
@@ -1345,9 +1292,6 @@ fn parse_image_facts(stdout: &str) -> Result<ImageFacts> {
         .and_then(|test| test.first())
         .and_then(|first| first.as_str())
         .is_some_and(|first| first != "NONE");
-    let user = lines
-        .next()
-        .and_then(|json| serde_json::from_str::<String>(json.trim()).ok());
     let env = lines.next().and_then(|json| {
         serde_json::from_str::<Option<Vec<String>>>(json.trim())
             .ok()
@@ -1356,7 +1300,6 @@ fn parse_image_facts(stdout: &str) -> Result<ImageFacts> {
     Ok(ImageFacts {
         digest,
         healthcheck,
-        user,
         env,
     })
 }
@@ -1927,10 +1870,11 @@ pub fn build_podman_args(
     // double-NAT that breaks port forwarding and health checks.
     args.push("--network=host".to_string());
 
+    for (_, ulimit) in CONTAINER_ULIMITS {
+        args.extend(["--ulimit".to_string(), ulimit.to_string()]);
+    }
     args.extend([
         "--cgroups=split".to_string(),
-        "--ulimit".to_string(),
-        "nofile=65536:65536".to_string(),
         "--pids-limit=-1".to_string(),
         // Disable conmon log capture. fc-agent captures container output through
         // podman's stdout/stderr pipes directly. conmon's default k8s-file log
@@ -2248,7 +2192,6 @@ fn setup_user_btrfs_storage(uid: &str, gid: &str, username: &str) {
         );
         return;
     }
-    write_containers_conf(&format!("{}/containers.conf", user_config_dir));
     // Ensure the user owns their config
     let _ = std::process::Command::new("chown")
         .args([
@@ -2985,6 +2928,31 @@ fn parse_wait_output(waited: &std::process::Output) -> Result<i32> {
 
 #[cfg(test)]
 mod tests {
+    /// The system storage.conf a user's podman reads, the early overlay one and the btrfs
+    /// one, names only the driver: podman 6 applies the system file's runroot and graphroot
+    /// to rootless users as well as to root, and a user cannot write root's. (Root's image
+    /// mode names root's paths in the system file, and only root's podman runs then.)
+    #[test]
+    fn the_system_storage_confs_name_only_the_driver() {
+        let lines = |conf: &str| -> Vec<String> {
+            conf.lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+        assert_eq!(
+            lines(&system_storage_conf("overlay")),
+            ["[storage]", "driver = \"overlay\""]
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("storage.conf");
+        write_btrfs_storage_conf(path.to_str().unwrap());
+        assert_eq!(
+            lines(&std::fs::read_to_string(&path).unwrap()),
+            ["[storage]", "driver = \"btrfs\""]
+        );
+    }
+
     /// The launch record round-trips the plan and what the launch knew, is written mode
     /// 0600 (the plan carries the container's environment) and whole, and one that is not
     /// a record reads as none.
@@ -3004,10 +2972,7 @@ mod tests {
         let record = LaunchRecord {
             plan,
             runtime_dir: Some("/run/user/1000".to_string()),
-            session: ExecSession {
-                user_set: Some(true),
-                hostname_set: None,
-            },
+            session: ExecSession { hostname_set: None },
             healthcheck: true,
             captured: Some("ab".repeat(32)),
             mounted: MountedPaths {
@@ -3461,57 +3426,45 @@ mod tests {
         assert!(super::parse_image_facts(&format!("{digest}\nnot json")).is_err());
     }
 
-    /// The same inspect carries the image's user and environment, which decide what a
-    /// podman exec session leaves out of the container's own process. A line that is
-    /// missing or malformed leaves its fact unknown and does not fail the inspect.
+    /// The same inspect carries the image's environment, which decides whether a podman
+    /// exec session has a `HOSTNAME`. A line that is missing or malformed leaves it
+    /// unknown and does not fail the inspect.
     #[test]
-    fn image_facts_carry_the_user_and_environment() {
+    fn image_facts_carry_the_environment() {
         let digest = "sha256:4b9a4e0196b9ec48c209f98d6e7cea3241bfc402262bf1b0500ea4dbb1002c45";
         let facts =
             |rest: &str| super::parse_image_facts(&format!("{digest}\nnull\n{rest}")).unwrap();
-        let f = facts("\"\"\n[\"PATH=/bin\",\"NGINX_VERSION=1.29\"]\n");
-        assert_eq!(f.user.as_deref(), Some(""));
+        let f = facts("[\"PATH=/bin\",\"NGINX_VERSION=1.29\"]\n");
         assert_eq!(f.env.as_deref().map(<[String]>::len), Some(2));
-        let f = facts("\"101:101\"\nnull\n");
-        assert_eq!(f.user.as_deref(), Some("101:101"));
+        let f = facts("null\n");
         assert_eq!(f.env, Some(Vec::new()));
-        let f = facts("");
-        assert_eq!((f.user, f.env), (None, None));
-        let f = facts("<no value>\n<no value>\n");
-        assert_eq!((f.user, f.env), (None, None));
+        assert_eq!(facts("").env, None);
+        assert_eq!(facts("<no value>\n").env, None);
 
         let plan = |env: &str| -> crate::types::Plan {
             serde_json::from_str(&format!(r#"{{"image": "alpine", "env": {env}}}"#)).unwrap()
         };
-        let image = |user: &str, env: &[&str]| super::ImageFacts {
+        let image = |env: &[&str]| super::ImageFacts {
             digest: digest.to_string(),
             healthcheck: false,
-            user: Some(user.to_string()),
             env: Some(env.iter().map(|v| v.to_string()).collect()),
         };
-        let session = |user_set, hostname_set| super::ExecSession {
-            user_set,
-            hostname_set,
-        };
-        // Root podman: the image decides both.
+        let session = |hostname_set| super::ExecSession { hostname_set };
+        // The image decides, unless the plan sets HOSTNAME, which the container then
+        // has whatever the image holds.
         assert_eq!(
-            super::ExecSession::of(&plan("{}"), false, Some(&image("", &["PATH=/bin"]))),
-            session(Some(false), Some(false))
+            super::ExecSession::of(&plan("{}"), Some(&image(&["PATH=/bin"]))),
+            session(Some(false))
         );
         assert_eq!(
-            super::ExecSession::of(&plan("{}"), false, Some(&image("nginx", &["HOSTNAME=web"]))),
-            session(Some(true), Some(true))
-        );
-        // The plan's HOSTNAME is the container's whatever the image holds; rootless
-        // podman always keeps a user.
-        assert_eq!(
-            super::ExecSession::of(&plan(r#"{"HOSTNAME": "tile"}"#), true, None),
-            session(Some(true), Some(true))
+            super::ExecSession::of(&plan("{}"), Some(&image(&["HOSTNAME=web"]))),
+            session(Some(true))
         );
         assert_eq!(
-            super::ExecSession::of(&plan("{}"), false, None),
-            session(None, None)
+            super::ExecSession::of(&plan(r#"{"HOSTNAME": "tile"}"#), None),
+            session(Some(true))
         );
+        assert_eq!(super::ExecSession::of(&plan("{}"), None), session(None));
     }
 
     /// podman leaves the new container's id where the restore hook looks for it: in
