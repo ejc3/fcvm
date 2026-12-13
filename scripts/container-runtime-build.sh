@@ -36,10 +36,14 @@ out=$(cd "$out" && pwd)
 work=$(mktemp -d)
 # The pack is staged beside OUT_DIR's files, so moving it in is a rename on one filesystem.
 stage=$(mktemp -d "$out/.pack.XXXXXX")
-trap 'rm -rf "$work" "$stage"' EXIT
+# The build has a deadline, so a stalled fetch cannot hold fcvm setup, and the rootfs lock
+# it holds around this build, for good. Healthy local builds took 153 to 177 s in CI (five
+# Host and Container jobs, 2026-12-12); the default is ten times the slowest.
+build_secs=${FCVM_CONTAINER_RUNTIME_BUILD_SECS:-1800}
+container=fcvm-runtime-build-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
+# timeout stops the engine's client; the container can outlive it, so it is removed by name.
+trap 'rm -rf "$work" "$stage"; "${CONTAINER_ENGINE:-podman}" rm -f "$container" >/dev/null 2>&1 || true' EXIT
 mkdir "$work/out"
-# No pids limit: podman's default of 2048 stopped Go's compile of podman with "fork/exec ...
-# resource temporarily unavailable" on a 96-core host.
 # The host's proxy, and with it the host's CA bundle, reach the builder as they reach fcvm
 # setup's package download (src/setup/rootfs.rs, apt_transport): build-in-container.sh points
 # apt at the archive over HTTPS through the proxy when both are there.
@@ -52,9 +56,18 @@ if [ ${#engine_args[@]} -gt 0 ]; then
         if [ -f "$ca" ]; then engine_args+=(-v "$ca:/run/fcvm-host-ca.crt:ro"); break; fi
     done
 fi
-"${CONTAINER_ENGINE:-podman}" run --rm --network=host --pids-limit=-1 \
+# No pids limit: podman's default of 2048 stopped Go's compile of podman with "fork/exec ...
+# resource temporarily unavailable" on a 96-core host.
+status=0
+timeout --kill-after=30 "$build_secs" \
+    "${CONTAINER_ENGINE:-podman}" run --rm --name "$container" --network=host --pids-limit=-1 \
     -v "$PWD/$in:/in:ro" -v "$work/out:/out" "${engine_args[@]}" \
-    "$BUILDER_IMAGE" /in/build-in-container.sh
+    "$BUILDER_IMAGE" /in/build-in-container.sh || status=$?
+if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+    echo "the container runtime build did not finish within ${build_secs} s;" \
+        "FCVM_CONTAINER_RUNTIME_BUILD_SECS sets the limit" >&2
+fi
+[ "$status" -eq 0 ] || exit "$status"
 
 # Names sorted, one time, owner and mode bits for every member: the bytes depend only on the
 # tree (and the tar and xz versions), as scripts/publish-passt-archive.sh packs passt.

@@ -333,7 +333,7 @@ mod tests {
         std::fs::write(
             &engine,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\nexit 1\n",
+                "#!/bin/sh\n[ \"$1\" = run ] && printf '%s\\n' \"$@\" > {}\nexit 1\n",
                 args.display()
             ),
         )
@@ -388,6 +388,69 @@ mod tests {
                 .unwrap_or_else(|| panic!("the builder has no {step}"));
             assert!(at < update, "the builder runs {step} after apt-get update");
         }
+    }
+
+    /// The driver stops a build that outlives its deadline and removes the build container,
+    /// so a stalled fetch cannot hold setup, and the rootfs lock setup holds around it, for
+    /// good. The engine here records each call; its `run` never returns.
+    #[test]
+    fn the_build_driver_stops_a_build_past_its_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls");
+        let engine = dir.path().join("engine");
+        std::fs::write(
+            &engine,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> {calls}\n[ \"$1\" = run ] && exec sleep 600\nexit 0\n",
+                calls = calls.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut child = std::process::Command::new("bash")
+            .arg(repo().join("scripts/container-runtime-build.sh"))
+            .arg(dir.path().join("out"))
+            .env("CONTAINER_ENGINE", &engine)
+            .env("FCVM_CONTAINER_RUNTIME_BUILD_SECS", "1")
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The driver's exit is the event; this only guards against a hang.
+        let guard = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if guard.elapsed() > std::time::Duration::from_secs(60) {
+                child.kill().unwrap();
+                panic!("the driver was still waiting on the build after 60 s with a 1 s deadline");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
+        assert!(!status.success());
+        let mut stderr = String::new();
+        use std::io::Read;
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert!(
+            stderr.contains("FCVM_CONTAINER_RUNTIME_BUILD_SECS"),
+            "{stderr}"
+        );
+        let calls = std::fs::read_to_string(&calls).unwrap();
+        let name = calls
+            .lines()
+            .find(|l| l.starts_with("run "))
+            .and_then(|l| l.split_whitespace().skip_while(|w| *w != "--name").nth(1))
+            .unwrap_or_else(|| panic!("the build container has no name: {calls}"));
+        assert!(
+            calls.lines().any(|l| l == format!("rm -f {name}")),
+            "the driver did not remove the build container {name}: {calls}"
+        );
     }
 
     /// A local build publishes an archive every user can read, whatever umask the build ran
