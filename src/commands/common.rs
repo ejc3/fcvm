@@ -10145,6 +10145,7 @@ mod tests {
                 https_proxy: Some("http://10.0.2.2:3129".to_string()),
                 no_proxy: Some("localhost".to_string()),
             },
+            ipv6_default_route: Some(true),
         };
         let mut document = serde_json::json!({ "restore-epoch": "e" });
         identity.write_into(&mut document);
@@ -10159,6 +10160,7 @@ mod tests {
                     "https_proxy": "http://10.0.2.2:3129",
                     "no_proxy": "localhost",
                 },
+                "ipv6-default-route": true,
                 "agent-log": true,
             })
         );
