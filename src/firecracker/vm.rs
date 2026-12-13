@@ -320,7 +320,8 @@ const FIRECRACKER_LOG_DROP_GRANULE: u64 = 4096;
 /// (`FALLOC_FL_PUNCH_HOLE`), which frees its pages and keeps the length and Firecracker's
 /// offset. The dropped part reads as zeros, and teardown's copy starts after it
 /// ([`crate::commands::common::publish_log`]). The follower calls this every poll, so the data
-/// held is at most the cap, rounded up to a page, plus what Firecracker writes in one poll.
+/// held is at most the cap, rounded up to a page, plus what Firecracker writes in one poll
+/// and what the follower has not read yet: nothing is dropped before it is read.
 #[derive(Debug)]
 struct FirecrackerLogCap {
     cap: u64,
@@ -341,9 +342,11 @@ impl FirecrackerLogCap {
         }
     }
 
-    /// Drops the start of the log at `path` past the last `cap` bytes, in whole pages. Returns
-    /// the bytes this call dropped. A missing log drops nothing.
-    fn enforce(&mut self, path: &Path) -> std::io::Result<u64> {
+    /// Drops the start of the log at `path` past the last `cap` bytes, in whole pages, and
+    /// never at or past `read`, the bytes of it the reader has consumed: a line is read before
+    /// it can be dropped, however far a backlog runs ahead of one read. Returns the bytes
+    /// this call dropped. A missing log drops nothing.
+    fn enforce(&mut self, path: &Path, read: u64) -> std::io::Result<u64> {
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::OpenOptionsExt;
         if self.failed {
@@ -370,7 +373,7 @@ impl FirecrackerLogCap {
         }
         let writer = self.writer.as_ref().expect("opened above");
         let len = writer.metadata()?.len();
-        let end = len.saturating_sub(self.cap) / FIRECRACKER_LOG_DROP_GRANULE
+        let end = len.saturating_sub(self.cap).min(read) / FIRECRACKER_LOG_DROP_GRANULE
             * FIRECRACKER_LOG_DROP_GRANULE;
         if end <= self.dropped {
             return Ok(0);
@@ -442,14 +445,14 @@ impl FirecrackerLogFollower {
         }
     }
 
-    /// Holds the log to its cap, and moves the reading past what was dropped. Says so the
-    /// first time anything is dropped, and if dropping fails.
+    /// Holds the log to its cap, dropping only what was read. Says so the first time
+    /// anything is dropped, and if dropping fails.
     fn hold_to_cap(&mut self, messages: &mut Vec<String>) {
         let Some(cap) = self.cap.as_mut() else {
             return;
         };
         let before = cap.dropped;
-        match cap.enforce(&self.path) {
+        match cap.enforce(&self.path, self.errors.offset) {
             Ok(0) => {}
             Ok(_) => {
                 if before == 0 {
@@ -459,10 +462,6 @@ impl FirecrackerLogFollower {
                          (FCVM_FIRECRACKER_LOG_LEVEL=Debug keeps the whole log on the store)",
                         cap.cap >> 10
                     ));
-                }
-                if self.errors.offset < cap.dropped {
-                    self.errors.offset = cap.dropped;
-                    self.errors.partial.clear();
                 }
             }
             Err(error) => messages.push(format!(
@@ -506,8 +505,8 @@ impl FirecrackerLogFollower {
                 );
             }
         }
-        // Read first, then drop: a line Firecracker wrote since the last poll is read before the
-        // drop can reach it, so an error logged in a burst longer than the cap is still repeated.
+        // Read first, then drop: the drop stops at what was read (`FirecrackerLogCap::enforce`),
+        // so reading first lets this poll's drop take what it just read.
         if let (false, Some(file)) = (self.failed, self.file.as_mut()) {
             let mut lines = Vec::new();
             let read = if last {
@@ -1883,6 +1882,60 @@ mod tests {
         );
         assert!(text.ends_with(&line(16383)));
         assert!((text.len() as u64) < CAP + 2 * FIRECRACKER_LOG_DROP_GRANULE + 256);
+    }
+
+    /// The cap drops only what the follower has read. A backlog larger than one read
+    /// ([`FIRECRACKER_LOG_READ_MAX`]) with an ERROR line past the first read: the first poll
+    /// reads 16 MiB, and the drop it makes must stop there, so the next poll still finds the
+    /// error.
+    ///
+    /// RED BEFORE THE FIX: the drop reached the file's last `cap` bytes, past the unread error,
+    /// and moved the reading past it, so the error was never repeated.
+    #[test]
+    fn the_cap_drops_nothing_the_follower_has_not_read() {
+        use std::io::Write;
+        const CAP: u64 = 64 << 10;
+        let dir = tmpfs_dir();
+        let path = dir.path().join(FIRECRACKER_LOG);
+        let mut vmm = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let info =
+            "2026-12-13T00:00:00.000000000 [anonymous-instance:main:INFO:src/vmm/src/lib.rs:1] \
+                    request took 12 us\n";
+        let mut text = String::new();
+        while (text.len() as u64) < FIRECRACKER_LOG_READ_MAX + (1 << 20) {
+            text.push_str(info);
+        }
+        text.push_str(BLOCK_ENOSPC);
+        text.push('\n');
+        for _ in 0..4096 {
+            text.push_str(info);
+        }
+        vmm.write_all(text.as_bytes()).unwrap();
+        let mut follower =
+            FirecrackerLogFollower::new(path.clone(), "vm-test".to_string(), Some(CAP));
+        let first = follower.poll(false);
+        assert!(
+            !first.iter().any(|m| m.contains("Failed to execute")),
+            "the first poll reads only {FIRECRACKER_LOG_READ_MAX} bytes: {first:?}"
+        );
+        let dropped = follower.cap.as_ref().unwrap().dropped;
+        assert!(
+            dropped <= follower.errors.offset,
+            "dropped {dropped} bytes, past the {} the follower read",
+            follower.errors.offset
+        );
+        let second = follower.poll(false);
+        assert!(
+            second
+                .iter()
+                .any(|m| m == &format!("Firecracker logged an error: {BLOCK_ENOSPC}")),
+            "{second:?}"
+        );
     }
 
     #[test]

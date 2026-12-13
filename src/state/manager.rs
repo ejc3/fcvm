@@ -27,9 +27,19 @@ const LAYOUT_FILE: &str = "layout";
 /// that lock was what a thousand clones starting together waited on. Layout 2 had the same
 /// families with 16 buckets, `<b>` one hex digit (`LAYOUT_2`); layout 1 kept `<vm_id>.json`
 /// in the state directory itself, with `name/`, `pid/` and a host-wide `names.lock`.
+/// Layout 3 had this layout's files, and its fcvm took a VM's snapshot lock in the VM's
+/// disk directory, not its runtime directory (`LAYOUT_3`).
 /// `StateManager::refuse_other_layouts` refuses a store that still has running VMs of
-/// either, and a writer converts one that has none (`check_layout_for_write`).
-const LAYOUT: &str = "3";
+/// any of them, and a writer converts one that has none (`check_layout_for_write`).
+const LAYOUT: &str = "4";
+
+/// The marker of layout 3, which this build converts. Its files are this layout's, so only
+/// the marker tells its VMs apart: the fcvm of one of them takes the per-VM snapshot lock
+/// in the VM's disk directory, and this build takes it in the VM's runtime directory
+/// (`crate::commands::common::vm_snapshot_lock_path`). A snapshot or balloon command of
+/// this build on such a VM would not wait for that fcvm's snapshot, so the store is refused
+/// while one runs. Layout 3's build refuses a store marked with this layout.
+const LAYOUT_3: &str = "3";
 
 /// The marker of layout 2, which this build converts: the families of this layout, each in
 /// 16 buckets named by one hex digit (`LAYOUT_2_BUCKETS`).
@@ -883,6 +893,9 @@ struct LayoutScan {
     layout_2_states: Vec<PathBuf>,
     /// Layout 2: its buckets of `vms/`, `names/` and `pids/` that are there.
     layout_2_buckets: Vec<PathBuf>,
+    /// Layout 3: the states in `vms/` of a store marked `3`, and a bucket that cannot be
+    /// listed, which `refuse_other_layouts` then takes for running.
+    layout_3_states: Vec<PathBuf>,
 }
 
 impl LayoutScan {
@@ -1214,12 +1227,53 @@ impl StateManager {
             scan.layout_2_buckets.extend(layout_2_buckets(NAMES_DIR)?);
             scan.layout_2_buckets.extend(layout_2_buckets(PIDS_DIR)?);
         }
+        if scan.marked() == Some(LAYOUT_3) {
+            scan.layout_3_states = self.layout_3_states()?;
+        }
         Ok(Some(scan))
+    }
+
+    /// The states in `vms/` of a store marked with layout 3, whose files are this layout's:
+    /// each `<vm_id>.json`, or `.json.lock` for a state a rename hid from the listing (as in
+    /// `list_vms`). A bucket that cannot be listed is returned as itself. Read only while
+    /// the store is marked `3`, which the first writer of this build changes.
+    fn layout_3_states(&self) -> Result<Vec<PathBuf>> {
+        let vms = self.dir().join(VMS_DIR);
+        let buckets = match std::fs::read_dir(&vms) {
+            Ok(buckets) => buckets,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(error).with_context(|| format!("listing {} of layout 3", vms.display()))
+            }
+        };
+        let mut states = Vec::new();
+        for bucket in buckets {
+            let bucket = bucket.with_context(|| format!("listing {}", vms.display()))?;
+            if !bucket.file_name().to_str().is_some_and(is_bucket) {
+                continue;
+            }
+            let bucket = bucket.path();
+            match std::fs::read_dir(&bucket) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let entry = entry.with_context(|| {
+                            format!("listing the layout 3 bucket {}", bucket.display())
+                        })?;
+                        states.extend(layout_2_state_named_by(&bucket, &entry.file_name()));
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => states.push(bucket),
+            }
+        }
+        states.sort();
+        states.dedup();
+        Ok(states)
     }
 
     /// Fail when the state directory is not one this build may use as `scan` found it: its
     /// marker names a layout other than this one and layout 2 (or is empty or cut short),
-    /// or a VM of layout 1 or 2 is running in it.
+    /// or a VM of layout 1, 2 or 3 is running in it.
     ///
     /// A layout 1 store keeps each VM's state as `<vm_id>.json` in the state directory. The
     /// fcvm process that owns such a VM keeps writing that path, and claims names under
@@ -1229,16 +1283,17 @@ impl StateManager {
     /// sees no VMs and cannot tell.
     fn refuse_other_layouts(&self, scan: &LayoutScan) -> Result<()> {
         if let (Some(marker), Some(marked)) = (&scan.marker, scan.marked()) {
-            if marked != LAYOUT && marked != LAYOUT_2 && marked.parse::<u32>().is_ok() {
+            let known = [LAYOUT, LAYOUT_2, LAYOUT_3].contains(&marked);
+            if !known && marked.parse::<u32>().is_ok() {
                 bail!(
                     "the state directory {} is marked as layout {:?}, and this fcvm reads and \
-                     writes layout {LAYOUT:?} (converting one of layout {LAYOUT_2:?}) only; use \
-                     the fcvm that wrote it",
+                     writes layout {LAYOUT:?} (converting one of layout {LAYOUT_2:?} or \
+                     {LAYOUT_3:?}) only; use the fcvm that wrote it",
                     self.dir().display(),
                     marked
                 );
             }
-            if marked != LAYOUT && marked != LAYOUT_2 {
+            if !known {
                 // Not a layout number at all. The marker is synced when it is first
                 // written, so this is not what a host crash leaves, but a store must
                 // not be refused for ever with advice to use another fcvm.
@@ -1252,7 +1307,12 @@ impl StateManager {
             }
         }
         let mut running = Vec::new();
-        for path in scan.old_states.iter().chain(&scan.layout_2_states) {
+        for path in scan
+            .old_states
+            .iter()
+            .chain(&scan.layout_2_states)
+            .chain(&scan.layout_3_states)
+        {
             if let Some(vm) = older_state_running(path)? {
                 running.push(vm);
             }
@@ -3155,7 +3215,7 @@ mod tests {
         // A store this build refuses (another layout's marker), and one whose marker cannot
         // be read: an error for every VM, missing or not.
         let other = tempfile::tempdir().unwrap();
-        std::fs::write(other.path().join(LAYOUT_FILE), "4\n").unwrap();
+        std::fs::write(other.path().join(LAYOUT_FILE), "5\n").unwrap();
         let refused = StateManager::new(other.path().to_path_buf())
             .load_state("vm-absent")
             .await
@@ -4532,7 +4592,7 @@ mod tests {
     /// layout's number and an empty or cut-short file included.
     #[tokio::test]
     async fn a_marker_that_is_not_this_layouts_is_refused() {
-        for other in ["4\n", "", "\n", "3x\n", "33", " 3\n", "1\n"] {
+        for other in ["5\n", "", "\n", "4x\n", "44", " 4\n", "1\n"] {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join(LAYOUT_FILE), other).unwrap();
             let refusals = [
@@ -4561,8 +4621,8 @@ mod tests {
             // Another layout's number: use the fcvm that wrote it. Anything else is a
             // damaged marker, and the refusal says how to get the store back.
             let expected = if other.trim_end_matches('\n').parse::<u32>().is_ok() {
-                "writes layout \"3\" (converting one of layout \"2\") only; use the fcvm that \
-                 wrote it"
+                "writes layout \"4\" (converting one of layout \"2\" or \"3\") only; use the \
+                 fcvm that wrote it"
             } else {
                 "is empty or damaged"
             };
@@ -4581,7 +4641,7 @@ mod tests {
             );
             assert_eq!(top_level(dir.path()), [LAYOUT_FILE]);
         }
-        for this in ["3\n", "3"] {
+        for this in ["4\n", "4"] {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join(LAYOUT_FILE), this).unwrap();
             let manager = StateManager::new(dir.path().to_path_buf());
@@ -4764,6 +4824,90 @@ mod tests {
         }
         assert!(manager.state_file("vm-new").exists());
         assert_eq!(manager.list_vms().await.unwrap().len(), 1);
+    }
+
+    /// A store of layout 3 (this layout's files, marked `3`) with a VM of it still running is
+    /// refused by every command, and the refusal names the VM: that VM's fcvm takes the
+    /// per-VM snapshot lock in the VM's disk directory, and this build's snapshot and balloon
+    /// commands take it in the runtime directory, so they would not wait for its snapshot.
+    /// With none running, a launch marks the store with this layout, which layout 3's build
+    /// refuses, and keeps the states of exited VMs for the sweep.
+    ///
+    /// RED BEFORE THE FIX: this build was layout 3, read the store as its own, and listed the
+    /// running VM.
+    #[tokio::test]
+    async fn a_store_of_layout_3_is_refused_while_its_vm_runs_and_marked_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = std::process::id();
+        let mut running = named_state("vm-three-running", "three-web");
+        running.pid = Some(me);
+        running.pid_start_time = process_start_time(me);
+        let mut exited = named_state("vm-three-exited", "three-db");
+        exited.pid = Some(4_000_000_000);
+        exited.pid_start_time = Some(1);
+        std::fs::write(dir.path().join(LAYOUT_FILE), "3\n").unwrap();
+        for state in [&running, &exited] {
+            let vms = dir.path().join(VMS_DIR).join(bucket_of(&state.vm_id));
+            std::fs::create_dir_all(&vms).unwrap();
+            std::fs::write(
+                vms.join(format!("{}.json", state.vm_id)),
+                serde_json::to_string(state).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(vms.join(format!("{}.json.lock", state.vm_id)), "").unwrap();
+        }
+        let before = tree(dir.path());
+        let refusals = [
+            format!(
+                "{:#}",
+                StateManager::new(dir.path().to_path_buf())
+                    .list_vms()
+                    .await
+                    .unwrap_err()
+            ),
+            format!(
+                "{:#}",
+                StateManager::new(dir.path().to_path_buf())
+                    .init()
+                    .await
+                    .unwrap_err()
+            ),
+            format!(
+                "{:#}",
+                StateManager::new(dir.path().to_path_buf())
+                    .load_state("vm-three-running")
+                    .await
+                    .unwrap_err()
+            ),
+        ];
+        for refusal in &refusals {
+            assert!(
+                refusal.contains("'three-web'")
+                    && refusal.contains(&format!("pid {me}"))
+                    && refusal.contains("older fcvm")
+                    && !refusal.contains("three-db"),
+                "{refusal}"
+            );
+        }
+        assert_eq!(
+            tree(dir.path()),
+            before,
+            "a refused store must be left as it was"
+        );
+
+        std::fs::remove_file(
+            dir.path()
+                .join(VMS_DIR)
+                .join(bucket_of("vm-three-running"))
+                .join("vm-three-running.json"),
+        )
+        .unwrap();
+        let manager = StateManager::new(dir.path().to_path_buf());
+        manager.init().await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(LAYOUT_FILE)).unwrap(),
+            format!("{LAYOUT}\n")
+        );
     }
 
     /// A conversion removes nothing of a layout 2 launch that writes between the

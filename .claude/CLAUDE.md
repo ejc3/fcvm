@@ -3292,14 +3292,14 @@ the first of:
   `root_and_the_stores_owner_each_start_on_a_runtime_directory_the_other_made` runs root
   and a store's owner through both, in both orders.
 
-**Layout** (`src/state/manager.rs`, layout 3). No directory takes every VM's writes and no
+**Layout** (`src/state/manager.rs`, layout 4). No directory takes every VM's writes and no
 lock is host-wide: a create or a rename holds its directory's lock exclusively, and with
 every state in one directory under one `names.lock`, clones starting together queued on
 both.
 
 ```
 <runtime_dir>/state/                    # paths::state_dir(), in the runtime directory
-├── layout                              # "3"
+├── layout                              # "4"
 ├── vms/<bb>/vm-abc123.json            # { vm_id, pid, pid_start_time, name, ... }
 ├── vms/<bb>/vm-abc123.json.lock       # per-VM flock; .json.tmp while a write runs
 ├── names/<bb>/<sha256 of name>/       # a name slot: a directory with one token in it
@@ -3364,12 +3364,19 @@ both.
   refused. **A store of layout 2** (marker `2`, the same families in 16 buckets named by
   one hex digit) is refused the same way while a VM of it runs (a state is found through
   its file or its lock file, as in `list_vms`), and a launch with none running writes the
-  marker `3` and then removes what of layout 2 belongs to no running VM, and each
+  marker `4` and then removes what of layout 2 belongs to no running VM, and each
   one-digit bucket that leaves empty (`remove_what_layout_2_left`). A layout 2 build
-  refuses a store marked `3`. One whose launch checked the marker before it changed can
+  refuses a store marked `4`. One whose launch checked the marker before it changed can
   still write a state afterwards: nothing of it is removed, and every layout check looks
   the 16 buckets of `vms/` up by name, so the next command refuses the store while that
-  VM runs. Do not run two fcvm builds of different layouts on one store.
+  VM runs. **A store of layout 3** (marker `3`) has this layout's files; its fcvm takes a
+  VM's snapshot lock in the VM's disk directory, where this layout takes it in the runtime
+  directory, so a snapshot or `fcvm balloon` of this build would not wait for that fcvm's
+  snapshot. Every command refuses it while a VM in `vms/` runs, and a launch with none
+  running writes the marker `4`, which layout 3's build refuses. Nothing is removed: an
+  exited VM's state is the sweep's. A layout 3 launch that checked the marker before it
+  changed writes a state this build cannot tell from its own. Do not run two fcvm builds
+  of different layouts on one store.
 - **Liveness is read from the caller's own /proc** (`process_liveness`): a state directory
   is used from one PID namespace, which holds because each nesting level has its own data
   directory. Only "no such process" (or a zombie, or another start time) is dead; a /proc

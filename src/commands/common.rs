@@ -4655,6 +4655,9 @@ pub async fn restore_from_snapshot(
     let (firecracker_bin, firecracker_version) =
         restore_firecracker_bin(runtime_config, &firecracker_choice, vm_state)?;
     tap_queue_needs_its_capability(network_config.tap_fd, firecracker_version)?;
+    // The log's place depends on FCVM_FIRECRACKER_LOG_LEVEL, which can be invalid for a
+    // library caller (the CLI checks it first): resolve it here too, before the holder exists.
+    let firecracker_log = crate::firecracker::firecracker_log(data_dir, disk_dir)?;
     let clone_vsock_socket_path = vm_state
         .config
         .vsock_socket_path
@@ -4710,7 +4713,7 @@ pub async fn restore_from_snapshot(
     let mut vm_manager = VmManager::with_log(
         vm_id.to_string(),
         socket_path.to_path_buf(),
-        crate::firecracker::firecracker_log(data_dir, disk_dir)?,
+        firecracker_log,
         decision.clone(),
     );
     vm_manager.set_vm_name(vm_name.to_string());
@@ -10591,6 +10594,30 @@ mod tests {
                 "prepare_clone_substrate calls {listing} itself"
             );
         }
+    }
+
+    /// A restore resolves the VMM log's place, which fails on an invalid
+    /// `FCVM_FIRECRACKER_LOG_LEVEL`, before `prepare_clone_substrate` starts the rootless
+    /// holder. A `?` after that point returns past `cleanup_failed_clone_holder`, and the agent
+    /// registry keeps the holder's channel, so the holder outlives the failed restore.
+    ///
+    /// RED BEFORE THE FIX: the log was resolved where the VmManager is built, after the
+    /// substrate.
+    #[test]
+    fn a_restore_resolves_the_vmm_log_before_the_holder_starts() {
+        let source = include_str!("common.rs");
+        let restore = &source[source.find("pub async fn restore_from_snapshot(").unwrap()..];
+        let restore = &restore[..restore.find("\n}\n").unwrap()];
+        let log = restore
+            .find("crate::firecracker::firecracker_log(")
+            .expect("the restore resolves the VMM log");
+        let substrate = restore
+            .find("prepare_clone_substrate(")
+            .expect("the restore prepares the substrate");
+        assert!(
+            log < substrate,
+            "the VMM log is resolved after prepare_clone_substrate starts the holder"
+        );
     }
 
     /// The extra disks a clone reflinks into its disk directory are made while holding one of

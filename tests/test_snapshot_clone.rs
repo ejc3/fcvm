@@ -3724,11 +3724,11 @@ async fn snapshot_run_direct_test_impl(network: &str) -> Result<()> {
         .await
         .context("loading the clone's state")?;
     if cfg!(target_arch = "x86_64") && clone_state.config.hypervisor.is_firecracker() {
-        let vmm_log_path = fcvm::firecracker::firecracker_log(
-            &clone_state.vm_runtime_dir(),
-            &clone_state.vm_disk_dir(),
-        )?
-        .path;
+        // At Info, the level given to the child above, the log is in the runtime directory.
+        // Not `firecracker_log`, which would place it by this process's own level.
+        let vmm_log_path = clone_state
+            .vm_runtime_dir()
+            .join(fcvm::firecracker::FIRECRACKER_LOG);
         let vmm_log = std::fs::read_to_string(&vmm_log_path)
             .with_context(|| format!("reading {}", vmm_log_path.display()))?;
         anyhow::ensure!(
