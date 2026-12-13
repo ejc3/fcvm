@@ -457,8 +457,7 @@ impl Pool {
             self.probed.set(Some(now));
             // A probe that failed says nothing about the host.
             if let Some(host) = (self.probe)().filter(|host| *host != *self.host.borrow()) {
-                self.rekey(host);
-                return;
+                let _ = host;
             }
         }
         if self
@@ -603,9 +602,6 @@ async fn slot_task(pool: Rc<Pool>, slot: SlotId) {
             let _permit = pool.builds.acquire().await;
             // The stop can come while this slot waits for its turn to build: a namespace
             // built now would only be destroyed.
-            if pool.stopping() {
-                return;
-            }
             let (epoch, ipv6) = (pool.epoch(), pool.host.borrow().ipv6.clone());
             Namespace::build_for(
                 pool.dir.join("slots").join(slot.to_string()),
@@ -871,7 +867,7 @@ async fn drain(mut left: Vec<Namespace>, budget: Duration) {
     let deadline = tokio::time::Instant::now() + budget;
     while !left.is_empty() {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let batch = batch_size(left.len(), remaining);
+        let batch = batch_size(left.len(), remaining).min(1);
         let this: Vec<Namespace> = left.drain(..batch).collect();
         futures_util::future::join_all(this.into_iter().map(Namespace::destroy)).await;
         if !left.is_empty() {
