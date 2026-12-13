@@ -106,7 +106,13 @@ fi
 p="$(pwd -P)"
 name="$(printf '%s' "$(basename "$p")" | LC_ALL=C tr -c 'A-Za-z0-9._-' '_')"
 hash="$(printf '%s' "$p" | sha256sum | cut -c1-8)"
-WT_TARGET="$BTRFS_ROOT/cargo-target/$name-$hash"
+# The directory a job builds in is keyed by the trust class of its event as well
+# as the checkout (scripts/ci-trust-class.sh): a runner's checkout is the same
+# for every job, and a pull_request job's build output must never be linked by a
+# push-to-main job. The class is part of the path, so no generation is ever
+# reused across classes. Outside CI the class is empty and the path is unchanged.
+TRUST_CLASS="$("$script_dir/ci-trust-class.sh")"
+WT_TARGET="$BTRFS_ROOT/cargo-target/$name-$hash${TRUST_CLASS:+-ci-$TRUST_CLASS}"
 # Fallback payloads sit beside the checkout and are published through target/
 # as a symlink, never as a real target/ dentry. mktemp names each one, so a
 # payload is reachable only while target/ names it.
@@ -424,6 +430,14 @@ publish_target_link() {
 require_writable_local_target() {
 	local payload
 	payload="$(published_fallback)" || payload=""
+	# A fallback payload lives in the checkout, which every class shares, so it
+	# records the class that made it and is not reused by another.
+	if [ -n "$payload" ] &&
+		[ "$(cat -- "$payload/.fcvm-trust-class" 2>/dev/null || true)" != "$TRUST_CLASS" ]; then
+		echo "==> NOTE: dropping the fallback target/ made for another trust class" >&2
+		rm -f -- target
+		payload=""
+	fi
 	if [ -n "$payload" ]; then
 		# A fallback link whose payload was removed keeps its name and gets an
 		# empty payload back.
@@ -449,6 +463,7 @@ require_writable_local_target() {
 			fi
 			# The checkout is mounted at /workspace/fcvm inside containers.
 			# A host-absolute fallback is dangling in that mount namespace.
+			printf '%s' "$TRUST_CLASS" >"$payload/.fcvm-trust-class"
 			publish_target_link "$(basename -- "$payload")"
 			echo "==> Symlinked target/ → $payload (local fallback)" >&2
 		fi

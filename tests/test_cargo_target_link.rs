@@ -52,6 +52,26 @@ fn run_link(dir: &Path, btrfs_root: &Path) -> (bool, String) {
     let out = Command::new(repo_root().join("scripts/cargo-target-link.sh"))
         .env("BTRFS_ROOT", btrfs_root)
         .env_remove("CARGO_TARGET_LINK_LOCKED")
+        .env_remove("GITHUB_EVENT_NAME")
+        .env_remove("GITHUB_REF")
+        .current_dir(dir)
+        .output()
+        .expect("run scripts/cargo-target-link.sh");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status.success(), text)
+}
+
+/// `run_link` as a CI job of the given event and ref.
+fn run_link_as(dir: &Path, btrfs_root: &Path, event: &str, git_ref: &str) -> (bool, String) {
+    let out = Command::new(repo_root().join("scripts/cargo-target-link.sh"))
+        .env("BTRFS_ROOT", btrfs_root)
+        .env_remove("CARGO_TARGET_LINK_LOCKED")
+        .env("GITHUB_EVENT_NAME", event)
+        .env("GITHUB_REF", git_ref)
         .current_dir(dir)
         .output()
         .expect("run scripts/cargo-target-link.sh");
@@ -2609,6 +2629,7 @@ fn disk_preflight_shell_scripts_parse() {
             repo_root().join("scripts/prune-cargo-target.sh"),
             repo_root().join("scripts/install-runner-disk-guard.sh"),
             repo_root().join("scripts/cargo-target-lib.sh"),
+            repo_root().join("scripts/ci-trust-class.sh"),
             repo_root().join("scripts/cargo-target-link.sh"),
             repo_root().join("scripts/cargo-target-run.sh"),
             repo_root().join("scripts/run_fuse_pipe_tests.sh"),
@@ -4113,7 +4134,11 @@ fn run_link_unprivileged_with(dir: &Path, btrfs_root: &Path, args: &[&str]) -> (
     std::fs::set_permissions(tools.path(), std::fs::Permissions::from_mode(0o755)).expect("0755");
     let scripts = tools.path().join("scripts");
     std::fs::create_dir(&scripts).expect("scripts dir");
-    for name in ["cargo-target-link.sh", "cargo-target-lib.sh"] {
+    for name in [
+        "cargo-target-link.sh",
+        "cargo-target-lib.sh",
+        "ci-trust-class.sh",
+    ] {
         std::fs::copy(repo_root().join("scripts").join(name), scripts.join(name)).expect(name);
     }
     std::fs::set_permissions(
@@ -5264,6 +5289,7 @@ fn make_build_holds_one_generation_lease_across_the_whole_recipe() {
         "cargo-target-link.sh",
         "cargo-target-run.sh",
         "cargo-target-lib.sh",
+        "ci-trust-class.sh",
     ] {
         let destination = fcvm_dir.join("scripts").join(name);
         std::fs::copy(repo_root().join("scripts").join(name), &destination).expect(name);
@@ -5501,4 +5527,122 @@ fn cargo_layout_agrees_with_cargo_on_this_builds_profile_directory() {
         exe.display(),
         fcvm.display()
     );
+}
+
+/// A runner's checkout is the same for every job, so a pull_request job and a
+/// push-to-main job on one runner used to link one directory, and the main job
+/// built on what the PR's code had written (#2223). The class is part of the
+/// path: the same checkout resolves to different directories per class, each
+/// class keeps its own (warm) directory, and a directory is never handed to the
+/// other class.
+#[test]
+fn a_pull_request_job_and_a_main_job_never_share_a_target_directory() {
+    let work = tempfile::tempdir().expect("tempdir");
+    let btrfs = tempfile::tempdir().expect("tempdir");
+    let resolve = |event: &str, git_ref: &str| {
+        let (ok, out) = run_link_as(work.path(), btrfs.path(), event, git_ref);
+        assert!(ok, "{event} {git_ref}: cargo-target-link.sh failed:\n{out}");
+        assert_target_usable(work.path(), event);
+        std::fs::canonicalize(work.path().join("target")).expect("target resolves")
+    };
+
+    let pr = resolve("pull_request", "refs/pull/7/merge");
+    std::fs::write(pr.join("planted-by-the-pr"), b"x").unwrap();
+    let main = resolve("push", "refs/heads/main");
+    assert_ne!(
+        pr, main,
+        "a main job was handed the directory a PR job built in"
+    );
+    assert!(
+        !main.join("planted-by-the-pr").exists(),
+        "a main job sees what a PR job wrote"
+    );
+    std::fs::write(main.join("written-by-main"), b"x").unwrap();
+
+    // Each class keeps its own directory: a second PR job (any PR) is warm.
+    let pr_again = resolve("pull_request", "refs/pull/8/merge");
+    assert_eq!(pr, pr_again, "the PR class lost its warm directory");
+    assert!(pr_again.join("planted-by-the-pr").exists());
+    assert!(!pr_again.join("written-by-main").exists());
+    let main_again = resolve("push", "refs/heads/main");
+    assert_eq!(main, main_again, "the main class lost its warm directory");
+
+    // Other main-class events, and kernels.yml's push and dispatch, share main's.
+    for event in ["workflow_dispatch", "workflow_run", "schedule"] {
+        assert_eq!(main, resolve(event, "refs/heads/main"), "{event} on main");
+    }
+    // Code that main has not reviewed is the PR class, whatever the event.
+    for (event, git_ref) in [
+        ("pull_request_target", "refs/heads/main"),
+        ("workflow_dispatch", "refs/heads/some-branch"),
+        ("push", "refs/heads/some-branch"),
+        ("something_new", "refs/heads/main"),
+    ] {
+        assert_eq!(pr, resolve(event, git_ref), "{event} on {git_ref}");
+    }
+
+    // Outside CI nothing changes: the unclassed path of before.
+    let (ok, out) = run_link(work.path(), btrfs.path());
+    assert!(ok, "{out}");
+    let local = std::fs::canonicalize(work.path().join("target")).unwrap();
+    assert!(
+        local != pr && local != main,
+        "a developer build shares a CI directory"
+    );
+    assert!(
+        !local.to_string_lossy().contains("-ci-"),
+        "outside CI the directory name must be unchanged: {local:?}"
+    );
+}
+
+/// With the btrfs volume unusable the target is a payload inside the checkout,
+/// which every class shares: a payload made for one class must not be reused by
+/// the other.
+#[test]
+fn the_local_fallback_target_is_not_reused_across_trust_classes() {
+    let work = tempfile::tempdir().expect("tempdir");
+    let gone = work.path().join("no-such-btrfs");
+    let resolve = |event: &str, git_ref: &str| {
+        let (ok, out) = run_link_as(work.path(), &gone, event, git_ref);
+        assert!(ok, "{event}: cargo-target-link.sh failed:\n{out}");
+        assert_target_usable(work.path(), event);
+        std::fs::canonicalize(work.path().join("target")).expect("target resolves")
+    };
+    let pr = resolve("pull_request", "refs/pull/7/merge");
+    std::fs::write(pr.join("planted-by-the-pr"), b"x").unwrap();
+    let main = resolve("push", "refs/heads/main");
+    assert_ne!(pr, main, "a main job reused the fallback a PR job built in");
+    assert!(!main.join("planted-by-the-pr").exists());
+    assert_eq!(
+        main,
+        resolve("push", "refs/heads/main"),
+        "same class loses its payload"
+    );
+}
+
+/// A pull_request run may pull the ghcr layer cache and must not push it: a later
+/// build on main pulls those layers. The flag is decided by the same script that
+/// keys the target directory.
+#[test]
+fn a_pull_request_run_does_not_push_the_container_layer_cache() {
+    let mk = std::fs::read_to_string(repo_root().join("Makefile")).expect("read Makefile");
+    let line = mk
+        .lines()
+        .find(|l| l.starts_with("CACHE_TO_FLAG"))
+        .expect("Makefile defines CACHE_TO_FLAG");
+    assert!(
+        line.contains("scripts/ci-trust-class.sh") && line.contains("!= pr"),
+        "CACHE_TO_FLAG must not push from the pr trust class: {line}"
+    );
+    let class = |event: &str, git_ref: &str| {
+        let out = Command::new(repo_root().join("scripts/ci-trust-class.sh"))
+            .env("GITHUB_EVENT_NAME", event)
+            .env("GITHUB_REF", git_ref)
+            .output()
+            .expect("run scripts/ci-trust-class.sh");
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    assert_eq!(class("pull_request", "refs/pull/7/merge"), "pr");
+    assert_eq!(class("push", "refs/heads/main"), "main");
 }

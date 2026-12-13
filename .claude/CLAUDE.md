@@ -1627,6 +1627,15 @@ believing a result, confirm `readlink -f target` resolves to this worktree's uni
 directory and the `Running` line of the test binary points beneath it (`.../deps/<binary>` before
 Cargo 1.100, `.../build/<package>/<hash>/out/<binary>` from 1.100 on).
 
+In CI the path also carries the trust class of the run (`scripts/ci-trust-class.sh`):
+`-ci-pr` for pull_request events and for anything not on main, `-ci-main` for pushes,
+dispatches, schedules and workflow runs on main. A runner's checkout is the same for every job, so
+without the class a pull_request job's build output was linked by the next main job (#2223).
+Each class keeps its own warm directory. The ghcr layer cache is pushed only outside the `pr` class
+(`CACHE_TO_FLAG`). Tests: `a_pull_request_job_and_a_main_job_never_share_a_target_directory`,
+`the_local_fallback_target_is_not_reused_across_trust_classes`,
+`a_pull_request_run_does_not_push_the_container_layer_cache`.
+
 ### Chromium bench harness is make-driven (bench/chromium)
 
 Drive every bench phase through make — the dependency graph lives in the

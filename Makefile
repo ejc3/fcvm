@@ -981,8 +981,9 @@ container-test-all: check-disk container-setup-fcvm
 container-test: container-test-all
 
 CONTAINER_CACHE_REPO ?= ghcr.io/ejc3/fcvm-cache
-# Only push cache if authenticated to ghcr.io (CI has login, local dev doesn't)
-CACHE_TO_FLAG := $(shell podman login --get-login ghcr.io >/dev/null 2>&1 && echo "--cache-to $(CONTAINER_CACHE_REPO)" || echo "")
+# Only push cache if authenticated to ghcr.io (CI has login, local dev doesn't), and never
+# from a pull_request run: a later build on main pulls these layers (scripts/ci-trust-class.sh).
+CACHE_TO_FLAG := $(shell [ "$$("$(MAKEFILE_DIR)scripts/ci-trust-class.sh")" != pr ] && podman login --get-login ghcr.io >/dev/null 2>&1 && echo "--cache-to $(CONTAINER_CACHE_REPO)" || echo "")
 
 container-build:
 	@sudo mkdir -p /mnt/fcvm-btrfs 2>/dev/null || true
