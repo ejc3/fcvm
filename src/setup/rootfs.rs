@@ -1609,6 +1609,8 @@ pub async fn ensure_rootfs(allow_create: bool, rootfs_type: Option<&str>) -> Res
     combined.push_str(FC_AGENT_SERVICE);
     combined.push_str("\n# FC_AGENT_SERVICE_STRACE:\n");
     combined.push_str(FC_AGENT_SERVICE_STRACE);
+    // An image made before it was rewritten in few extents (#2546) is built again once.
+    combined.push_str("\n# LAYOUT: rewritten in few extents before publication\n");
     if let Some(fs_type) = rootfs_type {
         combined.push_str("\n# ROOTFS_TYPE: ");
         combined.push_str(fs_type);
@@ -1673,7 +1675,28 @@ pub async fn ensure_rootfs(allow_create: bool, rootfs_type: Option<&str>) -> Res
     )
     .await
     {
-        Ok(()) => temp_rootfs.publish(&rootfs_path, "rootfs").await,
+        Ok(()) => {
+            // Every clone reflinks this image, and a reflink costs one item per extent of
+            // it: the setup VM's writes leave thousands (#2546).
+            let image = temp_rootfs.path().to_path_buf();
+            match tokio::task::spawn_blocking(move || {
+                crate::storage::disk::write_contiguously(&image)
+            })
+            .await
+            {
+                Ok(Ok((before, after))) => info!(
+                    extents_before = before,
+                    extents_after = after,
+                    "rewrote the Layer 2 rootfs in few extents"
+                ),
+                Ok(Err(error)) => warn!(
+                    %error,
+                    "could not rewrite the Layer 2 rootfs in few extents; clones of it reflink every extent the setup left"
+                ),
+                Err(error) => warn!(%error, "the Layer 2 rootfs rewrite did not finish"),
+            }
+            temp_rootfs.publish(&rootfs_path, "rootfs").await
+        }
         Err(err) => Err(err),
     };
     if result.is_ok() {
@@ -3708,6 +3731,35 @@ mod tests {
             }
         }
         panic!("download script has no function {name}");
+    }
+
+    /// Layer 2 is rewritten in few extents before it is published, and the image's name
+    /// changes with that, so a store holding an image the setup VM left in thousands of
+    /// extents builds it again. RED BEFORE THE FIX (#2546): the image was published as the
+    /// setup VM left it, 1676 extents for #2524's, and every clone's reflink copied them.
+    #[test]
+    fn layer2_is_rewritten_in_few_extents_before_it_is_published() {
+        let source = include_str!("rootfs.rs");
+        let source = &source[..source.find("\n#[cfg(test)]\nmod tests").unwrap()];
+        let at = source
+            .find("pub async fn ensure_rootfs(")
+            .expect("ensure_rootfs is gone");
+        let body = &source[at..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let rewrite = body
+            .find("write_contiguously(&image)")
+            .expect("ensure_rootfs publishes Layer 2 without rewriting it in few extents");
+        let publish = body
+            .find("temp_rootfs.publish(&rootfs_path")
+            .expect("ensure_rootfs no longer publishes Layer 2");
+        assert!(
+            rewrite < publish,
+            "Layer 2 is published before it is rewritten"
+        );
+        let hashed = body
+            .find("# LAYOUT: ")
+            .expect("the layout is not in the image's name");
+        assert!(hashed < body.find("compute_sha256(combined").unwrap());
     }
 
     /// The default and the btrfs rootfs differ only in what is done with the packages, so
