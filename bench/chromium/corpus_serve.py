@@ -860,18 +860,21 @@ def stop_dns(sock: socket.socket, thread: threading.Thread) -> None:
     returns, and every answered one has its line written before the DNS log
     is closed.
 
-    close() alone does not wake a recvfrom blocked in the kernel (the call
-    keeps the socket alive until a datagram arrives). shutdown(SHUT_RD) does,
-    with an empty datagram; on an unconnected UDP socket it raises ENOTCONN
-    and wakes the reader all the same. The responder then finds the socket
-    closed and returns. A socket serve_dns already closed on a failed write
-    is tolerated.
+    The responder thread owns the socket: this function never closes it. A
+    close() from another thread frees the descriptor number while the
+    responder may be between reading that number and entering recvfrom, and
+    a socket opened in that window is given the number, so the responder
+    then reads (or blocks on) a different socket. shutdown(SHUT_RDWR) wakes a
+    blocked recvfrom with an empty read, which serve_dns takes as the signal
+    to close the socket itself and return. On an unconnected UDP socket the
+    call raises ENOTCONN and wakes the reader all the same; a socket
+    serve_dns already closed on a failed write raises EBADF. Both are
+    tolerated.
     """
     try:
-        sock.shutdown(socket.SHUT_RD)
+        sock.shutdown(socket.SHUT_RDWR)
     except OSError:
         pass
-    sock.close()
     thread.join()
 
 
@@ -1075,7 +1078,8 @@ def serve_dns(sock: socket.socket, answer_ip: str = "127.0.0.1",
     With `log`, one line per answered query: {ts, peer, qname, qtype, answer},
     written and flushed before the answer is sent, so an answered query is on
     disk by the time anyone can act on the answer.
-    Returns when the socket is closed under it; every other error on a query
+    Returns when the socket is shut down (stop_dns) or closed under it, and
+    closes the socket itself on the way out; every other error on a query
     is dropped so one malformed packet cannot stop the replay. A log line that
     cannot be written is the one exception: an answered, unlogged query is a
     hole in the evidence the campaign hashes, so the responder closes its
@@ -1089,6 +1093,13 @@ def serve_dns(sock: socket.socket, answer_ip: str = "127.0.0.1",
     clean.
     """
     answer_qtype, rdlength, rdata = answer_record(answer_ip)
+    try:
+        _serve_dns_loop(sock, answer_qtype, rdlength, rdata, answer_ip, log, server)
+    finally:
+        sock.close()
+
+
+def _serve_dns_loop(sock, answer_qtype, rdlength, rdata, answer_ip, log, server):
     while True:
         try:
             data, peer = sock.recvfrom(512)
@@ -1096,6 +1107,11 @@ def serve_dns(sock: socket.socket, answer_ip: str = "127.0.0.1",
             if sock.fileno() < 0:
                 return
             continue
+        if peer is None:
+            # An empty read with no sender: shutdown() was called on the
+            # socket (stop_dns). Every later recvfrom returns the same at
+            # once, so continuing would spin; the responder ends and closes.
+            return
         try:
             if len(data) < 12:
                 continue
