@@ -230,6 +230,14 @@ class PrScope(Harness):
                    f'repos/{REPO}/pulls/12/files': files('scripts/ci-install-strace.sh')}
         self.assertEqual(self.scope(fixture)[0]['code'], 'true')
 
+    def test_the_trust_class_script_runs_the_jobs_that_run_make(self):
+        # The Makefile runs scripts/ci-trust-class.sh on every make, and bench-tests and fleet-minecraft
+        # run make, so their trigger-paths checks read the script: a change to it must run both.
+        fixture = {f'repos/{REPO}/pulls?state=open&base=feature-b&per_page=100': [],
+                   f'repos/{REPO}/pulls/12/files': files('scripts/ci-trust-class.sh')}
+        outputs, _, _ = self.scope(fixture)
+        self.assertEqual({k: outputs[k] for k in ('code', 'bench', 'fleet')}, dict(code='true', bench='true', fleet='true'))
+
     def test_what_fleet_web_reads_outside_fleet_web_runs_fleet_web(self):
         # mock/test/potato.test.ts compares the mock with fleet/core/tests/vectors and fleet/PROTOCOL.md.
         for changed in ('fleet/core/tests/vectors/33_potato.json', 'fleet/core/src/potato.rs', 'fleet/PROTOCOL.md'):
