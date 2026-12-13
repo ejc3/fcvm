@@ -41,6 +41,7 @@ use super::ops::{Destroyed, SubvolumeOps};
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use tracing::debug;
@@ -133,11 +134,7 @@ impl<'a> Trash<'a> {
                 "the trash of another user is that user's to drain",
             ));
         }
-        let pool = vm_disks.join(POOL_DIR);
-        // A mkdir locks `vm-disks` for writing even when `.pool` exists, so look first.
-        if std::fs::symlink_metadata(&pool).is_err() {
-            publish_pool(ops, vm_disks, &pool)?;
-        }
+        let pool = pool_dir(ops, vm_disks)?;
         // The lock is opened for writing only to make it; a read descriptor takes a flock.
         let lock = open_in(&pool, "phase.lock", false, 0o644)
             .or_else(|_| open_in(&pool, "phase.lock", true, 0o644))?;
@@ -183,7 +180,21 @@ impl<'a> Trash<'a> {
         }
     }
 
-    fn unlock(&self) {
+    /// Take the store's phase lock, waiting for a drain that holds it (the pool's refill).
+    pub fn lock_wait(&self) -> std::io::Result<()> {
+        loop {
+            // SAFETY: flock on a descriptor `self` owns.
+            if unsafe { libc::flock(self.lock.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                return Ok(());
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+
+    pub fn unlock(&self) {
         // SAFETY: flock on a descriptor `self` owns.
         unsafe { libc::flock(self.lock.as_raw_fd(), libc::LOCK_UN) };
     }
@@ -407,11 +418,38 @@ fn publish_pool(ops: &dyn SubvolumeOps, vm_disks: &Path, pool: &Path) -> std::io
     }
 }
 
+/// `vm-disks/.pool`, published when missing (mode 1777, like `/tmp`: every user of the store
+/// keeps a file there).
+pub(super) fn pool_dir(ops: &dyn SubvolumeOps, vm_disks: &Path) -> std::io::Result<PathBuf> {
+    let pool = vm_disks.join(POOL_DIR);
+    // A mkdir locks `vm-disks` for writing even when `.pool` exists, so look first.
+    if std::fs::symlink_metadata(&pool).is_err() {
+        publish_pool(ops, vm_disks, &pool)?;
+    }
+    Ok(pool)
+}
+
+/// The trash name of the store's own entry `name` (`.pool-...` becomes `.trash-pool-...`).
+pub(super) fn trash_name_of(name: &OsStr) -> std::ffi::OsString {
+    let mut trash_name = std::ffi::OsString::from(PREFIX);
+    trash_name.push(OsStr::from_bytes(
+        name.as_encoded_bytes()
+            .strip_prefix(b".")
+            .unwrap_or(name.as_encoded_bytes()),
+    ));
+    trash_name
+}
+
 /// Open `pool/name` without following a link, without O_CREAT first (an open that may create
 /// locks `pool` for writing, and the file exists after the first use), and only as a regular
 /// file of one link: a FIFO or device planted there, or a second link to someone else's file,
 /// is not ours.
-fn open_in(pool: &Path, name: &str, write: bool, mode: u32) -> std::io::Result<std::fs::File> {
+pub(super) fn open_in(
+    pool: &Path,
+    name: &str,
+    write: bool,
+    mode: u32,
+) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     let path = pool.join(name);
     let with = |create: bool| {

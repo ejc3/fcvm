@@ -2988,6 +2988,19 @@ async fn cmd_snapshot_serve(args: SnapshotServeArgs) -> Result<()> {
 
     release_idle_snapshot_memory(&args.snapshot_name);
 
+    // Clone disk directories made ahead of time while this server runs, so its clones'
+    // starts make none. Held to the end of the serve; nothing to do for a snapshot whose
+    // disks are not a subvolume this user may snapshot.
+    let _disk_pool = crate::storage::vm_disks::VmDiskStore::open(
+        &paths::data_dir(),
+        crate::utils::effective_uid(),
+    )
+    .serve_owner(crate::storage::vm_disks::Demand::new(
+        &snapshot_config.disk_path,
+        args.disk_pool,
+    ))
+    .context("keeping the snapshot's clone disks ready")?;
+
     // The server names its own socket after this process's (pid, start_time), so no two
     // live servers can collide on it. Clones rebuild the same name from the serve state
     // file (see `cmd_snapshot_run`).

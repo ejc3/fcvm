@@ -246,6 +246,8 @@ async fn a_launch_inside_the_interval_leaves_a_killed_vm_to_the_launch_after_it(
                     .flatten()
                     .filter_map(|bucket| std::fs::read_dir(bucket.path()).ok())
                     .flat_map(|bucket| bucket.flatten())
+                    // A VM's own directory: a pool entry beside it holds a root disk too.
+                    .filter(|entry| entry.file_name().to_string_lossy().starts_with("vm-"))
                     .map(|entry| entry.path())
                     .find(|dir| dir.join("disks/rootfs.raw").exists())
             },

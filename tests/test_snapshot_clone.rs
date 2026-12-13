@@ -533,6 +533,132 @@ async fn test_clone_while_baseline_running_rootless() -> Result<()> {
     clone_while_baseline_running_impl("rootless").await
 }
 
+/// The pool entries (`.pool-<uid>-<source uuid>-*`) a serve made of `disk` in this data
+/// directory's store.
+fn pool_entries_of(disk: &std::path::Path) -> Result<Vec<std::path::PathBuf>> {
+    let ids = fcvm::storage::disk::subvolume_ids(disk)
+        .with_context(|| format!("reading the subvolume ids of {}", disk.display()))?;
+    let src: String = ids.uuid.iter().map(|b| format!("{b:02x}")).collect();
+    let prefix = format!(".pool-{}-{src}-", fcvm::utils::effective_uid());
+    let mut found = Vec::new();
+    for bucket in std::fs::read_dir(fcvm::paths::data_dir().join("vm-disks"))?.flatten() {
+        for entry in std::fs::read_dir(bucket.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                found.push(entry.path());
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// A clone of a served snapshot takes a disk directory the serve made ahead of time
+/// (`origin="pooled"`), so its start makes no subvolume of its own, and the serve deletes
+/// what it made when it exits.
+#[tokio::test]
+async fn test_a_clone_takes_its_disks_from_the_serves_pool() -> Result<()> {
+    let (baseline_name, clone_name, snapshot_name, serve_name) = common::unique_names("diskpool");
+    let fcvm_path = common::find_fcvm_binary()?;
+    let (mut baseline_child, baseline_pid) = common::spawn_fcvm_with_logs(
+        &[
+            "podman",
+            "run",
+            "--name",
+            &baseline_name,
+            "--network",
+            "rootless",
+            common::TEST_IMAGE,
+        ],
+        &baseline_name,
+    )
+    .await
+    .context("spawning the baseline")?;
+    common::poll_health_by_pid(baseline_pid, 120).await?;
+    let output = tokio::process::Command::new(&fcvm_path)
+        .args([
+            "snapshot",
+            "create",
+            "--pid",
+            &baseline_pid.to_string(),
+            "--tag",
+            &snapshot_name,
+        ])
+        .output()
+        .await
+        .context("running snapshot create")?;
+    common::kill_process(baseline_pid).await;
+    let _ = baseline_child.wait().await;
+    anyhow::ensure!(
+        output.status.success(),
+        "snapshot create failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let disk = fcvm::paths::snapshot_dir()
+        .join(&snapshot_name)
+        .join("disk");
+
+    let (mut serve_child, serve_pid) =
+        common::spawn_fcvm_with_logs(&["snapshot", "serve", &snapshot_name], &serve_name)
+            .await
+            .context("spawning the serve")?;
+    common::poll_serve_ready(&snapshot_name, serve_pid, 30).await?;
+    // The default depth is 256, one entry a bucket: wait for the first batch to fill every
+    // bucket, so the clone's bucket holds one whichever id it gets.
+    let filled = Instant::now() + Duration::from_secs(120);
+    while pool_entries_of(&disk)?.len() < 256 {
+        anyhow::ensure!(
+            Instant::now() < filled,
+            "the serve made {} of 256 pool entries in 120 s",
+            pool_entries_of(&disk)?.len()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let serve_pid_str = serve_pid.to_string();
+    let (mut clone_child, clone_pid, clone_log) = common::spawn_fcvm_with_env_and_log_path(
+        &[
+            "snapshot",
+            "run",
+            "--pid",
+            &serve_pid_str,
+            "--name",
+            &clone_name,
+        ],
+        &[],
+    )
+    .await
+    .context("spawning the clone")?;
+    let health = common::poll_health_by_pid(clone_pid, 120).await;
+    let log = std::fs::read_to_string(&clone_log)
+        .with_context(|| format!("reading {}", clone_log.display()))?;
+    common::kill_process(clone_pid).await;
+    let _ = clone_child.wait().await;
+    common::kill_process(serve_pid).await;
+    let _ = serve_child.wait().await;
+    let left = pool_entries_of(&disk)?;
+    let _ = common::delete_snapshot(&snapshot_name).await;
+
+    health.context("the clone did not become healthy")?;
+    let prepared: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("CoW disk prepared from snapshot"))
+        .collect();
+    anyhow::ensure!(
+        prepared.len() == 1 && prepared[0].contains("origin=\"pooled\""),
+        "the clone did not take a pooled disk directory: {prepared:?}"
+    );
+    anyhow::ensure!(
+        left.is_empty(),
+        "the serve left {} pool entries after it exited: {:?}",
+        left.len(),
+        left
+    );
+    Ok(())
+}
+
 /// A custom source vsock path is embedded verbatim in Firecracker vmstate. A clone
 /// restored while that source is still live gets its own listener: the snapshot
 /// load overrides the vsock path (Firecracker 1.16.0 and later, which the configured
