@@ -71,6 +71,83 @@ fn test_list_directory() {
     cleanup(&data_dir, &mount_dir);
 }
 
+/// Unlinking each batch of entries while reading on through the same open directory removes
+/// every entry (#2547). busybox `rm -rf` does this, reading with musl's 2048-byte getdents64
+/// buffer, so the kernel asks the server for one batch at a time from the last offset it saw.
+#[test]
+fn test_unlink_while_reading_directory_removes_every_entry() {
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    const FILES: usize = 200;
+    let (data_dir, mount_dir) = unique_paths("fuse-integ");
+    let fuse = FuseMount::new(&data_dir, &mount_dir, 1);
+    let dir = fuse.mount_path().join("d");
+    fs::create_dir(&dir).expect("create dir");
+    for i in 1..=FILES {
+        fs::write(dir.join(format!("f{i}")), i.to_string()).expect("write file");
+    }
+
+    let path = CString::new(dir.as_os_str().as_bytes()).unwrap();
+    let fd = unsafe {
+        libc::open(
+            path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    assert!(fd >= 0, "open dir: {}", std::io::Error::last_os_error());
+
+    // linux_dirent64 records are 8-byte aligned.
+    let mut buf = vec![0u64; 2048 / 8];
+    let mut batches = 0;
+    let mut unlinked = 0;
+    loop {
+        let n = unsafe { libc::syscall(libc::SYS_getdents64, fd, buf.as_mut_ptr(), buf.len() * 8) };
+        assert!(n >= 0, "getdents64: {}", std::io::Error::last_os_error());
+        if n == 0 {
+            break;
+        }
+        batches += 1;
+        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, n as usize) };
+        let mut at = 0;
+        while at < bytes.len() {
+            let reclen = u16::from_ne_bytes([bytes[at + 16], bytes[at + 17]]) as usize;
+            let name = CStr::from_bytes_until_nul(&bytes[at + 19..at + reclen]).unwrap();
+            if name.to_bytes() != b"." && name.to_bytes() != b".." {
+                let rc = unsafe { libc::unlinkat(fd, name.as_ptr(), 0) };
+                assert_eq!(
+                    rc,
+                    0,
+                    "unlink {name:?}: {}",
+                    std::io::Error::last_os_error()
+                );
+                unlinked += 1;
+            }
+            at += reclen;
+        }
+    }
+    unsafe { libc::close(fd) };
+
+    let mut left: Vec<_> = fs::read_dir(&dir)
+        .expect("read dir")
+        .map(|e| e.expect("dir entry").file_name())
+        .collect();
+    left.sort();
+    assert!(
+        batches > 1,
+        "{FILES} files fit one batch; the test needs more than one"
+    );
+    assert!(
+        left.is_empty(),
+        "{} of {FILES} files were never listed ({unlinked} unlinked in {batches} batches): {left:?}",
+        left.len()
+    );
+    fs::remove_dir(&dir).expect("remove dir");
+
+    drop(fuse);
+    cleanup(&data_dir, &mount_dir);
+}
+
 #[test]
 fn test_nested_file() {
     let (data_dir, mount_dir) = unique_paths("fuse-integ");

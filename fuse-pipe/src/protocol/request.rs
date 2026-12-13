@@ -52,9 +52,11 @@ pub enum VolumeRequest {
         caller_pid: u32,
     },
 
-    /// Read directory contents.
+    /// Read directory contents through the handle OPENDIR returned, from `offset`: 0, or the
+    /// `DirEntry::offset` of the last entry the kernel took.
     Readdir {
         ino: u64,
+        fh: u64,
         offset: u64,
         uid: u32,
         gid: u32,
@@ -484,6 +486,7 @@ impl VolumeRequest {
             | Self::Lseek { fh, .. }
             | Self::Getlk { fh, .. }
             | Self::Setlk { fh, .. }
+            | Self::Readdir { fh, .. }
             | Self::Readdirplus { fh, .. } => Some(*fh),
             Self::Setattr { fh, .. } => *fh,
             Self::CopyFileRange { fh_in, .. } | Self::RemapFileRange { fh_in, .. } => Some(*fh_in),
@@ -506,6 +509,7 @@ impl VolumeRequest {
             | Self::Lseek { fh, .. }
             | Self::Getlk { fh, .. }
             | Self::Setlk { fh, .. }
+            | Self::Readdir { fh, .. }
             | Self::Readdirplus { fh, .. } => *fh = new_fh,
             Self::Setattr { fh, .. } => *fh = Some(new_fh),
             // fh_out references a different file; see fh_out() and with_fh_out().
@@ -545,7 +549,10 @@ impl VolumeRequest {
     pub fn is_dir_handle_op(&self) -> bool {
         matches!(
             self,
-            Self::Readdirplus { .. } | Self::Releasedir { .. } | Self::Fsyncdir { .. }
+            Self::Readdir { .. }
+                | Self::Readdirplus { .. }
+                | Self::Releasedir { .. }
+                | Self::Fsyncdir { .. }
         )
     }
 

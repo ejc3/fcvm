@@ -96,8 +96,17 @@ pub trait FilesystemHandler: Send + Sync {
         }
     }
 
-    /// Read directory contents.
-    fn readdir(&self, _ino: u64, _offset: u64, _uid: u32, _gid: u32, _pid: u32) -> VolumeResponse {
+    /// Read directory contents through the directory handle `fh`, from `offset`.
+    #[allow(clippy::too_many_arguments)]
+    fn readdir(
+        &self,
+        _ino: u64,
+        _fh: u64,
+        _offset: u64,
+        _uid: u32,
+        _gid: u32,
+        _pid: u32,
+    ) -> VolumeResponse {
         VolumeResponse::Error {
             errno: libc::ENOSYS,
         }
@@ -552,11 +561,12 @@ pub fn dispatch<H: FilesystemHandler + ?Sized>(
         ),
         VolumeRequest::Readdir {
             ino,
+            fh,
             offset,
             uid,
             gid,
             pid,
-        } => handler.readdir(*ino, *offset, *uid, *gid, *pid),
+        } => handler.readdir(*ino, *fh, *offset, *uid, *gid, *pid),
         VolumeRequest::Mkdir {
             parent,
             name,
