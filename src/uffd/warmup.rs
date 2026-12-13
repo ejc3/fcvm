@@ -285,7 +285,7 @@ impl Probe {
 
 /// Whether every page of `request` is resident by `mincore` on `map`, a mapping of the file.
 /// `mincore` does not touch the pages, so a truncated file cannot fault here either.
-pub(crate) fn mapped_resident(map: &memmap2::Mmap, request: Request) -> bool {
+fn mapped_resident(map: &memmap2::Mmap, request: Request) -> bool {
     let page = host_page_size() as usize;
     let (Ok(start), Ok(len)) = (
         usize::try_from(request.offset),
