@@ -16,6 +16,7 @@
 mod ops;
 mod trash;
 
+use crate::storage::disk::Made;
 use anyhow::Context;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -110,25 +111,41 @@ impl VmDiskStore {
     pub async fn take(&self, vm_id: &str, source: &Path) -> anyhow::Result<VmDisk> {
         let dir = self.disk_dir(vm_id)?;
         let disks = dir.join(ops::DISKS);
-        let rootfs = crate::storage::disk::DiskManager::new(
+        let (rootfs, made) = crate::storage::disk::DiskManager::new(
             vm_id.to_string(),
             source.to_path_buf(),
             disks.clone(),
         )
         .create_cow_disk()
         .await?;
-        let snapshot =
-            tokio::task::spawn_blocking(move || crate::storage::disk::is_btrfs_subvolume(&disks))
+        let origin = match made {
+            Made::Snapshot => Origin::Snapshot,
+            Made::Reflink => Origin::Reflink,
+            // An earlier attempt made it: it is a snapshot only if its `disks/` was
+            // snapshotted from the source's disk subvolume. A reflink's `disks/` is a
+            // subvolume too (one created empty), so being a subvolume says nothing.
+            Made::Present => {
+                let source_dir = source.parent().map(Path::to_path_buf);
+                let snapshot = tokio::task::spawn_blocking(move || {
+                    let ids = crate::storage::disk::subvolume_ids;
+                    source_dir.is_some_and(|dir| {
+                        crate::storage::disk::is_btrfs_subvolume(&disks)
+                            && matches!(
+                                (ids(&disks), ids(&dir)),
+                                (Ok(made), Ok(from)) if made.parent_uuid == from.uuid
+                            )
+                    })
+                })
                 .await
                 .context("the disk origin task")?;
-        Ok(VmDisk {
-            rootfs,
-            origin: if snapshot {
-                Origin::Snapshot
-            } else {
-                Origin::Reflink
-            },
-        })
+                if snapshot {
+                    Origin::Snapshot
+                } else {
+                    Origin::Reflink
+                }
+            }
+        };
+        Ok(VmDisk { rootfs, origin })
     }
 
     /// Take VM `vm_id`'s disk directory away: it leaves its name at once, and is deleted by
@@ -300,6 +317,42 @@ mod tests {
             "a retired directory was left (same bucket: {same_bucket})"
         );
         ops.assert_one_destroy_at_a_time();
+    }
+
+    /// A clone whose subvolume snapshot is refused (here its `disks/` is already there, as
+    /// on a retried start) reflinks its disk into a subvolume created empty, and that is a
+    /// reflink, both when it is made and when a retried start finds it in place.
+    #[tokio::test]
+    async fn a_refused_snapshot_is_reported_as_a_reflink() {
+        let root = tempfile::tempdir_in("/mnt/fcvm-btrfs").expect("temp dir on the btrfs store");
+        crate::storage::creates_in_flight::use_private_marks();
+        let base_dir = root.path().join("snapshots").join("snap").join("disk");
+        crate::storage::disk::create_dir_or_subvolume(&base_dir)
+            .await
+            .unwrap();
+        assert!(
+            crate::storage::disk::is_btrfs_subvolume(&base_dir),
+            "the source's disk directory is not a subvolume, so no snapshot would be tried"
+        );
+        let base = base_dir.join("disk.raw");
+        std::fs::write(&base, [0x5a; 8192]).unwrap();
+        let store = VmDiskStore::open(root.path(), euid());
+        std::fs::create_dir_all(
+            crate::paths::vm_disk_dir_under(root.path(), ID_A).join(ops::DISKS),
+        )
+        .unwrap();
+        let made = store.take(ID_A, &base).await.unwrap();
+        let again = store.take(ID_A, &base).await.unwrap();
+        store.retire(ID_A).await.unwrap();
+        crate::storage::disk::remove_snapshot_dir(&base_dir)
+            .await
+            .unwrap();
+        assert_eq!(
+            made.origin,
+            Origin::Reflink,
+            "the refused snapshot's reflink"
+        );
+        assert_eq!(again.origin, Origin::Reflink, "the retried start's disk");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

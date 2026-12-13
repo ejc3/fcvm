@@ -897,6 +897,17 @@ pub struct DiskConfig {
     pub is_read_only: bool,
 }
 
+/// Which way [`DiskManager::create_cow_disk`] made a VM's disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::storage) enum Made {
+    /// One subvolume snapshot of the snapshot's disk subvolume.
+    Snapshot,
+    /// A reflink of the base disk.
+    Reflink,
+    /// Nothing: the disk was already there (a retried start).
+    Present,
+}
+
 /// Manages VM disks with CoW support
 ///
 /// The disk is a raw partition image (layer2-{sha}.raw) with partitions.
@@ -924,14 +935,14 @@ impl DiskManager {
     ///
     /// Reflinks work through nested FUSE mounts when the kernel has the
     /// FUSE_REMAP_FILE_RANGE patch (kernel 6.18+ with nested profile).
-    pub(in crate::storage) async fn create_cow_disk(&self) -> Result<PathBuf> {
+    pub(in crate::storage) async fn create_cow_disk(&self) -> Result<(PathBuf, Made)> {
         info!(vm_id = %self.vm_id, "creating CoW disk");
 
         // Use .raw extension to match the new raw disk format
         let disk_path = self.vm_dir.join("rootfs.raw");
 
         if disk_path.exists() {
-            return Ok(disk_path);
+            return Ok((disk_path, Made::Present));
         }
 
         // A base in a snapshot's disk directory (a btrfs subvolume holding the
@@ -978,7 +989,7 @@ impl DiskManager {
                         duration_ms = started.elapsed().as_millis() as u64,
                         "created the disk directory as a btrfs subvolume snapshot of the snapshot's"
                     );
-                    return Ok(disk_path);
+                    return Ok((disk_path, Made::Snapshot));
                 }
                 Err(error) => {
                     warn!(
@@ -1061,7 +1072,7 @@ impl DiskManager {
         }
         drop(reflink_slot);
 
-        Ok(disk_path)
+        Ok((disk_path, Made::Reflink))
     }
 
     /// Snapshot `base_dir` (a btrfs subvolume holding the base disk and the
@@ -1692,7 +1703,7 @@ mod snapshot_dir_tests {
         let vm_dir = dir.path().join("vm").join("disks");
         let disk = DiskManager::new("vm-test".to_string(), base, vm_dir.clone());
         match disk.create_cow_disk().await {
-            Ok(path) => assert_eq!(std::fs::read(path).unwrap(), vec![0x5a; 8192]),
+            Ok((path, _)) => assert_eq!(std::fs::read(path).unwrap(), vec![0x5a; 8192]),
             Err(error) => {
                 let text = format!("{error:#}");
                 assert!(text.contains("Reflink copy failed"), "{text}");
@@ -2210,7 +2221,7 @@ mod snapshot_dir_tests {
         let vm_dir = root.path().join("vm").join("disks");
         std::fs::create_dir_all(&vm_dir).unwrap();
         let disk = DiskManager::new("vm-test".to_string(), base.clone(), vm_dir.clone());
-        let made = disk.create_cow_disk().await.unwrap();
+        let (made, _) = disk.create_cow_disk().await.unwrap();
         assert_eq!(made, vm_dir.join("rootfs.raw"));
         // The reflink lands in a subvolume created empty (#2311), not in a snapshot of the
         // snapshot's disk directory. Both are inode 256, so the parent UUID tells them apart.
@@ -2249,7 +2260,7 @@ mod snapshot_dir_tests {
         std::fs::write(base_dir.join("disk-dir-0.raw"), [0x6b; 4096]).unwrap();
         let vm_dir = root.path().join("vm").join("disks");
         let disk = DiskManager::new("vm-test".to_string(), base.clone(), vm_dir.clone());
-        let made = disk.create_cow_disk().await.unwrap();
+        let (made, _) = disk.create_cow_disk().await.unwrap();
         assert!(
             is_btrfs_subvolume(&vm_dir),
             "a clone of a small disk was reflinked"
@@ -2282,7 +2293,7 @@ mod snapshot_dir_tests {
 
         let vm_dir = root.path().join("vm").join("disks");
         let disk = DiskManager::new("vm-test".to_string(), base.clone(), vm_dir.clone());
-        let made = disk.create_cow_disk().await.unwrap();
+        let (made, _) = disk.create_cow_disk().await.unwrap();
         assert!(
             vm_dir.is_dir() && !is_btrfs_subvolume(&vm_dir),
             "the clone reflinked while a create runs made its disk directory a subvolume, which waits behind the create (#2338)"
