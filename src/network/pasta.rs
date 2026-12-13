@@ -960,6 +960,9 @@ pub struct PastaNetwork {
     // No pasta: the namespace's way out is a TUN device fcvm's forwarder reads
     // (`with_tun_stack`, `--rootless-stack tun`).
     tun: bool,
+    // The host's IPv6 address to build with, when the builder probed it itself
+    // (`with_host_ipv6`); otherwise this process's first answer (`detect_host_ipv6`).
+    host_ipv6_given: Option<Option<String>>,
     // The forwarder task over the TUN, from `post_start` until cleanup, and what stops it.
     forwarder: Option<tokio::task::JoinHandle<Result<()>>>,
     forwarder_cancel: Option<tokio_util::sync::CancellationToken>,
@@ -1091,6 +1094,7 @@ impl PastaNetwork {
             pooling: false,
             lease: None,
             tun: false,
+            host_ipv6_given: None,
             forwarder: None,
             forwarder_cancel: None,
             port_listeners: Default::default(),
@@ -1231,23 +1235,28 @@ impl PastaNetwork {
     /// only to a VM whose key equals the key of the network the pool builds
     /// ([`crate::netpool`]), so a pooled namespace is the one this VM would have built.
     pub fn pool_key(&self) -> String {
-        self.pool_key_of(&PoolHost::of(Self::detect_host_ipv6()))
+        self.pool_key_of(&PoolHost::of(self.host_ipv6()))
     }
 
-    /// [`Self::pool_key`] with the host probed now. A pool lives for days: what it found
-    /// when it started (the host's IPv6 address, its resolver file) may no longer be what a
-    /// clone that starts now finds.
-    ///
-    /// `None` when the host's address could not be probed: a key made from a failed probe
-    /// would say the host has no IPv6 address.
-    pub fn pool_key_now(&self) -> Option<String> {
-        match Self::probe_host_ipv6() {
-            Ok(ipv6) => Some(self.pool_key_of(&PoolHost::of(ipv6))),
-            Err(error) => {
-                warn!(%error, "probing the host's IPv6 address failed");
-                None
-            }
+    /// Build with `ipv6` as the host's IPv6 address, and key with it ([`Self::pool_key`]),
+    /// instead of the address this process first found. For the namespace pool, which
+    /// lives for days and builds for the host as it is when it builds.
+    pub fn with_host_ipv6(mut self, ipv6: Option<String>) -> Self {
+        self.host_ipv6_given = Some(ipv6);
+        self
+    }
+
+    /// The host's IPv6 address this network is built with.
+    fn host_ipv6(&self) -> Option<String> {
+        match &self.host_ipv6_given {
+            Some(given) => given.clone(),
+            None => Self::detect_host_ipv6(),
         }
+    }
+
+    /// Probe the host's global IPv6 address now, ignoring what this process found before.
+    pub fn host_ipv6_now() -> std::io::Result<Option<String>> {
+        Self::probe_host_ipv6()
     }
 
     fn pool_key_of(&self, host: &PoolHost) -> String {
@@ -1468,13 +1477,6 @@ impl PastaNetwork {
     /// ([`Self::remembered`]).
     fn detect_host_ipv6() -> Option<String> {
         Self::remembered(&HOST_IPV6, Self::probe_host_ipv6)
-    }
-
-    /// Probe the host's IPv6 address now unless this process already has its answer, and
-    /// fail when the probe does. For a process whose key and namespaces last for days (the
-    /// namespace pool): it must not start on "no address" because one probe failed.
-    pub fn host_ipv6_known() -> std::io::Result<()> {
-        Self::remembered_or_error(&HOST_IPV6, Self::probe_host_ipv6).map(drop)
     }
 
     /// `probe`'s answer, kept in `kept` once there is one. A probe that fails is logged
@@ -1861,7 +1863,7 @@ impl PastaNetwork {
             }
         }
 
-        let host_ipv6 = Self::detect_host_ipv6();
+        let host_ipv6 = self.host_ipv6();
 
         info!(
             namespace_pid = namespace_pid,
@@ -2543,7 +2545,7 @@ impl NetworkManager for PastaNetwork {
             Some(self.guest_ipv6.clone()),
             Some(GUEST_IPV6_GATEWAY.to_string()),
         );
-        let guest_ipv6_local_only = Self::detect_host_ipv6().is_none();
+        let guest_ipv6_local_only = self.host_ipv6().is_none();
 
         // Each scheme gets its own proxy; one without a variable uses the other's, as
         // the guest's single URL did before they could differ.
@@ -3971,8 +3973,13 @@ mod tests {
                 "aa"
             ))
         );
-        // In one process the two public forms agree while the host does not change.
-        assert_eq!(Some(network.pool_key()), network.pool_key_now());
+        // A network given the host's address as probed now keys as one that uses this
+        // process's first answer, while the host does not change.
+        let probed = PastaNetwork::host_ipv6_now().expect("probing the host's IPv6 address");
+        assert_eq!(
+            network.pool_key(),
+            default_clone().with_host_ipv6(probed).pool_key()
+        );
     }
 
     /// A leased namespace's forwarder holds its lease for as long as it runs, and only that

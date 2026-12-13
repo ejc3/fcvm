@@ -213,7 +213,12 @@ async fn run(cli: cli::Cli) -> Result<()> {
         Commands::Vm(args) => commands::cmd_vm(args).await,
         Commands::Netpool(args) => match args.cmd {
             cli::NetpoolCommands::Serve(serve) => {
-                fcvm::netpool::server::serve(serve.slots, serve.rootless_stack).await
+                fcvm::netpool::server::serve(
+                    serve.slots,
+                    serve.rootless_stack,
+                    std::time::Duration::from_secs(serve.stop_budget_secs),
+                )
+                .await
             }
             cli::NetpoolCommands::Stats => fcvm::netpool::client::print_stats().await,
         },

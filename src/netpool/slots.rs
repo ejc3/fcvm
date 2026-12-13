@@ -166,6 +166,17 @@ impl Table {
         Ok(())
     }
 
+    /// Condemn every ready namespace at once ([`Self::condemn`]), and say how many there
+    /// were: none of them may be lent again, and a claim made after this gets none.
+    pub fn condemn_ready(&mut self) -> usize {
+        let ready: Vec<SlotId> = self.ready.drain(..).collect();
+        for slot in &ready {
+            debug_assert_eq!(self.slots[*slot as usize].state, State::Ready);
+            self.slots[*slot as usize].state = State::Destroying;
+        }
+        ready.len()
+    }
+
     /// The processes of `slot` are gone; its replacement is being built.
     pub fn destroyed(&mut self, slot: SlotId) -> Result<(), Refused> {
         self.step(

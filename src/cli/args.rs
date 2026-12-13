@@ -82,6 +82,13 @@ pub struct NetpoolServeArgs {
     /// --rootless-stack tun`, a pool started with tun.
     #[arg(long, value_enum, default_value_t = RootlessStack::Pasta, env = "FCVM_ROOTLESS_STACK")]
     pub rootless_stack: RootlessStack,
+
+    /// Seconds a stopping pool takes to destroy its namespaces. It destroys them in
+    /// batches, 50 ms apart, each batch as large as finishing within this needs, and
+    /// whatever is left when it has passed at once. A pool killed before it finishes leaves
+    /// every namespace it still has to the kernel in one batch.
+    #[arg(long, default_value_t = crate::netpool::server::STOP_BUDGET_SECS)]
+    pub stop_budget_secs: u64,
 }
 
 // ============================================================================
