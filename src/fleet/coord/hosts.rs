@@ -738,6 +738,13 @@ pub async fn run(
         } else {
             BTreeSet::new()
         };
+        // The cache an unlisted region is counted from is every successful list's, asleep
+        // passes included: a wake must not count a host an asleep pass saw go.
+        for (i, kept) in serving_of.iter().enumerate() {
+            if let Some(kept) = kept {
+                last_serving[i] = kept.iter().map(|h| h.id.clone()).collect();
+            }
+        }
         // A draining host goes once the listed regions run the awake hosts without it.
         let replaced = serving_of
             .iter()
@@ -887,11 +894,6 @@ pub async fn run(
         // asked again first, then the shortfall is asked of the regions in order
         // (`launch_regions`).
         if want > 0 {
-            for (i, kept) in serving_of.iter().enumerate() {
-                if let Some(kept) = kept {
-                    last_serving[i] = kept.iter().map(|h| h.id.clone()).collect();
-                }
-            }
             // The listed regions' serving hosts.
             let mut live: u32 = serving_of.iter().flatten().map(|k| k.len() as u32).sum();
             // Hosts counted without a list of this pass: what an unlisted region's last list
@@ -3647,6 +3649,34 @@ mod tests {
             .insert("a".into(), u32::MAX);
         r.until(60).await;
         assert_eq!(r.launches(), ["launch a spot 1"], "{:?}", r.fake.calls());
+    }
+
+    /// The hosts an unlisted region counts are its last list's, whatever the power state:
+    /// a host an asleep pass saw terminated is not counted at the next wake, so a region
+    /// that cannot be listed then does not keep the next region from launching.
+    #[tokio::test(start_paused = true)]
+    async fn a_wake_does_not_count_a_host_an_asleep_list_saw_go() {
+        let r = ordered(Arc::new(FakeHosts::default()), &["a", "b"], 1, 8);
+        // Past an awake pass that lists the host.
+        r.until(10).await;
+        assert_eq!(r.launches(), ["launch a spot 1"]);
+        assert_eq!(r.live(), counts(&[("a", 1)]));
+        r._power.send("asleep".into()).unwrap();
+        r.until(90).await;
+        assert!(r.live().is_empty(), "{:?}", r.fake.calls());
+        r.fake
+            .fail_lists
+            .lock()
+            .unwrap()
+            .insert("a".into(), u32::MAX);
+        r._power.send("awake".into()).unwrap();
+        r.until(120).await;
+        assert_eq!(
+            r.launches(),
+            ["launch a spot 1", "launch b spot 1"],
+            "{:?}",
+            r.fake.calls()
+        );
     }
 
     /// A launch that gets no answer is not a refusal: it may have launched, so its count is
