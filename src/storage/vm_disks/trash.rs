@@ -1017,6 +1017,33 @@ mod tests {
         ops.assert_every_entry_was_marked();
     }
 
+    /// A destroy that answers NotFound for an entry the listing still shows is tried once:
+    /// the entry is kept and the bucket stays marked for the next drain.
+    ///
+    /// RED BEFORE THE FIX: NotFound was not counted, the proof listing showed the entry as
+    /// renamed in since, and the drain tried it again without end under the lock.
+    #[test]
+    fn a_destroy_that_finds_no_entry_the_listing_shows_is_tried_once() {
+        let (_root, vm_disks, ops) = modelled();
+        let trash = Trash::open(&ops, &vm_disks, euid()).unwrap();
+        trash.mark(0x3c).unwrap();
+        let ghost = entry(&vm_disks, 0x3c, &trashed(&id_in(0x3c)));
+        ops.vanish.lock().unwrap().push(ghost.clone());
+        let done = trash.drain(&|| ());
+        let tries = ops
+            .events()
+            .iter()
+            .filter(|event| **event == super::super::ops::fake::Event::Begin(ghost.clone()))
+            .count();
+        assert_eq!(
+            tries, 1,
+            "the drain tried the entry {tries} times: {done:?}"
+        );
+        assert_eq!(done.kept, 1, "{done:?}");
+        assert_eq!(trash.marked().unwrap(), vec![0x3c]);
+        ops.assert_every_entry_was_marked();
+    }
+
     /// A drain that cannot clear a mark ends, and leaves the mark for the next drain.
     ///
     /// RED BEFORE THE FIX: a failed clear left the bucket marked and the drain read it

@@ -275,6 +275,11 @@ pub(super) mod fake {
         pub hold: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
         /// Entries whose destroy fails with EBUSY.
         pub refuse: Mutex<Vec<PathBuf>>,
+        /// Entries whose destroy answers ENOENT while the entry stays (a listing shows it):
+        /// after 100 such answers, EIO, so a drain that would try for ever ends.
+        pub vanish: Mutex<Vec<PathBuf>>,
+        /// ENOENT answers given for [`FakeOps::vanish`].
+        pub vanished: std::sync::atomic::AtomicUsize,
         /// An entry whose destroy panics after it began, as a drainer killed mid-delete
         /// stops: nothing after it runs, and its flock goes with it.
         pub kill: Mutex<Option<PathBuf>>,
@@ -529,7 +534,19 @@ pub(super) mod fake {
             if self.kill.lock().unwrap().as_deref() == Some(entry) {
                 panic!("killed while destroying {}", entry.display());
             }
-            let result = if self.refuse.lock().unwrap().iter().any(|p| p == entry) {
+            let result = if self.vanish.lock().unwrap().iter().any(|p| p == entry) {
+                if self
+                    .vanished
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    < 100
+                {
+                    Err(std::io::Error::from_raw_os_error(libc::ENOENT))
+                } else {
+                    self.failures
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Err(std::io::Error::from_raw_os_error(libc::EIO))
+                }
+            } else if self.refuse.lock().unwrap().iter().any(|p| p == entry) {
                 self.failures
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Err(std::io::Error::from_raw_os_error(libc::EBUSY))
