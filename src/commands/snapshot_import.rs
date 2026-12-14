@@ -1227,7 +1227,8 @@ fn stage_files<R: Read>(
     host: &ImportHost,
 ) -> Result<Staged> {
     let memory = Path::new(SNAPSHOT_MEMORY_FILE);
-    let sidecar = crate::uffd::WorkingSetStore::path_for(memory);
+    let sidecar =
+        crate::uffd::WorkingSetStore::path_for(memory, &crate::uffd::WorkingSetKey::UNKEYED);
     let owners = crate::reclaim::owner_dir_in(&host.data_dir)?;
     // Opened, and so created where this host has none, only for an entry to install.
     let store = archive

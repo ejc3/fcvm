@@ -1097,6 +1097,7 @@ async fn test_prepare_and_run_share_the_pre_start_snapshot_across_health_checks(
         // of it replays one (#955).
         let sidecar = fcvm::uffd::WorkingSetStore::path_for(
             &fcvm::paths::snapshot_dir().join(&tag).join("memory.bin"),
+            &fcvm::uffd::WorkingSetKey::UNKEYED,
         );
         anyhow::ensure!(
             std::fs::metadata(&sidecar).is_ok_and(|m| m.len() > 72),
@@ -3944,6 +3945,7 @@ fn snapshot_working_set(tag: &str) -> Result<(fcvm::uffd::WorkingSetStore, Vec<(
         len,
         &root.join(tag).join("config.json"),
         &root.join(format!("{tag}.lock")),
+        &fcvm::uffd::WorkingSetKey::UNKEYED,
     )?;
     let runs = store
         .to_prefetch()
@@ -5142,7 +5144,7 @@ async fn test_snapshot_clone_working_set_replay_uffd_minor() -> Result<()> {
 /// test of a clone's own recording starts from none, so it removes that set first and checks
 /// that it is gone. Returns the working set's path.
 fn drop_the_creates_working_set(mem_path: &std::path::Path) -> Result<std::path::PathBuf> {
-    let path = fcvm::uffd::WorkingSetStore::path_for(mem_path);
+    let path = fcvm::uffd::WorkingSetStore::path_for(mem_path, &fcvm::uffd::WorkingSetKey::UNKEYED);
     match std::fs::remove_file(&path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -5329,6 +5331,7 @@ async fn working_set_replay_impl(uffd_mode: &str) -> Result<()> {
             mem_len,
             &snapshot_dir.join("config.json"),
             &generation_lock_path,
+            &fcvm::uffd::WorkingSetKey::UNKEYED,
         )?
         .to_prefetch()
         .len();

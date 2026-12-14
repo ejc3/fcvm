@@ -1544,6 +1544,32 @@ pub(crate) mod tests {
         hex::encode(Sha256::digest(bytes))
     }
 
+    /// A working set a serve recorded for one workload (`--working-set-key`) stays behind,
+    /// with its lock, as the host's: an import carries only the unkeyed set.
+    #[tokio::test]
+    async fn an_export_leaves_keyed_working_sets_behind() {
+        let fake = fake_snapshot();
+        let dir = fake.dir();
+        std::fs::write(dir.join("memory.bin.working-set@start"), pattern(8, 300)).unwrap();
+        std::fs::write(dir.join("memory.bin.working-set@start.lock"), b"").unwrap();
+
+        let (archive, _) = export_snapshot(&fake.host, TAG, Vec::new()).await.unwrap();
+        let (_, files) = read_archive(&archive).unwrap();
+
+        let names: Vec<&str> = files
+            .iter()
+            .map(|file| file.name.to_str().unwrap())
+            .collect();
+        assert!(
+            names.contains(&"memory.bin.working-set"),
+            "control: the unkeyed set is carried: {names:?}"
+        );
+        assert!(
+            !names.iter().any(|name| name.contains('@')),
+            "a keyed working set was exported: {names:?}"
+        );
+    }
+
     /// The export the command runs, read back with the archive reader: the snapshot's files
     /// by relative path with their lengths, hole maps and bytes, `config.json` first and
     /// byte for byte, no lock file and no temporary, and a manifest with every field filled

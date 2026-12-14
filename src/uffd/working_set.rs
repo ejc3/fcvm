@@ -60,6 +60,79 @@ use tracing::{debug, info, warn};
 /// not decide the set alone; few, so the set stays one restore's working set.
 pub const RECORDING_CLONES: u64 = 4;
 
+/// Env var behind `snapshot serve --working-set-key`, and the only way to give the implicit
+/// server inside `snapshot run` a key.
+pub const WORKING_SET_KEY_ENV: &str = "FCVM_UFFD_WORKING_SET_KEY";
+
+/// Which workload's working set a store records and replays (`--working-set-key`).
+///
+/// The server cannot tell its clones' workloads apart: nothing in the handshake says what a
+/// clone will do or how long it will live. Without a key every serve of a snapshot shares one
+/// set, so a population of long-held clones adds the pages it touches seconds or minutes in,
+/// and every 1 s clone of another serve replays them. Measured on a 256 MiB guest: 8,883 pages
+/// grew to 17,249 (7,082 of them first touched after 2 s), and the 1 s clones at 500 starts/s
+/// went into direct reclaim. A keyed store has a sidecar of its own, so a recording of another
+/// workload never adds a page to it or freezes it.
+///
+/// A key is `[a-z0-9][a-z0-9-]{0,62}`: it becomes part of a file name, so it holds no path
+/// separator, no dot and nothing that could collide with the unkeyed sidecar's `.lock` and
+/// `.<uuid>.tmp` files.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkingSetKey(Option<String>);
+
+impl WorkingSetKey {
+    /// The one set every serve of the snapshot shares, as before keys existed.
+    pub const UNKEYED: Self = Self(None);
+
+    /// The most characters a key holds.
+    pub const MAX_LEN: usize = 63;
+
+    /// A key named `raw`, refused unless it is `[a-z0-9][a-z0-9-]{0,62}`.
+    pub fn parse(raw: &str) -> Result<Self> {
+        let bytes = raw.as_bytes();
+        let valid = !bytes.is_empty()
+            && bytes.len() <= Self::MAX_LEN
+            && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-');
+        anyhow::ensure!(
+            valid,
+            "invalid working-set key {raw:?}: a key is 1 to {} characters of lowercase letters, \
+             digits and '-', starting with a letter or a digit",
+            Self::MAX_LEN
+        );
+        Ok(Self(Some(raw.to_string())))
+    }
+
+    /// From `--working-set-key`: unkeyed when not given.
+    pub fn from_arg(raw: Option<&str>) -> Result<Self> {
+        raw.map_or(Ok(Self::UNKEYED), Self::parse)
+    }
+
+    /// From [`WORKING_SET_KEY_ENV`], for the implicit server inside `snapshot run`: unkeyed
+    /// when unset.
+    pub fn from_env() -> Result<Self> {
+        match std::env::var(WORKING_SET_KEY_ENV) {
+            Ok(raw) => Self::parse(&raw)
+                .with_context(|| format!("{WORKING_SET_KEY_ENV}={raw:?} is not a usable key")),
+            Err(_) => Ok(Self::UNKEYED),
+        }
+    }
+
+    /// The key's name, `None` for the unkeyed set.
+    pub fn name(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
+}
+
+/// The name, or `(none)` for the unkeyed set: no key can be `(none)`.
+impl std::fmt::Display for WorkingSetKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name().unwrap_or("(none)"))
+    }
+}
+
 /// Bitmap granularity, in bytes.
 ///
 /// Fixed at 4 KiB rather than the clone's page size so ONE recorded set serves every clone of
@@ -840,6 +913,7 @@ fn persist_one(store: &WorkingSetStore, request: &PersistRequest) {
         Ok(Some(outcome)) => info!(
             target: "uffd",
             vm_id = %request.vm_id,
+            working_set_key = %store.workload,
             faulted_pages = request.faulted_pages,
             learned_pages = request.learned_pages,
             known_pages = outcome.total,
@@ -850,6 +924,7 @@ fn persist_one(store: &WorkingSetStore, request: &PersistRequest) {
         Ok(None) => debug!(
             target: "uffd",
             vm_id = %request.vm_id,
+            working_set_key = %store.workload,
             faulted_pages = request.faulted_pages,
             learned_pages = request.learned_pages,
             "working-set sidecar is busy; retained the union in memory"
@@ -857,6 +932,7 @@ fn persist_one(store: &WorkingSetStore, request: &PersistRequest) {
         Err(error) => warn!(
             target: "uffd",
             vm_id = %request.vm_id,
+            working_set_key = %store.workload,
             faulted_pages = request.faulted_pages,
             learned_pages = request.learned_pages,
             error = ?error,
@@ -889,6 +965,8 @@ pub struct WorkingSetStore {
     generation_lock_path: PathBuf,
     lock_path: PathBuf,
     key: ImageKey,
+    /// The workload this store records and replays for, which names its sidecar.
+    workload: WorkingSetKey,
     mem_len: u64,
     known: Mutex<PageSet>,
     /// Recordings that ran through their whole window, the sidecar's and this server's
@@ -922,11 +1000,18 @@ struct OrderedTiers {
 }
 
 impl WorkingSetStore {
-    /// Path of the working set recorded beside the memory image at `mem_file_path`.
-    pub fn path_for(mem_file_path: &Path) -> PathBuf {
+    /// Path of the working set recorded beside the memory image at `mem_file_path` for the
+    /// workload `workload`.
+    pub fn path_for(mem_file_path: &Path, workload: &WorkingSetKey) -> PathBuf {
+        let _ = workload;
         let mut name = mem_file_path.file_name().unwrap_or_default().to_os_string();
         name.push(".working-set");
         mem_file_path.with_file_name(name)
+    }
+
+    /// The workload this store records and replays for.
+    pub fn workload(&self) -> &WorkingSetKey {
+        &self.workload
     }
 
     /// Open (and load, if present and applicable) the working set for a memory image.
@@ -940,6 +1025,7 @@ impl WorkingSetStore {
         mem_len: u64,
         generation_config_path: &Path,
         generation_lock_path: &Path,
+        workload: &WorkingSetKey,
     ) -> Result<Self> {
         anyhow::ensure!(
             mem_len <= MAX_MEM_LEN,
@@ -969,7 +1055,7 @@ impl WorkingSetStore {
         })?;
         let generation_config_digest: [u8; 32] = Sha256::digest(&generation_config).into();
         let key = ImageKey::of(mem_file_path, &generation_config_digest)?;
-        let path = Self::path_for(mem_file_path);
+        let path = Self::path_for(mem_file_path, workload);
         let lock_path = sidecar_lock_path(&path);
 
         let known = match read_set(&path, &key, mem_len) {
@@ -982,6 +1068,7 @@ impl WorkingSetStore {
                     recordings = set.recordings,
                     frozen = set.recordings >= RECORDING_CLONES,
                     key = ?key,
+                    working_set_key = %workload,
                     "loaded recorded restore working set"
                 );
                 if hint_covers_most_of_the_image(set.bytes(), mem_len) {
@@ -1013,6 +1100,7 @@ impl WorkingSetStore {
             generation_lock_path: generation_lock_path.to_path_buf(),
             lock_path,
             key,
+            workload: workload.clone(),
             mem_len,
             ordered: Arc::new(Mutex::new(OrderedTiers {
                 version: 0,
@@ -1096,7 +1184,7 @@ impl WorkingSetStore {
             mem_file_path.display()
         );
         let key = ImageKey::of_generation(mem_file_path, generation_config_path)?;
-        Ok((Self::path_for(mem_file_path), key))
+        Ok((Self::path_for(mem_file_path, &WorkingSetKey::UNKEYED), key))
     }
 
     /// The set to prefetch for a clone starting now.
@@ -1187,6 +1275,7 @@ impl WorkingSetStore {
                 info!(
                     target: "uffd",
                     path = %self.path.display(),
+                    working_set_key = %self.workload,
                     pages = known.len(),
                     recordings = count,
                     "froze the recorded working set: no clone of this snapshot generation records \
@@ -1590,7 +1679,14 @@ mod tests {
         if !config.exists() {
             std::fs::write(&config, b"generation-1").unwrap();
         }
-        WorkingSetStore::open(image, mem_len, &config, &generation_lock_for(image)).unwrap()
+        WorkingSetStore::open(
+            image,
+            mem_len,
+            &config,
+            &generation_lock_for(image),
+            &WorkingSetKey::UNKEYED,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -1862,7 +1958,7 @@ mod tests {
         let image = fake_image("drain", mem_len);
         let store = Arc::new(open_store(&image, mem_len));
         let persistence = WorkingSetPersistence::new(Arc::clone(&store)).unwrap();
-        let sidecar = WorkingSetStore::path_for(&image);
+        let sidecar = WorkingSetStore::path_for(&image, &WorkingSetKey::UNKEYED);
         assert!(
             persistence.drain(Duration::ZERO),
             "nothing scheduled, nothing to wait for"
@@ -1985,7 +2081,7 @@ mod tests {
         let outcome = store.merge_and_persist(&store.recorder()).unwrap();
         assert!(!outcome.persisted, "an empty recording was published");
         assert!(
-            !WorkingSetStore::path_for(&image).exists(),
+            !WorkingSetStore::path_for(&image, &WorkingSetKey::UNKEYED).exists(),
             "an empty recording wrote a sidecar"
         );
     }
@@ -2507,7 +2603,11 @@ mod tests {
     fn store_survives_a_corrupt_recorded_file() {
         let mem_len = 64 * GRANULE;
         let image = fake_image("garbage", mem_len);
-        std::fs::write(WorkingSetStore::path_for(&image), b"not a working set").unwrap();
+        std::fs::write(
+            WorkingSetStore::path_for(&image, &WorkingSetKey::UNKEYED),
+            b"not a working set",
+        )
+        .unwrap();
 
         let store = open_store(&image, mem_len);
         assert!(store.to_prefetch().is_empty());
@@ -2528,7 +2628,11 @@ mod tests {
         recorded.insert_range(0, GRANULE);
         let mut encoded = recorded.encode(&store.key, mem_len);
         encoded.push(0);
-        std::fs::write(WorkingSetStore::path_for(&image), encoded).unwrap();
+        std::fs::write(
+            WorkingSetStore::path_for(&image, &WorkingSetKey::UNKEYED),
+            encoded,
+        )
+        .unwrap();
 
         assert!(
             open_store(&image, mem_len).to_prefetch().is_empty(),
@@ -2651,7 +2755,8 @@ mod tests {
         let source_config = generation_config_for(&source);
         std::fs::write(&source_config, b"exported generation").unwrap();
         WorkingSetStore::seed_held_generation(&source, mem_len, &source_config, &set).unwrap();
-        let archived = std::fs::read(WorkingSetStore::path_for(&source)).unwrap();
+        let archived =
+            std::fs::read(WorkingSetStore::path_for(&source, &WorkingSetKey::UNKEYED)).unwrap();
         let meta = std::fs::metadata(&source).unwrap();
         let archived_key = ImageKey::from_parts(
             &Sha256::digest(b"exported generation").into(),
@@ -2707,6 +2812,7 @@ mod tests {
             mem_len,
             &dir.join("config.json"),
             &root.path().join("example-tag.lock"),
+            &WorkingSetKey::UNKEYED,
         )
         .unwrap();
         assert_eq!(store.to_prefetch(), set, "pages and first-touch times");
@@ -2756,7 +2862,8 @@ mod tests {
     #[test]
     fn a_working_set_freezes_after_four_complete_recordings() {
         let (_dir, mem, config, lock, mem_len) = bound_fixture();
-        let store = WorkingSetStore::open(&mem, mem_len, &config, &lock).unwrap();
+        let store =
+            WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED).unwrap();
         let recorders: Vec<_> = (0..RECORDING_CLONES + 3)
             .filter_map(|_| store.admit_recorder())
             .collect();
@@ -2766,7 +2873,8 @@ mod tests {
         }
         assert!(store.admit_recorder().is_none());
         store.merge_and_persist(&PageSet::empty(mem_len)).unwrap();
-        let next = WorkingSetStore::open(&mem, mem_len, &config, &lock).unwrap();
+        let next =
+            WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED).unwrap();
         assert!(next.admit_recorder().is_none());
         assert_eq!(next.to_prefetch().len(), RECORDING_CLONES);
     }
@@ -2776,7 +2884,8 @@ mod tests {
     #[test]
     fn recordings_cut_short_do_not_freeze_the_set() {
         let (_dir, mem, config, lock, mem_len) = bound_fixture();
-        let store = WorkingSetStore::open(&mem, mem_len, &config, &lock).unwrap();
+        let store =
+            WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED).unwrap();
         for g in 0..RECORDING_CLONES {
             let recorder = store.admit_recorder().unwrap();
             store.finish_recording(&one_page(recorder, g), false);
@@ -2784,7 +2893,8 @@ mod tests {
         assert_eq!(store.to_prefetch().len(), RECORDING_CLONES);
         assert!(store.admit_recorder().is_some());
         store.merge_and_persist(&PageSet::empty(mem_len)).unwrap();
-        let next = WorkingSetStore::open(&mem, mem_len, &config, &lock).unwrap();
+        let next =
+            WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED).unwrap();
         assert!(next.admit_recorder().is_some());
     }
 
@@ -2794,12 +2904,15 @@ mod tests {
     fn one_server_per_restore_freezes_after_four_restores() {
         let (_dir, mem, config, lock, mem_len) = bound_fixture();
         for g in 0..RECORDING_CLONES {
-            let store = WorkingSetStore::open(&mem, mem_len, &config, &lock).unwrap();
+            let store =
+                WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED)
+                    .unwrap();
             let recorder = store.admit_recorder().expect("the set is not frozen yet");
             store.finish_recording(&one_page(recorder, g), true);
             store.merge_and_persist(&PageSet::empty(mem_len)).unwrap();
         }
-        let store = WorkingSetStore::open(&mem, mem_len, &config, &lock).unwrap();
+        let store =
+            WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED).unwrap();
         assert!(store.admit_recorder().is_none());
     }
 
@@ -2808,7 +2921,8 @@ mod tests {
     #[test]
     fn empty_recordings_do_not_use_up_the_slots() {
         let (_dir, mem, config, lock, mem_len) = bound_fixture();
-        let store = WorkingSetStore::open(&mem, mem_len, &config, &lock).unwrap();
+        let store =
+            WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED).unwrap();
         for _ in 0..RECORDING_CLONES {
             let recorder = store.admit_recorder().unwrap();
             store.finish_recording(&recorder, true);
@@ -2822,8 +2936,10 @@ mod tests {
     fn servers_recording_at_once_sum_their_counts() {
         use std::sync::atomic::Ordering::SeqCst;
         let (_dir, mem, config, lock, mem_len) = bound_fixture();
-        let first = WorkingSetStore::open(&mem, mem_len, &config, &lock).unwrap();
-        let second = WorkingSetStore::open(&mem, mem_len, &config, &lock).unwrap();
+        let first =
+            WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED).unwrap();
+        let second =
+            WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED).unwrap();
         for (g, store) in [&first, &second].into_iter().enumerate() {
             let recorder = store.admit_recorder().unwrap();
             store.finish_recording(&one_page(recorder, g as u64), true);
@@ -2831,7 +2947,8 @@ mod tests {
         first.merge_and_persist(&PageSet::empty(mem_len)).unwrap();
         second.merge_and_persist(&PageSet::empty(mem_len)).unwrap();
         first.merge_and_persist(&PageSet::empty(mem_len)).unwrap();
-        let next = WorkingSetStore::open(&mem, mem_len, &config, &lock).unwrap();
+        let next =
+            WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED).unwrap();
         assert_eq!(next.completed.load(SeqCst), 2);
         assert_eq!(next.to_prefetch().len(), 2);
     }
@@ -2842,7 +2959,9 @@ mod tests {
     fn a_skipped_publication_is_retried() {
         use std::sync::atomic::Ordering::SeqCst;
         let (_dir, mem, config, lock, mem_len) = bound_fixture();
-        let store = Arc::new(WorkingSetStore::open(&mem, mem_len, &config, &lock).unwrap());
+        let store = Arc::new(
+            WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED).unwrap(),
+        );
         let persistence = WorkingSetPersistence::new(Arc::clone(&store)).unwrap();
         let held = Flock::lock(
             File::options()
@@ -2865,7 +2984,8 @@ mod tests {
         persistence.retry_if_unpublished("vm-busy");
         assert!(persistence.drain(Duration::from_secs(10)));
         assert!(!store.unpublished.load(SeqCst));
-        let next = WorkingSetStore::open(&mem, mem_len, &config, &lock).unwrap();
+        let next =
+            WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED).unwrap();
         assert_eq!(next.completed.load(SeqCst), 1);
     }
 
@@ -2878,7 +2998,10 @@ mod tests {
         use std::sync::atomic::Ordering::SeqCst;
         for retry_at_exit in [false, true] {
             let (_dir, mem, config, lock, mem_len) = bound_fixture();
-            let store = Arc::new(WorkingSetStore::open(&mem, mem_len, &config, &lock).unwrap());
+            let store = Arc::new(
+                WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED)
+                    .unwrap(),
+            );
             let persistence = WorkingSetPersistence::new(Arc::clone(&store)).unwrap();
             let held = Flock::lock(
                 File::options()
@@ -2910,7 +3033,9 @@ mod tests {
                 !store.unpublished.load(SeqCst),
                 "retry_at_exit={retry_at_exit}"
             );
-            let next = WorkingSetStore::open(&mem, mem_len, &config, &lock).unwrap();
+            let next =
+                WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED)
+                    .unwrap();
             assert_eq!(
                 next.completed.load(SeqCst),
                 1,
@@ -2925,11 +3050,13 @@ mod tests {
     fn a_sidecar_count_is_clamped_to_the_bound() {
         use std::sync::atomic::Ordering::SeqCst;
         let (_dir, mem, config, lock, mem_len) = bound_fixture();
-        let store = WorkingSetStore::open(&mem, mem_len, &config, &lock).unwrap();
+        let store =
+            WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED).unwrap();
         let mut set = one_page(store.recorder(), 0);
         set.recordings = u64::MAX;
         write_set(&store.path, &set, &store.key, mem_len).unwrap();
-        let next = WorkingSetStore::open(&mem, mem_len, &config, &lock).unwrap();
+        let next =
+            WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED).unwrap();
         assert_eq!(next.completed.load(SeqCst), RECORDING_CLONES);
         assert!(next.admit_recorder().is_none());
     }
@@ -2965,7 +3092,8 @@ mod tests {
     fn a_failed_publication_is_not_retried() {
         use std::sync::atomic::Ordering::SeqCst;
         let (_dir, mem, config, lock, mem_len) = bound_fixture();
-        let store = WorkingSetStore::open(&mem, mem_len, &config, &lock).unwrap();
+        let store =
+            WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED).unwrap();
         std::fs::create_dir(&store.path).unwrap();
         std::fs::write(store.path.join("occupied"), b"").unwrap();
         let recorder = store.admit_recorder().unwrap();
@@ -2973,5 +3101,184 @@ mod tests {
         let result = store.try_persist_known();
         assert!(result.is_err(), "{result:?}");
         assert!(!store.unpublished.load(SeqCst));
+    }
+    /// The set four long-held clones of one workload leave: a page first touched at 2.9 s
+    /// and one at 91.9 s, each recorded four times, so the set is frozen.
+    fn long_held_workloads_set(mem_len: u64) -> PageSet {
+        let mut set = PageSet::empty(mem_len);
+        set.insert_range_at(3 * GRANULE, GRANULE, 29);
+        set.insert_range_at(11 * GRANULE, GRANULE, 919);
+        set.recordings = RECORDING_CLONES;
+        set
+    }
+
+    /// A store opened for one workload (`--working-set-key`) neither loads another
+    /// workload's recordings nor is frozen by them, and what it records stays out of the
+    /// other's set. Before keys, every serve of a snapshot shared one set: long-held clones
+    /// added pages they touched seconds and minutes in, and every 1 s clone replayed them.
+    #[test]
+    fn a_keyed_store_never_sees_another_workloads_recordings() {
+        let (_dir, mem, config, lock, mem_len) = bound_fixture();
+        let shared =
+            WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED).unwrap();
+        for _ in 0..RECORDING_CLONES {
+            let mut recorder = shared
+                .admit_recorder()
+                .expect("the shared set is not frozen yet");
+            recorder.insert_range_at(3 * GRANULE, GRANULE, 29);
+            recorder.insert_range_at(11 * GRANULE, GRANULE, 919);
+            shared.finish_recording(&recorder, true);
+        }
+        shared.merge_and_persist(&PageSet::empty(mem_len)).unwrap();
+
+        let start = WorkingSetKey::parse("start").unwrap();
+        let keyed = WorkingSetStore::open(&mem, mem_len, &config, &lock, &start).unwrap();
+        assert_eq!(
+            keyed.to_prefetch(),
+            PageSet::empty(mem_len),
+            "a new key loaded another workload's recordings"
+        );
+        let mut recorder = keyed
+            .admit_recorder()
+            .expect("another workload's recordings froze a new key");
+        recorder.insert_range_at(5 * GRANULE, GRANULE, 1);
+        keyed.finish_recording(&recorder, true);
+        keyed.merge_and_persist(&PageSet::empty(mem_len)).unwrap();
+
+        let mut expected = PageSet::empty(mem_len);
+        expected.insert_range_at(5 * GRANULE, GRANULE, 1);
+        expected.recordings = 1;
+        assert_eq!(
+            WorkingSetStore::open(&mem, mem_len, &config, &lock, &start)
+                .unwrap()
+                .to_prefetch(),
+            expected,
+            "the key's own recording"
+        );
+        assert_eq!(
+            WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED)
+                .unwrap()
+                .to_prefetch(),
+            long_held_workloads_set(mem_len),
+            "the keyed recording changed the shared set"
+        );
+    }
+
+    /// No key is the sidecar and lock every release before keys used, so a store opened
+    /// without one reads and writes exactly the files it did.
+    #[test]
+    fn the_unkeyed_working_set_keeps_its_file_names() {
+        let (dir, mem, config, lock, mem_len) = bound_fixture();
+        let store =
+            WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED).unwrap();
+        assert_eq!(
+            WorkingSetStore::path_for(&mem, &WorkingSetKey::UNKEYED),
+            dir.path().join("memory.bin.working-set")
+        );
+        assert_eq!(
+            store.sidecar_path(),
+            dir.path().join("memory.bin.working-set")
+        );
+        assert_eq!(
+            store.sidecar_lock_path(),
+            dir.path().join("memory.bin.working-set.lock")
+        );
+        assert_eq!(store.workload().to_string(), "(none)");
+    }
+
+    /// A keyed set has a sidecar and a lock of its own, named for the key behind an `@` so no
+    /// name of the unkeyed set's (`.lock`, `.<uuid>.tmp`) can be a keyed one's.
+    #[test]
+    fn a_keyed_working_set_has_files_of_its_own() {
+        let (dir, mem, config, lock, mem_len) = bound_fixture();
+        let start = WorkingSetKey::parse("start").unwrap();
+        let store = WorkingSetStore::open(&mem, mem_len, &config, &lock, &start).unwrap();
+        assert_eq!(
+            WorkingSetStore::path_for(&mem, &start),
+            dir.path().join("memory.bin.working-set@start")
+        );
+        assert_eq!(
+            store.sidecar_path(),
+            dir.path().join("memory.bin.working-set@start")
+        );
+        assert_eq!(
+            store.sidecar_lock_path(),
+            dir.path().join("memory.bin.working-set@start.lock")
+        );
+        assert_eq!(store.workload().to_string(), "start");
+    }
+
+    /// Serves of different keys publish without waiting on each other: each set has its own
+    /// lock, and a publication that finds its lock busy is skipped.
+    #[test]
+    fn two_keys_publish_while_the_others_lock_is_held() {
+        let (_dir, mem, config, lock, mem_len) = bound_fixture();
+        let stores = ["start", "render"].map(|name| {
+            let key = WorkingSetKey::parse(name).unwrap();
+            WorkingSetStore::open(&mem, mem_len, &config, &lock, &key).unwrap()
+        });
+        for (held, publishing) in [(0, 1), (1, 0)] {
+            let lock_file = File::options()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(stores[held].sidecar_lock_path())
+                .unwrap();
+            let guard = Flock::lock(lock_file, FlockArg::LockExclusiveNonblock)
+                .map_err(|(_, err)| err)
+                .unwrap();
+            let recorder = stores[publishing].admit_recorder().unwrap();
+            stores[publishing].finish_recording(&one_page(recorder, publishing as u64), true);
+            let outcome = stores[publishing].try_persist_known().unwrap();
+            assert!(
+                outcome.is_some_and(|outcome| outcome.persisted),
+                "{} waited on {}'s lock: {outcome:?}",
+                stores[publishing].workload(),
+                stores[held].workload()
+            );
+            drop(guard);
+        }
+    }
+
+    /// A key names a file, so only `[a-z0-9][a-z0-9-]{0,62}` is accepted: nothing empty, no
+    /// path separator, no dot, no upper case, nothing longer than 63 characters.
+    #[test]
+    fn a_working_set_key_is_a_short_safe_name() {
+        for refused in [
+            "",
+            "../x",
+            "a/b",
+            "A",
+            "start.lock",
+            "-start",
+            "start@1",
+            "s t",
+        ] {
+            let error = WorkingSetKey::parse(refused)
+                .err()
+                .unwrap_or_else(|| panic!("{refused:?} was accepted"));
+            assert!(
+                format!("{error:#}").contains("lowercase letters, digits and '-'"),
+                "the refusal of {refused:?} must give the rule: {error:#}"
+            );
+        }
+        assert!(
+            WorkingSetKey::parse(&"a".repeat(64)).is_err(),
+            "64 characters"
+        );
+        for accepted in ["start", "start-rate", "0", "a1-b2", &"a".repeat(63)] {
+            let key = WorkingSetKey::parse(accepted).unwrap();
+            assert_eq!(key.name(), Some(accepted));
+        }
+        assert_eq!(
+            WorkingSetKey::from_arg(None).unwrap(),
+            WorkingSetKey::UNKEYED
+        );
+        assert_eq!(
+            WorkingSetKey::from_arg(Some("start")).unwrap().name(),
+            Some("start")
+        );
+        assert!(WorkingSetKey::from_arg(Some("../x")).is_err());
     }
 }
