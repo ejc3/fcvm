@@ -587,9 +587,10 @@ pub async fn run(
 ) {
     let mut watch = Watch::default();
     // Each region's serving hosts as its last successful list counted them: a region that
-    // cannot be listed counts these toward the awake hosts, so a failed listing does not
-    // launch its hosts again elsewhere.
-    let mut last_serving: Vec<u32> = cfg.regions.iter().map(|_| 0).collect();
+    // cannot be listed counts these, and the hosts launched there since, toward the awake
+    // hosts, so a failed listing does not launch its hosts again elsewhere.
+    let mut last_serving: Vec<BTreeSet<String>> =
+        cfg.regions.iter().map(|_| BTreeSet::new()).collect();
     let mut recent: HashMap<String, Recent> = HashMap::new();
     // Per region and market, a launch whose outcome is unknown: its token and count.
     let mut tokens: Tokens = HashMap::new();
@@ -887,19 +888,27 @@ pub async fn run(
         if want > 0 {
             for (i, kept) in serving_of.iter().enumerate() {
                 if let Some(kept) = kept {
-                    last_serving[i] = kept.len() as u32;
+                    last_serving[i] = kept.iter().map(|h| h.id.clone()).collect();
                 }
             }
             // The listed regions' serving hosts.
             let mut live: u32 = serving_of.iter().flatten().map(|k| k.len() as u32).sum();
             // Hosts counted without a list of this pass: what an unlisted region's last list
-            // named, and the lost launches no answer of this pass settled.
+            // named and what was launched there since, and the lost launches no answer of
+            // this pass settled.
             let mut assumed: u32 = cfg
                 .regions
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| serving_of[*i].is_none())
-                .map(|(i, region)| last_serving[i] + lost_in(&tokens, region))
+                .map(|(i, region)| {
+                    let since = recent
+                        .iter()
+                        .filter(|(id, r)| r.region == *region && !leaving.contains(*id))
+                        .map(|(id, _)| id);
+                    let hosts: BTreeSet<&String> = last_serving[i].iter().chain(since).collect();
+                    hosts.len() as u32 + lost_in(&tokens, region)
+                })
                 .sum();
             if live + assumed >= want || watch.next_launch.is_none_or(|t| now >= t) {
                 busy |= live + assumed < want;
@@ -3621,6 +3630,22 @@ mod tests {
         r.until(60).await;
         assert_eq!(r.launches(), ["launch b spot 1"]);
         assert_eq!(r.live(), counts(&[("b", 1)]));
+    }
+
+    /// A region whose list fails after it launched a host counts that host: the host its
+    /// last list did not name yet is not launched again in the next region.
+    #[tokio::test(start_paused = true)]
+    async fn a_host_launched_in_a_region_that_then_cannot_be_listed_still_counts() {
+        let r = ordered(Arc::new(FakeHosts::default()), &["a", "b"], 1, 8);
+        r.until(1).await;
+        assert_eq!(r.launches(), ["launch a spot 1"]);
+        r.fake
+            .fail_lists
+            .lock()
+            .unwrap()
+            .insert("a".into(), u32::MAX);
+        r.until(60).await;
+        assert_eq!(r.launches(), ["launch a spot 1"], "{:?}", r.fake.calls());
     }
 
     /// A launch that gets no answer is not a refusal: it may have launched, so its count is
