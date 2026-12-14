@@ -10807,7 +10807,7 @@ mod tests {
         for dir in [&source, &clone].into_iter().chain(&dotted) {
             std::fs::create_dir_all(dir).unwrap();
         }
-        std::fs::write(view.join(".pool").join("phase.lock"), b"").unwrap();
+        std::fs::write(view.join(".pool").join("phase-1000.lock"), b"").unwrap();
         let pairs = vec![(source.clone(), clone.clone())];
         let (entries, files) =
             expand_buckets(view_entries(&view).unwrap(), &pairs, &[&clone]).unwrap();

@@ -9,7 +9,7 @@
 //! - [`VmDiskStore::reclaim`] deletes what earlier retires left (the reclaim sweep).
 //! - [`VmDiskStore::is_internal`] names what a scanner of `vm-disks` must skip.
 //!
-//! How a retired directory is deleted (a trash in each bucket, one store-wide destroy lock,
+//! How a retired directory is deleted (a trash in each bucket, one drain lock per user,
 //! one subvolume delete per entry or file by file where the kernel refuses it) is private to
 //! the module, as are the filesystem operations themselves ([`ops::SubvolumeOps`]).
 

@@ -21,21 +21,27 @@
 //!   A byte a retire holds, a listing that fails, an entry it could not delete and a clear
 //!   that fails all keep the mark for a later drain.
 //!
-//! One drain runs at a time on a store, because the subvolume lock (`subvol_sem`) is one per
-//! filesystem: a drainer holds `vm-disks/.pool/phase.lock` exclusively, taken without
-//! waiting, and a teardown that finds it held returns with its entry left to the holder.
+//! One drain runs at a time for each user of a store: a drainer holds
+//! `vm-disks/.pool/phase-<uid>.lock` exclusively, taken without waiting, and a teardown that
+//! finds it held returns with its entry left to the holder. The lock is the user's own, so
+//! the holder is a drain that reads this user's marks, and no file in `.pool` is made or
+//! opened by two users. Drains of two users may delete at the same time: each deletes only
+//! its own user's entries and clears only its own user's marks, and the kernel serialises
+//! their subvolume deletes on the filesystem's `subvol_sem` itself.
 //!
 //! Teardown reads the 256-byte mark file and the marked buckets, never every bucket: a listing
 //! of every bucket on every stop would read an entry per VM alive, under the bucket locks
 //! every start's `mkdir` needs. Setting a byte is a write to a file that exists.
 //!
-//! No entry is stranded by a busy lock: after the holder lets the drain lock go it reads the
-//! marks again and takes the lock again if a bucket it did not leave on purpose is marked. A
-//! teardown whose try failed marked before its try, and its try failed while the lock was
-//! held, so its mark is there when the holder reads after its release. A bucket a retire held
-//! while the holder drained is taken again only once that retire has let it go, because until
-//! then the retire's own try of the drain lock is still to come. A holder stops after
-//! [`MAX_ENTRIES`] entries and leaves the rest of the marks set.
+//! No entry of a user is stranded by that user's busy lock: after the holder lets the drain
+//! lock go it reads the marks again and takes the lock again if a bucket it did not leave on
+//! purpose is marked. A teardown whose try failed marked before its try, and its try failed
+//! while the lock was held, so its mark is there when the holder reads after its release. A
+//! bucket a retire held while the holder drained is taken again only once that retire has let
+//! it go, because until then the retire's own try of the drain lock is still to come, so every
+//! retire tries the drain after it let the byte go, whether its rename ran, its mark failed or
+//! its entry was gone. A holder stops after [`MAX_ENTRIES`] entries and leaves the rest of the
+//! marks set.
 
 use super::ops::{Destroyed, SubvolumeOps};
 use std::collections::HashSet;
@@ -48,7 +54,7 @@ use tracing::debug;
 /// The name prefix of a retired disk directory, `.trash-<vm_id>`.
 pub(super) const PREFIX: &str = ".trash-";
 
-/// The directory in `vm-disks` that holds the store-wide lock and each user's marks.
+/// The directory in `vm-disks` that holds each user's drain lock and marks.
 pub(super) const POOL_DIR: &str = ".pool";
 
 /// The most entries one drain deletes, so a teardown under a steady stream of others does not
@@ -72,8 +78,7 @@ fn in_bucket(vm_id: &str, index: usize) -> bool {
 
 /// The name of `uid`'s drain lock in `.pool`.
 fn lock_name(uid: u32) -> String {
-    let _ = uid;
-    "phase.lock".to_string()
+    format!("phase-{uid}.lock")
 }
 
 /// What one drain did.
@@ -125,7 +130,7 @@ enum Proof {
     Stuck,
 }
 
-/// The store-wide lock and one user's marks, opened.
+/// One user's drain lock and marks, opened.
 pub(super) struct Trash<'a> {
     ops: &'a dyn SubvolumeOps,
     vm_disks: PathBuf,
@@ -136,7 +141,7 @@ pub(super) struct Trash<'a> {
 
 impl<'a> Trash<'a> {
     /// Open (making them when missing) `vm-disks/.pool` (mode 1777, like `/tmp`: every user
-    /// of the store keeps a file there), its `phase.lock`, and `pending-<uid>`. Fails when
+    /// of the store keeps a file there), `phase-<uid>.lock`, and `pending-<uid>`. Fails when
     /// this process is not `uid`, which leaves the caller to remove in place.
     pub fn open(ops: &'a dyn SubvolumeOps, vm_disks: &Path, uid: u32) -> std::io::Result<Self> {
         if crate::utils::effective_uid() != uid {
@@ -150,12 +155,14 @@ impl<'a> Trash<'a> {
             publish_pool(ops, vm_disks, &pool)?;
         }
         // The lock is opened for writing only to make it; a read descriptor takes a flock.
-        let lock = open_in(&pool, &lock_name(uid), false, 0o644)
-            .or_else(|_| open_in(&pool, &lock_name(uid), true, 0o644))?;
+        let lock = open_in(&pool, &lock_name(uid), false, 0o600)
+            .or_else(|_| open_in(&pool, &lock_name(uid), true, 0o600))?;
         let pending = open_in(&pool, &format!("pending-{uid}"), true, 0o600)?;
-        if pending.metadata()?.uid() != uid {
+        // In a directory every user may write, a file named for this user may be another's:
+        // their lock held for ever, or their marks.
+        if lock.metadata()?.uid() != uid || pending.metadata()?.uid() != uid {
             return Err(std::io::Error::other(
-                "the pending marks belong to another user",
+                "the drain lock or the pending marks belong to another user",
             ));
         }
         Ok(Self {
@@ -199,7 +206,7 @@ impl<'a> Trash<'a> {
         (0..BUCKETS).filter(|&index| bytes[index] != 0).collect()
     }
 
-    /// Take the store's drain lock without waiting. False when another drain holds it.
+    /// Take this user's drain lock without waiting. False when another drain holds it.
     fn try_lock(&self) -> std::io::Result<bool> {
         // SAFETY: flock on a descriptor `self` owns.
         if unsafe { libc::flock(self.lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {

@@ -62,13 +62,13 @@ class BothVmDirectoriesAreCounted(unittest.TestCase):
     def test_the_stores_own_directory_is_no_bucket(self):
         """RED BEFORE THE FIX: `vm-disks/.pool` holds the store's lock and mark files, and the
         census listed it as a bucket, so a teardown's first retire, which makes it, read as
-        leaked clones `.pool/phase.lock` and `.pool/pending-<uid>`."""
+        leaked clones `.pool/phase-1000.lock` and `.pool/pending-<uid>`."""
         with tempfile.TemporaryDirectory() as d:
             vm_disks = os.path.join(d, "vm-disks")
             os.makedirs(os.path.join(vm_disks, "ab"))
             before = check.vm_dirs(vm_disks)
             os.makedirs(os.path.join(vm_disks, ".pool"))
-            for name in ("phase.lock", "pending-1000"):
+            for name in ("phase-1000.lock", "pending-1000"):
                 open(os.path.join(vm_disks, ".pool", name), "w").close()
             after = check.vm_dirs(vm_disks)
         self.assertEqual(after - before, set())
