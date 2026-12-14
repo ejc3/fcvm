@@ -84,7 +84,8 @@ fn lock_name(uid: u32) -> String {
 pub(super) struct Drained {
     pub subvolumes: usize,
     pub files: usize,
-    /// Entries that could not be deleted; they stay for the next drain.
+    /// Entries that could not be deleted, a destroy that found no entry the listing showed
+    /// included; they stay for the next drain.
     pub kept: usize,
     /// Marked buckets that could not be listed: what they hold is not known.
     pub unread: usize,
@@ -426,7 +427,10 @@ impl<'a> Trash<'a> {
             match self.ops.destroy(&entry) {
                 Ok(Destroyed::Subvolume) => done.subvolumes += 1,
                 Ok(Destroyed::Files) => done.files += 1,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                // A destroy that found no entry the listing showed is not tried again in this
+                // drain: were it, a proof listing that still shows the entry would send the
+                // drain round again without end. It is kept like a refused one, and the next
+                // drain lists it again.
                 Err(error) => {
                     debug!(dir = %entry.display(), %error, "cannot delete a disk directory in the trash yet");
                     done.kept += 1;
