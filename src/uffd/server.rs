@@ -7755,8 +7755,13 @@ mod tests {
         let source = include_str!("server.rs");
         let handler = &source[source.find("async fn handle_vm_page_faults(").unwrap()..];
         let handler = &handler[..handler.find("\n}\n").unwrap()];
-        assert!(handler.contains(".and_then(WorkingSetStore::admit_recorder)"));
+        assert!(handler.contains("VmState::for_clone(&vm_id, working_set,"));
         assert!(!handler.contains("WorkingSetStore::recorder"));
+        // The handler's state is built by `VmState::for_clone`, which admits the recorder.
+        let for_clone = &source[source.find("    fn for_clone(").unwrap()..];
+        let for_clone = &for_clone[..for_clone.find("\n    }\n").unwrap()];
+        assert!(for_clone.contains(".and_then(WorkingSetStore::admit_recorder)"));
+        assert!(!for_clone.contains("WorkingSetStore::recorder"));
         // And the serve loop closes a recording's window while the clone runs.
         let serve = &source[source.find("async fn serve_faults(").unwrap()..];
         let serve = &serve[..serve.find("\n}\n").unwrap()];
