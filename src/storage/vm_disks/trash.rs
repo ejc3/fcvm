@@ -59,6 +59,11 @@ use tracing::debug;
 /// spend its life deleting theirs.
 pub(super) const MAX_ENTRIES: usize = 1024;
 
+/// The most entries one drain fails to delete in one bucket before it leaves the bucket
+/// marked for the next drain, so a bucket of entries that keep failing does not use the
+/// budget of [`MAX_ENTRIES`] meant for every bucket.
+const MAX_FAILURES_PER_BUCKET: usize = 16;
+
 /// The number of buckets (`crate::store_buckets`), one mark byte each.
 const BUCKETS: usize = 256;
 
@@ -419,7 +424,12 @@ impl<'a> Trash<'a> {
             .into_iter()
             .filter(|entry| !kept.contains(entry))
             .collect();
+        let mut failures = 0;
         for entry in entries {
+            if failures >= MAX_FAILURES_PER_BUCKET {
+                // The proof listing shows what this drain kept, so the bucket stays marked.
+                break;
+            }
             if done.deleted() + done.kept >= MAX_ENTRIES {
                 done.full = true;
                 return Deleted::Full;
@@ -433,6 +443,7 @@ impl<'a> Trash<'a> {
                 // drain lists it again.
                 Err(error) => {
                     debug!(dir = %entry.display(), %error, "cannot delete a disk directory in the trash yet");
+                    failures += 1;
                     done.kept += 1;
                     kept.insert(entry);
                 }
