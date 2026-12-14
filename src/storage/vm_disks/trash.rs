@@ -158,6 +158,22 @@ impl<'a> Trash<'a> {
         self.ops.write_mark(&self.pending, index)
     }
 
+    /// Move `entry`, in bucket `bucket`, to `trash_name` beside it, with the bucket marked
+    /// from before the entry exists. The byte is held from before the mark until after the
+    /// rename, so no drain can prove the bucket empty between the two, and a kill anywhere
+    /// leaves an entry with its mark or a mark with no entry. A failed hold or mark returns
+    /// before the rename, so on any error but `NotFound` (`entry` was gone) `entry` is where it
+    /// was, for the caller to remove in place.
+    pub fn put(&self, bucket: usize, entry: &Path, trash_name: &OsStr) -> std::io::Result<()> {
+        self.ops.hold_mark(&self.pending, bucket)?;
+        let put = self.mark(bucket).and_then(|()| {
+            self.ops
+                .rename_noreplace(entry, &entry.with_file_name(trash_name))
+        });
+        self.ops.release_mark(&self.pending, bucket);
+        put
+    }
+
     /// The marked buckets.
     pub fn marked(&self) -> Vec<usize> {
         let mut bytes = [0u8; BUCKETS];
@@ -510,23 +526,7 @@ pub(super) fn retire(
     };
     let mut trash_name = std::ffi::OsString::from(PREFIX);
     trash_name.push(name);
-    // The mark is set before the entry exists, and no drain can prove the bucket empty
-    // between the two while the byte is held. Held until the rename has run, so a kill
-    // anywhere leaves an entry with its mark or a mark with no entry.
-    if let Err(error) = ops.hold_mark(&trash.pending, bucket) {
-        debug!(vm_disks = %vm_disks.display(), %error,
-            "cannot hold the bucket's trash mark; removing the disk directory in place");
-        return remove_in_place(disk_dir);
-    }
-    if let Err(error) = trash.mark(bucket) {
-        ops.release_mark(&trash.pending, bucket);
-        debug!(vm_disks = %vm_disks.display(), %error,
-            "cannot mark the bucket's trash; removing the disk directory in place");
-        return remove_in_place(disk_dir);
-    }
-    let renamed = ops.rename_noreplace(disk_dir, &disk_dir.with_file_name(trash_name));
-    ops.release_mark(&trash.pending, bucket);
-    match renamed {
+    match trash.put(bucket, disk_dir, &trash_name) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
@@ -543,7 +543,7 @@ pub(super) fn retire(
     Ok(())
 }
 
-fn remove_in_place(dir: &Path) -> std::io::Result<()> {
+pub(super) fn remove_in_place(dir: &Path) -> std::io::Result<()> {
     crate::storage::disk_dir::make_removable(dir);
     match std::fs::remove_dir_all(dir) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
