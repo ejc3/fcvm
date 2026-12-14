@@ -1048,6 +1048,33 @@ mod tests {
         ops.assert_every_entry_was_marked();
     }
 
+    /// A bucket whose entries all fail to delete does not use a drain's whole budget: a
+    /// later bucket's entry is deleted in the same drain.
+    ///
+    /// RED BEFORE THE FIX: each failure counted toward [`MAX_ENTRIES`], so a bucket of that
+    /// many failing entries, the first marked, ended every drain before any later bucket.
+    #[test]
+    fn a_bucket_of_failing_entries_does_not_starve_a_later_one() {
+        let (_root, vm_disks, ops) = modelled();
+        let trash = Trash::open(&ops, &vm_disks, euid()).unwrap();
+        trash.mark(0).unwrap();
+        trash.mark(1).unwrap();
+        let failing: Vec<PathBuf> = ids_in(0, MAX_ENTRIES + 1)
+            .iter()
+            .map(|id| entry(&vm_disks, 0, &trashed(id)))
+            .collect();
+        ops.refuse.lock().unwrap().extend(failing.iter().cloned());
+        let later = entry(&vm_disks, 1, &trashed(&id_in(1)));
+        let done = trash.drain(&|| ());
+        assert!(
+            !later.exists(),
+            "a bucket of failing entries kept the drain from a later bucket: {done:?}"
+        );
+        assert!(failing.iter().all(|entry| entry.exists()));
+        assert_eq!(trash.marked().unwrap(), vec![0], "{done:?}");
+        ops.assert_every_entry_was_marked();
+    }
+
     /// A drain that cannot clear a mark ends, and leaves the mark for the next drain.
     ///
     /// RED BEFORE THE FIX: a failed clear left the bucket marked and the drain read it
