@@ -10803,7 +10803,7 @@ mod tests {
             held.join(".trash-vm-0123456789abcdef0123456789abcdef"),
             view.join(".pool"),
             view.join(".trash-pool-0123456789abcdef0123456789abcdef"),
-            held.join(".pool-1000-0123456789abcdef-0"),
+            held.join(".pool-1000-0123456789abcdef0123456789abcdef-0"),
         ];
         for dir in [&source, &clone].into_iter().chain(&dotted) {
             std::fs::create_dir_all(dir).unwrap();
@@ -10882,7 +10882,10 @@ mod tests {
         let (source, clone) = (view.join("vm-source"), view.join("vm-clone"));
         let mydisks = view.join(".mydisks");
         let mine = view.join(".trash-mine");
-        for dir in [&source, &clone, &mydisks, &mine] {
+        // RED BEFORE THE FIX (P11): every directory whose name began `.pool-` was the
+        // store's own.
+        let pool_mine = view.join(".pool-mine");
+        for dir in [&source, &clone, &mydisks, &mine, &pool_mine] {
             std::fs::create_dir_all(dir).unwrap();
         }
         std::fs::write(mydisks.join("data.raw"), b"").unwrap();
@@ -10899,7 +10902,7 @@ mod tests {
         )
         .unwrap()
         .expect("a mount view");
-        for dir in [&mydisks, &mine] {
+        for dir in [&mydisks, &mine, &pool_mine] {
             assert!(
                 redirects.keep.contains(dir),
                 "the view hides {}: {:?}",

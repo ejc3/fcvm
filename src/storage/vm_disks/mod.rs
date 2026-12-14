@@ -940,8 +940,11 @@ mod tests {
             ".pool",
             ".trash-vm-0123456789abcdef0123456789abcdef",
             ".trash-pool-0123456789abcdef0123456789abcdef",
-            ".pool-1000-0123-0",
-            ".pool-tmp-1000-0",
+            ".pool-1000-0123456789abcdef0123456789abcdef-0",
+            ".pool-0-0123456789abcdef0123456789abcdef-127",
+            ".pool-tmp-1000-0123456789abcdef",
+            ".trash-pool-1000-0123456789abcdef0123456789abcdef-3",
+            ".trash-pool-tmp-1000-0123456789abcdef",
         ] {
             assert!(VmDiskStore::is_internal(OsStr::new(internal)), "{internal}");
         }
@@ -961,6 +964,17 @@ mod tests {
             ".trash-vm-0123456789ABCDEF0123456789ABCDEF",
             ".trash-pool-1-2",
             ".trash-pool-0123456789abcdef0123456789abcdef0",
+            // RED BEFORE THE FIX (P11): every `.pool-` name was the store's own.
+            ".pool-",
+            ".pool-mine",
+            ".pool-1000-0123-0",
+            ".pool-01000-0123456789abcdef0123456789abcdef-0",
+            ".pool-1000-0123456789abcdef0123456789abcdef-128",
+            ".pool-1000-0123456789abcdef0123456789abcdef-01",
+            ".pool-1000-0123456789ABCDEF0123456789ABCDEF-0",
+            ".pool-tmp-1000-0",
+            ".pool-tmp-1000-0123456789abcdef0",
+            ".trash-pool-1000-0123-0",
         ] {
             assert!(!VmDiskStore::is_internal(OsStr::new(vm)), "{vm}");
         }
