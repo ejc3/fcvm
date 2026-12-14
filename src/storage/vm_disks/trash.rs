@@ -932,8 +932,47 @@ mod tests {
             !pool.exists(),
             "a pool was at its name before it was published"
         );
+        // RED BEFORE THE FIX: the staging name was `.trash-pool-<pid>-<n>`, which is not
+        // one of the store's names, so every scanner of `vm-disks` counted it as a VM's.
+        for left in std::fs::read_dir(&vm_disks).unwrap().flatten() {
+            assert!(
+                super::super::VmDiskStore::is_internal(&left.file_name()),
+                "a killed publish left {:?}, which is not one of the store's names",
+                left.file_name()
+            );
+        }
         Trash::open(&ops, &vm_disks, euid()).unwrap();
         let mode = std::fs::metadata(&pool).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o1777, "the published pool has mode {mode:o}");
+    }
+
+    /// A staging name a killed opener left does not stop the pool's publish, whatever pid
+    /// that opener had.
+    ///
+    /// RED BEFORE THE FIX: the staging name was `.trash-pool-<pid>-<n>`, counted from 0 in
+    /// each process, so the leftover of a killed opener whose pid this process reuses made
+    /// every publish fail with EEXIST, and the store removed every disk directory in place.
+    #[test]
+    fn a_staging_name_a_killed_opener_left_is_passed_over() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_root, vm_disks, ops) = modelled();
+        for n in 0..4096 {
+            std::fs::create_dir(
+                vm_disks.join(format!("{POOL_STAGING_PREFIX}{}-{n}", std::process::id())),
+            )
+            .unwrap();
+        }
+        let opened = Trash::open(&ops, &vm_disks, euid());
+        assert!(
+            opened.is_ok(),
+            "a staging name a killed opener left stopped the publish: {:?}",
+            opened.err()
+        );
+        let mode = std::fs::metadata(vm_disks.join(POOL_DIR))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
         assert_eq!(mode, 0o1777, "the published pool has mode {mode:o}");
     }
 
