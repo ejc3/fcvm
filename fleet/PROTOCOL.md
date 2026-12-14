@@ -1014,8 +1014,10 @@ both are PEM that nginx and rustls read. Renderers get it from their agent
   for the rest on demand in each region in turn in the same pass (`spot launch refused;
   launching on demand now` with the refusal), while the fleet runs fewer than
   `--host-on-demand-max` on-demand hosts (default 8, at most 8) in all regions together. A
-  region whose request fails, or that cannot be listed, is passed over for the next; a
-  region that cannot be listed counts the hosts its last list named. The on-demand hosts
+  region that refuses or cannot be listed is passed over for the next; a region that cannot
+  be listed counts the hosts its last list named and those launched there since. A request
+  that fails may have launched, so its count is asked of no other region until its token
+  answers (below). The on-demand hosts
   are counted only when every region could be listed; otherwise no region falls back until
   it can. A fleet still short asks again 10 s later, spot in the first region first. Each host is tagged `Purpose=fcvm-fleet-host`,
   `Fleet=<--fleet-name>` and `Market=spot|on-demand`, and is found by those tags, so a

@@ -16,10 +16,11 @@
 //! `MaxSpotInstanceCountExceeded`, ...) the same pass asks for the remainder on demand, again
 //! in each region in turn, while this fleet runs fewer than `on_demand_max` on-demand hosts in
 //! all regions together. So the fallback costs one more API call per region, not a wait. A
-//! region whose request fails, or that cannot be listed, is passed over and the next one
-//! asked. A region that cannot be listed counts the hosts its last list named (none before
-//! its first), so a failed listing launches nothing twice, and while one cannot be counted no
-//! region falls back to on demand. A group still short after every region and both markets
+//! region that refuses (no capacity, a quota) or cannot be listed is passed over and the next
+//! one asked. A region that cannot be listed counts the hosts its last list named and those
+//! launched there since (none before its first list), so a failed listing launches nothing
+//! twice, and while one cannot be counted no region falls back to on demand. A request that
+//! fails may have launched: its count is asked of no other region until its token answers. A group still short after every region and both markets
 //! (no capacity in either market, or the on-demand cap reached) asks again after
 //! `capacity_retry`, spot in the first region first. A launch left short by the account's
 //! quota (`VcpuLimitExceeded`, `MaxSpotInstanceCountExceeded`) also marks the coordinator
