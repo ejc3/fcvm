@@ -447,9 +447,10 @@ fn open_in(pool: &Path, name: &str, write: bool, mode: u32) -> std::io::Result<s
 
 /// Retire `disk_dir`, the disk directory in bucket `bucket` of `vm_disks`: hold the bucket's
 /// mark, set it, rename the directory into the bucket's trash, let the mark go, and drain if
-/// no drain runs on the store. Removed in place when the trash cannot be used (another user's
-/// directory, a `.pool` that cannot be opened), the mark cannot be held or set, or the rename
-/// fails. A missing directory is not an error.
+/// no drain runs on the store. Removed in place when it is not a directory of `uid`'s named by
+/// a VM id of the bucket, when the trash cannot be used (another user's store, a `.pool` that
+/// cannot be opened), when the mark cannot be held or set, or when the rename fails. A missing
+/// directory is not an error.
 pub(super) fn retire(
     ops: &dyn SubvolumeOps,
     vm_disks: &Path,
@@ -462,8 +463,11 @@ pub(super) fn retire(
     // nothing on the store (`a_vm_owner_writes_nothing_on_the_store`): opening the trash
     // would make `.pool/`. A directory that goes between this check and the rename is
     // handled there.
-    match std::fs::symlink_metadata(disk_dir) {
+    match ops.stat(disk_dir) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        // Only a directory of this user's goes to the trash: a drain lists only those, so a
+        // link, a file or another user's directory there would stay in the trash for good.
+        Ok(found) if !found.is_dir || found.uid != uid => return remove_in_place(disk_dir),
         _ => {}
     }
     let trash = match Trash::open(ops, vm_disks, uid) {
