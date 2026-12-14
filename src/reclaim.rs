@@ -1870,7 +1870,7 @@ async fn scan_in_boot(
     scan: DiskScan,
     between: impl FnOnce(),
 ) -> Reclaimed {
-    let found = (|| -> Result<Option<Attempt>> {
+    let found = (|| -> Result<Option<Result<Attempt, usize>>> {
         let dir = OwnerDir::open(boot)?;
         let finished = |dir: &OwnerDir| -> Result<bool> {
             Ok(dir.identity(DISK_SCAN_DONE)?.is_some() && dir.identity(DISK_SCAN_LEFT)?.is_none())
@@ -1880,6 +1880,17 @@ async fn scan_in_boot(
         }
         let place = crate::sweep::Place::keyed(&dir.fd, &dir.path, DISK_SCAN_KEY);
         let Some(turn) = crate::sweep::turn_if_due(&place, scan.every)? else {
+            // Inside the retry interval: report the disk directories the record names that
+            // still exist, reading the record by name and retrying nothing.
+            if dir.identity(DISK_SCAN_DONE)?.is_some() {
+                let pending = read_left(&dir, &records.data_dir)?
+                    .iter()
+                    .filter(|(_, path)| std::fs::symlink_metadata(path).is_ok())
+                    .count();
+                if pending > 0 {
+                    return Ok(Some(Err(pending)));
+                }
+            }
             return Ok(None);
         };
         if finished(&dir)? {
@@ -1887,12 +1898,12 @@ async fn scan_in_boot(
         }
         if dir.identity(DISK_SCAN_DONE)?.is_some() {
             let left = read_left(&dir, &records.data_dir)?;
-            return Ok(Some(Attempt {
+            return Ok(Some(Ok(Attempt {
                 _turn: turn,
                 dir,
                 pending: left,
                 retry: true,
-            }));
+            })));
         }
         // The disk directories first, the records after: see the module documentation.
         let disks = disk_dirs_of(&records.data_dir, scan.euid)?;
@@ -1913,15 +1924,22 @@ async fn scan_in_boot(
             nix::fcntl::OFlag::O_CREAT | nix::fcntl::OFlag::O_WRONLY,
         )
         .with_context(|| format!("creating {}", dir.display(DISK_SCAN_DONE)))?;
-        Ok(Some(Attempt {
+        Ok(Some(Ok(Attempt {
             _turn: turn,
             dir,
             pending: orphans,
             retry: false,
-        }))
+        })))
     })();
     let attempt = match found {
-        Ok(Some(found)) => found,
+        Ok(Some(Ok(found))) => found,
+        Ok(Some(Err(pending))) => {
+            return Reclaimed {
+                remaining: pending,
+                orphans_left: pending,
+                ..Reclaimed::default()
+            };
+        }
         Ok(None) => return Reclaimed::default(),
         Err(error) => {
             warn!(error = %format!("{error:#}"), "cannot scan for disk directories of an earlier boot; removing none, and trying again in a minute");
@@ -2830,9 +2848,14 @@ mod tests {
         assert_eq!(attempts(), 1);
 
         // Inside the interval: no scan, no attempt.
-        reclaim_disk_dirs_with(&records, scan, || scans += 1).await;
+        let inside = reclaim_disk_dirs_with(&records, scan, || scans += 1).await;
         assert_eq!(scans, 1, "the scan listed the disk directories again");
         assert_eq!(attempts(), 1, "the removal was tried again at once");
+        assert_eq!(
+            (inside.resources, inside.remaining, inside.orphans_left),
+            (0, 1, 1),
+            "a sweep inside the retry interval reported a clean disk scan: {inside:?}"
+        );
 
         // Past it: the one left is tried again, and nothing else is listed.
         let unrecorded = disk_of(root.path(), &new_vm_id());
