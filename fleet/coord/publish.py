@@ -135,13 +135,19 @@ def staging_lane():
     return lane, lane.Ecr(lane.REPOSITORIES["stage"], registry=own.registry)
 
 
-def select_lane(stack, running, commit):
-    """Select for the stack the lane build that pairs with `commit` (fleet/lambda/release.py paired_build: built
-    from it, or from a commit on its line with the same lane inputs; it waits, bounded, for this commit's lane
-    build), keeping `running`, the digest its coordinator runs, as the rollback target. Returns the selected
-    digest and the stack's tags before the selection, which restore_lane puts back if the release fails."""
+def pair_lane(commit):
+    """The lane build that pairs with `commit` (fleet/lambda/release.py paired_build: built from it, or from a
+    commit on its line with the same lane inputs; it waits, bounded, for this commit's lane build). Asked once, by
+    the order step, whose answer the release step uses: keep-built moving on afterwards changes neither."""
     lane, ecr = lane_repository("stage")
-    new = lane.paired_build(ecr, commit)
+    return lane.paired_build(ecr, commit)
+
+
+def select_lane(stack, running, new):
+    """Select `new`, the lane build the order step paired with this release, for the stack, keeping `running`,
+    the digest its coordinator runs, as the rollback target. Returns the selected digest and the stack's tags
+    before the selection, which restore_lane puts back if the release fails."""
+    lane, ecr = lane_repository("stage")
     before = lane.snapshot(ecr, stack)
     lane.select(ecr, stack, new, running)
     return new, before
@@ -317,7 +323,10 @@ def main():
             raise Failure(f"staging runs a descendant of {commit}: this release was not made")
         # The function refuses a lane digest that keep-stage-current does not hold, so the selection
         # comes first; the running digest stays protected as keep-stage-previous.
-        selected, before = select_lane("stage", running, commit)
+        paired = os.environ.get("PAIRED_LANE_DIGEST", "")
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", paired):
+            raise Failure("the order step did not pair a lane build with this release")
+        selected, before = select_lane("stage", running, paired)
         status = release_with_lane(function, payload, digest, "staging", "stage", selected, before)
     print(json.dumps({"status": status, "commit": commit, "digest": digest,
                       **({"lambda_digest": payload["lambda_digest"]} if lane else {})}))
@@ -325,13 +334,14 @@ def main():
 
 def order():
     """The deploy workflow's order step, before any release call: whether this run's release is skipped
-    because staging runs a descendant of its commit (invariant 1). Writes skip=true|false to $GITHUB_OUTPUT;
+    because staging runs a descendant of its commit (invariant 1), or no lane build can pair with it because a
+    descendant's is recorded. Writes skip=true|false, and with the lane on the paired lane_digest, to $GITHUB_OUTPUT;
     the release step runs only on skip=false, so a skipped run's release step concludes "skipped", which
     prod's release discovery (prod_release.released) ignores. Lane off: skip=false, nothing asked."""
     commit = os.environ["GITHUB_SHA"]
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("a full commit is required")
-    skip, detail = False, {}
+    skip, detail, paired = False, {}, None
     if lane_setting():
         if os.environ["COORDINATOR_RELEASE"] != FUNCTIONS["stage"]:
             raise ValueError("unexpected release function")
@@ -340,14 +350,23 @@ def order():
         if skip:
             detail = {"reason": "staging-runs-a-descendant"}
         else:
-            # No release of this commit can pair with a lane build: keep-built holds a newer one. Skipped here,
-            # not by a release step that exits 0, which prod's release discovery would take for a release.
-            newer = stranded_behind(commit)
-            skip = newer is not None
-            detail = {"reason": "behind-a-newer-lane-build", "newer_lane_build": newer}
+            # The lane build is paired here, before the release step, which uses this digest and pairs nothing:
+            # keep-built moving to a descendant's build after this point cannot fail the release. When no build
+            # can pair because keep-built holds a descendant's whose lane run will release, this release is skipped
+            # here, not by a release step that exits 0, which prod's release discovery would take for a release.
+            # Any other refusal fails the step, as before.
+            try:
+                paired = pair_lane(commit)
+            except lane_release().Refusal:
+                newer = stranded_behind(commit)
+                if newer is None:
+                    raise
+                skip, detail = True, {"reason": "behind-a-newer-lane-build", "newer_lane_build": newer}
     print(json.dumps({"order": "skip" if skip else "release", "commit": commit, **(detail if skip else {})}))
     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
         out.write(f"skip={'true' if skip else 'false'}\n")
+        if paired:
+            out.write(f"lane_digest={paired}\n")
 
 
 def main_prod(commit, digest, force, lambda_digest=None):

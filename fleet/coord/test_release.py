@@ -1951,7 +1951,7 @@ class LaneReleaseTests(unittest.TestCase):
     BEFORE = {"current": RUNNING, "previous": "sha256:" + "0" * 64, "next": RUNNING}
     OLDER, NEWER = "9" * 40, "e" * 40  # an ancestor and a descendant of the run's commit, "a" * 40
 
-    def run_publish(self, results, lane=None):
+    def run_publish(self, results, lane=None, real_select=None):
         results, events = list(results), []
         def command(args, body=None, env=None, allow_missing=False):
             if args[1] == "ecr":
@@ -1962,8 +1962,8 @@ class LaneReleaseTests(unittest.TestCase):
                 raise outcome
             Path(args[-1]).write_text(json.dumps(outcome))
             return json.dumps({"StatusCode": 200})
-        def select_lane(stack, running, commit):
-            events.append(("select", stack, running, commit))
+        def select_lane(stack, running, paired):
+            events.append(("select", stack, running, paired))
             return self.SELECTED, dict(self.BEFORE)
         def restore_lane(stack, before):
             events.append(("restore", stack, before))
@@ -1978,9 +1978,12 @@ class LaneReleaseTests(unittest.TestCase):
                "COORDINATOR_RELEASE": "fcvm-coordinator-release", "GITHUB_OUTPUT": github_output.name}
         if lane is not None:
             env["FLEET_LAMBDA_LANE"] = lane
+        env.setdefault("PAIRED_LANE_DIGEST", os.environ.get("PAIRED_LANE_DIGEST", self.SELECTED))
+        env.setdefault("LAMBDA_TILE_REPO", "111122223333.dkr.ecr.us-east-1.amazonaws.com/fcvm-fleet/lambda-tile")
         out = io.StringIO()
         with patch.dict(os.environ, env), patch.object(publish, "command", command), \
-                patch.object(publish, "select_lane", select_lane), patch.object(publish, "restore_lane", restore_lane), \
+                patch.object(publish, "select_lane", select_lane if real_select is None else publish.select_lane), \
+                patch.object(publish, "restore_lane", restore_lane), \
                 patch.object(publish, "commit_is_ancestor", is_ancestor), \
                 patch.object(publish.time, "sleep", lambda s: None), contextlib.redirect_stdout(out):
             if lane is None:
@@ -2010,7 +2013,7 @@ class LaneReleaseTests(unittest.TestCase):
             {"status": "deployed", "digest": self.DIGEST, "lambda_digest": self.SELECTED}], "on")
         self.assertIsNone(error)
         self.assertEqual(events, [("invoke", {"action": "lane"}), ("ancestry", "a" * 40, self.OLDER),
-                                  ("select", "stage", self.RUNNING, "a" * 40), ("invoke", self.release_payload())])
+                                  ("select", "stage", self.RUNNING, self.SELECTED), ("invoke", self.release_payload())])
 
     def test_a_release_of_an_ancestor_of_what_staging_runs_fails_the_release_step(self):
         # Invariant 1 again, under the release step: the order step decides the skip, so a descendant found here
@@ -2025,10 +2028,10 @@ class LaneReleaseTests(unittest.TestCase):
         events, error = self.run_publish([{"status": "ok", "lambda_digest": self.RUNNING, "commits": ["a" * 40]},
                                           {"status": "unchanged", "digest": self.DIGEST, "lambda_digest": self.SELECTED}], "on")
         self.assertIsNone(error)
-        self.assertEqual(events, [("invoke", {"action": "lane"}), ("select", "stage", self.RUNNING, "a" * 40),
+        self.assertEqual(events, [("invoke", {"action": "lane"}), ("select", "stage", self.RUNNING, self.SELECTED),
                                   ("invoke", self.release_payload())])
 
-    def run_order(self, results, lane="on", stranded=None):
+    def run_order(self, results, lane="on", stranded=None, refused=False, real=False):
         results, sent = list(results), []
         def invoke(function, payload):
             sent.append(payload)
@@ -2036,6 +2039,10 @@ class LaneReleaseTests(unittest.TestCase):
         def is_ancestor(older, newer):
             assert older != newer
             return (older, newer) in {("a" * 40, "e" * 40)}
+        def pair_lane(commit):
+            if refused:
+                raise publish.lane_release().Refusal("no lane build pairs with this commit")
+            return self.SELECTED
         github_output = tempfile.NamedTemporaryFile("r", delete=False)
         self.addCleanup(os.unlink, github_output.name)
         env = {"GITHUB_SHA": "a" * 40, "COORDINATOR_RELEASE": "fcvm-coordinator-release",
@@ -2045,7 +2052,8 @@ class LaneReleaseTests(unittest.TestCase):
         out = io.StringIO()
         with patch.dict(os.environ, env), patch.object(publish, "invoke", invoke), \
                 patch.object(publish, "commit_is_ancestor", is_ancestor), \
-                patch.object(publish, "stranded_behind", lambda commit: stranded), \
+                patch.object(publish, "stranded_behind", publish.stranded_behind if real else (lambda commit: stranded)), \
+                patch.object(publish, "pair_lane", pair_lane, create=True) if not real else contextlib.nullcontext(), \
                 patch.object(publish, "command", side_effect=AssertionError("the order step pushes nothing")), \
                 contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as exit:
             if lane is None:
@@ -2061,9 +2069,9 @@ class LaneReleaseTests(unittest.TestCase):
         code, sent, out = self.run_order([{"status": "ok", "lambda_digest": None, "commits": [self.NEWER]}])
         self.assertEqual((code, sent, out), (0, [{"action": "lane"}], "skip=true\n"))
         code, sent, out = self.run_order([{"status": "ok", "lambda_digest": None, "commits": [self.OLDER]}])
-        self.assertEqual((code, out), (0, "skip=false\n"))
+        self.assertEqual((code, out), (0, f"skip=false\nlane_digest={self.SELECTED}\n"))
         code, sent, out = self.run_order([{"status": "ok", "lambda_digest": None, "commits": ["a" * 40]}])
-        self.assertEqual((code, out), (0, "skip=false\n"))
+        self.assertEqual((code, out), (0, f"skip=false\nlane_digest={self.SELECTED}\n"))
         # Lane off: nothing is asked, nothing skipped.
         for lane in (None, "off"):
             code, sent, out = self.run_order([], lane=lane)
@@ -2078,8 +2086,54 @@ class LaneReleaseTests(unittest.TestCase):
         # descendant's own run releases staging past it, so the order step skips it (a skipped release step is
         # not read as a release by prod_release.released; a release step that exited 0 would be).
         newer = "f" * 40
-        code, sent, out = self.run_order([{"status": "ok", "lambda_digest": None, "commits": [self.OLDER]}], stranded=newer)
+        code, sent, out = self.run_order([{"status": "ok", "lambda_digest": None, "commits": [self.OLDER]}],
+                                         stranded=newer, refused=True)
         self.assertEqual((code, out), (0, "skip=true\n"))
+        # A refusal with no newer lane build to release past it fails the step.
+        code, sent, out = self.run_order([{"status": "ok", "lambda_digest": None, "commits": [self.OLDER]}], refused=True)
+        self.assertEqual((code, out), (1, ""))
+
+    NEWER_LANE = "f" * 40
+
+    def pairing_lane(self, state):
+        """A lane module whose keep-built is `state["keep"]`: "pairs" (this commit's build) or "newer" (a descendant's)."""
+        real = publish.lane_release()
+        def paired_build(ecr, commit):
+            if state["keep"] == "newer":
+                raise real.Refusal(f"no lane build pairs with {commit}: keep-built holds a newer lane build")
+            return self.SELECTED
+        return types.SimpleNamespace(paired_build=paired_build, Refusal=real.Refusal,
+                                     newer_lane_build=lambda ecr, commit: self.NEWER_LANE if state["keep"] == "newer" else None,
+                                     snapshot=lambda ecr, stack: dict(self.BEFORE), select=lambda *a: {})
+
+    def test_a_lane_build_recorded_between_the_order_and_the_release_does_not_fail_the_run(self):
+        # Issue 2565: the order step found a pairing and said release; keep-built then moved to a descendant's
+        # lane build. The release step paired again and refused, so the run was red though that descendant's
+        # lane run releases staging past this commit. The order step now selects the pairing; the release uses it.
+        state = {"keep": "pairs"}
+        lane = self.pairing_lane(state)
+        with patch.object(publish, "lane_repository", lambda stack: (lane, None)):
+            code, _, out = self.run_order([{"status": "ok", "lambda_digest": None, "commits": [self.OLDER]}], real=True)
+            self.assertEqual((code, out), (0, f"skip=false\nlane_digest={self.SELECTED}\n"))
+            state["keep"] = "newer"
+            with patch.dict(os.environ, {"PAIRED_LANE_DIGEST": out.splitlines()[1].split("=", 1)[1]}):
+                events, error = self.run_publish([
+                    {"status": "ok", "lambda_digest": self.RUNNING, "commits": [self.OLDER]},
+                    {"status": "deployed", "digest": self.DIGEST, "lambda_digest": self.SELECTED}], "on", real_select=True)
+        self.assertIsNone(error)
+        self.assertEqual(events[-1], ("invoke", self.release_payload()))
+
+    def test_a_newer_lane_build_found_by_the_order_step_skips_only_when_its_run_releases(self):
+        lane = self.pairing_lane({"keep": "newer"})
+        results = lambda: [{"status": "ok", "lambda_digest": None, "commits": [self.OLDER]}]
+        with patch.object(publish, "lane_repository", lambda stack: (lane, None)):
+            with patch.object(publish, "lane_run_will_release", lambda c: c == self.NEWER_LANE):
+                code, _, out = self.run_order(results(), real=True)
+                self.assertEqual((code, out), (0, "skip=true\n"))
+            # The descendant's lane run failed: nothing will release past this commit, so the run stays red.
+            with patch.object(publish, "lane_run_will_release", lambda c: False):
+                code, _, out = self.run_order(results(), real=True)
+                self.assertEqual((code, out), (1, ""))
 
     def test_a_newer_lane_build_whose_run_failed_is_not_a_reason_to_skip(self):
         # The record can move keep-built and then fail its read-back: the lane run fails and starts no deploy.
@@ -2117,7 +2171,7 @@ class LaneReleaseTests(unittest.TestCase):
     def test_the_order_step_names_the_newer_lane_build(self):
         newer = "f" * 40
         results = [{"status": "ok", "lambda_digest": None, "commits": [self.OLDER]}]
-        self.run_order(results, stranded=newer)
+        self.run_order(results, stranded=newer, refused=True)
         line = json.loads(self.order_printed.splitlines()[0])
         self.assertEqual(line, {"order": "skip", "commit": "a" * 40, "reason": "behind-a-newer-lane-build",
                                 "newer_lane_build": newer})
@@ -2171,7 +2225,7 @@ class LaneReleaseTests(unittest.TestCase):
             {"status": "ok", "lambda_digest": None, "commits": [self.OLDER]},
             {"status": "deployed", "digest": self.DIGEST, "lambda_digest": self.SELECTED}], "on")
         self.assertIsNone(error)
-        self.assertEqual(events[2], ("select", "stage", None, "a" * 40))
+        self.assertEqual(events[2], ("select", "stage", None, self.SELECTED))
 
     def test_a_lane_query_that_fails_releases_nothing(self):
         events, error = self.run_publish([{"status": "failed", "errorType": "ValueError", "step": "input"}], "on")
@@ -2217,19 +2271,20 @@ class LaneReleaseTests(unittest.TestCase):
         self.assertIsInstance(error, ValueError)
         self.assertEqual(events, [])
 
-    def test_the_lane_selection_takes_the_build_that_pairs_with_this_commit(self):
+    def test_the_lane_pairing_asks_for_the_build_that_pairs_with_this_commit_and_the_selection_takes_it(self):
         calls = []
         lane = publish.lane_release()
         with patch.dict(os.environ, {"LAMBDA_TILE_REPO": "111122223333.dkr.ecr.us-east-1.amazonaws.com/fcvm-fleet/lambda-tile"}), \
                 patch.object(lane, "paired_build", lambda ecr, commit: calls.append(("paired", ecr.registry, commit)) or self.SELECTED), \
                 patch.object(lane, "snapshot", lambda ecr, stack: calls.append(("snapshot", stack)) or dict(self.BEFORE)), \
                 patch.object(lane, "select", lambda ecr, stack, new, running: calls.append((stack, new, running)) or {}):
-            self.assertEqual(publish.select_lane("stage", self.RUNNING, "a" * 40), (self.SELECTED, self.BEFORE))
+            self.assertEqual(publish.pair_lane("a" * 40), self.SELECTED)
+            self.assertEqual(publish.select_lane("stage", self.RUNNING, self.SELECTED), (self.SELECTED, self.BEFORE))
         self.assertEqual(calls, [("paired", "111122223333", "a" * 40), ("snapshot", "stage"),
                                  ("stage", self.SELECTED, self.RUNNING)])
         with patch.dict(os.environ, {"LAMBDA_TILE_REPO": "registry.example/other"}):
             with self.assertRaises(ValueError):
-                publish.select_lane("stage", self.RUNNING, "a" * 40)
+                publish.select_lane("stage", self.RUNNING, self.SELECTED)
 
     def test_a_lane_repository_error_keeps_its_aws_code(self):
         lane = publish.lane_release()
