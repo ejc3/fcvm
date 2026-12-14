@@ -2092,7 +2092,7 @@ class LaneReleaseTests(unittest.TestCase):
         self.assertEqual(stranded({newer: True}), newer)
         self.assertIsNone(stranded({newer: False}))
 
-    def test_a_lane_run_releases_when_running_or_successful_only(self):
+    def test_a_lane_run_releases_only_when_it_has_succeeded(self):
         def answer(runs):
             response = io.BytesIO(json.dumps({"workflow_runs": runs}).encode())
             response.__enter__ = lambda self: self
@@ -2101,7 +2101,7 @@ class LaneReleaseTests(unittest.TestCase):
                     patch("urllib.request.urlopen", lambda *a, **k: response):
                 return publish.lane_run_will_release("f" * 40)
         self.assertTrue(answer([{"status": "completed", "conclusion": "success"}]))
-        self.assertTrue(answer([{"status": "in_progress", "conclusion": None}]))
+        self.assertFalse(answer([{"status": "in_progress", "conclusion": None}]))  # it can still fail after recording
         self.assertFalse(answer([{"status": "completed", "conclusion": "failure"}]))
         self.assertFalse(answer([]))
         with patch.dict(os.environ, {"GITHUB_REPOSITORY": "o/r"}, clear=False):

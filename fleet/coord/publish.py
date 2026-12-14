@@ -202,7 +202,7 @@ def commit_is_ancestor(older, newer):
 
 
 def lane_run_will_release(commit):
-    """Whether the lane workflow run that built `commit` is running or succeeded: only then does its completion start
+    """Whether the lane workflow run that built `commit` has succeeded (a run still going can fail after recording): only then does its completion start
     the staging release at main's head that replaces a skipped one. A run that failed after recording (the record's
     read-back can) starts none. Any answer this cannot read is no: the release step then refuses, and the run stays red."""
     import urllib.request
@@ -213,7 +213,7 @@ def lane_run_will_release(commit):
                                                        "Accept": "application/vnd.github+json"})
         with urllib.request.urlopen(request, timeout=30) as response:
             runs = json.load(response)["workflow_runs"]
-        return any(r["status"] != "completed" or r["conclusion"] == "success" for r in runs)
+        return any(r["status"] == "completed" and r["conclusion"] == "success" for r in runs)
     except Exception:
         return False
 
