@@ -4436,6 +4436,10 @@ pub(crate) fn restore_probe_command(
         ])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
+        // The create and the prepare read back the unkeyed working set, which is the one
+        // `--inherit-working-set`, export and import carry, so the restore records into it
+        // whatever key the caller's environment names.
+        .env_remove(crate::uffd::WORKING_SET_KEY_ENV)
         .kill_on_drop(true);
     // SAFETY: getpid() before the fork; in the child only async-signal-safe calls (prctl,
     // getppid) run before exec.

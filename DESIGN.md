@@ -1783,6 +1783,7 @@ The memory server:
 | `--uffd-replay-threads COUNT` | `FCVM_UFFD_REPLAY_THREADS` | `snapshot serve`: the host's core count, up to `64`. A restore's implicit server: `8`, or the core count if lower | Copy mode only. The threads of the server's one replay pool, started when the first clone replays and shared by every clone it serves; the handler keeps planning, stepping over given-back pages and holes, and serving demand faults. `1` through `64`. One thread took 15.3 s to replay a 128 GiB guest's 9.0 GiB recorded set of 1.00 M runs, during which the guest demand-faulted 479,129 pages replay had not reached |
 | `--uffd-prefetch on\|off` | `FCVM_UFFD_PREFETCH` | `on` | Working-set replay. `on` records faulted offsets to `<memory.bin>.working-set`, replays them into later clones, and in copy mode reads the recorded set into the page cache when the serve starts and when a clone connects; `off` is fully inert: no recording, no replay, no warm-up, no files |
 | `--uffd-prefetch-record-window SECS` | `FCVM_UFFD_PREFETCH_RECORD_WINDOW` | `300` | Seconds after a clone's UFFD handshake during which its demand faults are recorded into the working set. Later faults are served but not recorded. `0` records nothing; replay of an existing record is unaffected |
+| `--working-set-key NAME` | `FCVM_UFFD_WORKING_SET_KEY` | none | Record and replay this workload's own set, `<memory.bin>.working-set@NAME` with its own lock, instead of the set every unkeyed serve of the snapshot shares. NAME is `[a-z0-9][a-z0-9-]{0,62}`. A new key starts empty. The env var also keys the implicit server inside `snapshot run`. Keyed sets are not exported, inherited or imported |
 
 **Example**:
 ```bash
@@ -2050,6 +2051,8 @@ later step failed stay: each is a whole, verified entry of its store.
   the manifest's record of the memory image, and writes the set into the staging directory
   under the key of the staged files. No file of it is written before the trailer has
   verified, and it is synced and renamed into place with the rest of the directory.
+  A working set recorded for one workload (`memory.bin.working-set@NAME`, `snapshot serve
+  --working-set-key`) is not in the archive: the export leaves it behind like a lock file.
 - A working set is a hint and never fails an import. An archive that carries none installs
   a snapshot without one, and the import says so at info level. An archive that carries
   one the import cannot use also installs a snapshot without one, with one warning that

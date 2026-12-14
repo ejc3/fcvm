@@ -1001,11 +1001,15 @@ struct OrderedTiers {
 
 impl WorkingSetStore {
     /// Path of the working set recorded beside the memory image at `mem_file_path` for the
-    /// workload `workload`.
+    /// workload `workload`: `memory.bin.working-set` unkeyed, `memory.bin.working-set@NAME`
+    /// for a key.
     pub fn path_for(mem_file_path: &Path, workload: &WorkingSetKey) -> PathBuf {
-        let _ = workload;
         let mut name = mem_file_path.file_name().unwrap_or_default().to_os_string();
         name.push(".working-set");
+        if let Some(key) = workload.name() {
+            name.push("@");
+            name.push(key);
+        }
         mem_file_path.with_file_name(name)
     }
 

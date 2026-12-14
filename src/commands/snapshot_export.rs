@@ -4,8 +4,10 @@
 //! The archive carries the snapshot's directory: every regular file under it by its path
 //! relative to the directory, `config.json` byte for byte. Lock files and temporaries stay
 //! behind (names ending in `.lock` or `.tmp`, which covers the working-set sidecar's
-//! `.lock` and `.<uuid>.tmp`). The memory image is read from `config.memory_path`, which
-//! `snapshot create --memory-dir` makes a link to a file outside the directory, and is
+//! `.lock` and `.<uuid>.tmp`), and so do the working sets serves recorded for one workload
+//! (`memory.bin.working-set@NAME`, `snapshot serve --working-set-key`). The memory image is
+//! read from `config.memory_path`, which `snapshot create --memory-dir` makes a link to a
+//! file outside the directory, and is
 //! always the entry `snapshot/memory.bin`; the export fails when that path and the
 //! directory's `memory.bin` are not the same file.
 //!
@@ -933,7 +935,10 @@ fn snapshot_files(dir: &Path, memory_by_config: bool) -> Result<Vec<PathBuf>> {
             if memory_by_config && relative == Path::new(SNAPSHOT_MEMORY_FILE) {
                 continue;
             }
-            if is_lock_or_temporary(&entry.file_name()) || is_write_set(&entry.file_name()) {
+            if is_lock_or_temporary(&entry.file_name())
+                || is_write_set(&entry.file_name())
+                || is_keyed_working_set(&entry.file_name())
+            {
                 continue;
             }
             let kind = entry
@@ -973,6 +978,18 @@ fn is_write_set(name: &std::ffi::OsStr) -> bool {
     name.to_string_lossy()
         .contains(crate::storage::write_set::SIDECAR_MARK)
 }
+
+/// A working set recorded for one workload (`snapshot serve --working-set-key`,
+/// `memory.bin.working-set@NAME`). It belongs to this host's serves, like a lock file:
+/// `--inherit-working-set` and an import carry only the unkeyed set.
+fn is_keyed_working_set(name: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes()
+        .windows(KEYED_WORKING_SET_MARK.len())
+        .any(|window| window == KEYED_WORKING_SET_MARK)
+}
+
+/// What every keyed working-set file's name holds ([`crate::uffd::WorkingSetStore::path_for`]).
+const KEYED_WORKING_SET_MARK: &[u8] = b".working-set@";
 
 fn is_lock_or_temporary(name: &std::ffi::OsStr) -> bool {
     let name = name.as_encoded_bytes();
