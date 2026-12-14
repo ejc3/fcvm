@@ -46,48 +46,26 @@ class BothVmDirectoriesAreCounted(unittest.TestCase):
         self.assertEqual(after - before, {"cd/0123456789ab"})
 
 
-    def test_a_retired_disk_directory_is_no_clone(self):
-        """RED BEFORE THE FIX: teardown renames a VM's disk directory to `.trash-<vm_id>` in
-        its bucket for a drain to delete. The census counted every bucket entry as a VM
-        directory, so it read as a leaked clone."""
-        with tempfile.TemporaryDirectory() as d:
-            vm_disks = os.path.join(d, "vm-disks")
-            os.makedirs(os.path.join(vm_disks, "ab"))
-            before = check.vm_dirs(vm_disks)
-            os.makedirs(os.path.join(vm_disks, "ab", ".trash-vm-0123"))
-            os.makedirs(os.path.join(vm_disks, "ab", "vm-0456"))
-            after = check.vm_dirs(vm_disks)
-        self.assertEqual(after - before, {"ab/vm-0456"})
-
-    def test_the_stores_own_directory_is_no_bucket(self):
-        """RED BEFORE THE FIX: `vm-disks/.pool` holds the store's lock and mark files, and the
-        census listed it as a bucket, so a teardown's first retire, which makes it, read as
-        leaked clones `.pool/phase.lock` and `.pool/pending-<uid>`."""
-        with tempfile.TemporaryDirectory() as d:
-            vm_disks = os.path.join(d, "vm-disks")
-            os.makedirs(os.path.join(vm_disks, "ab"))
-            before = check.vm_dirs(vm_disks)
-            os.makedirs(os.path.join(vm_disks, ".pool"))
-            for name in ("phase.lock", "pending-1000"):
-                open(os.path.join(vm_disks, ".pool", name), "w").close()
-            after = check.vm_dirs(vm_disks)
-        self.assertEqual(after - before, set())
-
     def test_only_the_stores_own_names_are_skipped(self):
         """RED BEFORE THE FIX: the census skipped every dot name, so a directory a stage left
         at `vm-disks/ab/.mydisks` (or a dot-named bucket's entries) was not reported, while
-        the store's own rule (`VmDiskStore::is_internal`) treats it as any other entry."""
+        the store's own rule (`VmDiskStore::is_internal`) treats it as any other entry. Then
+        it skipped every `.trash-` name, where the store's rule names exactly
+        `.trash-vm-<32 hex>` and `.trash-pool-<32 hex>`."""
+        hex32 = "0123456789abcdef" * 2
         with tempfile.TemporaryDirectory() as d:
             vm_disks = os.path.join(d, "vm-disks")
             os.makedirs(os.path.join(vm_disks, "ab"))
             before = check.vm_dirs(vm_disks)
-            for internal in (".trash-vm-0123", ".pool"):
+            for internal in (".trash-vm-" + hex32, ".trash-pool-" + hex32, ".pool"):
                 os.makedirs(os.path.join(vm_disks, "ab", internal))
             os.makedirs(os.path.join(vm_disks, ".pool", "cd"))
-            os.makedirs(os.path.join(vm_disks, "ab", ".mydisks"))
+            for other in (".mydisks", ".trash-mine", ".trash-vm-0123"):
+                os.makedirs(os.path.join(vm_disks, "ab", other))
             os.makedirs(os.path.join(vm_disks, ".mydisks", "data"))
             after = check.vm_dirs(vm_disks)
-        self.assertEqual(after - before, {"ab/.mydisks", ".mydisks/data"})
+        self.assertEqual(after - before, {"ab/.mydisks", "ab/.trash-mine", "ab/.trash-vm-0123",
+                                          ".mydisks/data"})
 
 
 if __name__ == "__main__":

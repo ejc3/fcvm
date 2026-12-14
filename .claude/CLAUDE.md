@@ -1480,11 +1480,7 @@ sudo apt-get install -y build-essential git jq qemu-utils busybox-static \
 #    device and its number is NOT stable across boxes (this box's root is
 #    nvme2n1). The guard below refuses to run mkfs rather than printing a
 #    warning and formatting anyway, because the failure mode is a destroyed
-#    operating system disk. user_subvol_rm_allowed lets a rootless fcvm delete
-#    a torn-down clone's disk subvolume with one ioctl
-#    (src/storage/vm_disks/); without it every disk is unlinked file by file,
-#    about 900 a second at most. On a store mounted without it:
-#    sudo mount -o remount,user_subvol_rm_allowed /mnt/fcvm-btrfs
+#    operating system disk.
 ROOT_DISK=$(lsblk -no PKNAME "$(findmnt -no SOURCE /)")
 mapfile -t STORE_DEVS < <(lsblk -dno NAME,MODEL | awk '/Instance Storage/ {print "/dev/"$1}')
 printf 'root=/dev/%s  store=%s\n' "$ROOT_DISK" "${STORE_DEVS[*]:-<none>}"
@@ -1493,7 +1489,7 @@ for dev in "${STORE_DEVS[@]}"; do
   [ "$dev" != "/dev/$ROOT_DISK" ] || { echo "REFUSING: $dev backs /"; return 2>/dev/null || exit 1; }
 done
 sudo mkfs.btrfs -f -d raid0 -m raid0 "${STORE_DEVS[@]}"
-sudo mkdir -p /mnt/fcvm-btrfs && sudo mount -o user_subvol_rm_allowed "${STORE_DEVS[0]}" /mnt/fcvm-btrfs
+sudo mkdir -p /mnt/fcvm-btrfs && sudo mount "${STORE_DEVS[0]}" /mnt/fcvm-btrfs
 sudo chown $USER:$USER /mnt/fcvm-btrfs
 
 # 4. Rootless UFFD (snapshot restores). The device is 0600 root by default,

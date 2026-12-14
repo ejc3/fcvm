@@ -10799,7 +10799,11 @@ mod tests {
         let view = root.path().join("vm-disks");
         let held = view.join("3c");
         let (source, clone) = (held.join("vm-source"), view.join("a0").join("vm-clone"));
-        let dotted = [held.join(".trash-vm-gone"), view.join(".pool")];
+        let dotted = [
+            held.join(".trash-vm-0123456789abcdef0123456789abcdef"),
+            view.join(".pool"),
+            view.join(".trash-pool-0123456789abcdef0123456789abcdef"),
+        ];
         for dir in [&source, &clone].into_iter().chain(&dotted) {
             std::fs::create_dir_all(dir).unwrap();
         }
@@ -10862,19 +10866,22 @@ mod tests {
     }
 
     /// A directory with a dot name that is not one of the store's own (a read-only `--disk`
-    /// at `vm-disks/.mydisks/data.raw`) is kept in the view like any other directory, and so
-    /// is a regular file with one of the store's names (a `--disk` at
-    /// `vm-disks/.trash-backup.raw`): the store's own entries are directories.
+    /// at `vm-disks/.mydisks/data.raw`, or under `vm-disks/.trash-mine`) is kept in the view
+    /// like any other directory, and so is a regular file with one of the store's names (a
+    /// `--disk` at `vm-disks/.trash-backup.raw`): the store's own entries are directories
+    /// with exactly the store's names.
     ///
-    /// RED BEFORE THE FIX: every dot-named directory was taken for the store's own, and then
-    /// a regular file named like the trash was hidden from the clone's VMM.
+    /// RED BEFORE THE FIX: every dot-named directory was taken for the store's own, then a
+    /// regular file named like the trash was hidden from the clone's VMM, and then every
+    /// directory whose name began `.trash-`.
     #[test]
     fn a_dot_named_directory_and_a_file_named_like_the_trash_are_kept() {
         let root = tempfile::tempdir().unwrap();
         let view = root.path().join("vm-disks");
         let (source, clone) = (view.join("vm-source"), view.join("vm-clone"));
         let mydisks = view.join(".mydisks");
-        for dir in [&source, &clone, &mydisks] {
+        let mine = view.join(".trash-mine");
+        for dir in [&source, &clone, &mydisks, &mine] {
             std::fs::create_dir_all(dir).unwrap();
         }
         std::fs::write(mydisks.join("data.raw"), b"").unwrap();
@@ -10891,12 +10898,14 @@ mod tests {
         )
         .unwrap()
         .expect("a mount view");
-        assert!(
-            redirects.keep.contains(&mydisks),
-            "the view hides {}: {:?}",
-            mydisks.display(),
-            redirects.keep
-        );
+        for dir in [&mydisks, &mine] {
+            assert!(
+                redirects.keep.contains(dir),
+                "the view hides {}: {:?}",
+                dir.display(),
+                redirects.keep
+            );
+        }
         assert!(
             redirects.keep_files.contains(&pool) && redirects.keep_files.contains(&trashed),
             "the view hides a regular file named like the store's own directories: {:?}",
