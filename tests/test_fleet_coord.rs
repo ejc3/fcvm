@@ -5026,8 +5026,9 @@ async fn a_quota_refused_launch_stays_degraded_between_attempts() {
 }
 
 /// The fleet never runs more on-demand hosts than the cap, all regions together: with
-/// spot refused in two regions and a cap of 1, one region gets an on-demand host and the
-/// other waits for capacity (asking spot again, never on demand).
+/// spot refused in two regions, two hosts wanted and a cap of 1, the first region gets one
+/// on-demand host and the other host waits for capacity (spot asked again in both regions,
+/// never on demand).
 #[tokio::test]
 async fn on_demand_hosts_stay_within_the_cap_across_regions() {
     use fcvm::fleet::coord::hosts::{FakeHosts, Market};
@@ -5043,7 +5044,7 @@ async fn on_demand_hosts_stay_within_the_cap_across_regions() {
         None,
         None,
         None,
-        Some(host_config(&fake, &["us-east-1", "us-east-2"], 1, 1)),
+        Some(host_config(&fake, &["us-east-1", "us-east-2"], 2, 1)),
         None,
     );
     until_hosts(&fake, "one on-demand host", |f| {
@@ -5056,20 +5057,20 @@ async fn on_demand_hosts_stay_within_the_cap_across_regions() {
         .into_iter()
         .filter(|c| c.contains("on-demand"))
         .collect();
-    assert_eq!(od.len(), 1, "{:?}", fake.calls());
-    assert_eq!(
-        fake.present("us-east-1").len() + fake.present("us-east-2").len(),
-        1
-    );
-    assert!(
-        launches(&fake)
-            .iter()
-            .filter(|c| c.starts_with("launch us-east-2 spot"))
-            .count()
-            >= 2,
-        "the short region did not ask spot again: {:?}",
-        fake.calls()
-    );
+    assert_eq!(od, ["launch us-east-1 on-demand 1"], "{:?}", fake.calls());
+    assert_eq!(fake.present("us-east-1").len(), 1);
+    assert!(fake.present("us-east-2").is_empty());
+    for r in ["us-east-1", "us-east-2"] {
+        assert!(
+            launches(&fake)
+                .iter()
+                .filter(|c| c.starts_with(&format!("launch {r} spot")))
+                .count()
+                >= 2,
+            "{r} was not asked for spot again: {:?}",
+            fake.calls()
+        );
+    }
 }
 
 /// A region that cannot be listed leaves the fleet's on-demand hosts uncounted, so no region
@@ -5078,10 +5079,12 @@ async fn on_demand_hosts_stay_within_the_cap_across_regions() {
 async fn an_uncounted_region_holds_back_the_on_demand_fallback() {
     use fcvm::fleet::coord::hosts::{FakeHosts, Market};
     let fake = Arc::new(FakeHosts::default());
-    fake.capacity
-        .lock()
-        .unwrap()
-        .insert(("us-east-1".into(), Market::Spot), 0);
+    for r in ["us-east-1", "us-east-2"] {
+        fake.capacity
+            .lock()
+            .unwrap()
+            .insert((r.into(), Market::Spot), 0);
+    }
     fake.fail_lists
         .lock()
         .unwrap()
@@ -5094,8 +5097,8 @@ async fn an_uncounted_region_holds_back_the_on_demand_fallback() {
         Some(host_config(&fake, &["us-east-1", "us-east-2"], 1, 8)),
         None,
     );
-    until_hosts(&fake, "us-east-2 listed", |f| {
-        f.fail_lists.lock().unwrap()["us-east-2"] == 0 && !f.present("us-east-2").is_empty()
+    until_hosts(&fake, "the on-demand host", |f| {
+        f.fail_lists.lock().unwrap()["us-east-2"] == 0 && !f.present("us-east-1").is_empty()
     })
     .await;
     let calls = fake.calls();
@@ -5376,38 +5379,51 @@ async fn a_lost_launch_whose_host_is_listed_stays_protected_from_later_omissions
     assert_eq!(launched, 1, "{:?}", fake.calls());
 }
 
-/// A lost on-demand launch whose host the next list shows releases its reservation: the
-/// region is full, its token is dropped, and the host is counted once. With a cap of 2, the
-/// other region still gets an on-demand host when its spot host is reclaimed and spot is
-/// refused.
+/// A lost on-demand launch whose host the next list shows releases its reservation: its
+/// token is dropped, and the host is counted once. With a cap of 2, a second on-demand host
+/// still launches when the spot host is reclaimed and spot is refused.
 #[tokio::test]
 async fn a_lost_launch_whose_host_is_listed_releases_its_reservation() {
-    use fcvm::fleet::coord::hosts::{FakeHosts, Market};
+    use fcvm::fleet::coord::hosts::{FakeHosts, Host, Market};
     let fake = Arc::new(FakeHosts::default());
     fake.capacity.lock().unwrap().extend([
         (("us-east-1".to_string(), Market::Spot), 0),
-        (("us-east-2".to_string(), Market::Spot), 1),
+        (("us-east-2".to_string(), Market::Spot), 0),
     ]);
+    // A spot host from before: the shortfall is one host, which falls back to on demand.
+    fake.hosts.lock().unwrap().insert(
+        "us-east-2".into(),
+        vec![Host {
+            id: "i-0123456789abcdef0".into(),
+            state: "running".into(),
+            market: Market::Spot,
+            sources: Vec::new(),
+            zone: None,
+        }],
+    );
     *fake.ambiguous.lock().unwrap() = 1;
     let (_handle, _actor) = start(
         State::new(Config::default(), now_ms()),
         None,
         None,
         None,
-        Some(host_config(&fake, &["us-east-1", "us-east-2"], 1, 2)),
+        Some(host_config(&fake, &["us-east-1", "us-east-2"], 2, 2)),
         None,
     );
-    until_hosts(&fake, "a host in each region", |f| {
-        f.present("us-east-1").len() == 1 && f.present("us-east-2").len() == 1
+    until_hosts(&fake, "the lost launch's on-demand host", |f| {
+        f.present("us-east-1").len() == 1
     })
     .await;
     // Past the pass that lists the lost launch's host.
     tokio::time::sleep(Duration::from_millis(300)).await;
-    fake.set_state("us-east-2", "pending", "terminated");
-    until_hosts(&fake, "an on-demand host in us-east-2", |f| {
-        f.present("us-east-2")
+    fake.set_state("us-east-2", "running", "terminated");
+    until_hosts(&fake, "a second on-demand host", |f| {
+        ["us-east-1", "us-east-2"]
             .iter()
-            .any(|h| h.market == Market::OnDemand)
+            .flat_map(|r| f.present(r))
+            .filter(|h| h.market == Market::OnDemand)
+            .count()
+            == 2
     })
     .await;
 }

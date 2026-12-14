@@ -134,8 +134,9 @@ pub fn lambda_burn(
 /// meter. Past it the list may be missing launches, so the fleet is charged at its launch cap.
 pub const STALE_AFTER: Duration = Duration::from_secs(300);
 
-/// The most the fleet can be running: in each host region its awake hosts and the
-/// replacement a spot interruption notice launches, pages mode's host and a replacement
+/// The most the fleet can be running: for each host region the awake hosts and the
+/// replacement a spot interruption notice launches (the awake hosts are a total across the
+/// regions, so this bounds them from above), pages mode's host and a replacement
 /// beside one still shutting down, and with EC2 tiles each tile plus a relaunch in flight,
 /// all at the highest on-demand rate known.
 pub fn launch_cap_usd_per_hour(

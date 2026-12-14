@@ -524,8 +524,10 @@ pub struct FleetCoordArgs {
 
     /// A GPU host launch template (`<region>:<name>`, repeatable; several in a region are
     /// one request's pools). With any, the coordinator launches the GPU hosts itself: spot
-    /// first, on demand at once when spot is refused for capacity, and terminates them after
-    /// --idle-scale-down seconds with no active viewer.
+    /// first in each region in turn, on demand in each region in turn at once when spot is
+    /// refused for capacity, and terminates them after --idle-scale-down seconds with no
+    /// active viewer. The regions are preferences, in the order their first template is
+    /// given.
     #[arg(
         long = "host-template",
         env = "FLEET_HOST_TEMPLATES",
@@ -568,10 +570,10 @@ pub struct FleetCoordArgs {
     #[arg(long)]
     pub sleep_when_idle: bool,
 
-    /// GPU hosts per host region while the fleet is awake. Above 1, a host that gets a spot
-    /// interruption notice is replaced at the notice, and the fcvm side re-tiles across the
-    /// GPUs that render when a host drains or is not yet back, instead of keeping dark places
-    /// for it
+    /// GPU hosts while the fleet is awake, in all host regions together. Above 1, a host
+    /// that gets a spot interruption notice is replaced at the notice, and the fcvm side
+    /// re-tiles across the GPUs that render when a host drains or is not yet back, instead of
+    /// keeping dark places for it
     #[arg(long, env = "FLEET_AWAKE_HOSTS", default_value_t = 1)]
     pub awake_hosts: u32,
 
