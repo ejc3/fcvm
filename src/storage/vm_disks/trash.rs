@@ -48,7 +48,7 @@ use super::{POOL_DIR, POOL_STAGING_PREFIX, TRASH_PREFIX as PREFIX};
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use tracing::debug;
 
@@ -89,6 +89,8 @@ pub(super) struct Drained {
     pub busy: bool,
     /// The drain stopped at [`MAX_ENTRIES`]: entries may be left.
     pub full: bool,
+    /// The mark file could not be read: which buckets hold trash is not known.
+    pub marks_unread: bool,
 }
 
 impl Drained {
@@ -196,7 +198,7 @@ impl<'a> Trash<'a> {
     /// The marked buckets.
     pub fn marked(&self) -> Vec<usize> {
         let mut bytes = [0u8; BUCKETS];
-        let read = self.pending.read_at(&mut bytes, 0).unwrap_or(0);
+        let read = self.ops.read_marks(&self.pending, &mut bytes).unwrap_or(0);
         bytes[read..].fill(0);
         (0..BUCKETS).filter(|&index| bytes[index] != 0).collect()
     }
@@ -839,6 +841,34 @@ mod tests {
             "a retire beside another user's drain left its entry to a drain that cannot read it"
         );
         drop(others);
+        ops.assert_every_entry_was_marked();
+    }
+
+    /// A mark file that cannot be read is reported as an unread reclaim, not as an empty one,
+    /// and its marks stay for the next reclaim.
+    ///
+    /// RED BEFORE THE FIX: a failed read of the marks read as no marks, so the reclaim
+    /// reported nothing left while the trash held an entry.
+    #[test]
+    fn a_reclaim_that_cannot_read_its_marks_says_so() {
+        let (_root, vm_disks, ops) = modelled();
+        let id = id_in(0x3c);
+        let disk_dir = entry(&vm_disks, 0x3c, &id);
+        let trash = Trash::open(&ops, &vm_disks, euid()).unwrap();
+        trash
+            .put(0x3c, &disk_dir, OsStr::new(&trashed(&id)))
+            .unwrap();
+        ops.fail_read_marks.store(true, Ordering::SeqCst);
+        let done = reclaim(&ops, &vm_disks, euid());
+        ops.fail_read_marks.store(false, Ordering::SeqCst);
+        assert!(
+            done.marks_unread,
+            "a reclaim that could not read its marks read as empty: {done:?}"
+        );
+        let left = vm_disks.join("3c").join(trashed(&id));
+        assert!(left.exists(), "the entry went without its marks read");
+        let done = reclaim(&ops, &vm_disks, euid());
+        assert!(!done.marks_unread && !left.exists(), "{done:?}");
         ops.assert_every_entry_was_marked();
     }
 

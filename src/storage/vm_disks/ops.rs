@@ -39,6 +39,10 @@ pub(super) trait SubvolumeOps: Send + Sync {
     fn wake_cleaner(&self, path: &Path);
     /// Set byte `index` of the trash's mark file `marks` (`.pool/pending-<uid>`).
     fn write_mark(&self, marks: &std::fs::File, index: usize) -> std::io::Result<()>;
+    /// Read the mark file `marks` into `bytes` from its start, retrying a read a signal
+    /// interrupted. Returns how many bytes it held (a file shorter than `bytes` has no marks
+    /// past its end).
+    fn read_marks(&self, marks: &std::fs::File, bytes: &mut [u8]) -> std::io::Result<usize>;
     /// Clear byte `index` of `marks`.
     fn clear_mark(&self, marks: &std::fs::File, index: usize) -> std::io::Result<()>;
     /// Hold byte `index` of `marks` shared: an OFD read lock (`F_OFD_SETLKW`), which waits
@@ -191,6 +195,16 @@ impl SubvolumeOps for RealOps {
         marks.write_all_at(&[1], index as u64)
     }
 
+    fn read_marks(&self, marks: &std::fs::File, bytes: &mut [u8]) -> std::io::Result<usize> {
+        use std::os::unix::fs::FileExt;
+        loop {
+            match marks.read_at(bytes, 0) {
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                read => return read,
+            }
+        }
+    }
+
     fn clear_mark(&self, marks: &std::fs::File, index: usize) -> std::io::Result<()> {
         use std::os::unix::fs::FileExt;
         marks.write_all_at(&[0], index as u64)
@@ -252,6 +266,8 @@ pub(super) mod fake {
         pub fail_mark: AtomicBool,
         /// Every clear of a mark fails while set.
         pub fail_clear: AtomicBool,
+        /// Every read of the mark file fails with EIO while set.
+        pub fail_read_marks: AtomicBool,
         /// When set, the next rename into the trash tells `.0` it is about to run and waits
         /// on `.1`: a retire stopped between its mark and its rename.
         pub pause_rename: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
@@ -498,6 +514,13 @@ pub(super) mod fake {
                 return Err(std::io::Error::from_raw_os_error(libc::ENOSPC));
             }
             self.step("a mark", || RealOps.write_mark(marks, index))
+        }
+
+        fn read_marks(&self, marks: &std::fs::File, bytes: &mut [u8]) -> std::io::Result<usize> {
+            if self.fail_read_marks.load(Ordering::SeqCst) {
+                return Err(std::io::Error::from_raw_os_error(libc::EIO));
+            }
+            RealOps.read_marks(marks, bytes)
         }
 
         fn clear_mark(&self, marks: &std::fs::File, index: usize) -> std::io::Result<()> {

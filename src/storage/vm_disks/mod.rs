@@ -99,6 +99,9 @@ pub struct Reclaimed {
     /// Marked buckets that could not be listed: what they hold is not known, and the next
     /// retire or reclaim reads them again.
     pub unread: usize,
+    /// The marks could not be read, so which buckets hold retired directories is not known:
+    /// the next retire or reclaim reads them again.
+    pub marks_unread: bool,
 }
 
 impl VmDiskStore {
@@ -216,6 +219,7 @@ impl VmDiskStore {
                 deleted: done.subvolumes + done.files,
                 left: done.kept + usize::from(done.busy || done.full),
                 unread: done.unread,
+                marks_unread: done.marks_unread,
             }
         })
         .await
