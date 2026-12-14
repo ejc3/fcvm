@@ -2028,7 +2028,7 @@ class LaneReleaseTests(unittest.TestCase):
         self.assertEqual(events, [("invoke", {"action": "lane"}), ("select", "stage", self.RUNNING, "a" * 40),
                                   ("invoke", self.release_payload())])
 
-    def run_order(self, results, lane="on"):
+    def run_order(self, results, lane="on", stranded=None):
         results, sent = list(results), []
         def invoke(function, payload):
             sent.append(payload)
@@ -2045,12 +2045,14 @@ class LaneReleaseTests(unittest.TestCase):
         out = io.StringIO()
         with patch.dict(os.environ, env), patch.object(publish, "invoke", invoke), \
                 patch.object(publish, "commit_is_ancestor", is_ancestor), \
+                patch.object(publish, "stranded_behind", lambda commit: stranded), \
                 patch.object(publish, "command", side_effect=AssertionError("the order step pushes nothing")), \
                 contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as exit:
             if lane is None:
                 os.environ.pop("FLEET_LAMBDA_LANE", None)
             publish.run(["--order"])
             raise SystemExit(0)
+        self.order_printed = out.getvalue()
         return exit.exception.code, sent, Path(github_output.name).read_text()
 
     def test_the_order_step_skips_the_release_of_an_ancestor_before_any_release_call(self):
@@ -2069,6 +2071,56 @@ class LaneReleaseTests(unittest.TestCase):
         # An answer that cannot order fails the step: the release does not run.
         code, sent, out = self.run_order([{"status": "ok", "lambda_digest": None, "commits": []}])
         self.assertEqual((code, out), (1, ""))
+
+    def test_the_order_step_skips_a_commit_behind_a_newer_lane_build(self):
+        # Issue 2540: runs 49107451690 and 49113164513 reached the release step, whose paired_build refused
+        # because keep-built held a descendant's lane build, and ended red. That commit can never pair, and the
+        # descendant's own run releases staging past it, so the order step skips it (a skipped release step is
+        # not read as a release by prod_release.released; a release step that exited 0 would be).
+        newer = "f" * 40
+        code, sent, out = self.run_order([{"status": "ok", "lambda_digest": None, "commits": [self.OLDER]}], stranded=newer)
+        self.assertEqual((code, out), (0, "skip=true\n"))
+
+    def test_a_newer_lane_build_whose_run_failed_is_not_a_reason_to_skip(self):
+        # The record can move keep-built and then fail its read-back: the lane run fails and starts no deploy.
+        newer = "f" * 40
+        lane = types.SimpleNamespace(newer_lane_build=lambda ecr, commit: newer)
+        def stranded(runs):
+            with patch.object(publish, "lane_repository", lambda stack: (lane, None)), \
+                    patch.object(publish, "lane_run_will_release", lambda c: runs.get(c, False)):
+                return publish.stranded_behind("a" * 40)
+        self.assertEqual(stranded({newer: True}), newer)
+        self.assertIsNone(stranded({newer: False}))
+
+    def test_a_lane_run_releases_only_when_it_has_succeeded(self):
+        def answer(runs):
+            response = io.BytesIO(json.dumps({"workflow_runs": runs}).encode())
+            response.__enter__ = lambda self: self
+            response.__exit__ = lambda *a: None
+            with patch.dict(os.environ, {"GITHUB_REPOSITORY": "o/r", "GITHUB_TOKEN": "t"}), \
+                    patch("urllib.request.urlopen", lambda *a, **k: response):
+                return publish.lane_run_will_release("f" * 40)
+        good = {"status": "completed", "conclusion": "success", "head_branch": "main", "event": "push",
+                "head_repository": {"full_name": "o/r"}}
+        self.assertTrue(answer([good]))
+        self.assertTrue(answer([dict(good, event="workflow_dispatch")]))
+        # A run the deploy workflow's trigger ignores starts no release.
+        for other in ({"head_branch": "topic"}, {"event": "pull_request"}, {"head_repository": {"full_name": "x/r"}}):
+            self.assertFalse(answer([dict(good, **other)]), other)
+        self.assertFalse(answer([dict(good, status="in_progress", conclusion=None)]))  # it can still fail after recording
+        self.assertFalse(answer([dict(good, conclusion="failure")]))
+        self.assertFalse(answer([]))
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": "o/r"}, clear=False):
+            os.environ.pop("GITHUB_TOKEN", None)
+            self.assertFalse(publish.lane_run_will_release("f" * 40))
+
+    def test_the_order_step_names_the_newer_lane_build(self):
+        newer = "f" * 40
+        results = [{"status": "ok", "lambda_digest": None, "commits": [self.OLDER]}]
+        self.run_order(results, stranded=newer)
+        line = json.loads(self.order_printed.splitlines()[0])
+        self.assertEqual(line, {"order": "skip", "commit": "a" * 40, "reason": "behind-a-newer-lane-build",
+                                "newer_lane_build": newer})
 
     def test_a_lane_answer_with_no_running_commit_releases_nothing(self):
         # A running image with no commit tag cannot be ordered: the gate fails closed.
@@ -2211,7 +2263,7 @@ class LaneReleaseTests(unittest.TestCase):
                              "github.repository == 'ejc3/fcvm' && github.ref == 'refs/heads/main' && "
                              "(github.event_name != 'workflow_run' || (vars.FLEET_LAMBDA_LANE == 'on' && "
                              "github.event.workflow_run.conclusion == 'success' && "
-                             "github.event.workflow_run.event == 'push' && "
+                             "contains(fromJSON('[\"push\",\"workflow_dispatch\"]'), github.event.workflow_run.event) && "
                              "github.event.workflow_run.head_branch == 'main' && "
                              "github.event.workflow_run.head_repository.full_name == github.repository))", job)
         # Invariant 2: a lane-started run never shares the push deploys' group.

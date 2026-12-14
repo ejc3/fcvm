@@ -472,6 +472,28 @@ class Selection(unittest.TestCase):
         self.assertIn("a rerun of this run cannot succeed", message)
         self.assertIn("workflow_dispatch of fleet-coordinator-deploy.yml at main's head", message)
 
+    def test_newer_lane_build_names_a_descendants_build_without_waiting(self):
+        a, b, c = "a" * 40, "b" * 40, "c" * 40
+        edges = {(a, b), (a, c), (b, c)}
+        is_ancestor = lambda x, y: x == y or (x, y) in edges
+        ask = lambda commit, changed: release.newer_lane_build(self.ecr, commit, is_ancestor=is_ancestor,
+                                                              changed=lambda x, y: changed)
+        self.assertIsNone(ask(a, True))  # nothing recorded
+        built = self.ecr.push("rev-" + b)
+        release.record(self.ecr, built)
+        self.assertEqual(ask(a, True), b)  # b is a descendant with other lane inputs
+        self.assertIsNone(ask(a, False))  # the same lane inputs: b's build pairs with a
+        self.assertIsNone(ask(b, True))  # b's own build
+        self.assertIsNone(ask(c, True))  # a build behind c waits for c's own build
+
+    def test_newer_lane_build_ignores_a_build_on_another_line(self):
+        a, b = "a" * 40, "b" * 40
+        built = self.ecr.push("rev-" + b)
+        release.record(self.ecr, built)
+        # b is neither behind nor a descendant of a: no descendant release is known to come.
+        self.assertIsNone(release.newer_lane_build(self.ecr, a, is_ancestor=lambda x, y: x == y,
+                                                   changed=lambda x, y: True))
+
     def test_a_build_of_a_commit_the_checkout_lacks_is_named_honestly(self):
         # keep-built's commit is not in this checkout (main moved after the run started): nothing about its
         # lane inputs is known, and a rerun fetches main again, so the refusal claims neither.

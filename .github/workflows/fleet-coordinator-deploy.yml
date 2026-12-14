@@ -43,13 +43,13 @@ concurrency:
 
 jobs:
   build:
-    # A workflow_run start only for a successful push run on main of this repository, with the lane on.
+    # A workflow_run start only for a successful push or manual run on main of this repository, with the lane on.
     if: >-
       github.repository == 'ejc3/fcvm' && github.ref == 'refs/heads/main' &&
       (github.event_name != 'workflow_run' ||
        (vars.FLEET_LAMBDA_LANE == 'on' &&
         github.event.workflow_run.conclusion == 'success' &&
-        github.event.workflow_run.event == 'push' &&
+        contains(fromJSON('["push","workflow_dispatch"]'), github.event.workflow_run.event) &&
         github.event.workflow_run.head_branch == 'main' &&
         github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: ubuntu-24.04-arm
@@ -99,13 +99,13 @@ jobs:
 
   deploy:
     needs: build
-    # A workflow_run start only for a successful push run on main of this repository, with the lane on.
+    # A workflow_run start only for a successful push or manual run on main of this repository, with the lane on.
     if: >-
       github.repository == 'ejc3/fcvm' && github.ref == 'refs/heads/main' &&
       (github.event_name != 'workflow_run' ||
        (vars.FLEET_LAMBDA_LANE == 'on' &&
         github.event.workflow_run.conclusion == 'success' &&
-        github.event.workflow_run.event == 'push' &&
+        contains(fromJSON('["push","workflow_dispatch"]'), github.event.workflow_run.event) &&
         github.event.workflow_run.head_branch == 'main' &&
         github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: ubuntu-24.04-arm
@@ -123,6 +123,7 @@ jobs:
       queue: max
     permissions:
       contents: read
+      actions: read
       id-token: write
     # Whether the order step skipped the release: the smoke then says it follows no release of this run.
     outputs:
@@ -150,13 +151,17 @@ jobs:
           role-session-name: fcvm-stage-${{ github.run_id }}
           mask-aws-account-id: true
       # Invariant 1, decided before any release call: with the lane on, a commit that is a strict ancestor
-      # of one staging runs is not released. The release step below then concludes "skipped", which prod's
+      # of one staging runs is not released, nor one that no lane build can pair with because keep-built already
+      # holds a descendant's (that descendant's own run releases it). The release step below then concludes "skipped", which prod's
       # release discovery (fleet/coord/prod_release.py released) does not take for what staging runs.
       - name: Order the release (an ancestor of what staging runs is skipped)
         id: order
         env:
           COORDINATOR_RELEASE: ${{ vars.COORDINATOR_RELEASE }}
           FLEET_LAMBDA_LANE: ${{ vars.FLEET_LAMBDA_LANE }}
+          LAMBDA_TILE_REPO: ${{ secrets.LAMBDA_TILE_REPO }}
+          # Reads the status of the lane run that built the newer commit (publish.py lane_run_will_release).
+          GITHUB_TOKEN: ${{ github.token }}
         run: python3 -B fleet/coord/publish.py --order
       - name: Publish and release the staging coordinator
         if: steps.order.outputs.skip == 'false'

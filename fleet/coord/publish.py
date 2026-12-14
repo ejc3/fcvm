@@ -201,6 +201,36 @@ def commit_is_ancestor(older, newer):
     return result.returncode == 0
 
 
+def lane_run_will_release(commit):
+    """Whether the lane workflow run that built `commit` has succeeded (a run still going can fail after recording): only then does its completion start
+    the staging release at main's head that replaces a skipped one. A run that failed after recording (the record's
+    read-back can) starts none. Any answer this cannot read is no: the release step then refuses, and the run stays red."""
+    import urllib.request
+    url = (f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/actions/workflows/"
+           f"fleet-lambda-image.yml/runs?head_sha={commit}&per_page=20")
+    try:
+        request = urllib.request.Request(url, headers={"Authorization": "Bearer " + os.environ["GITHUB_TOKEN"],
+                                                       "Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(request, timeout=30) as response:
+            runs = json.load(response)["workflow_runs"]
+        # The deploy workflow's own workflow_run predicates (fleet-coordinator-deploy.yml): a run on another
+        # branch or from a fork starts no deploy.
+        return any(r["status"] == "completed" and r["conclusion"] == "success"
+                   and r["head_branch"] == "main" and r["event"] in ("push", "workflow_dispatch")
+                   and r["head_repository"]["full_name"] == os.environ["GITHUB_REPOSITORY"] for r in runs)
+    except Exception:
+        return False
+
+
+def stranded_behind(commit):
+    """The commit of a lane build keep-built holds that is a strict descendant of `commit` with other lane inputs
+    (fleet/lambda/release.py newer_lane_build) and whose lane run will start a release, or None. Such a commit can
+    never pair with a lane build, and the descendant's release takes staging past it."""
+    lane, ecr = lane_repository("stage")
+    newer = lane.newer_lane_build(ecr, commit)
+    return newer if newer is not None and lane_run_will_release(newer) else None
+
+
 def release_with_lane(function, payload, digest, name, stack, selected, before):
     """Release with payload["lambda_digest"] = `selected`, the stack's tags having been moved from `before`. A
     release that fails leaves the coordinator on its old lane image, and the selection must say so (a promotion
@@ -301,14 +331,21 @@ def order():
     commit = os.environ["GITHUB_SHA"]
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("a full commit is required")
-    skip = False
+    skip, detail = False, {}
     if lane_setting():
         if os.environ["COORDINATOR_RELEASE"] != FUNCTIONS["stage"]:
             raise ValueError("unexpected release function")
         _, commits = lane_state(os.environ["COORDINATOR_RELEASE"])
         skip = any(c != commit and commit_is_ancestor(commit, c) for c in commits)
-    print(json.dumps({"order": "skip" if skip else "release", "commit": commit,
-                      **({"reason": "staging-runs-a-descendant"} if skip else {})}))
+        if skip:
+            detail = {"reason": "staging-runs-a-descendant"}
+        else:
+            # No release of this commit can pair with a lane build: keep-built holds a newer one. Skipped here,
+            # not by a release step that exits 0, which prod's release discovery would take for a release.
+            newer = stranded_behind(commit)
+            skip = newer is not None
+            detail = {"reason": "behind-a-newer-lane-build", "newer_lane_build": newer}
+    print(json.dumps({"order": "skip" if skip else "release", "commit": commit, **(detail if skip else {})}))
     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
         out.write(f"skip={'true' if skip else 'false'}\n")
 
