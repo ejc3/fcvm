@@ -113,10 +113,17 @@ impl WorkingSetKey {
     /// From [`WORKING_SET_KEY_ENV`], for the implicit server inside `snapshot run`: unkeyed
     /// when unset.
     pub fn from_env() -> Result<Self> {
-        match std::env::var(WORKING_SET_KEY_ENV) {
+        Self::from_env_value(std::env::var(WORKING_SET_KEY_ENV))
+    }
+
+    fn from_env_value(value: std::result::Result<String, std::env::VarError>) -> Result<Self> {
+        match value {
             Ok(raw) => Self::parse(&raw)
                 .with_context(|| format!("{WORKING_SET_KEY_ENV}={raw:?} is not a usable key")),
-            Err(_) => Ok(Self::UNKEYED),
+            Err(std::env::VarError::NotPresent) => Ok(Self::UNKEYED),
+            Err(std::env::VarError::NotUnicode(raw)) => {
+                anyhow::bail!("{WORKING_SET_KEY_ENV}={raw:?} is not valid UTF-8")
+            }
         }
     }
 
@@ -3247,6 +3254,26 @@ mod tests {
 
     /// A key names a file, so only `[a-z0-9][a-z0-9-]{0,62}` is accepted: nothing empty, no
     /// path separator, no dot, no upper case, nothing longer than 63 characters.
+    #[test]
+    fn a_key_from_the_environment_that_is_not_unicode_is_refused() {
+        use std::os::unix::ffi::OsStringExt;
+        let not_unicode = std::ffi::OsString::from_vec(vec![b's', 0xff]);
+        let err = WorkingSetKey::from_env_value(Err(std::env::VarError::NotUnicode(not_unicode)));
+        assert!(
+            err.is_err(),
+            "a non-UTF-8 {WORKING_SET_KEY_ENV} selected {:?} instead of failing",
+            err.map(|k| k.to_string())
+        );
+        assert_eq!(
+            WorkingSetKey::from_env_value(Err(std::env::VarError::NotPresent)).unwrap(),
+            WorkingSetKey::UNKEYED
+        );
+        assert_eq!(
+            WorkingSetKey::from_env_value(Ok("start".into())).unwrap().name(),
+            Some("start")
+        );
+    }
+
     #[test]
     fn a_working_set_key_is_a_short_safe_name() {
         for refused in [
