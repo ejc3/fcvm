@@ -201,6 +201,14 @@ def commit_is_ancestor(older, newer):
     return result.returncode == 0
 
 
+def stranded_behind(commit):
+    """The commit of a lane build keep-built holds that is a strict descendant of `commit` with other lane inputs
+    (fleet/lambda/release.py newer_lane_build), or None. Such a commit can never pair with a lane build, and the
+    descendant's own release (its lane run's workflow_run, or its push) takes staging past it."""
+    lane, ecr = lane_repository("stage")
+    return lane.newer_lane_build(ecr, commit)
+
+
 def release_with_lane(function, payload, digest, name, stack, selected, before):
     """Release with payload["lambda_digest"] = `selected`, the stack's tags having been moved from `before`. A
     release that fails leaves the coordinator on its old lane image, and the selection must say so (a promotion
@@ -301,14 +309,21 @@ def order():
     commit = os.environ["GITHUB_SHA"]
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("a full commit is required")
-    skip = False
+    skip, detail = False, {}
     if lane_setting():
         if os.environ["COORDINATOR_RELEASE"] != FUNCTIONS["stage"]:
             raise ValueError("unexpected release function")
         _, commits = lane_state(os.environ["COORDINATOR_RELEASE"])
         skip = any(c != commit and commit_is_ancestor(commit, c) for c in commits)
-    print(json.dumps({"order": "skip" if skip else "release", "commit": commit,
-                      **({"reason": "staging-runs-a-descendant"} if skip else {})}))
+        if skip:
+            detail = {"reason": "staging-runs-a-descendant"}
+        else:
+            # No release of this commit can pair with a lane build: keep-built holds a newer one. Skipped here,
+            # not by a release step that exits 0, which prod's release discovery would take for a release.
+            newer = stranded_behind(commit)
+            skip = newer is not None
+            detail = {"reason": "behind-a-newer-lane-build", "newer_lane_build": newer}
+    print(json.dumps({"order": "skip" if skip else "release", "commit": commit, **(detail if skip else {})}))
     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
         out.write(f"skip={'true' if skip else 'false'}\n")
 

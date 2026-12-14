@@ -2028,7 +2028,7 @@ class LaneReleaseTests(unittest.TestCase):
         self.assertEqual(events, [("invoke", {"action": "lane"}), ("select", "stage", self.RUNNING, "a" * 40),
                                   ("invoke", self.release_payload())])
 
-    def run_order(self, results, lane="on"):
+    def run_order(self, results, lane="on", stranded=None):
         results, sent = list(results), []
         def invoke(function, payload):
             sent.append(payload)
@@ -2045,12 +2045,14 @@ class LaneReleaseTests(unittest.TestCase):
         out = io.StringIO()
         with patch.dict(os.environ, env), patch.object(publish, "invoke", invoke), \
                 patch.object(publish, "commit_is_ancestor", is_ancestor), \
+                patch.object(publish, "stranded_behind", lambda commit: stranded), \
                 patch.object(publish, "command", side_effect=AssertionError("the order step pushes nothing")), \
                 contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as exit:
             if lane is None:
                 os.environ.pop("FLEET_LAMBDA_LANE", None)
             publish.run(["--order"])
             raise SystemExit(0)
+        self.order_printed = out.getvalue()
         return exit.exception.code, sent, Path(github_output.name).read_text()
 
     def test_the_order_step_skips_the_release_of_an_ancestor_before_any_release_call(self):
@@ -2069,6 +2071,23 @@ class LaneReleaseTests(unittest.TestCase):
         # An answer that cannot order fails the step: the release does not run.
         code, sent, out = self.run_order([{"status": "ok", "lambda_digest": None, "commits": []}])
         self.assertEqual((code, out), (1, ""))
+
+    def test_the_order_step_skips_a_commit_behind_a_newer_lane_build(self):
+        # Issue 2540: runs 49107451690 and 49113164513 reached the release step, whose paired_build refused
+        # because keep-built held a descendant's lane build, and ended red. That commit can never pair, and the
+        # descendant's own run releases staging past it, so the order step skips it (a skipped release step is
+        # not read as a release by prod_release.released; a release step that exited 0 would be).
+        newer = "f" * 40
+        code, sent, out = self.run_order([{"status": "ok", "lambda_digest": None, "commits": [self.OLDER]}], stranded=newer)
+        self.assertEqual((code, out), (0, "skip=true\n"))
+
+    def test_the_order_step_names_the_newer_lane_build(self):
+        newer = "f" * 40
+        results = [{"status": "ok", "lambda_digest": None, "commits": [self.OLDER]}]
+        self.run_order(results, stranded=newer)
+        line = json.loads(self.order_printed.splitlines()[0])
+        self.assertEqual(line, {"order": "skip", "commit": "a" * 40, "reason": "behind-a-newer-lane-build",
+                                "newer_lane_build": newer})
 
     def test_a_lane_answer_with_no_running_commit_releases_nothing(self):
         # A running image with no commit tag cannot be ordered: the gate fails closed.

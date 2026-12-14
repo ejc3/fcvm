@@ -397,6 +397,46 @@ def git_changed(older, newer, cwd=None):
     return [p for p in result.stdout.decode("utf-8", errors="surrogateescape").split("\0") if p]
 
 
+def _held_pairing(ecr, built, commit, is_ancestor, changed):
+    """How the commits keep-built's image was built from stand to `commit`: (pairs, ahead, descendant, unknown, held).
+    `ahead` is a build that is not behind `commit`; `descendant` is the first of those that is a strict descendant
+    of it. Every held commit is asked, as record() does: one this checkout lacks decides nothing alone."""
+    held = [t[len("rev-"):] for t in ecr.tags(built.digest) if re.fullmatch(r"rev-[0-9a-f]{40}", t)]
+    ahead, descendant, unknown = False, None, []
+    for h in held:
+        try:
+            if h == commit or ((is_ancestor(h, commit) or is_ancestor(commit, h)) and not changed(h, commit)):
+                return True, False, None, [], held
+            if not is_ancestor(h, commit):
+                ahead = True
+                if descendant is None and is_ancestor(commit, h):
+                    descendant = h
+        except UnknownCommit:
+            unknown.append(h)
+    return False, ahead, descendant, unknown, held
+
+
+def _lane_changed(inputs):
+    patterns = inputs if inputs is not None else lane_inputs(
+        (Path(__file__).resolve().parents[2] / ".github/workflows/fleet-lambda-image.yml").read_text())
+    return lambda a, b: any(matches(f, patterns) for f in git_changed(a, b))
+
+
+def newer_lane_build(ecr, commit, *, is_ancestor=None, changed=None, inputs=None):
+    """Without waiting: the commit of a lane build keep-built holds that is a strict descendant of `commit` with
+    other lane inputs, when no held build pairs with `commit`; else None. keep-built moves only forward, so such a
+    commit can never be released with a paired lane build. That build's lane run (a successful push run on main,
+    the last thing its publish job does is record it) starts a staging release at main's head
+    (fleet-coordinator-deploy.yml, workflow_run), which is a descendant of it."""
+    own(ecr, "stage")
+    built = ecr.tagged(BUILT)
+    if built is None:
+        return None
+    pairs, _, descendant, _, _ = _held_pairing(ecr, built, commit, is_ancestor or git_is_ancestor,
+                                               changed or _lane_changed(inputs))
+    return None if pairs else descendant
+
+
 def paired_build(ecr, commit, *, is_ancestor=None, changed=None, inputs=None, clock=time.monotonic,
                  sleep=time.sleep, timeout=1500):
     """The keep-built digest whose lane image is the one `commit` builds: built from `commit`, or from a commit
@@ -405,26 +445,13 @@ def paired_build(ecr, commit, *, is_ancestor=None, changed=None, inputs=None, cl
     build, or none, wait (every 30 s, at most `timeout`) for this commit's lane build, then refuse. A coordinator
     never runs beside a lane image built from other lane inputs."""
     own(ecr, "stage")
-    if changed is None:
-        patterns = inputs if inputs is not None else lane_inputs(
-            (Path(__file__).resolve().parents[2] / ".github/workflows/fleet-lambda-image.yml").read_text())
-        changed = lambda a, b: any(matches(f, patterns) for f in git_changed(a, b))
+    changed = changed or _lane_changed(inputs)
     is_ancestor = is_ancestor or git_is_ancestor
     deadline = clock() + timeout
     while True:
         built = ecr.tagged(BUILT)
         if built is not None:
-            held = [t[len("rev-"):] for t in ecr.tags(built.digest) if re.fullmatch(r"rev-[0-9a-f]{40}", t)]
-            # Every held commit is asked, as record() does: one this checkout lacks decides nothing alone.
-            pairs, ahead, unknown = False, False, []
-            for h in held:
-                try:
-                    if h == commit or ((is_ancestor(h, commit) or is_ancestor(commit, h)) and not changed(h, commit)):
-                        pairs = True
-                        break
-                    ahead = ahead or not is_ancestor(h, commit)
-                except UnknownCommit:
-                    unknown.append(h)
+            pairs, ahead, _, unknown, held = _held_pairing(ecr, built, commit, is_ancestor, changed)
             if pairs:
                 return built.digest
             if not held:
