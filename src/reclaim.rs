@@ -1545,7 +1545,8 @@ async fn reclaim_records_as(records: &Records, scan: DiskScan) -> Reclaimed {
     }
     remove_earlier_boots_as(records, scan.euid);
     done.add(reclaim_disk_dirs_with(records, scan, || {}).await);
-    // What earlier retires of this user left goes here at the latest.
+    // What a drain left in a marked bucket (another drain held the lock, or the drain reached
+    // its cap) goes here at the latest. It reads the marks, not every bucket.
     crate::storage::vm_disks::VmDiskStore::open(&records.data_dir, scan.euid)
         .reclaim()
         .await;
