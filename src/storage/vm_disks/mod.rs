@@ -332,7 +332,8 @@ impl VmDiskStore {
     /// Whether `name`, an entry of `vm-disks` or of one of its buckets, is one of the names
     /// the store keeps for itself: `.pool`, a retired disk directory (`.trash-vm-` and 32
     /// lowercase hex digits), a staging name of `.pool` (`.trash-pool-` and 32 lowercase hex
-    /// digits) and a pool entry (`.pool-*`). Every scanner of `vm-disks` skips the
+    /// digits), a pool entry ([`pool::is_entry_name`]) and a pool entry the trash took
+    /// (`.trash-` and the entry's name without its dot). Every scanner of `vm-disks` skips the
     /// directories this accepts; any other name, dot names and other `.trash-` names
     /// included, may be something a VM was given (a `--disk` under `vm-disks`).
     pub fn is_internal(name: &OsStr) -> bool {
@@ -340,9 +341,7 @@ impl VmDiskStore {
             || retired_vm_id(name).is_some()
             || is_pool_staging(name)
             || trashed_pool_entry(name)
-            || name
-                .as_encoded_bytes()
-                .starts_with(pool::ENTRY_PREFIX.as_bytes())
+            || pool::is_entry_name(name)
     }
 
     /// VM `vm_id`'s disk directory in this store.

@@ -75,13 +75,22 @@ def files_under(root):
 HEX32 = re.compile(r"[0-9a-f]{32}")
 
 
+# A pool entry's name (`pool::is_entry_name`): ready, `.pool-<uid>-<32 hex>-<slot below 128>`,
+# or in the making, `.pool-tmp-<uid>-<16 hex>`.
+POOL_ENTRY = re.compile(r"\.pool-(?:tmp-(?:0|[1-9][0-9]*)-[0-9a-f]{16}"
+                        r"|(?:0|[1-9][0-9]*)-[0-9a-f]{32}-(?:[0-9]|[1-9][0-9]|1[01][0-9]|12[0-7]))")
+
+
 def store_internal(name):
     """Whether `name` is one of the names the store keeps for itself
-    (`VmDiskStore::is_internal`): `.pool`, a retired disk directory (`.trash-vm-` and 32
-    lowercase hex digits), a staging name of `.pool` (`.trash-pool-` and 32 of them), or a
-    disk directory a pool made ahead of time (`.pool-*`). Any other name, dot names and other
-    `.trash-` names included, may be a VM's or something a VM was given."""
-    if name == ".pool" or name.startswith(".pool-"):
+    (`VmDiskStore::is_internal`), exactly: `.pool`, a retired disk directory (`.trash-vm-` and
+    32 lowercase hex digits), a staging name of `.pool` (`.trash-pool-` and 32 of them), a pool
+    entry, or a pool entry the trash took (`.trash-` and the entry's name without its dot). Any
+    other name, dot names and other `.trash-` and `.pool-` names included, may be a VM's or
+    something a VM was given."""
+    if name == ".pool" or POOL_ENTRY.fullmatch(name):
+        return True
+    if name.startswith(".trash-") and POOL_ENTRY.fullmatch("." + name[len(".trash-"):]):
         return True
     return any(name.startswith(prefix) and HEX32.fullmatch(name[len(prefix):])
                for prefix in (".trash-vm-", ".trash-pool-"))
