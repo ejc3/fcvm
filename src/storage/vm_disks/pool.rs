@@ -24,8 +24,9 @@
 //!   demand is `.pool/want-<uid>-<src>`, held with a shared flock while the serve runs; the
 //!   owner counts a demand live while it cannot take that file's lock exclusively. Each pass
 //!   the owner trashes the entries of every source without a live demand (or whose demand's
-//!   `disk/` no longer has that UUID), then makes up to [`BATCH`] entries under the store's
-//!   phase lock, waiting for it, so no snapshot is made while a drain destroys, then drains.
+//!   `disk/` no longer has that UUID), then makes up to [`BATCH`] entries under this user's
+//!   drain lock, waiting for it, so no snapshot is made while this user's drain destroys,
+//!   then drains.
 //!   `.pool/pooled-<uid>` says an owner has made entries; a reclaim that finds it with no
 //!   owner trashes this user's entries (`reclaim_orphans`).
 
@@ -329,6 +330,10 @@ fn take_entry(
         if ops.rename_noreplace(vm_dir, &pooled).is_ok() {
             let trash = Trash::open(ops, vm_disks, uid).ok();
             to_trash(trash.as_ref(), bucket, &pooled);
+            // A start is not the owner's pass: it tries the drain itself, as `Trash::put` asks.
+            if let Some(trash) = &trash {
+                let _ = trash.drain(&|| ());
+            }
         }
         if let Err(error) = std::fs::create_dir(vm_dir) {
             debug!(vm_dir = %vm_dir.display(), %error, "cannot make the VM's disk directory again");
@@ -762,7 +767,8 @@ impl<'a> Owner<'a> {
         }
     }
 
-    /// One batch under the phase lock: queued misses first, then each bucket up to its share.
+    /// One batch under this user's drain lock: queued misses first, then each bucket up to its
+    /// share.
     fn refill(&mut self, demands: &HashMap<Src, Demand>) {
         let mut jobs: Vec<Job> = Vec::new();
         let eligible = |src: &Src| {
@@ -840,7 +846,7 @@ impl<'a> Owner<'a> {
             }
         }
         if let Err(error) = self.trash.lock_wait() {
-            warn!(%error, "cannot take the store's phase lock; making no pool entries");
+            warn!(%error, "cannot take this user's drain lock; making no pool entries");
             self.unmade(jobs);
             return;
         }
