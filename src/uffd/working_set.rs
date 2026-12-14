@@ -187,6 +187,24 @@ fn tier_of(stamp: FirstTouch) -> usize {
         .unwrap_or(TIERS - 1)
 }
 
+/// Which first-touch tiers a recording's fault service stayed open through.
+///
+/// A recording whose window closed (`completed`) covered every tier its server can observe.
+/// Otherwise it covered each bounded tier whose upper bound (`TIER_BOUNDS[t]`, in tenths of
+/// a second) is at most `elapsed_open`, the time fault service ran with the window open.
+pub(crate) fn covered_tiers(elapsed_open: Duration, completed: bool) -> [bool; TIERS] {
+    if completed {
+        return [true; TIERS];
+    }
+    let mut covered = [false; TIERS];
+    for (tier, &bound_tenths) in TIER_BOUNDS.iter().enumerate() {
+        if elapsed_open >= Duration::from_millis(u64::from(bound_tenths) * 100) {
+            covered[tier] = true;
+        }
+    }
+    covered
+}
+
 /// The earlier of two first-touch times, where 0 is unknown and loses to any known time.
 fn earlier(a: FirstTouch, b: FirstTouch) -> FirstTouch {
     match (a, b) {
@@ -849,9 +867,9 @@ impl WorkingSetPersistence {
 
     /// End one clone's recording ([`WorkingSetStore::finish_recording`]) and prompt the
     /// worker to publish it.
-    pub(crate) fn finish(&self, vm_id: &str, observed: PageSet, completed: bool) {
+    pub(crate) fn finish(&self, vm_id: &str, observed: PageSet, covered: [bool; TIERS]) {
         let faulted_pages = observed.len();
-        let learned_pages = self.store.finish_recording(&observed, completed);
+        let learned_pages = self.store.finish_recording(&observed, covered);
         self.prompt(vm_id, faulted_pages, learned_pages);
     }
 
@@ -1271,8 +1289,9 @@ impl WorkingSetStore {
     /// The recording counts toward the bound only when its window `completed` and it saw a
     /// page: a clone killed early, or one that never faulted, leaves its slot to the next
     /// clone, which records what it missed. Returns how many granules were new.
-    pub(crate) fn finish_recording(&self, observed: &PageSet, completed: bool) -> u64 {
+    pub(crate) fn finish_recording(&self, observed: &PageSet, covered: [bool; TIERS]) -> u64 {
         use std::sync::atomic::Ordering::SeqCst;
+        let completed = covered.iter().all(|&c| c);
         let mut known = self.known.lock().expect("working set mutex");
         let (added, mut changed) = known.union_changes(observed);
         if completed && !observed.is_empty() {
@@ -2880,7 +2899,7 @@ mod tests {
             .collect();
         assert_eq!(recorders.len() as u64, RECORDING_CLONES);
         for (g, recorder) in recorders.into_iter().enumerate() {
-            store.finish_recording(&one_page(recorder, g as u64), true);
+            store.finish_recording(&one_page(recorder, g as u64), [true; TIERS]);
         }
         assert!(store.admit_recorder().is_none());
         store.merge_and_persist(&PageSet::empty(mem_len)).unwrap();
@@ -2899,7 +2918,7 @@ mod tests {
             WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED).unwrap();
         for g in 0..RECORDING_CLONES {
             let recorder = store.admit_recorder().unwrap();
-            store.finish_recording(&one_page(recorder, g), false);
+            store.finish_recording(&one_page(recorder, g), [false; TIERS]);
         }
         assert_eq!(store.to_prefetch().len(), RECORDING_CLONES);
         assert!(store.admit_recorder().is_some());
@@ -2919,7 +2938,7 @@ mod tests {
                 WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED)
                     .unwrap();
             let recorder = store.admit_recorder().expect("the set is not frozen yet");
-            store.finish_recording(&one_page(recorder, g), true);
+            store.finish_recording(&one_page(recorder, g), [true; TIERS]);
             store.merge_and_persist(&PageSet::empty(mem_len)).unwrap();
         }
         let store =
@@ -2936,7 +2955,7 @@ mod tests {
             WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED).unwrap();
         for _ in 0..RECORDING_CLONES {
             let recorder = store.admit_recorder().unwrap();
-            store.finish_recording(&recorder, true);
+            store.finish_recording(&recorder, [true; TIERS]);
         }
         assert!(store.admit_recorder().is_some());
     }
@@ -2953,7 +2972,7 @@ mod tests {
             WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED).unwrap();
         for (g, store) in [&first, &second].into_iter().enumerate() {
             let recorder = store.admit_recorder().unwrap();
-            store.finish_recording(&one_page(recorder, g as u64), true);
+            store.finish_recording(&one_page(recorder, g as u64), [true; TIERS]);
         }
         first.merge_and_persist(&PageSet::empty(mem_len)).unwrap();
         second.merge_and_persist(&PageSet::empty(mem_len)).unwrap();
@@ -2987,7 +3006,7 @@ mod tests {
         .map_err(|(_, e)| e)
         .unwrap();
         let recorder = store.admit_recorder().unwrap();
-        persistence.finish("vm-busy", one_page(recorder, 0), true);
+        persistence.finish("vm-busy", one_page(recorder, 0), [true; TIERS]);
         assert!(persistence.drain(Duration::from_secs(10)));
         assert!(store.unpublished.load(SeqCst));
         assert!(!store.path.exists());
@@ -3027,7 +3046,7 @@ mod tests {
             .map_err(|(_, e)| e)
             .unwrap();
             let recorder = store.admit_recorder().unwrap();
-            persistence.finish("vm-exit", one_page(recorder, 0), true);
+            persistence.finish("vm-exit", one_page(recorder, 0), [true; TIERS]);
             if retry_at_exit {
                 // The handler's exit retry, made while the publication is still in flight.
                 persistence.retry_if_unpublished("vm-exit");
@@ -3108,7 +3127,7 @@ mod tests {
         std::fs::create_dir(&store.path).unwrap();
         std::fs::write(store.path.join("occupied"), b"").unwrap();
         let recorder = store.admit_recorder().unwrap();
-        store.finish_recording(&one_page(recorder, 0), true);
+        store.finish_recording(&one_page(recorder, 0), [true; TIERS]);
         let result = store.try_persist_known();
         assert!(result.is_err(), "{result:?}");
         assert!(!store.unpublished.load(SeqCst));
@@ -3138,7 +3157,7 @@ mod tests {
                 .expect("the shared set is not frozen yet");
             recorder.insert_range_at(3 * GRANULE, GRANULE, 29);
             recorder.insert_range_at(11 * GRANULE, GRANULE, 919);
-            shared.finish_recording(&recorder, true);
+            shared.finish_recording(&recorder, [true; TIERS]);
         }
         shared.merge_and_persist(&PageSet::empty(mem_len)).unwrap();
 
@@ -3153,7 +3172,7 @@ mod tests {
             .admit_recorder()
             .expect("another workload's recordings froze a new key");
         recorder.insert_range_at(5 * GRANULE, GRANULE, 1);
-        keyed.finish_recording(&recorder, true);
+        keyed.finish_recording(&recorder, [true; TIERS]);
         keyed.merge_and_persist(&PageSet::empty(mem_len)).unwrap();
 
         let mut expected = PageSet::empty(mem_len);
@@ -3240,7 +3259,7 @@ mod tests {
                 .map_err(|(_, err)| err)
                 .unwrap();
             let recorder = stores[publishing].admit_recorder().unwrap();
-            stores[publishing].finish_recording(&one_page(recorder, publishing as u64), true);
+            stores[publishing].finish_recording(&one_page(recorder, publishing as u64), [true; TIERS]);
             let outcome = stores[publishing].try_persist_known().unwrap();
             assert!(
                 outcome.is_some_and(|outcome| outcome.persisted),
@@ -3313,5 +3332,237 @@ mod tests {
             Some("start")
         );
         assert!(WorkingSetKey::from_arg(Some("../x")).is_err());
+    }
+
+    #[test]
+    fn covered_tiers_matches_tier_upper_bounds() {
+        assert_eq!(
+            covered_tiers(Duration::from_millis(499), false),
+            [false; TIERS]
+        );
+        let mut t0 = [false; TIERS];
+        t0[0] = true;
+        assert_eq!(covered_tiers(Duration::from_millis(500), false), t0);
+        assert_eq!(covered_tiers(Duration::from_millis(999), false), t0);
+        let mut t01 = t0;
+        t01[1] = true;
+        assert_eq!(covered_tiers(Duration::from_secs(1), false), t01);
+        let mut all_bounded = [true; TIERS];
+        all_bounded[TIERS - 1] = false;
+        assert_eq!(
+            covered_tiers(Duration::from_secs(256), false),
+            all_bounded
+        );
+        assert_eq!(
+            covered_tiers(Duration::from_millis(1), true),
+            [true; TIERS]
+        );
+    }
+
+    /// Four 1 s recordings freeze tiers 0 and 1 (<=0.5 s and 0.5-1 s), so a fifth 1 s
+    /// recording adds no page to them, while later unfrozen tiers still accept pages.
+    #[test]
+    fn short_recordings_freeze_the_tiers_they_cover() {
+        let (_dir, mem, config, lock, mem_len) = bound_fixture();
+        let store =
+            WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED).unwrap();
+        let one_sec = covered_tiers(Duration::from_secs(1), false);
+        for g in 0..RECORDING_CLONES {
+            let mut recorder = store.admit_recorder().unwrap();
+            recorder.insert_range_at(g * GRANULE, GRANULE, 1); // tier 0
+            recorder.insert_range_at((4 + g) * GRANULE, GRANULE, 8); // tier 1
+            store.finish_recording(&recorder, one_sec);
+        }
+        store.merge_and_persist(&PageSet::empty(mem_len)).unwrap();
+
+        // A fifth 1 s recording discovers a new tier-0 page and a new tier-1 page: neither
+        // enters the frozen tiers.
+        let mut fifth = store
+            .admit_recorder()
+            .expect("later tiers are not frozen yet");
+        fifth.insert_range_at(8 * GRANULE, GRANULE, 2); // tier 0 (frozen)
+        fifth.insert_range_at(9 * GRANULE, GRANULE, 9); // tier 1 (frozen)
+        fifth.insert_range_at(10 * GRANULE, GRANULE, 15); // tier 2 (unfrozen)
+        store.finish_recording(&fifth, one_sec);
+        store.merge_and_persist(&PageSet::empty(mem_len)).unwrap();
+
+        let reloaded =
+            WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED).unwrap();
+        for (where_at, set) in [("memory", store.to_prefetch()), ("disk", reloaded.to_prefetch())] {
+            assert!(
+                !set.contains(8),
+                "{where_at}: fifth 1 s recording added a page to frozen tier 0"
+            );
+            assert!(
+                !set.contains(9),
+                "{where_at}: fifth 1 s recording added a page to frozen tier 1"
+            );
+            assert!(
+                set.contains(10),
+                "{where_at}: unfrozen tier 2 must still accept pages"
+            );
+        }
+    }
+
+    /// After short recordings freeze the early tiers, a long recording adds its late pages
+    /// but adds nothing to a frozen early tier and cannot pull an unfrozen page's stamp into
+    /// a frozen early tier.
+    #[test]
+    fn a_long_recording_adds_nothing_to_a_frozen_early_tier() {
+        let (_dir, mem, config, lock, mem_len) = bound_fixture();
+        let store =
+            WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED).unwrap();
+        let one_sec = covered_tiers(Duration::from_secs(1), false);
+        for i in 0..RECORDING_CLONES {
+            let mut recorder = store.admit_recorder().unwrap();
+            recorder.insert_range_at(0, GRANULE, 1); // tier 0
+            if i == 0 {
+                recorder.insert_range_at(3 * GRANULE, GRANULE, 30); // tier 3 (unfrozen)
+            }
+            store.finish_recording(&recorder, one_sec);
+        }
+        store.merge_and_persist(&PageSet::empty(mem_len)).unwrap();
+
+        let mut long = store
+            .admit_recorder()
+            .expect("late tiers are still unfrozen");
+        long.insert_range_at(GRANULE, GRANULE, 2); // new page in frozen tier 0
+        long.insert_range_at(2 * GRANULE, GRANULE, 30); // new page in unfrozen tier 3
+        long.insert_range_at(3 * GRANULE, GRANULE, 2); // stamp move into frozen tier 0
+        store.finish_recording(&long, [true; TIERS]);
+        store.merge_and_persist(&PageSet::empty(mem_len)).unwrap();
+
+        let reloaded =
+            WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED).unwrap();
+        for (where_at, set) in [("memory", store.to_prefetch()), ("disk", reloaded.to_prefetch())] {
+            assert!(set.contains(0), "{where_at}: original tier-0 page lost");
+            assert!(
+                !set.contains(1),
+                "{where_at}: long recording added a page to frozen tier 0"
+            );
+            assert!(
+                set.contains(2),
+                "{where_at}: long recording's unfrozen tier-3 page was dropped"
+            );
+            assert_eq!(
+                set.first_touch(3),
+                30,
+                "{where_at}: long recording moved a page's stamp into frozen tier 0"
+            );
+        }
+    }
+
+    /// Two stores opened before a tier freezes: once the first publishes the freeze, the
+    /// second's publication reads the freshly frozen tier under the flock, drops its own
+    /// additions and stamp moves into that tier, and replaces its local frozen tier with the
+    /// disk copy.
+    #[test]
+    fn two_stores_opened_before_the_freeze_add_nothing_after_it() {
+        let (_dir, mem, config, lock, mem_len) = bound_fixture();
+        let first =
+            WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED).unwrap();
+        let second =
+            WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED).unwrap();
+        let one_sec = covered_tiers(Duration::from_secs(1), false);
+
+        for _ in 0..RECORDING_CLONES {
+            let mut recorder = first.admit_recorder().unwrap();
+            recorder.insert_range_at(0, GRANULE, 1); // tier 0
+            recorder.insert_range_at(4 * GRANULE, GRANULE, 30); // tier 3
+            first.finish_recording(&recorder, one_sec);
+        }
+        first.merge_and_persist(&PageSet::empty(mem_len)).unwrap();
+
+        // `second` still has an empty local view; its recording adds a new tier-0 page,
+        // pulls granule 4 into tier 0, and adds an unfrozen tier-3 page.
+        let mut recorder = second.admit_recorder().unwrap();
+        recorder.insert_range_at(GRANULE, GRANULE, 2); // tier 0 (frozen on disk)
+        recorder.insert_range_at(4 * GRANULE, GRANULE, 2); // stamp move into frozen tier 0
+        recorder.insert_range_at(5 * GRANULE, GRANULE, 30); // tier 3 (unfrozen)
+        second.finish_recording(&recorder, one_sec);
+        second.merge_and_persist(&PageSet::empty(mem_len)).unwrap();
+
+        let disk =
+            WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED).unwrap();
+        for (where_at, set) in [("disk", disk.to_prefetch()), ("second", second.to_prefetch())] {
+            assert!(set.contains(0), "{where_at}: disk's frozen tier-0 page missing");
+            assert!(
+                !set.contains(1),
+                "{where_at}: second store added a page to a tier already frozen on disk"
+            );
+            assert_eq!(
+                set.first_touch(4),
+                30,
+                "{where_at}: second store moved a stamp into a tier already frozen on disk"
+            );
+            assert!(
+                set.contains(5),
+                "{where_at}: second store's unfrozen tier-3 page was dropped"
+            );
+        }
+    }
+
+    /// A format-version 3 sidecar (single whole-set recording count) is refused with
+    /// `Unusable::Version(3)` and dropped on load so the store re-records in v4.
+    #[test]
+    fn a_v3_sidecar_is_dropped_on_load() {
+        let (_dir, mem, config, lock, mem_len) = bound_fixture();
+        let key = ImageKey::of_generation(&mem, &config).unwrap();
+        let granules = mem_len.div_ceil(GRANULE);
+        let words = (granules as usize).div_ceil(64);
+        let mut v3 = Vec::new();
+        v3.extend_from_slice(MAGIC);
+        v3.extend_from_slice(&3u64.to_le_bytes());
+        v3.extend_from_slice(&GRANULE.to_le_bytes());
+        v3.extend_from_slice(&mem_len.to_le_bytes());
+        v3.extend_from_slice(&granules.to_le_bytes());
+        v3.extend_from_slice(&key.0);
+        v3.extend_from_slice(&RECORDING_CLONES.to_le_bytes());
+        let mut bitmap = vec![0u64; words];
+        bitmap[0] = 1; // granule 0
+        for w in bitmap {
+            v3.extend_from_slice(&w.to_le_bytes());
+        }
+        v3.extend_from_slice(&1u16.to_le_bytes());
+
+        assert_eq!(
+            PageSet::decode_recorded(&v3, &key, mem_len),
+            Err(Unusable::Version(3))
+        );
+        let sidecar = WorkingSetStore::path_for(&mem, &WorkingSetKey::UNKEYED);
+        std::fs::write(&sidecar, &v3).unwrap();
+        let store =
+            WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED).unwrap();
+        assert!(store.to_prefetch().is_empty());
+        assert!(store.admit_recorder().is_some());
+    }
+
+    /// Once the store already has pages to replay, a covering recording that faults no new
+    /// pages still counts toward freezing its covered tiers; otherwise a workload whose first
+    /// three clones found every page would never reach the fourth count.
+    #[test]
+    fn a_covering_recording_with_no_misses_still_counts_toward_freezing_its_tiers() {
+        let (_dir, mem, config, lock, mem_len) = bound_fixture();
+        let store =
+            WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED).unwrap();
+        let one_sec = covered_tiers(Duration::from_secs(1), false);
+        for g in 0..(RECORDING_CLONES - 1) {
+            let mut recorder = store.admit_recorder().unwrap();
+            recorder.insert_range_at(g * GRANULE, GRANULE, 1);
+            store.finish_recording(&recorder, one_sec);
+        }
+        // Fourth 1 s clone replayed everything and saw zero demand faults.
+        let empty = store.admit_recorder().unwrap();
+        store.finish_recording(&empty, one_sec);
+        store.merge_and_persist(&PageSet::empty(mem_len)).unwrap();
+
+        // Fifth 1 s clone must not add to frozen tier 0.
+        let mut fifth = store.admit_recorder().unwrap();
+        fifth.insert_range_at(10 * GRANULE, GRANULE, 1);
+        store.finish_recording(&fifth, one_sec);
+        assert!(
+            !store.to_prefetch().contains(10),
+            "tier 0 did not freeze after three faulting recordings and one zero-miss recording"
+        );
     }
 }

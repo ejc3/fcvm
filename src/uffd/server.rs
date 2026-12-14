@@ -3879,10 +3879,15 @@ impl VmState {
             }
             return;
         };
+        let elapsed_open = match self.record_until {
+            Some(deadline) => now.min(deadline).saturating_duration_since(self.started),
+            None => now.saturating_duration_since(self.started),
+        };
+        let covered = super::working_set::covered_tiers(elapsed_open, completed);
         match &sink.persistence {
-            Some(persistence) => persistence.finish(vm_id, observed, completed),
+            Some(persistence) => persistence.finish(vm_id, observed, covered),
             None => {
-                sink.store.finish_recording(&observed, completed);
+                sink.store.finish_recording(&observed, covered);
             }
         }
     }
@@ -7743,9 +7748,75 @@ mod tests {
         for _ in 1..crate::uffd::working_set::RECORDING_CLONES {
             let mut more = store.admit_recorder().unwrap();
             more.insert_range(4096, 4096);
-            store.finish_recording(&more, true);
+            store.finish_recording(&more, [true; crate::uffd::working_set::TIERS]);
         }
         assert!(store.admit_recorder().is_none());
+    }
+
+    /// Four 1 s clones exiting before their 300 s window closes still freeze tiers 0 and 1
+    /// through `VmState::finish_recording`, while a later long clone can still record tier 3
+    /// without adding to tier 0.
+    #[test]
+    fn a_short_clone_at_exit_freezes_only_the_tiers_its_fault_service_covered() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem = dir.path().join("memory.bin");
+        let config = dir.path().join("config.json");
+        let lock = dir.path().join("snap.lock");
+        let mem_len = 64 * 4096;
+        std::fs::write(&mem, vec![0u8; mem_len as usize]).unwrap();
+        std::fs::write(&config, "{}").unwrap();
+        let store = Arc::new(
+            WorkingSetStore::open(
+                &mem,
+                mem_len,
+                &config,
+                &lock,
+                &crate::uffd::WorkingSetKey::UNKEYED,
+            )
+            .unwrap(),
+        );
+        let started = std::time::Instant::now();
+        let window = Duration::from_secs(300);
+        let make_clone = || {
+            let working_set = CloneWorkingSet {
+                store: Some(Arc::clone(&store)),
+                persistence: None,
+                record_window: window,
+                replay_limit: ReplayLimit::NONE,
+                progress: None,
+            };
+            VmState::for_clone("vm-short", working_set, started).0
+        };
+
+        for g in 0..crate::uffd::working_set::RECORDING_CLONES {
+            let mut clone = make_clone();
+            let (recorder, stamp) = clone
+                .fault_recorder(started + Duration::from_millis(100))
+                .unwrap();
+            recorder.insert_range_at(g * 4096, 4096, stamp);
+            clone.finish_recording("vm-short", started + Duration::from_secs(1), true);
+        }
+
+        let mut fifth = make_clone();
+        let (recorder, stamp) = fifth
+            .fault_recorder(started + Duration::from_millis(100))
+            .unwrap();
+        recorder.insert_range_at(20 * 4096, 4096, stamp);
+        let (recorder, late_stamp) = fifth
+            .fault_recorder(started + Duration::from_secs(3))
+            .unwrap();
+        recorder.insert_range_at(21 * 4096, 4096, late_stamp);
+        fifth.finish_recording("vm-long", started + window, false);
+
+        let offsets: Vec<u64> = store.to_prefetch().runs().map(|r| r.offset / 4096).collect();
+        assert!(
+            !offsets.contains(&20),
+            "fifth clone added a tier-0 page after four 1 s clones: {offsets:?}"
+        );
+        assert!(
+            offsets.contains(&21),
+            "long clone's unfrozen tier-3 page was dropped: {offsets:?}"
+        );
     }
 
     /// Every clone's recorder comes through the bound: handing each clone a plain recorder
@@ -13081,7 +13152,7 @@ mod tests {
             for _ in 0..RECORDING_CLONES {
                 let mut recorder = shared.admit_recorder().unwrap();
                 recorder.union_from(&shared_set);
-                shared.finish_recording(&recorder, true);
+                shared.finish_recording(&recorder, [true; crate::uffd::working_set::TIERS]);
             }
             shared.merge_and_persist(&PageSet::empty(mem_len)).unwrap();
         }
