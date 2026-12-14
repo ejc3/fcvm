@@ -166,6 +166,25 @@ impl<'a> Trash<'a> {
         self.ops.write_mark(&self.pending, index)
     }
 
+    /// Move `entry`, in bucket `bucket`, to `trash_name` beside it, with the bucket marked
+    /// from before the entry exists. The byte is held from before the mark until after the
+    /// rename, so no drain can prove the bucket empty between the two, and a kill anywhere
+    /// leaves an entry with its mark or a mark with no entry. A failed hold or mark returns
+    /// before the rename, so on any error but `NotFound` (`entry` was gone) `entry` is where it
+    /// was, for the caller to remove in place.
+    ///
+    /// The caller tries the drain after `put`, whatever it returned: a drain that found the
+    /// byte held left the bucket to the holder's own try of the drain lock.
+    pub fn put(&self, bucket: usize, entry: &Path, trash_name: &OsStr) -> std::io::Result<()> {
+        self.ops.hold_mark(&self.pending, bucket)?;
+        let put = self.mark(bucket).and_then(|()| {
+            self.ops
+                .rename_noreplace(entry, &entry.with_file_name(trash_name))
+        });
+        self.ops.release_mark(&self.pending, bucket);
+        put
+    }
+
     /// The marked buckets.
     pub fn marked(&self) -> Vec<usize> {
         let mut bytes = [0u8; BUCKETS];
@@ -488,37 +507,22 @@ pub(super) fn retire(
     };
     let mut trash_name = std::ffi::OsString::from(PREFIX);
     trash_name.push(name);
-    // The mark is set before the entry exists, and no drain can prove the bucket empty
-    // between the two while the byte is held. Held until the rename has run, so a kill
-    // anywhere leaves an entry with its mark or a mark with no entry.
-    if let Err(error) = ops.hold_mark(&trash.pending, bucket) {
-        debug!(vm_disks = %vm_disks.display(), %error,
-            "cannot hold the bucket's trash mark; removing the disk directory in place");
-        return remove_in_place(disk_dir);
-    }
-    if let Err(error) = trash.mark(bucket) {
-        ops.release_mark(&trash.pending, bucket);
-        debug!(vm_disks = %vm_disks.display(), %error,
-            "cannot mark the bucket's trash; removing the disk directory in place");
-        return remove_in_place(disk_dir);
-    }
-    let renamed = ops.rename_noreplace(disk_dir, &disk_dir.with_file_name(trash_name));
-    ops.release_mark(&trash.pending, bucket);
-    match renamed {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+    let retired = match trash.put(bucket, disk_dir, &trash_name) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => {
             debug!(dir = %disk_dir.display(), %error,
                 "cannot move a disk directory to the trash; removing it in place");
-            return remove_in_place(disk_dir);
+            remove_in_place(disk_dir)
         }
-    }
+    };
+    // On every exit of `put`: a drain that found the byte held left the bucket to this try.
     let drained = trash.drain(before_release);
     if drained.kept > 0 {
         debug!(vm_disks = %vm_disks.display(), kept = drained.kept,
             "disk directories left in the trash for the next drain");
     }
-    Ok(())
+    retired
 }
 
 fn remove_in_place(dir: &Path) -> std::io::Result<()> {
