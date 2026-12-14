@@ -914,7 +914,11 @@ pub async fn run(
                         .iter()
                         .filter(|(id, r)| r.region == *region && !leaving.contains(*id))
                         .map(|(id, _)| id);
-                    let hosts: BTreeSet<&String> = last_serving[i].iter().chain(since).collect();
+                    let hosts: BTreeSet<&String> = last_serving[i]
+                        .iter()
+                        .filter(|id| !leaving.contains(*id))
+                        .chain(since)
+                        .collect();
                     hosts.len() as u32 + lost_in(&tokens, region)
                 })
                 .sum();
@@ -3826,6 +3830,29 @@ mod tests {
         assert_eq!(
             r.launches(),
             ["launch a spot 1", "launch b spot 1"],
+            "{:?}",
+            r.fake.calls()
+        );
+    }
+
+    /// A host that reports a spot interruption is not counted for its region while the region
+    /// cannot be listed, so its replacement is launched in the next region at the notice.
+    #[tokio::test(start_paused = true)]
+    async fn a_draining_host_is_not_counted_while_its_region_cannot_be_listed() {
+        let r = ordered(Arc::new(FakeHosts::default()), &["a", "b"], 2, 8);
+        r.until(10).await;
+        assert_eq!(r.live(), counts(&[("a", 2)]));
+        let id = r.fake.hosts.lock().unwrap()["a"][0].id.clone();
+        r.fake
+            .fail_lists
+            .lock()
+            .unwrap()
+            .insert("a".into(), u32::MAX);
+        r.draining.send(id).unwrap();
+        r.until(20).await;
+        assert_eq!(
+            r.launches(),
+            ["launch a spot 2", "launch b spot 1"],
             "{:?}",
             r.fake.calls()
         );
