@@ -30,6 +30,8 @@ pub(super) trait SubvolumeOps: Send + Sync {
     fn rename_noreplace(&self, from: &Path, to: &Path) -> std::io::Result<()>;
     /// The entries of `dir`, without following links.
     fn list(&self, dir: &Path) -> std::io::Result<Vec<Listed>>;
+    /// `path` itself, without following a link.
+    fn stat(&self, path: &Path) -> std::io::Result<Listed>;
     /// Delete the trash entry `entry`: its `disks/` with one subvolume delete where the
     /// kernel allows it, then the rest file by file.
     fn destroy(&self, entry: &Path) -> std::io::Result<Destroyed>;
@@ -138,6 +140,15 @@ impl SubvolumeOps for RealOps {
             });
         }
         Ok(listed)
+    }
+
+    fn stat(&self, path: &Path) -> std::io::Result<Listed> {
+        let meta = std::fs::symlink_metadata(path)?;
+        Ok(Listed {
+            name: path.file_name().unwrap_or_default().to_os_string(),
+            uid: meta.uid(),
+            is_dir: meta.is_dir(),
+        })
     }
 
     fn destroy(&self, entry: &Path) -> std::io::Result<Destroyed> {
@@ -250,6 +261,10 @@ pub(super) mod fake {
         /// A rename that would publish `.pool` panics before it runs while set, as an opener
         /// killed between making the pool and publishing it stops.
         pub kill_publish: AtomicBool,
+        /// VM ids whose disk directory (`<id>`, or `.trash-<id>` once retired) [`FakeOps::stat`]
+        /// and [`FakeOps::list`] report as another user's: what a root teardown of a user's
+        /// VM sees.
+        pub foreign: Mutex<Vec<String>>,
         /// Told once each time a drain finds a mark held by a retire.
         pub busy: Mutex<Option<mpsc::Sender<usize>>>,
         /// The store whose trash the model check reads; None checks nothing.
@@ -261,6 +276,22 @@ pub(super) mod fake {
     }
 
     impl FakeOps {
+        /// `listed`, with the owner a user other than this one when it names a foreign VM.
+        fn owned(&self, mut listed: Listed) -> Listed {
+            let name = listed.name.to_string_lossy();
+            let id = name.strip_prefix(".trash-").unwrap_or(&name);
+            if self
+                .foreign
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|foreign| foreign == id)
+            {
+                listed.uid = listed.uid.wrapping_add(1);
+            }
+            listed
+        }
+
         pub fn events(&self) -> Vec<Event> {
             self.log.lock().unwrap().clone()
         }
@@ -415,7 +446,15 @@ pub(super) mod fake {
                 }
             }
             drop(fail);
-            RealOps.list(dir)
+            Ok(RealOps
+                .list(dir)?
+                .into_iter()
+                .map(|listed| self.owned(listed))
+                .collect())
+        }
+
+        fn stat(&self, path: &Path) -> std::io::Result<Listed> {
+            Ok(self.owned(RealOps.stat(path)?))
         }
 
         fn destroy(&self, entry: &Path) -> std::io::Result<Destroyed> {

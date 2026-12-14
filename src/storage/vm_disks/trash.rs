@@ -978,6 +978,53 @@ mod tests {
         no_trash_outlives_a_clean_reclaim_after(Fault::KillAfter);
     }
 
+    /// A retire whose disk directory is a link removes the link in place, and leaves what it
+    /// pointed to alone.
+    ///
+    /// RED BEFORE THE FIX: the link was renamed into the trash, where a drain lists only
+    /// directories, so the drain cleared the bucket's mark and the link stayed for good.
+    #[test]
+    fn a_retire_of_a_link_removes_the_link_in_place() {
+        let (root, vm_disks, ops) = modelled();
+        let target = root.path().join("elsewhere");
+        std::fs::create_dir_all(target.join("disks")).unwrap();
+        let id = id_in(0x3c);
+        std::fs::create_dir_all(vm_disks.join("3c")).unwrap();
+        let disk_dir = vm_disks.join("3c").join(&id);
+        std::os::unix::fs::symlink(&target, &disk_dir).unwrap();
+        retire(&ops, &vm_disks, euid(), 0x3c, &disk_dir, &|| ()).unwrap();
+        let left = vm_disks.join("3c").join(trashed(&id));
+        assert!(
+            std::fs::symlink_metadata(&left).is_err(),
+            "the link stayed in the trash at {}",
+            left.display()
+        );
+        assert!(std::fs::symlink_metadata(&disk_dir).is_err());
+        assert!(target.join("disks").is_dir(), "the link's target went");
+        ops.assert_every_entry_was_marked();
+    }
+
+    /// A retire of another user's disk directory (root tearing down a user's VM) removes it
+    /// in place.
+    ///
+    /// RED BEFORE THE FIX: it was renamed into this user's trash, where a drain lists only
+    /// this user's entries, so the drain cleared the bucket's mark over it and it stayed for
+    /// good.
+    #[test]
+    fn a_retire_of_another_users_directory_removes_it_in_place() {
+        let (_root, vm_disks, ops) = modelled();
+        let id = id_in(0x3c);
+        ops.foreign.lock().unwrap().push(id.clone());
+        let disk_dir = entry(&vm_disks, 0x3c, &id);
+        retire(&ops, &vm_disks, euid(), 0x3c, &disk_dir, &|| ()).unwrap();
+        assert!(!disk_dir.exists(), "the directory stayed at its name");
+        assert!(
+            !vm_disks.join("3c").join(trashed(&id)).exists(),
+            "another user's directory stayed in this user's trash"
+        );
+        ops.assert_every_entry_was_marked();
+    }
+
     /// A directory that is not named by a VM id of its bucket is removed in place, not moved
     /// to the trash, where no drain would delete it.
     #[test]
