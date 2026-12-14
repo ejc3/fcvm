@@ -17,7 +17,7 @@ use vmm_sys_util::sock_ctrl_msg::ScmSocket;
 use crate::uffd::holes::{HoleMap, MemfdHoles, MemfdRun, ResidentWindow};
 use crate::uffd::prefetch;
 use crate::uffd::warmup::{host_page_size, Warmer};
-use crate::uffd::working_set::{PageSet, WorkingSetPersistence, WorkingSetStore};
+use crate::uffd::working_set::{PageSet, WorkingSetKey, WorkingSetPersistence, WorkingSetStore};
 
 /// 2MiB — the only huge page size fcvm supports for guest memory.
 const HUGE_PAGE_2M: usize = 2 * 1024 * 1024;
@@ -1441,6 +1441,8 @@ pub struct ServeShape {
     pub replay_threads: ReplayThreads,
     /// The most of the recorded set one clone replays. See [`ReplayLimit`].
     pub replay_limit: ReplayLimit,
+    /// Which workload's working set the clones record and replay. See [`WorkingSetKey`].
+    pub working_set_key: WorkingSetKey,
     /// The clones run with `--enable-nv2` (ARM64 NV2), which only copy mode serves. Every
     /// fault answered with zeros then gets a private copy of zeros, never the kernel's zero
     /// page. See [`VmContext::zero_fill`].
@@ -1531,6 +1533,7 @@ impl UffdServer {
             fault_around,
             replay_threads,
             replay_limit,
+            working_set_key,
             nv2,
             track_writes,
         } = shape;
@@ -1594,6 +1597,7 @@ impl UffdServer {
             mem_file = %mem_file_path.display(),
             socket = %socket_path.display(),
             mode = backing.name(),
+            working_set_key = %working_set_key,
             "creating UFFD server"
         );
         let socket_path = &socket_path;
@@ -1717,12 +1721,14 @@ impl UffdServer {
                 mem_size as u64,
                 generation_config_path,
                 generation_lock_path,
+                &working_set_key,
             ) {
                 Ok(store) => Some(Arc::new(store)),
                 Err(error) => {
                     warn!(
                         target: "uffd",
                         snapshot = %snapshot_id,
+                        working_set_key = %working_set_key,
                         error = %error,
                         "no usable restore working set; clones will fault on demand"
                     );
@@ -1784,6 +1790,18 @@ impl UffdServer {
         if let (Some(warmer), Some(store)) = (&self.warmer, &self.working_set) {
             let store = Arc::clone(store);
             warmer.warm_if_idle(trigger, move || store.to_prefetch());
+        }
+    }
+
+    /// What one admitted clone records into and replays from: the accept loop's, and the only
+    /// way a clone gets one.
+    fn clone_working_set(&self) -> CloneWorkingSet {
+        CloneWorkingSet {
+            store: self.working_set.clone(),
+            persistence: self.working_set_persistence.clone(),
+            record_window: self.record_window,
+            replay_limit: self.replay_limit,
+            progress: self.warmer.as_ref().map(Warmer::progress),
         }
     }
 
@@ -1954,13 +1972,7 @@ impl UffdServer {
                             self.warm_page_cache("clone admission");
 
                             let source = Arc::clone(&self.source);
-                            let working_set = CloneWorkingSet {
-                                store: self.working_set.clone(),
-                                persistence: self.working_set_persistence.clone(),
-                                record_window: self.record_window,
-                                replay_limit: self.replay_limit,
-                                progress: self.warmer.as_ref().map(Warmer::progress),
-                            };
+                            let working_set = self.clone_working_set();
                             let mem_size = self.mem_size;
                             let admitted_slot = Arc::clone(&admitted);
 
@@ -3793,6 +3805,50 @@ struct RecordingSink {
 }
 
 impl VmState {
+    /// The state a clone's fault handler starts from, at `started`, right after its
+    /// handshake, and the store it replays from. The one constructor an admitted clone's
+    /// state goes through.
+    fn for_clone(
+        vm_id: &str,
+        working_set: CloneWorkingSet,
+        started: std::time::Instant,
+    ) -> (Self, Option<Arc<WorkingSetStore>>) {
+        let CloneWorkingSet {
+            store,
+            persistence,
+            record_window,
+            replay_limit,
+            progress,
+        } = working_set;
+        let state = VmState {
+            fault_count: 0,
+            routing: FaultRouting::default(),
+            fault_around: FaultAroundStats::default(),
+            parked_faults: ParkedFaults::default(),
+            removed: RemovedPages::default(),
+            given_back: GivenBackStats::default(),
+            hole_zero_filled: 0,
+            zero_page_refused: false,
+            replaying: false,
+            read_batch: READ_BATCH,
+            fault_workers: None,
+            replay_progress: progress,
+            replay_limit,
+            recorded: store.as_deref().and_then(WorkingSetStore::admit_recorder),
+            recording_sink: store.as_ref().map(|store| RecordingSink {
+                store: Arc::clone(store),
+                persistence,
+            }),
+            // Anchored here, right after the handshake: the window is measured from the
+            // moment this clone could first fault, not from server startup. A window the
+            // clock cannot represent (checked_add overflow) means unbounded recording.
+            record_until: started.checked_add(record_window),
+            started,
+            trace: FaultTrace::from_env(vm_id, started),
+        };
+        (state, store)
+    }
+
     /// End this clone's recording at `now`: once its window has closed, or at exit
     /// (`at_exit`) whether or not it has. A recording counts toward the bound only when its
     /// window closed ([`WorkingSetStore::finish_recording`]); merging at the close, not only at
@@ -3974,13 +4030,6 @@ async fn handle_vm_page_faults(
     mem_size: usize,
     peer: &PeerVmm,
 ) -> Result<()> {
-    let CloneWorkingSet {
-        store: working_set,
-        persistence: working_set_persistence,
-        record_window,
-        replay_limit,
-        progress: replay_progress,
-    } = working_set;
     let page_size = mappings.first().map(|m| m.page_size).unwrap_or(4096);
     let page_mask = !(page_size - 1);
 
@@ -4042,35 +4091,8 @@ async fn handle_vm_page_faults(
             None => {}
         }
     }
-    let started = std::time::Instant::now();
-    let mut state = VmState {
-        fault_count: 0,
-        routing: FaultRouting::default(),
-        fault_around: FaultAroundStats::default(),
-        parked_faults: ParkedFaults::default(),
-        removed: RemovedPages::default(),
-        given_back: GivenBackStats::default(),
-        hole_zero_filled: 0,
-        zero_page_refused: false,
-        replaying: false,
-        read_batch: READ_BATCH,
-        fault_workers: None,
-        replay_progress,
-        replay_limit,
-        recorded: working_set
-            .as_deref()
-            .and_then(WorkingSetStore::admit_recorder),
-        recording_sink: working_set.as_ref().map(|store| RecordingSink {
-            store: Arc::clone(store),
-            persistence: working_set_persistence,
-        }),
-        // Anchored here, right after the handshake: the window is measured from the
-        // moment this clone could first fault, not from server startup. A window the
-        // clock cannot represent (checked_add overflow) means unbounded recording.
-        record_until: started.checked_add(record_window),
-        started,
-        trace: FaultTrace::from_env(&vm_id, started),
-    };
+    let (mut state, working_set) =
+        VmState::for_clone(&vm_id, working_set, std::time::Instant::now());
     // After the state, so the trace origin exists; dropped with the state at the end of this
     // function, which joins the workers. A clone whose writes are tracked gets none: a worker
     // installs pages writable.
@@ -5057,6 +5079,10 @@ async fn replay_working_set(
         yields = ran.yields,
         prefetch_ms = ran.started.elapsed().as_millis(),
         demand_faults_during_replay = state.fault_count,
+        working_set_key = %state
+            .recording_sink
+            .as_ref()
+            .map_or(&WorkingSetKey::UNKEYED, |sink| sink.store.workload()),
         "replayed recorded working set"
     );
     Ok(if ran.exited {
@@ -7341,8 +7367,14 @@ mod tests {
         std::fs::write(&memory_path, vec![0u8; 64 * 4096]).unwrap();
         std::fs::write(&config_path, b"generation-1").unwrap();
         let store = Arc::new(
-            WorkingSetStore::open(&memory_path, 64 * 4096, &config_path, &generation_lock_path)
-                .unwrap(),
+            WorkingSetStore::open(
+                &memory_path,
+                64 * 4096,
+                &config_path,
+                &generation_lock_path,
+                &WorkingSetKey::UNKEYED,
+            )
+            .unwrap(),
         );
 
         let generation_file = File::options()
@@ -7392,7 +7424,7 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert!(
-            WorkingSetStore::path_for(&memory_path).exists(),
+            WorkingSetStore::path_for(&memory_path, &crate::uffd::WorkingSetKey::UNKEYED).exists(),
             "the drained persistence worker must publish the queued union"
         );
         assert!(
@@ -7505,8 +7537,14 @@ mod tests {
         std::fs::write(&memory_path, vec![0u8; mem_len as usize]).unwrap();
         std::fs::write(&config_path, b"generation-1").unwrap();
         let store = Arc::new(
-            WorkingSetStore::open(&memory_path, mem_len, &config_path, &generation_lock_path)
-                .unwrap(),
+            WorkingSetStore::open(
+                &memory_path,
+                mem_len,
+                &config_path,
+                &generation_lock_path,
+                &WorkingSetKey::UNKEYED,
+            )
+            .unwrap(),
         );
 
         let persistence = WorkingSetPersistence::new(Arc::clone(&store)).unwrap();
@@ -7576,8 +7614,14 @@ mod tests {
         std::fs::write(&memory_path, vec![0u8; mem_len as usize]).unwrap();
         std::fs::write(&config_path, b"generation-1").unwrap();
         let store = Arc::new(
-            WorkingSetStore::open(&memory_path, mem_len, &config_path, &generation_lock_path)
-                .unwrap(),
+            WorkingSetStore::open(
+                &memory_path,
+                mem_len,
+                &config_path,
+                &generation_lock_path,
+                &WorkingSetKey::UNKEYED,
+            )
+            .unwrap(),
         );
         let persistence = WorkingSetPersistence::new(Arc::clone(&store)).unwrap();
         let started = std::time::Instant::now();
@@ -7647,8 +7691,14 @@ mod tests {
         std::fs::write(&memory_path, vec![0u8; mem_len as usize]).unwrap();
         std::fs::write(&config_path, b"generation-1").unwrap();
         let store = Arc::new(
-            WorkingSetStore::open(&memory_path, mem_len, &config_path, &generation_lock_path)
-                .unwrap(),
+            WorkingSetStore::open(
+                &memory_path,
+                mem_len,
+                &config_path,
+                &generation_lock_path,
+                &WorkingSetKey::UNKEYED,
+            )
+            .unwrap(),
         );
         let started = std::time::Instant::now();
         let window = Duration::from_secs(1);
@@ -7705,8 +7755,13 @@ mod tests {
         let source = include_str!("server.rs");
         let handler = &source[source.find("async fn handle_vm_page_faults(").unwrap()..];
         let handler = &handler[..handler.find("\n}\n").unwrap()];
-        assert!(handler.contains(".and_then(WorkingSetStore::admit_recorder)"));
+        assert!(handler.contains("VmState::for_clone(&vm_id, working_set,"));
         assert!(!handler.contains("WorkingSetStore::recorder"));
+        // The handler's state is built by `VmState::for_clone`, which admits the recorder.
+        let for_clone = &source[source.find("    fn for_clone(").unwrap()..];
+        let for_clone = &for_clone[..for_clone.find("\n    }\n").unwrap()];
+        assert!(for_clone.contains(".and_then(WorkingSetStore::admit_recorder)"));
+        assert!(!for_clone.contains("WorkingSetStore::recorder"));
         // And the serve loop closes a recording's window while the clone runs.
         let serve = &source[source.find("async fn serve_faults(").unwrap()..];
         let serve = &serve[..serve.find("\n}\n").unwrap()];
@@ -8054,9 +8109,14 @@ mod tests {
                 recorded,
             };
 
-            let store =
-                WorkingSetStore::open(&snapshot.image, len, &snapshot.config(), &snapshot.lock())
-                    .unwrap();
+            let store = WorkingSetStore::open(
+                &snapshot.image,
+                len,
+                &snapshot.config(),
+                &snapshot.lock(),
+                &WorkingSetKey::UNKEYED,
+            )
+            .unwrap();
             let mut set = store.recorder();
             for &(offset, len) in &snapshot.recorded {
                 set.insert_range(offset, len);
@@ -8087,6 +8147,7 @@ mod tests {
                     fault_around: FaultAround::OFF,
                     replay_threads: ReplayThreads::ONE,
                     replay_limit: ReplayLimit::NONE,
+                    working_set_key: WorkingSetKey::UNKEYED,
                     nv2: false,
                     track_writes: None,
                 },
@@ -11558,6 +11619,7 @@ mod tests {
                     fault_around: FaultAround::for_host_page(65536, 4096).unwrap(),
                     replay_threads: ReplayThreads::ONE,
                     replay_limit: ReplayLimit::NONE,
+                    working_set_key: WorkingSetKey::UNKEYED,
                     nv2: false,
                     track_writes: None,
                 },
@@ -12989,6 +13051,129 @@ mod tests {
         }
         drop(async_uffd);
         clone.unmap();
+    }
+
+    /// A clone of a keyed serve (`--working-set-key`) replays nothing that another
+    /// workload recorded, and its own demand faults are recorded under its key, through the
+    /// path an admitted clone takes: the server's [`UffdServer::clone_working_set`] and
+    /// [`VmState::for_clone`]. The snapshot's unkeyed set holds two pages that long-held
+    /// clones first touched at 2.9 s and 91.9 s, recorded four times and so frozen.
+    #[tokio::test]
+    async fn a_keyed_serves_clone_replays_and_records_only_its_own_workload() {
+        use crate::uffd::working_set::{GRANULE, RECORDING_CLONES};
+        const PAGE: usize = FaultAroundClone::PAGE;
+        const PAGES: usize = 16;
+        let dir = tempfile::tempdir().unwrap();
+        let sockets = tempfile::tempdir().unwrap();
+        let image = dir.path().join("memory.bin");
+        let config = dir.path().join("config.json");
+        let lock = dir.path().join("snapshot.lock");
+        std::fs::write(&image, vec![0u8; PAGES * PAGE]).unwrap();
+        std::fs::write(&config, b"generation-1").unwrap();
+        let mem_len = (PAGES * PAGE) as u64;
+        let mut shared_set = PageSet::empty(mem_len);
+        shared_set.insert_range_at(3 * GRANULE, GRANULE, 29);
+        shared_set.insert_range_at(11 * GRANULE, GRANULE, 919);
+        {
+            let shared =
+                WorkingSetStore::open(&image, mem_len, &config, &lock, &WorkingSetKey::UNKEYED)
+                    .unwrap();
+            for _ in 0..RECORDING_CLONES {
+                let mut recorder = shared.admit_recorder().unwrap();
+                recorder.union_from(&shared_set);
+                shared.finish_recording(&recorder, true);
+            }
+            shared.merge_and_persist(&PageSet::empty(mem_len)).unwrap();
+        }
+        let start = WorkingSetKey::parse("start").unwrap();
+        let server = UffdServer::new(
+            "keyed".to_string(),
+            &image,
+            &config,
+            &lock,
+            SocketAt::Shared(sockets.path()),
+            ServeShape {
+                backing: UffdBacking::Copy,
+                prefetch: Prefetch::On,
+                record_window: DEFAULT_PREFETCH_RECORD_WINDOW,
+                fault_around: FaultAround::OFF,
+                replay_threads: ReplayThreads::ONE,
+                replay_limit: ReplayLimit::NONE,
+                working_set_key: start.clone(),
+                nv2: false,
+                track_writes: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let (mut state, store) = VmState::for_clone(
+            "keyed-clone",
+            server.clone_working_set(),
+            std::time::Instant::now(),
+        );
+        let store = store.expect("prefetch is on");
+        let (clone, uffd) = FaultAroundClone::new(0, 0, PAGES);
+        let async_uffd = register_uffd(uffd).expect("registering the userfaultfd");
+        {
+            let ctx = clone.ctx();
+            let replay =
+                replay_working_set(&ctx, &async_uffd, store.to_prefetch_ordered(), &mut state)
+                    .await
+                    .expect("replay");
+            assert!(!matches!(replay, Replay::Exited), "the clone is alive");
+            assert_eq!(
+                clone.resident_region_pages(),
+                Vec::<usize>::new(),
+                "the keyed clone replayed another workload's pages"
+            );
+            assert_eq!(
+                clone.touch(async_uffd.get_ref(), &mut state, 3),
+                4,
+                "file page 3"
+            );
+            assert_eq!(clone.resident_region_pages(), vec![3]);
+            state.finish_recording("keyed-clone", std::time::Instant::now(), true);
+        }
+        drop(async_uffd);
+        clone.unmap();
+        assert!(server
+            .working_set_persistence
+            .as_ref()
+            .expect("persistence runs")
+            .drain(Duration::from_secs(60)));
+
+        let keyed = WorkingSetStore::open(&image, mem_len, &config, &lock, &start)
+            .unwrap()
+            .to_prefetch();
+        assert_eq!(
+            keyed
+                .runs()
+                .map(|run| (run.offset, run.len))
+                .collect::<Vec<_>>(),
+            vec![(3 * GRANULE, GRANULE)],
+            "the demand read was not recorded under the key"
+        );
+        let shared =
+            WorkingSetStore::open(&image, mem_len, &config, &lock, &WorkingSetKey::UNKEYED)
+                .unwrap();
+        let after = shared.to_prefetch();
+        assert_eq!(
+            after
+                .runs()
+                .map(|run| (run.offset, run.len))
+                .collect::<Vec<_>>(),
+            shared_set
+                .runs()
+                .map(|run| (run.offset, run.len))
+                .collect::<Vec<_>>(),
+            "the keyed clone changed the shared set's pages"
+        );
+        assert_eq!((after.first_touch(3), after.first_touch(11)), (29, 919));
+        assert!(
+            shared.admit_recorder().is_none(),
+            "the shared set is still frozen"
+        );
     }
 
     /// Replay stops planning once it has passed the clone's ReplayLimit; the recorded pages
@@ -16037,6 +16222,7 @@ mod tests {
                 fault_around: FaultAround::OFF,
                 replay_threads: ReplayThreads::ONE,
                 replay_limit: ReplayLimit::NONE,
+                working_set_key: WorkingSetKey::UNKEYED,
                 nv2: false,
                 track_writes: None,
             },
@@ -16097,6 +16283,7 @@ mod tests {
                     fault_around: FaultAround::OFF,
                     replay_threads: ReplayThreads::ONE,
                     replay_limit: ReplayLimit::NONE,
+                    working_set_key: WorkingSetKey::UNKEYED,
                     nv2: false,
                     track_writes: None,
                 },

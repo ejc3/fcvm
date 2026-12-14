@@ -29,3 +29,4 @@ pub(crate) use working_set::GRANULE;
 pub(crate) use working_set::VERSION as WORKING_SET_VERSION;
 /// What `snapshot import` needs to move an archived working set to the installed image's key.
 pub(crate) use working_set::{max_recorded_len, ImageKey, PageSet};
+pub use working_set::{WorkingSetKey, WORKING_SET_KEY_ENV};

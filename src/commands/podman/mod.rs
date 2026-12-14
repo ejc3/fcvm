@@ -4436,6 +4436,10 @@ pub(crate) fn restore_probe_command(
         ])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
+        // The create and the prepare read back the unkeyed working set, which is the one
+        // `--inherit-working-set`, export and import carry, so the restore records into it
+        // whatever key the caller's environment names.
+        .env_remove(crate::uffd::WORKING_SET_KEY_ENV)
         .kill_on_drop(true);
     // SAFETY: getpid() before the fork; in the child only async-signal-safe calls (prctl,
     // getppid) run before exec.
@@ -4679,7 +4683,10 @@ mod tests {
         std::fs::write(snapshot.join("memory.bin"), vec![0u8; 64 * 4096]).unwrap();
         std::fs::write(snapshot.join("config.json"), b"{}").unwrap();
         std::fs::write(
-            crate::uffd::WorkingSetStore::path_for(&snapshot.join("memory.bin")),
+            crate::uffd::WorkingSetStore::path_for(
+                &snapshot.join("memory.bin"),
+                &crate::uffd::WorkingSetKey::UNKEYED,
+            ),
             b"not a working set",
         )
         .unwrap();
@@ -4728,6 +4735,20 @@ mod tests {
         assert!(!synced
             .iter()
             .any(|p| p.ends_with("memory.bin.working-set.tmp")));
+    }
+
+    /// The restore a create or a prepare runs to record its snapshot reads back the unkeyed
+    /// working set, so it records into that set whatever key the caller's environment names.
+    #[test]
+    fn a_restore_probe_records_the_unkeyed_working_set() {
+        let command = restore_probe_command(std::path::Path::new("fcvm"), "example", "probe");
+        assert!(
+            command.as_std().get_envs().any(|(name, value)| {
+                name == crate::uffd::WORKING_SET_KEY_ENV && value.is_none()
+            }),
+            "the probe passes {} through",
+            crate::uffd::WORKING_SET_KEY_ENV
+        );
     }
 
     fn test_args() -> RunArgs {

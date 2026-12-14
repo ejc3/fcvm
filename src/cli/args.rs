@@ -2150,6 +2150,17 @@ pub struct SnapshotServeArgs {
     #[arg(long, value_name = "MiB", env = "FCVM_UFFD_PREFETCH_MAX_MIB")]
     pub uffd_prefetch_max_mib: Option<u64>,
 
+    /// Record and replay the working set of this workload only, in a sidecar of its own
+    /// (`memory.bin.working-set@NAME`). Without a key every serve of the snapshot shares one
+    /// set, and a workload whose clones live minutes adds pages that every short-lived clone
+    /// of another serve then replays: on a 256 MiB guest, long-held clones grew the shared set
+    /// from 8,883 to 17,249 pages, and 1 s clones replaying it at 500 starts/s went into direct
+    /// reclaim. Give each workload's serve its own key. A new key starts empty, so its first
+    /// clones fault on demand and record. NAME is 1 to 63 characters of lowercase letters,
+    /// digits and '-', starting with a letter or a digit. Default: the shared, unkeyed set.
+    #[arg(long, value_name = "NAME", env = "FCVM_UFFD_WORKING_SET_KEY")]
+    pub working_set_key: Option<String>,
+
     /// Disable swap for the memory server: memory.swap.max=0 on its own cgroup, which
     /// fcvm enters before it maps the snapshot (see `FCVM_CGROUP_PARENT`). In minor mode
     /// this keeps the shared memfd every clone maps out of swap. Needs root, or an unprivileged

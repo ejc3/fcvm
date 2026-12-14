@@ -3948,7 +3948,7 @@ separately.
   re-record, stop the serve, delete the sidecar and start it again. A recording clone's
   bitmap is unioned into the serve process's in-memory set when its window closes, while the
   clone keeps running, or when it exits first, and scheduled onto one bounded, coalescing
-  background writer. The writer publishes `<memory.bin>.working-set` beside the snapshot under
+  background writer. The writer publishes `<memory.bin>.working-set` (or `@NAME`, below) beside the snapshot under
   an `flock` + atomic rename, and only writes when the union or the count changed. Persistence is a performance hint: sidecar lock contention skips that
   publication attempt without delaying clone teardown or admission slots; the in-memory union
   remains available for the next request. A stopping server waits up to 10 s for publications
@@ -3962,6 +3962,26 @@ separately.
   rename. Snapshot replacement takes that lock exclusively, so it either finishes before the
   check (the old clone declines to publish) or waits until an active publication completes; it
   cannot land in between.
+- **One set per workload (`--working-set-key NAME`)**: the server cannot tell what a clone will
+  do or how long it will live, so without a key every serve of a snapshot shares one set, and a
+  workload whose clones are held for minutes adds pages that every short clone then replays.
+  Measured on a 256 MiB guest: a set of 8,883 pages grew to 17,249 (recordings 4, frozen) after
+  1,000 long-held clones, 7,082 of the added pages first touched after 2 s (clusters at 2.8 to
+  2.9 s and about 91.8 s), and the 1 s clones replaying it at 500 starts/s went into direct
+  reclaim (329 healthy/s, an OOM kill, 0.50 CPU-s per start against 0.17).
+  `snapshot serve --working-set-key NAME` (`FCVM_UFFD_WORKING_SET_KEY`, also the only way to
+  key the implicit server inside `snapshot run`) records and replays `memory.bin.working-set@NAME`
+  with its own `.lock`, under the same image key, generation lock, flock protocol, freeze count,
+  byte cap and warm-up as the unkeyed set. NAME is `[a-z0-9][a-z0-9-]{0,62}`; anything else
+  refuses the serve (or fails the restore at setup). A new key starts empty and is not seeded
+  from the unkeyed set: its first clones demand-fault and record. Without a key the files and
+  behaviour are what they were, including the growth above. Keyed sets are host-local: `snapshot
+  export` leaves them behind like lock files, and `--inherit-working-set`, import, `podman
+  prepare`'s recording and `snapshot create`'s probe use the unkeyed set only. The serve's
+  working-set log lines carry `working_set_key` (`(none)` when unkeyed). A key does not stop
+  one workload's own short clones from adding startup pages to its set, because a set whose
+  clones all exit before the recording window closes never freezes (one 60 s cell of 1 s clones
+  added 857 pages, 855 of them in the first half second).
 - **First-touch order**: each recorded granule also keeps when it was first touched, in tenths
   of a second after its clone's handshake (`FirstTouch`, 2 bytes per granule; the sidecar is
   format version 2, and a version 1 file is dropped and re-recorded). Merging keeps the earlier

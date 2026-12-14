@@ -23,7 +23,7 @@ use crate::state::{
 use crate::storage::{validate_snapshot_name, SnapshotGeneration, SnapshotManager};
 use crate::uffd::{
     record_window_from_env, FaultAround, Prefetch, ReplayLimit, ReplayThreads, ServeShape,
-    UffdBacking, UffdServer, DEFAULT_PREFETCH_RECORD_WINDOW,
+    UffdBacking, UffdServer, WorkingSetKey, DEFAULT_PREFETCH_RECORD_WINDOW,
 };
 use crate::volume::{SpawnedVolumes, VolumeConfig};
 
@@ -1605,6 +1605,7 @@ pub(crate) fn open_snapshot_working_set(
         mem_len,
         &snapshot_dir.join("config.json"),
         &super::common::snapshot_sibling(snapshot_dir, "lock"),
+        &crate::uffd::WorkingSetKey::UNKEYED,
     )?;
     Ok((store, mem_len))
 }
@@ -2985,6 +2986,9 @@ async fn cmd_snapshot_serve(args: SnapshotServeArgs) -> Result<()> {
     let replay_limit = args
         .uffd_prefetch_max_mib
         .map_or(ReplayLimit::NONE, ReplayLimit::mib);
+    // Which workload's working set this serve's clones record and replay
+    // (--working-set-key / FCVM_UFFD_WORKING_SET_KEY). The shared set unless asked for.
+    let working_set_key = WorkingSetKey::from_arg(args.working_set_key.as_deref())?;
 
     release_idle_snapshot_memory(&args.snapshot_name);
 
@@ -3006,6 +3010,7 @@ async fn cmd_snapshot_serve(args: SnapshotServeArgs) -> Result<()> {
             fault_around,
             replay_threads,
             replay_limit,
+            working_set_key,
             nv2,
             track_writes: None,
         },
@@ -4751,12 +4756,14 @@ async fn cmd_snapshot_run_inner(
             };
             let replay_threads = setup_try!(ReplayThreads::from_env());
             let replay_limit = setup_try!(ReplayLimit::from_env());
+            let working_set_key = setup_try!(WorkingSetKey::from_env());
             info!(
                 reason = %reason,
                 mode = backing.name(),
                 prefetch = ?prefetch,
                 fault_around_bytes = fault_around.bytes(),
                 replay_threads = replay_threads.count(),
+                working_set_key = %working_set_key,
                 "starting implicit UFFD server for snapshot restore"
             );
 
@@ -4787,6 +4794,7 @@ async fn cmd_snapshot_run_inner(
                     fault_around,
                     replay_threads,
                     replay_limit,
+                    working_set_key,
                     nv2,
                     track_writes: write_tracker.clone(),
                 },
@@ -8583,7 +8591,10 @@ mod tests {
             format!("{error:#}").contains("do not name the same guest pages"),
             "{error:#}"
         );
-        let sidecar = crate::uffd::WorkingSetStore::path_for(&child_dir.join("memory.bin"));
+        let sidecar = crate::uffd::WorkingSetStore::path_for(
+            &child_dir.join("memory.bin"),
+            &crate::uffd::WorkingSetKey::UNKEYED,
+        );
         assert!(
             !sidecar.exists(),
             "a refused inherit wrote {}",
