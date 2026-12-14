@@ -3904,7 +3904,9 @@ mod tests {
         );
 
         let (fake, mut unpacked) = unpacked_with_working_set().await;
-        unpacked.file_mut(SIDECAR).truncate(100);
+        unpacked
+            .file_mut(SIDECAR)
+            .truncate(crate::uffd::working_set::HEADER_LEN + 4);
         assert_eq!(
             reason_the_working_set_is_dropped(&fake, unpacked.pack()).await,
             "it does not decode (truncated bitmap)"

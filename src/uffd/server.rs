@@ -7808,7 +7808,11 @@ mod tests {
         recorder.insert_range_at(21 * 4096, 4096, late_stamp);
         fifth.finish_recording("vm-long", started + window, false);
 
-        let offsets: Vec<u64> = store.to_prefetch().runs().map(|r| r.offset / 4096).collect();
+        let offsets: Vec<u64> = store
+            .to_prefetch()
+            .runs()
+            .map(|r| r.offset / 4096)
+            .collect();
         assert!(
             !offsets.contains(&20),
             "fifth clone added a tier-0 page after four 1 s clones: {offsets:?}"
