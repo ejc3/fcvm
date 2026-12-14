@@ -777,7 +777,7 @@ impl Owner {
 
     /// [`Owner::begin`] in an explicit directory.
     pub fn begin_in(dir: &Path, id: &str) -> Result<Owner> {
-        Self::begin_with(dir, id, None)
+        Self::begin_with(dir, id, None, scope_from_env())
     }
 
     /// Begin owning the resources of the VM `vm_id`, with the record in this boot's runtime
@@ -795,10 +795,20 @@ impl Owner {
     /// `<runtime_dir>/reclaim/<this user>/`.
     pub fn begin_vm_in(runtime_dir: &Path, vm_id: &str) -> Result<Owner> {
         let dir = owner_dir_under(runtime_dir, AREA)?;
-        Self::begin_with(&dir, vm_id, Some(runtime_dir.to_path_buf()))
+        Self::begin_with(
+            &dir,
+            vm_id,
+            Some(runtime_dir.to_path_buf()),
+            scope_from_env(),
+        )
     }
 
-    fn begin_with(dir: &Path, id: &str, boot_runtime: Option<PathBuf>) -> Result<Owner> {
+    fn begin_with(
+        dir: &Path,
+        id: &str,
+        boot_runtime: Option<PathBuf>,
+        scope: Option<String>,
+    ) -> Result<Owner> {
         anyhow::ensure!(
             !id.is_empty() && !id.starts_with('.') && !id.contains('/'),
             "invalid owner id {id:?}"
@@ -820,7 +830,7 @@ impl Owner {
             id: id.to_string(),
             dir: owner_dir,
             boot_runtime,
-            scope: scope_from_env(),
+            scope,
             state: Mutex::new(OwnerState {
                 lock: Some(lock),
                 resources: Vec::new(),
@@ -1436,6 +1446,11 @@ pub struct Reclaimed {
     /// The part of `remaining` that belongs to records with a scope ([`SCOPE_ENV`]), by
     /// scope. Records without one are in `remaining` only.
     pub scoped: std::collections::BTreeMap<String, usize>,
+    /// Disk directories no record names (a record in a runtime directory goes with the
+    /// boot) that could not be removed. They carry no scope, so a module counts them as
+    /// its own: they are the user's own leftovers, and ignoring them would call a sweep
+    /// clean that left a disk behind.
+    pub orphans_left: usize,
 }
 
 impl Reclaimed {
@@ -1443,6 +1458,7 @@ impl Reclaimed {
         self.owners += other.owners;
         self.resources += other.resources;
         self.remaining += other.remaining;
+        self.orphans_left += other.orphans_left;
         for (scope, n) in other.scoped {
             *self.scoped.entry(scope).or_default() += n;
         }
@@ -1981,6 +1997,7 @@ async fn remove_orphans(
                     warn!(vm_id = %id, dir = %path.display(), reason = %why, "cannot remove a disk directory of an earlier boot yet");
                 }
                 done.remaining += 1;
+                done.orphans_left += 1;
                 left.push((id, path));
             }
         }
@@ -4183,9 +4200,7 @@ mod tests {
     #[test]
     fn an_owner_records_the_scope_its_process_names() {
         let (_root, dir) = test_dir();
-        std::env::set_var(SCOPE_ENV, "run-env");
-        let owner = Owner::begin_in(&dir, "vm-scoped").unwrap();
-        std::env::remove_var(SCOPE_ENV);
+        let owner = Owner::begin_with(&dir, "vm-scoped", None, Some("run-env".into())).unwrap();
         owner
             .record(Resource::Temp {
                 path: dir.join("scoped.tmp"),

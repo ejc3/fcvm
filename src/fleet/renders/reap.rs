@@ -211,6 +211,7 @@ fn scoped_left(reclaimed: &crate::reclaim::Reclaimed, run_dir: &Path) -> usize {
         .get(&scope_of(run_dir))
         .copied()
         .unwrap_or(0)
+        + reclaimed.orphans_left
 }
 
 /// Remove everything a module with this target made. Idempotent.
@@ -1176,6 +1177,21 @@ mod tests {
         assert_eq!(
             scope_of(run_dir),
             scope_of(Path::new("/nonexistent-parent/./run"))
+        );
+    }
+
+    /// A disk directory no record names cannot be given a scope, and one the sweep could
+    /// not remove is still left: it counts for the module.
+    #[test]
+    fn an_orphan_disk_the_sweep_could_not_remove_still_counts() {
+        let reclaimed = crate::reclaim::Reclaimed {
+            remaining: 1,
+            orphans_left: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            scoped_left(&reclaimed, Path::new("/nonexistent-parent/run")),
+            1
         );
     }
 

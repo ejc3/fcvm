@@ -1830,9 +1830,10 @@ pub async fn session(
         snapshot_tag: args.snapshot_tag.clone(),
         deadline: Duration::from_secs(20),
     };
-    let _ = SCOPE.set(reap::scope_of(&args.run_dir));
     // One module per run directory, and never a directory that is someone else's.
     let lock = reap::RunLock::take(&args.run_dir)?;
+    // After the lock: it makes the run directory's parent, which the scope resolves.
+    let _ = SCOPE.set(reap::scope_of(&args.run_dir));
     lock.usable(&args.run_dir)?;
     // What a module that lost its host left, before anything is made.
     let left = reap::sweep(&target).await;
@@ -2817,6 +2818,15 @@ mod tests {
 
     /// The run directory is claimed after the start's sweep (which ends an earlier run's
     /// claim with its directory) and before the reaper and anything made in the directory.
+    /// The scope resolves the run directory's parent, which the lock makes (#2564).
+    #[test]
+    fn the_scope_is_taken_after_the_run_lock() {
+        let src = include_str!("mod.rs");
+        let at = |needle: &str| src.find(needle).unwrap();
+        assert!(at("reap::RunLock::take(&args.run_dir)?") < at("SCOPE.set(reap::scope_of("));
+        assert!(at("SCOPE.set(reap::scope_of(") < at("reap::sweep(&target).await"));
+    }
+
     #[test]
     fn the_run_directory_is_claimed_between_the_sweep_and_the_reaper() {
         let source = include_str!("mod.rs");
