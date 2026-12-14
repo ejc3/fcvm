@@ -15,6 +15,9 @@
 //!   It does not rename when the hold or the mark fails, and removes in place instead. A
 //!   kill at any point leaves a mark with no entry, which the next drain clears, or an entry
 //!   with its mark.
+//! - A mark is a write nothing syncs, so a host crash can lose it while keeping the rename
+//!   after it. This user's first reclaim of a boot marks every bucket before it drains
+//!   (`.pool/boot-<uid>` records the boot it did that on).
 //! - A drain deletes a marked bucket's entries holding no byte lock. To clear the mark it
 //!   owns the byte (an OFD write lock, taken without waiting), lists the bucket again, and
 //!   clears the byte only when that listing succeeded and shows none of this user's trash.
@@ -208,6 +211,52 @@ impl<'a> Trash<'a> {
         };
         bytes[read..].fill(0);
         Some((0..BUCKETS).filter(|&index| bytes[index] != 0).collect())
+    }
+
+    /// On this user's first reclaim of a boot, mark every bucket. A mark is a write nothing
+    /// syncs, and the rename after it may reach the disk while it does not, so after a host
+    /// crash an entry can be in the trash with its bucket unmarked. Every bucket is marked,
+    /// the marks are synced, and only then is the boot recorded (`.pool/boot-<uid>`), so a
+    /// crash before the record marks every bucket again on the next reclaim. A boot id that
+    /// cannot be read marks every bucket and records nothing.
+    fn mark_all_on_a_new_boot(&self) {
+        use std::os::unix::fs::FileExt;
+        let pool = self.vm_disks.join(POOL_DIR);
+        let name = format!("boot-{}", self.uid);
+        let boot = self.ops.boot_id().ok();
+        let recorded = open_in(&pool, &name, false, 0o600).ok().and_then(|file| {
+            let mut bytes = [0u8; 64];
+            let read = file.read_at(&mut bytes, 0).ok()?;
+            String::from_utf8(bytes[..read].to_vec()).ok()
+        });
+        if boot.is_some() && recorded == boot {
+            return;
+        }
+        for index in 0..BUCKETS {
+            if let Err(error) = self.mark(index) {
+                debug!(vm_disks = %self.vm_disks.display(), %error,
+                    "cannot mark every bucket of the trash on a new boot");
+                return;
+            }
+        }
+        let Some(boot) = boot else {
+            return;
+        };
+        let recorded = self.pending.sync_data().and_then(|()| {
+            let file = open_in(&pool, &name, true, 0o600)?;
+            if file.metadata()?.uid() != self.uid {
+                return Err(std::io::Error::other(
+                    "the boot record belongs to another user",
+                ));
+            }
+            file.set_len(0)?;
+            file.write_all_at(boot.as_bytes(), 0)?;
+            file.sync_data()
+        });
+        if let Err(error) = recorded {
+            debug!(vm_disks = %self.vm_disks.display(), %error,
+                "cannot record the boot the trash was marked on; the next reclaim marks again");
+        }
     }
 
     /// Take this user's drain lock without waiting. False when another drain holds it.
@@ -564,7 +613,10 @@ pub(super) fn reclaim(ops: &dyn SubvolumeOps, vm_disks: &Path, uid: u32) -> Drai
         return Drained::default();
     }
     match Trash::open(ops, vm_disks, uid) {
-        Ok(trash) => trash.drain(&|| ()),
+        Ok(trash) => {
+            trash.mark_all_on_a_new_boot();
+            trash.drain(&|| ())
+        }
         Err(error) => {
             debug!(vm_disks = %vm_disks.display(), %error, "cannot use the store's trash");
             Drained::default()
@@ -919,6 +971,26 @@ mod tests {
             !left.exists(),
             "an entry whose mark a crash lost outlived the next boot's first reclaim"
         );
+    }
+
+    /// Only the first reclaim of a boot lists every bucket: the next lists none but the
+    /// marked ones, here none.
+    #[test]
+    fn only_the_first_reclaim_of_a_boot_lists_every_bucket() {
+        let (_root, vm_disks, ops) = modelled();
+        let lists = || ops.lists.load(Ordering::SeqCst);
+        reclaim(&ops, &vm_disks, euid());
+        assert_eq!(lists(), 2 * BUCKETS, "the first reclaim of a boot");
+        reclaim(&ops, &vm_disks, euid());
+        assert_eq!(
+            lists(),
+            2 * BUCKETS,
+            "a second reclaim of the boot listed buckets"
+        );
+        ops.crash(&vm_disks);
+        reclaim(&ops, &vm_disks, euid());
+        assert_eq!(lists(), 4 * BUCKETS, "the first reclaim of the next boot");
+        ops.assert_every_entry_was_marked();
     }
 
     /// A drain that cannot clear a mark ends, and leaves the mark for the next drain.
