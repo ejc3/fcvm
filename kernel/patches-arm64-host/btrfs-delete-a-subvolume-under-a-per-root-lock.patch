@@ -1,0 +1,274 @@
+From d2ff63225266f2f9c59ce4de2f6c0028813142e7 Mon Sep 17 00:00:00 2001
+From: ejc3 <ejc3@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 05:36:25 +0000
+Subject: [PATCH] btrfs: delete a subvolume under a per-root lock, not
+ subvol_sem for write
+
+btrfs_delete_subvolume() takes fs_info->subvol_sem for write. Snapshot
+creation holds it for read across create_snapshot(), which commits a
+transaction and waits for the commit to complete. A delete therefore
+waits for every snapshot in flight to be on disk, and while it waits,
+rwsem's writer preference queues every new snapshot and subvolume
+creation behind it. On a host that creates and deletes snapshots of one
+template subvolume concurrently, every delete costs one full commit of
+stalled creations, although none of those snapshots involves the
+subvolume being deleted.
+
+What the write lock protects is per subvolume:
+
+- the snapshot source must not be deleted between create_snapshot()'s
+  refs check and create_pending_snapshot() copying its root item in the
+  commit (7081929ab257, 3324d0547861);
+- the parent of a new subvolume or snapshot must not be deleted between
+  btrfs_mksubvol()'s refs check and the new link being added, or
+  may_destroy_subvol() passes and the new subvolume is orphaned in a dead
+  root;
+- the same for a subvolume link renamed into or out of a directory of the
+  subvolume being deleted, and for a subvolume deleted from one of its
+  directories. (A rename that starts after the delete has finished is
+  covered by neither lock: btrfs_rename() does not check the destination
+  root's refs as btrfs_mksubvol() does, before and after this patch.)
+
+Add a per-root rw_semaphore, delete_sem. btrfs_delete_subvolume() takes
+it for write on the subvolume it deletes and for read on the parent
+root. btrfs_mksubvol() takes it for read on the parent root and on the
+snapshot source, and holds it until the new subvolume is linked, which
+for a snapshot is after the commit. The rename paths that already take
+subvol_sem when a subvolume link moves take it for read on both parent
+roots. Two are always taken in increasing root id order. All are taken
+after subvol_sem and before any transaction is started, the order
+subvol_sem already has.
+
+btrfs_delete_subvolume() keeps subvol_sem, for read, so it stays
+excluded from the operations that take subvol_sem for write: quota
+enable and disable, BTRFS_IOC_SUBVOL_SETFLAGS (whose read-modify-write
+of the root flags outside root_item_lock would otherwise race with
+setting BTRFS_ROOT_SUBVOL_DEAD) and BTRFS_IOC_SET_RECEIVED_SUBVOL. Send
+and swapfile activation are unchanged: they are excluded through
+root_item_lock, send_in_progress and nr_swapfiles. Deletions of
+unrelated subvolumes can now run concurrently; each changes only its own
+root item, its link in its parent and tree root, orphan and UUID tree
+items, all under tree locks, as concurrent subvolume creations already
+do.
+
+Signed-off-by: ejc3 <ejc3@users.noreply.github.com>
+---
+ fs/btrfs/btrfs_inode.h |  4 +++
+ fs/btrfs/ctree.h       | 11 +++++++
+ fs/btrfs/disk-io.c     |  1 +
+ fs/btrfs/inode.c       | 73 +++++++++++++++++++++++++++++++++++++++---
+ fs/btrfs/ioctl.c       | 11 +++++--
+ 5 files changed, 93 insertions(+), 7 deletions(-)
+
+diff --git a/fs/btrfs/btrfs_inode.h b/fs/btrfs/btrfs_inode.h
+index a1bc1eb2ff31..6146d968c524 100644
+--- a/fs/btrfs/btrfs_inode.h
++++ b/fs/btrfs/btrfs_inode.h
+@@ -531,6 +531,10 @@ int btrfs_add_link(struct btrfs_trans_handle *trans,
+ 		   struct btrfs_inode *parent_inode, struct btrfs_inode *inode,
+ 		   const struct fscrypt_str *name, bool add_backref, u64 index);
+ int btrfs_delete_subvolume(struct btrfs_inode *dir, struct dentry *dentry);
++void btrfs_lock_subvol_pair(struct btrfs_root *a, bool write_a,
++			    struct btrfs_root *b);
++void btrfs_unlock_subvol_pair(struct btrfs_root *a, bool write_a,
++			      struct btrfs_root *b);
+ int btrfs_truncate_block(struct btrfs_inode *inode, u64 offset, u64 start, u64 end);
+ 
+ int btrfs_start_delalloc_snapshot(struct btrfs_root *root, bool in_reclaim_context);
+diff --git a/fs/btrfs/ctree.h b/fs/btrfs/ctree.h
+index 00d4c4184e76..3f88e47f5983 100644
+--- a/fs/btrfs/ctree.h
++++ b/fs/btrfs/ctree.h
+@@ -286,6 +286,17 @@ struct btrfs_root {
+ 	 * root_item_lock.
+ 	 */
+ 	int dedupe_in_progress;
++	/*
++	 * Held for write by btrfs_delete_subvolume() of this subvolume, and for
++	 * read by every operation that must not see this subvolume deleted
++	 * under it: creating a subvolume or snapshot in one of its directories,
++	 * snapshotting it, renaming a subvolume into or out of one of its
++	 * directories, and deleting a subvolume from one of its directories.
++	 * Taken after fs_info->subvol_sem and before starting a transaction.
++	 * Two of them are taken in increasing root id order, see
++	 * btrfs_lock_subvol_pair().
++	 */
++	struct rw_semaphore delete_sem;
+ 	/* For exclusion of snapshot creation and nocow writes */
+ 	struct btrfs_drew_lock snapshot_lock;
+ 
+diff --git a/fs/btrfs/disk-io.c b/fs/btrfs/disk-io.c
+index b25028ba74f6..318feebeb0e5 100644
+--- a/fs/btrfs/disk-io.c
++++ b/fs/btrfs/disk-io.c
+@@ -693,6 +693,7 @@ static struct btrfs_root *btrfs_alloc_root(struct btrfs_fs_info *fs_info,
+ 	}
+ 
+ 	spin_lock_init(&root->root_item_lock);
++	init_rwsem(&root->delete_sem);
+ 	btrfs_qgroup_init_swapped_blocks(&root->swapped_blocks);
+ #ifdef CONFIG_BTRFS_DEBUG
+ 	INIT_LIST_HEAD(&root->leak_list);
+diff --git a/fs/btrfs/inode.c b/fs/btrfs/inode.c
+index 9cc5464d05fe..6c7f84973cf3 100644
+--- a/fs/btrfs/inode.c
++++ b/fs/btrfs/inode.c
+@@ -4736,6 +4736,50 @@ static void btrfs_prune_dentries(struct btrfs_root *root)
+ 	}
+ }
+ 
++static void lock_delete_sem(struct btrfs_root *root, bool write, int subclass)
++{
++	if (write)
++		down_write_nested(&root->delete_sem, subclass);
++	else
++		down_read_nested(&root->delete_sem, subclass);
++}
++
++static void unlock_delete_sem(struct btrfs_root *root, bool write)
++{
++	if (write)
++		up_write(&root->delete_sem);
++	else
++		up_read(&root->delete_sem);
++}
++
++/*
++ * Take delete_sem of @a (for write if @write_a, else for read) and of @b (for
++ * read; @b may be NULL or equal to @a, then it is taken once) in increasing
++ * root id order, so that two tasks each taking two of them cannot deadlock.
++ * The caller holds fs_info->subvol_sem and no transaction handle.
++ */
++void btrfs_lock_subvol_pair(struct btrfs_root *a, bool write_a,
++			    struct btrfs_root *b)
++{
++	if (!b || b == a) {
++		lock_delete_sem(a, write_a, 0);
++	} else if (btrfs_root_id(a) < btrfs_root_id(b)) {
++		lock_delete_sem(a, write_a, 0);
++		lock_delete_sem(b, false, SINGLE_DEPTH_NESTING);
++	} else {
++		lock_delete_sem(b, false, 0);
++		lock_delete_sem(a, write_a, SINGLE_DEPTH_NESTING);
++	}
++}
++
++void btrfs_unlock_subvol_pair(struct btrfs_root *a, bool write_a,
++			      struct btrfs_root *b)
++{
++	if (b && b != a)
++		unlock_delete_sem(b, false);
++	unlock_delete_sem(a, write_a);
++}
++
+ int btrfs_delete_subvolume(struct btrfs_inode *dir, struct dentry *dentry)
+ {
+ 	struct btrfs_root *root = dir->root;
+@@ -4748,7 +4792,18 @@ int btrfs_delete_subvolume(struct btrfs_inode *dir, struct dentry *dentry)
+ 	u64 qgroup_reserved = 0;
+ 	int ret;
+ 
+-	down_write(&fs_info->subvol_sem);
++	/*
++	 * subvol_sem is taken for read: it keeps out the operations that take
++	 * it for write (quota enable and disable, setting subvolume flags or
++	 * the received UUID). Snapshot and subvolume creation, rename and
++	 * other deletions also hold it for read; the ones that involve @dest
++	 * or @root are excluded by the per-root delete_sem: for write on @dest,
++	 * so nothing snapshots it, creates or renames a subvolume into or out
++	 * of it, or deletes a subvolume from it until this ends, and for read
++	 * on @root, so @root is not deleted while we remove our link from it.
++	 */
++	down_read(&fs_info->subvol_sem);
++	btrfs_lock_subvol_pair(dest, true, root);
+ 
+ 	/*
+ 	 * Don't allow to delete a subvolume with send in progress. This is
+@@ -4868,7 +4923,8 @@ out_undead:
+ 		spin_unlock(&dest->root_item_lock);
+ 	}
+ out_up_write:
+-	up_write(&fs_info->subvol_sem);
++	btrfs_unlock_subvol_pair(dest, true, root);
++	up_read(&fs_info->subvol_sem);
+ 	if (!ret) {
+ 		d_invalidate(dentry);
+ 		btrfs_prune_dentries(dest);
+@@ -8284,8 +8340,10 @@ static int btrfs_rename_exchange(struct inode *old_dir,
+ 
+ 	/* close the race window with snapshot create/destroy ioctl */
+ 	if (old_ino == BTRFS_FIRST_FREE_OBJECTID ||
+-	    new_ino == BTRFS_FIRST_FREE_OBJECTID)
++	    new_ino == BTRFS_FIRST_FREE_OBJECTID) {
+ 		down_read(&fs_info->subvol_sem);
++		btrfs_lock_subvol_pair(root, false, dest);
++	}
+ 
+ 	/*
+ 	 * For each inode:
+@@ -8496,8 +8554,10 @@ out_fail:
+ 	ret = ret ? ret : ret2;
+ out_notrans:
+ 	if (new_ino == BTRFS_FIRST_FREE_OBJECTID ||
+-	    old_ino == BTRFS_FIRST_FREE_OBJECTID)
++	    old_ino == BTRFS_FIRST_FREE_OBJECTID) {
++		btrfs_unlock_subvol_pair(root, false, dest);
+ 		up_read(&fs_info->subvol_sem);
++	}
+ 
+ 	fscrypt_free_filename(&new_fname);
+ 	fscrypt_free_filename(&old_fname);
+@@ -8608,6 +8668,7 @@ static int btrfs_rename(struct mnt_idmap *idmap,
+ 	if (old_ino == BTRFS_FIRST_FREE_OBJECTID) {
+ 		/* Close the race window with snapshot create/destroy ioctl */
+ 		down_read(&fs_info->subvol_sem);
++		btrfs_lock_subvol_pair(root, false, dest);
+ 		/*
+ 		 * 1 to remove old root ref
+ 		 * 1 to remove old root backref
+@@ -8786,8 +8847,10 @@ out_fail:
+ 	ret2 = btrfs_end_transaction(trans);
+ 	ret = ret ? ret : ret2;
+ out_notrans:
+-	if (old_ino == BTRFS_FIRST_FREE_OBJECTID)
++	if (old_ino == BTRFS_FIRST_FREE_OBJECTID) {
++		btrfs_unlock_subvol_pair(root, false, dest);
+ 		up_read(&fs_info->subvol_sem);
++	}
+ 	if (flags & RENAME_WHITEOUT)
+ 		btrfs_new_inode_args_destroy(&whiteout_args);
+ out_whiteout_inode:
+diff --git a/fs/btrfs/ioctl.c b/fs/btrfs/ioctl.c
+index 5245ee041379..6911ef2fefe4 100644
+--- a/fs/btrfs/ioctl.c
++++ b/fs/btrfs/ioctl.c
+@@ -920,9 +920,15 @@ static noinline int btrfs_mksubvol(struct dentry *parent,
+ 		goto out_dput;
+ 
+ 	down_read(&fs_info->subvol_sem);
++	/*
++	 * Keep the parent subvolume and the snapshot source from being deleted
++	 * until the new subvolume is linked in, which for a snapshot is in the
++	 * transaction commit.
++	 */
++	btrfs_lock_subvol_pair(BTRFS_I(dir)->root, false, snap_src);
+ 
+ 	if (btrfs_root_refs(&BTRFS_I(dir)->root->root_item) == 0)
+-		goto out_up_read;
++		goto out_unlock;
+ 
+ 	if (snap_src)
+ 		ret = create_snapshot(snap_src, dir, dentry, readonly, inherit);
+@@ -931,7 +937,8 @@ static noinline int btrfs_mksubvol(struct dentry *parent,
+ 
+ 	if (!ret)
+ 		fsnotify_mkdir(dir, dentry);
+-out_up_read:
++out_unlock:
++	btrfs_unlock_subvol_pair(BTRFS_I(dir)->root, false, snap_src);
+ 	up_read(&fs_info->subvol_sem);
+ out_dput:
+ 	end_creating(dentry);
+-- 
+2.43.0
+

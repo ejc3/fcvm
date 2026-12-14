@@ -219,6 +219,31 @@ again. `a_vcpu_restored_in_its_nested_guests_context_loads_a_shadow_stage_2` run
 `kvm_vcpu_load_hw_mmu()` in a harness and fails without the patch;
 `test_nested_clone_of_l1_snapshotted_while_l2_runs_keeps_l2_interrupts` is the runtime side.
 
+`kernel/patches-arm64-host/btrfs-delete-a-subvolume-under-a-per-root-lock.patch`, linked
+from `kernel/patches-x86-host` as `0004-...`, stops a subvolume delete from waiting for every
+snapshot in flight. In 7.3.8 `btrfs_delete_subvolume()` takes the filesystem-wide
+`subvol_sem` for write, and every snapshot creation holds it for read across its
+transaction commit. Each VM stop (the rmdir of a clone's `disks/` subvolume) therefore waits
+for the commits of all VM starts in flight, and rwsem writer preference queues every new
+start behind that delete. The patch gives each btrfs root a `delete_sem`. A delete holds it
+for write on the subvolume it deletes and for read on the parent. A subvolume or snapshot
+creation holds it for read on the parent and on the snapshot source until the new subvolume
+is linked. A rename that moves a subvolume link holds it for read on both parents. Two are
+taken in increasing root id order. The delete keeps `subvol_sem`, for read, so quota enable
+and disable, `BTRFS_IOC_SUBVOL_SETFLAGS` and `BTRFS_IOC_SET_RECEIVED_SUBVOL` still exclude
+it. Upstream still takes the write lock there (7.4-rc7). The patch has not been sent upstream.
+It was checked on 7.3.8 kernels with `PROVE_LOCKING`, `DEBUG_ATOMIC_SLEEP` and `BTRFS_ASSERT`
+in KVM guests. A stress test raced snapshots, subvolume creations, renames, sends and
+read-only toggles in a directory inside a subvolume against deletes of that subvolume (48
+threads, 10 rounds of 60 s). 7.3.8 and the patched kernel passed every round with no
+orphaned root, a clean `btrfs check --readonly` and no lockdep report. The patch without its
+`btrfs_mksubvol()` hunk aborted a transaction in `create_pending_snapshot()` (-ENOENT) less
+than a second into the first round. fstests `-g subvol -g snapshot` plus the 26 btrfs tests
+that delete a subvolume, 70 tests, failed the same two (btrfs/012, btrfs/339) on both
+kernels. A rename can still move a subvolume link into a subvolume whose delete has already
+finished, which orphans the moved subvolume; that is in 7.3.8 and 7.4-rc7 with or without
+the patch and is not fixed here.
+
 The gpu profile applies `kernel/patches-gpu-7.3` on both arches: the
 fuse attribute patch, linked, plus one Kconfig patch that gives
 `CONFIG_MMU_NOTIFIER` a prompt. NVIDIA's nvidia-uvm needs MMU notifiers, the
