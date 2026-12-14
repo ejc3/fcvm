@@ -987,6 +987,7 @@ impl WorkingSetPersistence {
         let (learned_pages, changed) = self.store.finish_recording_outcome(&observed, covered);
         if learned_pages > 0
             || changed
+            || self.store.has_unpublished_changes()
             || self
                 .store
                 .unpublished
@@ -1128,6 +1129,12 @@ pub struct WorkingSetStore {
     /// count on disk, so servers that record at the same time sum their recordings.
     local_tier_completed: [std::sync::atomic::AtomicU64; TIERS],
     published_tier_completed: [std::sync::atomic::AtomicU64; TIERS],
+    /// Monotonic version bumped under `known` whenever local in-memory state changes, and the
+    /// highest version confirmed written (or matching disk) for the current snapshot generation.
+    /// When `dirty_version > published_version` (e.g. after a transient write error), the next
+    /// recording finish prompts the persistence worker even if that recording itself is a no-op.
+    dirty_version: std::sync::atomic::AtomicU64,
+    published_version: std::sync::atomic::AtomicU64,
     /// The last publication attempt was skipped because the sidecar was busy;
     /// [`WorkingSetPersistence::retry_if_unpublished`] tries again.
     unpublished: std::sync::atomic::AtomicBool,
@@ -1266,6 +1273,8 @@ impl WorkingSetStore {
             in_flight: std::sync::atomic::AtomicU64::new(0),
             local_tier_completed: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
             published_tier_completed: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
+            dirty_version: std::sync::atomic::AtomicU64::new(0),
+            published_version: std::sync::atomic::AtomicU64::new(0),
             unpublished: std::sync::atomic::AtomicBool::new(false),
             known: Mutex::new(known),
         })
@@ -1403,6 +1412,24 @@ impl WorkingSetStore {
             .unwrap_or(0)
     }
 
+    /// Whether the in-memory union has changes not yet confirmed published to disk.
+    fn has_unpublished_changes(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.dirty_version.load(SeqCst) > self.published_version.load(SeqCst)
+    }
+
+    fn log_frozen(&self, known: &PageSet) {
+        info!(
+            target: "uffd",
+            path = %self.path.display(),
+            working_set_key = %self.workload,
+            pages = known.len(),
+            frozen_tiers = known.frozen_tier_count(),
+            "froze the recorded working set: no clone of this snapshot generation records \
+             into it now; to re-record, stop the serve, delete the sidecar and start it again"
+        );
+    }
+
     /// A recorder for one more clone, or None when the set takes no more recordings: every
     /// tier already holds [`RECORDING_CLONES`] covering recordings, or the least-covered tier
     /// plus in-flight recorders in this server reaches [`RECORDING_CLONES`]. The clone gives
@@ -1448,15 +1475,7 @@ impl WorkingSetStore {
                 }
             }
             if !was_all_frozen && known.all_tiers_frozen() {
-                info!(
-                    target: "uffd",
-                    path = %self.path.display(),
-                    working_set_key = %self.workload,
-                    pages = known.len(),
-                    frozen_tiers = known.frozen_tier_count(),
-                    "froze the recorded working set: no clone of this snapshot generation records \
-                     into it now; to re-record, stop the serve, delete the sidecar and start it again"
-                );
+                self.log_frozen(&known);
             }
         }
         // Saturating: a recorder made by `recorder()` rather than admitted holds no slot. A
@@ -1470,6 +1489,7 @@ impl WorkingSetStore {
             n = current;
         }
         if added > 0 || changed {
+            self.dirty_version.fetch_add(1, SeqCst);
             self.resplit_after_change(&known);
         }
         (added, changed)
@@ -1493,6 +1513,8 @@ impl WorkingSetStore {
         // An unchanged union keeps its split: a new one would put the next clone's split back
         // on its fault path until the thread finished.
         if added > 0 || made_earlier {
+            self.dirty_version
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.resplit_after_change(&known);
         }
         added
@@ -1542,15 +1564,25 @@ impl WorkingSetStore {
         observed: &PageSet,
         nonblocking_sidecar: bool,
     ) -> Result<Option<MergeOutcome>> {
+        self.merge_and_persist_with(observed, nonblocking_sidecar, write_set)
+    }
+
+    fn merge_and_persist_with(
+        &self,
+        observed: &PageSet,
+        nonblocking_sidecar: bool,
+        write: impl FnOnce(&Path, &PageSet, &ImageKey, u64) -> Result<()>,
+    ) -> Result<Option<MergeOutcome>> {
         use std::sync::atomic::Ordering::SeqCst;
         // The union and this server's per-tier counts of covering recordings are read together:
         // `finish_recording` adds a recording's pages and its counts under this mutex, so a
         // publication never counts a recording whose pages it does not write.
-        let (merged, local) = {
+        let (merged, local, dirty_version) = {
             let known = self.known.lock().expect("working set mutex");
             (
                 known.clone(),
                 std::array::from_fn::<u64, TIERS, _>(|t| self.local_tier_completed[t].load(SeqCst)),
+                self.dirty_version.load(SeqCst),
             )
         };
 
@@ -1642,7 +1674,7 @@ impl WorkingSetStore {
         let superseded = !self.image_is_still_ours();
         let persisted = changed && !superseded;
         let result = if persisted {
-            write_set(&self.path, &out, &self.key, self.mem_len)
+            write(&self.path, &out, &self.key, self.mem_len)
         } else {
             Ok(())
         };
@@ -1650,6 +1682,7 @@ impl WorkingSetStore {
             for (t, &count) in local.iter().enumerate() {
                 self.published_tier_completed[t].fetch_max(count, SeqCst);
             }
+            self.published_version.fetch_max(dirty_version, SeqCst);
         }
 
         // Release explicitly, so both locks demonstrably span the whole identity-check and
@@ -1658,13 +1691,26 @@ impl WorkingSetStore {
         lock.unlock().map_err(|(_, err)| err).ok();
         generation_lock.unlock().map_err(|(_, err)| err).ok();
 
-        // Reconcile the in-memory union against the authoritative published set: tiers frozen
-        // on disk replace our local copy of those tiers, and unfrozen tiers union as before.
-        {
+        // Reconcile the in-memory union against the authoritative committed disk set: on
+        // success `out` is what disk now holds; on write error only `on_disk` was committed,
+        // so unpersisted `out` must not freeze tiers or drop concurrent open-tier observations;
+        // on supersession disk belongs to a new snapshot generation and is ignored.
+        let reconcile_target = if superseded {
+            None
+        } else if result.is_ok() {
+            Some(&out)
+        } else {
+            on_disk.as_ref()
+        };
+        if let Some(target) = reconcile_target {
             let mut known = self.known.lock().expect("working set mutex");
-            let (synced_added, synced_changed) = known.sync_from_published(&out);
+            let was_all_frozen = known.all_tiers_frozen();
+            let (synced_added, synced_changed) = known.sync_from_published(target);
             for t in 0..TIERS {
                 self.tier_completed[t].fetch_max(known.tier_recordings[t], SeqCst);
+            }
+            if !was_all_frozen && known.all_tiers_frozen() {
+                self.log_frozen(&known);
             }
             if synced_added > 0 || synced_changed {
                 self.resplit_after_change(&known);
@@ -3256,14 +3302,18 @@ mod tests {
     #[test]
     fn a_publication_reads_the_pages_and_the_count_together() {
         let source = include_str!("working_set.rs");
-        let merge = &source[source.find("fn merge_and_persist_inner(").unwrap()..];
+        let inner = &source[source.find("fn merge_and_persist_inner(").unwrap()..];
+        let inner = &inner[..inner.find("\n    }\n").unwrap()];
+        assert!(inner.contains("self.merge_and_persist_with("), "{inner}");
+        let merge = &source[source.find("fn merge_and_persist_with(").unwrap()..];
         let merge = &merge[..merge.find("\n    }\n").unwrap()];
         let block = &merge[merge
-            .find("let (merged, local) = {")
-            .expect("the union and the counts are not read in one block")..];
+            .find("let (merged, local, dirty_version) = {")
+            .expect("the union, counts, and dirty version are not read in one block")..];
         let block = &block[..block.find("\n        };").unwrap()];
         assert!(block.contains("self.known.lock()"), "{block}");
         assert!(block.contains("self.local_tier_completed"), "{block}");
+        assert!(block.contains("self.dirty_version"), "{block}");
         assert_eq!(
             merge.matches("self.local_tier_completed").count(),
             1,
@@ -3277,6 +3327,7 @@ mod tests {
                 .find("self.local_tier_completed[tier].fetch_add")
                 .unwrap()
         );
+        assert!(lock < finish.find("self.dirty_version.fetch_add").unwrap());
     }
 
     /// A publication that fails (here: a directory stands where the sidecar goes, which root
@@ -3735,4 +3786,155 @@ mod tests {
             "tier 0 did not freeze after three faulting recordings and one zero-miss recording"
         );
     }
+
+    /// After a transient write error leaves a dirty union only in memory (`unpublished` is
+    /// false so the 10 s progress tick does not spam permanent errors), a subsequent
+    /// recording finish that makes no new changes still prompts the worker to publish the
+    /// dirty union once I/O recovers.
+    #[test]
+    fn a_later_no_op_recording_retries_a_dirty_union_after_write_error() {
+        let (_dir, mem, config, lock, mem_len) = bound_fixture();
+        let store = Arc::new(
+            WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED).unwrap(),
+        );
+        let persistence = WorkingSetPersistence::new(Arc::clone(&store)).unwrap();
+        let one_sec = covered_tiers(Duration::from_secs(1), false);
+
+        // Block publication with a non-empty directory at `store.path` (fails rename even as
+        // root) while 4 short recordings freeze tier 0 locally.
+        std::fs::create_dir(&store.path).unwrap();
+        std::fs::write(store.path.join("occupied"), b"").unwrap();
+        for g in 0..RECORDING_CLONES {
+            let mut recorder = store.admit_recorder().unwrap();
+            recorder.insert_range_at(g * GRANULE, GRANULE, 1);
+            persistence.finish("vm-fail", recorder, one_sec);
+            assert!(persistence.drain(Duration::from_secs(10)));
+        }
+        assert!(
+            !store.unpublished.load(std::sync::atomic::Ordering::SeqCst),
+            "write errors must not set the lock-contention retry flag"
+        );
+
+        // I/O recovers. A fifth 1 s recording touches only frozen tier 0 (no-op locally).
+        std::fs::remove_dir_all(&store.path).unwrap();
+        let mut fifth = store.admit_recorder().unwrap();
+        fifth.insert_range_at(10 * GRANULE, GRANULE, 1);
+        persistence.finish("vm-retry", fifth, one_sec);
+        assert!(persistence.drain(Duration::from_secs(10)));
+
+        let reloaded =
+            WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED).unwrap();
+        assert_eq!(
+            reloaded.to_prefetch().len(),
+            RECORDING_CLONES,
+            "dirty union was not published on the next recording finish after write recovery"
+        );
+    }
+
+    /// A failed write must not treat its unpersisted output as authoritative on disk: a
+    /// concurrent clone's observation in a tier that is still open on disk must survive in
+    /// memory, and the tier must not be frozen locally from a write that failed.
+    #[test]
+    fn a_failed_write_does_not_freeze_or_drop_concurrent_tier_pages() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (_dir, mem, config, lock, mem_len) = bound_fixture();
+        let one_sec = covered_tiers(Duration::from_secs(1), false);
+
+        // Open `stale` before disk reaches 3 recordings in tier 0.
+        let stale =
+            WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED).unwrap();
+        let writer =
+            WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED).unwrap();
+        for g in 0..(RECORDING_CLONES - 1) {
+            let mut recorder = writer.admit_recorder().unwrap();
+            recorder.insert_range_at(g * GRANULE, GRANULE, 1);
+            writer.finish_recording(&recorder, one_sec);
+        }
+        writer.merge_and_persist(&PageSet::empty(mem_len)).unwrap();
+
+        // `stale` records 1 completion (would freeze tier 0 if persisted). While the write is
+        // in flight, a second clone adds granule 5 to still-open tier 0, and the write fails.
+        let mut first = stale.admit_recorder().unwrap();
+        first.insert_range_at(4 * GRANULE, GRANULE, 1);
+        stale.finish_recording(&first, one_sec);
+
+        let err = stale.merge_and_persist_with(
+            &PageSet::empty(mem_len),
+            false,
+            |_path, _set, _key, _len| {
+                let mut concurrent = stale.admit_recorder().unwrap();
+                concurrent.insert_range_at(5 * GRANULE, GRANULE, 1);
+                stale.finish_recording(&concurrent, one_sec);
+                anyhow::bail!("simulated write failure")
+            },
+        );
+        assert!(err.is_err());
+        assert!(
+            stale.to_prefetch().contains(5),
+            "failed write discarded a concurrent clone's page in an open tier"
+        );
+        assert!(
+            stale.tier_completed[0].load(SeqCst) < RECORDING_CLONES,
+            "failed write froze tier 0 locally even though disk still has 3 recordings"
+        );
+    }
+
+    /// A serve that learns every tier froze from another serve's publication emits the
+    /// freeze log once, matching the local-freeze transition.
+    #[test]
+    fn reconciling_a_remote_freeze_logs_the_freeze_once() {
+        #[derive(Clone, Default)]
+        struct Captured(Arc<Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Captured {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+            type Writer = Captured;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let (_dir, mem, config, lock, mem_len) = bound_fixture();
+        let peer =
+            WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED).unwrap();
+        let writer =
+            WorkingSetStore::open(&mem, mem_len, &config, &lock, &WorkingSetKey::UNKEYED).unwrap();
+        for g in 0..RECORDING_CLONES {
+            let recorder = writer.admit_recorder().unwrap();
+            writer.finish_recording(&one_page(recorder, g), [true; TIERS]);
+        }
+        writer.merge_and_persist(&PageSet::empty(mem_len)).unwrap();
+
+        let captured = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(captured.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            peer.merge_and_persist(&PageSet::empty(mem_len)).unwrap();
+            peer.merge_and_persist(&PageSet::empty(mem_len)).unwrap();
+        });
+
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            log.matches("froze the recorded working set").count(),
+            1,
+            "expected one freeze log on remote-freeze reconciliation; captured: {log}"
+        );
+    }
 }
+
+#[cfg(test)]
+#[path = "working_set_proof.rs"]
+mod working_set_proof;
