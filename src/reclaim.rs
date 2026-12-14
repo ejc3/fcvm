@@ -1500,7 +1500,7 @@ fn reader_boot(read: impl FnOnce() -> Result<Option<PathBuf>>) -> Option<PathBuf
 }
 
 /// Whether `name` is a VM id: `vm-` and 32 lowercase hex digits (`generate_vm_id`).
-fn is_vm_id(name: &str) -> bool {
+pub(crate) fn is_vm_id(name: &str) -> bool {
     name.strip_prefix("vm-").is_some_and(|hex| {
         hex.len() == 32
             && hex
@@ -1545,8 +1545,7 @@ async fn reclaim_records_as(records: &Records, scan: DiskScan) -> Reclaimed {
     }
     remove_earlier_boots_as(records, scan.euid);
     done.add(reclaim_disk_dirs_with(records, scan, || {}).await);
-    // What a drain left in a marked bucket (another drain held the lock, or the drain reached
-    // its cap) goes here at the latest. It reads the marks, not every bucket.
+    // What earlier retires of this user left goes here at the latest.
     crate::storage::vm_disks::VmDiskStore::open(&records.data_dir, scan.euid)
         .reclaim()
         .await;

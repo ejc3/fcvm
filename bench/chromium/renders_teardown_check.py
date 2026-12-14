@@ -72,12 +72,19 @@ def files_under(root):
     return found
 
 
+HEX32 = re.compile(r"[0-9a-f]{32}")
+
+
 def store_internal(name):
-    """Whether `name` is the store's own (`VmDiskStore::is_internal`): its `.pool` directory
-    of locks and marks, or a retired disk directory (`.trash-<vm_id>`, which a drain deletes
-    after teardown renamed it), exactly. Any other name, dot names included, may be a VM's
-    or something a VM was given."""
-    return name == ".pool" or name.startswith(".trash-")
+    """Whether `name` is one of the names the store keeps for itself
+    (`VmDiskStore::is_internal`), exactly: `.pool`, a retired disk directory (`.trash-vm-` and
+    32 lowercase hex digits) or a staging name of `.pool` (`.trash-pool-` and 32 of them). Any
+    other name, dot names and other `.trash-` names included, may be a VM's or something a VM
+    was given."""
+    if name == ".pool":
+        return True
+    return any(name.startswith(prefix) and HEX32.fullmatch(name[len(prefix):])
+               for prefix in (".trash-vm-", ".trash-pool-"))
 
 
 def vm_dirs(root):

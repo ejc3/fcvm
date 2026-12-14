@@ -730,24 +730,6 @@ fn reads_of(trace: &Trace, roots: &[Root]) -> Reads {
     reads
 }
 
-/// The buckets of the store's `vm-disks` that a start listed (`<data>/vm-disks/<hex>`): the
-/// trash of a bucket is read there. A start lists none of them; a reclaim lists the buckets
-/// a retire marked.
-fn vm_disk_buckets_listed(reads: &Reads) -> BTreeSet<String> {
-    reads
-        .keys()
-        .filter(|dir| {
-            dir.strip_prefix("<data>/vm-disks/").is_some_and(|bucket| {
-                (1..=2).contains(&bucket.len())
-                    && bucket
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            })
-        })
-        .cloned()
-        .collect()
-}
-
 /// A directory a start is known to list once per VM alive, with the issue that tracks it.
 /// The entry is checked both ways: the listing is not reported, and an entry whose
 /// directory no longer grows fails the test until the entry is removed.
@@ -1616,25 +1598,6 @@ mod judging {
                 )
             })
             .collect()
-    }
-
-    #[test]
-    fn a_listing_of_a_bucket_of_vm_disks_is_found_and_no_other() {
-        let listed = reads(&[
-            ("<data>/vm-disks/3c", 2),
-            ("<data>/vm-disks/f", 1),
-            ("<data>/vm-disks", 4),
-            ("<data>/vm-disks/3c/vm-1", 3),
-            ("<data>/vm-disks/.pool", 3),
-            ("<data>/state/vms/3c", 1),
-        ]);
-        assert_eq!(
-            vm_disk_buckets_listed(&listed),
-            BTreeSet::from([
-                "<data>/vm-disks/3c".to_string(),
-                "<data>/vm-disks/f".to_string()
-            ])
-        );
     }
 
     fn roots() -> Vec<Root> {
@@ -3058,15 +3021,6 @@ mod start {
                 path: scopes_dir.clone(),
             },
         ];
-        // `vm-disks` is there before the base VM's launch, whose reclaim sweep reads the
-        // store's marks (`fcvm::storage::vm_disks`).
-        let vm_disks = data_dir.join("vm-disks");
-        std::fs::create_dir_all(&vm_disks)
-            .with_context(|| format!("creating {}", vm_disks.display()))?;
-        if let Some(user) = &runner.user {
-            std::os::unix::fs::chown(&vm_disks, Some(user.uid), Some(user.gid))
-                .with_context(|| format!("giving {} to {}", vm_disks.display(), user.name))?;
-        }
         let mut env: Vec<(&str, &str)> = vec![
             ("FCVM_DATA_DIR", data_dir_str.as_str()),
             (fcvm::cgroup::PARENT_ENV, scopes.as_str()),
@@ -3165,9 +3119,8 @@ mod start {
             // The first measured clone is one of the clones added; these are the others. They
             // are traced too: every traced start's creates are compared ([`judge_creates`]).
             let mut creates = vec![first_creates];
-            let mut every_start = vec![(format!("{clone}-m1"), beside_few.clone())];
             for index in 1..ADDED {
-                let (listed, made) = listings_of_one_start(
+                let (_, made) = listings_of_one_start(
                     &runner,
                     &snapshot,
                     &format!("{clone}-b{index}"),
@@ -3177,7 +3130,6 @@ mod start {
                     &mut running,
                 )
                 .await?;
-                every_start.push((format!("{clone}-b{index}"), listed));
                 creates.push(made);
             }
             let (beside_many, last_creates) = listings_of_one_start(
@@ -3192,7 +3144,6 @@ mod start {
             .await?;
 
             creates.push(last_creates);
-            every_start.push((format!("{clone}-m2"), beside_many.clone()));
             let listed = table(&beside_few, &beside_many);
             println!(
                 "entries a {network} start by {who} read from each directory, beside \
@@ -3293,17 +3244,6 @@ mod start {
                      a VM's sockets belong in its runtime directory\n",
                     sockets.join(", ")
                 ));
-            }
-            for (start, reads) in &every_start {
-                let buckets = vm_disk_buckets_listed(reads);
-                if !buckets.is_empty() {
-                    report.push_str(&format!(
-                        "start {start} listed {} buckets of vm-disks ({}): a start reads \
-                         only the buckets a teardown marked, none here\n",
-                        buckets.len(),
-                        buckets.into_iter().collect::<Vec<_>>().join(", ")
-                    ));
-                }
             }
             ensure!(report.is_empty(), "{report}{listed}\n{made}");
             Ok(())
