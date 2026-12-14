@@ -4589,6 +4589,25 @@ pub(crate) async fn remove_vm_dirs(runtime_dir: &Path, disk_dir: &Path) -> Resul
 /// Remove a directory of a VM (its runtime directory or its disk directory). A missing
 /// directory is not an error.
 pub(crate) async fn remove_runtime_dir(dir: &Path) -> Result<()> {
+    if crate::storage::disk::teardown_destroys_subvolumes() {
+        let disks = dir.join("disks");
+        if crate::storage::disk::is_btrfs_subvolume(&disks) {
+            let parent = dir.to_path_buf();
+            let destroyed = tokio::task::spawn_blocking(move || {
+                crate::storage::disk::destroy_subvolume_blocking(
+                    &parent,
+                    std::ffi::OsStr::new("disks"),
+                )
+            })
+            .await
+            .map_err(std::io::Error::other)
+            .and_then(|r| r);
+            if let Err(error) = destroyed {
+                warn!(dir = %disks.display(), %error,
+                    "BTRFS_IOC_SNAP_DESTROY_V2 of the disks subvolume failed; removing file by file");
+            }
+        }
+    }
     match tokio::fs::remove_dir_all(dir).await {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),

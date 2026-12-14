@@ -126,6 +126,63 @@ const BTRFS_IOC_SNAP_CREATE_V2: libc::c_ulong = ioc_write(
     std::mem::size_of::<BtrfsIoctlVolArgsV2>(),
 );
 
+/// `BTRFS_IOC_SNAP_DESTROY_V2`: `_IOW(BTRFS_IOCTL_MAGIC, 63, struct btrfs_ioctl_vol_args_v2)`.
+const BTRFS_IOC_SNAP_DESTROY_V2: libc::c_ulong = ioc_write(
+    BTRFS_IOCTL_MAGIC,
+    63,
+    std::mem::size_of::<BtrfsIoctlVolArgsV2>(),
+);
+
+/// Measurement switch (start-rate disk experiments, not for main): a subvolume that already
+/// holds `rootfs.raw` and nothing else. A clone's disk directory is then a subvolume snapshot
+/// of it, with no rename.
+pub const DISK_TEMPLATE_ENV: &str = "FCVM_DISK_TEMPLATE";
+
+/// Measurement switch (start-rate disk experiments, not for main): `1` makes teardown delete a
+/// VM's `disks` subvolume with one `BTRFS_IOC_SNAP_DESTROY_V2` instead of unlinking its files
+/// and removing the directory. Needs `user_subvol_rm_allowed` (or root).
+pub const TEARDOWN_DESTROY_ENV: &str = "FCVM_TEARDOWN_DESTROY";
+
+/// Whether [`TEARDOWN_DESTROY_ENV`] is `1`.
+pub fn teardown_destroys_subvolumes() -> bool {
+    std::env::var(TEARDOWN_DESTROY_ENV).is_ok_and(|v| v == "1")
+}
+
+/// Delete the subvolume `parent/name` with one `BTRFS_IOC_SNAP_DESTROY_V2` on `parent`. The
+/// kernel detaches it at once and leaves its extents to the cleaner thread.
+pub fn destroy_subvolume_blocking(parent: &Path, name: &std::ffi::OsStr) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let name = name.as_bytes();
+    if name.is_empty() || name.len() > BTRFS_SUBVOL_NAME_MAX || name.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a name a subvolume can have",
+        ));
+    }
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(parent)?;
+    let mut args = BtrfsIoctlVolArgsV2 {
+        fd: 0,
+        transid: 0,
+        flags: 0,
+        unused: [0; 4],
+        name: [0; BTRFS_SUBVOL_NAME_MAX + 1],
+    };
+    args.name[..name.len()].copy_from_slice(name);
+    let request: *mut BtrfsIoctlVolArgsV2 = &mut args;
+    // SAFETY: the descriptor is open for the duration of the call, and `args` is a
+    // `btrfs_ioctl_vol_args_v2` with a NUL-terminated name that outlives it.
+    let rc = unsafe { libc::ioctl(dir.as_raw_fd(), BTRFS_IOC_SNAP_DESTROY_V2 as _, request) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// `struct btrfs_ioctl_defrag_range_args` from linux/btrfs.h, 48 bytes.
 #[repr(C)]
 // The kernel reads the fields; Rust only writes them.
@@ -1120,15 +1177,24 @@ impl DiskManager {
                 .await
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
-        snapshot_subvolume(base_dir, &self.vm_dir)
+        let template = std::env::var_os(DISK_TEMPLATE_ENV)
+            .map(PathBuf::from)
+            .filter(|t| {
+                t.join("rootfs.raw").is_file() && disk_path == self.vm_dir.join("rootfs.raw")
+            });
+        let source = template.as_deref().unwrap_or(base_dir);
+        snapshot_subvolume(source, &self.vm_dir)
             .await
             .with_context(|| {
                 format!(
                     "snapshotting the subvolume {} as {}",
-                    base_dir.display(),
+                    source.display(),
                     self.vm_dir.display()
                 )
             })?;
+        if template.is_some() {
+            return Ok(());
+        }
         let source_name = self
             .base_rootfs
             .file_name()

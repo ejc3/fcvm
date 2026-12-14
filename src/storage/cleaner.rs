@@ -133,10 +133,17 @@ pub fn drop_deleted_subvolumes(path: &Path) -> Option<u32> {
     if !ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
+    // Measurement switch (start-rate disk experiments, not for main): no START_SYNC per stop.
+    if std::env::var(NO_KICK_ENV).is_ok_and(|v| v == "1") {
+        return None;
+    }
     ask(path, &crate::paths::data_dir(), || {
         std::process::Command::new("/proc/self/exe")
     })
 }
+
+/// `1` turns [`drop_deleted_subvolumes`] off: teardown asks btrfs for no commit.
+pub const NO_KICK_ENV: &str = "FCVM_NO_BTRFS_KICK";
 
 /// [`drop_deleted_subvolumes`] with the in-flight lock in `lock_dir` and the helper started
 /// by `helper` (a command to which the helper's arguments are added).
