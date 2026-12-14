@@ -1188,6 +1188,96 @@ async fn test_cloud_hypervisor_clone_keeps_the_snapshots_clock() -> Result<()> {
     Ok(())
 }
 
+/// A Cloud Hypervisor source's clock does not count the pause of its `snapshot create`
+/// (#2173), as on Firecracker. KVM's counter offsets do not move while a vCPU is out of
+/// KVM_RUN, so a Cloud Hypervisor that leaves them alone across a pause and resume in place
+/// gives the guest a counter ahead by the whole pause, and every timer that came due fires
+/// at once. The failpoint holds the paused source `HOLD` after the save, so the pause is
+/// at least that long whatever the save takes: the guest's uptime has to move by the host's
+/// time across the create less the pause. Measured before the fix on arm64: uptime moved
+/// with the host's time to within 0.02 s.
+///
+/// The guest's wall clock still matches the host's once the create returns: the source's
+/// resume steps it forward over the pause (`resume_paused_source`).
+///
+/// arm64 only: the x86_64 build keeps kvmclock running through a pause.
+#[cfg(target_arch = "aarch64")]
+#[tokio::test]
+async fn test_cloud_hypervisor_source_clock_stops_during_snapshot_create() -> Result<()> {
+    use std::time::{Duration, Instant};
+    const HOLD: Duration = Duration::from_secs(3);
+    // What the reads through exec add to the guest's side.
+    const SLACK: f64 = 0.5;
+
+    if !common::cloud_hypervisor_built()? {
+        return Ok(());
+    }
+    let (vm_name, _, snap, _) = common::unique_names("ch-srcclock");
+    let (mut baseline, baseline_pid) = ch_baseline(&vm_name).await?;
+
+    let measured: Result<(f64, f64, f64)> = async {
+        let before = guest_uptime(baseline_pid).await?;
+        let started = Instant::now();
+        let out = tokio::process::Command::new(common::find_fcvm_binary()?)
+            .args([
+                "snapshot",
+                "create",
+                "--pid",
+                &baseline_pid.to_string(),
+                "--tag",
+                &snap,
+            ])
+            .env(
+                "FCVM_FAILPOINT",
+                format!("snapshot.post_save_pre_resume:sleep:{}", HOLD.as_millis()),
+            )
+            .kill_on_drop(true)
+            .output()
+            .await
+            .context("running snapshot create")?;
+        let host = started.elapsed().as_secs_f64();
+        anyhow::ensure!(
+            out.status.success(),
+            "snapshot create failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let after = guest_uptime(baseline_pid).await?;
+        let guest_now: f64 = common::exec_in_vm(baseline_pid, &["date", "+%s.%N"])
+            .await?
+            .trim()
+            .parse()
+            .context("parsing the source's date")?;
+        let host_now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs_f64();
+        Ok((after - before, host, guest_now - host_now))
+    }
+    .await;
+    common::kill_process(baseline_pid).await;
+    let _ = tokio::time::timeout(Duration::from_secs(15), baseline.wait()).await;
+    let deleted = common::delete_snapshot(&snap).await;
+
+    let (moved, host, wall) = measured?;
+    deleted?;
+    println!(
+        "  source: host {host:.2} s across the create (held paused {} s), guest uptime moved \
+         {moved:.2} s, host minus guest {:.2} s; wall clock {wall:+.3} s from the host's after",
+        HOLD.as_secs(),
+        host - moved
+    );
+    assert!(
+        moved <= host - HOLD.as_secs_f64() + SLACK,
+        "the source's clock counted the pause: its uptime moved {moved:.2} s across a create \
+         that took {host:.2} s on the host and held it paused at least {} s",
+        HOLD.as_secs()
+    );
+    assert!(
+        wall.abs() < SLACK,
+        "the source's wall clock is {wall:+.3} s from the host's after the create"
+    );
+    Ok(())
+}
+
 /// A snapshot of a Cloud Hypervisor clone stands on its own: it restores after the snapshot
 /// the clone came from is deleted.
 ///
