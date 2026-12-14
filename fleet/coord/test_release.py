@@ -2230,7 +2230,7 @@ class LaneReleaseTests(unittest.TestCase):
                              "github.repository == 'ejc3/fcvm' && github.ref == 'refs/heads/main' && "
                              "(github.event_name != 'workflow_run' || (vars.FLEET_LAMBDA_LANE == 'on' && "
                              "github.event.workflow_run.conclusion == 'success' && "
-                             "github.event.workflow_run.event == 'push' && "
+                             "contains(fromJSON('[\"push\",\"workflow_dispatch\"]'), github.event.workflow_run.event) && "
                              "github.event.workflow_run.head_branch == 'main' && "
                              "github.event.workflow_run.head_repository.full_name == github.repository))", job)
         # Invariant 2: a lane-started run never shares the push deploys' group.
