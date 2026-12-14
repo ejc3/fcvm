@@ -1194,8 +1194,9 @@ async fn test_cloud_hypervisor_clone_keeps_the_snapshots_clock() -> Result<()> {
 /// gives the guest a counter ahead by the whole pause, and every timer that came due fires
 /// at once. The failpoint holds the paused source `HOLD` after the save, so the pause is
 /// at least that long whatever the save takes: the guest's uptime has to move by the host's
-/// time across the create less the pause. Measured before the fix on arm64: uptime moved
-/// with the host's time to within 0.02 s.
+/// time across the create less the pause. Measured on an arm64 bare-metal host: the guest's
+/// uptime moved 3.58 s across a 3.58 s create on upstream's a42bc5231d44, and 0.06 s across
+/// a 3.57 s create on the pinned fork commit.
 ///
 /// The guest's wall clock still matches the host's once the create returns: the source's
 /// resume steps it forward over the pause (`resume_paused_source`).
