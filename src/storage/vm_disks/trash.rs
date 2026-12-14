@@ -195,12 +195,19 @@ impl<'a> Trash<'a> {
         put
     }
 
-    /// The marked buckets.
-    pub fn marked(&self) -> Vec<usize> {
+    /// The marked buckets; None when the mark file cannot be read.
+    pub fn marked(&self) -> Option<Vec<usize>> {
         let mut bytes = [0u8; BUCKETS];
-        let read = self.ops.read_marks(&self.pending, &mut bytes).unwrap_or(0);
+        let read = match self.ops.read_marks(&self.pending, &mut bytes) {
+            Ok(read) => read,
+            Err(error) => {
+                debug!(vm_disks = %self.vm_disks.display(), %error,
+                    "cannot read the trash's marks; leaving them for the next drain");
+                return None;
+            }
+        };
         bytes[read..].fill(0);
-        (0..BUCKETS).filter(|&index| bytes[index] != 0).collect()
+        Some((0..BUCKETS).filter(|&index| bytes[index] != 0).collect())
     }
 
     /// Take this user's drain lock without waiting. False when another drain holds it.
@@ -251,12 +258,17 @@ impl<'a> Trash<'a> {
             // A bucket marked while the lock was held is read here, after the release. A
             // bucket a retire held is read again only once the retire let it go: until then
             // its own try of the lock is still to come.
-            if done.full
-                || !self
-                    .marked()
-                    .into_iter()
-                    .filter(|index| !left.contains(index))
-                    .any(|index| !held.contains(&index) || self.let_go(index))
+            if done.full || done.marks_unread {
+                break;
+            }
+            let Some(marked) = self.marked() else {
+                done.marks_unread = true;
+                break;
+            };
+            if !marked
+                .into_iter()
+                .filter(|index| !left.contains(index))
+                .any(|index| !held.contains(&index) || self.let_go(index))
             {
                 break;
             }
@@ -275,8 +287,11 @@ impl<'a> Trash<'a> {
     ) -> HashSet<usize> {
         let mut held = HashSet::new();
         loop {
-            let marked: Vec<usize> = self
-                .marked()
+            let Some(marked) = self.marked() else {
+                done.marks_unread = true;
+                return held;
+            };
+            let marked: Vec<usize> = marked
                 .into_iter()
                 .filter(|index| !left.contains(index) && !held.contains(index))
                 .collect();
@@ -676,12 +691,12 @@ mod tests {
         assert_eq!(drained.files, MAX_ENTRIES);
         assert!(drained.full);
         assert_eq!(
-            trash.marked(),
+            trash.marked().unwrap(),
             vec![0],
             "a bucket left unfinished lost its mark"
         );
         assert_eq!(trash.drain(&|| ()).files, 3);
-        assert!(trash.marked().is_empty());
+        assert!(trash.marked().unwrap().is_empty());
         ops.assert_every_entry_was_marked();
     }
 
@@ -711,7 +726,10 @@ mod tests {
             "the retire was not killed in the trash"
         );
         assert_eq!(
-            Trash::open(&ops, &vm_disks, euid()).unwrap().marked(),
+            Trash::open(&ops, &vm_disks, euid())
+                .unwrap()
+                .marked()
+                .unwrap(),
             vec![0x3c],
             "a killed retire left its entry unmarked"
         );
@@ -758,7 +776,10 @@ mod tests {
         });
         assert!(trashed.exists(), "the retire did not reach the trash");
         assert_eq!(
-            Trash::open(&ops, &vm_disks, euid()).unwrap().marked(),
+            Trash::open(&ops, &vm_disks, euid())
+                .unwrap()
+                .marked()
+                .unwrap(),
             vec![0x3c],
             "the drain cleared a mark a retire held"
         );
@@ -894,12 +915,12 @@ mod tests {
         });
         assert!(!stuck.exists());
         assert_eq!(
-            trash.marked(),
+            trash.marked().unwrap(),
             vec![0x3c],
             "a mark that was not cleared was lost"
         );
         trash.drain(&|| ());
-        assert!(trash.marked().is_empty());
+        assert!(trash.marked().unwrap().is_empty());
         ops.assert_every_entry_was_marked();
     }
 
@@ -1075,7 +1096,7 @@ mod tests {
         // The retry state, before the recovery: the bucket is still marked whether or not
         // its entry is gone.
         assert_eq!(
-            trash.marked(),
+            trash.marked().unwrap(),
             vec![0x3c],
             "{fault:?} left the bucket unmarked"
         );
@@ -1086,7 +1107,10 @@ mod tests {
         let failures = ops.failures.load(Ordering::SeqCst);
         reclaim(&ops, &vm_disks, euid());
         ops.assert_no_trash_outlives_a_clean_reclaim(&vm_disks, failures);
-        assert!(trash.marked().is_empty(), "a clean reclaim left a mark");
+        assert!(
+            trash.marked().unwrap().is_empty(),
+            "a clean reclaim left a mark"
+        );
         ops.assert_every_entry_was_marked();
     }
 
