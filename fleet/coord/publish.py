@@ -213,7 +213,11 @@ def lane_run_will_release(commit):
                                                        "Accept": "application/vnd.github+json"})
         with urllib.request.urlopen(request, timeout=30) as response:
             runs = json.load(response)["workflow_runs"]
-        return any(r["status"] == "completed" and r["conclusion"] == "success" for r in runs)
+        # The deploy workflow's own workflow_run predicates (fleet-coordinator-deploy.yml): a run on another
+        # branch or from a fork starts no deploy.
+        return any(r["status"] == "completed" and r["conclusion"] == "success"
+                   and r["head_branch"] == "main" and r["event"] in ("push", "workflow_dispatch")
+                   and r["head_repository"]["full_name"] == os.environ["GITHUB_REPOSITORY"] for r in runs)
     except Exception:
         return False
 

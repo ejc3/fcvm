@@ -2100,9 +2100,15 @@ class LaneReleaseTests(unittest.TestCase):
             with patch.dict(os.environ, {"GITHUB_REPOSITORY": "o/r", "GITHUB_TOKEN": "t"}), \
                     patch("urllib.request.urlopen", lambda *a, **k: response):
                 return publish.lane_run_will_release("f" * 40)
-        self.assertTrue(answer([{"status": "completed", "conclusion": "success"}]))
-        self.assertFalse(answer([{"status": "in_progress", "conclusion": None}]))  # it can still fail after recording
-        self.assertFalse(answer([{"status": "completed", "conclusion": "failure"}]))
+        good = {"status": "completed", "conclusion": "success", "head_branch": "main", "event": "push",
+                "head_repository": {"full_name": "o/r"}}
+        self.assertTrue(answer([good]))
+        self.assertTrue(answer([dict(good, event="workflow_dispatch")]))
+        # A run the deploy workflow's trigger ignores starts no release.
+        for other in ({"head_branch": "topic"}, {"event": "pull_request"}, {"head_repository": {"full_name": "x/r"}}):
+            self.assertFalse(answer([dict(good, **other)]), other)
+        self.assertFalse(answer([dict(good, status="in_progress", conclusion=None)]))  # it can still fail after recording
+        self.assertFalse(answer([dict(good, conclusion="failure")]))
         self.assertFalse(answer([]))
         with patch.dict(os.environ, {"GITHUB_REPOSITORY": "o/r"}, clear=False):
             os.environ.pop("GITHUB_TOKEN", None)
