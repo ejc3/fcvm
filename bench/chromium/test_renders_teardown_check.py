@@ -67,6 +67,24 @@ class BothVmDirectoriesAreCounted(unittest.TestCase):
         self.assertEqual(after - before, {"ab/.mydisks", "ab/.trash-mine", "ab/.trash-vm-0123",
                                           ".mydisks/data"})
 
+    def test_a_file_with_a_stores_name_is_counted(self):
+        """RED BEFORE THE FIX: the census skipped a store name whatever the entry was, so a
+        regular file a stage left at `vm-disks/ab/.pool` (or a link with such a name) was not
+        reported. The store makes
+        only directories under those names, and the mount view skips only directories
+        (`common.rs`), so a file under one is a leftover like any other."""
+        hex32 = "0123456789abcdef" * 2
+        with tempfile.TemporaryDirectory() as d:
+            vm_disks = os.path.join(d, "vm-disks")
+            os.makedirs(os.path.join(vm_disks, "ab"))
+            before = check.vm_dirs(vm_disks)
+            for name in (".pool", ".trash-vm-" + hex32):
+                open(os.path.join(vm_disks, "ab", name), "w").close()
+            os.makedirs(os.path.join(d, "elsewhere"))
+            os.symlink(os.path.join(d, "elsewhere"), os.path.join(vm_disks, "ab", ".trash-pool-" + hex32))
+            after = check.vm_dirs(vm_disks)
+        self.assertEqual(after - before, {"ab/.pool", "ab/.trash-vm-" + hex32, "ab/.trash-pool-" + hex32})
+
 
 if __name__ == "__main__":
     unittest.main()

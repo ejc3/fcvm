@@ -87,17 +87,24 @@ def store_internal(name):
                for prefix in (".trash-vm-", ".trash-pool-"))
 
 
+def real_dir(path):
+    """Whether `path` is a directory itself, not a link to one: the file type the mount view
+    reads from the directory entry, which does not follow a link."""
+    return os.path.isdir(path) and not os.path.islink(path)
+
+
 def vm_dirs(root):
     """Every VM's directory under `root` (`vm-disks`, or the runtime directory's `vm`) as
     `<bucket>/<name>`: they are one level down, in buckets named by two hex digits, and the
-    same name in two buckets is two VMs. The store's own names are no VM's and no bucket."""
+    same name in two buckets is two VMs. A directory with one of the store's own names is no
+    VM's and no bucket; a file with one is counted, as the mount view counts it."""
     found = set()
     for bucket in os.listdir(root):
-        if store_internal(bucket):
+        if store_internal(bucket) and real_dir(os.path.join(root, bucket)):
             continue
         try:
             found.update(f"{bucket}/{name}" for name in os.listdir(os.path.join(root, bucket))
-                         if not store_internal(name))
+                         if not (store_internal(name) and real_dir(os.path.join(root, bucket, name))))
         except OSError:
             continue
     return found
