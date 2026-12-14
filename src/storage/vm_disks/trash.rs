@@ -68,11 +68,13 @@ const MAX_FAILURES_PER_BUCKET: usize = 16;
 /// The number of buckets (`crate::store_buckets`), one mark byte each.
 const BUCKETS: usize = 256;
 
-/// Whether `name`, in bucket `index`, is a retired disk directory's name: `.trash-<vm id>`
-/// for a VM id whose bucket is `index` ([`super::retired_vm_id`], the grammar
-/// `VmDiskStore::is_internal` shares).
+/// Whether `name`, in bucket `index`, is a name the trash gives: `.trash-<vm id>` for a VM
+/// id whose bucket is `index` ([`super::retired_vm_id`]), or `.trash-` and a pool entry's
+/// name without its dot ([`super::trashed_pool_entry`]). `VmDiskStore::is_internal` shares
+/// the grammar.
 fn is_trash_name(index: usize, name: &OsStr) -> bool {
     super::retired_vm_id(name).is_some_and(|id| in_bucket(id, index))
+        || super::trashed_pool_entry(name)
 }
 
 /// Whether `vm_id` is a VM id whose bucket is `index`.

@@ -42,6 +42,14 @@ pub(crate) fn retired_vm_id(name: &OsStr) -> Option<&str> {
         .filter(|id| crate::reclaim::is_vm_id(id))
 }
 
+/// Whether `name` is a pool entry the trash took: `.trash-` and the entry's name without its
+/// dot ([`pool::is_entry_name`]).
+pub(crate) fn trashed_pool_entry(name: &OsStr) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_prefix(TRASH_PREFIX))
+        .is_some_and(|rest| pool::is_entry_name(OsStr::new(&format!(".{rest}"))))
+}
+
 /// Whether `name` is a staging name of [`POOL_DIR`].
 fn is_pool_staging(name: &OsStr) -> bool {
     name.to_str()
@@ -331,6 +339,7 @@ impl VmDiskStore {
         name == OsStr::new(POOL_DIR)
             || retired_vm_id(name).is_some()
             || is_pool_staging(name)
+            || trashed_pool_entry(name)
             || name
                 .as_encoded_bytes()
                 .starts_with(pool::ENTRY_PREFIX.as_bytes())

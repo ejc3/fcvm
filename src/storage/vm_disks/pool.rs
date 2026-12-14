@@ -153,6 +153,45 @@ fn first_slot(vm_dir: &Path, share: usize) -> usize {
     (hasher.finish() % share as u64) as usize
 }
 
+/// Whether `text` is a number as `format!` writes one: decimal, no sign, no leading zero.
+fn is_canonical_decimal(text: &str) -> bool {
+    text == "0"
+        || (!text.is_empty() && !text.starts_with('0') && text.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_lower_hex(text: &str, len: usize) -> bool {
+    text.len() == len
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Whether `name` is a pool entry's name, of any user, exactly: ready
+/// (`.pool-<uid>-<32 hex>-<slot>`, a slot below [`SLOTS`]) or in the making
+/// (`.pool-tmp-<uid>-<16 hex>`).
+pub(super) fn is_entry_name(name: &OsStr) -> bool {
+    let Some(rest) = name
+        .to_str()
+        .and_then(|name| name.strip_prefix(ENTRY_PREFIX))
+    else {
+        return false;
+    };
+    let uid_ok = |uid: &str| is_canonical_decimal(uid) && uid.parse::<u32>().is_ok();
+    if let Some(tmp) = rest.strip_prefix("tmp-") {
+        return tmp
+            .split_once('-')
+            .is_some_and(|(uid, key)| uid_ok(uid) && is_lower_hex(key, 16));
+    }
+    let mut fields = rest.splitn(3, '-');
+    let (Some(uid), Some(src), Some(slot)) = (fields.next(), fields.next(), fields.next()) else {
+        return false;
+    };
+    uid_ok(uid)
+        && is_lower_hex(src, 32)
+        && is_canonical_decimal(slot)
+        && slot.parse::<usize>().is_ok_and(|slot| slot < SLOTS)
+}
+
 fn is_tmp_name(uid: u32, name: &OsStr) -> bool {
     name.to_str()
         .is_some_and(|name| name.starts_with(&format!(".pool-tmp-{uid}-")))

@@ -481,8 +481,9 @@ pub(super) mod fake {
                     .flatten()
                     .flatten()
                 {
-                    let trash = super::super::retired_vm_id(&entry.file_name())
+                    let trash = (super::super::retired_vm_id(&entry.file_name())
                         .is_some_and(|id| crate::paths::vm_bucket(id) == format!("{index:02x}"))
+                        || super::super::trashed_pool_entry(&entry.file_name()))
                         && entry.file_type().is_ok_and(|kind| kind.is_dir());
                     if trash && marks.get(index) != Some(&1) {
                         self.violations.lock().unwrap().push(format!(
