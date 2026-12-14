@@ -280,7 +280,7 @@ pub(super) mod fake {
         }
 
         /// Run `op` as one step of the world, then check the invariant: every trash entry
-        /// of this user (`.trash-*` directories in two-hex-digit buckets) has its bucket's
+        /// of this user (`.trash-<vm id>` directories in their VM's bucket) has its bucket's
         /// byte set in `.pool/pending-<uid>`.
         fn step<T>(&self, what: &str, op: impl FnOnce() -> T) -> T {
             let _world = self
@@ -308,7 +308,8 @@ pub(super) mod fake {
                     .flatten()
                     .flatten()
                 {
-                    let trash = entry.file_name().to_string_lossy().starts_with(".trash-")
+                    let trash = super::super::retired_vm_id(&entry.file_name())
+                        .is_some_and(|id| crate::paths::vm_bucket(id) == format!("{index:02x}"))
                         && entry.file_type().is_ok_and(|kind| kind.is_dir());
                     if trash && marks.get(index) != Some(&1) {
                         self.violations.lock().unwrap().push(format!(

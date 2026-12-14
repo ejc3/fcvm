@@ -58,11 +58,16 @@ pub(super) const MAX_ENTRIES: usize = 1024;
 /// The number of buckets (`crate::store_buckets`), one mark byte each.
 const BUCKETS: usize = 256;
 
-/// Whether `name` is a retired disk directory's name.
-fn is_trash_name(name: &OsStr) -> bool {
-    name.to_str()
-        .and_then(|name| name.strip_prefix(PREFIX))
-        .is_some_and(|rest| !rest.is_empty())
+/// Whether `name`, in bucket `index`, is a retired disk directory's name: `.trash-<vm id>`
+/// for a VM id whose bucket is `index` ([`super::retired_vm_id`], the grammar
+/// `VmDiskStore::is_internal` shares).
+fn is_trash_name(index: usize, name: &OsStr) -> bool {
+    super::retired_vm_id(name).is_some_and(|id| in_bucket(id, index))
+}
+
+/// Whether `vm_id` is a VM id whose bucket is `index`.
+fn in_bucket(vm_id: &str, index: usize) -> bool {
+    crate::reclaim::is_vm_id(vm_id) && crate::paths::vm_bucket(vm_id) == format!("{index:02x}")
 }
 
 /// What one drain did.
@@ -290,8 +295,7 @@ impl<'a> Trash<'a> {
                 return Proof::Stuck;
             }
         }
-        let bucket = self.vm_disks.join(format!("{index:02x}"));
-        let proof = match self.list(&bucket) {
+        let proof = match self.list(index) {
             None => Proof::Unread,
             Some(entries) if entries.iter().any(|entry| kept.contains(entry)) => Proof::Kept,
             Some(entries) if !entries.is_empty() => Proof::New,
@@ -321,8 +325,7 @@ impl<'a> Trash<'a> {
 
     /// Delete this user's entries in bucket `index`, but those in `kept`.
     fn delete_in(&self, index: usize, done: &mut Drained, kept: &mut HashSet<PathBuf>) -> Deleted {
-        let bucket = self.vm_disks.join(format!("{index:02x}"));
-        let Some(entries) = self.list(&bucket) else {
+        let Some(entries) = self.list(index) else {
             return Deleted::Unread;
         };
         let entries: Vec<PathBuf> = entries
@@ -358,9 +361,11 @@ impl<'a> Trash<'a> {
         }
     }
 
-    /// This user's trash entries in `bucket`; None when it cannot be read. A bucket that is
-    /// not there holds none.
-    fn list(&self, bucket: &Path) -> Option<Vec<PathBuf>> {
+    /// This user's trash entries in bucket `index`; None when it cannot be read. A bucket
+    /// that is not there holds none.
+    fn list(&self, index: usize) -> Option<Vec<PathBuf>> {
+        let bucket = self.vm_disks.join(format!("{index:02x}"));
+        let bucket = bucket.as_path();
         let entries = match self.ops.list(bucket) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
@@ -372,7 +377,9 @@ impl<'a> Trash<'a> {
         Some(
             entries
                 .into_iter()
-                .filter(|entry| entry.is_dir && entry.uid == self.uid && is_trash_name(&entry.name))
+                .filter(|entry| {
+                    entry.is_dir && entry.uid == self.uid && is_trash_name(index, &entry.name)
+                })
                 .map(|entry| bucket.join(entry.name))
                 .collect(),
         )
@@ -467,7 +474,12 @@ pub(super) fn retire(
             return remove_in_place(disk_dir);
         }
     };
-    let Some(name) = disk_dir.file_name() else {
+    // Only a VM's disk directory, named by a VM id of its bucket, goes to the trash: a drain
+    // deletes no other name there, so any other would stay in the trash for good.
+    let Some(name) = disk_dir
+        .file_name()
+        .filter(|name| name.to_str().is_some_and(|id| in_bucket(id, bucket)))
+    else {
         return remove_in_place(disk_dir);
     };
     let mut trash_name = std::ffi::OsString::from(PREFIX);
@@ -964,6 +976,24 @@ mod tests {
     #[test]
     fn a_drain_killed_after_its_deletes_keeps_its_bucket_marked() {
         no_trash_outlives_a_clean_reclaim_after(Fault::KillAfter);
+    }
+
+    /// A directory that is not named by a VM id of its bucket is removed in place, not moved
+    /// to the trash, where no drain would delete it.
+    #[test]
+    fn a_retire_of_a_directory_named_by_no_vm_id_of_its_bucket_removes_it_in_place() {
+        let (_root, vm_disks, ops) = modelled();
+        for name in ["vm-x".to_string(), id_in(0x3d)] {
+            let disk_dir = entry(&vm_disks, 0x3c, &name);
+            retire(&ops, &vm_disks, euid(), 0x3c, &disk_dir, &|| ()).unwrap();
+            assert!(!disk_dir.exists(), "{name} stayed at its name");
+            assert!(
+                !vm_disks.join("3c").join(format!("{PREFIX}{name}")).exists(),
+                "{name} went to the trash"
+            );
+        }
+        assert!(ops.destroyed().is_empty(), "{:?}", ops.events());
+        ops.assert_every_entry_was_marked();
     }
 
     /// A drain deletes a bucket's entries named `.trash-<vm id>` for a VM id of that bucket,
