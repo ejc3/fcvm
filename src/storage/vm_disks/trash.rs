@@ -88,7 +88,8 @@ pub(super) struct Drained {
     pub kept: usize,
     /// Marked buckets that could not be listed: what they hold is not known.
     pub unread: usize,
-    /// Another drain held the store's lock, so this one deleted nothing.
+    /// The drain lock was held by another drain, or could not be taken, on one of this
+    /// drain's tries: the buckets it did not finish are left to that drain or the next.
     pub busy: bool,
     /// The drain stopped at [`MAX_ENTRIES`]: entries may be left.
     pub full: bool,
@@ -277,21 +278,22 @@ impl<'a> Trash<'a> {
         // Buckets this drain leaves marked on purpose (an entry it could not delete, a
         // listing that failed, a mark it could not own or clear): the next drain reads them.
         let mut left = HashSet::new();
-        let mut first = true;
         loop {
             match self.try_lock() {
                 Ok(true) => {}
+                // On any try, the first or one after a release: the marked buckets are left to
+                // the holder, or to the next drain, and may hold entries.
                 Ok(false) => {
-                    done.busy = first;
+                    done.busy = true;
                     break;
                 }
                 Err(error) => {
                     debug!(vm_disks = %self.vm_disks.display(), %error,
                         "cannot take the trash drain lock; leaving the trash for the next drain");
+                    done.busy = true;
                     break;
                 }
             }
-            first = false;
             let held = self.drain_marked(&mut done, &mut kept, &mut left);
             before_release();
             self.unlock();
