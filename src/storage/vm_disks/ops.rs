@@ -54,6 +54,8 @@ pub(super) trait SubvolumeOps: Send + Sync {
     fn try_own_mark(&self, marks: &std::fs::File, index: usize) -> std::io::Result<bool>;
     /// Let go of byte `index` of `marks`, held or owned.
     fn release_mark(&self, marks: &std::fs::File, index: usize);
+    /// This boot's id (`/proc/sys/kernel/random/boot_id`).
+    fn boot_id(&self) -> std::io::Result<String>;
 }
 
 /// Apply an OFD lock of `kind` (`F_RDLCK`, `F_WRLCK`, `F_UNLCK`) to byte `index` of `file`,
@@ -221,6 +223,12 @@ impl SubvolumeOps for RealOps {
     fn release_mark(&self, marks: &std::fs::File, index: usize) {
         let _ = ofd_lock(marks, index, libc::F_UNLCK as _, false);
     }
+
+    fn boot_id(&self) -> std::io::Result<String> {
+        Ok(std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?
+            .trim()
+            .to_string())
+    }
 }
 
 #[cfg(test)]
@@ -281,6 +289,10 @@ pub(super) mod fake {
         /// and [`FakeOps::list`] report as another user's: what a root teardown of a user's
         /// VM sees.
         pub foreign: Mutex<Vec<String>>,
+        /// The boot the fake reports; [`FakeOps::crash`] starts the next.
+        pub boot: std::sync::atomic::AtomicU64,
+        /// Bucket listings made.
+        pub lists: std::sync::atomic::AtomicUsize,
         /// Told once each time a drain finds a mark held by a retire.
         pub busy: Mutex<Option<mpsc::Sender<usize>>>,
         /// The store whose trash the model check reads; None checks nothing.
@@ -306,6 +318,19 @@ pub(super) mod fake {
                 listed.uid = listed.uid.wrapping_add(1);
             }
             listed
+        }
+
+        /// The host loses power and boots again: every mark written since the mark file was
+        /// last synced is lost (no mark of a retire is synced, so every mark of this user is),
+        /// while every rename stays, and the boot id changes.
+        pub fn crash(&self, vm_disks: &Path) {
+            let uid = nix::unistd::geteuid().as_raw();
+            let marks = vm_disks.join(".pool").join(format!("pending-{uid}"));
+            let len = std::fs::metadata(&marks)
+                .map(|meta| meta.len())
+                .unwrap_or(0);
+            std::fs::write(&marks, vec![0u8; len as usize]).unwrap();
+            self.boot.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
 
         pub fn events(&self) -> Vec<Event> {
@@ -462,6 +487,7 @@ pub(super) mod fake {
                 }
             }
             drop(fail);
+            self.lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(RealOps
                 .list(dir)?
                 .into_iter()
@@ -549,6 +575,13 @@ pub(super) mod fake {
 
         fn release_mark(&self, marks: &std::fs::File, index: usize) {
             self.step("a release", || RealOps.release_mark(marks, index))
+        }
+
+        fn boot_id(&self) -> std::io::Result<String> {
+            Ok(format!(
+                "boot-{}",
+                self.boot.load(std::sync::atomic::Ordering::SeqCst)
+            ))
         }
     }
 }

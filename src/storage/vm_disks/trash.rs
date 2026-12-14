@@ -893,6 +893,34 @@ mod tests {
         ops.assert_every_entry_was_marked();
     }
 
+    /// An entry whose mark a host crash lost (the mark is a write nothing synced, while the
+    /// rename it preceded reached the disk) is deleted by the first reclaim of the next boot.
+    ///
+    /// RED BEFORE THE FIX: a reclaim read only the marks, so the entry stayed until another
+    /// retire happened to mark its bucket.
+    #[test]
+    fn an_entry_whose_mark_a_crash_lost_is_drained_on_the_next_boot() {
+        let root = tempfile::tempdir().unwrap();
+        let vm_disks = root.path().join("vm-disks");
+        std::fs::create_dir_all(&vm_disks).unwrap();
+        let ops = FakeOps::default();
+        reclaim(&ops, &vm_disks, euid());
+        let id = id_in(0x3c);
+        let disk_dir = entry(&vm_disks, 0x3c, &id);
+        Trash::open(&ops, &vm_disks, euid())
+            .unwrap()
+            .put(0x3c, &disk_dir, OsStr::new(&trashed(&id)))
+            .unwrap();
+        ops.crash(&vm_disks);
+        let left = vm_disks.join("3c").join(trashed(&id));
+        assert!(left.exists(), "the crash took the entry");
+        reclaim(&ops, &vm_disks, euid());
+        assert!(
+            !left.exists(),
+            "an entry whose mark a crash lost outlived the next boot's first reclaim"
+        );
+    }
+
     /// A drain that cannot clear a mark ends, and leaves the mark for the next drain.
     ///
     /// RED BEFORE THE FIX: a failed clear left the bucket marked and the drain read it
