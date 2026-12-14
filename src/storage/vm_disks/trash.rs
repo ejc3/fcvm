@@ -261,16 +261,7 @@ impl<'a> Trash<'a> {
 
     /// Take this user's drain lock without waiting. False when another drain holds it.
     fn try_lock(&self) -> std::io::Result<bool> {
-        // SAFETY: flock on a descriptor `self` owns.
-        if unsafe { libc::flock(self.lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(true);
-        }
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
-            Ok(false)
-        } else {
-            Err(error)
-        }
+        self.ops.try_flock(&self.lock)
     }
 
     fn unlock(&self) {
@@ -990,6 +981,37 @@ mod tests {
         ops.crash(&vm_disks);
         reclaim(&ops, &vm_disks, euid());
         assert_eq!(lists(), 4 * BUCKETS, "the first reclaim of the next boot");
+        ops.assert_every_entry_was_marked();
+    }
+
+    /// A drain that finds the lock held when it tries again (a retire marked while it held
+    /// the lock, and another drain took the lock after its release) leaves the bucket to that
+    /// drain and says so.
+    ///
+    /// RED BEFORE THE FIX: only a held lock on the first try counted, so this drain reported
+    /// nothing left while an entry was.
+    #[test]
+    fn a_drain_that_finds_the_lock_held_on_a_later_try_says_so() {
+        let (_root, vm_disks, ops) = modelled();
+        let trash = Trash::open(&ops, &vm_disks, euid()).unwrap();
+        let (first, second) = (id_in(0x3c), id_in(0x3d));
+        trash.mark(0x3c).unwrap();
+        entry(&vm_disks, 0x3c, &trashed(&first));
+        *ops.busy_lock_after.lock().unwrap() = Some(1);
+        let once = std::sync::atomic::AtomicBool::new(true);
+        let later = vm_disks.join("3d").join(trashed(&second));
+        let retired_meanwhile = || {
+            if once.swap(false, Ordering::SeqCst) {
+                trash.mark(0x3d).unwrap();
+                std::fs::create_dir_all(later.join("disks")).unwrap();
+            }
+        };
+        let done = trash.drain(&retired_meanwhile);
+        assert!(later.exists(), "the entry left to the other drain went");
+        assert!(
+            done.busy,
+            "a drain that found the lock held on its second try said nothing was left: {done:?}"
+        );
         ops.assert_every_entry_was_marked();
     }
 

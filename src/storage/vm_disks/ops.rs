@@ -56,6 +56,8 @@ pub(super) trait SubvolumeOps: Send + Sync {
     fn release_mark(&self, marks: &std::fs::File, index: usize);
     /// This boot's id (`/proc/sys/kernel/random/boot_id`).
     fn boot_id(&self) -> std::io::Result<String>;
+    /// Take `lock` exclusively (`flock`) without waiting. False when another holds it.
+    fn try_flock(&self, lock: &std::fs::File) -> std::io::Result<bool>;
 }
 
 /// Apply an OFD lock of `kind` (`F_RDLCK`, `F_WRLCK`, `F_UNLCK`) to byte `index` of `file`,
@@ -224,6 +226,19 @@ impl SubvolumeOps for RealOps {
         let _ = ofd_lock(marks, index, libc::F_UNLCK as _, false);
     }
 
+    fn try_flock(&self, lock: &std::fs::File) -> std::io::Result<bool> {
+        // SAFETY: flock on a descriptor the caller owns.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(true);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            Ok(false)
+        } else {
+            Err(error)
+        }
+    }
+
     fn boot_id(&self) -> std::io::Result<String> {
         Ok(std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?
             .trim()
@@ -291,6 +306,8 @@ pub(super) mod fake {
         pub foreign: Mutex<Vec<String>>,
         /// The boot the fake reports; [`FakeOps::crash`] starts the next.
         pub boot: std::sync::atomic::AtomicU64,
+        /// `Some(n)`: the drain lock is taken `n` more times, and then reported held.
+        pub busy_lock_after: Mutex<Option<usize>>,
         /// Bucket listings made.
         pub lists: std::sync::atomic::AtomicUsize,
         /// Told once each time a drain finds a mark held by a retire.
@@ -575,6 +592,16 @@ pub(super) mod fake {
 
         fn release_mark(&self, marks: &std::fs::File, index: usize) {
             self.step("a release", || RealOps.release_mark(marks, index))
+        }
+
+        fn try_flock(&self, lock: &std::fs::File) -> std::io::Result<bool> {
+            if let Some(n) = self.busy_lock_after.lock().unwrap().as_mut() {
+                if *n == 0 {
+                    return Ok(false);
+                }
+                *n -= 1;
+            }
+            RealOps.try_flock(lock)
         }
 
         fn boot_id(&self) -> std::io::Result<String> {
