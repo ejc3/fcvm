@@ -44,18 +44,13 @@
 //! marks set.
 
 use super::ops::{Destroyed, SubvolumeOps};
+use super::{POOL_DIR, POOL_STAGING_PREFIX, TRASH_PREFIX as PREFIX};
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use tracing::debug;
-
-/// The name prefix of a retired disk directory, `.trash-<vm_id>`.
-pub(super) const PREFIX: &str = ".trash-";
-
-/// The directory in `vm-disks` that holds each user's drain lock and marks.
-pub(super) const POOL_DIR: &str = ".pool";
 
 /// The most entries one drain deletes, so a teardown under a steady stream of others does not
 /// spend its life deleting theirs.
@@ -427,7 +422,7 @@ fn publish_pool(ops: &dyn SubvolumeOps, vm_disks: &Path, pool: &Path) -> std::io
     use std::sync::atomic::{AtomicU64, Ordering};
     static STAGED: AtomicU64 = AtomicU64::new(0);
     let staging = vm_disks.join(format!(
-        "{PREFIX}pool-{}-{}",
+        "{POOL_STAGING_PREFIX}{}-{}",
         std::process::id(),
         STAGED.fetch_add(1, Ordering::Relaxed)
     ));
