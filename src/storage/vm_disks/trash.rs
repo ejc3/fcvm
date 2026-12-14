@@ -778,6 +778,32 @@ mod tests {
         ops.assert_every_entry_was_marked();
     }
 
+    /// A retire whose mark fails still tries the drain after it lets the byte go: a drain
+    /// that found the byte held left the bucket, with another retire's entry in it, to this
+    /// retire's try.
+    ///
+    /// RED BEFORE THE FIX: a retire whose hold, mark or rename failed removed its directory in
+    /// place and returned without trying the drain.
+    #[test]
+    fn a_retire_whose_mark_fails_still_drains_its_bucket() {
+        let (_root, vm_disks, ops) = modelled();
+        let [id, other_id]: [String; 2] = ids_in(0x3c, 2).try_into().unwrap();
+        // An entry whose retire found the drain lock held: marked, in the trash.
+        let trash = Trash::open(&ops, &vm_disks, euid()).unwrap();
+        trash.mark(0x3c).unwrap();
+        let other = entry(&vm_disks, 0x3c, &trashed(&other_id));
+        let disk_dir = entry(&vm_disks, 0x3c, &id);
+        ops.fail_mark.store(true, Ordering::SeqCst);
+        retire(&ops, &vm_disks, euid(), 0x3c, &disk_dir, &|| ()).unwrap();
+        ops.fail_mark.store(false, Ordering::SeqCst);
+        assert!(!disk_dir.exists(), "the directory stayed at its name");
+        assert!(
+            !other.exists(),
+            "a retire whose mark failed left its bucket's other entry to no drain"
+        );
+        ops.assert_every_entry_was_marked();
+    }
+
     /// A drain that cannot clear a mark ends, and leaves the mark for the next drain.
     ///
     /// RED BEFORE THE FIX: a failed clear left the bucket marked and the drain read it
