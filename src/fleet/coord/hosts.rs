@@ -1,23 +1,34 @@
 //! The GPU hosts, and pages mode's host. The coordinator launches and terminates them
 //! itself, from the launch templates of each host group ([`HostConfig`]): none while the
-//! fleet is asleep, `awake_hosts` per region otherwise. Each group runs its own [`run`] over
-//! the same power state, and lists, launches and terminates only its own class's instances
-//! ([`HostClass`]), so its on-demand count and cap and its degraded component are its own.
-//! Pages mode's host group is one host in one region, with an on-demand cap of one; it
-//! reports nothing a wake's record or the wall's tiling counts GPU hosts by.
+//! fleet is asleep, `awake_hosts` in all its regions together otherwise. Each group runs its
+//! own [`run`] over the same power state, and lists, launches and terminates only its own
+//! class's instances ([`HostClass`]), so its on-demand count and cap and its degraded
+//! component are its own. Pages mode's host group is one host in one region, with an
+//! on-demand cap of one; it reports nothing a wake's record or the wall's tiling counts GPU
+//! hosts by.
 //!
-//! A host region short of hosts asks EC2 for the shortfall on spot first (EC2 Fleet,
-//! `CreateFleet` of type `instant`, over every host template and subnet of the region, so EC2
-//! picks the spot pool). The answer names the instances it launched and, for the rest, why
-//! not; when spot was refused for capacity (`InsufficientInstanceCapacity`,
-//! `MaxSpotInstanceCountExceeded`, ...) the same pass asks for the remainder on demand, while
-//! this fleet runs fewer than `on_demand_max` on-demand hosts in all regions together. So the
-//! fallback costs one more API call, not a wait. A region still short after both (no
-//! capacity in either market, or the on-demand cap reached) asks again after
-//! `capacity_retry`, spot first. A region left short by the account's quota
-//! (`VcpuLimitExceeded`, `MaxSpotInstanceCountExceeded`) also marks the coordinator degraded
-//! (`scale` for the GPU hosts, `scale-renders` for pages mode's host). Asleep, every host of
-//! the fleet is terminated; the next wake tries spot first again.
+//! A group's regions are preferences, in the order given (`--host-template`, the first
+//! template of each region places it). A group short of hosts asks EC2 for the shortfall on
+//! spot in each region in turn (EC2 Fleet, `CreateFleet` of type `instant`, over every host
+//! template and subnet of the region, so EC2 picks the spot pool), each region asked for what
+//! the ones before it did not launch. The answer names the instances it launched and, for
+//! the rest, why not; when spot was refused for capacity (`InsufficientInstanceCapacity`,
+//! `MaxSpotInstanceCountExceeded`, ...) the same pass asks for the remainder on demand, again
+//! in each region in turn, while this fleet runs fewer than `on_demand_max` on-demand hosts in
+//! all regions together. So the fallback costs one more API call per region, not a wait. A
+//! region that refuses (no capacity, a quota) or cannot be listed is passed over and the next
+//! one asked. A region that cannot be listed counts the hosts its last list named and those
+//! launched there since (none before its first list), so a failed listing launches nothing
+//! twice, and while one cannot be counted no region falls back to on demand. A request that
+//! fails may have launched: its count is asked of no other region until its token answers. A group still short after every region and both markets
+//! (no capacity in either market, or the on-demand cap reached) asks again after
+//! `capacity_retry`, spot in the first region first. A launch left short by the account's
+//! quota (`VcpuLimitExceeded`, `MaxSpotInstanceCountExceeded`) also marks the coordinator
+//! degraded (`scale` for the GPU hosts, `scale-renders` for pages mode's host). Hosts over
+//! `awake_hosts` are terminated on demand first, pending before running, and in a later
+//! region before an earlier one; only the hosts of regions listed in the pass count for it.
+//! Asleep, every host of the fleet is terminated; the next wake tries spot first again. With
+//! one region, all of this is what it was when each region ran `awake_hosts` of its own.
 //!
 //! This replaced Auto Scaling groups whose desired capacity the coordinator set: Auto
 //! Scaling took 6 to 14 s to start a launch after the desired capacity was raised, recorded a
@@ -33,11 +44,11 @@
 //! launch it twice; a launch whose answer is lost is asked again with the same idempotency
 //! token, so EC2 answers with what it launched instead of launching more.
 //!
-//! With more than one awake host per region, a host whose agent reported a spot interruption
-//! notice (`draining`, from the state) is not counted: its replacement is launched at the
-//! notice, not when EC2 takes the instance two minutes later, and the draining host is
-//! terminated once the region again runs its awake hosts without it. Asleep, it is terminated
-//! with the rest. With one, the replacement waits for EC2 to take the instance, as the
+//! With more than one awake host, a host whose agent reported a spot interruption notice
+//! (`draining`, from the state) is not counted: its replacement is launched at the notice,
+//! not when EC2 takes the instance two minutes later, and the draining host is terminated
+//! once the listed regions again run the awake hosts without it. Asleep, it is terminated
+//! with the rest. With one, the replacement waits for EC2 to take the instance, as a
 //! region's spot quota usually holds one host.
 //!
 //! With `--host-spread az` each host is launched on its own, into the subnets of availability
@@ -45,7 +56,9 @@
 //! spot reclaim or capacity shortage takes at most one host. When every zone holds a host,
 //! the zones of draining hosts are allowed again, then every zone; a tier that both markets
 //! refused for capacity falls through to the next in the same pass, since a second host in a
-//! used zone shows more of the wall than none.
+//! used zone shows more of the wall than none. Each tier asks spot in every region (in that
+//! region's zones of the tier) before on demand in any; a region with no live host offers
+//! every zone in the first tier ([`zone_levels`]).
 //!
 //! A host that EC2 lists as running and whose agent has not said hello within
 //! `agent_deadline` of this process first seeing it run is terminated, and the region's
@@ -239,8 +252,9 @@ pub struct HostConfig {
     /// What the group's hosts are for.
     pub class: HostClass,
     pub driver: Arc<dyn HostDriver>,
+    /// The host regions, most preferred first: each pass asks them in this order.
     pub regions: Vec<String>,
-    /// Hosts per region while the fleet is awake.
+    /// Hosts in all regions together while the fleet is awake.
     pub awake_hosts: u32,
     /// How a region's hosts are placed across its availability zones.
     pub spread: HostSpread,
@@ -382,7 +396,7 @@ struct Recent {
     running_reported: bool,
 }
 
-/// One region's progress through a wake.
+/// The group's progress through a wake, in all its regions together.
 #[derive(Debug, Default)]
 struct Watch {
     /// Woken and not yet holding the awake capacity running.
@@ -393,7 +407,7 @@ struct Watch {
     next_launch: Option<Instant>,
     /// The account's quota refused the last launch attempt: reported as degraded on every
     /// pass, including the polls between attempts, until an attempt is refused for something
-    /// else or the region holds its awake hosts.
+    /// else or the listed regions hold the awake hosts.
     quota: Option<String>,
 }
 
@@ -431,10 +445,32 @@ fn with_recent(
 /// Which hosts to terminate so that `live` keeps at most `want`: on-demand before spot, and
 /// pending before running.
 pub fn excess(hosts: &[Host], want: u32) -> Vec<String> {
-    let mut live: Vec<&Host> = hosts.iter().filter(|h| h.live()).collect();
+    excess_across(&[Some(hosts.to_vec())], want)
+}
+
+/// [`excess`] over the hosts of every listed region (`None`: not listed, and not counted),
+/// most preferred region first: on-demand before spot, pending before running, and a later
+/// region's host before an earlier one's.
+pub fn excess_across(listed: &[Option<Vec<Host>>], want: u32) -> Vec<String> {
+    let mut live: Vec<(usize, &Host)> = listed
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| Some((i, l.as_ref()?)))
+        .flat_map(|(i, hosts)| hosts.iter().filter(|h| h.live()).map(move |h| (i, h)))
+        .collect();
     let n = live.len().saturating_sub(want as usize);
-    live.sort_by_key(|h| (h.market == Market::Spot, h.state == "running", h.id.clone()));
-    live.into_iter().take(n).map(|h| h.id.clone()).collect()
+    live.sort_by_key(|(i, h)| {
+        (
+            h.market == Market::Spot,
+            h.state == "running",
+            std::cmp::Reverse(*i),
+            h.id.clone(),
+        )
+    });
+    live.into_iter()
+        .take(n)
+        .map(|(_, h)| h.id.clone())
+        .collect()
 }
 
 /// The hosts of `hosts` that serve: pending or running, and not draining.
@@ -446,9 +482,10 @@ pub fn serving(hosts: &[Host], draining: &BTreeSet<String>) -> Vec<Host> {
         .collect()
 }
 
-/// The hosts the launcher keeps for `want` per region, by instance id, sorted: every
-/// region's serving hosts (pending or running, not draining) less those over the capacity.
-/// `None` while any region is unlisted or short of `want`, or asleep.
+/// The hosts the launcher keeps for `want` in all regions together, by instance id, sorted:
+/// the regions' serving hosts (pending or running, not draining) less those over the
+/// capacity ([`excess_across`]). `None` while any region is unlisted, or the regions together
+/// are short of `want`, or asleep.
 pub fn expected_hosts(
     listed: &[Option<Vec<Host>>],
     want: u32,
@@ -457,20 +494,23 @@ pub fn expected_hosts(
     if want == 0 {
         return None;
     }
-    let mut ids = Vec::new();
-    for hosts in listed {
-        let hosts = serving(hosts.as_ref()?, draining);
-        let hosts = &hosts[..];
-        let over = excess(hosts, want);
-        let kept: Vec<String> = hosts
-            .iter()
-            .filter(|h| h.live() && !over.contains(&h.id))
-            .map(|h| h.id.clone())
-            .collect();
-        if kept.len() < want as usize {
-            return None;
-        }
-        ids.extend(kept);
+    let serving: Vec<Option<Vec<Host>>> = listed
+        .iter()
+        .map(|l| l.as_ref().map(|hosts| serving(hosts, draining)))
+        .collect::<Option<Vec<Vec<Host>>>>()?
+        .into_iter()
+        .map(Some)
+        .collect();
+    let over = excess_across(&serving, want);
+    let mut ids: Vec<String> = serving
+        .iter()
+        .flatten()
+        .flatten()
+        .filter(|h| h.live() && !over.contains(&h.id))
+        .map(|h| h.id.clone())
+        .collect();
+    if ids.len() < want as usize {
+        return None;
     }
     ids.sort();
     Some(ids)
@@ -532,8 +572,9 @@ fn unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Follow the fleet's power state: launch each region's shortfall (spot, then on demand in
-/// the same pass), terminate what is over, report the instances while a wake's hosts come
+/// Follow the fleet's power state: launch the shortfall of all regions together (spot in each
+/// region in order, then on demand in each, in the same pass), terminate what is over, report
+/// the instances while a wake's hosts come
 /// up, and terminate every host while the fleet sleeps. `draining` carries the host of each
 /// spot interruption notice an agent reported, `hellos` the host of each agent hello, and
 /// `owned` whether this coordinator owns the state object (the agent deadline runs only then).
@@ -545,7 +586,13 @@ pub async fn run(
     owned: watch::Receiver<bool>,
     handle: Handle,
 ) {
-    let mut watch: Vec<Watch> = cfg.regions.iter().map(|_| Watch::default()).collect();
+    let mut watch = Watch::default();
+    // Each region's serving hosts as its last successful list counted them, less those
+    // terminated since: a region that cannot be listed counts these, and the hosts launched
+    // there since, toward the awake hosts, so a failed listing does not launch its hosts again
+    // elsewhere, and a host known gone does not hold a launch back.
+    let mut last_serving: Vec<BTreeSet<String>> =
+        cfg.regions.iter().map(|_| BTreeSet::new()).collect();
     let mut recent: HashMap<String, Recent> = HashMap::new();
     // Per region and market, a launch whose outcome is unknown: its token and count.
     let mut tokens: Tokens = HashMap::new();
@@ -584,17 +631,14 @@ pub async fn run(
         };
         let changed = last_want != Some(want);
         if changed {
-            let since = unix_ms();
-            for w in watch.iter_mut() {
-                *w = Watch {
-                    coming_up: want > 0,
-                    since: (want > 0).then_some(since),
-                    next_launch: None,
-                    quota: None,
-                };
-            }
+            watch = Watch {
+                coming_up: want > 0,
+                since: (want > 0).then_some(unix_ms()),
+                next_launch: None,
+                quota: None,
+            };
             last_want = Some(want);
-            tracing::info!(power = %state, hosts_per_region = want, class = cfg.class.noun(), "hosts set for the power state");
+            tracing::info!(power = %state, hosts = want, regions = ?cfg.regions, class = cfg.class.noun(), "hosts set for the power state");
         }
         let now = Instant::now();
         // Tokens are kept across power changes (an asleep pass terminates what a lost launch
@@ -610,7 +654,7 @@ pub async fn run(
         // Whether this pass reports the instances: decided before any region's watch ends, so
         // the pass that sees a wake's last host running still publishes it, after the EC2 half
         // alone made the fleet awake too.
-        let watching = state == "waking" || watch.iter().any(|w| w.coming_up);
+        let watching = state == "waking" || watch.coming_up;
         let mut errors: Vec<String> = Vec::new();
         // Every region's hosts; `None` for a region that could not be listed.
         let mut listed: Vec<Option<Vec<Host>>> = Vec::new();
@@ -683,6 +727,33 @@ pub async fn run(
                 .map(|(_, (_, c, _, _))| *c)
                 .sum::<u32>();
         }
+        // Every listed region's serving hosts, and which of them are over the awake hosts.
+        // Only listed hosts count here: a host of a region that could not be listed is
+        // neither terminated nor counted, so a terminate never rests on a stale count.
+        let serving_of: Vec<Option<Vec<Host>>> = listed
+            .iter()
+            .map(|l| l.as_ref().map(|hosts| serving(hosts, &leaving)))
+            .collect();
+        let over: BTreeSet<String> = if want > 0 {
+            excess_across(&serving_of, want).into_iter().collect()
+        } else {
+            BTreeSet::new()
+        };
+        // The cache an unlisted region is counted from is every successful list's, asleep
+        // passes included: a wake must not count a host an asleep pass saw go.
+        for (i, kept) in serving_of.iter().enumerate() {
+            if let Some(kept) = kept {
+                last_serving[i] = kept.iter().map(|h| h.id.clone()).collect();
+            }
+        }
+        // A draining host goes once the listed regions run the awake hosts without it.
+        let replaced = serving_of
+            .iter()
+            .flatten()
+            .flatten()
+            .filter(|h| h.state == "running")
+            .count() as u32
+            >= want;
         let mut report = Vec::new();
         let mut busy = false;
         // Each region's hosts past their agent deadline, terminated after the region loop.
@@ -736,9 +807,9 @@ pub async fn run(
             }
             // Stopped or stopping hosts serve nothing: terminate them, as everything when
             // asleep, and what is over the awake capacity. A draining host goes once the
-            // region runs its awake hosts without it: its GPUs left the wall at the notice.
-            let kept = serving(hosts, &leaving);
-            let replaced = kept.iter().filter(|h| h.state == "running").count() as u32 >= want;
+            // listed regions run the awake hosts without it: its GPUs left the wall at the
+            // notice.
+            let kept = serving_of[i].as_deref().unwrap_or_default();
             let mut ids: Vec<String> = hosts
                 .iter()
                 .filter(|h| {
@@ -747,13 +818,19 @@ pub async fn run(
                 .map(|h| h.id.clone())
                 .collect();
             if want > 0 {
-                ids.extend(excess(&kept, want));
+                ids.extend(
+                    kept.iter()
+                        .filter(|h| over.contains(&h.id))
+                        .map(|h| h.id.clone()),
+                );
             }
             if !ids.is_empty() {
                 busy = true;
                 match cfg.driver.terminate(region, &ids).await {
                     Ok(()) => {
-                        tracing::info!(%region, instances = ?ids, power = %state, "terminating {}s", cfg.class.noun())
+                        tracing::info!(%region, instances = ?ids, power = %state, "terminating {}s", cfg.class.noun());
+                        last_serving[i].retain(|id| !ids.contains(id));
+                        recent.retain(|id, _| !ids.contains(id));
                     }
                     Err(e) => {
                         tracing::warn!(%region, error = %format!("{e:#}"), "terminating {}s failed", cfg.class.noun());
@@ -806,7 +883,9 @@ pub async fn run(
                     busy = true;
                     match cfg.driver.terminate(region, &lost).await {
                         Ok(()) => {
-                            tracing::info!(%region, instances = ?lost, power = %state, "terminating {}s of lost launches", cfg.class.noun())
+                            tracing::info!(%region, instances = ?lost, power = %state, "terminating {}s of lost launches", cfg.class.noun());
+                            last_serving[i].retain(|id| !lost.contains(id));
+                            recent.retain(|id, _| !lost.contains(id));
                         }
                         Err(e) => {
                             tracing::warn!(%region, error = %format!("{e:#}"), "terminating {}s failed", cfg.class.noun());
@@ -814,75 +893,128 @@ pub async fn run(
                         }
                     }
                 }
-                continue;
             }
-            let mut live = kept.len() as u32;
-            if live >= want || watch[i].next_launch.is_none_or(|t| now >= t) {
-                busy |= live < want;
-                // Lost launches first, each asked again with its own token and count, so EC2
-                // answers with what it launched; only the shortfall left after them is new.
-                if let Some(found) = reconcile(
-                    &cfg,
-                    region,
-                    hosts,
-                    &mut tokens,
-                    &mut on_demand,
-                    &mut recent,
-                    &mut errors,
-                )
-                .await
-                {
-                    let found = found.len() as u32;
-                    live += found;
-                    busy |= found > 0;
-                    if live < want {
-                        let short = want - live;
-                        let mut quota = None;
-                        let mut pass = Pass {
-                            on_demand: &mut on_demand,
-                            recent: &mut recent,
-                            tokens: &mut tokens,
-                            errors: &mut errors,
-                            quota: &mut quota,
-                        };
-                        let (launched, retry) = match cfg.spread {
-                            HostSpread::None => {
-                                let (zones, retry) =
-                                    launch_shortfall(&cfg, region, short, &[], &mut pass).await;
-                                (zones.len() as u32, retry)
-                            }
-                            HostSpread::Az => {
-                                launch_spread(&cfg, region, short, hosts, &leaving, &mut pass).await
-                            }
-                        };
-                        watch[i].next_launch =
-                            (launched < short && retry).then(|| now + cfg.capacity_retry);
-                        // This attempt's answer replaces the last one's.
-                        watch[i].quota = quota;
+        }
+        // The awake hosts, in all regions together: each listed region's lost launches are
+        // asked again first, then the shortfall is asked of the regions in order
+        // (`launch_regions`).
+        if want > 0 {
+            // The listed regions' serving hosts.
+            let mut live: u32 = serving_of.iter().flatten().map(|k| k.len() as u32).sum();
+            // Hosts counted without a list of this pass: what an unlisted region's last list
+            // named and what was launched there since, and the lost launches no answer of
+            // this pass settled.
+            let mut assumed: u32 = cfg
+                .regions
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| serving_of[*i].is_none())
+                .map(|(i, region)| {
+                    let since = recent
+                        .iter()
+                        .filter(|(id, r)| r.region == *region && !leaving.contains(*id))
+                        .map(|(id, _)| id);
+                    let hosts: BTreeSet<&String> = last_serving[i]
+                        .iter()
+                        .filter(|id| !leaving.contains(*id))
+                        .chain(since)
+                        .collect();
+                    hosts.len() as u32 + lost_in(&tokens, region)
+                })
+                .sum();
+            if live + assumed >= want || watch.next_launch.is_none_or(|t| now >= t) {
+                busy |= live + assumed < want;
+                // The regions launches may be asked of in this pass: listed, with no lost
+                // launch left unsettled.
+                let mut open: Vec<usize> = Vec::new();
+                for (i, region) in cfg.regions.iter().enumerate() {
+                    let Some(hosts) = &listed[i] else {
+                        continue;
+                    };
+                    // Lost launches first, each asked again with its own token and count, so
+                    // EC2 answers with what it launched; only the shortfall left after them is
+                    // new.
+                    match reconcile(
+                        &cfg,
+                        region,
+                        hosts,
+                        &mut tokens,
+                        &mut on_demand,
+                        &mut recent,
+                        &mut errors,
+                    )
+                    .await
+                    {
+                        Some(found) => {
+                            let found = found.len() as u32;
+                            live += found;
+                            busy |= found > 0;
+                            open.push(i);
+                        }
+                        None => assumed += lost_in(&tokens, region),
                     }
+                }
+                if !open.is_empty() && live + assumed < want {
+                    let short = want - live - assumed;
+                    let mut targets: Vec<Target> = open
+                        .iter()
+                        .map(|&i| {
+                            Target::new(
+                                &cfg.regions[i],
+                                listed[i].as_deref().unwrap_or_default(),
+                                &leaving,
+                                &recent,
+                            )
+                        })
+                        .collect();
+                    let mut quota = None;
+                    let mut pass = Pass {
+                        on_demand: &mut on_demand,
+                        recent: &mut recent,
+                        tokens: &mut tokens,
+                        errors: &mut errors,
+                        quota: &mut quota,
+                    };
+                    let (launched, retry) =
+                        launch_regions(&cfg, &mut targets, short, &mut pass).await;
+                    watch.next_launch =
+                        (launched < short && retry).then(|| now + cfg.capacity_retry);
+                    // This attempt's answer replaces the last one's.
+                    watch.quota = quota;
                 }
             }
             if live >= want {
-                watch[i].quota = None;
+                watch.quota = None;
             }
-            if let Some(q) = &watch[i].quota {
+            // A pass that listed no region asked nothing: its listing errors say why.
+            if let (Some(q), true) = (&watch.quota, serving_of.iter().any(Option::is_some)) {
                 errors.push(q.clone());
             }
-            let running = |m: Market| {
-                kept.iter()
-                    .filter(|h| h.market == m && h.state == "running")
-                    .count() as u32
-            };
-            let (spot, od) = (running(Market::Spot), running(Market::OnDemand));
+            let running: Vec<(&str, &Host)> = cfg
+                .regions
+                .iter()
+                .zip(&serving_of)
+                .filter_map(|(r, kept)| Some((r.as_str(), kept.as_ref()?)))
+                .flat_map(|(r, kept)| kept.iter().map(move |h| (r, h)))
+                .filter(|(_, h)| h.state == "running")
+                .collect();
+            let count = |m: Market| running.iter().filter(|(_, h)| h.market == m).count() as u32;
+            let (spot, od) = (count(Market::Spot), count(Market::OnDemand));
             if spot + od >= want {
-                if watch[i].coming_up {
+                if watch.coming_up {
+                    let mut regions: Vec<&str> = Vec::new();
+                    for &(r, _) in &running {
+                        if !regions.contains(&r) {
+                            regions.push(r);
+                        }
+                    }
                     tracing::info!(
-                        %region, path = path_name(spot, od), spot, on_demand = od,
-                        since_wake_ms = watch[i].since.map(|t| unix_ms().saturating_sub(t)),
+                        region = %regions.join(","), path = path_name(spot, od), spot, on_demand = od,
+                        since_wake_ms = watch.since.map(|t| unix_ms().saturating_sub(t)),
                         "wake: host capacity in service"
                     );
                 }
-                watch[i].coming_up = false;
+                watch.coming_up = false;
             } else {
                 busy = true;
             }
@@ -900,6 +1032,11 @@ pub async fn run(
                 &mut errors,
             )
             .await;
+            let gone = |id: &String| unheard.get(id).is_some_and(|u| u.terminated);
+            for cached in &mut last_serving {
+                cached.retain(|id| !gone(id));
+            }
+            recent.retain(|id, _| !gone(id));
         }
         let ended = Instant::now();
         for (region, hosts) in cfg.regions.iter().zip(&listed) {
@@ -1205,7 +1342,7 @@ async fn reconcile(
 
 /// What one pass of [`run`] carries through its launches.
 struct Pass<'a> {
-    /// The fleet's on-demand hosts, `None` when a region could not be listed.
+    /// The fleet's on-demand hosts, `None` when a region could not be counted.
     on_demand: &'a mut Option<u32>,
     recent: &'a mut HashMap<String, Recent>,
     tokens: &'a mut Tokens,
@@ -1214,17 +1351,174 @@ struct Pass<'a> {
     quota: &'a mut Option<String>,
 }
 
-/// Launch `short` hosts in `region`, in the subnets of `zones` (every subnet when empty):
-/// spot, then what spot refused for capacity on demand within the fleet's on-demand cap.
-/// Returns the zone of each host launched (`None` where the answer did not place it) and
-/// whether the rest waits for capacity (as opposed to an error, retried at the next poll).
-async fn launch_shortfall(
+/// The hosts the lost launches of `region` may have launched: the count of each token not
+/// settled yet.
+fn lost_in(tokens: &Tokens, region: &str) -> u32 {
+    tokens
+        .iter()
+        .filter(|((r, _), _)| r == region)
+        .map(|(_, (_, count, _, _))| *count)
+        .sum()
+}
+
+/// A region a pass may ask to launch: listed, with no lost launch left unsettled.
+struct Target<'a> {
+    region: &'a str,
+    /// Its host subnets' zones, read at its first spread launch of the pass.
+    zones: Option<Vec<String>>,
+    /// The zones of its live hosts, and of those of them that are not draining.
+    every: BTreeSet<String>,
+    kept: BTreeSet<String>,
+    /// A request to it failed in this pass: it is asked nothing more.
+    out: bool,
+}
+
+impl<'a> Target<'a> {
+    /// `region`, whose list named `hosts`, with the zones of its live hosts and of the
+    /// instances `recent` launched there.
+    fn new(
+        region: &'a str,
+        hosts: &[Host],
+        leaving: &BTreeSet<String>,
+        recent: &HashMap<String, Recent>,
+    ) -> Self {
+        let mut every = BTreeSet::new();
+        let mut kept = BTreeSet::new();
+        let recent = recent
+            .iter()
+            .filter(|(_, r)| r.region == region)
+            .filter_map(|(id, r)| Some((id.as_str(), r.zone.as_deref()?)));
+        for (id, zone) in hosts
+            .iter()
+            .filter(|h| h.live())
+            .filter_map(|h| Some((h.id.as_str(), h.zone.as_deref()?)))
+            .chain(recent)
+        {
+            every.insert(zone.to_string());
+            if !leaving.contains(id) {
+                kept.insert(zone.to_string());
+            }
+        }
+        Target {
+            region,
+            zones: None,
+            every,
+            kept,
+            out: false,
+        }
+    }
+}
+
+/// Launch `short` hosts over `targets`, the open regions most preferred first: spot in each
+/// region in turn, then, when spot was refused for capacity, on demand in each region in
+/// turn within the fleet's on-demand cap. With `--host-spread az` each host is launched on
+/// its own, one tier of [`zone_levels`] at a time, each tier asking spot in every region
+/// before on demand in any. A region whose request fails is asked nothing more in the pass.
+/// What it asked for may have launched, so it is asked of no other region or market in the
+/// pass either: [`reconcile`] asks again with its token, and until that answers the region's
+/// count is taken as launched. A refusal (no capacity, a quota) leaves the rest to the next
+/// region. Returns how many were launched and whether the rest waits for capacity (as
+/// opposed to an error, retried at the next poll).
+async fn launch_regions(
     cfg: &HostConfig,
-    region: &str,
+    targets: &mut [Target<'_>],
     short: u32,
-    zones: &[String],
     pass: &mut Pass<'_>,
-) -> (Vec<Option<String>>, bool) {
+) -> (u32, bool) {
+    if cfg.spread == HostSpread::None {
+        let tier = launch_tier(cfg, targets, short, None, pass).await;
+        return (tier.launched, !tier.failed);
+    }
+    let mut launched = 0;
+    let mut failed = false;
+    for _ in 0..short {
+        let mut placed = false;
+        for level in 0..ZONE_LEVELS {
+            let tier = launch_tier(cfg, targets, 1, Some(level), pass).await;
+            if tier.launched > 0 {
+                placed = true;
+                break;
+            }
+            // A launch that got no answer may have placed the host: it is not asked of
+            // another tier or region in this pass.
+            if tier.lost > 0 {
+                failed = true;
+                for i in tier.failed_in {
+                    targets[i].out = true;
+                }
+                break;
+            }
+            // A tier that failed and placed nothing ends the regions it failed in.
+            if tier.failed {
+                failed = true;
+                for i in tier.failed_in {
+                    targets[i].out = true;
+                }
+            }
+        }
+        if !placed {
+            break;
+        }
+        launched += 1;
+    }
+    (launched, !failed)
+}
+
+/// What one tier of [`launch_regions`] got.
+struct Tier {
+    launched: u32,
+    /// Hosts asked for by a launch that got no answer: it may have launched them, so they are
+    /// not asked of another region or market in the pass. [`reconcile`] asks again.
+    lost: u32,
+    /// A request failed or got an answer that named no reason: retried at the next poll.
+    failed: bool,
+    /// The targets it failed in.
+    failed_in: Vec<usize>,
+}
+
+/// Launch `count` hosts over `targets` in their zones of spread tier `level` (every subnet
+/// when `None`): spot in each region in turn, then what spot refused for capacity on demand
+/// in each region in turn, within the fleet's on-demand cap.
+async fn launch_tier(
+    cfg: &HostConfig,
+    targets: &mut [Target<'_>],
+    count: u32,
+    level: Option<usize>,
+    pass: &mut Pass<'_>,
+) -> Tier {
+    // Each open target's zones at this tier; a target the tier offers nothing new is skipped.
+    let mut zones_of: Vec<Option<Vec<String>>> = Vec::new();
+    for t in targets.iter_mut() {
+        let zones = match level {
+            _ if t.out => None,
+            None => Some(Vec::new()),
+            Some(k) => {
+                if t.zones.is_none() {
+                    t.zones = Some(match cfg.driver.zones(t.region).await {
+                        Ok(z) => z,
+                        Err(e) => {
+                            // Without the zones, launch over every subnet rather than not at all.
+                            tracing::warn!(region = %t.region, error = %format!("{e:#}"), "the host subnets' zones could not be read; launching without the spread");
+                            pass.errors.push(format!("{} zones: {e:#}", t.region));
+                            Vec::new()
+                        }
+                    });
+                }
+                let zones = t.zones.as_deref().unwrap_or_default();
+                zone_levels(zones, &t.every, &t.kept)[k].clone()
+            }
+        };
+        zones_of.push(zones);
+    }
+    let mut tier = Tier {
+        launched: 0,
+        lost: 0,
+        failed: false,
+        failed_in: Vec::new(),
+    };
+    if zones_of.iter().all(Option::is_none) {
+        return tier;
+    }
     let Pass {
         on_demand,
         recent,
@@ -1234,127 +1528,198 @@ async fn launch_shortfall(
     } = pass;
     // Only this attempt's answer counts.
     **quota_refusal = None;
-    let mut placed: Vec<Option<String>> = Vec::new();
-    let mut launched = 0;
-    let mut refused = Vec::new();
-    // The market `refused` is from.
-    let mut last = Market::Spot;
-    let mut failed = false;
+    // Each region's refusals by the last market it was asked.
+    let mut last: Vec<(String, Market, Vec<String>)> = Vec::new();
+    // Spot's refusals for capacity, which on demand falls back on.
+    let mut spot_refused: Vec<String> = Vec::new();
+    let mut asked: Vec<(String, Vec<String>)> = Vec::new();
     for market in [Market::Spot, Market::OnDemand] {
-        let ask = short - launched;
-        if ask == 0 {
+        if tier.launched + tier.lost == count {
             break;
         }
-        let ask = if market == Market::OnDemand {
+        if market == Market::OnDemand {
             // Only what spot refused for capacity falls back, within the cap.
-            if refused.is_empty() {
+            if spot_refused.is_empty() {
                 break;
             }
             let Some(n) = **on_demand else {
                 // Asked again at the next poll, not after the capacity retry.
-                tracing::warn!(%region, "the fleet's on-demand hosts could not all be counted; not launching on demand");
-                failed = true;
+                tracing::warn!(regions = ?asked.iter().map(|(r, _)| r).collect::<Vec<_>>(),
+                    "the fleet's on-demand hosts could not all be counted; not launching on demand");
+                tier.failed = true;
                 break;
             };
             let room = cfg.on_demand_max.saturating_sub(n);
             if room == 0 {
-                tracing::warn!(%region, on_demand = n, cap = cfg.on_demand_max, reason = %refused.join("; "),
+                tracing::warn!(region = %region_names(&asked), on_demand = n, cap = cfg.on_demand_max, reason = %spot_refused.join("; "),
                     "spot refused and the on-demand cap is reached; waiting for capacity");
                 break;
             }
-            tracing::warn!(%region, hosts = ask.min(room), reason = %refused.join("; "),
+            tracing::warn!(region = %region_names(&asked), hosts = (count - tier.launched - tier.lost).min(room), reason = %spot_refused.join("; "),
                 "spot launch refused; launching on demand now");
-            ask.min(room)
-        } else {
-            ask
-        };
-        let token = uuid::Uuid::new_v4().to_string();
-        let asked = Instant::now();
-        let got = match cfg.driver.launch(region, market, ask, &token, zones).await {
-            Ok(g) => g,
-            Err(e) => {
-                // It may have launched: [`reconcile`] asks again with this token, and an
-                // on-demand count is reserved against the cap until then.
-                tokens.insert((region.to_string(), market), (token, ask, asked, asked));
-                if market == Market::OnDemand {
-                    if let Some(n) = on_demand.as_mut() {
-                        *n += ask;
-                    }
+        }
+        let mut round: Vec<(String, Market, Vec<String>)> = Vec::new();
+        let mut asked_market = false;
+        let mut asked_now: Vec<String> = Vec::new();
+        for (i, t) in targets.iter_mut().enumerate() {
+            let Some(zones) = &zones_of[i] else {
+                continue;
+            };
+            if t.out {
+                continue;
+            }
+            let region = t.region;
+            let ask = count - tier.launched - tier.lost;
+            if ask == 0 {
+                break;
+            }
+            let ask = if market == Market::OnDemand {
+                let room = on_demand.map_or(0, |n| cfg.on_demand_max.saturating_sub(n));
+                if room == 0 {
+                    break;
                 }
-                tracing::warn!(%region, market = market.name(), error = %format!("{e:#}"), "launching {}s failed", cfg.class.noun());
-                errors.push(format!("{region} {}: {e:#}", market.name()));
-                return (placed, false);
+                ask.min(room)
+            } else {
+                ask
+            };
+            if !asked.iter().any(|(r, _)| r == region) {
+                asked.push((region.to_string(), zones.clone()));
             }
-        };
-        let request_ms = asked.elapsed().as_millis() as u64;
-        for id in &got.ids {
-            let zone = got.zones.get(id).cloned();
-            tracing::info!(%region, instance = %id, market = market.name(), zone = ?zone, request_ms, "wake: host launch accepted");
-            recent.insert(
-                id.clone(),
-                Recent {
-                    region: region.to_string(),
-                    market,
-                    zone: zone.clone(),
-                    asked,
-                    running_reported: false,
-                },
-            );
-            placed.push(zone);
-        }
-        if market == Market::OnDemand {
-            if let Some(n) = on_demand.as_mut() {
-                *n += got.ids.len() as u32;
+            asked_market = true;
+            asked_now.push(region.to_string());
+            let token = uuid::Uuid::new_v4().to_string();
+            let at = Instant::now();
+            let got = match cfg.driver.launch(region, market, ask, &token, zones).await {
+                Ok(g) => g,
+                Err(e) => {
+                    // It may have launched: [`reconcile`] asks again with this token, and an
+                    // on-demand count is reserved against the cap until then.
+                    tokens.insert((region.to_string(), market), (token, ask, at, at));
+                    if market == Market::OnDemand {
+                        if let Some(n) = on_demand.as_mut() {
+                            *n += ask;
+                        }
+                    }
+                    tracing::warn!(%region, market = market.name(), error = %format!("{e:#}"), "launching {}s failed", cfg.class.noun());
+                    errors.push(format!("{region} {}: {e:#}", market.name()));
+                    t.out = true;
+                    tier.failed = true;
+                    tier.failed_in.push(i);
+                    tier.lost += ask;
+                    continue;
+                }
+            };
+            let request_ms = at.elapsed().as_millis() as u64;
+            for id in &got.ids {
+                let zone = got.zones.get(id).cloned();
+                tracing::info!(%region, instance = %id, market = market.name(), zone = ?zone, request_ms, "wake: host launch accepted");
+                if let (Some(_), Some(z)) = (level, &zone) {
+                    t.every.insert(z.clone());
+                    t.kept.insert(z.clone());
+                }
+                recent.insert(
+                    id.clone(),
+                    Recent {
+                        region: region.to_string(),
+                        market,
+                        zone,
+                        asked: at,
+                        running_reported: false,
+                    },
+                );
+            }
+            if market == Market::OnDemand {
+                if let Some(n) = on_demand.as_mut() {
+                    *n += got.ids.len() as u32;
+                }
+            }
+            tier.launched += got.ids.len() as u32;
+            if !got.failed.is_empty() {
+                let why = got.failed.join("; ");
+                tracing::warn!(%region, market = market.name(), error = %why, "EC2 refused a {} launch", cfg.class.noun());
+                errors.push(format!("{region} {}: {why}", market.name()));
+                tier.failed = true;
+                tier.failed_in.push(i);
+            }
+            if tier.launched + tier.lost < count && got.refused.is_empty() && got.failed.is_empty()
+            {
+                tier.failed = true;
+                tier.failed_in.push(i);
+                errors.push(format!(
+                    "{region} {}: launched {} of {ask} and named no error",
+                    market.name(),
+                    got.ids.len()
+                ));
+            }
+            if !got.refused.is_empty() {
+                if market == Market::Spot {
+                    spot_refused.extend(got.refused.iter().cloned());
+                }
+                round.push((region.to_string(), market, got.refused));
             }
         }
-        launched += got.ids.len() as u32;
-        if !got.failed.is_empty() {
-            let why = got.failed.join("; ");
-            tracing::warn!(%region, market = market.name(), error = %why, "EC2 refused a {} launch", cfg.class.noun());
-            errors.push(format!("{region} {}: {why}", market.name()));
-            failed = true;
+        // Each region keeps the refusal of the last market it was asked: one not asked on
+        // demand (the cap was reached) keeps its spot refusal.
+        if asked_market {
+            last.retain(|(r, _, _)| !asked_now.contains(r));
+            last.extend(round);
         }
-        if launched < short && got.refused.is_empty() && got.failed.is_empty() {
-            failed = true;
-            errors.push(format!(
-                "{region} {}: launched {} of {ask} and named no error",
-                market.name(),
-                got.ids.len()
-            ));
-        }
-        refused = got.refused;
-        last = market;
     }
-    if launched < short {
-        // `refused` is the last market's: on demand's, when spot fell back to it. A launch
-        // that failed (not refused for capacity) is asked again at the next poll and has been
+    if tier.launched + tier.lost < count {
+        // `last` is each region's last market's: on demand's where spot fell back to it. A launch that
+        // failed (not refused for capacity) is asked again at the next poll and has been
         // logged above: there is no capacity retry to name.
-        if !failed {
-            tracing::warn!(%region, launched, short, zones = ?zones, reason = %refused.join("; "),
+        let reason: Vec<&str> = last
+            .iter()
+            .flat_map(|(_, _, r)| r.iter().map(String::as_str))
+            .collect();
+        if !tier.failed {
+            let zones: Vec<&Vec<String>> = asked.iter().map(|(_, z)| z).collect();
+            tracing::warn!(region = %region_names(&asked), launched = tier.launched, short = count, zones = ?zones, reason = %reason.join("; "),
                 "{}s still short; asking again after the capacity retry", cfg.class.noun());
         }
         // A quota refusal is this account's limit, not EC2's capacity: it holds until the
         // quota is raised or the account's other hosts finish shutting down. It is reported
         // (the `scale` failure, kept by `run` until an attempt is not refused for quota, and
-        // the line the degraded alarms match), and the region still asks again after the
+        // the line the degraded alarms match), and the group still asks again after the
         // capacity retry.
-        let quota: Vec<&str> = refused
-            .iter()
-            .map(String::as_str)
-            .filter(|r| QUOTA_CODES.iter().any(|c| r.split(':').next() == Some(*c)))
-            .collect();
+        let mut quota = Vec::new();
+        for (region, market, refused) in &last {
+            let codes: Vec<&str> = refused
+                .iter()
+                .map(String::as_str)
+                .filter(|r| QUOTA_CODES.iter().any(|c| r.split(':').next() == Some(*c)))
+                .collect();
+            if !codes.is_empty() {
+                let why = codes.join("; ");
+                tracing::warn!(%region, market = market.name(), error = %why, "EC2 refused a {} launch", cfg.class.noun());
+                quota.push(format!("{region} {}: {why}", market.name()));
+            }
+        }
         if !quota.is_empty() {
-            let why = quota.join("; ");
-            tracing::warn!(%region, market = last.name(), error = %why, "EC2 refused a {} launch", cfg.class.noun());
-            **quota_refusal = Some(format!("{region} {}: {why}", last.name()));
+            **quota_refusal = Some(quota.join("; "));
         }
     }
-    (placed, !failed)
+    tier
 }
 
-/// The zones a spread launch tries, in order: those no live host of the region is in, then
-/// those no serving (not draining) host is in, then every zone (empty: no restriction). A
-/// tier equal to every zone, or empty, is left out; the last tier is always every zone.
+/// The regions of `asked`, in the order asked, for the log.
+fn region_names(asked: &[(String, Vec<String>)]) -> String {
+    asked
+        .iter()
+        .map(|(r, _)| r.as_str())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The spread tiers of [`zone_levels`].
+const ZONE_LEVELS: usize = 3;
+
+/// The zones a spread launch tries in one region, in order: those no live host of the region
+/// is in, then those no serving (not draining) host is in, then every zone (empty: no
+/// restriction). A tier equal to every zone, or empty, is left out; the last tier is always
+/// every zone. [`zone_levels`] places these tiers at their levels, which is what a launch
+/// asks by.
 pub fn zone_tiers(
     zones: &[String],
     every: &BTreeSet<String>,
@@ -1375,67 +1740,46 @@ pub fn zone_tiers(
     tiers
 }
 
-/// Launch `short` hosts in `region` one at a time, each into the first tier of
-/// [`zone_tiers`] that has capacity, counting the zone of each host launched before the
-/// next. Returns how many were launched and whether the rest waits for capacity.
-async fn launch_spread(
-    cfg: &HostConfig,
-    region: &str,
-    short: u32,
-    hosts: &[Host],
-    leaving: &BTreeSet<String>,
-    pass: &mut Pass<'_>,
-) -> (u32, bool) {
-    let zones = match cfg.driver.zones(region).await {
-        Ok(z) => z,
-        Err(e) => {
-            // Without the zones, launch over every subnet rather than not at all.
-            tracing::warn!(%region, error = %format!("{e:#}"), "the host subnets' zones could not be read; launching without the spread");
-            pass.errors.push(format!("{region} zones: {e:#}"));
+/// [`zone_tiers`] by tier: the zones no live host of the region is in, those no serving host
+/// is in, and every zone, each `None` where it is empty or no different from an earlier
+/// tier, and empty (no restriction) where it is every zone. A region with no live host so
+/// offers every zone at the first tier, which is where a spread launch over several regions
+/// asks it: spot there comes before on demand in a region whose zones all hold hosts.
+pub fn zone_levels(
+    zones: &[String],
+    every: &BTreeSet<String>,
+    serving: &BTreeSet<String>,
+) -> [Option<Vec<String>>; ZONE_LEVELS] {
+    let mut out: [Option<Vec<String>>; ZONE_LEVELS] = Default::default();
+    // Zones that could not be read leave one launch over every subnet, at the first tier:
+    // there is nothing to spread over, and a later tier would put another region's on
+    // demand ahead of this region's spot.
+    if zones.is_empty() {
+        out[0] = Some(Vec::new());
+        return out;
+    }
+    let mut tried: Vec<Vec<String>> = Vec::new();
+    for (k, avoid) in [Some(every), Some(serving), None].into_iter().enumerate() {
+        let t: Vec<String> = zones
+            .iter()
+            .filter(|z| avoid.is_none_or(|a| !a.contains(*z)))
+            .cloned()
+            .collect();
+        if avoid.is_some() && t.is_empty() {
+            continue;
+        }
+        let t = if t.len() == zones.len() {
             Vec::new()
+        } else {
+            t
+        };
+        if tried.contains(&t) {
+            continue;
         }
-    };
-    let mut every: BTreeSet<String> = BTreeSet::new();
-    let mut kept: BTreeSet<String> = BTreeSet::new();
-    let recent = pass
-        .recent
-        .iter()
-        .filter(|(_, r)| r.region == region)
-        .filter_map(|(id, r)| Some((id.as_str(), r.zone.as_deref()?)));
-    for (id, zone) in hosts
-        .iter()
-        .filter(|h| h.live())
-        .filter_map(|h| Some((h.id.as_str(), h.zone.as_deref()?)))
-        .chain(recent)
-    {
-        every.insert(zone.to_string());
-        if !leaving.contains(id) {
-            kept.insert(zone.to_string());
-        }
+        tried.push(t.clone());
+        out[k] = Some(t);
     }
-    let mut launched = 0;
-    for _ in 0..short {
-        let mut placed = false;
-        for tier in zone_tiers(&zones, &every, &kept) {
-            let (got, retry) = launch_shortfall(cfg, region, 1, &tier, pass).await;
-            if let Some(zone) = got.into_iter().next() {
-                if let Some(z) = zone {
-                    every.insert(z.clone());
-                    kept.insert(z);
-                }
-                placed = true;
-                break;
-            }
-            if !retry {
-                return (launched, false);
-            }
-        }
-        if !placed {
-            break;
-        }
-        launched += 1;
-    }
-    (launched, true)
+    out
 }
 
 async fn degraded(handle: &Handle, component: &str, reason: &str) {
@@ -1480,6 +1824,9 @@ pub const QUOTA_CODES: &[&str] = &["VcpuLimitExceeded", "MaxSpotInstanceCountExc
 pub struct AwsHosts {
     /// The host launch templates of each region.
     pub templates: BTreeMap<String, Vec<String>>,
+    /// The template regions, in the order their first template was given: the order a
+    /// group asks them in.
+    order: Vec<String>,
     /// The subnets of each region hosts may launch in.
     pub subnets: BTreeMap<String, Vec<String>>,
     /// Tagged on every host (`Fleet=<name>`); only this fleet's hosts are listed.
@@ -1532,7 +1879,11 @@ impl AwsHosts {
     ) -> Result<Self> {
         let (template_flag, subnet_flag) = class.flags();
         let mut t: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut order: Vec<String> = Vec::new();
         for r in templates {
+            if !t.contains_key(&r.region) {
+                order.push(r.region.clone());
+            }
             t.entry(r.region.clone()).or_default().push(r.name.clone());
         }
         let mut s: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -1553,6 +1904,7 @@ impl AwsHosts {
         }
         Ok(AwsHosts {
             templates: t,
+            order,
             subnets: s,
             fleet,
             class,
@@ -1583,9 +1935,10 @@ impl AwsHosts {
         self.rates.contains_key(instance_type)
     }
 
-    /// The regions with host templates, in name order.
+    /// The regions with host templates, in the order their first template was given: most
+    /// preferred first.
     pub fn regions(&self) -> Vec<String> {
-        self.templates.keys().cloned().collect()
+        self.order.clone()
     }
 
     fn base(&self, region: &str) -> String {
@@ -1994,14 +2347,18 @@ impl HostDriver for AwsHosts {
         let params = match kept {
             Some(params) => params,
             None => {
-                let templates = self
-                    .templates
-                    .get(region)
-                    .with_context(|| format!("no host template in {region}"))?;
-                let subnets = self
-                    .subnets
-                    .get(region)
-                    .with_context(|| format!("no host subnet in {region}"))?;
+                // A failure before CreateFleet is sent is a definitive one: nothing is
+                // launched and no token is kept, so the next region is asked in its place.
+                let not_sent = |why: String| Launch {
+                    failed: vec![why],
+                    ..Launch::default()
+                };
+                let Some(templates) = self.templates.get(region) else {
+                    return Ok(not_sent(format!("no host template in {region}")));
+                };
+                let Some(subnets) = self.subnets.get(region) else {
+                    return Ok(not_sent(format!("no host subnet in {region}")));
+                };
                 // The zones come from `zones`, which read the subnets' zones; a request that
                 // names none of them launches over every subnet.
                 let by_zone = self
@@ -2023,14 +2380,14 @@ impl HostDriver for AwsHosts {
                 };
                 let mut typed = Vec::with_capacity(templates.len());
                 for t in templates {
-                    typed.push((t.clone(), self.template_type(region, t).await?));
+                    match self.template_type(region, t).await {
+                        Ok(ty) => typed.push((t.clone(), ty)),
+                        Err(e) => return Ok(not_sent(format!("{e:#}"))),
+                    }
                 }
                 // Refused before any request: nothing is launched and no token is kept.
                 if let Some(why) = unpriced_launch(region, &typed, &self.rates) {
-                    return Ok(Launch {
-                        failed: vec![why],
-                        ..Launch::default()
-                    });
+                    return Ok(not_sent(why));
                 }
                 create_fleet_params(
                     &typed,
@@ -2502,6 +2859,105 @@ mod tests {
         assert!(d.unanswered.lock().unwrap().is_empty());
     }
 
+    /// A launch template whose type cannot be read fails the launch before CreateFleet is
+    /// sent: the launch comes back failed, not undecided, and keeps no token, so the pass asks
+    /// the next region rather than holding the host for a request that never went out.
+    #[tokio::test]
+    async fn a_template_that_cannot_be_read_fails_the_launch_before_a_request() {
+        let regional = |name: &str| Regional {
+            region: "us-east-1".into(),
+            name: name.into(),
+        };
+        let mut d = AwsHosts::new(
+            &[regional("tpl-a")],
+            &[regional("subnet-a")],
+            "stage".into(),
+        )
+        .unwrap();
+        // Nothing listens here: DescribeLaunchTemplateVersions fails.
+        d.endpoints
+            .insert("us-east-1".into(), "http://127.0.0.1:9".into());
+        let got = d
+            .launch("us-east-1", Market::Spot, 1, "token-1", &[])
+            .await
+            .expect("a definitive failure, not an undecided request");
+        assert!(got.ids.is_empty() && got.refused.is_empty(), "{got:?}");
+        assert_eq!(got.failed.len(), 1, "{got:?}");
+        assert!(got.failed[0].contains("tpl-a"), "{got:?}");
+        assert!(d.unanswered.lock().unwrap().is_empty());
+    }
+
+    /// A region whose zones could not be read is offered one launch over every subnet at the
+    /// first tier, so its spot is asked before another region's on demand.
+    #[test]
+    fn zones_that_could_not_be_read_are_one_launch_at_the_first_tier() {
+        let none = BTreeSet::new();
+        assert_eq!(
+            zone_levels(&[], &none, &none),
+            [Some(Vec::new()), None, None]
+        );
+    }
+
+    /// Each region keeps the refusal of the last market it was asked. With spot refused for
+    /// quota in both regions and the on-demand cap reached by the first region's fallback, the
+    /// second region was never asked on demand: its spot quota refusal is still reported.
+    #[tokio::test]
+    async fn a_region_not_asked_on_demand_keeps_its_spot_refusal() {
+        let fake = Arc::new(FakeHosts::default());
+        for r in ["a", "b"] {
+            fake.capacity
+                .lock()
+                .unwrap()
+                .insert((r.into(), Market::Spot), 0);
+        }
+        fake.refusal.lock().unwrap().insert(
+            Market::Spot,
+            "MaxSpotInstanceCountExceeded: max spot instance count exceeded".into(),
+        );
+        let cfg = HostConfig {
+            class: HostClass::Gpu,
+            driver: fake.clone(),
+            regions: vec!["a".into(), "b".into()],
+            awake_hosts: 2,
+            spread: HostSpread::None,
+            on_demand_max: 1,
+            poll: Duration::from_millis(50),
+            liveness: Duration::from_millis(50),
+            capacity_retry: Duration::from_millis(50),
+            lost_launch_ttl: Duration::from_secs(120),
+            agent_deadline: None,
+            hello_failures: Default::default(),
+        };
+        let (mut on_demand, mut recent, mut tokens, mut errors, mut quota) =
+            (Some(0), HashMap::new(), HashMap::new(), Vec::new(), None);
+        let mut pass = Pass {
+            on_demand: &mut on_demand,
+            recent: &mut recent,
+            tokens: &mut tokens,
+            errors: &mut errors,
+            quota: &mut quota,
+        };
+        let none = BTreeSet::new();
+        let mut targets = [
+            Target::new("a", &[], &none, &HashMap::new()),
+            Target::new("b", &[], &none, &HashMap::new()),
+        ];
+        let (launched, _) = launch_regions(&cfg, &mut targets, 2, &mut pass).await;
+        assert_eq!(launched, 1, "{:?}", fake.calls());
+        assert_eq!(
+            fake.calls()
+                .into_iter()
+                .filter(|c| c.starts_with("launch"))
+                .collect::<Vec<_>>(),
+            ["launch a spot 2", "launch b spot 2", "launch a on-demand 1"]
+        );
+        let quota = quota.expect("the spot quota refusals are reported");
+        assert!(
+            quota.contains("b spot: MaxSpotInstanceCountExceeded"),
+            "{quota}"
+        );
+    }
+
     /// A token whose last ask launched a host just before its time ran out is held, not
     /// dropped: dropping it then would release its on-demand reservation while that host is
     /// still missing from the lists, and another region could take the place (Codex on #1585).
@@ -2594,8 +3050,9 @@ mod tests {
             errors: &mut errors,
             quota: &mut quota,
         };
-        let (launched, retry) = launch_shortfall(&cfg, "r", 1, &[], &mut pass).await;
-        assert!(launched.is_empty());
+        let mut targets = [Target::new("r", &[], &BTreeSet::new(), &HashMap::new())];
+        let (launched, retry) = launch_regions(&cfg, &mut targets, 1, &mut pass).await;
+        assert_eq!(launched, 0);
         let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
         (out, errors, quota, retry)
     }
@@ -2662,10 +3119,11 @@ mod tests {
         assert!(line.contains("VcpuLimitExceeded"), "{line}");
     }
 
-    /// Every region listed and at its capacity: its live hosts less the excess. A region
-    /// unlisted or short, or asleep, says nothing.
+    /// Every region listed and the regions together at the capacity: their live hosts less
+    /// the excess, which goes on demand first, then a later region's. A region unlisted, the
+    /// regions together short, or asleep, says nothing.
     #[test]
-    fn expected_hosts_are_the_kept_hosts_of_full_regions_only() {
+    fn expected_hosts_are_the_kept_hosts_of_all_regions_together() {
         let a = vec![
             host("i-2", "running", Market::Spot),
             host("i-1", "pending", Market::OnDemand),
@@ -2673,24 +3131,80 @@ mod tests {
         ];
         let b = vec![host("i-3", "running", Market::Spot)];
         let none = BTreeSet::new();
+        let ids = |v: &[&str]| Some(v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let both = [Some(a.clone()), Some(b.clone())];
         assert_eq!(
-            expected_hosts(&[Some(a.clone()), Some(b.clone())], 1, &none),
-            Some(vec!["i-2".to_string(), "i-3".to_string()]),
-            "the on-demand host over the capacity is not kept"
+            expected_hosts(&both, 1, &none),
+            ids(&["i-2"]),
+            "the on-demand host goes first, then the later region's"
         );
-        assert_eq!(
-            expected_hosts(&[Some(a.clone()), Some(b.clone())], 2, &none),
-            None
-        );
+        assert_eq!(expected_hosts(&both, 2, &none), ids(&["i-2", "i-3"]));
+        assert_eq!(expected_hosts(&both, 3, &none), ids(&["i-1", "i-2", "i-3"]));
+        assert_eq!(expected_hosts(&both, 4, &none), None);
         assert_eq!(expected_hosts(&[Some(a.clone()), None], 1, &none), None);
-        assert_eq!(
-            expected_hosts(&[Some(a.clone()), Some(b.clone())], 0, &none),
-            None
-        );
+        assert_eq!(expected_hosts(&both, 0, &none), None);
         assert_eq!(expected_hosts(&[Some(vec![])], 1, &none), None);
-        // A draining host is not kept: its region is short until the replacement is listed.
+        // A draining host is not kept: the regions are short until the replacement is listed.
         let leaving: BTreeSet<String> = ["i-3".to_string()].into();
-        assert_eq!(expected_hosts(&[Some(a), Some(b)], 1, &leaving), None);
+        assert_eq!(expected_hosts(&both, 2, &leaving), ids(&["i-1", "i-2"]));
+        assert_eq!(expected_hosts(&both, 3, &leaving), None);
+    }
+
+    /// A group asks its regions in the order their first templates are given, not in name
+    /// order (#2114): the deployment's list order is its order of preference.
+    #[test]
+    fn the_regions_are_in_the_order_their_templates_are_given() {
+        let regional = |s: &str| s.parse::<Regional>().unwrap();
+        let d = AwsHosts::new(
+            &[
+                regional("us-west-2:tpl-x86"),
+                regional("us-east-1:tpl-x86"),
+                regional("us-west-2:tpl-arm"),
+            ],
+            &[
+                regional("us-east-1:subnet-a"),
+                regional("us-west-2:subnet-b"),
+            ],
+            "stage".into(),
+        )
+        .unwrap();
+        assert_eq!(d.regions(), ["us-west-2", "us-east-1"]);
+        assert_eq!(d.templates["us-west-2"], ["tpl-x86", "tpl-arm"]);
+    }
+
+    /// Flattened, a region's tiers by level are its spread tiers, whatever its live and
+    /// serving hosts' zones: one region is asked in the same order as before the levels.
+    #[test]
+    fn zone_levels_flatten_to_the_spread_tiers() {
+        let zones: Vec<String> = ["a", "b", "c"].iter().map(|z| z.to_string()).collect();
+        let subsets: Vec<BTreeSet<String>> = (0..8u8)
+            .map(|m| {
+                zones
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| m & (1 << i) != 0)
+                    .map(|(_, z)| z.clone())
+                    .collect()
+            })
+            .collect();
+        for every in &subsets {
+            for serving in subsets.iter().filter(|s| s.is_subset(every)) {
+                for zs in [&zones[..], &zones[..2], &[][..]] {
+                    let flat: Vec<Vec<String>> = zone_levels(zs, every, serving)
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                    assert_eq!(
+                        flat,
+                        zone_tiers(zs, every, serving),
+                        "{every:?} {serving:?}"
+                    );
+                }
+            }
+        }
+        // A region with no live host offers every zone at the first tier.
+        let free = zone_levels(&zones, &BTreeSet::new(), &BTreeSet::new());
+        assert_eq!(free, [Some(vec![]), None, None]);
     }
 
     fn zoned(z: &[&str]) -> BTreeSet<String> {
@@ -3028,8 +3542,22 @@ mod tests {
             Self::start_with(fake, power, &["r"], true)
         }
 
-        /// Starts the group over `fake` in `regions` with the fleet in `power`.
+        /// Starts the group over `fake` in `regions` with the fleet in `power`, one awake host
+        /// for each region.
         fn start_with(fake: Arc<FakeHosts>, power: &str, regions: &[&str], owned: bool) -> Self {
+            let hosts = regions.len() as u32;
+            Self::start_cfg(fake, power, regions, owned, |c| c.awake_hosts = hosts)
+        }
+
+        /// Starts the group over `fake` in `regions` with the fleet in `power`, its config
+        /// changed by `edit`.
+        fn start_cfg(
+            fake: Arc<FakeHosts>,
+            power: &str,
+            regions: &[&str],
+            owned: bool,
+            edit: impl FnOnce(&mut HostConfig),
+        ) -> Self {
             let logs = Logs::default();
             let w = logs.clone();
             let sub = tracing_subscriber::fmt()
@@ -3065,6 +3593,8 @@ mod tests {
                 agent_deadline: Some(DEADLINE),
                 hello_failures: Default::default(),
             };
+            let mut cfg = cfg;
+            edit(&mut cfg);
             let hello_failures = cfg.hello_failures.reporter();
             let (power_tx, power_rx) = watch::channel(power.to_string());
             let (draining, draining_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -3109,6 +3639,318 @@ mod tests {
                 .filter(|c| c.starts_with("terminate"))
                 .collect()
         }
+
+        fn launches(&self) -> Vec<String> {
+            self.fake
+                .calls()
+                .into_iter()
+                .filter(|c| c.starts_with("launch"))
+                .collect()
+        }
+
+        /// The live hosts of each region, by region.
+        fn live(&self) -> BTreeMap<String, usize> {
+            self.fake
+                .hosts
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(r, hosts)| (r.clone(), hosts.iter().filter(|h| h.live()).count()))
+                .filter(|(_, n)| *n > 0)
+                .collect()
+        }
+    }
+
+    /// An awake group over `regions` (in that order of preference) with `awake` hosts in
+    /// all of them together and at most `cap` on demand, whose launches come up running.
+    fn ordered(fake: Arc<FakeHosts>, regions: &[&str], awake: u32, cap: u32) -> DeadlineRun {
+        *fake.launch_state.lock().unwrap() = Some("running".into());
+        DeadlineRun::start_cfg(fake, "awake", regions, true, |c| {
+            c.awake_hosts = awake;
+            c.on_demand_max = cap;
+            c.agent_deadline = None;
+        })
+    }
+
+    fn counts(v: &[(&str, usize)]) -> BTreeMap<String, usize> {
+        v.iter().map(|(r, n)| (r.to_string(), *n)).collect()
+    }
+
+    /// The host regions are preferences in the order given, not one pool each (#2114): spot
+    /// is asked in each region in turn, then on demand in each region in turn, up to the
+    /// fleet's on-demand cap. The regions are given out of name order, which the order of
+    /// the asks follows. After the capacity retry spot is asked again in the first region.
+    #[tokio::test(start_paused = true)]
+    async fn spot_is_asked_in_every_region_in_order_before_on_demand_in_any() {
+        let fake = Arc::new(FakeHosts::default());
+        for r in ["us-west-2", "us-east-1"] {
+            fake.capacity
+                .lock()
+                .unwrap()
+                .insert((r.into(), Market::Spot), 0);
+        }
+        let r = ordered(fake, &["us-west-2", "us-east-1"], 2, 1);
+        r.until(1).await;
+        assert_eq!(
+            r.launches(),
+            [
+                "launch us-west-2 spot 2",
+                "launch us-east-1 spot 2",
+                "launch us-west-2 on-demand 1",
+            ]
+        );
+        // Spot in us-east-1 comes back: the retry asks us-west-2 first, then us-east-1, and
+        // asks no more on demand, which is at its cap.
+        fake_capacity(&r.fake, "us-east-1", Market::Spot, None);
+        r.until(13).await;
+        assert_eq!(
+            r.launches()[3..],
+            ["launch us-west-2 spot 1", "launch us-east-1 spot 1"]
+        );
+        assert_eq!(r.live(), counts(&[("us-west-2", 1), ("us-east-1", 1)]));
+        r.until(60).await;
+        assert_eq!(r.launches().len(), 5, "{:?}", r.fake.calls());
+    }
+
+    fn fake_capacity(fake: &FakeHosts, region: &str, market: Market, n: Option<u32>) {
+        let mut cap = fake.capacity.lock().unwrap();
+        match n {
+            Some(n) => cap.insert((region.into(), market), n),
+            None => cap.remove(&(region.to_string(), market)),
+        };
+    }
+
+    /// `awake_hosts` is the fleet's, in all regions together: a region with room for them
+    /// all gets them all, and the regions after it none.
+    #[tokio::test(start_paused = true)]
+    async fn the_awake_hosts_are_a_total_across_the_regions() {
+        let r = ordered(Arc::new(FakeHosts::default()), &["a", "b"], 2, 8);
+        r.until(60).await;
+        assert_eq!(r.launches(), ["launch a spot 2"]);
+        assert_eq!(r.live(), counts(&[("a", 2)]));
+        assert!(r.terminates().is_empty(), "{:?}", r.fake.calls());
+    }
+
+    /// Hosts over the total are terminated in the later region first: a fleet holding one
+    /// host in a and two in b, for two awake hosts, terminates one of b's and launches
+    /// nothing.
+    #[tokio::test(start_paused = true)]
+    async fn hosts_over_the_total_go_from_the_later_region_first() {
+        let fake = Arc::new(FakeHosts::default());
+        for (region, ids) in [("a", &["i-a1"][..]), ("b", &["i-b1", "i-b2"][..])] {
+            fake.hosts.lock().unwrap().insert(
+                region.into(),
+                ids.iter()
+                    .map(|id| host(id, "running", Market::Spot))
+                    .collect(),
+            );
+        }
+        let r = ordered(fake, &["a", "b"], 2, 8);
+        r.until(60).await;
+        assert_eq!(r.terminates(), ["terminate b i-b1"]);
+        assert!(r.launches().is_empty(), "{:?}", r.fake.calls());
+        assert_eq!(r.live(), counts(&[("a", 1), ("b", 1)]));
+    }
+
+    /// A region that cannot be listed does not end the pass: the next region is asked, and
+    /// the one after it, which the total leaves nothing to, is not.
+    #[tokio::test(start_paused = true)]
+    async fn a_region_that_cannot_be_listed_is_passed_over() {
+        let fake = Arc::new(FakeHosts::default());
+        fake.fail_lists.lock().unwrap().insert("a".into(), u32::MAX);
+        let r = ordered(fake, &["a", "b", "c"], 1, 8);
+        r.until(60).await;
+        assert_eq!(r.launches(), ["launch b spot 1"]);
+        assert_eq!(r.live(), counts(&[("b", 1)]));
+    }
+
+    /// A region whose list fails after it launched a host counts that host: the host its
+    /// last list did not name yet is not launched again in the next region.
+    #[tokio::test(start_paused = true)]
+    async fn a_host_launched_in_a_region_that_then_cannot_be_listed_still_counts() {
+        let r = ordered(Arc::new(FakeHosts::default()), &["a", "b"], 1, 8);
+        r.until(1).await;
+        assert_eq!(r.launches(), ["launch a spot 1"]);
+        r.fake
+            .fail_lists
+            .lock()
+            .unwrap()
+            .insert("a".into(), u32::MAX);
+        r.until(60).await;
+        assert_eq!(r.launches(), ["launch a spot 1"], "{:?}", r.fake.calls());
+    }
+
+    /// The hosts an unlisted region counts are its last list's, whatever the power state:
+    /// a host an asleep pass saw terminated is not counted at the next wake, so a region
+    /// that cannot be listed then does not keep the next region from launching.
+    #[tokio::test(start_paused = true)]
+    async fn a_wake_does_not_count_a_host_an_asleep_list_saw_go() {
+        let r = ordered(Arc::new(FakeHosts::default()), &["a", "b"], 1, 8);
+        // Past an awake pass that lists the host.
+        r.until(10).await;
+        assert_eq!(r.launches(), ["launch a spot 1"]);
+        assert_eq!(r.live(), counts(&[("a", 1)]));
+        r._power.send("asleep".into()).unwrap();
+        r.until(90).await;
+        assert!(r.live().is_empty(), "{:?}", r.fake.calls());
+        r.fake
+            .fail_lists
+            .lock()
+            .unwrap()
+            .insert("a".into(), u32::MAX);
+        r._power.send("awake".into()).unwrap();
+        r.until(120).await;
+        assert_eq!(
+            r.launches(),
+            ["launch a spot 1", "launch b spot 1"],
+            "{:?}",
+            r.fake.calls()
+        );
+    }
+
+    /// A host the launcher terminated is not counted for its region, even before a list shows
+    /// it go: a wake right after an asleep pass terminated it, whose list of that region
+    /// fails, launches in the next region.
+    #[tokio::test(start_paused = true)]
+    async fn a_host_terminated_is_not_counted_while_its_region_cannot_be_listed() {
+        let r = ordered(Arc::new(FakeHosts::default()), &["a", "b"], 1, 8);
+        r.until(10).await;
+        assert_eq!(r.live(), counts(&[("a", 1)]));
+        r._power.send("asleep".into()).unwrap();
+        // The asleep pass runs at the power change and terminates the host.
+        r.until(11).await;
+        assert_eq!(r.terminates().len(), 1, "{:?}", r.fake.calls());
+        r.fake
+            .fail_lists
+            .lock()
+            .unwrap()
+            .insert("a".into(), u32::MAX);
+        r._power.send("awake".into()).unwrap();
+        r.until(20).await;
+        assert_eq!(
+            r.launches(),
+            ["launch a spot 1", "launch b spot 1"],
+            "{:?}",
+            r.fake.calls()
+        );
+    }
+
+    /// A host that reports a spot interruption is not counted for its region while the region
+    /// cannot be listed, so its replacement is launched in the next region at the notice.
+    #[tokio::test(start_paused = true)]
+    async fn a_draining_host_is_not_counted_while_its_region_cannot_be_listed() {
+        let r = ordered(Arc::new(FakeHosts::default()), &["a", "b"], 2, 8);
+        r.until(10).await;
+        assert_eq!(r.live(), counts(&[("a", 2)]));
+        let id = r.fake.hosts.lock().unwrap()["a"][0].id.clone();
+        r.fake
+            .fail_lists
+            .lock()
+            .unwrap()
+            .insert("a".into(), u32::MAX);
+        r.draining.send(id).unwrap();
+        r.until(20).await;
+        assert_eq!(
+            r.launches(),
+            ["launch a spot 2", "launch b spot 1"],
+            "{:?}",
+            r.fake.calls()
+        );
+    }
+
+    /// A launch that gets no answer is not a refusal: it may have launched, so its count is
+    /// asked of no other region, in that pass or later, while its token is asked again. Once
+    /// the token is given up the shortfall is asked again from the first region.
+    #[tokio::test(start_paused = true)]
+    async fn a_launch_with_no_answer_is_not_asked_of_the_next_region() {
+        let fake = Arc::new(FakeHosts::default());
+        *fake.stuck.lock().unwrap() = 1;
+        let r = ordered(fake, &["a", "b"], 1, 8);
+        r.until(200).await;
+        let launches = r.launches();
+        assert!(
+            launches.len() > 1 && launches.iter().all(|c| c == "launch a spot 1"),
+            "only the lost launch is asked again: {launches:?}"
+        );
+        assert!(r.live().is_empty());
+        r.until(300).await;
+        assert!(
+            r.launches().iter().all(|c| c.starts_with("launch a ")),
+            "{:?}",
+            r.fake.calls()
+        );
+        assert_eq!(r.live(), counts(&[("a", 1)]));
+    }
+
+    /// A region whose spot the account's quota refuses does not end the pass, and does not
+    /// send it to on demand while a later region has spot: the next region's spot launches
+    /// the host. Nothing is left short, so nothing is degraded for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_region_refused_for_quota_is_passed_over_for_the_next_regions_spot() {
+        let fake = Arc::new(FakeHosts::default());
+        fake_capacity(&fake, "a", Market::Spot, Some(0));
+        fake.refusal.lock().unwrap().insert(
+            Market::Spot,
+            "MaxSpotInstanceCountExceeded: max spot instance count exceeded".into(),
+        );
+        let r = ordered(fake, &["a", "b", "c"], 1, 8);
+        r.until(60).await;
+        assert_eq!(r.launches(), ["launch a spot 1", "launch b spot 1"]);
+        assert_eq!(r.live(), counts(&[("b", 1)]));
+    }
+
+    /// One region behaves as it did when every region ran `awake_hosts` of its own: the same
+    /// requests, in the same order, for a spread launch that meets a spot refusal in the free
+    /// zones, falls back to on demand, reaches the on-demand cap and settles for a used zone,
+    /// and the same terminate when a host too many appears. This sequence passes on the
+    /// coordinator from before #2114 as well.
+    #[tokio::test(start_paused = true)]
+    async fn one_region_asks_and_terminates_as_it_did_with_a_count_per_region() {
+        let fake = Arc::new(FakeHosts::default());
+        fake.zones
+            .lock()
+            .unwrap()
+            .insert("r".into(), ["r-a", "r-b", "r-c"].map(String::from).to_vec());
+        for z in ["r-b", "r-c"] {
+            fake.zone_capacity
+                .lock()
+                .unwrap()
+                .insert(("r".into(), z.into(), Market::Spot), 0);
+        }
+        *fake.launch_state.lock().unwrap() = Some("running".into());
+        let r = DeadlineRun::start_cfg(fake, "awake", &["r"], true, |c| {
+            c.awake_hosts = 3;
+            c.on_demand_max = 1;
+            c.spread = HostSpread::Az;
+            c.agent_deadline = None;
+        });
+        r.until(30).await;
+        assert_eq!(
+            r.launches(),
+            [
+                "launch r spot 1",
+                "launch r spot 1 in r-b,r-c",
+                "launch r on-demand 1 in r-b,r-c",
+                "launch r spot 1 in r-c",
+                "launch r spot 1",
+            ]
+        );
+        let od = r.fake.hosts.lock().unwrap()["r"]
+            .iter()
+            .find(|h| h.market == Market::OnDemand)
+            .map(|h| h.id.clone())
+            .expect("an on-demand host");
+        r.fake
+            .hosts
+            .lock()
+            .unwrap()
+            .get_mut("r")
+            .unwrap()
+            .push(host("i-extra", "running", Market::Spot));
+        r.until(60).await;
+        assert_eq!(r.terminates(), [format!("terminate r {od}")]);
+        assert_eq!(r.launches().len(), 5, "{:?}", r.fake.calls());
+        assert_eq!(r.live(), counts(&[("r", 3)]));
     }
 
     /// A host EC2 lists running whose agent never says hello is terminated once the deadline

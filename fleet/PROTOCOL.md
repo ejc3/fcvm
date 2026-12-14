@@ -604,8 +604,8 @@ tiles rounded up, whichever is smaller), and a claim when no tile can be lent.
   (a new viewer arrived or a page sent `wake`, each of which has the whole limit ahead, or
   a hidden page turned visible again, or a page reconnected, that long before the limit
   runs out) it is `waking`
-  from `woke_at`, the moment the wake began: every host region gets `--awake-hosts` hosts
-  again (default 1) and the EC2 half launches its `--ec2-tiles` tiles. A wake for a page
+  from `woke_at`, the moment the wake began: the host regions together get `--awake-hosts`
+  hosts again (default 1) and the EC2 half launches its `--ec2-tiles` tiles. A wake for a page
   shown again or reconnecting is not an arrival and moves no limit, so with less than the
   minimum left the fleet stays asleep: the wake would launch hosts that the limit
   terminates minutes later. Nor do connected pages wake a fleet whose limit has run out.
@@ -810,7 +810,7 @@ fcvm fleet coord --listen <addr:port> [--agent-cmd '<command>']... [--state-file
   the start is on the next day (`Sat 22:00-02:00` ends Sunday 02:00), and `24:00` is an end.
   A window whose start equals its end is refused. It needs a fleet that sleeps
   (`--host-template` or `--sleep-when-idle`); off without it. Inside a window the fleet wakes
-  at once with no viewer, with `--awake-hosts` hosts per region as any wake, and neither
+  at once with no viewer, with `--awake-hosts` hosts as any wake, and neither
   `--idle-scale-down` nor `--sleep-without-new-viewer` sleeps it; outside every window the
   viewer rules alone decide, so at a window's end a fleet with no viewer sleeps. While a
   window holds, `fleet.power.reason` is `warm`. Nothing about a window is stored: a restarted
@@ -1004,24 +1004,30 @@ both are PEM that nginx and rustls read. Renderers get it from their agent
   least one per region with a template). Both also come comma separated from
   `FLEET_HOST_TEMPLATES` and `FLEET_HOST_SUBNETS`, and `--host-on-demand-max` from
   `FLEET_HOST_ON_DEMAND_MAX`. The coordinator launches the hosts itself, with
-  the credentials of its task or instance role: a region with fewer pending or running
-  hosts than `--awake-hosts` (also `FLEET_AWAKE_HOSTS`, default 1) asks EC2 for the shortfall on spot (`CreateFleet` of type
-  `instant` over every template and subnet of the region, `price-capacity-optimized`), and
-  when the answer refuses spot for capacity (`InsufficientInstanceCapacity`,
+  the credentials of its task or instance role: with fewer pending or running hosts in
+  all regions together than `--awake-hosts` (also `FLEET_AWAKE_HOSTS`, default 1) it asks
+  EC2 for the shortfall on spot in each region in turn, in the order the regions' first
+  templates are given (`CreateFleet` of type `instant` over every template and subnet of
+  the region, `price-capacity-optimized`), each region for what the earlier ones did not
+  launch, and when spot was refused for capacity (`InsufficientInstanceCapacity`,
   `MaxSpotInstanceCountExceeded`, `UnfulfillableCapacity`, `VcpuLimitExceeded`, ...) asks
-  for the rest on demand in the same pass (`spot launch refused; launching on demand now`
-  with the refusal), while the fleet runs fewer than `--host-on-demand-max` on-demand hosts
-  (default 8, at most 8) in all regions together. The on-demand hosts are counted only when
-  every region could be listed; otherwise no region falls back until it can. A region still
-  short asks again 10 s later, spot first. Each host is tagged `Purpose=fcvm-fleet-host`,
+  for the rest on demand in each region in turn in the same pass (`spot launch refused;
+  launching on demand now` with the refusal), while the fleet runs fewer than
+  `--host-on-demand-max` on-demand hosts (default 8, at most 8) in all regions together. A
+  region that refuses or cannot be listed is passed over for the next; a region that cannot
+  be listed counts the hosts its last list named and those launched there since. A request
+  that fails may have launched, so its count is asked of no other region until its token
+  answers (below). The on-demand hosts
+  are counted only when every region could be listed; otherwise no region falls back until
+  it can. A fleet still short asks again 10 s later, spot in the first region first. Each host is tagged `Purpose=fcvm-fleet-host`,
   `Fleet=<--fleet-name>` and `Market=spot|on-demand`, and is found by those tags, so a
   restarted coordinator keeps the hosts it finds. Asleep, every host of the fleet is
-  terminated; awake, a stopped host and a host over the awake capacity (on-demand first)
-  are terminated, and a host that is reclaimed or terminated is replaced. With
+  terminated; awake, a stopped host and a host over the awake capacity (on-demand first,
+  then pending, then a later region's) are terminated, and a host that is reclaimed or terminated is replaced. With
   `--awake-hosts` above 1, a host whose agent reported a spot interruption notice
   (`draining`) is not counted: its replacement is launched at the notice, two minutes before
   EC2 takes the instance (the spot quota must hold the extra host, or the replacement falls
-  back to on demand), and the draining host is terminated once its region runs
+  back to on demand), and the draining host is terminated once the listed regions run
   `--awake-hosts` other hosts; with 1 the replacement is launched when EC2 takes the
   instance. With `--awake-hosts` above 1 the fcvm side also keeps no dark place for a host that drains, is gone or has not
   joined while any GPU renders: it re-tiles across the GPUs that render (coarser at the
@@ -1030,26 +1036,29 @@ both are PEM that nginx and rustls read. Renderers get it from their agent
   hosts one request at a time, each into the subnets of zones no live host of the region is
   in (a draining host's zone included), then into zones no serving host is in, then into
   any zone, passing to the next set in the same pass when both markets refuse for capacity.
+  Each set asks spot in every region before on demand in any; a region with no live host
+  offers every zone in the first set.
   The subnets' zones are read once (`DescribeSubnets`); without them the launch is not
   spread. A launch logs its `zone`. The regions are
   listed (`DescribeInstances`) every 2 s while hosts come up or go away and every 15 s while
   they run; an instance a launch named counts as pending while lists leave it out (60 s at
   most), and a launch whose answer is lost is asked again with the same idempotency token and
   the same `CreateFleet` parameters, also after the fleet sleeps (an asleep pass terminates
-  what it launched), for 2 minutes. The region then launches nothing new, and an on-demand
+  what it launched), for 2 minutes. The region then launches nothing new (its count is
+  taken as launched, so no other region launches it again), and an on-demand
   launch keeps its place under the cap, until 2 minutes after the token's last ask, by when a
   list names whatever that ask launched. The
   coordinator logs `wake: host launch accepted` (`market`, `request_ms`, the
-  `CreateFleet` round trip), `wake: host running` (`request_to_running_ms`) and, once a
-  region runs its awake capacity, `wake: host capacity in service` with `path` (`spot`,
-  `on-demand`, or `spot and on-demand`) and `since_wake_ms`; a region still short logs the
-  last refusal (`reason`). A call that fails marks the
-  coordinator degraded (`scale`) and is retried at the next poll. A region left short by
+  `CreateFleet` round trip), `wake: host running` (`request_to_running_ms`) and, once the
+  regions run the awake capacity, `wake: host capacity in service` with `path` (`spot`,
+  `on-demand`, or `spot and on-demand`) and `since_wake_ms`; a fleet still short logs the
+  last refusal of each region (`reason`). A call that fails marks the
+  coordinator degraded (`scale`) and is retried at the next poll. A launch left short by
   the account's quota (the last market refused with `VcpuLimitExceeded` or
   `MaxSpotInstanceCountExceeded`) also marks `scale` degraded and logs `EC2 refused a GPU
   host launch`, the line the coordinator's degraded alarm matches; it still asks again
   10 s later, and stays degraded through the polls in between until an attempt is refused
-  for something else or the region holds its awake hosts.
+  for something else or the regions hold the awake hosts.
 - `--renders-template` and `--renders-subnet` (also `FLEET_RENDERS_TEMPLATES` and
   `FLEET_RENDERS_SUBNETS`, comma separated, the same `<region>:<name>` form) are pages mode's
   host's launch templates and subnets, in one region (templates in two regions stop the

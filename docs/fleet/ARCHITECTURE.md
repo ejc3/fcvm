@@ -191,10 +191,10 @@ launch templates (g4dn.metal: x86, eight T4; g5g.metal: arm64, two T4G; fcvm nee
 `/dev/kvm`, so nothing smaller qualifies), every AZ the region offers a host type in, and
 the `price-capacity-optimized` allocation strategy. When spot is refused for capacity the
 same pass launches on demand, at most 8 on-demand hosts across the fleet
-(fleet/PROTOCOL.md, `--host-template`). The regions are us-east-2, us-west-2 and us-east-1,
-so one region losing spot capacity leaves the others. Each region runs 1 host while the
-fleet is awake, so up to three hosts render at once; one host is
-enough to show the whole image, at coarser tiles. The account's G spot quota is 96 vCPUs per
+(fleet/PROTOCOL.md, `--host-template`). The host regions are preferences, in the order
+given: a wake asks spot in each region in turn, then on demand in each region in turn, for
+`--awake-hosts` hosts in all regions together, so one region losing spot capacity leaves
+the others. One host is enough to show the whole image, at coarser tiles. The account's G spot quota is 96 vCPUs per
 region (64 in us-east-1), which is one g4dn.metal or one g5g.metal, so three regions give
 up to three hosts; a quota increase raises it.
 
@@ -209,7 +209,7 @@ replacement is launched when EC2 takes the instance.
 Production is to run two hosts awake in one region (`--awake-hosts 2 --host-spread az`), so a
 spot reclaim leaves no gap. With more than one awake host the replacement is launched at the
 notice, two minutes before EC2 takes the instance, so the quota must hold one host more than
-the awake ones; the draining host is terminated once its region runs its awake hosts without
+the awake ones; the draining host is terminated once the regions run the awake hosts without
 it. Each host is launched by its own request into the subnets of an
 availability zone no live host of the region is in (a draining host's zone counts as used,
 since its spot pool was just reclaimed); when those have no capacity in either market, a
