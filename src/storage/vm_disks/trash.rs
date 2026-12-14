@@ -415,16 +415,15 @@ impl<'a> Trash<'a> {
 
 /// Make `pool`, `vm-disks/.pool`, under a staging name, give it its mode, and publish it with
 /// a rename that never replaces: no opener sees a `.pool` it cannot use, and a kill before the
-/// rename leaves no `.pool` at all (an empty staging directory, whose `.trash-` name every
-/// scanner of `vm-disks` skips). Another opener's `.pool` published first wins.
+/// rename leaves no `.pool` at all (an empty staging directory named
+/// `.trash-pool-<uuid>`, one of the store's names, which every scanner of `vm-disks` skips).
+/// A random name, not a pid, so a staging directory a killed opener left never takes the
+/// name of a later one. Another opener's `.pool` published first wins.
 fn publish_pool(ops: &dyn SubvolumeOps, vm_disks: &Path, pool: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static STAGED: AtomicU64 = AtomicU64::new(0);
     let staging = vm_disks.join(format!(
-        "{POOL_STAGING_PREFIX}{}-{}",
-        std::process::id(),
-        STAGED.fetch_add(1, Ordering::Relaxed)
+        "{POOL_STAGING_PREFIX}{}",
+        uuid::Uuid::new_v4().simple()
     ));
     std::fs::DirBuilder::new().create(&staging)?;
     let published = std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o1777))
