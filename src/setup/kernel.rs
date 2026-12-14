@@ -4920,7 +4920,7 @@ mod tests {
         let pin = plan
             .cloud_hypervisor
             .expect("the embedded config has a [cloud_hypervisor] section");
-        assert_eq!(pin.repo, "cloud-hypervisor/cloud-hypervisor");
+        assert_eq!(pin.repo, "ejc3/cloud-hypervisor");
         validate_full_git_commit(&pin.commit, "the embedded cloud-hypervisor commit").unwrap();
         // A branch in place of the commit does not parse.
         assert!(
@@ -4971,13 +4971,13 @@ mod tests {
             .find("cloud_hypervisor_version_names(")
             .expect("setup does not check the built binary's version");
         assert!(check < body.find("temp.publish(").unwrap());
-        let commit = "a42bc5231d447ac3c2dd852e0218b2850bc6e95c";
-        cloud_hypervisor_version_names("cloud-hypervisor v55.0-750-ga42bc5231d44\n", commit)
+        let commit = "41e5ae726f0a4a97da12bdf7db4003b7327b9a83";
+        cloud_hypervisor_version_names("cloud-hypervisor v55.0-751-g41e5ae726f0a\n", commit)
             .unwrap();
         for wrong in [
             "cloud-hypervisor v55.0.0",
-            "cloud-hypervisor v55.0-750-ga42bc5231",
-            "cloud-hypervisor v55.0-750-ga42bc5231d44-dirty",
+            "cloud-hypervisor v55.0-751-g41e5ae726",
+            "cloud-hypervisor v55.0-751-g41e5ae726f0a-dirty",
             "",
         ] {
             assert!(
