@@ -721,6 +721,14 @@ mod tests {
         );
         assert!(!entry.exists(), "the wrong entry stayed in the pool");
         assert!(pool_entries(root.path()).is_empty());
+        // RED BEFORE THE FIX (P12): the pool trashed the entry under a name outside the
+        // drain's grammar, so no drain deleted it.
+        let trashed = entry.with_file_name(trash::trash_name_of(entry.file_name().unwrap()));
+        assert!(
+            !trashed.exists(),
+            "the entry a lend trashed was left to no drain: {}",
+            trashed.display()
+        );
     }
 
     /// A start that finds no ready entry asks the owner, which makes one for it: the start
