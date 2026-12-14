@@ -123,6 +123,7 @@ jobs:
       queue: max
     permissions:
       contents: read
+      actions: read
       id-token: write
     # Whether the order step skipped the release: the smoke then says it follows no release of this run.
     outputs:
@@ -159,6 +160,8 @@ jobs:
           COORDINATOR_RELEASE: ${{ vars.COORDINATOR_RELEASE }}
           FLEET_LAMBDA_LANE: ${{ vars.FLEET_LAMBDA_LANE }}
           LAMBDA_TILE_REPO: ${{ secrets.LAMBDA_TILE_REPO }}
+          # Reads the status of the lane run that built the newer commit (publish.py lane_run_will_release).
+          GITHUB_TOKEN: ${{ github.token }}
         run: python3 -B fleet/coord/publish.py --order
       - name: Publish and release the staging coordinator
         if: steps.order.outputs.skip == 'false'

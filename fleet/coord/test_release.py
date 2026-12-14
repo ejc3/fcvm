@@ -2081,6 +2081,33 @@ class LaneReleaseTests(unittest.TestCase):
         code, sent, out = self.run_order([{"status": "ok", "lambda_digest": None, "commits": [self.OLDER]}], stranded=newer)
         self.assertEqual((code, out), (0, "skip=true\n"))
 
+    def test_a_newer_lane_build_whose_run_failed_is_not_a_reason_to_skip(self):
+        # The record can move keep-built and then fail its read-back: the lane run fails and starts no deploy.
+        newer = "f" * 40
+        lane = types.SimpleNamespace(newer_lane_build=lambda ecr, commit: newer)
+        def stranded(runs):
+            with patch.object(publish, "lane_repository", lambda stack: (lane, None)), \
+                    patch.object(publish, "lane_run_will_release", lambda c: runs.get(c, False)):
+                return publish.stranded_behind("a" * 40)
+        self.assertEqual(stranded({newer: True}), newer)
+        self.assertIsNone(stranded({newer: False}))
+
+    def test_a_lane_run_releases_when_running_or_successful_only(self):
+        def answer(runs):
+            response = io.BytesIO(json.dumps({"workflow_runs": runs}).encode())
+            response.__enter__ = lambda self: self
+            response.__exit__ = lambda *a: None
+            with patch.dict(os.environ, {"GITHUB_REPOSITORY": "o/r", "GITHUB_TOKEN": "t"}), \
+                    patch("urllib.request.urlopen", lambda *a, **k: response):
+                return publish.lane_run_will_release("f" * 40)
+        self.assertTrue(answer([{"status": "completed", "conclusion": "success"}]))
+        self.assertTrue(answer([{"status": "in_progress", "conclusion": None}]))
+        self.assertFalse(answer([{"status": "completed", "conclusion": "failure"}]))
+        self.assertFalse(answer([]))
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": "o/r"}, clear=False):
+            os.environ.pop("GITHUB_TOKEN", None)
+            self.assertFalse(publish.lane_run_will_release("f" * 40))
+
     def test_the_order_step_names_the_newer_lane_build(self):
         newer = "f" * 40
         results = [{"status": "ok", "lambda_digest": None, "commits": [self.OLDER]}]

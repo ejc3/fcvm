@@ -201,12 +201,30 @@ def commit_is_ancestor(older, newer):
     return result.returncode == 0
 
 
+def lane_run_will_release(commit):
+    """Whether the lane workflow run that built `commit` is running or succeeded: only then does its completion start
+    the staging release at main's head that replaces a skipped one. A run that failed after recording (the record's
+    read-back can) starts none. Any answer this cannot read is no: the release step then refuses, and the run stays red."""
+    import urllib.request
+    url = (f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/actions/workflows/"
+           f"fleet-lambda-image.yml/runs?head_sha={commit}&per_page=20")
+    try:
+        request = urllib.request.Request(url, headers={"Authorization": "Bearer " + os.environ["GITHUB_TOKEN"],
+                                                       "Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(request, timeout=30) as response:
+            runs = json.load(response)["workflow_runs"]
+        return any(r["status"] != "completed" or r["conclusion"] == "success" for r in runs)
+    except Exception:
+        return False
+
+
 def stranded_behind(commit):
     """The commit of a lane build keep-built holds that is a strict descendant of `commit` with other lane inputs
-    (fleet/lambda/release.py newer_lane_build), or None. Such a commit can never pair with a lane build, and the
-    descendant's own release (its lane run's workflow_run, or its push) takes staging past it."""
+    (fleet/lambda/release.py newer_lane_build) and whose lane run will start a release, or None. Such a commit can
+    never pair with a lane build, and the descendant's release takes staging past it."""
     lane, ecr = lane_repository("stage")
-    return lane.newer_lane_build(ecr, commit)
+    newer = lane.newer_lane_build(ecr, commit)
+    return newer if newer is not None and lane_run_will_release(newer) else None
 
 
 def release_with_lane(function, payload, digest, name, stack, selected, before):
