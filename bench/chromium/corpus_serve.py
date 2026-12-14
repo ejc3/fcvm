@@ -599,8 +599,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 # The captured query string differs from the requested one:
                 # answered with the first body registered for the path.
                 self._matched = "path"
-                with Handler.lock:
-                    Handler.fallback_answers += 1
         if self.path == "/––misses":
             payload = json.dumps(self.misses).encode()
             self.send_response(200)
@@ -627,6 +625,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         path, status, mime = entry
         data = path.read_bytes()
+        if self._matched == "path":
+            with Handler.lock:
+                Handler.fallback_answers += 1
         extra = self._injection(path)
         if extra:
             data = inject(data, extra)

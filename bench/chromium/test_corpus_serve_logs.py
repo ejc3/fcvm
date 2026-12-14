@@ -486,7 +486,8 @@ class AccessLog(ReplayFixture, unittest.TestCase):
             self.assertEqual(self._get(server.server_port, "/a.txt")[:2], (200, self.BODY))
             self.assertEqual(self._get(server.server_port, "/a.txt?v=9")[:2], (200, self.BODY))
             self.assertEqual(self._get(server.server_port, "/absent.js")[0], 404)
-            exact, fallback, miss = self._rows(server, log_path)
+            rows = {r["path"]: r for r in self._rows(server, log_path)}
+            exact, fallback, miss = rows["/a.txt"], rows["/a.txt?v=9"], rows["/absent.js"]
             self.assertEqual(exact["matched"], "exact")
             self.assertEqual(fallback["matched"], "path")
             self.assertEqual(miss["matched"], "none")
