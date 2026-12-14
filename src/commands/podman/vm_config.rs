@@ -10,7 +10,6 @@ use crate::hypervisor::{
 };
 use crate::network::{BridgedNetwork, NetworkManager, PastaNetwork};
 use crate::state::{StateManager, VmState};
-use crate::storage::DiskManager;
 
 use super::namespace::setup_rootless_namespace;
 use super::types::VolumeMapping;
@@ -1902,14 +1901,12 @@ async fn run_vm_setup_inner(
         boot_inputs,
     } = params;
     // Setup storage - just need CoW copy (fc-agent is injected via initrd at boot)
-    let vm_dir = disk_dir.join("disks");
-    let disk_manager =
-        DiskManager::new(vm_id.to_string(), base_rootfs.to_path_buf(), vm_dir.clone());
-
-    let rootfs_path = disk_manager
-        .create_cow_disk()
+    let disk = crate::commands::common::disk_store_of(disk_dir, vm_id)?
+        .take(vm_id, base_rootfs)
         .await
         .context("creating CoW disk")?;
+    info!(rootfs = %disk.rootfs.display(), origin = disk.origin.name(), "VM disks ready");
+    let rootfs_path = disk.rootfs;
 
     // Estimate space needed for container image extraction inside VM.
     // Overlay mode uses a separate block device — no rootfs impact.

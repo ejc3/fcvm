@@ -1199,7 +1199,17 @@ async fn undo_rule(program: &str, args: &[String]) -> Undo {
 }
 
 async fn undo_runtime_dir(path: &Path) -> Undo {
-    remove_tree(path).await
+    // A VM's disk directory goes the way teardown sends it, through its store.
+    let Some((data_dir, vm_id)) = crate::paths::split_vm_disk_dir(path) else {
+        return remove_tree(path).await;
+    };
+    match crate::storage::vm_disks::VmDiskStore::open(&data_dir, crate::utils::effective_uid())
+        .retire(&vm_id)
+        .await
+    {
+        Ok(()) => Undo::Done,
+        Err(error) => Undo::Kept(format!("{error:#}")),
+    }
 }
 
 /// Remove a directory tree. A directory without owner write (an image layer's
@@ -1490,7 +1500,7 @@ fn reader_boot(read: impl FnOnce() -> Result<Option<PathBuf>>) -> Option<PathBuf
 }
 
 /// Whether `name` is a VM id: `vm-` and 32 lowercase hex digits (`generate_vm_id`).
-fn is_vm_id(name: &str) -> bool {
+pub(crate) fn is_vm_id(name: &str) -> bool {
     name.strip_prefix("vm-").is_some_and(|hex| {
         hex.len() == 32
             && hex
@@ -1535,6 +1545,10 @@ async fn reclaim_records_as(records: &Records, scan: DiskScan) -> Reclaimed {
     }
     remove_earlier_boots_as(records, scan.euid);
     done.add(reclaim_disk_dirs_with(records, scan, || {}).await);
+    // What earlier retires of this user left goes here at the latest.
+    crate::storage::vm_disks::VmDiskStore::open(&records.data_dir, scan.euid)
+        .reclaim()
+        .await;
     done
 }
 
@@ -1713,7 +1727,9 @@ const DISK_SCAN_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 struct DiskScan {
     euid: u32,
     every: std::time::Duration,
-    remove: fn(&Path) -> std::io::Result<()>,
+    /// None: retire it through its store, as teardown does
+    /// (`crate::storage::vm_disks::VmDiskStore::retire`). A test stands in with a function.
+    remove: Option<fn(&Path) -> std::io::Result<()>>,
 }
 
 impl DiskScan {
@@ -1721,14 +1737,9 @@ impl DiskScan {
         Self {
             euid: nix::unistd::geteuid().as_raw(),
             every: DISK_SCAN_EVERY,
-            remove: remove_disk_dir,
+            remove: None,
         }
     }
-}
-
-fn remove_disk_dir(path: &Path) -> std::io::Result<()> {
-    crate::storage::disk_dir::make_removable(path);
-    std::fs::remove_dir_all(path)
 }
 
 /// Remove the disk directories of this user's VMs that no owner record names: what VMs of
@@ -1948,16 +1959,33 @@ async fn remove_orphans(
 
 async fn remove_orphan(path: &Path, scan: DiskScan) -> Removal {
     let path = path.to_path_buf();
+    let checked = path.clone();
     let removed = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
-        match std::fs::symlink_metadata(&path) {
+        match std::fs::symlink_metadata(&checked) {
             Ok(metadata) if metadata.is_dir() && metadata.uid() == scan.euid => {}
             Ok(_) => return Ok(false),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error),
         }
-        (scan.remove)(&path).map(|()| true)
+        match scan.remove {
+            Some(remove) => remove(&checked).map(|()| true),
+            None => Ok(true),
+        }
     })
     .await;
+    let removed = match (removed, scan.remove) {
+        (Ok(Ok(true)), None) => Ok(match crate::paths::split_vm_disk_dir(&path) {
+            Some((data_dir, vm_id)) => {
+                crate::storage::vm_disks::VmDiskStore::open(&data_dir, scan.euid)
+                    .retire(&vm_id)
+                    .await
+                    .map(|()| true)
+                    .map_err(|error| std::io::Error::other(format!("{error:#}")))
+            }
+            None => Ok(false),
+        }),
+        (other, _) => other,
+    };
     match removed {
         Ok(Ok(true)) => Removal::Removed,
         Ok(Ok(false)) => Removal::Gone,
@@ -2727,7 +2755,7 @@ mod tests {
             std::io::Write::write_all(&mut file, b"x")?;
             return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
         }
-        remove_disk_dir(path)
+        std::fs::remove_dir_all(path)
     }
 
     /// A disk directory the scan cannot remove is kept in `.disk-scan-left` and tried again
@@ -2740,7 +2768,7 @@ mod tests {
         std::fs::write(kept.join("keep"), b"").unwrap();
         let removable = disk_of(root.path(), &new_vm_id());
         let scan = DiskScan {
-            remove: refuse_kept,
+            remove: Some(refuse_kept),
             ..DiskScan::new()
         };
         let mut scans = 0;

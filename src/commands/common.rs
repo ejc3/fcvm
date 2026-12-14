@@ -21,7 +21,6 @@ use crate::{
     network::{BridgedNetwork, NetworkConfig, NetworkManager, PastaNetwork},
     paths,
     state::{StateManager, VmState, VmStatus},
-    storage::DiskManager,
 };
 
 /// Runtime configuration from kernel profile, passed explicitly instead of env vars.
@@ -3907,7 +3906,17 @@ fn view_children(view: &Path, wanted: fn(&std::fs::FileType) -> bool) -> Result<
         .with_context(|| format!("listing {} for the clone's mount view", view.display()))?
     {
         let entry = entry.with_context(|| format!("listing {}", view.display()))?;
-        if entry.file_type().is_ok_and(|kind| wanted(&kind)) {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        // The store's own entries (`VmDiskStore::is_internal`, exact names) are directories,
+        // no VM's and never a source path. Every other entry, a dot name or a regular file
+        // with one of the store's names included, may be a disk a VM was given (a `--disk`
+        // under `vm-disks`) or a directory holding one.
+        if kind.is_dir() && crate::storage::vm_disks::VmDiskStore::is_internal(&entry.file_name()) {
+            continue;
+        }
+        if wanted(&kind) {
             children.push(entry.path());
         }
     }
@@ -4356,17 +4365,14 @@ async fn prepare_clone_substrate(
             namespace.namespace_id = Some(ns_id.to_string());
         }
 
-        let disk_manager = DiskManager::new(
-            vm_id.to_string(),
-            restore_config.source_disk_path.clone(),
-            vm_dir.clone(),
-        );
-        rootfs_path = disk_manager
-            .create_cow_disk()
+        let disk = disk_store_of(disk_dir, vm_id)?
+            .take(vm_id, &restore_config.source_disk_path)
             .await
             .context("creating CoW disk from snapshot")?;
+        rootfs_path = disk.rootfs;
         info!(
             rootfs = %rootfs_path.display(),
+            origin = disk.origin.name(),
             source_disk = %restore_config.source_disk_path.display(),
             "CoW disk prepared from snapshot"
         );
@@ -4378,17 +4384,14 @@ async fn prepare_clone_substrate(
         // Rootless mode in a pooled namespace (`crate::netpool`): the namespace, its links
         // and its pasta exist. The VMM enters it through the descriptors the pool sent and
         // keeps the lease open for as long as it runs.
-        let disk_manager = DiskManager::new(
-            vm_id.to_string(),
-            restore_config.source_disk_path.clone(),
-            vm_dir.clone(),
-        );
-        rootfs_path = disk_manager
-            .create_cow_disk()
+        let disk = disk_store_of(disk_dir, vm_id)?
+            .take(vm_id, &restore_config.source_disk_path)
             .await
             .context("creating CoW disk from snapshot")?;
+        rootfs_path = disk.rootfs;
         info!(
             rootfs = %rootfs_path.display(),
+            origin = disk.origin.name(),
             source_disk = %restore_config.source_disk_path.display(),
             slot = lease.grant.slot,
             "CoW disk prepared from snapshot (pooled namespace)"
@@ -4412,14 +4415,14 @@ async fn prepare_clone_substrate(
 
         let source_disk = restore_config.source_disk_path.clone();
         let disk_task = async {
-            let disk_manager =
-                DiskManager::new(vm_id.to_string(), source_disk.clone(), vm_dir.clone());
-            let rootfs_path = disk_manager
-                .create_cow_disk()
+            let disk = disk_store_of(disk_dir, vm_id)?
+                .take(vm_id, &source_disk)
                 .await
                 .context("creating CoW disk from snapshot")?;
+            let rootfs_path = disk.rootfs;
             info!(
                 rootfs = %rootfs_path.display(),
+                origin = disk.origin.name(),
                 source_disk = %source_disk.display(),
                 "CoW disk prepared from snapshot"
             );
@@ -4458,17 +4461,14 @@ async fn prepare_clone_substrate(
             info!(namespace = %ns_id, "configuring VM to run in routed network namespace");
             namespace.namespace_id = Some(ns_id.to_string());
         }
-        let disk_manager = DiskManager::new(
-            vm_id.to_string(),
-            restore_config.source_disk_path.clone(),
-            vm_dir.clone(),
-        );
-        rootfs_path = disk_manager
-            .create_cow_disk()
+        let disk = disk_store_of(disk_dir, vm_id)?
+            .take(vm_id, &restore_config.source_disk_path)
             .await
             .context("creating CoW disk from snapshot")?;
+        rootfs_path = disk.rootfs;
         info!(
             rootfs = %rootfs_path.display(),
+            origin = disk.origin.name(),
             source_disk = %restore_config.source_disk_path.display(),
             "CoW disk prepared from snapshot (routed)"
         );
@@ -4573,21 +4573,50 @@ async fn prepare_clone_substrate(
     })
 }
 
+/// The store of VM disks that `disk_dir` is VM `vm_id`'s directory in, opened for this
+/// process. Fails for a path that is not that VM's directory in a store.
+pub(crate) fn disk_store_of(
+    disk_dir: &Path,
+    vm_id: &str,
+) -> Result<crate::storage::vm_disks::VmDiskStore> {
+    match crate::paths::split_vm_disk_dir(disk_dir) {
+        Some((data_dir, id)) if id == vm_id => Ok(crate::storage::vm_disks::VmDiskStore::open(
+            &data_dir,
+            crate::utils::effective_uid(),
+        )),
+        _ => anyhow::bail!(
+            "{} is not VM {vm_id}'s disk directory in a store",
+            disk_dir.display()
+        ),
+    }
+}
+
 /// Remove both of a VM's directories, its runtime directory and its disk directory, the
-/// second also when the first fails. A missing directory is not an error.
+/// second also when the first fails. A missing directory is not an error. A disk directory
+/// in a store of VM disks is retired through it (`crate::storage::vm_disks`); any other path
+/// is removed in place.
 pub(crate) async fn remove_vm_dirs(runtime_dir: &Path, disk_dir: &Path) -> Result<()> {
-    match (
-        remove_runtime_dir(runtime_dir).await,
-        remove_runtime_dir(disk_dir).await,
-    ) {
+    let retire_disk_dir = async {
+        match crate::paths::split_vm_disk_dir(disk_dir) {
+            Some((data_dir, vm_id)) => {
+                crate::storage::vm_disks::VmDiskStore::open(
+                    &data_dir,
+                    crate::utils::effective_uid(),
+                )
+                .retire(&vm_id)
+                .await
+            }
+            None => remove_runtime_dir(disk_dir).await,
+        }
+    };
+    match (remove_runtime_dir(runtime_dir).await, retire_disk_dir.await) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
         (Err(runtime), Err(disk)) => Err(anyhow::anyhow!("{runtime:#}; {disk:#}")),
     }
 }
 
-/// Remove a directory of a VM (its runtime directory or its disk directory). A missing
-/// directory is not an error.
+/// Remove a VM's runtime directory. A missing directory is not an error.
 pub(crate) async fn remove_runtime_dir(dir: &Path) -> Result<()> {
     match tokio::fs::remove_dir_all(dir).await {
         Ok(()) => Ok(()),
@@ -10761,9 +10790,43 @@ mod tests {
         );
     }
 
+    /// Retired disk directories (`.trash-<vm_id>`) and the pool's own directory
+    /// (`vm-disks/.pool`) are no VM's directory and never a source path: the mount view
+    /// binds none of them, each of which would be one more mount per clone.
+    #[test]
+    fn the_mount_view_keeps_no_dot_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let view = root.path().join("vm-disks");
+        let held = view.join("3c");
+        let (source, clone) = (held.join("vm-source"), view.join("a0").join("vm-clone"));
+        let dotted = [
+            held.join(".trash-vm-0123456789abcdef0123456789abcdef"),
+            view.join(".pool"),
+            view.join(".trash-pool-0123456789abcdef0123456789abcdef"),
+        ];
+        for dir in [&source, &clone].into_iter().chain(&dotted) {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(view.join(".pool").join("phase.lock"), b"").unwrap();
+        let pairs = vec![(source.clone(), clone.clone())];
+        let (entries, files) =
+            expand_buckets(view_entries(&view).unwrap(), &pairs, &[&clone]).unwrap();
+        for path in entries.iter().chain(&files) {
+            assert!(
+                !path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with('.')),
+                "the mount view keeps {}",
+                path.display()
+            );
+        }
+        assert!(entries.contains(&source));
+    }
+
     /// A regular file directly in a bucket the mount view opens (a read-only `--disk` image
     /// a source VM was given at `<vm-disks>/<b>/data.raw`) stays reachable to the clone's
-    /// VMM: the view keeps it, as it keeps a file directly in `vm-disks`.
+    /// VMM: the view keeps it, as it keeps a file directly in `vm-disks`, whatever its name.
     #[test]
     fn a_file_in_an_opened_bucket_is_kept() {
         let root = tempfile::tempdir().unwrap();
@@ -10777,6 +10840,11 @@ mod tests {
         std::fs::write(&disk, b"").unwrap();
         let top = view.join("top.raw");
         std::fs::write(&top, b"").unwrap();
+        // The store's own entries are directories, so a file with a dot name is still a disk.
+        let dotted = [view.join(".external.raw"), held.join(".data.raw")];
+        for file in &dotted {
+            std::fs::write(file, b"").unwrap();
+        }
         let redirects = clone_mount_redirects(
             LoadOverrides::None,
             &view,
@@ -10787,8 +10855,60 @@ mod tests {
         .unwrap()
         .expect("a mount view");
         assert!(
-            redirects.keep_files.contains(&disk) && redirects.keep_files.contains(&top),
+            redirects.keep_files.contains(&disk)
+                && redirects.keep_files.contains(&top)
+                && dotted
+                    .iter()
+                    .all(|file| redirects.keep_files.contains(file)),
             "{:?}",
+            redirects.keep_files
+        );
+    }
+
+    /// A directory with a dot name that is not one of the store's own (a read-only `--disk`
+    /// at `vm-disks/.mydisks/data.raw`, or under `vm-disks/.trash-mine`) is kept in the view
+    /// like any other directory, and so is a regular file with one of the store's names (a
+    /// `--disk` at `vm-disks/.trash-backup.raw`): the store's own entries are directories
+    /// with exactly the store's names.
+    ///
+    /// RED BEFORE THE FIX: every dot-named directory was taken for the store's own, then a
+    /// regular file named like the trash was hidden from the clone's VMM, and then every
+    /// directory whose name began `.trash-`.
+    #[test]
+    fn a_dot_named_directory_and_a_file_named_like_the_trash_are_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let view = root.path().join("vm-disks");
+        let (source, clone) = (view.join("vm-source"), view.join("vm-clone"));
+        let mydisks = view.join(".mydisks");
+        let mine = view.join(".trash-mine");
+        for dir in [&source, &clone, &mydisks, &mine] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(mydisks.join("data.raw"), b"").unwrap();
+        let (pool, trashed) = (view.join(".pool"), view.join(".trash-backup.raw"));
+        for file in [&pool, &trashed] {
+            std::fs::write(file, b"").unwrap();
+        }
+        let redirects = clone_mount_redirects(
+            LoadOverrides::None,
+            &view,
+            vec![(source.clone(), clone.clone())],
+            &clone,
+            &clone,
+        )
+        .unwrap()
+        .expect("a mount view");
+        for dir in [&mydisks, &mine] {
+            assert!(
+                redirects.keep.contains(dir),
+                "the view hides {}: {:?}",
+                dir.display(),
+                redirects.keep
+            );
+        }
+        assert!(
+            redirects.keep_files.contains(&pool) && redirects.keep_files.contains(&trashed),
+            "the view hides a regular file named like the store's own directories: {:?}",
             redirects.keep_files
         );
     }

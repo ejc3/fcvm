@@ -621,6 +621,14 @@ pub fn vm_disk_dir_under(data_dir: &std::path::Path, vm_id: &str) -> PathBuf {
     data_dir.join("vm-disks").join(vm_bucket(vm_id)).join(vm_id)
 }
 
+/// The data directory and VM id of `path` when `path` is that VM's disk directory under
+/// that data directory ([`vm_disk_dir_under`]), and None for any other path.
+pub fn split_vm_disk_dir(path: &std::path::Path) -> Option<(PathBuf, String)> {
+    let id = path.file_name()?.to_str()?;
+    let data_dir = path.parent()?.parent()?.parent()?;
+    (vm_disk_dir_under(data_dir, id) == path).then(|| (data_dir.to_path_buf(), id.to_string()))
+}
+
 /// VM `vm_id`'s runtime directory, `<runtime>/vm/<v>` in [`runtime_dir`]: its Unix sockets
 /// (`firecracker.sock`, `vsock.sock` and every `vsock.sock_<port>`, the memory server's and
 /// the RDP relay's), `pasta.pid`, the container's ready and exit markers and the memory

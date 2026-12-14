@@ -264,6 +264,12 @@ pub fn open_lock_file_for_all_users(path: &std::path::Path) -> std::io::Result<s
     )))
 }
 
+/// This process's effective uid: whose files it makes, and the uid a store of VM disks is
+/// opened for by every caller but the reclaim sweep (`crate::storage::vm_disks`).
+pub fn effective_uid() -> u32 {
+    nix::unistd::geteuid().as_raw()
+}
+
 /// The host clock as time since the Unix epoch.
 pub fn host_clock_now() -> Duration {
     std::time::SystemTime::now()
