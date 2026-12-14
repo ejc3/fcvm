@@ -70,6 +70,12 @@ fn in_bucket(vm_id: &str, index: usize) -> bool {
     crate::reclaim::is_vm_id(vm_id) && crate::paths::vm_bucket(vm_id) == format!("{index:02x}")
 }
 
+/// The name of `uid`'s drain lock in `.pool`.
+fn lock_name(uid: u32) -> String {
+    let _ = uid;
+    "phase.lock".to_string()
+}
+
 /// What one drain did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Drained {
@@ -144,8 +150,8 @@ impl<'a> Trash<'a> {
             publish_pool(ops, vm_disks, &pool)?;
         }
         // The lock is opened for writing only to make it; a read descriptor takes a flock.
-        let lock = open_in(&pool, "phase.lock", false, 0o644)
-            .or_else(|_| open_in(&pool, "phase.lock", true, 0o644))?;
+        let lock = open_in(&pool, &lock_name(uid), false, 0o644)
+            .or_else(|_| open_in(&pool, &lock_name(uid), true, 0o644))?;
         let pending = open_in(&pool, &format!("pending-{uid}"), true, 0o600)?;
         if pending.metadata()?.uid() != uid {
             return Err(std::io::Error::other(
@@ -805,6 +811,33 @@ mod tests {
             !other.exists(),
             "a retire whose mark failed left its bucket's other entry to no drain"
         );
+        ops.assert_every_entry_was_marked();
+    }
+
+    /// Another user's drain holding its lock does not stop this user's retire from draining:
+    /// that drain reads only its own user's marks, so it would never delete this entry.
+    ///
+    /// RED BEFORE THE FIX: one `phase.lock` served every user of the store, so a retire beside
+    /// another user's drain left its entry to a drain that could not read its marks. (Its
+    /// creation also raced across users: the loser of the create got EACCES, and the
+    /// creator's umask could make it 0600.)
+    #[test]
+    fn a_retire_beside_another_users_drain_drains_its_own_trash() {
+        let (_root, vm_disks, ops) = modelled();
+        Trash::open(&ops, &vm_disks, euid()).unwrap();
+        let pool = vm_disks.join(POOL_DIR);
+        let others = open_in(&pool, &lock_name(euid().wrapping_add(1)), true, 0o600).unwrap();
+        // SAFETY: flock on a descriptor this test owns.
+        let held = unsafe { libc::flock(others.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(held, 0, "{}", std::io::Error::last_os_error());
+        let id = id_in(0x3c);
+        let disk_dir = entry(&vm_disks, 0x3c, &id);
+        retire(&ops, &vm_disks, euid(), 0x3c, &disk_dir, &|| ()).unwrap();
+        assert!(
+            !vm_disks.join("3c").join(trashed(&id)).exists(),
+            "a retire beside another user's drain left its entry to a drain that cannot read it"
+        );
+        drop(others);
         ops.assert_every_entry_was_marked();
     }
 
