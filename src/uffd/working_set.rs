@@ -3269,7 +3269,9 @@ mod tests {
             WorkingSetKey::UNKEYED
         );
         assert_eq!(
-            WorkingSetKey::from_env_value(Ok("start".into())).unwrap().name(),
+            WorkingSetKey::from_env_value(Ok("start".into()))
+                .unwrap()
+                .name(),
             Some("start")
         );
     }
