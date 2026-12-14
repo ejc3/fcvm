@@ -426,10 +426,17 @@ fn bound_log(path: &Path, limit: u64, kept: u64) -> std::io::Result<bool> {
     Ok(true)
 }
 
+/// The reclaim scope of this module's run directory ([`reap::scope_of`]), set once at the
+/// start and given to every process the module starts.
+static SCOPE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 /// Start `cmd` in the cgroup at `join`, its output in `log`. It is killed when its handle
 /// is dropped; what it started itself is the cgroup's and the reaper's to end.
 fn spawn_in(join: &Join, mut cmd: std::process::Command, log: std::fs::File) -> Result<Child> {
     let program = cmd.get_program().to_string_lossy().into_owned();
+    if let Some(scope) = SCOPE.get() {
+        cmd.env(crate::reclaim::SCOPE_ENV, scope);
+    }
     cmd.stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
@@ -826,6 +833,9 @@ fn spawn_worker(
             .arg(data_root)
             .arg("--cgroup-procs")
             .arg(procs);
+    }
+    if let Some(scope) = SCOPE.get() {
+        cmd.env(crate::reclaim::SCOPE_ENV, scope);
     }
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(log);
     join.confine(&mut cmd);
@@ -1822,6 +1832,8 @@ pub async fn session(
     };
     // One module per run directory, and never a directory that is someone else's.
     let lock = reap::RunLock::take(&args.run_dir)?;
+    // After the lock: it makes the run directory's parent, which the scope resolves.
+    let _ = SCOPE.set(reap::scope_of(&args.run_dir));
     lock.usable(&args.run_dir)?;
     // What a module that lost its host left, before anything is made.
     let left = reap::sweep(&target).await;
@@ -2806,6 +2818,15 @@ mod tests {
 
     /// The run directory is claimed after the start's sweep (which ends an earlier run's
     /// claim with its directory) and before the reaper and anything made in the directory.
+    /// The scope resolves the run directory's parent, which the lock makes (#2564).
+    #[test]
+    fn the_scope_is_taken_after_the_run_lock() {
+        let src = include_str!("mod.rs");
+        let at = |needle: &str| src.find(needle).unwrap();
+        assert!(at("reap::RunLock::take(&args.run_dir)?") < at("SCOPE.set(reap::scope_of("));
+        assert!(at("SCOPE.set(reap::scope_of(") < at("reap::sweep(&target).await"));
+    }
+
     #[test]
     fn the_run_directory_is_claimed_between_the_sweep_and_the_reaper() {
         let source = include_str!("mod.rs");

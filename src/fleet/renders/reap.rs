@@ -192,6 +192,28 @@ fn remove_dead_sockets(
     out
 }
 
+/// The scope the module's fcvm processes name in `FCVM_RECLAIM_SCOPE`: the path of the run
+/// directory's lock, which is the same for every spelling of the run directory and for
+/// every run of it. It is written into each owner record, so a run that lost its host
+/// leaves records the next run's start sweep still finds.
+pub fn scope_of(run_dir: &Path) -> String {
+    lock_path(run_dir)
+        .unwrap_or_else(|_| run_dir.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// The resources of this run directory's scope that a sweep could not undo. An owner
+/// another fcvm user of the account left is not the module's and is not counted.
+fn scoped_left(reclaimed: &crate::reclaim::Reclaimed, run_dir: &Path) -> usize {
+    reclaimed
+        .scoped
+        .get(&scope_of(run_dir))
+        .copied()
+        .unwrap_or(0)
+        + reclaimed.orphans_left
+}
+
 /// Remove everything a module with this target made. Idempotent.
 pub async fn sweep(target: &Target) -> Reaped {
     let mut out = Reaped::default();
@@ -219,7 +241,7 @@ pub async fn sweep(target: &Target) -> Reaped {
     let reclaimed = crate::reclaim::reclaim_abandoned().await;
     out.owners = reclaimed.owners;
     out.resources = reclaimed.resources;
-    out.resources_left = reclaimed.remaining;
+    out.resources_left = scoped_left(&reclaimed, &target.run_dir);
     let bound = crate::paths::bind_runtime_dir(crate::runtime_dir::Access::Read);
     out.state_unswept = !sweep_state(bound).await;
     let sockets = remove_dead_sockets(
@@ -1114,6 +1136,63 @@ mod tests {
         let start = &src[src.find("pub fn start(").unwrap()..];
         let start = &start[..start.find("let child = tokio::process::Command").unwrap()];
         assert!(start.contains("\"--lock-fd\""));
+    }
+
+    /// An abandoned owner of another fcvm user of the account is not the module's: only the
+    /// scope of the module's run directory is counted (#2148).
+    #[test]
+    fn an_unrelated_abandoned_owner_does_not_make_the_sweep_unclean() {
+        let run_dir = Path::new("/nonexistent-parent/run");
+        let mut reclaimed = crate::reclaim::Reclaimed {
+            remaining: 3,
+            ..Default::default()
+        };
+        reclaimed
+            .scoped
+            .insert("/nonexistent-parent/other.lock".into(), 2);
+        let left = scoped_left(&reclaimed, run_dir);
+        assert_eq!(left, 0);
+        assert!(Reaped {
+            resources_left: left,
+            ..Default::default()
+        }
+        .clean());
+    }
+
+    /// What a run of the module's own run directory left still counts, and the scope is the
+    /// same for every run and spelling of the directory.
+    #[test]
+    fn a_leftover_of_the_modules_own_scope_still_counts() {
+        let run_dir = Path::new("/nonexistent-parent/run");
+        let mut reclaimed = crate::reclaim::Reclaimed::default();
+        reclaimed.scoped.insert(scope_of(run_dir), 2);
+        reclaimed.remaining = 2;
+        let left = scoped_left(&reclaimed, run_dir);
+        assert_eq!(left, 2);
+        assert!(!Reaped {
+            resources_left: left,
+            ..Default::default()
+        }
+        .clean());
+        assert_eq!(
+            scope_of(run_dir),
+            scope_of(Path::new("/nonexistent-parent/./run"))
+        );
+    }
+
+    /// A disk directory no record names cannot be given a scope, and one the sweep could
+    /// not remove is still left: it counts for the module.
+    #[test]
+    fn an_orphan_disk_the_sweep_could_not_remove_still_counts() {
+        let reclaimed = crate::reclaim::Reclaimed {
+            remaining: 1,
+            orphans_left: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            scoped_left(&reclaimed, Path::new("/nonexistent-parent/run")),
+            1
+        );
     }
 
     #[test]

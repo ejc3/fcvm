@@ -235,7 +235,21 @@ struct Record {
     /// written before this field, all of which were written in the initial one.
     #[serde(default)]
     user_namespace: Option<u64>,
+    /// The scope the owner's process named in [`SCOPE_ENV`], if any. It is in the record so
+    /// that it survives a power loss: a sweep can tell the owners of one embedding module's
+    /// runs from every other fcvm user's ([`Reclaimed::scoped`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scope: Option<String>,
     resources: Vec<Resource>,
+}
+
+/// The environment variable that names a scope for the owners a process and its children
+/// begin. A module that runs fcvm processes sets it to a name of its own, and counts only
+/// what its own scope left behind.
+pub const SCOPE_ENV: &str = "FCVM_RECLAIM_SCOPE";
+
+fn scope_from_env() -> Option<String> {
+    std::env::var(SCOPE_ENV).ok().filter(|s| !s.is_empty())
 }
 
 fn boot_id() -> String {
@@ -687,13 +701,19 @@ fn release(lock: Flock<File>) {
     drop(file);
 }
 
-fn write_record(dir: &OwnerDir, id: &str, resources: &[Resource]) -> Result<()> {
+fn write_record(
+    dir: &OwnerDir,
+    id: &str,
+    scope: Option<&str>,
+    resources: &[Resource],
+) -> Result<()> {
     use nix::fcntl::OFlag;
     use std::io::Write;
     let record = Record {
         pid: std::process::id(),
         boot_id: boot_id(),
         user_namespace: current_user_namespace(),
+        scope: scope.map(str::to_string),
         resources: resources.to_vec(),
     };
     let temp = record_temp_name(id);
@@ -732,6 +752,8 @@ struct Inner {
     /// that runtime directory. Such a record is gone after a reboot, so it may name only
     /// what goes with the boot or what the disk scan finds ([`Inner::check_boot_record`]).
     boot_runtime: Option<PathBuf>,
+    /// [`SCOPE_ENV`] as this process had it when the owner began.
+    scope: Option<String>,
     state: Mutex<OwnerState>,
 }
 
@@ -755,7 +777,7 @@ impl Owner {
 
     /// [`Owner::begin`] in an explicit directory.
     pub fn begin_in(dir: &Path, id: &str) -> Result<Owner> {
-        Self::begin_with(dir, id, None)
+        Self::begin_with(dir, id, None, scope_from_env())
     }
 
     /// Begin owning the resources of the VM `vm_id`, with the record in this boot's runtime
@@ -773,10 +795,20 @@ impl Owner {
     /// `<runtime_dir>/reclaim/<this user>/`.
     pub fn begin_vm_in(runtime_dir: &Path, vm_id: &str) -> Result<Owner> {
         let dir = owner_dir_under(runtime_dir, AREA)?;
-        Self::begin_with(&dir, vm_id, Some(runtime_dir.to_path_buf()))
+        Self::begin_with(
+            &dir,
+            vm_id,
+            Some(runtime_dir.to_path_buf()),
+            scope_from_env(),
+        )
     }
 
-    fn begin_with(dir: &Path, id: &str, boot_runtime: Option<PathBuf>) -> Result<Owner> {
+    fn begin_with(
+        dir: &Path,
+        id: &str,
+        boot_runtime: Option<PathBuf>,
+        scope: Option<String>,
+    ) -> Result<Owner> {
         anyhow::ensure!(
             !id.is_empty() && !id.starts_with('.') && !id.contains('/'),
             "invalid owner id {id:?}"
@@ -798,6 +830,7 @@ impl Owner {
             id: id.to_string(),
             dir: owner_dir,
             boot_runtime,
+            scope,
             state: Mutex::new(OwnerState {
                 lock: Some(lock),
                 resources: Vec::new(),
@@ -946,7 +979,9 @@ impl Inner {
             return Ok(());
         }
         state.resources.push(resource);
-        if let Err(error) = write_record(&self.dir, &self.id, &state.resources) {
+        if let Err(error) =
+            write_record(&self.dir, &self.id, self.scope.as_deref(), &state.resources)
+        {
             state.resources.pop();
             return Err(error);
         }
@@ -962,7 +997,7 @@ impl Inner {
             std::mem::take(&mut state.resources)
         };
         let remaining = undo_all(&self.id, resources, true, |list| {
-            write_record(&self.dir, &self.id, list)
+            write_record(&self.dir, &self.id, self.scope.as_deref(), list)
         })
         .await;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -978,7 +1013,7 @@ impl Inner {
             // Another VM still holds the lease of a routed address this one recorded. The
             // record stays, and the first launch after the lease ends removes it.
             let resources: Vec<Resource> = remaining.into_iter().map(|(r, _)| r).collect();
-            write_record(&self.dir, &self.id, &resources)?;
+            write_record(&self.dir, &self.id, self.scope.as_deref(), &resources)?;
             release(lock);
             return Ok(());
         }
@@ -988,7 +1023,7 @@ impl Inner {
             .collect::<Vec<_>>()
             .join("; ");
         let resources: Vec<Resource> = remaining.into_iter().map(|(r, _)| r).collect();
-        write_record(&self.dir, &self.id, &resources)?;
+        write_record(&self.dir, &self.id, self.scope.as_deref(), &resources)?;
         release(lock);
         bail!(
             "{} resource(s) of {} remain for the next sweep to reclaim: {kept}",
@@ -1041,7 +1076,7 @@ pub fn forget(id: &str, matches: impl Fn(&Resource) -> bool) -> Result<()> {
     }
     // On disk first: until the write lands the objects are still recorded there, and
     // the caller must not delete them.
-    write_record(&inner.dir, &inner.id, &kept)?;
+    write_record(&inner.dir, &inner.id, inner.scope.as_deref(), &kept)?;
     state.resources = kept;
     Ok(())
 }
@@ -1408,6 +1443,14 @@ pub struct Reclaimed {
     pub resources: usize,
     /// Resources that stay recorded for a later pass.
     pub remaining: usize,
+    /// The part of `remaining` that belongs to records with a scope ([`SCOPE_ENV`]), by
+    /// scope. Records without one are in `remaining` only.
+    pub scoped: std::collections::BTreeMap<String, usize>,
+    /// Disk directories no record names (a record in a runtime directory goes with the
+    /// boot) that could not be removed. They carry no scope, so a module counts them as
+    /// its own: they are the user's own leftovers, and ignoring them would call a sweep
+    /// clean that left a disk behind.
+    pub orphans_left: usize,
 }
 
 impl Reclaimed {
@@ -1415,6 +1458,10 @@ impl Reclaimed {
         self.owners += other.owners;
         self.resources += other.resources;
         self.remaining += other.remaining;
+        self.orphans_left += other.orphans_left;
+        for (scope, n) in other.scoped {
+            *self.scoped.entry(scope).or_default() += n;
+        }
     }
 }
 
@@ -1950,6 +1997,7 @@ async fn remove_orphans(
                     warn!(vm_id = %id, dir = %path.display(), reason = %why, "cannot remove a disk directory of an earlier boot yet");
                 }
                 done.remaining += 1;
+                done.orphans_left += 1;
                 left.push((id, path));
             }
         }
@@ -2224,7 +2272,7 @@ async fn reclaim_dir(dir: &OwnerDir, done: &mut Reclaimed) -> usize {
             == current_user_namespace().unwrap_or(INITIAL_USER_NAMESPACE);
         let same_boot = record.boot_id == boot_id() && same_namespace;
         let remaining = undo_all(&id, record.resources, same_boot, |list| {
-            write_record(dir, &id, list)
+            write_record(dir, &id, record.scope.as_deref(), list)
         })
         .await;
         done.resources += total - remaining.len();
@@ -2238,6 +2286,9 @@ async fn reclaim_dir(dir: &OwnerDir, done: &mut Reclaimed) -> usize {
             continue;
         }
         done.remaining += remaining.len();
+        if let Some(scope) = &record.scope {
+            *done.scoped.entry(scope.clone()).or_default() += remaining.len();
+        }
         for (resource, why) in &remaining {
             if why.starts_with(IN_USE) {
                 debug!(owner = %id, pid = record.pid, %resource, reason = %why, "still in use");
@@ -2246,7 +2297,7 @@ async fn reclaim_dir(dir: &OwnerDir, done: &mut Reclaimed) -> usize {
             }
         }
         let resources: Vec<Resource> = remaining.into_iter().map(|(r, _)| r).collect();
-        if let Err(error) = write_record(dir, &id, &resources) {
+        if let Err(error) = write_record(dir, &id, record.scope.as_deref(), &resources) {
             warn!(owner = %id, error = %format!("{error:#}"), "cannot rewrite owner record");
         }
         release(lock);
@@ -3425,7 +3476,8 @@ mod tests {
             Reclaimed {
                 owners: 3,
                 resources: 4,
-                remaining: 0
+                remaining: 0,
+                ..Default::default()
             }
         );
         assert!(
@@ -3507,7 +3559,8 @@ mod tests {
             Reclaimed {
                 owners: 1,
                 resources: 2,
-                remaining: 0
+                remaining: 0,
+                ..Default::default()
             }
         );
         assert!(!disk_dir.exists(), "the disk directory is left");
@@ -3842,7 +3895,8 @@ mod tests {
             Reclaimed {
                 owners: 0,
                 resources: 0,
-                remaining: 1
+                remaining: 1,
+                ..Default::default()
             },
             "a pass did not keep the record of a live create's staging directory"
         );
@@ -3880,7 +3934,8 @@ mod tests {
             Reclaimed {
                 owners: 1,
                 resources: 1,
-                remaining: 0
+                remaining: 0,
+                ..Default::default()
             }
         );
         assert!(!staging.exists(), "the staging directory is left");
@@ -3927,7 +3982,8 @@ mod tests {
             Reclaimed {
                 owners: 1,
                 resources: 1,
-                remaining: 0
+                remaining: 0,
+                ..Default::default()
             }
         );
         assert!(files_in(&dir).is_empty());
@@ -4109,6 +4165,53 @@ mod tests {
         forget("vm-without-owner", |_| true).unwrap();
     }
 
+    /// An abandoned owner whose resource cannot be undone yet, with `scope` in its record.
+    fn stuck_record(scope: Option<&str>) -> Record {
+        Record {
+            pid: 1,
+            boot_id: boot_id(),
+            user_namespace: current_user_namespace(),
+            scope: scope.map(str::to_string),
+            resources: vec![Resource::Rule {
+                program: "/nonexistent/iptables".into(),
+                args: vec!["-A".into(), "FORWARD".into()],
+            }],
+        }
+    }
+
+    /// A sweep reports what it could not undo by scope, so an embedding module counts its
+    /// own run directory's leftovers and not another fcvm user's (#2148).
+    #[tokio::test]
+    async fn what_a_sweep_cannot_undo_is_counted_by_scope() {
+        let (_root, dir) = test_dir();
+        write_by_hand(&dir, "vm-other-user", &stuck_record(None));
+        write_by_hand(&dir, "vm-module-a", &stuck_record(Some("run-a")));
+        write_by_hand(&dir, "vm-module-b", &stuck_record(Some("run-b")));
+        let done = reclaim_abandoned_in(&dir).await;
+        assert_eq!(done.remaining, 3);
+        assert_eq!(
+            done.scoped,
+            [("run-a".to_string(), 1), ("run-b".to_string(), 1)].into()
+        );
+    }
+
+    /// The scope is read from the environment by the process that begins the owner and is
+    /// written into the record, where a power loss does not remove it.
+    #[test]
+    fn an_owner_records_the_scope_its_process_names() {
+        let (_root, dir) = test_dir();
+        let owner = Owner::begin_with(&dir, "vm-scoped", None, Some("run-env".into())).unwrap();
+        owner
+            .record(Resource::Temp {
+                path: dir.join("scoped.tmp"),
+            })
+            .unwrap();
+        let record: Record =
+            serde_json::from_slice(&std::fs::read(record_path(&dir, "vm-scoped")).unwrap())
+                .unwrap();
+        assert_eq!(record.scope.as_deref(), Some("run-env"));
+    }
+
     /// A reboot discards kernel objects, and a later VM can hold their names, so a record
     /// from another boot is never acted on for them.
     #[tokio::test]
@@ -4120,6 +4223,7 @@ mod tests {
             pid: 1,
             boot_id: "a-boot-before-this-one".into(),
             user_namespace: current_user_namespace(),
+            scope: None,
             resources: vec![
                 // Its undo cannot run, so a pass that acted on it would keep it.
                 Resource::Rule {
@@ -4135,7 +4239,8 @@ mod tests {
             Reclaimed {
                 owners: 1,
                 resources: 2,
-                remaining: 0
+                remaining: 0,
+                ..Default::default()
             }
         );
         assert!(!temp.exists());
@@ -4155,6 +4260,7 @@ mod tests {
             pid: 1,
             boot_id: boot_id(),
             user_namespace: Some(current_user_namespace().unwrap() + 1),
+            scope: None,
             resources: vec![
                 // Its undo cannot run, so a pass that acted on it would keep it.
                 Resource::Rule {
@@ -4170,7 +4276,8 @@ mod tests {
             Reclaimed {
                 owners: 1,
                 resources: 2,
-                remaining: 0
+                remaining: 0,
+                ..Default::default()
             }
         );
         assert!(!temp.exists());
@@ -4318,6 +4425,7 @@ mod tests {
             pid: 1,
             boot_id: boot_id(),
             user_namespace: current_user_namespace(),
+            scope: None,
             resources: vec![Resource::Temp { path: old.clone() }],
         };
         std::fs::write(
@@ -4338,6 +4446,7 @@ mod tests {
             pid: 1,
             boot_id: boot_id(),
             user_namespace: current_user_namespace(),
+            scope: None,
             resources: vec![Resource::Temp {
                 path: one_digit.clone(),
             }],
@@ -4663,6 +4772,7 @@ mod tests {
             pid: 1,
             boot_id: boot_id(),
             user_namespace: current_user_namespace(),
+            scope: None,
             resources: vec![Resource::Temp {
                 path: victim.clone(),
             }],
