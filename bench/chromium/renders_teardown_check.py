@@ -72,19 +72,25 @@ def files_under(root):
     return found
 
 
+def store_internal(name):
+    """Whether `name` is the store's own (`VmDiskStore::is_internal`): its `.pool` directory
+    of locks and marks, or a retired disk directory (`.trash-<vm_id>`, which a drain deletes
+    after teardown renamed it), exactly. Any other name, dot names included, may be a VM's
+    or something a VM was given."""
+    return name == ".pool" or name.startswith(".trash-")
+
+
 def vm_dirs(root):
     """Every VM's directory under `root` (`vm-disks`, or the runtime directory's `vm`) as
     `<bucket>/<name>`: they are one level down, in buckets named by two hex digits, and the
-    same name in two buckets is two VMs. A dot name is no VM's and no bucket: a retired disk
-    directory (`.trash-<vm_id>`, which a drain deletes after teardown renamed it), a pool
-    entry, or the store's own `.pool` directory of locks and marks."""
+    same name in two buckets is two VMs. The store's own names are no VM's and no bucket."""
     found = set()
     for bucket in os.listdir(root):
-        if bucket.startswith("."):
+        if store_internal(bucket):
             continue
         try:
             found.update(f"{bucket}/{name}" for name in os.listdir(os.path.join(root, bucket))
-                         if not name.startswith("."))
+                         if not store_internal(name))
         except OSError:
             continue
     return found

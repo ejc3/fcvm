@@ -2,6 +2,7 @@
 //! and in tests a fake that records an event log the store's invariants are asserted on.
 
 use std::ffi::OsStr;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,6 +37,54 @@ pub(super) trait SubvolumeOps: Send + Sync {
     fn wake_cleaner(&self, path: &Path);
     /// Set byte `index` of the trash's mark file `marks` (`.pool/pending-<uid>`).
     fn write_mark(&self, marks: &std::fs::File, index: usize) -> std::io::Result<()>;
+    /// Clear byte `index` of `marks`.
+    fn clear_mark(&self, marks: &std::fs::File, index: usize) -> std::io::Result<()>;
+    /// Hold byte `index` of `marks` shared: an OFD read lock (`F_OFD_SETLKW`), which waits
+    /// only while a drain owns the byte. A retire holds it from before its mark until after
+    /// its rename.
+    fn hold_mark(&self, marks: &std::fs::File, index: usize) -> std::io::Result<()>;
+    /// Own byte `index` of `marks` without waiting: an OFD write lock (`F_OFD_SETLK`). False
+    /// while a retire holds it.
+    fn try_own_mark(&self, marks: &std::fs::File, index: usize) -> std::io::Result<bool>;
+    /// Let go of byte `index` of `marks`, held or owned.
+    fn release_mark(&self, marks: &std::fs::File, index: usize);
+}
+
+/// Apply an OFD lock of `kind` (`F_RDLCK`, `F_WRLCK`, `F_UNLCK`) to byte `index` of `file`,
+/// waiting for a conflicting holder when `wait`. False when it did not wait and the byte was
+/// held. An OFD lock belongs to the open file description, so two opens of the mark file
+/// conflict in one process too, and the kernel drops it when the description's last
+/// descriptor closes, a kill included.
+fn ofd_lock(
+    file: &std::fs::File,
+    index: usize,
+    kind: libc::c_int,
+    wait: bool,
+) -> std::io::Result<bool> {
+    // SAFETY: `flock` is a plain C struct; zero is a valid value of every field.
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = kind as _;
+    lock.l_whence = libc::SEEK_SET as _;
+    lock.l_start = index as _;
+    lock.l_len = 1;
+    let command = if wait {
+        libc::F_OFD_SETLKW
+    } else {
+        libc::F_OFD_SETLK
+    };
+    loop {
+        // SAFETY: fcntl on a descriptor `file` owns, with a lock description that outlives
+        // the call. OFD locks need `l_pid` zero, which `zeroed` set.
+        if unsafe { libc::fcntl(file.as_raw_fd(), command, &lock) } == 0 {
+            return Ok(true);
+        }
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) if wait => continue,
+            Some(libc::EAGAIN | libc::EACCES) if !wait => return Ok(false),
+            _ => return Err(error),
+        }
+    }
 }
 
 /// The real operations.
@@ -130,13 +179,35 @@ impl SubvolumeOps for RealOps {
         use std::os::unix::fs::FileExt;
         marks.write_all_at(&[1], index as u64)
     }
+
+    fn clear_mark(&self, marks: &std::fs::File, index: usize) -> std::io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        marks.write_all_at(&[0], index as u64)
+    }
+
+    fn hold_mark(&self, marks: &std::fs::File, index: usize) -> std::io::Result<()> {
+        ofd_lock(marks, index, libc::F_RDLCK as _, true).map(|_| ())
+    }
+
+    fn try_own_mark(&self, marks: &std::fs::File, index: usize) -> std::io::Result<bool> {
+        ofd_lock(marks, index, libc::F_WRLCK as _, false)
+    }
+
+    fn release_mark(&self, marks: &std::fs::File, index: usize) {
+        let _ = ofd_lock(marks, index, libc::F_UNLCK as _, false);
+    }
 }
 
 #[cfg(test)]
 pub(super) mod fake {
-    //! A fake whose rename and list are the real ones on a temporary directory, and whose
-    //! destroy removes the entry file by file, logging when each destroy begins and ends.
-    //! A test may hold the first destroy open until it lets it go.
+    //! A fake whose rename, list, marks and mark locks are the real ones on a temporary
+    //! directory, and whose destroy removes the entry file by file, logging when each destroy
+    //! begins and ends. A test may hold the first destroy open until it lets it go, stop or
+    //! kill a retire at its rename, and fail a mark or a clear.
+    //!
+    //! With [`FakeOps::model`] set, every operation checks the trash's invariant after it
+    //! ran: every trash entry's bucket is marked. The operations that change the trash or the
+    //! marks run one at a time with that check, so it sees one state, not a mix of two.
 
     use super::*;
     use std::path::PathBuf;
@@ -168,11 +239,86 @@ pub(super) mod fake {
         pub failures: std::sync::atomic::AtomicUsize,
         /// Every bucket mark fails while set.
         pub fail_mark: AtomicBool,
+        /// Every clear of a mark fails while set.
+        pub fail_clear: AtomicBool,
+        /// When set, the next rename into the trash tells `.0` it is about to run and waits
+        /// on `.1`: a retire stopped between its mark and its rename.
+        pub pause_rename: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+        /// A rename into the trash panics after it ran while set, as a retire killed between
+        /// its rename and the end of its retire stops.
+        pub kill_after_rename: AtomicBool,
+        /// A rename that would publish `.pool` panics before it runs while set, as an opener
+        /// killed between making the pool and publishing it stops.
+        pub kill_publish: AtomicBool,
+        /// Told once each time a drain finds a mark held by a retire.
+        pub busy: Mutex<Option<mpsc::Sender<usize>>>,
+        /// The store whose trash the model check reads; None checks nothing.
+        pub model: Mutex<Option<PathBuf>>,
+        /// What the model check found, one line per violation.
+        pub violations: Mutex<Vec<String>>,
+        /// Serialises the operations that change the trash or the marks with the model check.
+        world: Mutex<()>,
     }
 
     impl FakeOps {
         pub fn events(&self) -> Vec<Event> {
             self.log.lock().unwrap().clone()
+        }
+
+        /// Check the invariant on `vm_disks` after every operation from now on.
+        pub fn model(&self, vm_disks: &Path) {
+            *self.model.lock().unwrap() = Some(vm_disks.to_path_buf());
+        }
+
+        /// The model invariant held at every operation since [`FakeOps::model`].
+        pub fn assert_every_entry_was_marked(&self) {
+            let violations = self.violations.lock().unwrap();
+            assert!(
+                violations.is_empty(),
+                "a trash entry's bucket was unmarked: {violations:?}"
+            );
+        }
+
+        /// Run `op` as one step of the world, then check the invariant: every trash entry
+        /// of this user (`.trash-*` directories in two-hex-digit buckets) has its bucket's
+        /// byte set in `.pool/pending-<uid>`.
+        fn step<T>(&self, what: &str, op: impl FnOnce() -> T) -> T {
+            let _world = self
+                .world
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let done = op();
+            let Some(vm_disks) = self.model.lock().unwrap().clone() else {
+                return done;
+            };
+            let uid = nix::unistd::geteuid().as_raw();
+            let marks = std::fs::read(vm_disks.join(".pool").join(format!("pending-{uid}")))
+                .unwrap_or_default();
+            for bucket in std::fs::read_dir(&vm_disks).into_iter().flatten().flatten() {
+                let name = bucket.file_name();
+                let Some(index) = name
+                    .to_str()
+                    .filter(|name| name.len() == 2)
+                    .and_then(|name| usize::from_str_radix(name, 16).ok())
+                else {
+                    continue;
+                };
+                for entry in std::fs::read_dir(bucket.path())
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                {
+                    let trash = entry.file_name().to_string_lossy().starts_with(".trash-")
+                        && entry.file_type().is_ok_and(|kind| kind.is_dir());
+                    if trash && marks.get(index) != Some(&1) {
+                        self.violations.lock().unwrap().push(format!(
+                            "after {what}: {} with bucket {index:02x} unmarked",
+                            entry.path().display()
+                        ));
+                    }
+                }
+            }
+            done
         }
 
         /// The model invariant: a reclaim in which no destroy failed leaves no trash entry
@@ -233,7 +379,27 @@ pub(super) mod fake {
 
     impl SubvolumeOps for FakeOps {
         fn rename_noreplace(&self, from: &Path, to: &Path) -> std::io::Result<()> {
-            RealOps.rename_noreplace(from, to)
+            let name = to
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned());
+            let into_trash = name
+                .as_deref()
+                .is_some_and(|name| name.starts_with(".trash-"));
+            if name.as_deref() == Some(".pool") && self.kill_publish.load(Ordering::SeqCst) {
+                panic!("killed before publishing {}", to.display());
+            }
+            if into_trash {
+                let paused = self.pause_rename.lock().unwrap().take();
+                if let Some((stopped, wait)) = paused {
+                    stopped.send(()).unwrap();
+                    wait.recv().unwrap();
+                }
+            }
+            let renamed = self.step("a rename", || RealOps.rename_noreplace(from, to));
+            if into_trash && renamed.is_ok() && self.kill_after_rename.load(Ordering::SeqCst) {
+                panic!("killed after renaming {} into the trash", from.display());
+            }
+            renamed
         }
 
         fn list(&self, dir: &Path) -> std::io::Result<Vec<Listed>> {
@@ -269,7 +435,9 @@ pub(super) mod fake {
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Err(std::io::Error::from_raw_os_error(libc::EBUSY))
             } else {
-                std::fs::remove_dir_all(entry).map(|()| Destroyed::Files)
+                self.step("a destroy", || {
+                    std::fs::remove_dir_all(entry).map(|()| Destroyed::Files)
+                })
             };
             self.log
                 .lock()
@@ -289,7 +457,35 @@ pub(super) mod fake {
             if self.fail_mark.load(Ordering::SeqCst) {
                 return Err(std::io::Error::from_raw_os_error(libc::ENOSPC));
             }
-            RealOps.write_mark(marks, index)
+            self.step("a mark", || RealOps.write_mark(marks, index))
+        }
+
+        fn clear_mark(&self, marks: &std::fs::File, index: usize) -> std::io::Result<()> {
+            if self.fail_clear.load(Ordering::SeqCst) {
+                return Err(std::io::Error::from_raw_os_error(libc::EIO));
+            }
+            self.step("a clear", || RealOps.clear_mark(marks, index))
+        }
+
+        fn hold_mark(&self, marks: &std::fs::File, index: usize) -> std::io::Result<()> {
+            // Waits outside the world: the owner it waits on needs the world to finish.
+            RealOps.hold_mark(marks, index)?;
+            self.step("a hold", || ());
+            Ok(())
+        }
+
+        fn try_own_mark(&self, marks: &std::fs::File, index: usize) -> std::io::Result<bool> {
+            let owned = self.step("an own", || RealOps.try_own_mark(marks, index))?;
+            if !owned {
+                if let Some(busy) = self.busy.lock().unwrap().as_ref() {
+                    let _ = busy.send(index);
+                }
+            }
+            Ok(owned)
+        }
+
+        fn release_mark(&self, marks: &std::fs::File, index: usize) {
+            self.step("a release", || RealOps.release_mark(marks, index))
         }
     }
 }

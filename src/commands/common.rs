@@ -3906,15 +3906,16 @@ fn view_children(view: &Path, wanted: fn(&std::fs::FileType) -> bool) -> Result<
         .with_context(|| format!("listing {} for the clone's mount view", view.display()))?
     {
         let entry = entry.with_context(|| format!("listing {}", view.display()))?;
-        // The store's own entries (`VmDiskStore::is_internal`, exact names) are no VM's
-        // directory and never a source path, whatever their kind. Every other name, a dot
-        // name included, may be a disk a VM was given or a directory holding one.
-        if crate::storage::vm_disks::VmDiskStore::is_internal(&entry.file_name()) {
-            continue;
-        }
         let Ok(kind) = entry.file_type() else {
             continue;
         };
+        // The store's own entries (`VmDiskStore::is_internal`, exact names) are directories,
+        // no VM's and never a source path. Every other entry, a dot name or a regular file
+        // with one of the store's names included, may be a disk a VM was given (a `--disk`
+        // under `vm-disks`) or a directory holding one.
+        if kind.is_dir() && crate::storage::vm_disks::VmDiskStore::is_internal(&entry.file_name()) {
+            continue;
+        }
         if wanted(&kind) {
             children.push(entry.path());
         }
@@ -10861,13 +10862,14 @@ mod tests {
     }
 
     /// A directory with a dot name that is not one of the store's own (a read-only `--disk`
-    /// at `vm-disks/.mydisks/data.raw`) is kept in the view like any other directory, and
-    /// the store's own names are skipped whatever their kind: a file named `.pool` or
-    /// `.trash-x` is not kept.
+    /// at `vm-disks/.mydisks/data.raw`) is kept in the view like any other directory, and so
+    /// is a regular file with one of the store's names (a `--disk` at
+    /// `vm-disks/.trash-backup.raw`): the store's own entries are directories.
     ///
-    /// RED BEFORE THE FIX: every dot-named directory was taken for the store's own.
+    /// RED BEFORE THE FIX: every dot-named directory was taken for the store's own, and then
+    /// a regular file named like the trash was hidden from the clone's VMM.
     #[test]
-    fn a_dot_named_directory_is_kept_and_the_stores_names_are_not() {
+    fn a_dot_named_directory_and_a_file_named_like_the_trash_are_kept() {
         let root = tempfile::tempdir().unwrap();
         let view = root.path().join("vm-disks");
         let (source, clone) = (view.join("vm-source"), view.join("vm-clone"));
@@ -10876,7 +10878,7 @@ mod tests {
             std::fs::create_dir_all(dir).unwrap();
         }
         std::fs::write(mydisks.join("data.raw"), b"").unwrap();
-        let (pool, trashed) = (view.join(".pool"), view.join(".trash-x"));
+        let (pool, trashed) = (view.join(".pool"), view.join(".trash-backup.raw"));
         for file in [&pool, &trashed] {
             std::fs::write(file, b"").unwrap();
         }
@@ -10896,8 +10898,8 @@ mod tests {
             redirects.keep
         );
         assert!(
-            !redirects.keep_files.contains(&pool) && !redirects.keep_files.contains(&trashed),
-            "the view keeps a file with the store's name: {:?}",
+            redirects.keep_files.contains(&pool) && redirects.keep_files.contains(&trashed),
+            "the view hides a regular file named like the store's own directories: {:?}",
             redirects.keep_files
         );
     }

@@ -67,6 +67,9 @@ pub struct Reclaimed {
     /// Retired disk directories that could not be deleted yet, or that another drain or the
     /// cap left: the next retire or reclaim gets to them.
     pub left: usize,
+    /// Marked buckets that could not be listed: what they hold is not known, and the next
+    /// retire or reclaim reads them again.
+    pub unread: usize,
 }
 
 impl VmDiskStore {
@@ -173,20 +176,17 @@ impl VmDiskStore {
         .with_context(|| format!("removing VM directory {}", dir.display()))
     }
 
-    /// Delete what earlier retires of this user left: in the buckets a retire marked and did
-    /// not finish, and on the first reclaim of the store in a boot in every bucket, for a
-    /// process killed between its move and its mark. Later reclaims of the same boot never
-    /// read every bucket. Returns at once when another deletion runs on the store.
+    /// Delete what earlier retires of this user left, in the buckets a retire marked. Every
+    /// retired directory's bucket is marked until a drain proves it empty, so no reclaim
+    /// reads every bucket. Returns at once when another deletion runs on the store.
     pub async fn reclaim(&self) -> Reclaimed {
         let (ops, vm_disks, uid) = (self.ops.clone(), self.vm_disks(), self.uid);
         tokio::task::spawn_blocking(move || {
-            let boot_id = crate::runtime_dir::Host::current()
-                .ok()
-                .map(|host| host.boot_id);
-            let done = trash::reclaim(ops.as_ref(), &vm_disks, uid, boot_id.as_deref());
+            let done = trash::reclaim(ops.as_ref(), &vm_disks, uid);
             Reclaimed {
                 deleted: done.subvolumes + done.files,
                 left: done.kept + usize::from(done.busy || done.full),
+                unread: done.unread,
             }
         })
         .await
@@ -422,21 +422,12 @@ mod tests {
         assert!(VmDiskStore::is_internal(OsStr::new(trash::POOL_DIR)));
     }
 
-    /// The scanners that cannot call [`VmDiskStore::is_internal`] keep the same rule: the
-    /// teardown census skips dot names, and the weekly cleanup removes the trash.
+    /// The weekly cleanup, which cannot call [`VmDiskStore::is_internal`], removes the trash.
+    /// (The teardown census keeps the same rule as `is_internal`, pinned by its own fixture,
+    /// `test_only_the_stores_own_names_are_skipped`.)
     #[test]
-    fn the_scanners_outside_rust_keep_the_stores_rule() {
+    fn the_weekly_cleanup_removes_the_trash() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let census =
-            std::fs::read_to_string(root.join("bench/chromium/renders_teardown_check.py")).unwrap();
-        assert!(
-            census.contains("if not name.startswith(\".\"))"),
-            "renders_teardown_check.py no longer skips the store's dot entries"
-        );
-        assert!(
-            census.contains("if bucket.startswith(\".\"):"),
-            "renders_teardown_check.py lists the store's `.pool` as a bucket"
-        );
         let weekly = std::fs::read_to_string(root.join(".github/workflows/weekly.yml")).unwrap();
         assert!(
             weekly.contains(&format!("/mnt/fcvm-btrfs/vm-disks/*/{}*", trash::PREFIX)),

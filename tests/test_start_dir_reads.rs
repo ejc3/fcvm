@@ -731,8 +731,8 @@ fn reads_of(trace: &Trace, roots: &[Root]) -> Reads {
 }
 
 /// The buckets of the store's `vm-disks` that a start listed (`<data>/vm-disks/<hex>`): the
-/// trash of a bucket is read there. A start lists none of them; the first reclaim of a boot
-/// reads them all, once.
+/// trash of a bucket is read there. A start lists none of them; a reclaim lists the buckets
+/// a retire marked.
 fn vm_disk_buckets_listed(reads: &Reads) -> BTreeSet<String> {
     reads
         .keys()
@@ -3058,8 +3058,8 @@ mod start {
                 path: scopes_dir.clone(),
             },
         ];
-        // `vm-disks` is there before the base VM's launch, whose reclaim sweep is the first of
-        // this boot on this store and reads the whole trash once (`fcvm::storage::vm_disks`).
+        // `vm-disks` is there before the base VM's launch, whose reclaim sweep reads the
+        // store's marks (`fcvm::storage::vm_disks`).
         let vm_disks = data_dir.join("vm-disks");
         std::fs::create_dir_all(&vm_disks)
             .with_context(|| format!("creating {}", vm_disks.display()))?;
@@ -3067,10 +3067,6 @@ mod start {
             std::os::unix::fs::chown(&vm_disks, Some(user.uid), Some(user.gid))
                 .with_context(|| format!("giving {} to {}", vm_disks.display(), user.name))?;
         }
-        let scanned = vm_disks.join(".pool").join(format!(
-            "scanned-{}",
-            runner.user.as_ref().map_or(0, |user| user.uid)
-        ));
         let mut env: Vec<(&str, &str)> = vec![
             ("FCVM_DATA_DIR", data_dir_str.as_str()),
             (fcvm::cgroup::PARENT_ENV, scopes.as_str()),
@@ -3111,17 +3107,6 @@ mod start {
             .await?;
             running.push((child, pid));
             wait_for_line(&log, HEALTHY, &mut running[0].0).await?;
-            // The launch swept, as the first of this boot: it read every bucket's trash and
-            // then recorded the boot, so no later reclaim of this boot reads them all again.
-            let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
-            let recorded = std::fs::read_to_string(&scanned).unwrap_or_default();
-            ensure!(
-                recorded.trim() == boot_id.trim(),
-                "{} holds {recorded:?} after the base VM's launch, the first reclaim of this \
-                 boot on a new store, and not this boot's id: the whole trash is read once a \
-                 boot, and recorded when it was",
-                scanned.display()
-            );
             let fcvm = common::find_fcvm_binary()?;
             let mut create = match untraced.split_first() {
                 Some((program, args)) => {
@@ -3313,9 +3298,8 @@ mod start {
                 let buckets = vm_disk_buckets_listed(reads);
                 if !buckets.is_empty() {
                     report.push_str(&format!(
-                        "start {start} listed {} buckets of vm-disks ({}): the trash is read \
-                         whole by the first reclaim of a boot, and a start reads only the \
-                         buckets a teardown marked, none here\n",
+                        "start {start} listed {} buckets of vm-disks ({}): a start reads \
+                         only the buckets a teardown marked, none here\n",
                         buckets.len(),
                         buckets.into_iter().collect::<Vec<_>>().join(", ")
                     ));
