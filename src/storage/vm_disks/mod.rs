@@ -818,7 +818,8 @@ mod tests {
         ops.assert_refill_and_destroy_never_overlap();
     }
 
-    /// A reclaim with no owner deletes what a killed owner left, named by its marker.
+    /// A reclaim with no owner deletes what a killed owner left, named by its marker, and
+    /// marks each entry's bucket before the entry enters the trash.
     #[tokio::test]
     async fn reclaim_deletes_what_a_killed_owner_left() {
         let root = tempfile::tempdir().unwrap();
@@ -834,12 +835,14 @@ mod tests {
             .unwrap();
         let pool = trash::pool_dir(ops.as_ref(), &root.path().join("vm-disks")).unwrap();
         std::fs::write(pool.join(format!("pooled-{}", euid())), b"").unwrap();
+        ops.model(&root.path().join("vm-disks"));
         store.reclaim().await;
         assert!(
             pool_entries(root.path()).is_empty(),
             "the orphan entry was left"
         );
         assert!(!pool.join(format!("pooled-{}", euid())).exists());
+        ops.assert_every_entry_was_marked();
     }
 
     /// A new owner deletes a half-made entry a killed owner left.

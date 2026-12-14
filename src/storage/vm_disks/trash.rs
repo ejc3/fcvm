@@ -643,7 +643,7 @@ pub(super) fn retire(
     retired
 }
 
-fn remove_in_place(dir: &Path) -> std::io::Result<()> {
+pub(super) fn remove_in_place(dir: &Path) -> std::io::Result<()> {
     crate::storage::disk_dir::make_removable(dir);
     match std::fs::remove_dir_all(dir) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),

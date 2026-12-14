@@ -173,20 +173,26 @@ fn marker_name(uid: u32) -> String {
     format!("pooled-{uid}")
 }
 
-/// Move the store's own entry `entry` to its bucket's trash and mark the bucket.
-fn to_trash(ops: &dyn SubvolumeOps, trash: Option<&Trash>, bucket: usize, entry: &Path) {
+/// Move the store's own entry `entry` to its bucket's trash, marked from before it exists
+/// ([`Trash::put`]). With no trash, or when the move fails, it is removed in place: an entry
+/// renamed into an unmarked bucket would be read by no drain.
+fn to_trash(trash: Option<&Trash>, bucket: usize, entry: &Path) {
     let Some(name) = entry.file_name() else {
         return;
     };
-    match ops.rename_noreplace(entry, &entry.with_file_name(trash::trash_name_of(name))) {
-        Ok(()) => {
-            if let Some(trash) = trash {
-                let _ = trash.mark(bucket);
-            }
-        }
+    let moved = match trash {
+        Some(trash) => trash.put(bucket, entry, &trash::trash_name_of(name)),
+        None => Err(std::io::Error::other("the store's trash cannot be opened")),
+    };
+    match moved {
+        Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
-            debug!(entry = %entry.display(), %error, "cannot move a pool entry to the trash");
+            debug!(entry = %entry.display(), %error,
+                "cannot move a pool entry to the trash; removing it in place");
+            if let Err(error) = trash::remove_in_place(entry) {
+                debug!(entry = %entry.display(), %error, "cannot remove a pool entry");
+            }
         }
     }
 }
@@ -322,7 +328,7 @@ fn take_entry(
         let pooled = dir.join(&name);
         if ops.rename_noreplace(vm_dir, &pooled).is_ok() {
             let trash = Trash::open(ops, vm_disks, uid).ok();
-            to_trash(ops, trash.as_ref(), bucket, &pooled);
+            to_trash(trash.as_ref(), bucket, &pooled);
         }
         if let Err(error) = std::fs::create_dir(vm_dir) {
             debug!(vm_dir = %vm_dir.display(), %error, "cannot make the VM's disk directory again");
@@ -725,7 +731,7 @@ impl<'a> Owner<'a> {
                 {
                     // An entry no start would try (not a slot name), or a half-made one: no
                     // batch runs while the owner counts, so the latter is a dead owner's.
-                    to_trash(self.ops, Some(&self.trash), bucket, &dir.join(&entry.name));
+                    to_trash(Some(&self.trash), bucket, &dir.join(&entry.name));
                 }
             }
         }
@@ -747,7 +753,7 @@ impl<'a> Owner<'a> {
                     let entry = dir.join(slot_name(self.uid, &src, slot));
                     // A slot a start took since the count is gone: nothing to trash.
                     if std::fs::symlink_metadata(&entry).is_ok() {
-                        to_trash(self.ops, Some(&self.trash), bucket, &entry);
+                        to_trash(Some(&self.trash), bucket, &entry);
                     }
                 }
             }
@@ -908,7 +914,7 @@ impl<'a> Owner<'a> {
             Ok(()) => Made::Entry(name),
             Err(error) => {
                 debug!(bucket, %error, "cannot make a pool entry");
-                to_trash(self.ops, Some(&self.trash), job.bucket, &tmp);
+                to_trash(Some(&self.trash), job.bucket, &tmp);
                 if error.kind() == std::io::ErrorKind::AlreadyExists {
                     Made::Exists
                 } else {
@@ -1057,7 +1063,7 @@ pub(super) fn reclaim_orphans(ops: &dyn SubvolumeOps, vm_disks: &Path, uid: u32)
                 && entry.uid == uid
                 && (entry_src(uid, &entry.name).is_some() || is_tmp_name(uid, &entry.name))
             {
-                to_trash(ops, trash.as_ref(), bucket, &dir.join(&entry.name));
+                to_trash(trash.as_ref(), bucket, &dir.join(&entry.name));
             }
         }
     }
