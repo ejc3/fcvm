@@ -539,6 +539,26 @@ mod tests {
         nix::unistd::geteuid().as_raw()
     }
 
+    /// The first `n` VM ids (`vm-` and 32 hex digits) whose bucket is `bucket`.
+    fn ids_in(bucket: usize, n: usize) -> Vec<String> {
+        let name = format!("{bucket:02x}");
+        (0u64..)
+            .map(|k| format!("vm-{k:032x}"))
+            .filter(|id| crate::paths::vm_bucket(id) == name)
+            .take(n)
+            .collect()
+    }
+
+    /// A VM id whose bucket is `bucket`.
+    fn id_in(bucket: usize) -> String {
+        ids_in(bucket, 1).remove(0)
+    }
+
+    /// The trash name of VM `id`'s disk directory.
+    fn trashed(id: &str) -> String {
+        format!("{PREFIX}{id}")
+    }
+
     fn entry(vm_disks: &Path, bucket: usize, name: &str) -> PathBuf {
         let path = vm_disks.join(format!("{bucket:02x}")).join(name);
         std::fs::create_dir_all(path.join("disks")).unwrap();
@@ -561,13 +581,10 @@ mod tests {
     /// lock held, has its entry deleted by the holder, in the same bucket or another.
     fn an_entry_marked_while_the_lock_is_held_is_drained_after_the_release(same: bool) {
         let (_root, vm_disks, ops) = modelled();
-        let first = vm_disks.join("3c").join("vm-first");
-        std::fs::create_dir_all(first.join("disks")).unwrap();
+        let first = entry(&vm_disks, 0x3c, &id_in(0x3c));
         let second_bucket = if same { 0x3c } else { 0xa0 };
-        let second = vm_disks
-            .join(format!("{second_bucket:02x}"))
-            .join("vm-second");
-        std::fs::create_dir_all(second.join("disks")).unwrap();
+        let second_id = ids_in(second_bucket, 2).pop().unwrap();
+        let second = entry(&vm_disks, second_bucket, &second_id);
         let (began, holding) = mpsc::channel::<()>();
         let (release, wait) = mpsc::channel::<()>();
         std::thread::scope(|scope| {
@@ -599,7 +616,7 @@ mod tests {
         });
         let left = vm_disks
             .join(format!("{second_bucket:02x}"))
-            .join(".trash-vm-second");
+            .join(trashed(&second_id));
         assert!(
             !left.exists(),
             "an entry marked while the drain held the lock was left in the trash"
@@ -623,8 +640,8 @@ mod tests {
         let (_root, vm_disks, ops) = modelled();
         let trash = Trash::open(&ops, &vm_disks, euid()).unwrap();
         trash.mark(0).unwrap();
-        for i in 0..MAX_ENTRIES + 3 {
-            entry(&vm_disks, 0, &format!("{PREFIX}{i}"));
+        for id in ids_in(0, MAX_ENTRIES + 3) {
+            entry(&vm_disks, 0, &trashed(&id));
         }
         let drained = trash.drain(&|| ());
         assert_eq!(drained.files, MAX_ENTRIES);
@@ -649,8 +666,8 @@ mod tests {
     fn a_retire_killed_after_its_rename_leaves_its_entry_to_the_next_reclaim() {
         let (_root, vm_disks, ops) = modelled();
         reclaim(&ops, &vm_disks, euid());
-        let disk_dir = vm_disks.join("3c").join("vm-x");
-        std::fs::create_dir_all(disk_dir.join("disks")).unwrap();
+        let id = id_in(0x3c);
+        let disk_dir = entry(&vm_disks, 0x3c, &id);
         ops.kill_after_rename.store(true, Ordering::SeqCst);
         let killed = std::thread::scope(|scope| {
             scope
@@ -659,7 +676,7 @@ mod tests {
                 .is_err()
         });
         ops.kill_after_rename.store(false, Ordering::SeqCst);
-        let trashed = vm_disks.join("3c").join(".trash-vm-x");
+        let trashed = vm_disks.join("3c").join(trashed(&id));
         assert!(
             killed && trashed.exists(),
             "the retire was not killed in the trash"
@@ -687,15 +704,15 @@ mod tests {
     fn a_drain_beside_a_retire_into_the_same_bucket_keeps_its_mark() {
         let (_root, vm_disks, ops) = modelled();
         reclaim(&ops, &vm_disks, euid());
-        let disk_dir = vm_disks.join("3c").join("vm-x");
-        std::fs::create_dir_all(disk_dir.join("disks")).unwrap();
+        let id = id_in(0x3c);
+        let disk_dir = entry(&vm_disks, 0x3c, &id);
         let (stopped, at_rename) = mpsc::channel::<()>();
         let (go, wait) = mpsc::channel::<()>();
         *ops.pause_rename.lock().unwrap() = Some((stopped, wait));
         let (busy, held) = mpsc::channel::<usize>();
         *ops.busy.lock().unwrap() = Some(busy);
         ops.kill_after_rename.store(true, Ordering::SeqCst);
-        let trashed = vm_disks.join("3c").join(".trash-vm-x");
+        let trashed = vm_disks.join("3c").join(trashed(&id));
         std::thread::scope(|scope| {
             let retiring = scope.spawn(|| retire(&ops, &vm_disks, euid(), 0x3c, &disk_dir, &|| ()));
             at_rename
@@ -732,14 +749,14 @@ mod tests {
     #[test]
     fn a_retire_whose_mark_fails_removes_its_directory_in_place() {
         let (_root, vm_disks, ops) = modelled();
-        let disk_dir = vm_disks.join("3c").join("vm-x");
-        std::fs::create_dir_all(disk_dir.join("disks")).unwrap();
+        let id = id_in(0x3c);
+        let disk_dir = entry(&vm_disks, 0x3c, &id);
         ops.fail_mark.store(true, Ordering::SeqCst);
         retire(&ops, &vm_disks, euid(), 0x3c, &disk_dir, &|| ()).unwrap();
         ops.fail_mark.store(false, Ordering::SeqCst);
         assert!(!disk_dir.exists(), "the directory stayed at its name");
         assert!(
-            !vm_disks.join("3c").join(".trash-vm-x").exists(),
+            !vm_disks.join("3c").join(trashed(&id)).exists(),
             "a retire whose mark failed left an unmarked entry in the trash"
         );
         ops.assert_every_entry_was_marked();
@@ -754,7 +771,7 @@ mod tests {
         let (_root, vm_disks, ops) = modelled();
         let trash = Trash::open(&ops, &vm_disks, euid()).unwrap();
         trash.mark(0x3c).unwrap();
-        let stuck = entry(&vm_disks, 0x3c, ".trash-vm-x");
+        let stuck = entry(&vm_disks, 0x3c, &trashed(&id_in(0x3c)));
         ops.fail_clear.store(true, Ordering::SeqCst);
         let (sent, ended) = mpsc::channel();
         std::thread::scope(|scope| {
@@ -787,9 +804,9 @@ mod tests {
         let trash = Trash::open(&ops, &vm_disks, euid()).unwrap();
         trash.mark(0x3c).unwrap();
         trash.mark(0x3d).unwrap();
-        let stuck = entry(&vm_disks, 0x3c, ".trash-vm-stuck");
-        for i in 0..MAX_ENTRIES - 1 {
-            entry(&vm_disks, 0x3d, &format!("{PREFIX}{i}"));
+        let stuck = entry(&vm_disks, 0x3c, &trashed(&id_in(0x3c)));
+        for id in ids_in(0x3d, MAX_ENTRIES - 1) {
+            entry(&vm_disks, 0x3d, &trashed(&id));
         }
         ops.refuse.lock().unwrap().push(stuck.clone());
         let drained = reclaim(&ops, &vm_disks, euid());
@@ -844,7 +861,7 @@ mod tests {
         let (_root, vm_disks, ops) = modelled();
         let trash = Trash::open(&ops, &vm_disks, euid()).unwrap();
         trash.mark(0x3c).unwrap();
-        let stuck = entry(&vm_disks, 0x3c, ".trash-vm-stuck");
+        let stuck = entry(&vm_disks, 0x3c, &trashed(&id_in(0x3c)));
         ops.refuse.lock().unwrap().push(stuck.clone());
         let drained = trash.drain(&|| ());
         assert_eq!(drained.kept, 1);
@@ -879,7 +896,7 @@ mod tests {
         let (_root, vm_disks, ops) = modelled();
         let trash = Trash::open(&ops, &vm_disks, euid()).unwrap();
         trash.mark(0x3c).unwrap();
-        let stuck = entry(&vm_disks, 0x3c, ".trash-vm-x");
+        let stuck = entry(&vm_disks, 0x3c, &trashed(&id_in(0x3c)));
         let bucket = vm_disks.join("3c");
         match fault {
             Fault::FirstList => *ops.fail_list.lock().unwrap() = Some((bucket, 0)),
@@ -949,17 +966,33 @@ mod tests {
         no_trash_outlives_a_clean_reclaim_after(Fault::KillAfter);
     }
 
+    /// A drain deletes a bucket's entries named `.trash-<vm id>` for a VM id of that bucket,
+    /// and no other: not a live VM's directory, and not another name that begins `.trash-`
+    /// (a directory a VM was given, or a retired directory named for another bucket's VM).
+    ///
+    /// RED BEFORE THE FIX: the drain took every `.trash-` name in a marked bucket for a
+    /// retired disk directory and deleted it.
     #[test]
     fn the_drain_deletes_no_other_name() {
         let root = tempfile::tempdir().unwrap();
         let vm_disks = root.path().join("vm-disks");
         let ops = FakeOps::default();
-        let live = entry(&vm_disks, 0x3c, "vm-live");
-        let pool = entry(&vm_disks, 0x3c, ".pool-1000-0123456789abcdef-0");
+        let live = entry(&vm_disks, 0x3c, &id_in(0x3c));
+        let others = [
+            ".pool-1000-0123456789abcdef-0".to_string(),
+            ".trash-mine".to_string(),
+            ".trash-vm-x".to_string(),
+            trashed(&id_in(0x3d)),
+            format!("{}0", trashed(&id_in(0x3c))),
+        ]
+        .map(|name| entry(&vm_disks, 0x3c, &name));
         let trash = Trash::open(&ops, &vm_disks, euid()).unwrap();
         trash.mark(0x3c).unwrap();
         assert_eq!(trash.drain(&|| ()), Drained::default());
-        assert!(live.exists() && pool.exists());
-        assert!(ops.events().is_empty());
+        assert!(live.exists());
+        for other in &others {
+            assert!(other.exists(), "the drain deleted {}", other.display());
+        }
+        assert!(ops.events().is_empty(), "{:?}", ops.events());
     }
 }
