@@ -23,8 +23,13 @@ Two optional logs, one JSON object per line, flushed per line so a log left
 behind by a killed process is complete up to its last answered request:
   --dns-log PATH     {ts, peer, qname, qtype, answer} per DNS query; answer is
                      the address for A queries and "" for everything else
-  --access-log PATH  {ts, peer, method, host, path, status, bytes, duration_ms}
-                     per HTTP and HTTPS request; host is the Host header as sent
+  --access-log PATH  {ts, peer, method, host, path, status, bytes, duration_ms,
+                     matched} per HTTP and HTTPS request; host is the Host
+                     header as sent; matched is "exact" (host, path and query
+                     captured), "path" (query not captured, answered with the
+                     first body registered for the path) or "none" (redirect,
+                     404, anything else). Logs from before the field have no
+                     matched key. The count of "path" answers is printed at exit.
 
 A third, optional log is not evidence the campaign hashes; it measures the
 listeners themselves:
@@ -346,6 +351,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
     redirects = {}
     misses = []
     lock = threading.Lock()
+    # Answers served through the path-only fallback (the request's query
+    # string was not captured); reported at exit.
+    fallback_answers = 0
+    # How the current request was matched: "exact" (host, path and query),
+    # "path" (the fallback) or "none" (redirect, miss, anything else).
+    _matched = "none"
     # --access-log: a JsonlLog, or None for no log. Set once by main().
     access_log = None
     _log_status = None
@@ -397,6 +408,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._log_status = None
         self._log_bytes = 0
         self._cors_sent = False
+        self._matched = "none"
         try:
             super().handle_one_request()
         finally:
@@ -415,6 +427,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         "status": self._log_status,
                         "bytes": self._log_bytes,
                         "duration_ms": (time.monotonic() - t0) * 1000,
+                        "matched": self._matched,
                     })
                 except Exception as exc:  # noqa: BLE001 - whatever it was, the line is not on disk
                     # An answered, unlogged request is a hole in the evidence
@@ -577,8 +590,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._drain_body()
         host = (self.headers.get("Host") or "").split(":")[0]
         u = urllib.parse.urlparse(self.path)
-        entry = self.exact.get((host, u.path, u.query)) or \
-            self.noquery.get((host, u.path))
+        entry = self.exact.get((host, u.path, u.query))
+        if entry is not None:
+            self._matched = "exact"
+        else:
+            entry = self.noquery.get((host, u.path))
+            if entry is not None:
+                # The captured query string differs from the requested one:
+                # answered with the first body registered for the path.
+                self._matched = "path"
         if self.path == "/––misses":
             payload = json.dumps(self.misses).encode()
             self.send_response(200)
@@ -605,6 +625,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         path, status, mime = entry
         data = path.read_bytes()
+        if self._matched == "path":
+            with Handler.lock:
+                Handler.fallback_answers += 1
         extra = self._injection(path)
         if extra:
             data = inject(data, extra)
@@ -916,6 +939,8 @@ def serve_http(plain: ReplayServer, tls: ReplayServer, err=None, logs=(), dns=No
     if sampler is not None:
         sampler.stop()
         sampler.log.close()
+    print(f"answers served through the path-only fallback: {Handler.fallback_answers}",
+          file=err or sys.stdout, flush=True)
     failure = tls.log_failure or plain.log_failure
     if failure is None:
         return 0

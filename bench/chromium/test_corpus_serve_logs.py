@@ -464,8 +464,9 @@ class AccessLog(ReplayFixture, unittest.TestCase):
             status, body, me = self._get(server.server_port, "/a.txt")
             self.assertEqual((status, body), (200, self.BODY))
             (row,) = self._rows(server, log_path)
-            self.assertEqual(sorted(row), ["bytes", "duration_ms", "host", "method",
-                                           "path", "peer", "status", "ts"])
+            self.assertEqual(sorted(row), ["bytes", "duration_ms", "host", "matched",
+                                           "method", "path", "peer", "status", "ts"])
+            self.assertEqual(row["matched"], "exact")
             self.assertEqual(row["method"], "GET")
             self.assertEqual(row["host"], "example.test")
             self.assertEqual(row["path"], "/a.txt")
@@ -474,6 +475,23 @@ class AccessLog(ReplayFixture, unittest.TestCase):
             self.assertEqual(row["peer"], me)
             self.assertIsInstance(row["ts"], float)
             self.assertGreaterEqual(row["duration_ms"], 0.0)
+
+    def test_an_uncaptured_query_is_logged_as_a_path_fallback_and_counted(self):
+        """/a.txt is captured with no query; /a.txt?v=9 is answered with the
+        same body through the fallback and the line says so."""
+        with tempfile.TemporaryDirectory() as d:
+            log_path = os.path.join(d, "corpus-access.log")
+            server = self._server(d, log_path)
+            before = corpus_serve.Handler.fallback_answers
+            self.assertEqual(self._get(server.server_port, "/a.txt")[:2], (200, self.BODY))
+            self.assertEqual(self._get(server.server_port, "/a.txt?v=9")[:2], (200, self.BODY))
+            self.assertEqual(self._get(server.server_port, "/absent.js")[0], 404)
+            rows = {r["path"]: r for r in self._rows(server, log_path)}
+            exact, fallback, miss = rows["/a.txt"], rows["/a.txt?v=9"], rows["/absent.js"]
+            self.assertEqual(exact["matched"], "exact")
+            self.assertEqual(fallback["matched"], "path")
+            self.assertEqual(miss["matched"], "none")
+            self.assertEqual(corpus_serve.Handler.fallback_answers - before, 1)
 
     def test_a_miss_is_logged_as_a_404_with_zero_bytes(self):
         with tempfile.TemporaryDirectory() as d:
