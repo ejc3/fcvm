@@ -3932,20 +3932,25 @@ separately.
   `FCVM_UFFD_PREFETCH_RECORD_WINDOW`; 0 records nothing; issue #858). Later faults are
   served but not recorded. Only a few clones record (#955; before, every clone's window was
   unioned in, so the set grew with every clone of a snapshot): at most
-  `RECORDING_CLONES` (4) clones of a server record at once, and a set whose sidecar counts
-  four complete recordings is frozen. A recording is complete when its window closed and it
-  saw a page; a clone killed before then, or one that never faulted, merges what it saw and
-  gives its slot to the next clone. The sidecar carries the count (format version 3: a v2
-  sidecar is dropped and re-recorded on upgrade, and an older serve sharing the snapshot
-  rewrites v2 over it, which loses the hint and corrupts nothing). Each publication adds the
-  server's unpublished complete recordings to the count on disk, so servers that record at
-  once sum their counts, and a serve per restore (the implicit server of `snapshot run
-  --snapshot`) freezes the set at the fourth complete restore, not the first. When one wave
-  of overlapping restores passes four together, that wave's union is kept and the count
-  stops at four. A publication the busy sidecar skipped is retried on the fault handler's
-  10 s progress tick, when the clone exits, and once more at shutdown, after the stopping
-  server's writer has drained. The server logs `froze the recorded working set` once; to
-  re-record, stop the serve, delete the sidecar and start it again. A recording clone's
+  `RECORDING_CLONES` (4) clones of a server record at once, and each of the 11 first-touch
+  tiers freezes once four recordings have covered it. A recording covers a bounded tier when
+  its fault service ran with the window open through that tier's upper bound (elapsed
+  fault-service time, not workload success), and covers every tier when its window closed.
+  An empty recording on an empty store does not count; once the store holds pages to replay,
+  a covering recording with zero misses still counts so a complete set freezes at four. The
+  sidecar carries per-tier counts (format version 4: a v3 sidecar is dropped with a warning
+  and re-recorded on upgrade, and a v3 archive imports without a set under the existing
+  version warning; an older serve sharing the snapshot rewrites v3 over it, which loses the
+  hint and corrupts nothing). Under the sidecar flock, each publication checks the freshly
+  read disk copy for frozen tiers, drops granules and stamp moves into any tier already
+  frozen on disk, replaces its local copy of frozen tiers with the disk's, and adds its
+  unpublished per-tier counts capped at four, so servers recording at once sum their counts
+  and a wave passing four together is kept whole per tier. A serve stops admitting recorders
+  once all 11 tiers are frozen. A publication the busy sidecar skipped is retried on the
+  fault handler's 10 s progress tick, when the clone exits, and once more at shutdown, after
+  the stopping server's writer has drained. The server logs `froze the recorded working set`
+  once when every tier freezes; to re-record, stop the serve, delete the sidecar and start
+  it again. A recording clone's
   bitmap is unioned into the serve process's in-memory set when its window closes, while the
   clone keeps running, or when it exits first, and scheduled onto one bounded, coalescing
   background writer. The writer publishes `<memory.bin>.working-set` (or `@NAME`, below) beside the snapshot under
@@ -3978,10 +3983,9 @@ separately.
   behaviour are what they were, including the growth above. Keyed sets are host-local: `snapshot
   export` leaves them behind like lock files, and `--inherit-working-set`, import, `podman
   prepare`'s recording and `snapshot create`'s probe use the unkeyed set only. The serve's
-  working-set log lines carry `working_set_key` (`(none)` when unkeyed). A key does not stop
-  one workload's own short clones from adding startup pages to its set, because a set whose
-  clones all exit before the recording window closes never freezes (one 60 s cell of 1 s clones
-  added 857 pages, 855 of them in the first half second).
+  working-set log lines carry `working_set_key` (`(none)` when unkeyed). Per-tier freezing
+  applies inside each key, so a short-lived workload freezes the early tiers its clones cover
+  instead of growing its own sidecar indefinitely.
 - **First-touch order**: each recorded granule also keeps when it was first touched, in tenths
   of a second after its clone's handshake (`FirstTouch`, 2 bytes per granule; the sidecar is
   format version 2, and a version 1 file is dropped and re-recorded). Merging keeps the earlier

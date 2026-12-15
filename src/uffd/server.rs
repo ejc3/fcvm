@@ -3793,6 +3793,9 @@ struct VmState {
     /// only stops them being recorded, so the persisted hint stays a restore working set
     /// instead of growing into a long-lived clone's lifetime footprint (issue #858).
     record_until: Option<std::time::Instant>,
+    /// When the clone's fault service ended, captured before retiring fault workers so worker
+    /// cleanup time cannot inflate exit-time tier coverage.
+    service_ended: Option<std::time::Instant>,
     started: std::time::Instant,
     /// `Some` only under `FCVM_UFFD_FAULT_TRACE`; see [`FaultTrace`].
     trace: Option<FaultTrace>,
@@ -3834,7 +3837,10 @@ impl VmState {
             fault_workers: None,
             replay_progress: progress,
             replay_limit,
-            recorded: store.as_deref().and_then(WorkingSetStore::admit_recorder),
+            recorded: store
+                .as_deref()
+                .filter(|_| !record_window.is_zero())
+                .and_then(WorkingSetStore::admit_recorder),
             recording_sink: store.as_ref().map(|store| RecordingSink {
                 store: Arc::clone(store),
                 persistence,
@@ -3843,6 +3849,7 @@ impl VmState {
             // moment this clone could first fault, not from server startup. A window the
             // clock cannot represent (checked_add overflow) means unbounded recording.
             record_until: started.checked_add(record_window),
+            service_ended: None,
             started,
             trace: FaultTrace::from_env(vm_id, started),
         };
@@ -3855,6 +3862,11 @@ impl VmState {
     /// exit, publishes it while the clone keeps running (#955). An unbounded window
     /// (`record_until` is `None`) closes at exit after [`DEFAULT_PREFETCH_RECORD_WINDOW`].
     fn finish_recording(&mut self, vm_id: &str, now: std::time::Instant, at_exit: bool) {
+        let now = if at_exit {
+            self.service_ended.unwrap_or(now)
+        } else {
+            now
+        };
         let completed = match self.record_until {
             Some(deadline) => now >= deadline,
             None => {
@@ -3879,10 +3891,15 @@ impl VmState {
             }
             return;
         };
+        let elapsed_open = match self.record_until {
+            Some(deadline) => now.min(deadline).saturating_duration_since(self.started),
+            None => now.saturating_duration_since(self.started),
+        };
+        let covered = super::working_set::covered_tiers(elapsed_open, completed);
         match &sink.persistence {
-            Some(persistence) => persistence.finish(vm_id, observed, completed),
+            Some(persistence) => persistence.finish(vm_id, observed, covered),
             None => {
-                sink.store.finish_recording(&observed, completed);
+                sink.store.finish_recording(&observed, covered);
             }
         }
     }
@@ -4115,6 +4132,9 @@ async fn handle_vm_page_faults(
     )
     .await;
 
+    state
+        .service_ended
+        .get_or_insert_with(std::time::Instant::now);
     let mut persisted = false;
     for step in fault_finalization_steps(result.is_err()) {
         match step {
@@ -5001,6 +5021,10 @@ enum Replay {
     },
 }
 
+fn replay_should_finish_lane(ran: &Result<ReplayedSegments>) -> bool {
+    matches!(ran, Ok(r) if !r.exited)
+}
+
 async fn replay_working_set(
     ctx: &VmContext<'_>,
     async_uffd: &AsyncFd<Uffd>,
@@ -5038,11 +5062,18 @@ async fn replay_working_set(
         progress.begin();
     }
     let ran = replay_segments(ctx, async_uffd, recorded, state, &mut workers).await;
-    // A replay error enters the fail-closed path, which kills the VMM: the lane is dropped,
-    // which takes its queued jobs out of the pool, with no flush and no wait for outcomes
-    // ahead of the kill. The normal path finishes it.
+    if matches!(&ran, Ok(r) if r.exited) {
+        state
+            .service_ended
+            .get_or_insert_with(std::time::Instant::now);
+    }
+    // A replay error enters the fail-closed path, which kills the VMM, and an exited clone
+    // already stopped faulting: in both cases drop the lane without flushing or waiting for
+    // outcomes. The live path finishes it.
     let tally = match workers.take() {
-        Some(workers) if ran.is_ok() => workers.finish(ctx, async_uffd, state).await?,
+        Some(workers) if replay_should_finish_lane(&ran) => {
+            workers.finish(ctx, async_uffd, state).await?
+        }
         Some(workers) => {
             drop(workers);
             ReplayWorkersTally::default()
@@ -5053,6 +5084,9 @@ async fn replay_working_set(
     drop(running);
     let mut ran = ran?;
     if tally.vm_gone {
+        state
+            .service_ended
+            .get_or_insert_with(std::time::Instant::now);
         return Ok(Replay::Exited);
     }
     ran.refused += tally.refused;
@@ -5716,6 +5750,9 @@ async fn serve_faults(
 }
 
 fn log_clone_finished(ctx: &VmContext<'_>, state: &mut VmState, reason: &str) {
+    state
+        .service_ended
+        .get_or_insert_with(std::time::Instant::now);
     let retired = state.retire_fault_workers();
     let elapsed = state.started.elapsed();
     let rate = if elapsed.as_secs_f64() > 0.0 {
@@ -7271,6 +7308,7 @@ mod tests {
             recorded: None,
             recording_sink: None,
             record_until: None,
+            service_ended: None,
             started: origin,
             trace: Some(FaultTrace {
                 path: path.clone(),
@@ -7480,6 +7518,7 @@ mod tests {
             recorded: Some(PageSet::empty(mem_len)),
             recording_sink: None,
             record_until: Some(started), // zero-length window: closed before any fault
+            service_ended: None,
             started,
             trace: None,
         };
@@ -7511,6 +7550,7 @@ mod tests {
             recorded: Some(PageSet::empty(mem_len)),
             recording_sink: None,
             record_until: started.checked_add(DEFAULT_PREFETCH_RECORD_WINDOW),
+            service_ended: None,
             started,
             trace: None,
         };
@@ -7570,6 +7610,7 @@ mod tests {
                 persistence: Some(persistence.clone()),
             }),
             record_until: started.checked_add(window),
+            service_ended: None,
             started,
             trace: None,
         };
@@ -7646,6 +7687,7 @@ mod tests {
                 persistence: Some(persistence.clone()),
             }),
             record_until: started.checked_add(window),
+            service_ended: None,
             started,
             trace: None,
         };
@@ -7722,6 +7764,7 @@ mod tests {
                 persistence: None,
             }),
             record_until: started.checked_add(window),
+            service_ended: None,
             started,
             trace: None,
         };
@@ -7743,9 +7786,380 @@ mod tests {
         for _ in 1..crate::uffd::working_set::RECORDING_CLONES {
             let mut more = store.admit_recorder().unwrap();
             more.insert_range(4096, 4096);
-            store.finish_recording(&more, true);
+            store.finish_recording(&more, [true; crate::uffd::working_set::TIERS]);
         }
         assert!(store.admit_recorder().is_none());
+    }
+
+    /// Four 1 s clones exiting before their 300 s window closes still freeze tiers 0 and 1
+    /// through `VmState::finish_recording`, while a later long clone can still record tier 3
+    /// without adding to tier 0.
+    #[test]
+    fn a_short_clone_at_exit_freezes_only_the_tiers_its_fault_service_covered() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem = dir.path().join("memory.bin");
+        let config = dir.path().join("config.json");
+        let lock = dir.path().join("snap.lock");
+        let mem_len = 64 * 4096;
+        std::fs::write(&mem, vec![0u8; mem_len as usize]).unwrap();
+        std::fs::write(&config, "{}").unwrap();
+        let store = Arc::new(
+            WorkingSetStore::open(
+                &mem,
+                mem_len,
+                &config,
+                &lock,
+                &crate::uffd::WorkingSetKey::UNKEYED,
+            )
+            .unwrap(),
+        );
+        let started = std::time::Instant::now();
+        let window = Duration::from_secs(300);
+        let make_clone = || {
+            let working_set = CloneWorkingSet {
+                store: Some(Arc::clone(&store)),
+                persistence: None,
+                record_window: window,
+                replay_limit: ReplayLimit::NONE,
+                progress: None,
+            };
+            VmState::for_clone("vm-short", working_set, started).0
+        };
+
+        for g in 0..crate::uffd::working_set::RECORDING_CLONES {
+            let mut clone = make_clone();
+            let (recorder, stamp) = clone
+                .fault_recorder(started + Duration::from_millis(100))
+                .unwrap();
+            recorder.insert_range_at(g * 4096, 4096, stamp);
+            clone.finish_recording("vm-short", started + Duration::from_secs(1), true);
+        }
+
+        let mut fifth = make_clone();
+        let (recorder, stamp) = fifth
+            .fault_recorder(started + Duration::from_millis(100))
+            .unwrap();
+        recorder.insert_range_at(20 * 4096, 4096, stamp);
+        let (recorder, late_stamp) = fifth
+            .fault_recorder(started + Duration::from_secs(3))
+            .unwrap();
+        recorder.insert_range_at(21 * 4096, 4096, late_stamp);
+        fifth.finish_recording("vm-long", started + window, false);
+
+        let offsets: Vec<u64> = store
+            .to_prefetch()
+            .runs()
+            .map(|r| r.offset / 4096)
+            .collect();
+        assert!(
+            !offsets.contains(&20),
+            "fifth clone added a tier-0 page after four 1 s clones: {offsets:?}"
+        );
+        assert!(
+            offsets.contains(&21),
+            "long clone's unfrozen tier-3 page was dropped: {offsets:?}"
+        );
+    }
+
+    /// `--uffd-prefetch-record-window 0` records nothing: it must not admit a recorder or
+    /// freeze a populated working set.
+    #[test]
+    fn zero_record_window_does_not_admit_or_freeze_a_populated_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem = dir.path().join("memory.bin");
+        let config = dir.path().join("config.json");
+        let lock = dir.path().join("snap.lock");
+        let mem_len = 64 * 4096;
+        std::fs::write(&mem, vec![0u8; mem_len as usize]).unwrap();
+        std::fs::write(&config, "{}").unwrap();
+        let store = Arc::new(
+            WorkingSetStore::open(
+                &mem,
+                mem_len,
+                &config,
+                &lock,
+                &crate::uffd::WorkingSetKey::UNKEYED,
+            )
+            .unwrap(),
+        );
+        // Seed the store with 1 recording so it is populated but not frozen.
+        let mut seed = store.admit_recorder().unwrap();
+        seed.insert_range_at(0, 4096, 1);
+        store.finish_recording(&seed, [true; crate::uffd::working_set::TIERS]);
+
+        let started = std::time::Instant::now();
+        for _ in 0..crate::uffd::working_set::RECORDING_CLONES {
+            let working_set = CloneWorkingSet {
+                store: Some(Arc::clone(&store)),
+                persistence: None,
+                record_window: Duration::ZERO,
+                replay_limit: ReplayLimit::NONE,
+                progress: None,
+            };
+            let (mut clone, _) = VmState::for_clone("vm-zero", working_set, started);
+            assert!(
+                clone.recorded.is_none(),
+                "zero record window admitted a recorder"
+            );
+            clone.finish_recording("vm-zero", started, true);
+        }
+        assert!(
+            store.admit_recorder().is_some(),
+            "zero-window clones froze a populated working set"
+        );
+    }
+
+    /// Exit-time coverage uses when fault service ended (before worker retirement), not when
+    /// cleanup finished: a clone exiting at 450 ms whose worker cleanup finishes at 550 ms
+    /// must not credit the 500 ms tier.
+    #[test]
+    fn exit_coverage_uses_service_end_before_worker_retirement() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem = dir.path().join("memory.bin");
+        let config = dir.path().join("config.json");
+        let lock = dir.path().join("snap.lock");
+        let mem_len = 64 * 4096;
+        std::fs::write(&mem, vec![0u8; mem_len as usize]).unwrap();
+        std::fs::write(&config, "{}").unwrap();
+        let store = Arc::new(
+            WorkingSetStore::open(
+                &mem,
+                mem_len,
+                &config,
+                &lock,
+                &crate::uffd::WorkingSetKey::UNKEYED,
+            )
+            .unwrap(),
+        );
+        let started = std::time::Instant::now();
+        let window = Duration::from_secs(300);
+        let make_clone = || {
+            let working_set = CloneWorkingSet {
+                store: Some(Arc::clone(&store)),
+                persistence: None,
+                record_window: window,
+                replay_limit: ReplayLimit::NONE,
+                progress: None,
+            };
+            VmState::for_clone("vm-early", working_set, started).0
+        };
+
+        for g in 0..crate::uffd::working_set::RECORDING_CLONES {
+            let mut clone = make_clone();
+            let (recorder, stamp) = clone
+                .fault_recorder(started + Duration::from_millis(100))
+                .unwrap();
+            recorder.insert_range_at(g * 4096, 4096, stamp);
+            clone.service_ended = Some(started + Duration::from_millis(450));
+            // Cleanup finishes 100 ms later (past the 500 ms tier-0 boundary).
+            clone.finish_recording("vm-early", started + Duration::from_millis(550), true);
+        }
+
+        let mut fifth = make_clone();
+        let (recorder, stamp) = fifth
+            .fault_recorder(started + Duration::from_millis(100))
+            .unwrap();
+        recorder.insert_range_at(20 * 4096, 4096, stamp);
+        fifth.finish_recording("vm-fifth", started + Duration::from_secs(1), true);
+        let offsets: Vec<u64> = store
+            .to_prefetch()
+            .runs()
+            .map(|r| r.offset / 4096)
+            .collect();
+        assert!(
+            offsets.contains(&20),
+            "450 ms exits with 100 ms worker-retirement delay froze tier 0: {offsets:?}"
+        );
+        // Pin the production wiring: `log_clone_finished` stamps `service_ended` before joining
+        // the fault workers.
+        let source = include_str!("server.rs");
+        let finished = &source[source.find("fn log_clone_finished(").unwrap()..];
+        let finished = &finished[..finished.find("\n}\n").unwrap()];
+        let stamp_pos = finished
+            .find(".service_ended")
+            .expect("log_clone_finished must record service_ended");
+        let retire_pos = finished
+            .find("state.retire_fault_workers()")
+            .expect("log_clone_finished must retire fault workers");
+        assert!(
+            stamp_pos < retire_pos,
+            "service_ended must be captured before retire_fault_workers()"
+        );
+    }
+
+    /// When `replay_segments` observes `VmGone` (`exited: true`), `replay_working_set` must
+    /// stamp `service_ended` immediately and drop the replay lane without calling
+    /// `workers.finish(...)`, so lane-cleanup waits cannot inflate exit-time tier coverage.
+    #[test]
+    fn replay_exit_skips_lane_finish_and_records_service_end() {
+        let exited = ReplayedSegments {
+            exited: true,
+            started: std::time::Instant::now(),
+            bytes: 0,
+            segments: 0,
+            refused: 0,
+            filled_holes_mapped: 0,
+            hole_skipped: 0,
+            hole_zero_filled: 0,
+            hole_written_private: 0,
+            hole_queries_failed: 0,
+            yields: 0,
+            hole_map_at_start: "ready",
+            limited: false,
+        };
+        assert!(
+            !replay_should_finish_lane(&Ok(exited)),
+            "exited replay must not flush or wait on replay workers"
+        );
+        let alive = ReplayedSegments {
+            exited: false,
+            started: std::time::Instant::now(),
+            bytes: 0,
+            segments: 0,
+            refused: 0,
+            filled_holes_mapped: 0,
+            hole_skipped: 0,
+            hole_zero_filled: 0,
+            hole_written_private: 0,
+            hole_queries_failed: 0,
+            yields: 0,
+            hole_map_at_start: "ready",
+            limited: false,
+        };
+        assert!(
+            replay_should_finish_lane(&Ok(alive)),
+            "live replay must still finish its replay lane"
+        );
+        assert!(
+            !replay_should_finish_lane(&Err(anyhow::anyhow!("replay error"))),
+            "errored replay must drop its replay lane"
+        );
+
+        let source = include_str!("server.rs");
+        let replay_fn = &source[source.find("async fn replay_working_set(").unwrap()..];
+        let replay_fn = &replay_fn[..replay_fn.find("\n}\n").unwrap()];
+        let stamp_pos = replay_fn
+            .find(".service_ended")
+            .expect("replay_working_set must record service_ended on replay exit");
+        let take_pos = replay_fn
+            .find("workers.take()")
+            .expect("replay_working_set must take replay workers");
+        assert!(
+            stamp_pos < take_pos,
+            "service_ended must be stamped before taking/dropping replay workers"
+        );
+        assert!(
+            replay_fn.contains("replay_should_finish_lane(&ran)"),
+            "replay_working_set must guard workers.finish with replay_should_finish_lane(&ran)"
+        );
+    }
+
+    /// Deterministic PRNG fuzzing of `VmState` clone recording windows, zero-window disables,
+    /// early exits, worker-retirement delays, and window-close completions.
+    #[test]
+    fn fuzz_vm_state_recording_windows_deterministically() {
+        let mut seed = 0x5EED_2574_CAFE_BABEu64;
+        let mut next_u64 = || {
+            seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mem = dir.path().join("memory.bin");
+        let config = dir.path().join("config.json");
+        let lock = dir.path().join("snap.lock");
+        let mem_len = 64 * 4096;
+        std::fs::write(&mem, vec![0u8; mem_len as usize]).unwrap();
+        std::fs::write(&config, "{}").unwrap();
+        let store = Arc::new(
+            WorkingSetStore::open(
+                &mem,
+                mem_len,
+                &config,
+                &lock,
+                &crate::uffd::WorkingSetKey::UNKEYED,
+            )
+            .unwrap(),
+        );
+        // Seed one page so empty covering clones would freeze tiers if wrongly admitted.
+        let mut seed_rec = store.admit_recorder().unwrap();
+        seed_rec.insert_range_at(0, 4096, 1);
+        store.finish_recording(&seed_rec, [false; crate::uffd::working_set::TIERS]);
+
+        let started = std::time::Instant::now();
+        // Phase 1: 200 randomized clones that either have record_window=0 or exit before 500 ms
+        // (even with large worker-retirement cleanup delays). None may freeze tier 0.
+        for i in 0..200u64 {
+            let zero_window = (next_u64() % 2) == 0;
+            let record_window = if zero_window {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(500 + (next_u64() % 5000))
+            };
+            let working_set = CloneWorkingSet {
+                store: Some(Arc::clone(&store)),
+                persistence: None,
+                record_window,
+                replay_limit: ReplayLimit::NONE,
+                progress: None,
+            };
+            let (mut clone, _) = VmState::for_clone("vm-fuzz", working_set, started);
+            if zero_window {
+                assert!(
+                    clone.recorded.is_none(),
+                    "step {i}: zero record window admitted a recorder"
+                );
+            } else {
+                assert!(
+                    clone.recorded.is_some(),
+                    "step {i}: short-exit clones wrongly froze the store"
+                );
+                let fault_ms = next_u64() % 450;
+                if let Some((rec, stamp)) =
+                    clone.fault_recorder(started + Duration::from_millis(fault_ms))
+                {
+                    let g = 1 + (next_u64() % 20);
+                    rec.insert_range_at(g * 4096, 4096, stamp);
+                }
+            }
+            let service_end_ms = next_u64() % 499;
+            let cleanup_delay_ms = next_u64() % 10_000;
+            clone.service_ended = Some(started + Duration::from_millis(service_end_ms));
+            clone.finish_recording(
+                "vm-fuzz",
+                started + Duration::from_millis(service_end_ms + cleanup_delay_ms),
+                true,
+            );
+        }
+        // Tier 0 must still accept new pages after 200 zero-window and sub-500ms clones.
+        let mut probe = VmState::for_clone(
+            "vm-probe",
+            CloneWorkingSet {
+                store: Some(Arc::clone(&store)),
+                persistence: None,
+                record_window: Duration::from_secs(60),
+                replay_limit: ReplayLimit::NONE,
+                progress: None,
+            },
+            started,
+        )
+        .0;
+        let (rec, stamp) = probe
+            .fault_recorder(started + Duration::from_millis(100))
+            .expect("store must still admit after zero-window and sub-500ms exits");
+        rec.insert_range_at(42 * 4096, 4096, stamp);
+        probe.service_ended = Some(started + Duration::from_millis(100));
+        probe.finish_recording("vm-probe", started + Duration::from_millis(100), true);
+        assert!(
+            store
+                .to_prefetch()
+                .runs()
+                .any(|r| r.offset <= 42 * 4096 && 42 * 4096 < r.offset + r.len),
+            "tier 0 was frozen by zero-window or sub-500ms clones"
+        );
     }
 
     /// Every clone's recorder comes through the bound: handing each clone a plain recorder
@@ -8902,6 +9316,7 @@ mod tests {
                 recorded: Some(PageSet::empty(self.mem_size as u64)),
                 recording_sink: None,
                 record_until: None,
+                service_ended: None,
                 started: std::time::Instant::now(),
                 trace: None,
             }
@@ -10460,6 +10875,7 @@ mod tests {
                 recorded: None,
                 recording_sink: None,
                 record_until: None,
+                service_ended: None,
                 started: std::time::Instant::now(),
                 trace: None,
             }
@@ -11953,6 +12369,7 @@ mod tests {
                 recorded: Some(PageSet::empty((self.file_pages * Self::PAGE) as u64)),
                 recording_sink: None,
                 record_until: None,
+                service_ended: None,
                 started: std::time::Instant::now(),
                 trace: None,
             }
@@ -12298,6 +12715,7 @@ mod tests {
                 recorded: None,
                 recording_sink: None,
                 record_until: None,
+                service_ended: None,
                 started: std::time::Instant::now(),
                 trace: None,
             }
@@ -13081,7 +13499,7 @@ mod tests {
             for _ in 0..RECORDING_CLONES {
                 let mut recorder = shared.admit_recorder().unwrap();
                 recorder.union_from(&shared_set);
-                shared.finish_recording(&recorder, true);
+                shared.finish_recording(&recorder, [true; crate::uffd::working_set::TIERS]);
             }
             shared.merge_and_persist(&PageSet::empty(mem_len)).unwrap();
         }
@@ -14467,11 +14885,12 @@ mod tests {
             source.contains("impl Drop for ReplayWorkers"),
             "ReplayWorkers has no Drop backstop"
         );
-        // A replay error goes to the fail-closed kill without finish's flush and outcome wait:
-        // the lane is dropped, which takes its queued jobs out of the pool.
+        // A replay error goes to the fail-closed kill, and an exited clone already stopped
+        // faulting: in both cases the lane is dropped without finish's flush and outcome wait,
+        // taking its queued jobs out of the pool.
         assert!(
-            body.contains("if ran.is_ok()") && body.contains("drop(workers)"),
-            "a replay error must drop the lane instead of finishing it"
+            body.contains("if replay_should_finish_lane(&ran)") && body.contains("drop(workers)"),
+            "a replay error or exit must drop the lane instead of finishing it"
         );
         // A job the handler holds across a wait is split again against the given-back pages
         // when the generation moved, never re-stamped with the new generation.

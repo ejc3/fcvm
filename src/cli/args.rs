@@ -1994,9 +1994,9 @@ pub struct SnapshotCreateArgs {
     /// the guest touches, until a clone records one. A snapshot of a restored clone is the
     /// parent's memory with the clone's writes merged in at the same offsets, so the parent's
     /// set names the same guest pages. The set only says which pages to copy; the bytes come
-    /// from the new memory file. A set already holding four complete recordings is frozen,
-    /// so a new snapshot whose workload differs from its parent's keeps the parent's set until
-    /// its sidecar is deleted; one holding fewer takes recordings on top.
+    /// from the new memory file. Each first-touch tier freezes after four covering recordings,
+    /// so a new snapshot whose workload differs from its parent's keeps the parent's frozen
+    /// tiers until its sidecar is deleted; unfrozen tiers take recordings on top.
     /// Firecracker memory snapshots only; a failure to inherit is logged and leaves the
     /// snapshot without a set.
     #[arg(long, conflicts_with = "disk_only")]
