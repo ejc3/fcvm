@@ -1233,7 +1233,9 @@ export function minecraftView(inp: MinecraftInput): MinecraftView {
     const drawn = sample.map((n, j) => {
       const c = cells.find((x) => x.n === n)!;
       const rect = { x: (j % 3) / 3, y: Math.floor(j / 3) / 2, w: 1 / 3, h: 1 / 2 };
-      return { ...(listed.get(c.slot) ?? tileOfCell(c)), rect };
+      const tile = listed.get(c.slot) ?? tileOfCell(c);
+      // the coordinator's word for a server nobody has reported yet is "pending"; its cell knows more
+      return { ...tile, phase: tile.phase === "pending" && c.phase === "waiting" ? MC_WAITING : tile.phase, rect };
     });
     m = { ...m, image_aspect: 1.5, tiles: [...drawn, ...all.filter((t) => t.borrowed !== null && !drawn.some((d) => d.id === t.id))] };
   }

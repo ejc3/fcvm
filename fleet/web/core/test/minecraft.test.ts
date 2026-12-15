@@ -1055,6 +1055,12 @@ describe("a fleet with a field", () => {
     expect([some.header!.up, some.field!.headline.states]).toEqual(["500 of 512 up", "500 of 512 up · 12 waiting"]);
     const queued = viewOf(big(), { statuses: statuses(Array.from({ length: N }, (_, i) => (i < 299 ? row(3, 200, 3, 100, 410) : row(0)))), renderer: "3d", pins: [{ n: 300, at: NOW - 1000 }] }).cards.find((c) => c.slot === "mc-300")!;
     expect([queued.dark, queued.timer, queued.ariaLabel]).toEqual([true, "Waiting", "mc-300, waiting to be restored"]);
+    // a server the snapshot lists says the same as its cell, and keeps a phase its host reported
+    const m = big();
+    const listed = (phase: string) => ({ ...m, tiles: m.tiles.map((t, i) => (i === 2 ? { ...t, phase } : t)) });
+    const third = (phase: string) => viewOf(listed(phase), { statuses: statuses(Array.from({ length: N }, (_, i) => (i === 2 ? row(0) : row(3, 200, 3, 100, 410)))), renderer: "3d", pins: [{ n: 3, at: NOW - 1000 }] }).cards.find((c) => c.slot === "mc-3")!;
+    expect([third("pending").timer, third("pending").ariaLabel]).toEqual(["Waiting", "mc-3, waiting to be restored"]);
+    expect(third("restoring").ariaLabel).toBe("mc-3, restoring");
     // some up, some restoring, the rest waiting
     const half = viewOf(big(), { statuses: statuses(Array.from({ length: N }, (_, i) => (i < 250 ? row(3, 200, 3, 100, 410) : i < 256 ? row(1) : row(0)))), renderer: "3d" });
     expect(half.header!.up).toBe("250 of 512 up");
