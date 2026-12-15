@@ -37,6 +37,8 @@ for (const size of SIZES) {
         // The controls that arrive with the fleet's first snapshot are awaited, so the
         // measurement below always includes them.
         if (href === "/") await expect(page.getByTestId(size.touch ? "phone-play" : "play")).toBeVisible();
+        // on a phone Live stands in the row beside the title, once the picture is
+        if (href === "/" && size.touch) await expect(page.locator("header").getByTestId("live")).toBeVisible({ timeout: 20_000 });
         if (href.includes("phones")) await expect(page.getByTestId("phones-zoom")).toBeVisible();
         if (href.includes("minecraft")) await expect(page.getByTestId("mc-join-copy")).toBeVisible();
         if (shots) await page.screenshot({ path: `${shots}/${size.name}-${href.replace(/\W+/g, "_")}.png` });
@@ -55,6 +57,15 @@ for (const size of SIZES) {
               if (r.left < -0.5 || r.right > w + 0.5) out.push(`${name} spans x ${Math.round(r.left)}..${Math.round(r.right)} of ${w}`);
               if (coarse && r.height < 43.5) out.push(`${name} is ${Math.round(r.height)} px tall`);
             }
+            // nothing in the row runs into the thing beside it
+            const row = Array.from(document.querySelectorAll("header .site, header h1, header .live, header button, header a")).map((el) => ({ el, r: el.getBoundingClientRect() })).filter(({ r }) => r.width > 0 && r.height > 0);
+            row.forEach((a, i) => {
+              for (const b of row.slice(i + 1)) {
+                const x = Math.min(a.r.right, b.r.right) - Math.max(a.r.left, b.r.left);
+                const y = Math.min(a.r.bottom, b.r.bottom) - Math.max(a.r.top, b.r.top);
+                if (x > 0.5 && y > 0.5) out.push(`${a.el.className || a.el.tagName} and ${b.el.className || b.el.tagName} share ${Math.round(x)} x ${Math.round(y)} px`);
+              }
+            });
             const nav = document.querySelector("nav.mode-switch");
             if (nav && nav.scrollWidth > nav.clientWidth + 1) out.push(`mode switch scrolls inside itself (${nav.scrollWidth} > ${nav.clientWidth})`);
             if (document.documentElement.scrollWidth > w) out.push(`page scrolls sideways (${document.documentElement.scrollWidth} > ${w})`);

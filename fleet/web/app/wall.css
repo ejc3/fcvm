@@ -383,6 +383,8 @@ h1, h2, h3, p { margin: 0; }
 .phone header { padding: 6px 8px 0 16px; display: flex; align-items: center; gap: 10px; white-space: nowrap; }
 .phone header .actions { margin-left: auto; gap: 0; }
 .phone h1 { font-size: 18px; font-weight: 600; }
+/* Under 390 px the name gives its room to Live, which would run under the icons; the title stays. */
+@media (max-width: 389px) { .phone header .site { display: none; } }
 .phone .stage { position: relative; inset: auto; flex: none; width: 100%; aspect-ratio: 16 / 9; }
 .phone .info { margin: 0 16px; flex-direction: column; gap: 4px; text-shadow: none; }
 .phone > .landing { margin: 0 16px; }
