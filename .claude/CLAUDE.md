@@ -2991,7 +2991,8 @@ and oomd killed a session scope holding 138 GB, VM included (#1028).
    it writes, the memory file a VMM writes. Before Linux 7.1 a removed memory cgroup stays
    allocated, dying, with its per-CPU statistics, until the last of those pages is freed,
    so every start adds one. fcvm's host kernel (7.3) moves them to the parent when the
-   scope is removed. Do not measure start or wake times on an older kernel (a pbox's stock
+   scope is removed, and frees the cgroup once its writeback is clean and a later removal
+   hands its inodes on. Do not measure start or wake times on an older kernel (a pbox's stock
    Ubuntu kernel is one): there they rise with the host's dying cgroups.
 
 `test_each_vm_and_memory_server_has_its_own_cgroup` (`tests/test_vm_cgroup.rs`) pins the
