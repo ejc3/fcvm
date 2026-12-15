@@ -1226,10 +1226,73 @@ fn find_config_file_for(
     );
 }
 
+/// Cached parsed rootfs config keyed by file identity so repeated `load_config`
+/// calls within one process avoid re-reading, hashing, and TOML-parsing an
+/// unchanged file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ConfigFileStamp {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl ConfigFileStamp {
+    fn from_metadata(path: PathBuf, meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            path,
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
+struct CachedConfig {
+    stamp: ConfigFileStamp,
+    parsed: (Plan, String, String),
+}
+
+static CONFIG_CACHE: std::sync::Mutex<Vec<CachedConfig>> = std::sync::Mutex::new(Vec::new());
+
 /// Load and parse the config file
 pub fn load_config(explicit_path: Option<&str>) -> Result<(Plan, String, String)> {
+    load_config_with_cache(explicit_path, &CONFIG_CACHE, || {})
+}
+
+fn load_config_with_cache(
+    explicit_path: Option<&str>,
+    cache: &std::sync::Mutex<Vec<CachedConfig>>,
+    on_parse: impl FnOnce(),
+) -> Result<(Plan, String, String)> {
     let config_path = find_config_file(explicit_path)?;
-    let config_content = std::fs::read_to_string(&config_path)
+    if let Ok(meta) = std::fs::metadata(&config_path) {
+        let stamp = ConfigFileStamp::from_metadata(config_path.clone(), &meta);
+        let guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cached) = guard.iter().find(|entry| entry.stamp == stamp) {
+            return Ok(cached.parsed.clone());
+        }
+    }
+    on_parse();
+    let mut file = std::fs::File::open(&config_path)
+        .with_context(|| format!("reading config file: {}", config_path.display()))?;
+    let stamp = file
+        .metadata()
+        .ok()
+        .map(|meta| ConfigFileStamp::from_metadata(config_path.clone(), &meta));
+    let mut config_content = String::new();
+    std::io::Read::read_to_string(&mut file, &mut config_content)
         .with_context(|| format!("reading config file: {}", config_path.display()))?;
 
     // Compute SHA256 of config content (first 12 chars for image naming)
@@ -1261,7 +1324,30 @@ pub fn load_config(explicit_path: Option<&str>) -> Result<(Plan, String, String)
         "loaded rootfs config"
     );
 
-    Ok((config, config_sha, config_sha_short))
+    let parsed = (config, config_sha, config_sha_short);
+    if let Some(stamp) = stamp {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = guard
+            .iter_mut()
+            .find(|entry| entry.stamp.path == stamp.path)
+        {
+            *existing = CachedConfig {
+                stamp,
+                parsed: parsed.clone(),
+            };
+        } else {
+            if guard.len() >= 16 {
+                guard.remove(0);
+            }
+            guard.push(CachedConfig {
+                stamp,
+                parsed: parsed.clone(),
+            });
+        }
+    }
+    Ok(parsed)
 }
 
 /// Resolve the Firecracker binary for the rootfs setup VM.
@@ -4886,5 +4972,68 @@ firecracker_commit = "27305f49ab3a5d862dc56b5108713b6536d2baa7"
             amd64.firecracker_branch.as_deref(),
             Some(global.branch.as_str())
         );
+    }
+
+    /// Repeated `load_config` calls for an unchanged file reuse the parsed `Plan`
+    /// instead of re-reading, hashing, and TOML-parsing on every call, and
+    /// immediately reload when the file is modified or atomically replaced.
+    ///
+    /// Uses a test-local cache and counter so concurrent library tests running in
+    /// the same process cannot perturb the assertions, and also checks that two
+    /// distinct config paths coexist in the cache without evicting each other.
+    #[test]
+    fn load_config_caches_unchanged_file_and_invalidates_on_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rootfs-config.toml");
+        let other_path = dir.path().join("other-config.toml");
+        std::fs::write(&path, EMBEDDED_CONFIG).unwrap();
+        std::fs::write(&other_path, EMBEDDED_CONFIG).unwrap();
+        let path_str = path.to_str().unwrap();
+        let other_str = other_path.to_str().unwrap();
+
+        let cache = std::sync::Mutex::new(Vec::new());
+        let parses = std::sync::atomic::AtomicUsize::new(0);
+        let bump = || {
+            parses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        };
+
+        let (plan1, sha1, short1) = load_config_with_cache(Some(path_str), &cache, bump).unwrap();
+        assert_eq!(
+            parses.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "first load must parse"
+        );
+
+        // Interleaving another config path must not evict the first path's entry.
+        let _ = load_config_with_cache(Some(other_str), &cache, bump).unwrap();
+        assert_eq!(parses.load(std::sync::atomic::Ordering::Relaxed), 2);
+
+        let (plan2, sha2, short2) = load_config_with_cache(Some(path_str), &cache, bump).unwrap();
+        assert_eq!(
+            parses.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "second load of unchanged config must hit cache even after loading another path"
+        );
+        assert_eq!(sha1, sha2);
+        assert_eq!(short1, short2);
+        assert_eq!(plan1.paths.data_dir, plan2.paths.data_dir);
+
+        // Atomic replacement with updated content must invalidate the cache.
+        let tmp = dir.path().join("rootfs-config.toml.new");
+        let updated = format!("{EMBEDDED_CONFIG}\n# updated-marker\n");
+        std::fs::write(&tmp, &updated).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+
+        let (_plan3, sha3, _short3) = load_config_with_cache(Some(path_str), &cache, bump).unwrap();
+        assert_eq!(
+            parses.load(std::sync::atomic::Ordering::Relaxed),
+            3,
+            "atomic replacement must invalidate cache and re-parse"
+        );
+        assert_ne!(sha1, sha3);
+
+        // Smoke-check the public `load_config` entry point on the updated file.
+        let (_pub_plan, pub_sha, _) = load_config(Some(path_str)).unwrap();
+        assert_eq!(pub_sha, sha3);
     }
 }

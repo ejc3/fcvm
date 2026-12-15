@@ -1755,8 +1755,21 @@ impl UffdServer {
 
         // A warmer exists only where a warm-up has something to do: copy mode, the only
         // mode that kept the file, with prefetch on, the only case with a recorded set.
+        let residency_map = match &source {
+            PageSource::Copy {
+                mmap,
+                residency: true,
+                ..
+            } => Some(Arc::clone(mmap)),
+            _ => None,
+        };
         let warmer = match (image_for_warming, working_set.as_ref()) {
-            (Some(image), Some(_)) => Some(Warmer::new(&snapshot_id, image, mem_size as u64)),
+            (Some(image), Some(_)) => Some(Warmer::with_residency_map(
+                &snapshot_id,
+                image,
+                mem_size as u64,
+                residency_map,
+            )),
             _ => None,
         };
 
