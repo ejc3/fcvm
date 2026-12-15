@@ -14989,15 +14989,29 @@ mod tests {
         let gate = Arc::new(ReplayGate::default());
         let hold = Duration::from_millis(120);
 
-        // Direction 1: copier waits while handler holds `reading()`.
+        // Direction 1: copier waits while handler holds `reading()`. Holder waits until the
+        // contender sets `COPIERS_WAITING` before starting the 120 ms hold so scheduler delay
+        // between threads cannot shrink the measured wait window.
         let (tx, rx) = std::sync::mpsc::channel();
         let reader = {
             let gate = Arc::clone(&gate);
             std::thread::spawn(move || {
                 let guard = gate.reading();
                 tx.send(()).unwrap();
-                std::thread::sleep(hold);
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let mut parked = false;
+                while std::time::Instant::now() < deadline {
+                    if gate.state.load(Ordering::Acquire) & ReplayGate::COPIERS_WAITING != 0 {
+                        parked = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                if parked {
+                    std::thread::sleep(hold);
+                }
                 drop(guard);
+                assert!(parked, "copier never set COPIERS_WAITING within 5 s");
             })
         };
         rx.recv().unwrap();
@@ -15009,8 +15023,8 @@ mod tests {
         drop(c);
         reader.join().unwrap();
         assert!(
-            copier_wall >= Duration::from_millis(80),
-            "copier did not actually wait for reader ({copier_wall:?})"
+            copier_wall >= Duration::from_millis(100),
+            "copier did not wait for the full hold ({copier_wall:?})"
         );
         assert!(
             copier_cpu < Duration::from_millis(20),
@@ -15024,8 +15038,20 @@ mod tests {
             std::thread::spawn(move || {
                 let guard = gate.copying();
                 tx2.send(()).unwrap();
-                std::thread::sleep(hold);
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let mut parked = false;
+                while std::time::Instant::now() < deadline {
+                    if gate.state.load(Ordering::Acquire) & ReplayGate::READER_WAITING != 0 {
+                        parked = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                if parked {
+                    std::thread::sleep(hold);
+                }
                 drop(guard);
+                assert!(parked, "reader never set READER_WAITING within 5 s");
             })
         };
         rx2.recv().unwrap();
@@ -15037,8 +15063,8 @@ mod tests {
         drop(r);
         copier.join().unwrap();
         assert!(
-            reader_wall >= Duration::from_millis(80),
-            "reader did not actually wait for copier ({reader_wall:?})"
+            reader_wall >= Duration::from_millis(100),
+            "reader did not wait for the full hold ({reader_wall:?})"
         );
         assert!(
             reader_cpu < Duration::from_millis(20),
