@@ -1,6 +1,8 @@
 //! Minecraft mode (`--minecraft N`): N Pumpkin servers on a host, each an fcvm VM of the
-//! `fleet/minecraft` image in routed mode at its own address, restored from one gold snapshot of
-//! a server with its world loaded and its bots joined (docs/fleet/minecraft.md).
+//! `fleet/minecraft` image, restored from one gold snapshot of a server with its world loaded and
+//! its bots joined (docs/fleet/minecraft.md). On a host with an IPv6 prefix each server runs in
+//! routed mode at its own address; without one it runs in rootless mode, and its tile's port is
+//! published on the host.
 //!
 //! The gold flow runs once per gold key when the agent starts, unless that snapshot is already
 //! there: boot `mc-gold`, wait until its tile's `/health` is ready and the tick rate has read 20
@@ -73,6 +75,8 @@ pub struct MinecraftCfg {
     pub steady: u32,
     /// The most restores (and forks) this host runs at once ([`restores_at_once`]).
     pub restores: usize,
+    /// Whether the servers run in rootless mode: the host has no IPv6 prefix.
+    pub rootless: bool,
 }
 
 /// How many of a host's servers restore at once: one for every eight of its CPUs, and at least
@@ -108,6 +112,12 @@ impl MinecraftCfg {
             h.update(part.as_bytes());
             h.update([0]);
         }
+        // A rootless gold publishes the tile's port, which its restores move. A routed gold does
+        // not, and its key stays what it was before there was a rootless mode.
+        if self.rootless {
+            h.update(b"rootless");
+            h.update([0]);
+        }
         hex::encode(&h.finalize()[..6])
     }
 
@@ -119,9 +129,10 @@ impl MinecraftCfg {
 /// Where a server lives on the host, by its index.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Place {
-    /// Its routed address (`None` only in tests).
+    /// Its routed address, or `None` when its VM runs in rootless mode.
     pub ipv6: Option<Ipv6Addr>,
-    /// Where the agent reaches its tile's plain HTTP.
+    /// Where the agent reaches its tile's plain HTTP: the routed address, or in rootless mode the
+    /// host port the tile is published on.
     pub http: SocketAddr,
     /// The host port its view socket's TLS (443 in the VM) listens on at the publish address
     /// (`--tls-publish-base` plus its offset in Minecraft's range of
@@ -137,6 +148,34 @@ impl Place {
             ipv6: Some(addr),
             http: SocketAddr::new(addr.into(), VIEW_PORT),
             tls_port,
+        }
+    }
+
+    /// A server in rootless mode, its tile's plain HTTP published on the host at `http`'s port.
+    pub fn rootless(http: SocketAddr, tls_port: Option<u16>) -> Place {
+        Place {
+            ipv6: None,
+            http,
+            tls_port,
+        }
+    }
+
+    /// The view socket of server `id` as a browser opens it. A routed server is reached at its
+    /// own address, on 443 by name. A rootless one is reached on the port the host publishes.
+    fn frame_url(&self, id: &str, zone: Option<&str>, frame_host: &str) -> String {
+        match zone {
+            Some(zone) => match self.tls_port.filter(|_| self.ipv6.is_none()) {
+                Some(p) => format!("wss://{id}.{zone}:{p}/view"),
+                None => format!("wss://{id}.{zone}/view"),
+            },
+            None if self.ipv6.is_none() => {
+                format!(
+                    "ws://{}:{}/view",
+                    super::bracket(frame_host),
+                    self.http.port()
+                )
+            }
+            None => format!("ws://{}/view", self.http),
         }
     }
 
@@ -156,17 +195,28 @@ fn s(a: &[&str]) -> Vec<String> {
     a.iter().map(|x| x.to_string()).collect()
 }
 
-fn network_args(prefix: &str, place: &Place) -> Vec<String> {
+/// The arguments that put a server's VM at its place: its routed address, or its tile's port
+/// published at `publish_ip`.
+fn network_args(prefix: &str, place: &Place, publish_ip: &str) -> Vec<String> {
     match place.ipv6 {
         Some(a) => s(&["--ipv6-prefix", prefix, "--ipv6-address", &a.to_string()]),
-        None => Vec::new(),
+        None => s(&[
+            "--publish",
+            &super::vm::publish_mapping(publish_ip, place.http.port(), VIEW_PORT),
+        ]),
     }
 }
 
 /// `fcvm podman run` of the gold server.
 pub fn gold_argv(cfg: &MinecraftCfg, prefix: &str, place: &Place) -> Vec<String> {
-    let mut a = s(&["podman", "run", "--name", GOLD_VM, "--network", "routed"]);
-    a.extend(network_args(prefix, place));
+    let mode = if place.ipv6.is_some() {
+        "routed"
+    } else {
+        "rootless"
+    };
+    let mut a = s(&["podman", "run", "--name", GOLD_VM, "--network", mode]);
+    // The gold takes no viewers, so what it publishes is on loopback.
+    a.extend(network_args(prefix, place, "127.0.0.1"));
     a.extend(s(&[
         "--mem",
         &cfg.mem_mib.to_string(),
@@ -204,7 +254,7 @@ pub fn restore_argv(
     publish_ip: &str,
 ) -> Vec<String> {
     let mut a = s(&["snapshot", "run", "--snapshot", tag, "--name", name]);
-    a.extend(network_args(prefix, place));
+    a.extend(network_args(prefix, place, publish_ip));
     // A port a restore can bind: given here, not in the gold snapshot, so every server shares it.
     if let Some(p) = place.tls_port {
         a.extend(super::vm::tls_publish_args(publish_ip, p));
@@ -974,10 +1024,11 @@ struct Live {
 
 impl Server {
     fn frame_url(&self) -> String {
-        match &self.agent.frame_zone {
-            Some(zone) => format!("wss://{}.{zone}/view", self.id),
-            None => format!("ws://{}/view", self.place.http),
-        }
+        self.place.frame_url(
+            &self.id,
+            self.agent.frame_zone.as_deref(),
+            &self.agent.frame_host,
+        )
     }
 
     fn report(
@@ -1692,6 +1743,7 @@ mod tests {
             up_attempt: UP_PROBE_TIMEOUT,
             steady: 5,
             restores: 4,
+            rootless: false,
         }
     }
 
@@ -1798,6 +1850,63 @@ mod tests {
         // Without the IPv4 path neither publishes.
         let plain = Place::routed("2001:db8::9".parse().unwrap(), None);
         assert!(published_guest_ports(&gold_argv(&cfg(), "2001:db8::/64", &plain)).is_empty());
+    }
+
+    #[test]
+    fn a_rootless_servers_url_names_the_port_the_host_publishes() {
+        let routed = Place::routed("2001:db8::2".parse().unwrap(), Some(21503));
+        let rootless = Place::rootless("127.0.0.1:21001".parse().unwrap(), Some(21503));
+        let url = |p: &Place, zone, host: &str| p.frame_url("mc-1", zone, host);
+        assert_eq!(url(&routed, Some("z.test"), "h"), "wss://mc-1.z.test/view");
+        assert_eq!(url(&routed, None, "h"), "ws://[2001:db8::2]:8080/view");
+        assert_eq!(
+            url(&rootless, Some("z.test"), "h"),
+            "wss://mc-1.z.test:21503/view"
+        );
+        assert_eq!(url(&rootless, None, "h"), "ws://h:21001/view");
+        assert_eq!(url(&rootless, None, "::1"), "ws://[::1]:21001/view");
+    }
+
+    #[test]
+    fn a_rootless_server_publishes_the_tile_port_its_gold_published() {
+        let mut c = cfg();
+        c.rootless = true;
+        c.tls_dir = None;
+        let gold = Place::rootless("127.0.0.1:21004".parse().unwrap(), None);
+        let g = gold_argv(&c, "", &gold);
+        assert!(
+            g.join(" ").starts_with(
+                "podman run --name mc-gold --network rootless --publish 127.0.0.1:21004:8080 --mem"
+            ),
+            "{g:?}"
+        );
+        let p = Place::rootless("127.0.0.1:21001".parse().unwrap(), None);
+        assert_eq!(
+            restore_argv("mc-gold-x", "mc-1", "", &p, "0.0.0.0"),
+            s(&[
+                "snapshot",
+                "run",
+                "--snapshot",
+                "mc-gold-x",
+                "--name",
+                "mc-1",
+                "--publish",
+                "0.0.0.0:21001:8080",
+                "--on-restore",
+                RESTORE_HOOK
+            ])
+        );
+        // Given on IPv6, the address is bracketed, which is the form fcvm accepts.
+        let six = restore_argv("mc-gold-x", "mc-1", "", &p, "::");
+        assert!(six.contains(&"[::]:21001:8080".to_string()), "{six:?}");
+        crate::network::types::PortMapping::parse("[::]:21001:8080").unwrap();
+        // A restore moves a port its snapshot published, so a rootless server never restores a
+        // routed gold, and a routed gold keeps the key it had before there was a rootless mode.
+        assert_ne!(c.gold_key(), {
+            let mut routed = c.clone();
+            routed.rootless = false;
+            routed.gold_key()
+        });
     }
 
     #[test]

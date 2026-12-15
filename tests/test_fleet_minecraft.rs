@@ -66,6 +66,34 @@ async fn scene(
 }
 
 async fn serve_tile(dir: &Path, name: &str) -> (SocketAddr, Scenes) {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    (addr, serve_tile_on(l, dir, name))
+}
+
+/// `n` free loopback ports in a row, held by their listeners.
+async fn ports_in_a_row(n: usize) -> (u16, Vec<tokio::net::TcpListener>) {
+    for _ in 0..200 {
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = first.local_addr().unwrap().port();
+        let mut held = vec![first];
+        while held.len() < n {
+            let Some(port) = base.checked_add(held.len() as u16) else {
+                break;
+            };
+            match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+                Ok(l) => held.push(l),
+                Err(_) => break,
+            }
+        }
+        if held.len() == n {
+            return (base, held);
+        }
+    }
+    panic!("no {n} free ports in a row");
+}
+
+fn serve_tile_on(l: tokio::net::TcpListener, dir: &Path, name: &str) -> Scenes {
     let scenes: Scenes = Arc::default();
     let t = Tile {
         dir: dir.to_path_buf(),
@@ -76,10 +104,8 @@ async fn serve_tile(dir: &Path, name: &str) -> (SocketAddr, Scenes) {
         .route("/health", get(health))
         .route("/scene", post(scene))
         .with_state(t);
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = l.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-    (addr, scenes)
+    scenes
 }
 
 /// When a gated tile's port started accepting.
@@ -199,6 +225,7 @@ fn mc_cfg(snaps: &Path) -> MinecraftCfg {
         up_attempt: fcvm::fleet::agent::minecraft::UP_PROBE_TIMEOUT,
         steady: 2,
         restores: 3,
+        rootless: true,
     }
 }
 
@@ -990,4 +1017,174 @@ async fn fork_snapshots_left_by_an_earlier_agent_are_removed_at_start() {
         "only fork snapshots are swept"
     );
     f.mc.stop().await;
+}
+
+/// The test's own fcvm dies with the test (SIGKILL on the parent's death, the parent rechecked
+/// after the fork), as tests/common/mod.rs::set_test_pdeathsig does for the VM tests.
+fn arm_test_pdeathsig(cmd: &mut tokio::process::Command) {
+    let parent = std::process::id() as libc::pid_t;
+    // SAFETY: two async-signal-safe calls in the forked child; nothing allocated.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() != parent {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Every fcvm this file starts by hand dies with the test process (PR_SET_PDEATHSIG), as the
+/// repository's per-hop teardown rule asks: nextest's SIGKILL skips kill_on_drop.
+#[test]
+fn every_fcvm_this_file_spawns_dies_with_the_test() {
+    let src = include_str!("test_fleet_minecraft.rs");
+    let needle = concat!("Command::new(env!(\"CARGO_BIN_", "EXE_fcvm\"))");
+    let mut found = 0;
+    for (i, _) in src.match_indices(needle) {
+        found += 1;
+        let after: String = src[i..].lines().take(18).collect::<Vec<_>>().join("\n");
+        assert!(
+            after.contains("arm_test_pdeathsig"),
+            "a spawn without a parent-death signal:\n{after}"
+        );
+    }
+    assert!(found > 0, "the check found no spawn to look at");
+}
+
+/// An agent on a host with no IPv6 prefix, as `fcvm fleet agent` starts it: every server runs in
+/// rootless mode, its tile published at the host's own port, and the page's URL names that port.
+///
+/// RED BEFORE THE FIX: the agent exited with "--minecraft needs the host's IPv6 prefix".
+#[tokio::test]
+async fn an_agent_without_an_ipv6_prefix_runs_its_servers_rootless() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let snaps = path.join("snapshots");
+    std::fs::create_dir_all(&snaps).unwrap();
+    let fcvm = wrapper(path, &snaps, &[]);
+    let podman = path.join("podman");
+    std::fs::write(&podman, "#!/bin/sh\nprintf 'img-1\\tPumpkin test\\n'\n").unwrap();
+    std::fs::set_permissions(&podman, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    // Three ports in a row: two servers' and the gold's. The tiles hold them from here on.
+    let names = ["mc-1", "mc-2", "mc-gold"];
+    let (base, listeners) = ports_in_a_row(names.len()).await;
+    for (l, name) in listeners.into_iter().zip(names) {
+        serve_tile_on(l, path, name);
+    }
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_fcvm"));
+    cmd.args(["fleet", "agent", "--stdio", "--host", "h", "--image", "x"])
+        .args(["--base-port", &base.to_string(), "--minecraft", "2"])
+        .args(["--sysfs-root", "/nonexistent-sysfs"])
+        .arg("--fcvm")
+        .arg(&fcvm)
+        .arg("--windows-podman")
+        .arg(&podman)
+        .arg("--minecraft-snapshot-dir")
+        .arg(&snaps)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    arm_test_pdeathsig(&mut cmd);
+    let mut child = cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let list = [
+        assign("mc-1", 0, 1, None, None),
+        assign("mc-2", 1, 1, None, None),
+    ];
+    let msg = serde_json::to_string(&fleet_core::protocol::CoordMsg::Assign {
+        slots: list.to_vec(),
+        region: None,
+    })
+    .unwrap();
+    // The agent may have refused its arguments and gone: what it says on stdout decides.
+    let _ = stdin.write_all(format!("{msg}\n").as_bytes()).await;
+    let mut urls = std::collections::BTreeMap::new();
+    let end = tokio::time::Instant::now() + Duration::from_secs(30);
+    while urls.len() < 2 {
+        let line = tokio::time::timeout_at(end, lines.next_line())
+            .await
+            .expect("both servers running within 30 s")
+            .unwrap()
+            .expect("the agent stopped before its servers ran");
+        if let Ok(AgentMsg::Slot(r)) = serde_json::from_str(&line) {
+            if r.phase == "running" {
+                assert_eq!(r.ipv6, None);
+                urls.insert(r.id, r.frame_url.unwrap());
+            }
+        }
+    }
+    assert_eq!(urls["mc-1"], format!("ws://127.0.0.1:{base}/view"));
+    assert_eq!(urls["mc-2"], format!("ws://127.0.0.1:{}/view", base + 1));
+    let args = |name: &str| std::fs::read_to_string(path.join(format!("args-{name}"))).unwrap();
+    assert!(args("mc-gold").contains(&format!(
+        "--network\nrootless\n--publish\n127.0.0.1:{}:8080\n",
+        base + 2
+    )));
+    assert!(args("mc-2").contains(&format!("--publish\n127.0.0.1:{}:8080\n", base + 1)));
+    drop(stdin);
+    let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
+        .await
+        .expect("the agent stops with its connection")
+        .unwrap();
+    assert!(status.success(), "{status}");
+}
+
+/// The servers' HTTP ports run up from `--base-port`, so with enough of them they reach the TLS
+/// ports that run up from `--tls-publish-base`, and the later of the two VMs could never publish
+/// its port. The agent refuses such a pair before it starts anything, whichever place it is:
+/// eight GPUs and 100 servers on the documented bases, or the gold alone.
+///
+/// RED BEFORE THE FIX: both agents started and said hello.
+#[tokio::test]
+async fn an_agent_refuses_a_server_port_another_listener_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let podman = path.join("podman");
+    std::fs::write(&podman, "#!/bin/sh\nprintf 'img-1\\tPumpkin test\\n'\n").unwrap();
+    std::fs::set_permissions(&podman, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let gpus: Vec<String> = (0..8).map(|i| format!("0000:0{i}:00.0=GPU")).collect();
+    // 8 GPUs take 20100 to 20107 and N servers the ports from 20108; the gold follows them.
+    for (servers, clash) in [
+        ("100", Some("GPU 0 (TLS) and Minecraft server 92")),
+        ("92", Some("GPU 0 (TLS) and the Minecraft gold VM")),
+        ("91", None),
+    ] {
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_fcvm"));
+        cmd.args(["fleet", "agent", "--stdio", "--host", "h", "--image", "x"])
+            .args(["--base-port", "20100", "--tls-publish-base", "20200"])
+            .args(["--gpus", &gpus.join(","), "--minecraft", servers])
+            .args(["--fcvm", "/bin/false", "--sysfs-root"])
+            .arg(path.join("sysfs"))
+            .arg("--windows-podman")
+            .arg(&podman)
+            .arg("--minecraft-snapshot-dir")
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        arm_test_pdeathsig(&mut cmd);
+        let out = tokio::time::timeout(Duration::from_secs(20), cmd.output())
+            .await
+            .expect("the agent ends with its connection")
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        let hello = String::from_utf8_lossy(&out.stdout).contains("\"hello\"");
+        match clash {
+            Some(pair) => {
+                assert!(!out.status.success() && !hello, "{servers} servers: {said}");
+                assert!(
+                    said.contains(&format!("{pair} would both listen on host port 20200")),
+                    "{servers} servers: {said}"
+                );
+            }
+            None => assert!(out.status.success() && hello, "{servers} servers: {said}"),
+        }
+    }
 }

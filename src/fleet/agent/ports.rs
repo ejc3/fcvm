@@ -128,6 +128,23 @@ pub fn allocate(
     })
 }
 
+/// Refuse two listeners on one host port, naming both. The HTTP ports run up from `--base-port`
+/// and the TLS ports from `--tls-publish-base`, so enough places on the first run into the
+/// second, and the later of the two VMs could never publish its port. The addresses are not
+/// compared: `--publish-ip` is normally every address, which holds the loopback ports too.
+pub fn check_distinct(listeners: &[(String, u16)]) -> Result<()> {
+    let mut held = std::collections::HashMap::new();
+    for (what, port) in listeners {
+        if let Some(other) = held.insert(port, what) {
+            bail!(
+                "{other} and {what} would both listen on host port {port}; \
+                 set --base-port, --tls-publish-base and --aggregate-port so that no two meet"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// `--aggregate-tls-port` must be the declared aggregator port of `--tls-publish-base`.
 pub fn check_aggregate(base: Option<u16>, aggregate: Option<u16>) -> Result<()> {
     if let (Some(b), Some(a)) = (base, aggregate) {
