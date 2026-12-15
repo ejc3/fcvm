@@ -45,7 +45,7 @@ for (const size of SIZES) {
         if (href === "/") await expect(page.locator("header").getByTestId("live")).toHaveCount(1, { timeout: 20_000 });
         if (href === "/" && !size.touch) await expect(page.locator("header .btn.accent")).toBeVisible();
         if (href.includes("phones")) await expect(page.getByTestId("phones-zoom")).toBeVisible();
-        if (href.includes("minecraft")) await expect(page.getByTestId("mc-join-copy")).toBeVisible();
+        if (href.includes("minecraft")) await expect(page.getByTestId("mc-join")).toBeVisible();
         if (shots) await page.screenshot({ path: `${shots}/${size.name}-${href.replace(/\W+/g, "_")}.png` });
         const report = await page.evaluate(
           ([sel, coarse]) => {
@@ -89,19 +89,29 @@ for (const size of SIZES) {
 const WRITTEN = [
   ".site", "h1", ".mode-link", "header button", "header a:not(.mode-link)",
   "[data-testid=live]", "[data-testid=viewers]", "[data-testid=landing-line]", ".side-tag", ".lines", "[data-testid=restart-all]", ".info > *",
-  "[data-testid=win-stats]", "[data-testid=win-label]", "[data-testid=mc-stats]",
+  ".facts", ".fine",
   "[data-testid=phones-stage]", "[data-testid=win-stage]", "[data-testid=mc-stage]", "[data-testid=potato-stage]",
 ].join(", ");
+/** What stands inside a page's stage: each keeps off the others, and off everything above but the stage it is in. */
+const INSIDE = [".win-hit", ".win-caption", ".mc-tile", ".mc-caption", ".mc-head .servers", ".mc-field-scroll", ".mc-field-readout", ".mc-field-legend"].join(", ");
 
 test.describe("the row and the caption", () => {
   test("no two of the row's parts, the labels, the facts and the caption touch, and the row is the same on every page", async ({ page }) => {
-    test.setTimeout(180_000);
+    test.setTimeout(300_000);
     const hrefs = await modes(page);
     const faults: string[] = [];
+    const resize = async (servers: number) => {
+      const r = await fetch(`http://127.0.0.1:${process.env["FLEET_E2E_COORD_PORT"]}/mock/minecraft`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ servers, per_host: 64 }) });
+      expect(r.ok).toBe(true);
+    };
     for (const width of [1024, 1280, 1440, 1920]) {
       await page.setViewportSize({ width, height: 800 });
       const row = new Set<string>();
-      for (const href of hrefs) {
+      // Minecraft twice: every server a tile, and more servers than have one
+      for (const href of [...hrefs, "/?mode=minecraft#many"]) {
+        const many = href.endsWith("#many");
+        await resize(many ? 128 : 4);
+        await page.goto("about:blank");
         await page.goto(href);
         await expect(page.locator("nav.mode-switch")).toBeVisible();
         if (href === "/") {
@@ -110,15 +120,16 @@ test.describe("the row and the caption", () => {
           await expect(page.getByTestId("half-line")).toBeVisible();
         }
         if (href.includes("windows")) await expect(page.getByTestId("win-up")).toBeVisible();
-        if (href.includes("minecraft")) await expect(page.getByTestId("mc-up")).toBeVisible();
-        const got = await page.evaluate((sel) => {
+        if (href.includes("minecraft")) await expect(page.locator(many ? ".mc-field-canvas" : ".mc-tile").first()).toBeVisible();
+        if (many) await expect(page.locator(".mc-tile")).toHaveCount(6);
+        const got = await page.evaluate(([sel, inside]) => {
           /** Where an element draws: its box, less what a clip takes from its top and bottom. */
           const shape = (el: Element) => {
             const r = el.getBoundingClientRect();
             const [top = 0, , bottom = top] = (/^inset\((.*)\)$/.exec(getComputedStyle(el).clipPath)?.[1] ?? "0").split(" ").map(Number.parseFloat);
             return new DOMRect(r.x, r.y + top, r.width, r.height - top - bottom);
           };
-          const parts = [...document.querySelectorAll<HTMLElement>(sel)]
+          const parts = [...document.querySelectorAll<HTMLElement>(`${sel}, ${inside}`)]
             .map((el) => ({ el, r: shape(el), name: el.dataset["testid"] ?? (el.className || el.tagName) }))
             // drawn, and not a thing kept for a screen reader alone
             .filter(({ el, r }) => r.width > 2 && r.height > 2 && getComputedStyle(el).visibility !== "hidden");
@@ -128,6 +139,7 @@ test.describe("the row and the caption", () => {
               if (a.el.contains(b.el) || b.el.contains(a.el)) continue;
               // the tiles' edges are under the picture's labels by nature; they keep off the row and the caption
               if ([a, b].some((x) => x.name === "lines") && ![a, b].some((x) => x.el.closest("header, footer"))) continue;
+              if ([a, b].some((x) => x.name.endsWith("-stage")) && [a, b].some((x) => x.el.matches(inside) || x.el.closest(".mc-head"))) continue;
               const w = Math.min(a.r.right, b.r.right) - Math.max(a.r.left, b.r.left);
               const h = Math.min(a.r.bottom, b.r.bottom) - Math.max(a.r.top, b.r.top);
               if (w > 0.5 && h > 0.5) touching.push(`${a.name} and ${b.name} share ${Math.round(w)} x ${Math.round(h)} px`);
@@ -135,12 +147,13 @@ test.describe("the row and the caption", () => {
           });
           const links = [...document.querySelectorAll(".mode-link")].map((el) => el.getBoundingClientRect());
           return { touching, links: links.map((r) => [r.left, r.top, r.width, r.height].map(Math.round).join(",")).join(" ") };
-        }, WRITTEN);
+        }, [WRITTEN, INSIDE] as const);
         for (const t of got.touching) faults.push(`${href} at ${width}: ${t}`);
         row.add(got.links);
       }
       if (row.size !== 1) faults.push(`at ${width} the views' links stand in ${row.size} different places: ${[...row].join(" | ")}`);
     }
+    await resize(4);
     expect(faults, faults.join("\n")).toEqual([]);
   });
 });

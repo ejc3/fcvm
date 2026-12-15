@@ -50,17 +50,16 @@ function Caption({ c, onTake }: { c: WindowCard; onTake: () => void }) {
             {c.desktopIn}
           </span>
         ) : null}
-        {c.showTake ? (
+        {c.lentText ? (
+          <span className="lent" data-testid={`sandbox-lent-${c.slot}`}>
+            {c.lentText}
+          </span>
+        ) : c.showTake ? (
           <button type="button" className="btn take" disabled={c.take.disabled} title={c.take.title ?? undefined} onClick={onTake} data-testid={`sandbox-take-${c.slot}`}>
             {c.take.label}
           </button>
         ) : null}
       </div>
-      {c.lentText ? (
-        <p className="lent" data-testid={`sandbox-lent-${c.slot}`}>
-          {c.lentText}
-        </p>
-      ) : null}
     </div>
   );
 }
@@ -223,6 +222,9 @@ export function Windows({ coordUrl, directUrl }: { coordUrl: string; directUrl: 
   const needsVerifyPrompt = view.verify.prompt;
   const sheetTop = stage ? Math.round(narrow ? stage.y + stage.h * 0.5 + 8 : stage.y) : 0;
   const h = view.header;
+  // The notice is always on the page: a phone's caption gives its room to the panel, so it moves up.
+  const labelAbove = narrow && view.panel !== null;
+  const label = h ? <span data-testid="win-label">{h.label}</span> : null;
 
   return (
     <>
@@ -238,19 +240,13 @@ export function Windows({ coordUrl, directUrl }: { coordUrl: string; directUrl: 
         </header>
         <div className="win-top">
           {h ? (
-            <div className="win-stats" data-testid="win-stats">
+            <p className="facts" data-testid="win-stats">
               <span data-testid="win-up">{h.up}</span>
               <span data-testid="win-median">{h.median}</span>
               <span data-testid="win-slowest">{h.slowest}</span>
-              <span data-testid="win-last-reset-all">{h.lastResetAll}</span>
-              {h.image ? <span data-testid="win-image">{h.image}</span> : null}
-            </div>
-          ) : null}
-          {h ? (
-            <p className="win-label" data-testid="win-label">
-              {h.label}
             </p>
           ) : null}
+          {labelAbove ? <p className="fine">{label}</p> : null}
           {h?.warning ? (
             <p className="win-warning" role="status" data-testid="win-warning">
               {h.warning}
@@ -269,7 +265,15 @@ export function Windows({ coordUrl, directUrl }: { coordUrl: string; directUrl: 
         </div>
         <div ref={stageRef} className="win-stage" data-testid="win-stage" />
         <footer className="page-foot">
-          <PageCaption title={view.title} landing={view.landing} />
+          <PageCaption title={view.title} landing={view.landing}>
+            {h ? (
+              <p className="fine">
+                {labelAbove ? null : label}
+                {h.image ? <span data-testid="win-image">{h.image}</span> : null}
+                {h.lastResetAll ? <span data-testid="win-last-reset-all">{h.lastResetAll}</span> : null}
+              </p>
+            ) : null}
+          </PageCaption>
         </footer>
       </main>
       {view.banner ? (
@@ -288,59 +292,56 @@ export function Windows({ coordUrl, directUrl }: { coordUrl: string; directUrl: 
         </p>
       ) : null}
       <div className="win-layer">
-        {view.cards.map((c) =>
-          c.box ? (
-            <button
-              key={c.id}
-              type="button"
-              className="win-hit"
-              style={at(c.box)}
-              disabled={c.reset.disabled}
-              aria-label={c.ariaLabel}
-              data-testid={`sandbox-hit-${c.slot}`}
-              data-phase={c.dark ? "dark" : "live"}
-              data-link={c.link?.state}
-              onClick={() => void client.act("windows_reset", { slot: c.slot })}
-            >
-              {c.link ? (
-                <span className={`win-link ${c.link.state}`} role="status" data-testid={`sandbox-link-${c.slot}`}>
-                  <span className="text">{c.link.text}</span>
-                  {c.link.detail ? <span className="detail">{c.link.detail}</span> : null}
-                </span>
-              ) : null}
-              {c.dark ? (
-                <span className="dark" data-testid={`sandbox-dark-${c.slot}`}>
-                  {c.timer ? (
-                    <span className="timer" data-testid={`sandbox-timer-${c.slot}`}>
-                      {c.timer}
-                    </span>
-                  ) : null}
-                  {c.error ? (
-                    <span className="error" data-testid={`sandbox-error-${c.slot}`}>
-                      {c.error}
-                    </span>
-                  ) : null}
-                </span>
-              ) : null}
-            </button>
-          ) : null,
-        )}
-        {view.cards.map((c) =>
-          c.box && c.link?.retry ? (
-            <button
-              key={`retry-${c.id}`}
-              type="button"
-              className="btn mini win-retry"
-              style={{ left: c.box.x + c.box.w / 2, top: c.box.y + c.box.h - 12 }}
-              onClick={() => client.retryStream(`d:${c.id}`)}
-              data-testid={`sandbox-retry-${c.slot}`}
-            >
-              Retry
-            </button>
-          ) : null,
-        )}
+        {/* one element per sandbox, so pointing anywhere at it shows its Take over */}
         {view.cards.map((c) => (
-          <Caption key={c.id} c={c} onTake={() => void client.act("claim_windows", { slot: c.slot })} />
+          <div key={c.id} className="win-tile">
+            {c.box ? (
+              <button
+                type="button"
+                className="win-hit"
+                style={at(c.box)}
+                disabled={c.reset.disabled}
+                aria-label={c.ariaLabel}
+                data-testid={`sandbox-hit-${c.slot}`}
+                data-phase={c.dark ? "dark" : "live"}
+                data-link={c.link?.state}
+                onClick={() => void client.act("windows_reset", { slot: c.slot })}
+              >
+                {c.link ? (
+                  <span className={`win-link ${c.link.state}`} role="status" data-testid={`sandbox-link-${c.slot}`}>
+                    <span className="text">{c.link.text}</span>
+                    {c.link.detail ? <span className="detail">{c.link.detail}</span> : null}
+                  </span>
+                ) : null}
+                {c.dark ? (
+                  <span className="dark" data-testid={`sandbox-dark-${c.slot}`}>
+                    {c.timer ? (
+                      <span className="timer" data-testid={`sandbox-timer-${c.slot}`}>
+                        {c.timer}
+                      </span>
+                    ) : null}
+                    {c.error ? (
+                      <span className="error" data-testid={`sandbox-error-${c.slot}`}>
+                        {c.error}
+                      </span>
+                    ) : null}
+                  </span>
+                ) : null}
+              </button>
+            ) : null}
+            {c.box && c.link?.retry ? (
+              <button
+                type="button"
+                className="btn mini win-retry"
+                style={{ left: c.box.x + c.box.w / 2, top: c.box.y + c.box.h - 12 }}
+                onClick={() => client.retryStream(`d:${c.id}`)}
+                data-testid={`sandbox-retry-${c.slot}`}
+              >
+                Retry
+              </button>
+            ) : null}
+            <Caption c={c} onTake={() => void client.act("claim_windows", { slot: c.slot })} />
+          </div>
         ))}
       </div>
       {view.panel ? <Sheet panel={view.panel} narrow={narrow} top={sheetTop} onGiveBack={() => void client.act("release_windows", { claim: view.panel!.session })} onAction={act} /> : null}

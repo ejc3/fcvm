@@ -75,17 +75,17 @@ test("shows the sandboxes, each drawing frames, says each one's slot and time to
     await expect(page.getByTestId(`sandbox-desktop-in-${slot}`)).toHaveText(/^Desktop in \d+\.\d\d s$/);
     await expect(page.getByTestId(`sandbox-link-${slot}`)).toHaveCount(0);
   }
-  // The edition and the evaluation notice: once each, in the header.
+  // The edition and the evaluation notice: once each, in the page's caption.
   await expect(page.getByTestId("win-image")).toContainText(EDITION);
   await expect(page.getByTestId("win-label")).toHaveText(LABEL);
   await expect(page.getByTestId("win-label")).toBeInViewport();
   expect(await shown(page, EDITION)).toBe(1);
   expect(await shown(page, LABEL)).toBe(1);
-  // The header: sandboxes up, the median and the slowest time to desktop, the last reset all.
-  await expect(page.getByTestId("win-up")).toHaveText("4 of 4 sandboxes up");
-  await expect(page.getByTestId("win-median")).toHaveText(/^Median time to desktop \d+\.\d\d s$/);
-  await expect(page.getByTestId("win-slowest")).toHaveText(/^Slowest \d+\.\d\d s$/);
-  await expect(page.getByTestId("win-last-reset-all")).toHaveText("Reset all: not used yet");
+  // The line of facts: sandboxes up, the median and the slowest time to desktop. A reset of all nobody has used is not a fact.
+  await expect(page.getByTestId("win-up")).toHaveText("4 of 4 up");
+  await expect(page.getByTestId("win-median")).toHaveText(/^median \d+\.\d\d s to desktop$/);
+  await expect(page.getByTestId("win-slowest")).toHaveText(/^slowest \d+\.\d\d s$/);
+  await expect(page.getByTestId("win-last-reset-all")).toHaveCount(0);
   await expect(page.getByTestId("win-image")).toContainText("build 26100.1742");
   await expect(page.getByTestId("win-warning")).toHaveCount(0);
   await expect(page.getByTestId("win-refused")).toHaveCount(0);
@@ -145,10 +145,10 @@ test("Reset all resets every sandbox, shows each one's timer, and the header giv
   await openWindows(page);
   await page.getByTestId("win-reset-all").click();
   for (const slot of SLOTS) await expect(page.getByTestId(`sandbox-timer-${slot}`)).toHaveText(/^(Restoring|Connecting) \d+\.\d s$/);
-  await expect(page.getByTestId("win-up")).toHaveText("0 of 4 sandboxes up");
+  await expect(page.getByTestId("win-up")).toHaveText("0 of 4 up");
   expect((await mockWindows()).tiles.map((t) => t.last_relaunch.by)).toEqual(["reset_all", "reset_all", "reset_all", "reset_all"]);
   for (const slot of SLOTS) await expect(hit(page, slot)).toHaveAttribute("data-phase", "live", { timeout: 20_000 });
-  await expect(page.getByTestId("win-up")).toHaveText("4 of 4 sandboxes up");
+  await expect(page.getByTestId("win-up")).toHaveText("4 of 4 up");
   await expect(page.getByTestId("win-last-reset-all")).toHaveText(/^Last reset all: \d\d:\d\d:\d\d UTC, 4 sandboxes, by you$/);
   expect((await mockWindows()).last_reset_all).toMatchObject({ sandboxes: 4 });
   for (const slot of SLOTS) expect(seconds(await page.getByTestId(`sandbox-desktop-in-${slot}`).textContent())).toBeGreaterThanOrEqual(2.9);
@@ -215,8 +215,9 @@ test("a sandbox lent to another viewer shows no panel and cannot be reset or tak
   await page.getByTestId("sandbox-take-win-4").click();
   await expect(page.getByTestId("win-panel")).toBeVisible();
   await expect(other.getByTestId("win-panel")).toHaveCount(0);
-  await expect(other.getByTestId("sandbox-lent-win-4")).toContainText(/^Lent to another viewer until \d\d:\d\d:\d\d UTC$/);
-  await expect(other.getByTestId("sandbox-take-win-4")).toBeDisabled();
+  await expect(other.getByTestId("sandbox-lent-win-4")).toContainText(/^Lent until \d\d:\d\d:\d\d UTC$/);
+  // the time it comes back stands where Take over was
+  await expect(other.getByTestId("sandbox-take-win-4")).toHaveCount(0);
   await expect(other.getByTestId("sandbox-hit-win-4")).toBeDisabled();
   await expect(other.getByTestId("sandbox-take-win-1")).toBeEnabled();
   await page.getByTestId("win-give-back").click();

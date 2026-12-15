@@ -2,8 +2,10 @@
 
 // Minecraft mode (`?mode=minecraft`): every server's world drawn in 3D from the tile's view socket
 // (minecraft-stage.ts; a flat map on the tile's own canvas where the browser has no WebGL2), with
-// the header's figures, Reset all, and per tile Reset, Fork and Take over. The server this viewer holds is driven from the keyboard (or the on-screen
-// buttons of a touch layout) over that tile's socket. The page measures the stage, ticks a clock
+// a line of figures, Join and Reset all in the row, and per tile Reset, Fork and Take over. With
+// more servers than are listed as tiles, every one is a cell of the field and six are drawn in
+// 3D. The server this viewer holds is driven from the keyboard (or the on-screen buttons of a
+// touch layout) over that tile's socket. The page measures the stage, ticks a clock
 // and draws the view model core/minecraft.ts computes; every word on it comes from there.
 
 import { PageCaption, RELEASE_HELD_EVENT } from "./Landing.tsx";
@@ -18,8 +20,6 @@ import {
   FIELD_LEGEND_YOUNG,
   FIELD_READOUT_H,
   FIELD_READOUT_H_NARROW,
-  FIELD_TEXT_H,
-  FIELD_TEXT_H_NARROW,
   moveCursor,
   scrollTo,
   type SampleSlot,
@@ -30,6 +30,7 @@ import {
   type DriveInput,
   type McRenderer,
   type MinecraftCard,
+  type MinecraftHeader,
   type MinecraftPanel,
   type MinecraftView,
 } from "../../core/index.ts";
@@ -67,6 +68,9 @@ declare global {
 
 const at = (b: Box): CSSProperties => ({ left: b.x, top: b.y, width: b.w, height: b.h });
 
+/** A reading without its workings: "5.1 per busy CPU" of "5.1 per busy CPU (100.0 of 192 busy)". */
+const brief = (x: string) => x.replace(/ \(.*\)$/, "");
+
 /** Keep a held button's or a drag's pointer: its release then reaches the element that took the press. */
 function capture(el: Element, pointerId: number): void {
   try {
@@ -76,80 +80,85 @@ function capture(el: Element, pointerId: number): void {
   }
 }
 
-function Caption({ c, onReset, onFork, onTake, onClose, onUnpin }: { c: MinecraftCard; onReset: () => void; onFork: () => void; onTake: () => void; onClose: () => void; onUnpin: () => void }) {
-  if (!c.caption) return null;
+/** What a tile can be asked to do, over the picture's lower edge: there under a pointer or the keyboard's focus, and always for a finger. */
+function Actions({ c, onReset, onFork, onTake, onClose }: { c: MinecraftCard; onReset: () => void; onFork: () => void; onTake: () => void; onClose: () => void }) {
+  if (!c.showActions) return null;
   return (
-    <div className={`mc-caption${c.compact ? " compact" : ""}`} style={at(c.caption)} data-testid={`mc-caption-${c.slot}`} data-mine={c.mine ? "true" : undefined} data-lent={c.lent ? "true" : undefined}>
-      <div className="row">
-        <strong className="slot" data-testid={`mc-slot-${c.slot}`}>
-          {c.slot}
-        </strong>
-        <span className="tps" data-testid={`mc-tps-${c.slot}`}>
-          {c.tps}
-        </span>
-        {c.upIn ? (
-          <span className="in" data-testid={`mc-up-in-${c.slot}`}>
-            {c.upIn}
-          </span>
-        ) : null}
-        {/* a server a viewer picked from the field: marked, and given back to the rotation here */}
-        {c.pinned && !c.opened ? (
-          <button type="button" className="btn mini pin" title="Picked from the field: it keeps this tile for a minute." onClick={onUnpin} data-testid={`mc-unpin-${c.slot}`}>
-            Unpin
-          </button>
-        ) : null}
-      </div>
-      {c.forkedFrom ? (
-        <p className="forked" title={c.forkSplit ?? undefined} data-testid={`mc-forked-${c.slot}`}>
-          {c.forkedFrom}
-          {c.forkSplit && !c.compact ? <span className="split"> ({c.forkSplit})</span> : null}
-        </p>
-      ) : null}
-      {c.showActions ? (
-        <div className="buttons" role="group" aria-label={`${c.slot} actions`}>
-          <button type="button" className="btn" disabled={c.reset.disabled} title={c.reset.title ?? undefined} onClick={onReset} data-testid={`mc-reset-${c.slot}`}>
-            {c.reset.label}
-          </button>
-          <button type="button" className="btn" disabled={c.fork.disabled} title={c.fork.title ?? undefined} onClick={onFork} data-testid={`mc-fork-${c.slot}`}>
-            {c.fork.label}
-          </button>
-          <button type="button" className="btn" disabled={c.take.disabled} title={c.take.title ?? undefined} onClick={onTake} data-testid={`mc-take-${c.slot}`}>
-            {c.take.label}
-          </button>
-          {c.opened ? (
-            <button type="button" className="btn" onClick={onClose} data-testid="mc-close">
-              All servers
-            </button>
-          ) : null}
-        </div>
-      ) : null}
-      {c.note ? (
-        <p className="note" data-testid={`mc-note-${c.slot}`}>
-          {c.note}
-        </p>
-      ) : null}
-      {c.about ? (
-        <p className="about" data-testid={`mc-about-${c.slot}`}>
-          {c.about}
-        </p>
-      ) : null}
-      {!c.compact && c.lentText ? (
-        <p className="lent" data-testid={`mc-lent-${c.slot}`}>
-          {c.lentText}
-        </p>
-      ) : null}
-      {!c.compact && !c.lentText && c.join ? (
-        <p className="join" data-testid={`mc-join-${c.slot}`}>
-          {c.join}
-        </p>
+    <div className="buttons" role="group" aria-label={`${c.slot} actions`} data-testid={`mc-actions-${c.slot}`}>
+      <button type="button" className="btn" disabled={c.reset.disabled} title={c.reset.title ?? undefined} onClick={onReset} data-testid={`mc-reset-${c.slot}`}>
+        {c.reset.label}
+      </button>
+      <button type="button" className="btn" disabled={c.fork.disabled} title={c.fork.title ?? undefined} onClick={onFork} data-testid={`mc-fork-${c.slot}`}>
+        {c.fork.label}
+      </button>
+      <button type="button" className="btn" disabled={c.take.disabled} title={c.take.title ?? undefined} onClick={onTake} data-testid={`mc-take-${c.slot}`}>
+        {c.take.label}
+      </button>
+      {c.opened ? (
+        <button type="button" className="btn" onClick={onClose} data-testid="mc-close">
+          All servers
+        </button>
       ) : null}
     </div>
   );
 }
 
-/** One line for Java Edition players: the client, one server's address to copy, and where the others' are. */
-function JoinLine({ join }: { join: { label: string; address: string } }) {
+function Caption({ c, onUnpin }: { c: MinecraftCard; onUnpin: () => void }) {
+  if (!c.caption) return null;
+  return (
+    <div className={`mc-caption${c.compact ? " compact" : ""}`} style={at(c.caption)} data-testid={`mc-caption-${c.slot}`} data-mine={c.mine ? "true" : undefined} data-lent={c.lent ? "true" : undefined}>
+      <strong className="slot" data-testid={`mc-slot-${c.slot}`}>
+        {c.slot}
+      </strong>
+      <span className="tps" data-testid={`mc-tps-${c.slot}`}>
+        {c.tps}
+      </span>
+      {c.upIn ? (
+        <span className="in" data-testid={`mc-up-in-${c.slot}`}>
+          {c.upIn}
+        </span>
+      ) : null}
+      {c.join ? (
+        <span className="join" data-testid={`mc-join-${c.slot}`}>
+          {c.join}
+        </span>
+      ) : null}
+      {/* a server a viewer picked from the field: marked, and given back to the rotation here */}
+      {c.pinned && !c.opened ? (
+        <button type="button" className="btn mini pin" title="Picked from the field: it keeps this tile for a minute." onClick={onUnpin} data-testid={`mc-unpin-${c.slot}`}>
+          Unpin
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+/** For Java Edition players: a button in the row, and under it the version, one server's address to copy, and where the others' are. */
+function Join({ join }: { join: NonNullable<MinecraftHeader["join"]> }) {
+  const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
+  const root = useRef<HTMLDivElement | null>(null);
+  const button = useRef<HTMLButtonElement | null>(null);
+  // Escape, or a press anywhere else, closes it.
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.code !== "Escape") return;
+      // this panel's Escape, not the opened or held server's
+      e.stopImmediatePropagation();
+      setOpen(false);
+      button.current?.focus();
+    };
+    const onDown = (e: PointerEvent) => {
+      if (!root.current?.contains(e.target as Node)) setOpen(false);
+    };
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("pointerdown", onDown);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("pointerdown", onDown);
+    };
+  }, [open]);
   const copy = () => {
     void navigator.clipboard?.writeText(join.address).then(
       () => {
@@ -160,14 +169,30 @@ function JoinLine({ join }: { join: { label: string; address: string } }) {
     );
   };
   return (
-    <p className="mc-join" data-testid="mc-join">
-      <span className="label">{join.label}</span>
-      <code data-testid="mc-join-address">{join.address}</code>
-      <button type="button" className="btn mini" onClick={copy} data-testid="mc-join-copy">
-        {copied ? "Copied" : "Copy"}
+    <div ref={root} className="mc-join">
+      <button ref={button} type="button" className="btn accent" aria-expanded={open} aria-controls={open ? "mc-join-panel" : undefined} onClick={() => setOpen((o) => !o)} data-testid="mc-join">
+        Join
       </button>
-      <span className="mc-hint" data-testid="mc-join-hint">Each server's own address is under its tile.</span>
-    </p>
+      {open ? (
+        <section id="mc-join-panel" className="mc-join-panel" aria-label="Join a server" data-testid="mc-join-panel">
+          <p>
+            Join with <strong>{join.version}</strong>:
+          </p>
+          <p className="address">
+            <code data-testid="mc-join-address">{join.address}</code>
+            <button type="button" className="btn" onClick={copy} data-testid="mc-join-copy">
+              {copied ? "Copied" : "Copy"}
+            </button>
+          </p>
+          <p className="fine">Open a server to see its own address.</p>
+          {join.server ? (
+            <p className="fine" data-testid="mc-server">
+              {join.server}
+            </p>
+          ) : null}
+        </section>
+      ) : null}
+    </div>
   );
 }
 
@@ -613,7 +638,7 @@ export function Minecraft({ coordUrl, directUrl }: { coordUrl: string; directUrl
       // The field: every server a cell, on its one canvas.
       const f = v?.field;
       if (f && f.layout && fieldCanvas.current) {
-        fieldPainter.paint(fieldCanvas.current, { layout: f.layout, cells: f.cells, shown: f.shown, pinned: f.pinned, cursor: cursorRef.current, dpr, reducedMotion }, localNow());
+        fieldPainter.paint(fieldCanvas.current, { layout: f.layout, cells: f.cells, shown: f.shown, pinned: f.pinned, fork: f.fork, cursor: cursorRef.current, dpr, reducedMotion }, localNow());
       }
       if (v && renderer === "flat") {
         for (const c of v.cards) {
@@ -697,29 +722,28 @@ export function Minecraft({ coordUrl, directUrl }: { coordUrl: string; directUrl
             <button type="button" className="btn quiet" disabled={view.resetAll.disabled || resetAllPending} onClick={() => void client.act("minecraft_reset", { all: true })} data-testid="mc-reset-all">
               {view.resetAll.label}
             </button>
+            {h?.join ? <Join join={h.join} /> : null}
           </div>
         </header>
-        <div className="win-top">
-          {h ? (
-            <div className="win-stats" data-testid="mc-stats">
+        {h && !fieldView ? (
+          <div className="win-top">
+            <p className="facts" data-testid="mc-stats">
               <span data-testid="mc-up">{h.up}</span>
-              {h.server ? <span data-testid="mc-server">{h.server}</span> : null}
               <span data-testid="mc-median">{h.median}</span>
               <span data-testid="mc-slowest">{h.slowest}</span>
-              {h.lastFork ? <span data-testid="mc-last-fork">{h.lastFork}</span> : null}
-              {h.lastResetAll ? <span data-testid="mc-last-reset-all">{h.lastResetAll}</span> : null}
-            </div>
-          ) : null}
-          {h?.join ? <JoinLine join={h.join} /> : null}
-          {h?.drawn ? (
-            <p className="mc-drawn" data-testid="mc-drawn">
-              {h.drawn}
+              {h.event ? <span className="event" data-testid="mc-event">{h.event}</span> : null}
             </p>
-          ) : null}
-        </div>
+          </div>
+        ) : null}
         <div ref={stageRef} className="win-stage" data-testid="mc-stage" />
         <footer className="page-foot">
-          <PageCaption title={view.title} landing={view.landing} />
+          <PageCaption title={view.title} landing={view.landing}>
+            {h?.note ? (
+              <p className="fine" data-testid="mc-note">
+                {h.note}
+              </p>
+            ) : null}
+          </PageCaption>
         </footer>
       </main>
       {view.banner ? (
@@ -740,37 +764,44 @@ export function Minecraft({ coordUrl, directUrl }: { coordUrl: string; directUrl
       <div className="win-layer mc-layer" data-renderer={renderer ?? undefined} data-testid="mc-layer">
         {/* one WebGL canvas under every tile: each world is drawn into its tile's rectangle */}
         {renderer !== "flat" || lost ? <canvas ref={glRef} className="mc-gl" aria-hidden="true" style={stage && renderer !== "flat" ? at(stage) : { display: "none" }} data-testid="mc-gl" /> : null}
-        {fieldView && fieldView.box && fieldView.grid && fieldView.layout ? (
-          <section className="mc-field" style={at(fieldView.box)} aria-label="Every server" data-testid="mc-field">
-            <div className="mc-field-text" style={{ height: narrow ? FIELD_TEXT_H_NARROW : FIELD_TEXT_H }}>
-              <p className="servers" data-testid="mc-field-servers">
-                {fieldView.headline.servers}
-              </p>
-              <p data-testid="mc-field-states">{fieldView.headline.states}</p>
-              {/* a phone has room for three lines: the two readings share one, without their workings, and a reset's count takes its place while it runs */}
-              {narrow ? (
-                (fieldView.headline.perCpu || fieldView.headline.perGib) && !fieldView.wave ? (
-                  <p data-testid="mc-field-density">
-                    {[fieldView.headline.perCpu, fieldView.headline.perGib]
-                      .filter((x) => x !== null)
-                      .map((x) => x.replace(/ \(.*\)$/, ""))
-                      .join(" · ")}
-                  </p>
-                ) : null
+        {fieldView && fieldView.head && h ? (
+          <div className="mc-head" style={at(fieldView.head)}>
+            <p className="servers" data-testid="mc-field-servers">
+              {fieldView.headline.servers}
+            </p>
+            {/* one line: the states, then what is happening, and otherwise the figures */}
+            <p className="facts" data-testid="mc-field-facts">
+              <span data-testid="mc-field-states">{fieldView.headline.states}</span>
+              {fieldView.wave ? (
+                <span className="event" data-testid="mc-wave">
+                  {fieldView.wave.text}
+                </span>
+              ) : h.event ? (
+                <span className="event" data-testid="mc-event">
+                  {h.event}
+                </span>
               ) : (
                 <>
-                  {fieldView.headline.perCpu ? <p data-testid="mc-field-density">{fieldView.headline.perCpu}</p> : null}
-                  {fieldView.headline.perGib ? <p data-testid="mc-field-density-mem">{fieldView.headline.perGib}</p> : null}
+                  {narrow ? null : <span data-testid="mc-median">{h.median}</span>}
+                  {narrow ? null : <span data-testid="mc-slowest">{h.slowest}</span>}
+                  {fieldView.headline.perCpu ? (
+                    <span title={fieldView.headline.perCpu} data-testid="mc-field-density">
+                      {brief(fieldView.headline.perCpu)}
+                    </span>
+                  ) : null}
+                  {fieldView.headline.perGib ? (
+                    <span title={fieldView.headline.perGib} data-testid="mc-field-density-mem">
+                      {brief(fieldView.headline.perGib)}
+                    </span>
+                  ) : null}
+                  {fieldView.headline.tps && !narrow ? <span data-testid="mc-field-tps">{fieldView.headline.tps}</span> : null}
                 </>
               )}
-              {fieldView.wave ? (
-                <p className="wave" data-testid="mc-wave">
-                  {fieldView.wave.text}
-                </p>
-              ) : fieldView.headline.tps && !narrow ? (
-                <p data-testid="mc-field-tps">{fieldView.headline.tps}</p>
-              ) : null}
-            </div>
+            </p>
+          </div>
+        ) : null}
+        {fieldView && fieldView.box && fieldView.grid && fieldView.layout ? (
+          <section className="mc-field" style={at(fieldView.box)} aria-label="Every server" data-testid="mc-field">
             {/* one canvas for every cell; it scrolls when the cells do not fit */}
             <div ref={fieldScroll} className="mc-field-scroll" style={{ maxHeight: fieldView.grid.h }} data-scrolls={fieldView.layout.scrolls ? "true" : undefined}>
               <canvas
@@ -797,26 +828,32 @@ export function Minecraft({ coordUrl, directUrl }: { coordUrl: string; directUrl
                 onKeyDown={onFieldKey}
               />
             </div>
-            {/* what the pointed cell is, a step to the next server either way, and the pick: the way in for a finger, which a 9 px cell is too small for */}
+            {/* what the pointed cell is. A finger's tap only points (a cell is smaller than a fingertip): then the servers beside it are a step away, and a button brings the one it hit into 3D */}
             <div className={`mc-field-readout${fieldTouch ? " touch" : ""}`} style={{ height: fieldTouch ? FIELD_READOUT_H_NARROW : FIELD_READOUT_H }}>
-              <button type="button" className="btn mini" aria-label="Previous server" onClick={() => step("ArrowLeft")} data-testid="mc-cell-prev">
-                ‹
-              </button>
-              <button type="button" className="btn mini" aria-label="Next server" onClick={() => step("ArrowRight")} data-testid="mc-cell-next">
-                ›
-              </button>
+              {fieldTouch && pointed ? (
+                <>
+                  <button type="button" className="btn mini" aria-label="Previous server" onClick={() => step("ArrowLeft")} data-testid="mc-cell-prev">
+                    ‹
+                  </button>
+                  <button type="button" className="btn mini" aria-label="Next server" onClick={() => step("ArrowRight")} data-testid="mc-cell-next">
+                    ›
+                  </button>
+                </>
+              ) : null}
               <p id="mc-cell-readout" data-testid="mc-cell-readout" aria-live="polite">
-                {pointed ? cellText(pointed, fieldTouch) : fieldTouch ? "Tap a server, or step to one." : "Pick a server to see it in 3D."}
+                {pointed ? cellText(pointed, fieldTouch) : fieldTouch ? "Tap a square to see which server it is." : "Click a square to see that server in 3D."}
               </p>
-              {pointed && pointedPinned ? (
-                <button type="button" className="btn mini" onClick={() => unpin(pointed.n)} data-testid="mc-cell-unpin">
-                  Unpin
-                </button>
-              ) : (
-                <button type="button" className="btn mini" disabled={!pointed} onClick={() => pick(cursor)} data-testid="mc-cell-show">
-                  Show
-                </button>
-              )}
+              {fieldTouch && pointed ? (
+                pointedPinned ? (
+                  <button type="button" className="btn mini" onClick={() => unpin(pointed.n)} data-testid="mc-cell-unpin">
+                    Unpin
+                  </button>
+                ) : (
+                  <button type="button" className="btn mini" onClick={() => pick(cursor)} data-testid="mc-cell-show">
+                    See in 3D
+                  </button>
+                )
+              ) : null}
             </div>
             <p className="mc-field-legend" style={{ height: FIELD_LEGEND_H }} data-testid="mc-field-legend">
               {FIELD_LEGEND.map((l) => (
@@ -837,7 +874,7 @@ export function Minecraft({ coordUrl, directUrl }: { coordUrl: string; directUrl
           c.box ? (
             <div
               key={c.id}
-              className={`mc-tile${c.mine ? " mine" : ""}${renderer === "3d" ? " gl" : ""}${c.flight ? " taking" : ""}`}
+              className={`mc-tile${c.compact || fieldView?.head ? " small" : ""}${c.opened ? " opened" : ""}${c.mine ? " mine" : ""}${renderer === "3d" ? " gl" : ""}${c.flight ? " taking" : ""}`}
               style={at(c.box)}
               data-testid={`mc-tile-${c.slot}`}
               data-phase={c.dark ? "dark" : "live"}
@@ -876,10 +913,24 @@ export function Minecraft({ coordUrl, directUrl }: { coordUrl: string; directUrl
               <span id={`mc-desc-${c.slot}`} className="sr-only" data-testid={`mc-desc-${c.slot}`}>
                 {c.ariaLabel}
               </span>
-              {/* a copy's count of the columns that differ from its source, in the colour they are outlined in */}
-              {!c.dark && c.diff ? (
-                <span className="diff" data-testid={`mc-diff-${c.slot}`}>
-                  {c.diff}
+              {!c.dark && (c.forkedFrom || c.lentText) ? (
+                <span className="tags">
+                  {c.lentText ? (
+                    <span className="tag lent" data-testid={`mc-lent-${c.slot}`}>
+                      {c.lentText}
+                    </span>
+                  ) : null}
+                  {c.forkedFrom ? (
+                    <span className="tag" title={c.forkSplit ?? undefined} data-testid={`mc-forked-${c.slot}`}>
+                      {c.forkedFrom}
+                    </span>
+                  ) : null}
+                  {/* a copy's count of the columns that differ from its source, in the colour they are outlined in */}
+                  {c.diff ? (
+                    <span className="tag diff" data-testid={`mc-diff-${c.slot}`}>
+                      {c.diff}
+                    </span>
+                  ) : null}
                 </span>
               ) : null}
               {!c.dark && c.stream ? (
@@ -906,19 +957,18 @@ export function Minecraft({ coordUrl, directUrl }: { coordUrl: string; directUrl
                   ) : null}
                 </span>
               ) : null}
+              <Actions
+                c={c}
+                onReset={() => void client.act("minecraft_reset", { slot: c.slot })}
+                onFork={() => void client.act("minecraft_fork", { slot: c.slot })}
+                onTake={() => void client.act("claim_minecraft", { slot: c.slot })}
+                onClose={() => setOpened(null)}
+              />
             </div>
           ) : null,
         )}
         {view.cards.map((c) => (
-          <Caption
-            key={c.id}
-            c={c}
-            onReset={() => void client.act("minecraft_reset", { slot: c.slot })}
-            onFork={() => void client.act("minecraft_fork", { slot: c.slot })}
-            onTake={() => void client.act("claim_minecraft", { slot: c.slot })}
-            onClose={() => setOpened(null)}
-            onUnpin={() => unpin(Number(c.slot.slice(3)))}
-          />
+          <Caption key={c.id} c={c} onUnpin={() => unpin(Number(c.slot.slice(3)))} />
         ))}
         {/* the frames of forks in flight (minecraft-stage.ts adds and moves them) */}
         <div ref={flightsRef} className="mc-flights" />

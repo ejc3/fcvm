@@ -20,11 +20,11 @@ export const NO_WINDOWS = "This fleet runs no Windows sandboxes.";
 /** Between two tiles, CSS pixels. */
 export const WINDOWS_TILE_GAP = 12;
 /**
- * Room under a tile, CSS pixels: on a wide screen one row (slot, time to desktop, Take over)
- * and a line for a borrow; on a phone the row wraps under the slot; compact is a column of
- * smaller words. The edition and the evaluation notice are said once, in the header.
+ * Room under a tile, CSS pixels: on a wide screen one row (slot, time to desktop, then the
+ * borrow or Take over); on a phone the row wraps under the slot; compact is a column of
+ * smaller words. The edition and the evaluation notice are said once, in the page's caption.
  */
-export const WINDOWS_CAPTION_H = 52;
+export const WINDOWS_CAPTION_H = 32;
 export const WINDOWS_CAPTION_H_NARROW = 72;
 export const WINDOWS_CAPTION_H_COMPACT = 70;
 /** A caption narrower than this is compact: its words smaller, in a column. */
@@ -285,7 +285,7 @@ export interface WindowCard {
   /** Clicking the tile resets this sandbox. */
   reset: { label: string; disabled: boolean };
   take: { label: string; disabled: boolean; title: string | null };
-  /** "Lent to another viewer until 12:03:20 UTC" or "Yours". */
+  /** "Lent until 12:03:20 UTC" or "Yours". */
   lentText: string | null;
   mine: boolean;
   lent: boolean;
@@ -293,14 +293,16 @@ export interface WindowCard {
 }
 
 export interface WindowsHeader {
-  /** "Windows Server 2025 evaluation, for demonstration only": once on the page, here. */
-  label: string;
+  /** The page's line of facts: "8 of 8 up", "median 3.24 s to desktop", "slowest 3.38 s". */
   up: string;
   median: string;
   slowest: string;
-  lastResetAll: string;
-  /** The image's edition, build and age. */
+  /** In the page's caption: "Windows Server 2025 evaluation, for demonstration only", once on the page. */
+  label: string;
+  /** In the caption: the image's edition, build and age. */
   image: string | null;
+  /** In the caption, once someone has used it. */
+  lastResetAll: string | null;
   warning: string | null;
   refused: string | null;
   /** While the gold snapshot builds or after it failed. */
@@ -368,12 +370,12 @@ function headerOf(w: Windows, you: string | null): WindowsHeader {
   const days = img === null ? 0 : img.age_days;
   return {
     label: w.label,
-    up: `${up} of ${w.tiles.length} ${w.tiles.length === 1 ? "sandbox" : "sandboxes"} up`,
-    median: `Median time to desktop ${median === null ? "--" : hundredthsText(median)}`,
-    slowest: `Slowest ${times.length === 0 ? "--" : hundredthsText(Math.max(...times))}`,
+    up: `${up} of ${w.tiles.length} up`,
+    median: `median ${median === null ? "--" : hundredthsText(median)} to desktop`,
+    slowest: `slowest ${times.length === 0 ? "--" : hundredthsText(Math.max(...times))}`,
     lastResetAll:
       w.last_reset_all === null
-        ? "Reset all: not used yet"
+        ? null
         : `Last reset all: ${fmt.utcClock(w.last_reset_all.clicked_at)} UTC, ${w.last_reset_all.sandboxes} ${w.last_reset_all.sandboxes === 1 ? "sandbox" : "sandboxes"}, by ${who(w.last_reset_all.by, you)}`,
     image: img === null ? null : `${img.edition}, build ${img.build}, ${days} ${days === 1 ? "day" : "days"} old`,
     warning: img?.warning ?? null,
@@ -455,7 +457,7 @@ export function windowsView(inp: WindowsInput): WindowsView {
       showTake: !(p?.compact === true && panelOpen),
       reset: { label: `Reset ${slot}`, disabled: !online || t.borrowed !== null },
       take: { label: "Take over", disabled: !online || !running || link !== null || t.borrowed !== null || held !== null, title: takeTitle },
-      lentText: mine(t) ? "Yours" : lentToOther ? `Lent to another viewer until ${fmt.utcClock(t.borrowed!.until)} UTC` : null,
+      lentText: mine(t) ? "Yours" : lentToOther ? `Lent until ${fmt.utcClock(t.borrowed!.until)} UTC` : null,
       mine: mine(t),
       lent: lentToOther,
       ariaLabel: `${slot}, ${state}${mine(t) ? ", your sandbox" : lentToOther ? ", lent" : ""}. ${t.borrowed !== null ? "It cannot be reset while it is lent." : "Click to reset it."}`,

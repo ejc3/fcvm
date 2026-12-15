@@ -19,13 +19,16 @@ const LINES: Record<LandingPage, string> = {
   minecraft: "Each tile is a Minecraft server in its own virtual machine, restored from one snapshot with its world loaded.",
 };
 
+/** What the Minecraft page draws from the servers' data, and what it fills in. */
+export const MC_DRAWN_NOTE = "The 3D view is drawn from each column's top block; trunks are filled in, and so are the forest floor and lake beds of a server that does not send them.";
+
 /** The panel's sentences after the shared line. Only what the line and the labelled controls on the page do not say. */
 const ADDED: Record<LandingPage, string[]> = {
   wall: ["Press Restart all and compare how long each side takes to come back."],
   phones: ["Together they draw one scene. Open a phone to see how long its restore took, or take it over for a short time."],
   potato: ["The hold gets a tenth shorter each lap, until a player is still waking when the ball arrives."],
   windows: ["Click a tile to reset it, or take one over for a fixed set of actions."],
-  minecraft: ["Fork copies a running server's world into the next server on its host. A Java Edition client can join at the address shown."],
+  minecraft: ["Fork copies a running server's world into the next server on its host. A Java Edition client can join one: Join has the address.", MC_DRAWN_NOTE],
 };
 
 /** What a legend entry draws: a tile in a phase (with the ball when it holds it), or one of the Hold card's marks. */

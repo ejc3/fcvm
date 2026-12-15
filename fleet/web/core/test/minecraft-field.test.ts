@@ -14,6 +14,8 @@ import {
   fieldLayout,
   FIELD_MIN_CELL,
   FIELD_TILES,
+  FLASH_MS,
+  FORK_LINE_MS,
   BACK_HOLD_S,
   moveCursor,
   PIN_MS,
@@ -112,7 +114,7 @@ describe("the field's cells", () => {
     // a slow server is not the colour of one that keeps up
     expect(cellColor(slow!)).not.toEqual(CELL_RUNNING);
     expect(cellColor(slow!)[0]).toBeGreaterThan(cellColor(ok!)[0]);
-    // a server just back is lifted toward white and fades over its first minute; an age that was not read lifts nothing
+    // a server just back glows and fades over its first minute; an age that was not read lifts nothing
     expect(youngLift({ ...ok!, ageS: 0 })).toBeCloseTo(YOUNG_LIFT);
     expect(youngLift({ ...ok!, ageS: 30 })).toBeCloseTo(YOUNG_LIFT / 2);
     expect([youngLift({ ...ok!, ageS: 60 }), youngLift({ ...ok!, ageS: null }), youngLift({ ...ok!, phase: "restoring", ageS: 0 })]).toEqual([0, 0, 0]);
@@ -120,31 +122,33 @@ describe("the field's cells", () => {
 });
 
 describe("the field's layout", () => {
-  it("fits hundreds of cells on a laptop without scrolling, with the largest whole cell that fits", () => {
-    for (const n of [64, 256, 512]) {
-      const l = fieldLayout({ w: 520, h: 520 }, n);
-      expect(l.scrolls, String(n)).toBe(false);
-      expect(l.cols * l.rows).toBeGreaterThanOrEqual(n);
-      expect(l.h).toBeLessThanOrEqual(520);
-      // one size larger would not fit
-      const bigger = l.cell + 1;
-      expect(Math.ceil(n / Math.floor(520 / bigger)) * bigger > 520 || bigger > 28, String(n)).toBe(true);
+  it("fills a laptop's field without scrolling, near square, with the last row full or nearly", () => {
+    const area = { w: 820, h: 500 };
+    for (const n of [17, 64, 100, 128, 200, 256, 384, 512]) {
+      const l = fieldLayout(area, n);
+      const why = `${n}: ${l.cols} x ${l.rows} of ${l.cellW} x ${l.cellH}`;
+      expect(l.scrolls, why).toBe(false);
+      expect(l.cols * l.rows, why).toBeGreaterThanOrEqual(n);
+      expect([l.w <= area.w, l.h <= area.h], why).toEqual([true, true]);
+      expect((l.w * l.h) / (area.w * area.h), why).toBeGreaterThan(0.8);
+      expect(l.cellW / l.cellH, why).toBeGreaterThan(0.7);
+      expect(l.cellW / l.cellH, why).toBeLessThan(2);
+      expect((l.cols * l.rows - n) / l.cols, why).toBeLessThan(0.4);
     }
-    expect(fieldLayout({ w: 520, h: 520 }, 512).cell).toBe(22);
-    expect(fieldLayout({ w: 520, h: 520 }, 8).cell).toBe(28);
+    // a host's 64, and two hosts' and four hosts': every row full
+    expect([64, 128, 256, 512].map((n) => fieldLayout(area, n)).map((l) => l.cols * l.rows)).toEqual([64, 128, 256, 512]);
   });
 
   it("scrolls on a phone rather than shrink a cell below what a finger can pick", () => {
     const l = fieldLayout({ w: 390, h: 90 }, 512);
     expect(fieldLayout({ w: 390, h: 120 }, 512).scrolls).toBe(false);
-    expect([l.cell, l.scrolls]).toEqual([FIELD_MIN_CELL, true]);
+    expect([l.cellW, l.cellH, l.scrolls]).toEqual([FIELD_MIN_CELL, FIELD_MIN_CELL, true]);
     expect(l.w).toBeLessThanOrEqual(390);
     expect(l.h).toBe(Math.ceil(512 / l.cols) * FIELD_MIN_CELL);
   });
 
   it("finds the cell under a point, and none beyond the last", () => {
-    const l = fieldLayout({ w: 100, h: 100 }, 7);
-    expect([l.cell, l.cols]).toEqual([28, 3]);
+    const l = { cellW: 28, cellH: 28, cols: 3, rows: 3, w: 84, h: 84, scrolls: false };
     expect(cellAt(l, 7, 0, 0)).toBe(0);
     expect(cellAt(l, 7, 29, 29)).toBe(4);
     expect(cellAt(l, 7, 83, 0)).toBe(2);
@@ -153,7 +157,7 @@ describe("the field's layout", () => {
     expect(cellAt(l, 7, 0, 56)).toBe(6);
     expect(cellAt(l, 7, 30, 56)).toBeNull();
     expect(cellAt(l, 7, -1, 0)).toBeNull();
-    expect(cellBox(l, 4)).toEqual({ x: 28, y: 28, w: 27, h: 27 });
+    expect(cellBox(l, 4)).toEqual({ x: 28, y: 28, w: 26, h: 26 });
   });
 });
 
@@ -161,13 +165,13 @@ describe("the field's painter", () => {
   /** A canvas that counts what is drawn on it. */
   const canvas = () => {
     const ops: string[] = [];
-    const ctx = { setTransform() {}, clearRect() {}, fillRect: () => ops.push("fill"), strokeRect: () => ops.push("stroke"), fillStyle: "", strokeStyle: "", lineWidth: 0 };
+    const ctx = { setTransform() {}, clearRect() {}, fillRect: () => ops.push("fill"), strokeRect: () => ops.push("stroke"), fillText: () => ops.push("text"), beginPath() {}, moveTo() {}, lineTo() {}, stroke: () => ops.push("line"), arc() {}, fill() {}, fillStyle: "", strokeStyle: "", lineWidth: 0 };
     return { width: 0, height: 0, getContext: () => ctx, ops } as unknown as HTMLCanvasElement & { ops: string[] };
   };
 
   it("paints a canvas it has not painted, though nothing in the field changed", () => {
     const painter = new McField();
-    const paint = { layout: fieldLayout({ w: 400, h: 300 }, 64), cells: running(64), shown: [1, 2], pinned: [2], cursor: null, dpr: 1, reducedMotion: true };
+    const paint = { layout: fieldLayout({ w: 400, h: 300 }, 64), cells: running(64), shown: [1, 2], pinned: [2], fork: null, cursor: null, dpr: 1, reducedMotion: true };
     const a = canvas();
     expect(painter.paint(a, paint, 0)).toBe(true);
     // nothing changed: nothing is painted, with motion reduced or not
@@ -176,7 +180,8 @@ describe("the field's painter", () => {
     // is blank: the same field is painted on it at once.
     const b = canvas();
     expect(painter.paint(b, paint, 2000)).toBe(true);
-    expect(b.ops.filter((o) => o === "fill")).toHaveLength(64);
+    // each cell, and the mark of a server that keeps up
+    expect(b.ops.filter((o) => o === "fill")).toHaveLength(2 * 64);
     // the two servers in 3D tiles are ringed
     expect(b.ops.filter((o) => o === "stroke")).toHaveLength(2);
     expect([painter.paints, painter.lastCells]).toEqual([2, 64]);
@@ -184,12 +189,39 @@ describe("the field's painter", () => {
     // a pick changes a ring's colour: painted again
     expect(painter.paint(b, { ...paint, pinned: [] }, 4000)).toBe(true);
   });
+
+  it("shows a restore and a fork as they happen, and is still again after", () => {
+    const painter = new McField();
+    let ops: string[] = [];
+    const strokes = () => ops.filter((o) => o === "stroke").length;
+    const at = (over: Partial<Parameters<McField["paint"]>[1]>, now: number) => {
+      const c = canvas();
+      painter.paint(c, { layout: fieldLayout({ w: 400, h: 300 }, 64), cells: running(64), shown: [], pinned: [], fork: null, cursor: null, dpr: 1, reducedMotion: false, ...over }, now);
+      ops = c.ops;
+      return c.ops.filter((o) => o !== "text").length;
+    };
+    const old = { from: 1, to: 2, at: 1 };
+    // a fork from before the page opened is not drawn
+    expect(at({ fork: old }, 0)).toBe(128);
+    // restoring: dim, and a second fill for how far it is
+    const away = running(64).map((c) => (c.n === 9 ? { ...c, phase: "restoring" as const } : c));
+    expect(at({ fork: old, cells: away }, 100)).toBe(128);
+    expect(strokes()).toBe(0);
+    // back: white, with one ring over its neighbours, until FLASH_MS has passed
+    expect(at({ fork: old }, 1000)).toBe(128);
+    expect(strokes()).toBe(1);
+    expect(at({ fork: old }, 1000 + FLASH_MS + 1)).toBe(128);
+    // a new fork: a line, and its source outlined, for FORK_LINE_MS
+    const fork = { from: 3, to: 40, at: 5000 };
+    expect(at({ fork }, 5100)).toBe(130);
+    expect(at({ fork }, 5100 + FORK_LINE_MS + 1)).toBe(128);
+  });
 });
 
 describe("the field's cursor", () => {
   it("moves one cell or one row, and stays put at every edge", () => {
     // 23 cells, 5 to a row: four whole rows and a last row of three
-    const l = { cell: 10, cols: 5, rows: 5, w: 50, h: 50, scrolls: false };
+    const l = { cellW: 10, cellH: 10, cols: 5, rows: 5, w: 50, h: 50, scrolls: false };
     const go = (from: number | null, key: "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown") => moveCursor(l, 23, from, key);
     expect([go(null, "ArrowRight"), go(null, "ArrowUp")]).toEqual([0, 0]);
     expect([go(7, "ArrowLeft"), go(7, "ArrowRight"), go(7, "ArrowUp"), go(7, "ArrowDown")]).toEqual([6, 8, 2, 12]);
@@ -201,7 +233,7 @@ describe("the field's cursor", () => {
   });
 
   it("scrolls a field just far enough to show the cursor's cell whole", () => {
-    const l = { cell: 10, cols: 5, rows: 20, w: 50, h: 200, scrolls: true };
+    const l = { cellW: 10, cellH: 10, cols: 5, rows: 20, w: 50, h: 200, scrolls: true };
     // 60 px in view from 40: rows 4 to 9
     expect(scrollTo(l, 5 * 5, 40, 60)).toBe(40);
     expect(scrollTo(l, 2 * 5, 40, 60)).toBe(20);
@@ -375,7 +407,7 @@ describe("the headline", () => {
     const statuses = { aaaaaaaaaaaa: status(rows) };
     const h = fieldHeadline(f, fieldCells(f, statuses, NOW), statuses, NOW);
     expect(h).toEqual({
-      servers: "512 servers on one host",
+      servers: "512 servers · 1 host",
       states: "500 running · 10 restoring · 2 not reported",
       perCpu: "5.0 per busy CPU (100.0 of 192 busy)",
       perGib: "2.5 per GiB in use (200 GiB)",
@@ -388,7 +420,7 @@ describe("the headline", () => {
     expect(b.states).toBe("500 running · 10 restoring · 2 not reported");
     // no rows at all: no count, never "0 running" that nobody read
     const none = fieldHeadline(f, fieldCells(f, {}, NOW), {}, NOW);
-    expect(none).toEqual({ servers: "512 servers on one host", states: "not reported yet", perCpu: null, perGib: null, tps: null });
+    expect(none).toEqual({ servers: "512 servers · 1 host", states: "not reported yet", perCpu: null, perGib: null, tps: null });
     expect(unreported(f, fieldCells(f, {}, NOW), {}, NOW)).toBe("not reported yet");
     // rows that stopped coming: how long ago, by the page's clock
     const later = NOW + STATUS_STALE_MS + 3200;

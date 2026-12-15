@@ -81,7 +81,7 @@
 .potato-ladder { gap: 14px; }
 .potato-chart svg { width: 100%; height: auto; display: block; overflow: visible; }
 .potato-chart text { font: 400 14px var(--mono); fill: var(--muted); }
-.potato-chart .k-label { fill: var(--p-short); }
+.potato-chart .k-label { font-family: var(--sans); fill: var(--p-short); }
 .potato-chart .axis { stroke: var(--p-track); stroke-width: 1; }
 .potato-chart .k-line { stroke: var(--p-short); stroke-width: 1.5; stroke-dasharray: 5 4; }
 .potato-chart .steps { fill: none; stroke: var(--fcvm); stroke-width: 2; }
