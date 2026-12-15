@@ -103,6 +103,7 @@ function potato(over: Partial<Potato> = {}): Potato {
     size: 4,
     colours: 12,
     capacity: 96,
+    snapshot: null,
     cpus: null,
     confined: null,
     next_round_at: null,
@@ -728,6 +729,19 @@ describe("Faster and Restart", () => {
 });
 
 describe("the view", () => {
+  it("says what the host makes before the first player can start, and not that a catch is awaited", () => {
+    const first: PotatoRound = { ...potato().round!, seq: null };
+    const during = (step: string) => potatoView(input(stateWith(potato({ round: first, snapshot: { step, at: T - 3_000 } }))));
+    expect(during("boot").making!.line).toBe("starting it, 3 s");
+    expect(during("save").making!.line).toBe("saving it, 3 s");
+    expect(during("retry").making!.line).toContain("next try");
+    expect(during("boot").ring!.caption).toBe("Making the machine every player is a copy of: starting it, 3 s");
+    expect(during("boot").cpuSlots).toBeNull();
+    const after = potatoView(input(stateWith(potato({ round: first }))));
+    expect(after.making).toBeNull();
+    expect(after.ring!.caption).toBe(`Ring of ${first.size}: waiting for the first catch`);
+  });
+
   it("says what it is waiting for when there is no game", () => {
     expect(potatoView(input(initialState())).empty).toBe("Connecting to the fleet.");
     expect(potatoView(input(reduce(initialState(), { type: "socket", status: "closed", at: T }))).empty).toBe("Cannot reach the fleet yet. Trying again.");

@@ -1359,6 +1359,9 @@ The snapshot's `state.potato` is absent until a host has run players, else:
 - A player's `cpu_wait_ms` is how long its latest wake waited for a free CPU (null: it did
   not wait), and `ready_margin_ms` how long before the throw to it began it was ready at its
   latest catch (negative: the thrower waited; null for a round's first catch).
+- `snapshot`: `{"step": "boot", "at": 1762317000000}` while the host makes the snapshot every
+  player starts from (`step` as in `potato_snapshot`; `at` is when the step started), so no
+  player can run yet; null after that.
 - `host`: the potato host, by its agent's name (as a tile's `host`); null while none is
   connected. The viewer-path smoke attributes its potato probe to it for the image release
   gate.
@@ -2025,6 +2028,17 @@ cpuset of that many host CPUs; absent means false). `kind` is one of:
 
 The ball itself is never reported: the players throw it to each other.
 
+```json
+{"type": "potato_snapshot", "step": "save", "for_ms": 0}
+```
+
+Potato mode: the step the host is at with the snapshot every player starts from, and for how
+long it has been. `step` is `boot` (one player's machine is starting), `save` (it is being
+saved), `retry` (that failed, and the next try starts within 10 s) or `ready`. The agent sends
+it with an order that has `snapshot_steps`, and then when a step starts, while the latest order
+has it. It sends none otherwise, because a coordinator built before the message closes the
+connection on it.
+
 Every addition to these messages is an optional field. The coordinator closes an agent's
 connection on a message it cannot parse, so a new `kind` or a new message type from an agent
 would disconnect it from a coordinator built before it; an unknown field is ignored.
@@ -2183,7 +2197,7 @@ release, and the report must no longer be replayed.
 
 ```json
 {"type": "potato", "round": {"round": 8, "ring": [0, 1, 2, 3], "hold_ms": 666, "shrink_permille": 100,
- "min_hold_ms": 2, "flight_ms": 100, "colours": 12, "pace_ms": null}}
+ "min_hold_ms": 2, "flight_ms": 100, "colours": 12, "pace_ms": null, "snapshot_steps": true}}
 ```
 
 Potato mode, to the potato host only: the round its players play, or `{"round": null}`. The
@@ -2193,6 +2207,7 @@ and throws the first ball to `ring[0]` once that player accepts; a round it no l
 ends, and every awake player sleeps, so a ball still in the air drops. A new `pace_ms` in the
 same round goes to the awake players, whose next throws hold no longer than it. `flight_ms`
 is the most a thrower retries for: a player retries for its hold when that is shorter.
+`snapshot_steps` asks for `potato_snapshot` messages; absent means false.
 
 ```json
 {"type": "renders", "order": {"run": true, "overlay": {"text": "hello", "transform": "invert", "chromium_only": true, "seq": 3}}}

@@ -307,6 +307,12 @@ export function Potato({ coordUrl, directUrl }: { coordUrl: string; directUrl: s
                 <CpuSlots slots={view.cpuSlots} form={layout.form as "full" | "compact"} rows={layout.rows} chip={layout.chip} />
               </div>
             ) : null}
+            {view.making && ring ? (
+              <div className="potato-centre potato-making" data-testid="potato-making" style={{ left: ring.geometry.centre.x, top: ring.geometry.centre.y }}>
+                <b>{view.making.title}</b>
+                <span>{view.making.line}</span>
+              </div>
+            ) : null}
             {shown !== null && ring ? <Readout tile={ring.tiles.find((t) => t.player === shown) ?? null} centre={ring.geometry.centre} stage={stage} /> : null}
             {ring?.ball ? (
               <div

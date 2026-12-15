@@ -138,6 +138,8 @@
 
 /* The slots in the ring's centre (or under it), the arc and the drop's late square. */
 .potato-centre { position: absolute; transform: translate(-50%, -50%); }
+.potato-making { display: flex; flex-direction: column; gap: 6px; text-align: center; max-width: 260px; }
+.potato-making span { color: var(--muted); }
 .potato-cpus { display: flex; flex-direction: column; align-items: center; gap: 10px; text-align: center; }
 .potato-cpus-card .potato-cpus { align-items: flex-start; text-align: left; }
 /* Under the ring (slotsLayout chose "below", or there is no ring): the card is as wide as the screen, so the groups and the chips in them wrap rather than run past it. */
