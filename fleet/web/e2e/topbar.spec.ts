@@ -12,6 +12,7 @@ const SIZES = [
   { name: "narrow-701", width: 701, height: 900, touch: false },
   { name: "narrow-761", width: 761, height: 900, touch: false },
   { name: "narrow-901", width: 901, height: 800, touch: false },
+  { name: "narrow-941", width: 941, height: 800, touch: false },
   { name: "desktop-1280", width: 1280, height: 800, touch: false },
   { name: "desktop-1728", width: 1728, height: 996, touch: false },
 ];

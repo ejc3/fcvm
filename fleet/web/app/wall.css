@@ -101,7 +101,7 @@ h1, h2, h3, p { margin: 0; }
   .play svg { display: block; }
   .play .word { display: none; }
 }
-@media (max-width: 960px) {
+@media (max-width: 940px) {
   .hud-top .site, .hud-top a.icon-btn { display: none; }
   .hud-top .status { margin-right: 0; }
 }
