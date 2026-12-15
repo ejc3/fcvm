@@ -1,0 +1,46 @@
+fwd: skip empty fwd_listen_sync() and idle fwd_scan_ports()
+
+fwd_scan_ports_timer() runs every FWD_PORT_SCAN_INTERVAL (1 s) in pasta mode
+and calls fwd_scan_ports() followed by fwd_listen_sync() for both PIF_HOST
+and PIF_SPLICE. Even when forwarding is disabled (-t none -u none -T none -U
+none, so c->fwd[PIF_SPLICE]->count == 0), fwd_listen_sync() still calls
+NS_CALL(fwd_listen_sync_, &a) -> clone(CLONE_VM|CLONE_VFORK) + setns() +
+exit() + waitid() only to run a zero-iteration loop over rules, and
+fwd_scan_ports() zeroes four 8 KiB port bitmaps every second.
+
+On a host with thousands of pooled pasta instances (12,000 across three
+stores at 700 starts/s on 192 cores), those empty timer syncs produce ~12,000
+clone() and ~24,000 waitid() syscalls per second hammering global
+tasklist_lock (26.1 CPU-ms/start, 13.8% of all busy CPU in pasta alone).
+
+Return early from fwd_listen_sync() when c->fwd[pif] has zero rules, and
+return early from fwd_scan_ports() when neither PIF has any FWD_SCAN rules.
+Static rules (including FWD_WEAK retries) and FWD_SCAN rules are unaffected.
+
+Carried by fcvm for its pooled namespaces.
+
+--- a/fwd.c
++++ b/fwd.c
+@@ -536,6 +536,9 @@
+ 		.c = c, .tcpmap = tcp->map, .udpmap = udp->map, .pif = pif,
+ 	};
+ 
++	if (!c->fwd[pif] || !c->fwd[pif]->count)
++		return 0;
++
+ 	if (pif == PIF_SPLICE)
+ 		NS_CALL(fwd_listen_sync_, &a);
+ 	else
+@@ -768,6 +771,12 @@
+ 	uint8_t excl_tcp_out[PORT_BITMAP_SIZE], excl_udp_out[PORT_BITMAP_SIZE];
+ 	uint8_t excl_tcp_in[PORT_BITMAP_SIZE], excl_udp_in[PORT_BITMAP_SIZE];
+ 
++	if (!has_scan_rules(c->fwd[PIF_SPLICE], IPPROTO_TCP) &&
++	    !has_scan_rules(c->fwd[PIF_SPLICE], IPPROTO_UDP) &&
++	    !has_scan_rules(c->fwd[PIF_HOST], IPPROTO_TCP) &&
++	    !has_scan_rules(c->fwd[PIF_HOST], IPPROTO_UDP))
++		return;
++
+ 	current_listen_map(excl_tcp_out, c->fwd[PIF_HOST], IPPROTO_TCP);
+ 	current_listen_map(excl_tcp_in, c->fwd[PIF_SPLICE], IPPROTO_TCP);
+ 	current_listen_map(excl_udp_out, c->fwd[PIF_HOST], IPPROTO_UDP);

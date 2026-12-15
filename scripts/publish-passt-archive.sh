@@ -26,6 +26,7 @@ PATCHES=(
     scripts/passt-control-2-async-conf-socket.patch
     scripts/passt-control-3-reset-request.patch
     scripts/passt-control-4-reset-test.patch
+    scripts/passt-skip-empty-fwd-sync.patch
 )
 
 # pack_tree <parent> <name> <out>

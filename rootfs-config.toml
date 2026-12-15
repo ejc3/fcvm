@@ -63,9 +63,9 @@ allow_seccomp_log = false
 [pasta]
 repo = "https://passt.top/passt"
 commit = "f65ebe0cb0ae6f7c1cfa75721b749c4a8368d919"
-archive_sha256 = "31b880a7f1758688b11c7944979a04a6ec509a155ae00bc18db87676cb44adb4"
+archive_sha256 = "fc245cf3c53329f9b87e230dbd843ed6a2e9b1ffab0106a5dbc803adef907b06"
 archives = [
-    "https://github.com/ejc3/fcvm/releases/download/passt-f65ebe0cb0ae/passt-f65ebe0cb0ae6f7c1cfa75721b749c4a8368d919-fcvm-27720e36dd54.tar.xz",
+    "https://github.com/ejc3/fcvm/releases/download/passt-f65ebe0cb0ae/passt-f65ebe0cb0ae6f7c1cfa75721b749c4a8368d919-fcvm-8c266f3e13b3.tar.xz",
 ]
 
 # Pinned libseccomp, linked into every Firecracker that `fcvm setup` builds.

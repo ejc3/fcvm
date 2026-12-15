@@ -5577,6 +5577,314 @@ mod tests {
             assert!(answered.is_empty(), "{}", answered.join("\n\n"));
         }
 
+        /// A traced child in its own process group, guarded so unwinding or normal exit
+        /// kills and reaps the whole group and `PTRACE_O_EXITKILL` + `PR_SET_PDEATHSIG`
+        /// terminate the tracee if the tracer dies without unwinding.
+        struct TracedProcessGroup {
+            child: std::process::Child,
+            pgid: libc::pid_t,
+        }
+
+        impl TracedProcessGroup {
+            fn pid(&self) -> libc::pid_t {
+                self.pgid
+            }
+        }
+
+        impl Drop for TracedProcessGroup {
+            fn drop(&mut self) {
+                // SAFETY: `-self.pgid` is the process group created in `pre_exec`.
+                unsafe {
+                    libc::kill(-self.pgid, libc::SIGKILL);
+                    let mut reap_status: libc::c_int = 0;
+                    while libc::waitpid(-self.pgid, &mut reap_status, libc::__WALL) > 0 {}
+                }
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+
+        fn spawn_scratch_namespace_holder() -> crate::test_child::TestChild<std::process::Child> {
+            use std::io::{BufRead, BufReader};
+
+            let mut cmd = Command::new("unshare");
+            cmd.args(["-U", "-n", "sh", "-c", "echo ready; exec sleep 30"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            crate::test_child::die_with_the_spawning_thread(&mut cmd);
+            let mut holder = crate::test_child::TestChild::new(
+                cmd.spawn().expect("spawning scratch namespace holder"),
+            );
+            {
+                let stdout = holder.stdout.take().expect("holder stdout");
+                let mut line = String::new();
+                let n = BufReader::new(stdout)
+                    .read_line(&mut line)
+                    .expect("waiting for namespace holder readiness");
+                assert!(
+                    n > 0 && line.trim() == "ready",
+                    "scratch namespace holder did not become ready (got {line:?})"
+                );
+            }
+            holder
+        }
+
+        fn spawn_traced_child(mut cmd: Command) -> TracedProcessGroup {
+            use std::os::unix::process::CommandExt;
+
+            let test_process = std::process::id() as libc::pid_t;
+            // SAFETY: only async-signal-safe calls before exec.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::getppid() != test_process {
+                        return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                    }
+                    if libc::setpgid(0, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let child = cmd.spawn().expect("spawning traced child");
+            let pgid = child.id() as libc::pid_t;
+            let guard = TracedProcessGroup { child, pgid };
+
+            // Wait for the initial execve SIGTRAP stop and arm clone/vfork tracing plus
+            // EXITKILL so the kernel kills the tracee if the tracer dies without unwinding.
+            let mut status: libc::c_int = 0;
+            // SAFETY: `pgid` is our traced child.
+            let waited = unsafe { libc::waitpid(pgid, &mut status, 0) };
+            assert_eq!(waited, pgid, "waiting for traced child exec stop");
+            assert!(
+                libc::WIFSTOPPED(status),
+                "traced child did not stop on exec"
+            );
+            let opts = (libc::PTRACE_O_TRACEVFORK
+                | libc::PTRACE_O_TRACECLONE
+                | libc::PTRACE_O_TRACEFORK
+                | libc::PTRACE_O_EXITKILL) as libc::c_long;
+            // SAFETY: `pgid` is stopped under ptrace.
+            unsafe {
+                assert_eq!(
+                    libc::ptrace(libc::PTRACE_SETOPTIONS, pgid, 0, opts),
+                    0,
+                    "PTRACE_SETOPTIONS failed"
+                );
+                assert_eq!(libc::ptrace(libc::PTRACE_CONT, pgid, 0, 0), 0);
+            }
+            guard
+        }
+
+        /// Count how many `clone`/`vfork`/`fork` calls `pasta_bin` makes after it has
+        /// finished startup (written its PID file plus 300 ms settle) over `observe` when
+        /// invoked with `-t none -u none -T none -U none`. Uses `PTRACE_O_TRACEVFORK |
+        /// PTRACE_O_TRACECLONE | PTRACE_O_TRACEFORK | PTRACE_O_EXITKILL` scoped to pasta's
+        /// own process group so it is arch-independent and never interferes with sibling
+        /// tests.
+        fn count_periodic_pasta_clones(pasta_bin: &Path, observe: Duration) -> usize {
+            let dir = tempfile::tempdir().expect("tempdir for pasta pid file");
+            let pid_file = dir.path().join("pasta.pid");
+            let stderr_file = dir.path().join("pasta.stderr");
+            let stderr_writer =
+                std::fs::File::create(&stderr_file).expect("creating pasta stderr log");
+
+            let holder = spawn_scratch_namespace_holder();
+            let holder_pid = holder.id();
+
+            let network = PastaNetwork::new("no-fwd".into(), "tap0".into(), vec![]);
+            let args = network.build_pasta_args(
+                &pid_file,
+                holder_pid,
+                None,
+                nix::unistd::geteuid().is_root(),
+            );
+            let mut cmd = Command::new(pasta_bin);
+            cmd.args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::from(stderr_writer));
+            let pasta = spawn_traced_child(cmd);
+            let pasta_pid = pasta.pid();
+
+            let startup_deadline = Instant::now() + Duration::from_secs(10);
+            let mut ready_at: Option<Instant> = None;
+            let mut periodic_clones = 0usize;
+            let mut early_exit: Option<libc::c_int> = None;
+            let mut status: libc::c_int = 0;
+            loop {
+                if ready_at.is_none()
+                    && std::fs::read_to_string(&pid_file)
+                        .ok()
+                        .is_some_and(|s| !s.trim().is_empty())
+                {
+                    ready_at = Some(Instant::now());
+                }
+                if let Some(t) = ready_at {
+                    if t.elapsed() >= observe + Duration::from_millis(300) {
+                        break;
+                    }
+                } else if Instant::now() >= startup_deadline {
+                    break;
+                }
+
+                // Wait only on pasta's own process group (`-pasta_pid`).
+                // SAFETY: waits non-blockingly on our traced child's process group.
+                let p =
+                    unsafe { libc::waitpid(-pasta_pid, &mut status, libc::__WALL | libc::WNOHANG) };
+                if p > 0 {
+                    if libc::WIFSTOPPED(status) {
+                        let sig = libc::WSTOPSIG(status);
+                        let event = (status >> 16) & 0xff;
+                        if p == pasta_pid
+                            && sig == libc::SIGTRAP
+                            && matches!(
+                                event,
+                                libc::PTRACE_EVENT_VFORK
+                                    | libc::PTRACE_EVENT_CLONE
+                                    | libc::PTRACE_EVENT_FORK
+                            )
+                            && ready_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(300))
+                        {
+                            periodic_clones += 1;
+                        }
+                        let deliver =
+                            if sig == libc::SIGTRAP || (p != pasta_pid && sig == libc::SIGSTOP) {
+                                0
+                            } else {
+                                sig
+                            };
+                        // SAFETY: `p` is currently stopped under ptrace.
+                        unsafe {
+                            libc::ptrace(libc::PTRACE_CONT, p, 0, deliver as libc::c_long);
+                        }
+                    } else if p == pasta_pid {
+                        early_exit = Some(status);
+                        break;
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+
+            drop(pasta);
+            drop(holder);
+
+            if let Some(st) = early_exit {
+                let stderr = std::fs::read_to_string(&stderr_file).unwrap_or_default();
+                panic!(
+                    "traced pasta exited before the observation window finished (status={st:#x}): {stderr}"
+                );
+            }
+            if ready_at.is_none() {
+                let stderr = std::fs::read_to_string(&stderr_file).unwrap_or_default();
+                panic!("traced pasta did not write its PID file within 10 s: {stderr}");
+            }
+            periodic_clones
+        }
+
+        /// Both subprocesses spawned by `count_periodic_pasta_clones` must die automatically
+        /// if the spawning thread disappears without unwinding (e.g. nextest timeout kill),
+        /// and on RAII guard drop.
+        #[test]
+        fn traced_pasta_helpers_die_when_spawning_thread_exits() {
+            // 1. Holder dies when its spawning thread exits without running Drop.
+            let holder_pinned = std::thread::spawn(|| {
+                let holder = spawn_scratch_namespace_holder();
+                let pinned = crate::test_child::Pinned::new(holder.id());
+                std::mem::forget(holder);
+                pinned
+            })
+            .join()
+            .unwrap();
+            let holder_died = holder_pinned.terminated_within(Duration::from_secs(2));
+            if !holder_died {
+                holder_pinned.kill();
+            }
+            let _ = holder_pinned.reap();
+            assert!(
+                holder_died,
+                "scratch namespace holder (pid {}) survived its spawning thread",
+                holder_pinned.pid()
+            );
+
+            // 2. Traced child dies when its tracer thread exits without running Drop.
+            let traced_pinned = std::thread::spawn(|| {
+                let mut cmd = Command::new("sleep");
+                cmd.arg("30")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                let traced = spawn_traced_child(cmd);
+                let pinned = crate::test_child::Pinned::new(traced.pid() as u32);
+                std::mem::forget(traced);
+                pinned
+            })
+            .join()
+            .unwrap();
+            let traced_died = traced_pinned.terminated_within(Duration::from_secs(2));
+            if !traced_died {
+                traced_pinned.kill();
+            }
+            let _ = traced_pinned.reap();
+            assert!(
+                traced_died,
+                "traced child (pid {}) survived its tracer thread",
+                traced_pinned.pid()
+            );
+
+            // 3. Dropping TracedProcessGroup (e.g. panic unwind) kills and reaps immediately.
+            let mut cmd = Command::new("sleep");
+            cmd.arg("30")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let traced = spawn_traced_child(cmd);
+            let pinned = crate::test_child::Pinned::new(traced.pid() as u32);
+            drop(traced);
+            assert!(
+                !pinned.is_present(),
+                "traced child (pid {}) still present after TracedProcessGroup drop",
+                pinned.pid()
+            );
+        }
+
+        /// With `-t none -u none -T none -U none`, an idle pasta must not spawn periodic
+        /// `NS_CALL` children every second (`fwd_scan_ports_timer` -> `fwd_listen_sync`).
+        /// Without `scripts/passt-skip-empty-fwd-sync.patch`, every pooled pasta called
+        /// `clone(CLONE_VFORK)` + `waitid()` every second (26.1 CPU-ms/start at 700/s on
+        /// 192 cores).
+        #[test]
+        fn pasta_with_no_forwarding_rules_spawns_no_periodic_children() {
+            let (config, _, _) =
+                crate::setup::rootfs::load_config(None).expect("loading the fcvm config");
+            let tree: toml::Value = toml::from_str(include_str!("../../rootfs-config.toml"))
+                .expect("parsing this tree's rootfs-config.toml");
+            let pinned = |key: &str| tree["pasta"][key].as_str().expect("the [pasta] pin");
+            assert_eq!(
+                config.pasta.as_ref().map(|pasta| (
+                    pasta.repo.as_str(),
+                    pasta.commit.as_str(),
+                    pasta.archive_sha256.as_str()
+                )),
+                Some((pinned("repo"), pinned("commit"), pinned("archive_sha256"))),
+                "BLOCKED: active fcvm config does not carry this tree's pasta archive pin"
+            );
+            let pasta_bin = crate::setup::get_pasta_for_config(config.pasta.as_ref())
+                .expect("resolving the pasta binary");
+            let clones = count_periodic_pasta_clones(&pasta_bin, Duration::from_millis(2600));
+            assert_eq!(
+                clones, 0,
+                "idle pasta with -t none -u none -T none -U none spawned {clones} periodic child(ren)"
+            );
+        }
+
         /// A loopback address and a port on it, TCP and UDP, that only pasta can bind while
         /// the test holds what comes with them.
         fn free_loopback_port() -> (crate::test_ports::Held, String, u16) {

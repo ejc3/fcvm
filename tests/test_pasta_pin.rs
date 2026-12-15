@@ -30,7 +30,7 @@ const UPSTREAM_ARCHIVE_SHA256: &str =
     "9343080edb28514ab6a89d602ab7e1240c1956ac71f2bcadc82a6cd2f5ae5656";
 /// The archive both builds build: the pin with the patches below applied, as
 /// scripts/publish-passt-archive.sh packs it, uploaded as a release asset.
-const ARCHIVE_SHA256: &str = "31b880a7f1758688b11c7944979a04a6ec509a155ae00bc18db87676cb44adb4";
+const ARCHIVE_SHA256: &str = "fc245cf3c53329f9b87e230dbd843ed6a2e9b1ffab0106a5dbc803adef907b06";
 
 /// Every carried patch, in the order scripts/publish-passt-archive.sh applies them,
 /// pinned by content: a patch that changes needs a new archive. They serve the
@@ -57,6 +57,10 @@ const PATCHES: &[(&str, &str)] = &[
     (
         "scripts/passt-control-4-reset-test.patch",
         "6f90a93055df2387be9b0636abb14bf155a71856c4d06ed58d76284c2a46fcb9",
+    ),
+    (
+        "scripts/passt-skip-empty-fwd-sync.patch",
+        "a2c48027aefeb1e159d67a7d388fa3fce3b738c11b442602e8f4730f38d052c0",
     ),
 ];
 
