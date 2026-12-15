@@ -164,6 +164,11 @@ takes the port after the last server's, on loopback. A restore can move a port i
 published but cannot add one, so a rootless gold and a routed one are different snapshots with
 different keys.
 
+With `--frame-zone` and `--tls-publish-base` the `frame_url` is
+`wss://<server>.<zone>:<TLS port>/view` instead. A coordinator that publishes DNS names shows a
+view only for a server that reports an address, as it does for every tile. A rootless server
+reports one when the agent has `--public-ipv4-from-imds` and `--tls-publish-base`.
+
 Three things a routed host has are absent. A server's game port (25565) is not published, so
 nobody joins from the Java Edition client. The join limits are therefore not installed. The
 neighbour-table check does not run: its allowances were counted on routed servers, and a rootless
