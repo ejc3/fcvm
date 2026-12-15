@@ -4,7 +4,7 @@ The page for `docs/fleet/ARCHITECTURE.md`: one image tiled across every GPU, fcv
 left and EC2 on the right, each side as wide as the GPUs it has live, live from each tile's own renderer. The render is the
 page: the image fills the screen (contain-fit, centred), with a row of controls over its top and a strip over its
 bottom (the one button, "Restart all N GPUs", the last race in one line, the next scheduled restart, and what draws the
-image: resolution, GPUs, frame rate). The controls fade when the pointer rests. A race is drawn on the picture: every
+image: resolution, GPUs, frame rate). Everything over the top and bottom of the image fades when the pointer rests and is back when it moves. A race is drawn on the picture: every
 dark tile counts, each half has one large clock (fcvm freezes when its last tile is back, EC2 keeps counting), each tile
 shows its own time as it relights, and a card gives the result for 8 s before the strip's line takes it over. Each tile asks its renderer for at most `MAX_TILE_PX` (0.5 M)
 pixels, so one viewer on a large screen cannot push a GPU under one sample per pixel. Everything else
@@ -16,7 +16,7 @@ minute; its camera flies the coordinator's autopilot loop from the first frame u
 viewer pauses it (the Pause button or Space) or drags, scrolls or presses a camera key. It runs against a mock fleet (`mock/`) until the coordinator and renderers are
 deployed.
 
-![The wall at rest](docs/screenshots/wall-desktop.jpg)
+![The wall with its controls showing](docs/screenshots/wall-desktop.jpg)
 
 | | |
 |---|---|
