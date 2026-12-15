@@ -77,6 +77,9 @@ pub struct MinecraftCfg {
     pub restores: usize,
     /// Whether the servers run in rootless mode: the host has no IPv6 prefix.
     pub rootless: bool,
+    /// The tag of a gold snapshot made before (`--minecraft-snapshot`). The agent then makes
+    /// none, and the image and the VM shape above are the snapshot's own.
+    pub snapshot: Option<String>,
 }
 
 /// How many of a host's servers restore at once: one for every eight of its CPUs, and at least
@@ -122,7 +125,10 @@ impl MinecraftCfg {
     }
 
     pub fn gold_tag(&self) -> String {
-        format!("mc-gold-{}", self.gold_key())
+        match &self.snapshot {
+            Some(tag) => tag.clone(),
+            None => format!("mc-gold-{}", self.gold_key()),
+        }
     }
 }
 
@@ -898,9 +904,54 @@ fn snapshot_made(dir: &Path, tag: &str) -> bool {
     dir.join(tag).join("config.json").is_file()
 }
 
-/// The sessions count a gold snapshot was taken at, kept beside it by the agent.
-fn sessions_file(dir: &Path, tag: &str) -> PathBuf {
+/// What the agent keeps beside a gold snapshot, in `<tag>.minecraft.json`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct GoldRecord {
+    /// The sessions count the snapshot was taken at.
+    pub sessions: u64,
+    /// The server's name, from the image's label.
+    pub server: Option<String>,
+    pub rootless: bool,
+    /// Whether the gold published guest port 443 ([`MinecraftCfg::publish_tls`]).
+    pub publish_tls: bool,
+}
+
+fn record_file(dir: &Path, tag: &str) -> PathBuf {
     dir.join(format!("{tag}.minecraft.json"))
+}
+
+/// The record of gold snapshot `tag`, or `None` when the snapshot or its record is missing.
+fn gold_record(dir: &Path, tag: &str) -> Option<GoldRecord> {
+    if !snapshot_made(dir, tag) {
+        return None;
+    }
+    serde_json::from_slice(&std::fs::read(record_file(dir, tag)).ok()?).ok()
+}
+
+/// The record of the gold snapshot `--minecraft-snapshot` names, checked against how this agent
+/// runs its servers: a restore keeps its snapshot's network mode, and moves a published port but
+/// cannot add one.
+pub fn given_gold(dir: &Path, tag: &str, rootless: bool, publish_tls: bool) -> Result<GoldRecord> {
+    let record = gold_record(dir, tag).with_context(|| {
+        format!(
+            "--minecraft-snapshot {tag}: {} or {} is missing or unreadable",
+            dir.join(tag).join("config.json").display(),
+            record_file(dir, tag).display()
+        )
+    })?;
+    let mode = |rootless: bool| if rootless { "rootless" } else { "routed" };
+    if record.rootless != rootless {
+        bail!(
+            "--minecraft-snapshot {tag} is of a {} server, and this agent runs {} ones \
+             (rootless without an IPv6 prefix, routed with one)",
+            mode(record.rootless),
+            mode(rootless)
+        );
+    }
+    if publish_tls && !record.publish_tls {
+        bail!("--minecraft-snapshot {tag} publishes no TLS port, and --tls-publish-base needs one");
+    }
+    Ok(record)
 }
 
 /// Remove a fork's snapshot as `fcvm snapshots delete` does: under its generation lock, which a
@@ -927,15 +978,12 @@ async fn gold_flow(
     stop: watch::Receiver<bool>,
 ) -> Result<(String, u64)> {
     let tag = cfg.gold_tag();
-    if snapshot_made(&cfg.snapshot_dir, &tag) {
-        if let Some(n) = std::fs::read(sessions_file(&cfg.snapshot_dir, &tag))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .and_then(|v| v.get("sessions").and_then(|s| s.as_u64()))
-        {
-            tracing::info!(target: "fcvm::fleet::minecraft", %tag, "reusing the gold snapshot");
-            return Ok((tag, n));
-        }
+    if let Some(record) = gold_record(&cfg.snapshot_dir, &tag) {
+        tracing::info!(target: "fcvm::fleet::minecraft", %tag, "reusing the gold snapshot");
+        return Ok((tag, record.sessions));
+    }
+    if cfg.snapshot.is_some() {
+        bail!("gold snapshot {tag} is gone, and --minecraft-snapshot makes none");
     }
     let t0 = Instant::now();
     tracing::info!(target: "fcvm::fleet::minecraft", %tag, image = %cfg.image, "making the gold snapshot");
@@ -952,9 +1000,15 @@ async fn gold_flow(
             cfg.snapshot_dir.join(&tag).display()
         );
     }
+    let record = GoldRecord {
+        sessions,
+        server: cfg.server.clone(),
+        rootless: cfg.rootless,
+        publish_tls: cfg.publish_tls,
+    };
     std::fs::write(
-        sessions_file(&cfg.snapshot_dir, &tag),
-        serde_json::json!({"sessions": sessions}).to_string(),
+        record_file(&cfg.snapshot_dir, &tag),
+        serde_json::to_vec(&record)?,
     )?;
     tracing::info!(target: "fcvm::fleet::minecraft", %tag, secs = t0.elapsed().as_secs(), "gold snapshot made");
     Ok((tag, sessions))
@@ -1744,6 +1798,7 @@ mod tests {
             steady: 5,
             restores: 4,
             rootless: false,
+            snapshot: None,
         }
     }
 

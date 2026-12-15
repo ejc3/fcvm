@@ -2289,7 +2289,8 @@ fcvm fleet agent (--stdio | --dial <wss url> [--access-secret <secret>]) --image
                  [--tls-publish-base <port> [--public-ipv4-from-imds]]
                  [--windows <n> --windows-image <dir> [--windows-bridge-image <image>]
                   [--windows-state-dir <dir>] [--windows-snapshot-dir <dir>] [--windows-idle-cpu <share>]]
-                 [--minecraft <n> [--minecraft-image <image>] [--minecraft-snapshot-dir <dir>]]
+                 [--minecraft <n> [--minecraft-image <image> | --minecraft-snapshot <tag>]
+                  [--minecraft-snapshot-dir <dir>]]
 ```
 
 `--host-from-imds` names the host by its EC2 instance id. `--tls-secret` hands the fleet's
