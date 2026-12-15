@@ -595,16 +595,24 @@ async fn test_removed_scopes_leave_no_dying_memory_cgroup() -> Result<()> {
     // inodes already written back: in a guest of fcvm's kernel, 50 such cgroups stayed dying
     // for the 90 s after their writeback ended, and went when the next ones were removed or
     // at a sync. So: write everything back, then make and remove one memory cgroup with
-    // nothing charged to it, whose removal runs that hand-over (`wb_memcg_offline`).
-    nix::unistd::sync();
-    let trigger = parent.join("trigger");
-    std::fs::create_dir(&trigger).with_context(|| format!("creating {}", trigger.display()))?;
-    std::fs::remove_dir(&trigger).with_context(|| format!("removing {}", trigger.display()))?;
+    // nothing charged to it, whose removal runs that hand-over (`wb_memcg_offline`). The
+    // hand-over skips a writeback that is dirty again, and other tests' starts can dirty a
+    // store file a scope wrote between the sync and the removal, so both are repeated once a
+    // second until the count is zero.
+    //
     // Freeing a removed cgroup is the kernel's work after the rmdir returns (an RCU grace
     // period and a work item), with no event to wait on, so the count is read until it is
     // zero. 120 s is a hang guard: a kernel that keeps them keeps them for good.
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
-    loop {
+    for round in 0u64.. {
+        if round % 5 == 0 {
+            nix::unistd::sync();
+            let trigger = parent.join(format!("trigger-{round}"));
+            std::fs::create_dir(&trigger)
+                .with_context(|| format!("creating {}", trigger.display()))?;
+            std::fs::remove_dir(&trigger)
+                .with_context(|| format!("removing {}", trigger.display()))?;
+        }
         let dying = dying_descendants(&parent)?;
         if dying == 0 {
             break;
