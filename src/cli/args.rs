@@ -920,8 +920,9 @@ pub struct FleetAgentArgs {
     pub sysfs_root: std::path::PathBuf,
 
     /// Potato mode: run up to N CPU-only player VMs (fleet/potato; docs/fleet/ARCHITECTURE.md,
-    /// "Potato mode"). Needs the host's IPv6 prefix (--ipv6-prefix or --ipv6-prefix-from-imds):
-    /// every player has its own address in it.
+    /// "Potato mode"). With the host's IPv6 prefix (--ipv6-prefix or --ipv6-prefix-from-imds)
+    /// every player has its own address in it. Without one the players run rootless, each with
+    /// its ball port on the host's loopback, at the ports after the other places' (--base-port).
     #[arg(long, default_value_t = 0)]
     pub potato_players: u32,
 

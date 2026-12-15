@@ -170,8 +170,16 @@ fn read_line(conn: &TcpStream) -> Option<String> {
     Some(line)
 }
 
+/// How long a throw's first attempt waits for its answer before the next is made; each attempt
+/// cut that way doubles it.
+const FIRST_ANSWER_WAIT: Duration = Duration::from_millis(10);
+
 /// Throw `ball` to its next catcher, trying until `flight` has passed since the first try.
 /// It tries once however short the flight window is.
+///
+/// An attempt can connect and then hear nothing: a rootless catcher's port is held by its host
+/// before the catcher itself is awake. So an attempt that is not answered gives way to another
+/// one. A ball that did arrive is caught once, whatever is sent after it.
 fn throw(player: u32, ball: Ball, flight: Duration, tx: &Sender<Msg>) {
     let to = ball.ring[(ball.seq % ball.ring.len() as u64) as usize].clone();
     let line = serde_json::to_string(&Inbound::Ball(ball.clone())).unwrap();
@@ -181,6 +189,7 @@ fn throw(player: u32, ball: Ball, flight: Duration, tx: &Sender<Msg>) {
     // The last failure that was not a cut: an attempt cut by the window has no answer, and must
     // not replace the reason the earlier attempts failed for.
     let mut last_answer: Option<String> = None;
+    let mut answer_wait = FIRST_ANSWER_WAIT;
     let last_err = loop {
         attempts += 1;
         let t = Instant::now();
@@ -194,7 +203,7 @@ fn throw(player: u32, ball: Ball, flight: Duration, tx: &Sender<Msg>) {
                 .ok_or_else(|| std::io::Error::other("no address"))?;
             let mut c = TcpStream::connect_timeout(&sa, left.min(Duration::from_millis(200)))?;
             c.set_nodelay(true)?;
-            c.set_read_timeout(Some(left))?;
+            c.set_read_timeout(Some(left.min(answer_wait)))?;
             writeln!(c, "{line}")?;
             // A read the window cuts has no answer to decode; it is not a refusal.
             let ack = read_line(&c).filter(|l| !l.trim().is_empty());
@@ -225,7 +234,9 @@ fn throw(player: u32, ball: Ball, flight: Duration, tx: &Sender<Msg>) {
             Err(e) => {
                 let cut = e.kind() == std::io::ErrorKind::TimedOut
                     && e.to_string().starts_with("no answer");
-                if !cut {
+                if cut {
+                    answer_wait *= 2;
+                } else {
                     last_answer = Some(e.to_string());
                 }
                 if Instant::now() + Duration::from_millis(2) >= deadline {

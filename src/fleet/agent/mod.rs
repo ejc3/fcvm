@@ -320,10 +320,29 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
         None => std::env::current_exe().context("locating this fcvm binary")?,
     };
     let potato = if args.potato_players > 0 {
-        let prefix = ipv6_prefix.clone().context(
-            "--potato-players needs the host's IPv6 prefix (--ipv6-prefix or --ipv6-prefix-from-imds)",
-        )?;
-        prefix.player_address(args.potato_players - 1)?;
+        let net = match &ipv6_prefix {
+            Some(prefix) => {
+                prefix.player_address(args.potato_players - 1)?;
+                potato::Net::Routed(prefix.clone())
+            }
+            // The host ports after every other place's: the GPUs' and the phones', the
+            // sandboxes', the Minecraft servers' and their gold VM's.
+            None => {
+                let before = gpus.len()
+                    + phones.len()
+                    + args.windows as usize
+                    + args.minecraft as usize
+                    + usize::from(args.minecraft > 0);
+                potato::Net::Rootless {
+                    ports_from: u16::try_from(before)
+                        .ok()
+                        .and_then(|n| args.base_port.checked_add(n))
+                        .context("--base-port leaves no port for the potato players")?,
+                    players: args.potato_players,
+                }
+            }
+        };
+        net.host_ports()?;
         let cpus = ring_cpus::allotment(args.potato_cpus)?;
         let cgroup = match ring_cpus::RingCgroup::for_this_agent(cpus) {
             Ok(cgroup) => {
@@ -339,7 +358,7 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
             fcvm: fcvm.clone(),
             image: args.potato_image.clone(),
             players: args.potato_players,
-            prefix,
+            net,
             mem_mib: args.potato_mem,
             sleep_memory_dir: Some(args.potato_sleep_memory_dir.clone())
                 .filter(|dir| !dir.as_os_str().is_empty()),
@@ -729,7 +748,8 @@ where
     if (agent.cfg.phone.as_ref()).is_some_and(|p| p.browser_apk.is_some()) {
         listeners.push(("the phones' web proxy".into(), webproxy::PORT));
     }
-    if agent.potato.is_some() {
+    if let Some(p) = &agent.potato {
+        listeners.extend(p.net.host_ports()?);
         listeners.push(("the potato ring's reports".into(), potato::REPORT_PORT));
     }
     ports::check_distinct(&listeners)?;
