@@ -1152,29 +1152,33 @@ fn a_given_gold_snapshot_must_match_the_agents_network() {
         let e = given_gold(dir.path(), tag, rootless, tls_dir, publish_tls).unwrap_err();
         format!("{e:#}")
     };
-    let record = |tls_dir: &str| {
-        let head = r#""sessions": 1, "rootless": true, "publish_tls": false"#;
+    let record = |tls_dir: &str, publish_tls: bool| {
         std::fs::write(
             dir.path().join("g.minecraft.json"),
-            format!(r#"{{{head}, "tls_dir": {tls_dir}}}"#),
+            format!(
+                r#"{{"sessions": 1, "rootless": true, "tls_dir": {tls_dir}, "publish_tls": {publish_tls}}}"#
+            ),
         )
         .unwrap();
     };
     assert!(error("g", true, None, false).contains("missing or unreadable"));
     std::fs::create_dir_all(dir.path().join("g")).unwrap();
     std::fs::write(dir.path().join("g/config.json"), "{}").unwrap();
-    record("null");
+    record("null", false);
     assert!(given_gold(dir.path(), "g", true, None, false).is_ok());
     assert!(error("g", false, None, false).contains("is of a rootless server"));
     // A tile started without a certificate has no TLS listener, published or not.
     assert!(error("g", true, tls, false).contains("with no TLS certificate"));
-    record(r#""/run/a-tls""#);
+    record(r#""/run/a-tls""#, false);
     assert!(given_gold(dir.path(), "g", true, tls, false).is_ok());
     assert!(error("g", true, None, false).contains("this agent has no TLS certificate"));
     // Every restore maps the gold's directory, which another agent's refreshes never reach.
     let other = Some(Path::new("/run/b-tls"));
     assert!(error("g", true, other, false).contains("in /run/a-tls, and this agent"));
     assert!(error("g", true, tls, true).contains("publishes no TLS port"));
+    record(r#""/run/a-tls""#, true);
+    assert!(given_gold(dir.path(), "g", true, tls, true).is_ok());
+    assert!(error("g", true, tls, false).contains("publishes a TLS port"));
 }
 
 /// An agent on a host with no IPv6 prefix, as `fcvm fleet agent` starts it: every server runs in
