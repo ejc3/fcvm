@@ -1749,12 +1749,16 @@ def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_s
     started = time.monotonic()
     settle_by = started + settle_seconds
     bound = settle_by + QUOTA_HOLD_SECONDS
-    # When a snapshot first and last said EC2 refused a GPU host for the quota.
+    # When a snapshot first and last said EC2 refused a GPU host for the quota. Each wait
+    # returns the snapshot it holds at its end, so a refusal counts once per snapshot /live sent.
     refused = {}
+    seen = [None]
     def ready(s):
-        if fleet_cause(s) == QUOTA_CAUSE:
-            refused.setdefault("first", time.monotonic())
-            refused["last"] = time.monotonic()
+        if s is not seen[0]:
+            seen[0] = s
+            if fleet_cause(s) == QUOTA_CAUSE:
+                refused.setdefault("first", time.monotonic())
+                refused["last"] = time.monotonic()
         return settled(s, modes, now()[2])
     while True:
         until(ready, by=settle_by)

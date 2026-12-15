@@ -1236,10 +1236,11 @@ class QuotaHoldTests(unittest.TestCase):
     OTHER = {"kind": "coordinator_degraded", "component": "scale", "since": 1,
              "reason": "us-east-1 on-demand: InternalError: try again"}
 
-    def run_main(self, refused_until, running_at, failure=None):
+    def run_main(self, refused_until, running_at, failure=None, silent_after=None):
         """main() over one wall tile: the snapshot carries `failure` (the quota refusal by
         default) until `refused_until` seconds after the start and the tile runs from
-        `running_at` (None: never). Returns the result, the seconds the run took, and its lines."""
+        `running_at` (None: never). From `silent_after` seconds /live sends nothing more.
+        Returns the result, the seconds the run took, and its lines."""
         failure = failure or self.QUOTA
         clock = [100.0]
         start = clock[0]
@@ -1260,7 +1261,8 @@ class QuotaHoldTests(unittest.TestCase):
             def send(self, m): pass
             def message(self, deadline):
                 clock[0] += 10
-                if clock[0] >= deadline:
+                if clock[0] >= deadline or (silent_after is not None and clock[0] - start > silent_after):
+                    clock[0] = max(clock[0], deadline)
                     raise TimeoutError("WebSocket response timeout")
                 if self.queue:
                     return 1, json.dumps(self.queue.pop(0)).encode()
@@ -1299,6 +1301,17 @@ class QuotaHoldTests(unittest.TestCase):
         self.assertEqual(tile["cause"], "EC2 refused a GPU host launch for the account's quota")
         self.assertGreaterEqual(took, 600 + smoke.QUOTA_HOLD_SECONDS)
         self.assertLess(took, 600 + smoke.QUOTA_HOLD_SECONDS + 120)
+
+    def test_a_quota_snapshot_read_again_does_not_extend_the_wait(self):
+        # /live sends its last snapshot at 30 s and nothing after. Each settle wait returns that
+        # same snapshot at its end; reading it again is no new refusal, so the wait ends 600 s
+        # after the last one /live sent and not at the bound.
+        failed, took, lines = self.run_main(refused_until=10**6, running_at=None, silent_after=30)
+        self.assertEqual(failed, 1, lines)
+        self.assertLess(took, 600 + 60, lines)
+        hold = [l for l in lines if l.get("quotaHold")]
+        self.assertEqual(len(hold), 1, lines)
+        self.assertLessEqual(hold[0]["refusedSeconds"], 30)
 
     def test_another_scale_failure_does_not_extend_the_wait(self):
         failed, took, lines = self.run_main(refused_until=10**6, running_at=900, failure=self.OTHER)
