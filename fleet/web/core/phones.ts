@@ -374,6 +374,8 @@ export interface PhonesPlanInput {
   noVideo?: string | null;
   /** What the streams may add up to, bits per second (core/linkbudget.ts); the budget's start when absent. */
   budgetBps?: number;
+  /** The phone shown is this viewer's to tap: its frames are drawn as they arrive, not on the even schedule. */
+  live?: boolean;
 }
 
 export interface DirectPlanInput {
@@ -474,6 +476,7 @@ export function phonesPlan(inp: PhonesPlanInput): DrawPlan {
     direct: plan.direct.map((d) => ({ ...d, url: d.url === null ? null : frameSocketUrl(d.url, d.height, quality) })),
     estimatedBps: n * phoneBitrate(quality),
     bestBps: n * phoneBitrate("std"),
+    paced: inp.live !== true,
   };
 }
 
@@ -1025,7 +1028,7 @@ export function phonesView(inp: PhonesInput): PhonesView {
     cards,
     panel,
     plan: layout
-      ? phonesPlan({ state: s, phones, layout, dpr: inp.dpr, reducedMotion: inp.reducedMotion, noVideo: mirrorView === "mirror" ? heldTile!.id : null, budgetBps: inp.budgetBps })
+      ? phonesPlan({ state: s, phones, layout, dpr: inp.dpr, reducedMotion: inp.reducedMotion, noVideo: mirrorView === "mirror" ? heldTile!.id : null, budgetBps: inp.budgetBps, live: heldTile !== null })
       : BLANK_PLAN(s, inp.dpr),
     mirror,
     taps,

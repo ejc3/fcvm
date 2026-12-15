@@ -45,6 +45,14 @@ export function recorded(run: "std2" | "lo4"): Arrival[][] {
   });
 }
 
+/** The page's refreshes in the `lo4` run, local ms on the arrivals' clock. */
+export function recordedTicks(): number[] {
+  const { lo4Ticks: r } = JSON.parse(readFileSync(new URL("./fixtures/phone-arrivals.json", import.meta.url), "utf8")) as { lo4Ticks: { at0: number; gaps: number[] } };
+  const out = [r.at0];
+  for (const g of r.gaps) out.push(out.at(-1)! + g);
+  return out;
+}
+
 /** What frames.worker.ts keeps per stream for its report, and the report. */
 export class Drawer {
   private readonly streams = new Map<string, { log: FrameLog; restarts: RestartCounter; times: number[] }>();

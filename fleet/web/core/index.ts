@@ -4,6 +4,7 @@ export * from "./sps.ts";
 export * from "./clock.ts";
 export * from "./layout.ts";
 export * from "./sync.ts";
+export * from "./pace.ts";
 export * from "./lag.ts";
 export * from "./linkbudget.ts";
 export * from "./scene.ts";
