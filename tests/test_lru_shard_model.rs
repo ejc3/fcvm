@@ -204,7 +204,13 @@ struct Model {
 }
 
 impl Model {
-    fn new(nr_shards: usize, lruvecs: Vec<Lruvec>, objcg_memcg: Vec<usize>, folios: Vec<Folio>, actors: Vec<Actor>) -> Self {
+    fn new(
+        nr_shards: usize,
+        lruvecs: Vec<Lruvec>,
+        objcg_memcg: Vec<usize>,
+        folios: Vec<Folio>,
+        actors: Vec<Actor>,
+    ) -> Self {
         let n_actors = actors.len();
         Self {
             nr_shards,
@@ -306,7 +312,10 @@ impl Model {
         let s = self.folios[f].shard_idx;
         self.assert_shard_locked_by(actor_id, memcg, s);
         let nr = self.folios[f].nr_pages;
-        assert_eq!(self.folios[f].lru_gen, -1, "adding folio {f} with lru_gen != -1");
+        assert_eq!(
+            self.folios[f].lru_gen, -1,
+            "adding folio {f} with lru_gen != -1"
+        );
 
         if !self.folios[f].flag_unevictable && self.lruvecs[memcg].mglru_enabled {
             let max_seq = self.lruvecs[memcg].max_seq;
@@ -349,8 +358,14 @@ impl Model {
 
         if gen >= 0 {
             let g = gen as usize;
-            assert!(!self.folios[f].flag_active, "MGLRU folio {f} has PG_active set");
-            assert!(!self.folios[f].flag_unevictable, "MGLRU folio {f} has PG_unevictable set");
+            assert!(
+                !self.folios[f].flag_active,
+                "MGLRU folio {f} has PG_active set"
+            );
+            assert!(
+                !self.folios[f].flag_unevictable,
+                "MGLRU folio {f} has PG_unevictable set"
+            );
             let active = self.lruvecs[memcg].is_active_gen(g);
             if !reclaiming && active {
                 self.folios[f].flag_active = true;
@@ -410,7 +425,8 @@ impl Model {
             let old_gen = (self.lruvecs[memcg].min_seq as usize) % MAX_NR_GENS;
             let next_gen = (old_gen + 1) % MAX_NR_GENS;
             for s in 0..self.nr_shards {
-                let items: Vec<usize> = self.lruvecs[memcg].shards[s].gen_lists[old_gen].drain(..).collect();
+                let items: Vec<usize> =
+                    std::mem::take(&mut self.lruvecs[memcg].shards[s].gen_lists[old_gen]);
                 for f in items {
                     let cur_gen = self.folios[f].lru_gen as usize;
                     let target_gen = if cur_gen != old_gen {
@@ -448,7 +464,9 @@ impl Model {
         for s in 0..self.nr_shards {
             self.assert_shard_locked_by(actor_id, memcg, s);
         }
-        while (self.lruvecs[memcg].min_seq as usize) + MIN_NR_GENS <= self.lruvecs[memcg].max_seq as usize {
+        while (self.lruvecs[memcg].min_seq as usize) + MIN_NR_GENS
+            <= self.lruvecs[memcg].max_seq as usize
+        {
             let gen = (self.lruvecs[memcg].min_seq as usize) % MAX_NR_GENS;
             let all_empty = (0..self.nr_shards)
                 .all(|s| self.lruvecs[memcg].shards[s].gen_lists[gen].is_empty());
@@ -463,23 +481,52 @@ impl Model {
     fn step_actor(&self, actor_id: usize) -> Option<Self> {
         let mut next = self.clone();
         match next.actors[actor_id].clone() {
-            Actor::AddLru { folio, pc, observed_memcg } => match pc {
+            Actor::AddLru {
+                folio,
+                pc,
+                observed_memcg,
+            } => match pc {
                 0 => {
                     // Lockless read of folio_memcg(folio)
                     let m = next.folio_memcg(folio);
-                    next.actors[actor_id] = Actor::AddLru { folio, pc: 1, observed_memcg: m };
+                    next.actors[actor_id] = Actor::AddLru {
+                        folio,
+                        pc: 1,
+                        observed_memcg: m,
+                    };
                     Some(next)
                 }
                 1 => {
                     let s = next.folios[folio].shard_idx;
-                    if !next.try_lock(actor_id, LockId::Shard { memcg: observed_memcg, shard: s }, true) {
+                    if !next.try_lock(
+                        actor_id,
+                        LockId::Shard {
+                            memcg: observed_memcg,
+                            shard: s,
+                        },
+                        true,
+                    ) {
                         return None;
                     }
                     if next.folio_memcg(folio) != observed_memcg {
-                        next.unlock(actor_id, LockId::Shard { memcg: observed_memcg, shard: s });
-                        next.actors[actor_id] = Actor::AddLru { folio, pc: 0, observed_memcg: 0 };
+                        next.unlock(
+                            actor_id,
+                            LockId::Shard {
+                                memcg: observed_memcg,
+                                shard: s,
+                            },
+                        );
+                        next.actors[actor_id] = Actor::AddLru {
+                            folio,
+                            pc: 0,
+                            observed_memcg: 0,
+                        };
                     } else {
-                        next.actors[actor_id] = Actor::AddLru { folio, pc: 2, observed_memcg };
+                        next.actors[actor_id] = Actor::AddLru {
+                            folio,
+                            pc: 2,
+                            observed_memcg,
+                        };
                     }
                     Some(next)
                 }
@@ -488,14 +535,28 @@ impl Model {
                     assert!(!next.folios[folio].flag_lru);
                     next.lruvec_add_folio(actor_id, observed_memcg, folio);
                     next.folios[folio].flag_lru = true;
-                    next.unlock(actor_id, LockId::Shard { memcg: observed_memcg, shard: s });
-                    next.actors[actor_id] = Actor::AddLru { folio, pc: 255, observed_memcg };
+                    next.unlock(
+                        actor_id,
+                        LockId::Shard {
+                            memcg: observed_memcg,
+                            shard: s,
+                        },
+                    );
+                    next.actors[actor_id] = Actor::AddLru {
+                        folio,
+                        pc: 255,
+                        observed_memcg,
+                    };
                     Some(next)
                 }
                 _ => None,
             },
 
-            Actor::PutRelease { folio, pc, observed_memcg } => match pc {
+            Actor::PutRelease {
+                folio,
+                pc,
+                observed_memcg,
+            } => match pc {
                 0 => {
                     if !next.folios[folio].exists {
                         // If a compound split for this tail folio already finished without splitting,
@@ -504,7 +565,11 @@ impl Model {
                             matches!(a, Actor::SplitCompound { tail, pc, .. } if *tail == folio && *pc != 255)
                         });
                         if !split_still_pending {
-                            next.actors[actor_id] = Actor::PutRelease { folio, pc: 255, observed_memcg: 0 };
+                            next.actors[actor_id] = Actor::PutRelease {
+                                folio,
+                                pc: 255,
+                                observed_memcg: 0,
+                            };
                             return Some(next);
                         }
                         return None;
@@ -516,31 +581,68 @@ impl Model {
                     // atomic refcount--
                     next.folios[folio].refcount -= 1;
                     if next.folios[folio].refcount > 0 {
-                        next.actors[actor_id] = Actor::PutRelease { folio, pc: 255, observed_memcg: 0 };
+                        next.actors[actor_id] = Actor::PutRelease {
+                            folio,
+                            pc: 255,
+                            observed_memcg: 0,
+                        };
                     } else if next.folios[folio].flag_lru {
-                        next.actors[actor_id] = Actor::PutRelease { folio, pc: 1, observed_memcg: 0 };
+                        next.actors[actor_id] = Actor::PutRelease {
+                            folio,
+                            pc: 1,
+                            observed_memcg: 0,
+                        };
                     } else {
                         // Not on LRU; free immediately.
                         next.folios[folio].exists = false;
-                        next.actors[actor_id] = Actor::PutRelease { folio, pc: 255, observed_memcg: 0 };
+                        next.actors[actor_id] = Actor::PutRelease {
+                            folio,
+                            pc: 255,
+                            observed_memcg: 0,
+                        };
                     }
                     Some(next)
                 }
                 1 => {
                     let m = next.folio_memcg(folio);
-                    next.actors[actor_id] = Actor::PutRelease { folio, pc: 2, observed_memcg: m };
+                    next.actors[actor_id] = Actor::PutRelease {
+                        folio,
+                        pc: 2,
+                        observed_memcg: m,
+                    };
                     Some(next)
                 }
                 2 => {
                     let s = next.folios[folio].shard_idx;
-                    if !next.try_lock(actor_id, LockId::Shard { memcg: observed_memcg, shard: s }, true) {
+                    if !next.try_lock(
+                        actor_id,
+                        LockId::Shard {
+                            memcg: observed_memcg,
+                            shard: s,
+                        },
+                        true,
+                    ) {
                         return None;
                     }
                     if next.folio_memcg(folio) != observed_memcg {
-                        next.unlock(actor_id, LockId::Shard { memcg: observed_memcg, shard: s });
-                        next.actors[actor_id] = Actor::PutRelease { folio, pc: 1, observed_memcg: 0 };
+                        next.unlock(
+                            actor_id,
+                            LockId::Shard {
+                                memcg: observed_memcg,
+                                shard: s,
+                            },
+                        );
+                        next.actors[actor_id] = Actor::PutRelease {
+                            folio,
+                            pc: 1,
+                            observed_memcg: 0,
+                        };
                     } else {
-                        next.actors[actor_id] = Actor::PutRelease { folio, pc: 3, observed_memcg };
+                        next.actors[actor_id] = Actor::PutRelease {
+                            folio,
+                            pc: 3,
+                            observed_memcg,
+                        };
                     }
                     Some(next)
                 }
@@ -551,63 +653,150 @@ impl Model {
                     next.folios[folio].flag_active = false;
                     next.folios[folio].flag_unevictable = false;
                     next.folios[folio].exists = false;
-                    next.unlock(actor_id, LockId::Shard { memcg: observed_memcg, shard: s });
-                    next.actors[actor_id] = Actor::PutRelease { folio, pc: 255, observed_memcg };
+                    next.unlock(
+                        actor_id,
+                        LockId::Shard {
+                            memcg: observed_memcg,
+                            shard: s,
+                        },
+                    );
+                    next.actors[actor_id] = Actor::PutRelease {
+                        folio,
+                        pc: 255,
+                        observed_memcg,
+                    };
                     Some(next)
                 }
                 _ => None,
             },
 
-            Actor::IsolatePutback { folio, pc, observed_memcg, isolated } => match pc {
+            Actor::IsolatePutback {
+                folio,
+                pc,
+                observed_memcg,
+                isolated,
+            } => match pc {
                 0 => {
                     // folio_isolate_lru requires caller holds an elevated refcount
                     if !next.folios[folio].exists || next.folios[folio].refcount == 0 {
-                        next.actors[actor_id] = Actor::IsolatePutback { folio, pc: 255, observed_memcg: 0, isolated: false };
+                        next.actors[actor_id] = Actor::IsolatePutback {
+                            folio,
+                            pc: 255,
+                            observed_memcg: 0,
+                            isolated: false,
+                        };
                         return Some(next);
                     }
                     if next.folios[folio].flag_lru {
                         next.folios[folio].flag_lru = false;
                         next.folios[folio].refcount += 1;
-                        next.actors[actor_id] = Actor::IsolatePutback { folio, pc: 1, observed_memcg: 0, isolated: true };
+                        next.actors[actor_id] = Actor::IsolatePutback {
+                            folio,
+                            pc: 1,
+                            observed_memcg: 0,
+                            isolated: true,
+                        };
                     } else {
-                        next.actors[actor_id] = Actor::IsolatePutback { folio, pc: 255, observed_memcg: 0, isolated: false };
+                        next.actors[actor_id] = Actor::IsolatePutback {
+                            folio,
+                            pc: 255,
+                            observed_memcg: 0,
+                            isolated: false,
+                        };
                     }
                     Some(next)
                 }
                 1 => {
                     let m = next.folio_memcg(folio);
-                    next.actors[actor_id] = Actor::IsolatePutback { folio, pc: 2, observed_memcg: m, isolated };
+                    next.actors[actor_id] = Actor::IsolatePutback {
+                        folio,
+                        pc: 2,
+                        observed_memcg: m,
+                        isolated,
+                    };
                     Some(next)
                 }
                 2 => {
                     let s = next.folios[folio].shard_idx;
-                    if !next.try_lock(actor_id, LockId::Shard { memcg: observed_memcg, shard: s }, true) {
+                    if !next.try_lock(
+                        actor_id,
+                        LockId::Shard {
+                            memcg: observed_memcg,
+                            shard: s,
+                        },
+                        true,
+                    ) {
                         return None;
                     }
                     if next.folio_memcg(folio) != observed_memcg {
-                        next.unlock(actor_id, LockId::Shard { memcg: observed_memcg, shard: s });
-                        next.actors[actor_id] = Actor::IsolatePutback { folio, pc: 1, observed_memcg: 0, isolated };
+                        next.unlock(
+                            actor_id,
+                            LockId::Shard {
+                                memcg: observed_memcg,
+                                shard: s,
+                            },
+                        );
+                        next.actors[actor_id] = Actor::IsolatePutback {
+                            folio,
+                            pc: 1,
+                            observed_memcg: 0,
+                            isolated,
+                        };
                     } else {
                         next.lruvec_del_folio(actor_id, observed_memcg, folio, false);
-                        next.unlock(actor_id, LockId::Shard { memcg: observed_memcg, shard: s });
-                        next.actors[actor_id] = Actor::IsolatePutback { folio, pc: 3, observed_memcg: 0, isolated };
+                        next.unlock(
+                            actor_id,
+                            LockId::Shard {
+                                memcg: observed_memcg,
+                                shard: s,
+                            },
+                        );
+                        next.actors[actor_id] = Actor::IsolatePutback {
+                            folio,
+                            pc: 3,
+                            observed_memcg: 0,
+                            isolated,
+                        };
                     }
                     Some(next)
                 }
                 3 => {
                     // move_folios_to_lru: lockless read of folio_memcg
                     let m = next.folio_memcg(folio);
-                    next.actors[actor_id] = Actor::IsolatePutback { folio, pc: 4, observed_memcg: m, isolated };
+                    next.actors[actor_id] = Actor::IsolatePutback {
+                        folio,
+                        pc: 4,
+                        observed_memcg: m,
+                        isolated,
+                    };
                     Some(next)
                 }
                 4 => {
                     let s = next.folios[folio].shard_idx;
-                    if !next.try_lock(actor_id, LockId::Shard { memcg: observed_memcg, shard: s }, true) {
+                    if !next.try_lock(
+                        actor_id,
+                        LockId::Shard {
+                            memcg: observed_memcg,
+                            shard: s,
+                        },
+                        true,
+                    ) {
                         return None;
                     }
                     if next.folio_memcg(folio) != observed_memcg {
-                        next.unlock(actor_id, LockId::Shard { memcg: observed_memcg, shard: s });
-                        next.actors[actor_id] = Actor::IsolatePutback { folio, pc: 3, observed_memcg: 0, isolated };
+                        next.unlock(
+                            actor_id,
+                            LockId::Shard {
+                                memcg: observed_memcg,
+                                shard: s,
+                            },
+                        );
+                        next.actors[actor_id] = Actor::IsolatePutback {
+                            folio,
+                            pc: 3,
+                            observed_memcg: 0,
+                            isolated,
+                        };
                     } else {
                         // Matches mm/vmscan.c:1896-1912: set PG_lru BEFORE folio_put_testzero!
                         next.folios[folio].flag_lru = true;
@@ -620,35 +809,96 @@ impl Model {
                         } else {
                             next.lruvec_add_folio(actor_id, observed_memcg, folio);
                         }
-                        next.unlock(actor_id, LockId::Shard { memcg: observed_memcg, shard: s });
-                        next.actors[actor_id] = Actor::IsolatePutback { folio, pc: 255, observed_memcg, isolated };
+                        next.unlock(
+                            actor_id,
+                            LockId::Shard {
+                                memcg: observed_memcg,
+                                shard: s,
+                            },
+                        );
+                        next.actors[actor_id] = Actor::IsolatePutback {
+                            folio,
+                            pc: 255,
+                            observed_memcg,
+                            isolated,
+                        };
                     }
                     Some(next)
                 }
                 _ => None,
             },
 
-            Actor::SplitCompound { head, tail, pc, observed_memcg } => match pc {
+            Actor::SplitCompound {
+                head,
+                tail,
+                pc,
+                observed_memcg,
+            } => match pc {
                 0 => {
-                    if !next.folios[head].exists || !next.folios[head].flag_lru || next.folios[head].nr_pages != 2 {
-                        next.actors[actor_id] = Actor::SplitCompound { head, tail, pc: 255, observed_memcg: 0 };
+                    if !next.folios[head].exists
+                        || !next.folios[head].flag_lru
+                        || next.folios[head].nr_pages != 2
+                    {
+                        next.actors[actor_id] = Actor::SplitCompound {
+                            head,
+                            tail,
+                            pc: 255,
+                            observed_memcg: 0,
+                        };
                         return Some(next);
                     }
                     let m = next.folio_memcg(head);
-                    next.actors[actor_id] = Actor::SplitCompound { head, tail, pc: 1, observed_memcg: m };
+                    next.actors[actor_id] = Actor::SplitCompound {
+                        head,
+                        tail,
+                        pc: 1,
+                        observed_memcg: m,
+                    };
                     Some(next)
                 }
                 1 => {
                     let s = next.folios[head].shard_idx;
-                    if !next.try_lock(actor_id, LockId::Shard { memcg: observed_memcg, shard: s }, true) {
+                    if !next.try_lock(
+                        actor_id,
+                        LockId::Shard {
+                            memcg: observed_memcg,
+                            shard: s,
+                        },
+                        true,
+                    ) {
                         return None;
                     }
                     if next.folio_memcg(head) != observed_memcg {
-                        next.unlock(actor_id, LockId::Shard { memcg: observed_memcg, shard: s });
-                        next.actors[actor_id] = Actor::SplitCompound { head, tail, pc: 0, observed_memcg: 0 };
-                    } else if !next.folios[head].exists || !next.folios[head].flag_lru || next.folios[head].nr_pages != 2 {
-                        next.unlock(actor_id, LockId::Shard { memcg: observed_memcg, shard: s });
-                        next.actors[actor_id] = Actor::SplitCompound { head, tail, pc: 255, observed_memcg };
+                        next.unlock(
+                            actor_id,
+                            LockId::Shard {
+                                memcg: observed_memcg,
+                                shard: s,
+                            },
+                        );
+                        next.actors[actor_id] = Actor::SplitCompound {
+                            head,
+                            tail,
+                            pc: 0,
+                            observed_memcg: 0,
+                        };
+                    } else if !next.folios[head].exists
+                        || !next.folios[head].flag_lru
+                        || next.folios[head].nr_pages != 2
+                    {
+                        next.unlock(
+                            actor_id,
+                            LockId::Shard {
+                                memcg: observed_memcg,
+                                shard: s,
+                            },
+                        );
+                        next.actors[actor_id] = Actor::SplitCompound {
+                            head,
+                            tail,
+                            pc: 255,
+                            observed_memcg,
+                        };
                     } else {
                         // Invariant: split sub-folio MUST be in the same shard as head
                         assert_eq!(
@@ -675,7 +925,8 @@ impl Model {
                                 }
                             }
                             if !inserted {
-                                for cl in &mut next.lruvecs[observed_memcg].shards[s].classic_lists {
+                                for cl in &mut next.lruvecs[observed_memcg].shards[s].classic_lists
+                                {
                                     if let Some(pos) = cl.iter().position(|x| *x == head) {
                                         cl.insert(pos + 1, tail);
                                         inserted = true;
@@ -685,25 +936,54 @@ impl Model {
                             }
                             assert!(inserted, "head folio {head} not on any list during split");
                         }
-                        next.unlock(actor_id, LockId::Shard { memcg: observed_memcg, shard: s });
-                        next.actors[actor_id] = Actor::SplitCompound { head, tail, pc: 255, observed_memcg };
+                        next.unlock(
+                            actor_id,
+                            LockId::Shard {
+                                memcg: observed_memcg,
+                                shard: s,
+                            },
+                        );
+                        next.actors[actor_id] = Actor::SplitCompound {
+                            head,
+                            tail,
+                            pc: 255,
+                            observed_memcg,
+                        };
                     }
                     Some(next)
                 }
                 _ => None,
             },
 
-            Actor::WalkAndReset { folio, walk_memcg, pc, live_memcg: _, mut delta } => match pc {
+            Actor::WalkAndReset {
+                folio,
+                walk_memcg,
+                pc,
+                live_memcg: _,
+                mut delta,
+            } => match pc {
                 0 => {
                     // Lockless folio_update_gen(): only runs if folio is currently on MGLRU
                     if !next.folios[folio].exists || next.folios[folio].lru_gen < 0 {
-                        next.actors[actor_id] = Actor::WalkAndReset { folio, walk_memcg, pc: 255, live_memcg: 0, delta };
+                        next.actors[actor_id] = Actor::WalkAndReset {
+                            folio,
+                            walk_memcg,
+                            pc: 255,
+                            live_memcg: 0,
+                            delta,
+                        };
                         return Some(next);
                     }
                     let old_gen = next.folios[folio].lru_gen as usize;
                     let new_gen = (next.lruvecs[walk_memcg].max_seq as usize) % MAX_NR_GENS;
                     if old_gen == new_gen {
-                        next.actors[actor_id] = Actor::WalkAndReset { folio, walk_memcg, pc: 255, live_memcg: 0, delta };
+                        next.actors[actor_id] = Actor::WalkAndReset {
+                            folio,
+                            walk_memcg,
+                            pc: 255,
+                            live_memcg: 0,
+                            delta,
+                        };
                         return Some(next);
                     }
                     // Atomic CAS on folio->flags (lru_gen)
@@ -711,7 +991,13 @@ impl Model {
                     next.folios[folio].lru_gen = new_gen as i8;
                     delta[old_gen] -= nr;
                     delta[new_gen] += nr;
-                    next.actors[actor_id] = Actor::WalkAndReset { folio, walk_memcg, pc: 1, live_memcg: 0, delta };
+                    next.actors[actor_id] = Actor::WalkAndReset {
+                        folio,
+                        walk_memcg,
+                        pc: 1,
+                        live_memcg: 0,
+                        delta,
+                    };
                     Some(next)
                 }
                 1 => {
@@ -746,19 +1032,42 @@ impl Model {
                 _ => None,
             },
 
-            Actor::IncMaxSeq { memcg, pc, next_shard } => match pc {
+            Actor::IncMaxSeq {
+                memcg,
+                pc,
+                next_shard,
+            } => match pc {
                 0 => {
                     if !next.lruvecs[memcg].mglru_enabled {
-                        next.actors[actor_id] = Actor::IncMaxSeq { memcg, pc: 255, next_shard: 0 };
+                        next.actors[actor_id] = Actor::IncMaxSeq {
+                            memcg,
+                            pc: 255,
+                            next_shard: 0,
+                        };
                         return Some(next);
                     }
-                    if !next.try_lock(actor_id, LockId::Shard { memcg, shard: next_shard }, false) {
+                    if !next.try_lock(
+                        actor_id,
+                        LockId::Shard {
+                            memcg,
+                            shard: next_shard,
+                        },
+                        false,
+                    ) {
                         return None;
                     }
                     if next_shard + 1 < next.nr_shards {
-                        next.actors[actor_id] = Actor::IncMaxSeq { memcg, pc: 0, next_shard: next_shard + 1 };
+                        next.actors[actor_id] = Actor::IncMaxSeq {
+                            memcg,
+                            pc: 0,
+                            next_shard: next_shard + 1,
+                        };
                     } else {
-                        next.actors[actor_id] = Actor::IncMaxSeq { memcg, pc: 1, next_shard: next.nr_shards };
+                        next.actors[actor_id] = Actor::IncMaxSeq {
+                            memcg,
+                            pc: 1,
+                            next_shard: next.nr_shards,
+                        };
                     }
                     Some(next)
                 }
@@ -769,13 +1078,23 @@ impl Model {
                     for s in (0..next.nr_shards).rev() {
                         next.unlock(actor_id, LockId::Shard { memcg, shard: s });
                     }
-                    next.actors[actor_id] = Actor::IncMaxSeq { memcg, pc: 255, next_shard: 0 };
+                    next.actors[actor_id] = Actor::IncMaxSeq {
+                        memcg,
+                        pc: 255,
+                        next_shard: 0,
+                    };
                     Some(next)
                 }
                 _ => None,
             },
 
-            Actor::EvictFolios { memcg, pc, cur_shard, mut isolated_folios, putback_memcg } => match pc {
+            Actor::EvictFolios {
+                memcg,
+                pc,
+                cur_shard,
+                mut isolated_folios,
+                putback_memcg,
+            } => match pc {
                 0 => {
                     // Per-shard scan: lock ONE shard at a time
                     if cur_shard >= next.nr_shards {
@@ -788,15 +1107,27 @@ impl Model {
                         };
                         return Some(next);
                     }
-                    if !next.try_lock(actor_id, LockId::Shard { memcg, shard: cur_shard }, true) {
+                    if !next.try_lock(
+                        actor_id,
+                        LockId::Shard {
+                            memcg,
+                            shard: cur_shard,
+                        },
+                        true,
+                    ) {
                         return None;
                     }
-                    if next.lruvecs[memcg].mglru_enabled && next.lruvecs[memcg].nr_gens() > MIN_NR_GENS {
+                    if next.lruvecs[memcg].mglru_enabled
+                        && next.lruvecs[memcg].nr_gens() > MIN_NR_GENS
+                    {
                         let min_gen = (next.lruvecs[memcg].min_seq as usize) % MAX_NR_GENS;
                         // Scan up to 2 folios from this shard's oldest gen
                         let mut budget = 2;
                         while budget > 0 {
-                            let Some(f) = next.lruvecs[memcg].shards[cur_shard].gen_lists[min_gen].first().copied() else {
+                            let Some(f) = next.lruvecs[memcg].shards[cur_shard].gen_lists[min_gen]
+                                .first()
+                                .copied()
+                            else {
                                 break;
                             };
                             budget -= 1;
@@ -819,7 +1150,13 @@ impl Model {
                             }
                         }
                     }
-                    next.unlock(actor_id, LockId::Shard { memcg, shard: cur_shard });
+                    next.unlock(
+                        actor_id,
+                        LockId::Shard {
+                            memcg,
+                            shard: cur_shard,
+                        },
+                    );
                     next.actors[actor_id] = Actor::EvictFolios {
                         memcg,
                         pc: 0,
@@ -831,7 +1168,14 @@ impl Model {
                 }
                 1 => {
                     // Lock-all for try_to_inc_min_seq
-                    if !next.try_lock(actor_id, LockId::Shard { memcg, shard: cur_shard }, false) {
+                    if !next.try_lock(
+                        actor_id,
+                        LockId::Shard {
+                            memcg,
+                            shard: cur_shard,
+                        },
+                        false,
+                    ) {
                         return None;
                     }
                     if cur_shard + 1 < next.nr_shards {
@@ -875,11 +1219,24 @@ impl Model {
                 3 => {
                     let f = isolated_folios[0];
                     let s = next.folios[f].shard_idx;
-                    if !next.try_lock(actor_id, LockId::Shard { memcg: putback_memcg, shard: s }, true) {
+                    if !next.try_lock(
+                        actor_id,
+                        LockId::Shard {
+                            memcg: putback_memcg,
+                            shard: s,
+                        },
+                        true,
+                    ) {
                         return None;
                     }
                     if next.folio_memcg(f) != putback_memcg {
-                        next.unlock(actor_id, LockId::Shard { memcg: putback_memcg, shard: s });
+                        next.unlock(
+                            actor_id,
+                            LockId::Shard {
+                                memcg: putback_memcg,
+                                shard: s,
+                            },
+                        );
                         next.actors[actor_id] = Actor::EvictFolios {
                             memcg,
                             pc: 2,
@@ -899,7 +1256,13 @@ impl Model {
                         } else {
                             next.lruvec_add_folio(actor_id, putback_memcg, f);
                         }
-                        next.unlock(actor_id, LockId::Shard { memcg: putback_memcg, shard: s });
+                        next.unlock(
+                            actor_id,
+                            LockId::Shard {
+                                memcg: putback_memcg,
+                                shard: s,
+                            },
+                        );
                         next.actors[actor_id] = Actor::EvictFolios {
                             memcg,
                             pc: if isolated_folios.is_empty() { 255 } else { 2 },
@@ -913,11 +1276,23 @@ impl Model {
                 _ => None,
             },
 
-            Actor::Reparent { child, parent, objcg, pc, next_shard } => match pc {
+            Actor::Reparent {
+                child,
+                parent,
+                objcg,
+                pc,
+                next_shard,
+            } => match pc {
                 0 => {
                     // css_offline marks child dying before reparenting
                     next.lruvecs[child].dying = true;
-                    next.actors[actor_id] = Actor::Reparent { child, parent, objcg, pc: 1, next_shard: 0 };
+                    next.actors[actor_id] = Actor::Reparent {
+                        child,
+                        parent,
+                        objcg,
+                        pc: 1,
+                        next_shard: 0,
+                    };
                     Some(next)
                 }
                 1 => {
@@ -925,48 +1300,124 @@ impl Model {
                     if !next.try_lock(actor_id, LockId::Objcg, false) {
                         return None;
                     }
-                    next.actors[actor_id] = Actor::Reparent { child, parent, objcg, pc: 2, next_shard: 0 };
+                    next.actors[actor_id] = Actor::Reparent {
+                        child,
+                        parent,
+                        objcg,
+                        pc: 2,
+                        next_shard: 0,
+                    };
                     Some(next)
                 }
                 2 => {
                     // Lock child shards 0..N-1
-                    let limit = if next.bug_reparent_skip_shard1 { 1 } else { next.nr_shards };
-                    if !next.try_lock(actor_id, LockId::Shard { memcg: child, shard: next_shard }, false) {
+                    let limit = if next.bug_reparent_skip_shard1 {
+                        1
+                    } else {
+                        next.nr_shards
+                    };
+                    if !next.try_lock(
+                        actor_id,
+                        LockId::Shard {
+                            memcg: child,
+                            shard: next_shard,
+                        },
+                        false,
+                    ) {
                         return None;
                     }
                     if next_shard + 1 < limit {
-                        next.actors[actor_id] = Actor::Reparent { child, parent, objcg, pc: 2, next_shard: next_shard + 1 };
+                        next.actors[actor_id] = Actor::Reparent {
+                            child,
+                            parent,
+                            objcg,
+                            pc: 2,
+                            next_shard: next_shard + 1,
+                        };
                     } else {
-                        next.actors[actor_id] = Actor::Reparent { child, parent, objcg, pc: 3, next_shard: 0 };
+                        next.actors[actor_id] = Actor::Reparent {
+                            child,
+                            parent,
+                            objcg,
+                            pc: 3,
+                            next_shard: 0,
+                        };
                     }
                     Some(next)
                 }
                 3 => {
                     // Lock parent shards 0..N-1
-                    let limit = if next.bug_reparent_skip_shard1 { 1 } else { next.nr_shards };
-                    if !next.try_lock(actor_id, LockId::Shard { memcg: parent, shard: next_shard }, false) {
+                    let limit = if next.bug_reparent_skip_shard1 {
+                        1
+                    } else {
+                        next.nr_shards
+                    };
+                    if !next.try_lock(
+                        actor_id,
+                        LockId::Shard {
+                            memcg: parent,
+                            shard: next_shard,
+                        },
+                        false,
+                    ) {
                         return None;
                     }
                     if next_shard + 1 < limit {
-                        next.actors[actor_id] = Actor::Reparent { child, parent, objcg, pc: 3, next_shard: next_shard + 1 };
+                        next.actors[actor_id] = Actor::Reparent {
+                            child,
+                            parent,
+                            objcg,
+                            pc: 3,
+                            next_shard: next_shard + 1,
+                        };
                     } else {
-                        next.actors[actor_id] = Actor::Reparent { child, parent, objcg, pc: 4, next_shard: 0 };
+                        next.actors[actor_id] = Actor::Reparent {
+                            child,
+                            parent,
+                            objcg,
+                            pc: 4,
+                            next_shard: 0,
+                        };
                     }
                     Some(next)
                 }
                 4 => {
                     // Ensure parent has MAX_NR_GENS if MGLRU enabled (matches max_lru_gen_memcg / recheck)
-                    if next.lruvecs[parent].mglru_enabled && next.lruvecs[parent].nr_gens() < MAX_NR_GENS {
+                    if next.lruvecs[parent].mglru_enabled
+                        && next.lruvecs[parent].nr_gens() < MAX_NR_GENS
+                    {
                         // Unlock, grow parent max_seq, retry (just like memcontrol.c:307)
-                        let limit = if next.bug_reparent_skip_shard1 { 1 } else { next.nr_shards };
+                        let limit = if next.bug_reparent_skip_shard1 {
+                            1
+                        } else {
+                            next.nr_shards
+                        };
                         for s in (0..limit).rev() {
-                            next.unlock(actor_id, LockId::Shard { memcg: parent, shard: s });
+                            next.unlock(
+                                actor_id,
+                                LockId::Shard {
+                                    memcg: parent,
+                                    shard: s,
+                                },
+                            );
                         }
                         for s in (0..limit).rev() {
-                            next.unlock(actor_id, LockId::Shard { memcg: child, shard: s });
+                            next.unlock(
+                                actor_id,
+                                LockId::Shard {
+                                    memcg: child,
+                                    shard: s,
+                                },
+                            );
                         }
                         next.unlock(actor_id, LockId::Objcg);
-                        next.actors[actor_id] = Actor::Reparent { child, parent, objcg, pc: 5, next_shard: 0 };
+                        next.actors[actor_id] = Actor::Reparent {
+                            child,
+                            parent,
+                            objcg,
+                            pc: 5,
+                            next_shard: 0,
+                        };
                         return Some(next);
                     }
 
@@ -977,7 +1428,9 @@ impl Model {
                             let gen = ((next.lruvecs[child].max_seq as usize) - i) % MAX_NR_GENS;
                             let mut total_nr = 0i64;
                             for s in 0..next.nr_shards {
-                                let moved: Vec<usize> = next.lruvecs[child].shards[s].gen_lists[gen].drain(..).collect();
+                                let moved: Vec<usize> = std::mem::take(
+                                    &mut next.lruvecs[child].shards[s].gen_lists[gen],
+                                );
                                 next.lruvecs[parent].shards[s].gen_lists[gen].extend(moved);
                                 let nr = next.lruvecs[child].shards[s].gen_nr_pages[gen];
                                 next.lruvecs[child].shards[s].gen_nr_pages[gen] = 0;
@@ -987,14 +1440,18 @@ impl Model {
                             let c_act = next.lruvecs[child].is_active_gen(gen);
                             let p_act = next.lruvecs[parent].is_active_gen(gen);
                             if c_act != p_act {
-                                next.node_lru_size[if c_act { LRU_ACTIVE } else { LRU_INACTIVE }] -= total_nr;
-                                next.node_lru_size[if p_act { LRU_ACTIVE } else { LRU_INACTIVE }] += total_nr;
+                                next.node_lru_size
+                                    [if c_act { LRU_ACTIVE } else { LRU_INACTIVE }] -= total_nr;
+                                next.node_lru_size
+                                    [if p_act { LRU_ACTIVE } else { LRU_INACTIVE }] += total_nr;
                             }
                         }
                     } else {
                         for s in 0..next.nr_shards {
                             for lru in 0..2 {
-                                let moved: Vec<usize> = next.lruvecs[child].shards[s].classic_lists[lru].drain(..).collect();
+                                let moved: Vec<usize> = std::mem::take(
+                                    &mut next.lruvecs[child].shards[s].classic_lists[lru],
+                                );
                                 next.lruvecs[parent].shards[s].classic_lists[lru].extend(moved);
                             }
                         }
@@ -1014,47 +1471,118 @@ impl Model {
                     // Atomically reparent objcg -> parent
                     next.objcg_memcg[objcg] = parent;
 
-                    let limit = if next.bug_reparent_skip_shard1 { 1 } else { next.nr_shards };
+                    let limit = if next.bug_reparent_skip_shard1 {
+                        1
+                    } else {
+                        next.nr_shards
+                    };
                     for s in (0..limit).rev() {
-                        next.unlock(actor_id, LockId::Shard { memcg: parent, shard: s });
+                        next.unlock(
+                            actor_id,
+                            LockId::Shard {
+                                memcg: parent,
+                                shard: s,
+                            },
+                        );
                     }
                     for s in (0..limit).rev() {
-                        next.unlock(actor_id, LockId::Shard { memcg: child, shard: s });
+                        next.unlock(
+                            actor_id,
+                            LockId::Shard {
+                                memcg: child,
+                                shard: s,
+                            },
+                        );
                     }
                     next.unlock(actor_id, LockId::Objcg);
-                    next.actors[actor_id] = Actor::Reparent { child, parent, objcg, pc: 255, next_shard: 0 };
+                    next.actors[actor_id] = Actor::Reparent {
+                        child,
+                        parent,
+                        objcg,
+                        pc: 255,
+                        next_shard: 0,
+                    };
                     Some(next)
                 }
                 5 => {
                     // Grow parent max_seq by locking parent shards 0..N-1
-                    if !next.try_lock(actor_id, LockId::Shard { memcg: parent, shard: next_shard }, false) {
+                    if !next.try_lock(
+                        actor_id,
+                        LockId::Shard {
+                            memcg: parent,
+                            shard: next_shard,
+                        },
+                        false,
+                    ) {
                         return None;
                     }
                     if next_shard + 1 < next.nr_shards {
-                        next.actors[actor_id] = Actor::Reparent { child, parent, objcg, pc: 5, next_shard: next_shard + 1 };
+                        next.actors[actor_id] = Actor::Reparent {
+                            child,
+                            parent,
+                            objcg,
+                            pc: 5,
+                            next_shard: next_shard + 1,
+                        };
                     } else {
-                        if next.lruvecs[parent].mglru_enabled && next.lruvecs[parent].nr_gens() < MAX_NR_GENS {
+                        if next.lruvecs[parent].mglru_enabled
+                            && next.lruvecs[parent].nr_gens() < MAX_NR_GENS
+                        {
                             next.inc_max_seq_body(actor_id, parent);
                         }
                         for s in (0..next.nr_shards).rev() {
-                            next.unlock(actor_id, LockId::Shard { memcg: parent, shard: s });
+                            next.unlock(
+                                actor_id,
+                                LockId::Shard {
+                                    memcg: parent,
+                                    shard: s,
+                                },
+                            );
                         }
-                        next.actors[actor_id] = Actor::Reparent { child, parent, objcg, pc: 1, next_shard: 0 };
+                        next.actors[actor_id] = Actor::Reparent {
+                            child,
+                            parent,
+                            objcg,
+                            pc: 1,
+                            next_shard: 0,
+                        };
                     }
                     Some(next)
                 }
                 _ => None,
             },
 
-            Actor::ChangeState { memcg, target_enabled, pc, next_shard } => match pc {
+            Actor::ChangeState {
+                memcg,
+                target_enabled,
+                pc,
+                next_shard,
+            } => match pc {
                 0 => {
-                    if !next.try_lock(actor_id, LockId::Shard { memcg, shard: next_shard }, false) {
+                    if !next.try_lock(
+                        actor_id,
+                        LockId::Shard {
+                            memcg,
+                            shard: next_shard,
+                        },
+                        false,
+                    ) {
                         return None;
                     }
                     if next_shard + 1 < next.nr_shards {
-                        next.actors[actor_id] = Actor::ChangeState { memcg, target_enabled, pc: 0, next_shard: next_shard + 1 };
+                        next.actors[actor_id] = Actor::ChangeState {
+                            memcg,
+                            target_enabled,
+                            pc: 0,
+                            next_shard: next_shard + 1,
+                        };
                     } else {
-                        next.actors[actor_id] = Actor::ChangeState { memcg, target_enabled, pc: 1, next_shard: 0 };
+                        next.actors[actor_id] = Actor::ChangeState {
+                            memcg,
+                            target_enabled,
+                            pc: 1,
+                            next_shard: 0,
+                        };
                     }
                     Some(next)
                 }
@@ -1065,7 +1593,8 @@ impl Model {
                             if target_enabled {
                                 // fill_evictable: move classic_lists -> gen_lists
                                 for lru in 0..2 {
-                                    let items: Vec<usize> = next.lruvecs[memcg].shards[s].classic_lists[lru].clone();
+                                    let items: Vec<usize> =
+                                        next.lruvecs[memcg].shards[s].classic_lists[lru].clone();
                                     for f in items {
                                         next.lruvec_del_folio(actor_id, memcg, f, false);
                                         next.lruvec_add_folio(actor_id, memcg, f);
@@ -1074,7 +1603,8 @@ impl Model {
                             } else {
                                 // drain_evictable: move gen_lists -> classic_lists
                                 for g in 0..MAX_NR_GENS {
-                                    let items: Vec<usize> = next.lruvecs[memcg].shards[s].gen_lists[g].clone();
+                                    let items: Vec<usize> =
+                                        next.lruvecs[memcg].shards[s].gen_lists[g].clone();
                                     for f in items {
                                         next.lruvec_del_folio(actor_id, memcg, f, false);
                                         next.lruvec_add_folio(actor_id, memcg, f);
@@ -1086,7 +1616,12 @@ impl Model {
                     for s in (0..next.nr_shards).rev() {
                         next.unlock(actor_id, LockId::Shard { memcg, shard: s });
                     }
-                    next.actors[actor_id] = Actor::ChangeState { memcg, target_enabled, pc: 255, next_shard: 0 };
+                    next.actors[actor_id] = Actor::ChangeState {
+                        memcg,
+                        target_enabled,
+                        pc: 255,
+                        next_shard: 0,
+                    };
                     Some(next)
                 }
                 _ => None,
@@ -1100,28 +1635,36 @@ impl Model {
         let mut seen = BTreeSet::new();
         for (m, lv) in self.lruvecs.iter().enumerate() {
             for (s, sh) in lv.shards.iter().enumerate() {
-                for lru in 0..3 {
+                for (lru, &sz) in sh.classic_zone_size.iter().enumerate() {
                     assert!(
-                        sh.classic_zone_size[lru] >= 0,
-                        "negative classic_zone_size on (memcg={m}, shard={s}, lru={lru}): {}",
-                        sh.classic_zone_size[lru]
+                        sz >= 0,
+                        "negative classic_zone_size on (memcg={m}, shard={s}, lru={lru}): {sz}",
                     );
                 }
-                for lru in 0..2 {
-                    for &f in &sh.classic_lists[lru] {
+                for list in &sh.classic_lists {
+                    for &f in list {
                         assert!(seen.insert(f), "folio {f} duplicated on LRU lists");
                         assert_eq!(self.folios[f].shard_idx, s, "folio {f} on wrong shard {s}");
-                        assert!(self.folios[f].exists, "freed folio {f} still on classic list");
-                        assert_eq!(self.folios[f].lru_gen, -1, "classic folio {f} has lru_gen >= 0");
+                        assert!(
+                            self.folios[f].exists,
+                            "freed folio {f} still on classic list"
+                        );
+                        assert_eq!(
+                            self.folios[f].lru_gen, -1,
+                            "classic folio {f} has lru_gen >= 0"
+                        );
                         assert!(!self.folios[f].flag_unevictable);
                     }
                 }
-                for g in 0..MAX_NR_GENS {
-                    for &f in &sh.gen_lists[g] {
+                for list in &sh.gen_lists {
+                    for &f in list {
                         assert!(seen.insert(f), "folio {f} duplicated on LRU lists");
                         assert_eq!(self.folios[f].shard_idx, s, "folio {f} on wrong shard {s}");
                         assert!(self.folios[f].exists, "freed folio {f} still on MGLRU list");
-                        assert!(self.folios[f].lru_gen >= 0, "MGLRU folio {f} has lru_gen < 0");
+                        assert!(
+                            self.folios[f].lru_gen >= 0,
+                            "MGLRU folio {f} has lru_gen < 0"
+                        );
                         assert!(!self.folios[f].flag_unevictable);
                         assert!(!self.folios[f].flag_active);
                     }
@@ -1132,16 +1675,21 @@ impl Model {
         // 2. When no actor holds any locks and no walk delta is pending, verify
         //    EXACT conservation of lists, gen_nr_pages, classic_zone_size, and node_lru_size.
         let any_locked = self.objcg_lock.is_some()
-            || self.lruvecs.iter().any(|lv| lv.shards.iter().any(|sh| sh.locked_by.is_some()));
-        let any_pending_walk = self.actors.iter().any(|a| {
-            matches!(a, Actor::WalkAndReset { delta, .. } if delta.iter().any(|&d| d != 0))
-        });
+            || self
+                .lruvecs
+                .iter()
+                .any(|lv| lv.shards.iter().any(|sh| sh.locked_by.is_some()));
+        let any_pending_walk = self.actors.iter().any(
+            |a| matches!(a, Actor::WalkAndReset { delta, .. } if delta.iter().any(|&d| d != 0)),
+        );
 
         if check_exact_quiescent || (!any_locked && !any_pending_walk) {
             // Every live folio with PG_lru && !unevictable must be on a list in its owning memcg
             let mut expected_node = [0i64; 3];
-            let mut expected_gen: Vec<[i64; MAX_NR_GENS]> = vec![[0; MAX_NR_GENS]; self.lruvecs.len()];
-            let mut expected_classic: Vec<Vec<[i64; 3]>> = vec![vec![[0; 3]; self.nr_shards]; self.lruvecs.len()];
+            let mut expected_gen: Vec<[i64; MAX_NR_GENS]> =
+                vec![[0; MAX_NR_GENS]; self.lruvecs.len()];
+            let mut expected_classic: Vec<Vec<[i64; 3]>> =
+                vec![vec![[0; 3]; self.nr_shards]; self.lruvecs.len()];
 
             for (f_idx, f) in self.folios.iter().enumerate() {
                 if !f.exists {
@@ -1158,12 +1706,21 @@ impl Model {
                 if !f.flag_lru {
                     // May still be on list ONLY if an actor cleared PG_lru before locking to delete!
                     if !being_isolated {
-                        assert!(!seen.contains(&f_idx), "non-LRU folio {f_idx} unexpectedly on list");
+                        assert!(
+                            !seen.contains(&f_idx),
+                            "non-LRU folio {f_idx} unexpectedly on list"
+                        );
                     }
                 } else if f.flag_unevictable {
-                    assert!(!seen.contains(&f_idx), "unevictable folio {f_idx} on evictable list");
+                    assert!(
+                        !seen.contains(&f_idx),
+                        "unevictable folio {f_idx} on evictable list"
+                    );
                 } else {
-                    assert!(seen.contains(&f_idx), "PG_lru evictable folio {f_idx} missing from all lists!");
+                    assert!(
+                        seen.contains(&f_idx),
+                        "PG_lru evictable folio {f_idx} missing from all lists!"
+                    );
                 }
 
                 // Account folios currently present on lists or unevictable (including
@@ -1193,8 +1750,8 @@ impl Model {
             // Note: also check that no folio in `seen` belongs to the wrong memcg!
             for (m, lv) in self.lruvecs.iter().enumerate() {
                 for sh in &lv.shards {
-                    for lru in 0..2 {
-                        for &f in &sh.classic_lists[lru] {
+                    for list in &sh.classic_lists {
+                        for &f in list {
                             assert_eq!(
                                 self.folio_memcg(f),
                                 m,
@@ -1203,8 +1760,8 @@ impl Model {
                             );
                         }
                     }
-                    for g in 0..MAX_NR_GENS {
-                        for &f in &sh.gen_lists[g] {
+                    for list in &sh.gen_lists {
+                        for &f in list {
                             assert_eq!(
                                 self.folio_memcg(f),
                                 m,
@@ -1216,16 +1773,17 @@ impl Model {
                 }
             }
 
-            let reparent_mid_flight = self.actors.iter().any(|a| {
-                matches!(a, Actor::Reparent { pc, .. } if *pc > 0 && *pc < 255)
-            });
+            let reparent_mid_flight = self
+                .actors
+                .iter()
+                .any(|a| matches!(a, Actor::Reparent { pc, .. } if *pc > 0 && *pc < 255));
 
             if !reparent_mid_flight {
                 for m in 0..self.lruvecs.len() {
-                    for g in 0..MAX_NR_GENS {
+                    for (g, &exp) in expected_gen[m].iter().enumerate() {
                         assert_eq!(
                             self.lruvecs[m].total_gen_nr_pages(g),
-                            expected_gen[m][g],
+                            exp,
                             "gen_nr_pages mismatch on memcg {m} gen {g}"
                         );
                     }
@@ -1249,7 +1807,8 @@ impl Model {
                 // reset_batch_size may already have redirected its delta to parent;
                 // the sum across all memcgs for every generation must still be exact!
                 for g in 0..MAX_NR_GENS {
-                    let actual_sum: i64 = self.lruvecs.iter().map(|lv| lv.total_gen_nr_pages(g)).sum();
+                    let actual_sum: i64 =
+                        self.lruvecs.iter().map(|lv| lv.total_gen_nr_pages(g)).sum();
                     let expected_sum: i64 = expected_gen.iter().map(|e| e[g]).sum();
                     assert_eq!(
                         actual_sum, expected_sum,
@@ -1282,8 +1841,7 @@ fn run_exhaustive_dfs(initial: Model, max_states: usize) -> (usize, usize) {
 
         if all_done {
             assert!(
-                state.objcg_lock.is_none()
-                    && state.held_locks.iter().all(|h| h.is_empty()),
+                state.objcg_lock.is_none() && state.held_locks.iter().all(|h| h.is_empty()),
                 "terminal state leaked locks: {:?}",
                 state.held_locks
             );
@@ -1355,10 +1913,29 @@ fn dfs_mglru_add_put_isolate_and_reparent() {
         vec![1], // objcg 0 starts owned by child (1)
         vec![f0, f1],
         vec![
-            Actor::AddLru { folio: 0, pc: 0, observed_memcg: 0 },
-            Actor::IsolatePutback { folio: 1, pc: 0, observed_memcg: 0, isolated: false },
-            Actor::PutRelease { folio: 1, pc: 0, observed_memcg: 0 },
-            Actor::Reparent { child: 1, parent: 0, objcg: 0, pc: 0, next_shard: 0 },
+            Actor::AddLru {
+                folio: 0,
+                pc: 0,
+                observed_memcg: 0,
+            },
+            Actor::IsolatePutback {
+                folio: 1,
+                pc: 0,
+                observed_memcg: 0,
+                isolated: false,
+            },
+            Actor::PutRelease {
+                folio: 1,
+                pc: 0,
+                observed_memcg: 0,
+            },
+            Actor::Reparent {
+                child: 1,
+                parent: 0,
+                objcg: 0,
+                pc: 0,
+                next_shard: 0,
+            },
         ],
     );
     model.node_lru_size[if f1_active { LRU_ACTIVE } else { LRU_INACTIVE }] = 1;
@@ -1409,8 +1986,18 @@ fn dfs_mglru_walk_reset_batch_inc_max_seq_and_reparent() {
                 live_memcg: 0,
                 delta: [0; MAX_NR_GENS],
             },
-            Actor::IncMaxSeq { memcg: 1, pc: 0, next_shard: 0 },
-            Actor::Reparent { child: 1, parent: 0, objcg: 0, pc: 0, next_shard: 0 },
+            Actor::IncMaxSeq {
+                memcg: 1,
+                pc: 0,
+                next_shard: 0,
+            },
+            Actor::Reparent {
+                child: 1,
+                parent: 0,
+                objcg: 0,
+                pc: 0,
+                next_shard: 0,
+            },
         ],
     );
     model.node_lru_size[LRU_INACTIVE] = 4;
@@ -1467,9 +2054,21 @@ fn dfs_mglru_evict_per_shard_vs_add_del_inc_max_seq() {
                 isolated_folios: Vec::new(),
                 putback_memcg: 0,
             },
-            Actor::PutRelease { folio: 0, pc: 0, observed_memcg: 0 },
-            Actor::AddLru { folio: 1, pc: 0, observed_memcg: 0 },
-            Actor::IncMaxSeq { memcg: 0, pc: 0, next_shard: 0 },
+            Actor::PutRelease {
+                folio: 0,
+                pc: 0,
+                observed_memcg: 0,
+            },
+            Actor::AddLru {
+                folio: 1,
+                pc: 0,
+                observed_memcg: 0,
+            },
+            Actor::IncMaxSeq {
+                memcg: 0,
+                pc: 0,
+                next_shard: 0,
+            },
         ],
     );
     model.node_lru_size[LRU_INACTIVE] = 1;
@@ -1521,10 +2120,30 @@ fn dfs_split_compound_folio_vs_isolate_put_and_reparent() {
         vec![1],
         vec![head, tail],
         vec![
-            Actor::SplitCompound { head: 0, tail: 1, pc: 0, observed_memcg: 0 },
-            Actor::IsolatePutback { folio: 0, pc: 0, observed_memcg: 0, isolated: false },
-            Actor::PutRelease { folio: 1, pc: 0, observed_memcg: 0 },
-            Actor::Reparent { child: 1, parent: 0, objcg: 0, pc: 0, next_shard: 0 },
+            Actor::SplitCompound {
+                head: 0,
+                tail: 1,
+                pc: 0,
+                observed_memcg: 0,
+            },
+            Actor::IsolatePutback {
+                folio: 0,
+                pc: 0,
+                observed_memcg: 0,
+                isolated: false,
+            },
+            Actor::PutRelease {
+                folio: 1,
+                pc: 0,
+                observed_memcg: 0,
+            },
+            Actor::Reparent {
+                child: 1,
+                parent: 0,
+                objcg: 0,
+                pc: 0,
+                next_shard: 0,
+            },
         ],
     );
     model.node_lru_size[LRU_INACTIVE] = 2;
@@ -1573,10 +2192,28 @@ fn dfs_classic_lru_and_state_switch() {
         vec![0],
         vec![f0, f1],
         vec![
-            Actor::ChangeState { memcg: 0, target_enabled: false, pc: 0, next_shard: 0 },
-            Actor::AddLru { folio: 1, pc: 0, observed_memcg: 0 },
-            Actor::IsolatePutback { folio: 0, pc: 0, observed_memcg: 0, isolated: false },
-            Actor::PutRelease { folio: 0, pc: 0, observed_memcg: 0 },
+            Actor::ChangeState {
+                memcg: 0,
+                target_enabled: false,
+                pc: 0,
+                next_shard: 0,
+            },
+            Actor::AddLru {
+                folio: 1,
+                pc: 0,
+                observed_memcg: 0,
+            },
+            Actor::IsolatePutback {
+                folio: 0,
+                pc: 0,
+                observed_memcg: 0,
+                isolated: false,
+            },
+            Actor::PutRelease {
+                folio: 0,
+                pc: 0,
+                observed_memcg: 0,
+            },
         ],
     );
     model.node_lru_size[LRU_ACTIVE] = 1;
@@ -1613,8 +2250,18 @@ fn negative_check_buggy_reparent_missing_shard_is_caught_by_dfs() {
         vec![1],
         vec![f1],
         vec![
-            Actor::AddLru { folio: 0, pc: 0, observed_memcg: 0 },
-            Actor::Reparent { child: 1, parent: 0, objcg: 0, pc: 0, next_shard: 0 },
+            Actor::AddLru {
+                folio: 0,
+                pc: 0,
+                observed_memcg: 0,
+            },
+            Actor::Reparent {
+                child: 1,
+                parent: 0,
+                objcg: 0,
+                pc: 0,
+                next_shard: 0,
+            },
         ],
     );
     model.bug_reparent_skip_shard1 = true;
@@ -1719,7 +2366,11 @@ fn deterministic_fuzz_16_shards_mglru_and_classic() {
                 lru_gen: -1,
                 objcg: if i % 2 == 0 { 0 } else { 1 },
             });
-            actors.push(Actor::AddLru { folio: head_id, pc: 0, observed_memcg: 0 });
+            actors.push(Actor::AddLru {
+                folio: head_id,
+                pc: 0,
+                observed_memcg: 0,
+            });
             if is_compound {
                 let tail_id = folios.len();
                 folios.push(Folio {
@@ -1733,14 +2384,32 @@ fn deterministic_fuzz_16_shards_mglru_and_classic() {
                     lru_gen: -1,
                     objcg: if i % 2 == 0 { 0 } else { 1 },
                 });
-                actors.push(Actor::SplitCompound { head: head_id, tail: tail_id, pc: 0, observed_memcg: 0 });
-                actors.push(Actor::PutRelease { folio: tail_id, pc: 0, observed_memcg: 0 });
+                actors.push(Actor::SplitCompound {
+                    head: head_id,
+                    tail: tail_id,
+                    pc: 0,
+                    observed_memcg: 0,
+                });
+                actors.push(Actor::PutRelease {
+                    folio: tail_id,
+                    pc: 0,
+                    observed_memcg: 0,
+                });
             } else {
                 if rng.range(2) == 0 {
-                    actors.push(Actor::IsolatePutback { folio: head_id, pc: 0, observed_memcg: 0, isolated: false });
+                    actors.push(Actor::IsolatePutback {
+                        folio: head_id,
+                        pc: 0,
+                        observed_memcg: 0,
+                        isolated: false,
+                    });
                 }
                 if rng.range(2) == 0 {
-                    actors.push(Actor::PutRelease { folio: head_id, pc: 0, observed_memcg: 0 });
+                    actors.push(Actor::PutRelease {
+                        folio: head_id,
+                        pc: 0,
+                        observed_memcg: 0,
+                    });
                 }
                 if start_mglru && !is_unevictable && rng.range(3) == 0 {
                     actors.push(Actor::WalkAndReset {
@@ -1755,8 +2424,16 @@ fn deterministic_fuzz_16_shards_mglru_and_classic() {
         }
 
         // Add global/lruvec-wide actors
-        actors.push(Actor::IncMaxSeq { memcg: 0, pc: 0, next_shard: 0 });
-        actors.push(Actor::IncMaxSeq { memcg: 1, pc: 0, next_shard: 0 });
+        actors.push(Actor::IncMaxSeq {
+            memcg: 0,
+            pc: 0,
+            next_shard: 0,
+        });
+        actors.push(Actor::IncMaxSeq {
+            memcg: 1,
+            pc: 0,
+            next_shard: 0,
+        });
         actors.push(Actor::EvictFolios {
             memcg: 0,
             pc: 0,
@@ -1771,7 +2448,13 @@ fn deterministic_fuzz_16_shards_mglru_and_classic() {
             isolated_folios: Vec::new(),
             putback_memcg: 0,
         });
-        actors.push(Actor::Reparent { child: 1, parent: 0, objcg: 0, pc: 0, next_shard: 0 });
+        actors.push(Actor::Reparent {
+            child: 1,
+            parent: 0,
+            objcg: 0,
+            pc: 0,
+            next_shard: 0,
+        });
         if seed % 5 == 0 {
             actors.push(Actor::ChangeState {
                 memcg: 0,
@@ -1809,16 +2492,16 @@ fn deterministic_fuzz_16_shards_mglru_and_classic() {
         }
         state.check_invariants(true);
         // Verify reparented child is completely drained!
-        for s in 0..NR_SHARDS {
+        for sh in &state.lruvecs[1].shards {
             for g in 0..MAX_NR_GENS {
-                assert!(state.lruvecs[1].shards[s].gen_lists[g].is_empty());
-                assert_eq!(state.lruvecs[1].shards[s].gen_nr_pages[g], 0);
+                assert!(sh.gen_lists[g].is_empty());
+                assert_eq!(sh.gen_nr_pages[g], 0);
             }
-            for lru in 0..2 {
-                assert!(state.lruvecs[1].shards[s].classic_lists[lru].is_empty());
+            for list in &sh.classic_lists {
+                assert!(list.is_empty());
             }
-            for lru in 0..3 {
-                assert_eq!(state.lruvecs[1].shards[s].classic_zone_size[lru], 0);
+            for &sz in &sh.classic_zone_size {
+                assert_eq!(sz, 0);
             }
         }
     }
