@@ -136,7 +136,8 @@ about once a second. It fails when:
 - a host does not run `soak_servers` servers;
 - one server is down, unanswered or under 19.5 TPS for 120 s on end, or more than 1 percent of
   a host's readings are low or unanswered;
-- a host sends no rows for 120 s;
+- a host sends no rows, a wall tile is down or gone, or the coordinator sends no state, for
+  120 s;
 - a host's busy CPUs pass 70 (95th percentile), or its memory in use passes 80 percent;
 - the fcvm wall tiles' frame rate falls below 29 (5th percentile).
 

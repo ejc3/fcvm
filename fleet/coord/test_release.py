@@ -1761,6 +1761,31 @@ class SoakTests(unittest.TestCase):
                 self.assertFalse(line["ok"])
                 self.assertIn(want, line["error"])
 
+    def test_what_goes_missing_from_the_state_counts_against_the_run(self):
+        # Twelve wall tiles: one tile's outage is under 5 percent of the readings, so the frame
+        # rate's percentile alone would not show it.
+        wall = lambda **last: [{"id": f"fcvm:{n}", "half": "fcvm", "phase": "running", "fps": 30.0} for n in range(1, 12)] + (
+            [{"id": "fcvm:12", "half": "fcvm", "phase": "running", "fps": 30.0, **last}] if last.get("phase") != "gone" else [])
+        def run(at):
+            soak = smoke.Soak(64)
+            soak.start(1000.0)
+            for t in range(600):
+                state = at(t)
+                if state is not None:
+                    soak.see(dict(self.state(), tiles=state), 1000.0 + t)
+                for key in self.HOSTS:
+                    soak.status(self.message(key, status_rows(64)), 1000.0 + t)
+            return soak.report(1600.0)
+        for last in ({"phase": "failed", "fps": 0}, {"phase": "gone"}, {"fps": None}, {"fps": 0}):
+            with self.subTest(last=last):
+                line = run(lambda t: wall(**(last if 100 <= t < 400 else {})))
+                self.assertEqual(line.get("error"), "a wall tile was down for too long")
+                self.assertGreaterEqual(line["wall"]["longestDownS"], 299)
+        self.assertEqual(run(lambda t: wall() if t < 400 else None).get("error"), "the coordinator sent no state for too long")
+        # A relaunch, and a tile lent to a viewer that reports no rate, are no outage.
+        self.assertTrue(run(lambda t: wall(**({"phase": "restoring", "fps": None} if 100 <= t < 110 else {})))["ok"])
+        self.assertTrue(run(lambda t: wall(phase="borrowed", fps=None))["ok"])
+
     def test_a_fleet_that_lists_every_server_and_no_host_is_judged_too(self):
         tiles = {"tiles": [{"id": "fcvm:1", "half": "fcvm", "phase": "running", "fps": 30.0}],
                  "minecraft": {"tiles": [{"slot": f"mc-{n}"} for n in range(1, 9)]}}

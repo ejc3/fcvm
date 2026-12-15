@@ -1226,7 +1226,8 @@ class Soak:
     A server is well in a row that has it running at `min_tps` or more. The coordinator resets
     each server 30 minutes after its launch, so a server that is briefly not running is no
     failure; one that is not well for DOWN_WITHIN seconds on end is, and so is a host that sends
-    no rows for that long, whatever the reason."""
+    no rows, a wall tile that is down or gone, or a /live that sends no state for that long,
+    whatever the reason."""
 
     DOWN_WITHIN = 120
     # Of a host's readings of running servers, the share that may be low or unanswered.
@@ -1243,6 +1244,9 @@ class Soak:
     def start(self, now):
         """Begin measuring: what came before (servers still starting) is dropped."""
         self.started, self.hosts, self.listed, self.fps, self.fps_at = now, {}, {}, [], None
+        # Wall tiles seen, those down now (since when), and the longest outage and silence.
+        self.wall, self.down, self.longest_down = set(), {}, 0.0
+        self.seen_at, self.unseen = now, 0.0
 
     def host(self, key):
         return self.hosts.setdefault(key, {
@@ -1304,10 +1308,22 @@ class Soak:
                 self.host(key)  # a host that never sends a row is one that stays silent
         else:
             self.listed = {None: len(minecraft.get("tiles") or [])}
+        self.unseen, self.seen_at = max(self.unseen, now - self.seen_at), now
+        rates = {}
+        for t in state.get("tiles") or []:
+            if t.get("half") == "fcvm":
+                rate = t.get("fps") if isinstance(t.get("fps"), (int, float)) else None
+                # None: lent, with no rate given; left out. A tile that is not up counts as 0.
+                rates[t["id"]] = rate if t.get("phase") == "borrowed" else (rate or 0) if t.get("phase") == "running" else 0
+        self.wall |= set(rates)
+        for tile in self.wall:
+            if rates.get(tile, 0) == 0:
+                self.longest_down = max(self.longest_down, now - self.down.setdefault(tile, now))
+            else:
+                self.down.pop(tile, None)
         if self.fps_at is None or now - self.fps_at >= self.FPS_EVERY:
             self.fps_at = now
-            self.fps += [t["fps"] for t in state.get("tiles") or [] if t.get("half") == "fcvm"
-                         and t.get("phase") in ("running", "borrowed") and isinstance(t.get("fps"), (int, float))]
+            self.fps += [rate for rate in (rates.get(tile, 0) for tile in self.wall) if rate is not None]
 
     def all_well(self):
         """Every server the coordinator names runs, `servers` on each host, each at its tick rate."""
@@ -1351,9 +1367,13 @@ class Soak:
                 need(max(h["memory"]) * 100 <= h["total"] * self.max_memory_percent, "a host used more memory than the limit")
             hosts.append(line)
         wall = {}
+        need(max(self.unseen, now - self.seen_at) <= self.DOWN_WITHIN, "the coordinator sent no state for too long")
+        longest_down = max([self.longest_down] + [now - since for since in self.down.values()])
+        need(longest_down <= self.DOWN_WITHIN, "a wall tile was down for too long")
         need(self.fps, "no wall tile reported a frame rate")
         if self.fps:
-            wall = {"readings": len(self.fps), "fpsMedian": round(percentile(self.fps, .5), 1),
+            wall = {"tiles": len(self.wall), "longestDownS": round(longest_down), "readings": len(self.fps),
+                    "fpsMedian": round(percentile(self.fps, .5), 1),
                     "fpsP5": round(percentile(self.fps, .05), 1), "fpsMin": round(min(self.fps), 1)}
             need(percentile(self.fps, .05) >= self.min_fps, "the wall's frame rate fell below the limit")
         out = {"mode": "minecraft", "tile": "soak", "ok": not failed, "seconds": round(now - self.started),
