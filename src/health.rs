@@ -1475,16 +1475,15 @@ where
     Ok((status, close_stream))
 }
 
-/// One `GET` of `path` over `stream` bounded by `deadline`. An incomplete response times out
-/// (`Err(Elapsed)`); a completed response preserves its status and limits any optional
-/// passive-close `FIN` wait to the remaining budget before `deadline` (capped at
-/// [`PASSIVE_CLOSE_WAIT`]).
-async fn http_get_status_with_deadline<S>(
+/// One `GET` of `path` over `stream` bounded by `deadline`, capping the optional
+/// passive-close `FIN` wait to `max_close_wait` (and never past `deadline`).
+async fn http_get_status_with_close_wait<S>(
     stream: S,
     default_host: &str,
     path: &str,
     host_header: Option<&str>,
     deadline: tokio::time::Instant,
+    max_close_wait: Duration,
 ) -> std::result::Result<Result<hyper::StatusCode>, tokio::time::error::Elapsed>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -1501,10 +1500,35 @@ where
     if let Some(stream) = close_stream {
         let budget = deadline
             .saturating_duration_since(tokio::time::Instant::now())
-            .min(PASSIVE_CLOSE_WAIT);
+            .min(max_close_wait);
         drain_peer_fin(stream, budget).await;
     }
     Ok(Ok(status))
+}
+
+/// One `GET` of `path` over `stream` bounded by `deadline`. An incomplete response times out
+/// (`Err(Elapsed)`); a completed response preserves its status and limits any optional
+/// passive-close `FIN` wait to the remaining budget before `deadline` (capped at
+/// [`PASSIVE_CLOSE_WAIT`]).
+async fn http_get_status_with_deadline<S>(
+    stream: S,
+    default_host: &str,
+    path: &str,
+    host_header: Option<&str>,
+    deadline: tokio::time::Instant,
+) -> std::result::Result<Result<hyper::StatusCode>, tokio::time::error::Elapsed>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    http_get_status_with_close_wait(
+        stream,
+        default_host,
+        path,
+        host_header,
+        deadline,
+        PASSIVE_CLOSE_WAIT,
+    )
+    .await
 }
 
 /// One `GET` of `path` over `stream`, with the response read to its end, and its status.
@@ -2560,12 +2584,12 @@ mod tests {
         assert_eq!(guest_hits, 1);
     }
 
-    /// Check whether `/proc/self/net/tcp` holds a `TIME_WAIT` (`st == 06`) entry for the
-    /// exact client four-tuple `local -> remote`.
-    fn tcp_tuple_in_time_wait(
+    /// Return the hex TCP state (`st` column in `/proc/self/net/tcp`) for the exact four-tuple
+    /// `local -> remote`, or `None` if no kernel socket entry remains.
+    fn tcp_tuple_state(
         local: std::net::SocketAddrV4,
         remote: std::net::SocketAddrV4,
-    ) -> bool {
+    ) -> Option<String> {
         let fmt_addr = |addr: std::net::SocketAddrV4| -> String {
             let ip = u32::from_ne_bytes(addr.ip().octets());
             format!("{ip:08X}:{:04X}", addr.port())
@@ -2573,25 +2597,89 @@ mod tests {
         let want_local = fmt_addr(local);
         let want_remote = fmt_addr(remote);
         let table = std::fs::read_to_string("/proc/self/net/tcp").expect("read /proc/self/net/tcp");
-        table.lines().skip(1).any(|line| {
+        table.lines().skip(1).find_map(|line| {
             let mut cols = line.split_whitespace();
             let _slot = cols.next();
             let loc = cols.next();
             let rem = cols.next();
             let st = cols.next();
-            loc == Some(want_local.as_str())
-                && rem == Some(want_remote.as_str())
-                && st == Some("06")
+            if loc == Some(want_local.as_str()) && rem == Some(want_remote.as_str()) {
+                st.map(str::to_string)
+            } else {
+                None
+            }
         })
     }
 
+    /// Transport wrapper that records whether `poll_shutdown` was called and signals once the
+    /// reader parks waiting for peer EOF after receiving at least `response_len` bytes.
+    struct ObserveClose<S> {
+        inner: S,
+        response_len: usize,
+        bytes_read: usize,
+        waiting_for_fin: Option<tokio::sync::oneshot::Sender<()>>,
+        saw_shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for ObserveClose<S> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let before = buf.filled().len();
+            let poll = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+            let added = buf.filled().len() - before;
+            self.bytes_read += added;
+            if matches!(poll, std::task::Poll::Pending) && self.bytes_read >= self.response_len {
+                if let Some(tx) = self.waiting_for_fin.take() {
+                    let _ = tx.send(());
+                }
+            }
+            poll
+        }
+    }
+
+    impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for ObserveClose<S> {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.saw_shutdown
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
     /// When a guest HTTP server honors `Connection: close` and closes right after writing the
-    /// response body, `http_get_status` must perform a passive close so the host-side netns
-    /// socket does not enter `TIME_WAIT` (which otherwise forces `netns_agent::reset` to run a
-    /// full kernel `SOCK_DIAG` TCP hash dump).
+    /// response body, `http_get_status_with_close_wait` must not send a client `SHUT_WR` and
+    /// must wait for the server's `FIN` before closing so the client socket performs a passive
+    /// close instead of entering `TIME_WAIT` in the VM network namespace.
+    ///
+    /// Coordinated via `ObserveClose` (no timing sleeps): the server drops its socket only
+    /// after the client enters its post-body EOF read, or immediately if the client drops the
+    /// stream early.
     #[tokio::test]
     async fn http_get_status_passive_closes_without_client_time_wait() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const RESPONSE: &[u8] =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -2601,17 +2689,19 @@ mod tests {
             other => panic!("expected v4 addr, got {other}"),
         };
 
+        let (fin_wait_tx, fin_wait_rx) = tokio::sync::oneshot::channel::<()>();
+        let saw_shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.expect("accept");
             let mut req = [0u8; 1024];
             let _ = sock.read(&mut req).await;
-            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
-                .await
-                .expect("write response");
-            // Simulate the sub-millisecond gap between a guest writing the response body and
-            // its FIN arriving on the host side of the netns.
-            tokio::time::sleep(Duration::from_millis(2)).await;
+            sock.write_all(RESPONSE).await.expect("write response");
+            // Wait until the client explicitly parks on the post-body EOF read (or drops the
+            // connection early, which cancels the sender). No fixed wall-clock sleep.
+            let waited_for_fin = fin_wait_rx.await.is_ok();
             drop(sock);
+            waited_for_fin
         });
 
         let stream = tokio::net::TcpStream::connect(server_addr)
@@ -2621,17 +2711,52 @@ mod tests {
             std::net::SocketAddr::V4(v4) => v4,
             other => panic!("expected v4 addr, got {other}"),
         };
+        let observed = ObserveClose {
+            inner: stream,
+            response_len: RESPONSE.len(),
+            bytes_read: 0,
+            waiting_for_fin: Some(fin_wait_tx),
+            saw_shutdown: std::sync::Arc::clone(&saw_shutdown),
+        };
 
-        let status = http_get_status(stream, &server_addr.to_string(), "/", None)
-            .await
-            .expect("http_get_status");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let status = http_get_status_with_close_wait(
+            observed,
+            &server_addr.to_string(),
+            "/",
+            None,
+            deadline,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("probe within 5s deadline")
+        .expect("http_get_status_with_close_wait");
         assert_eq!(status, hyper::StatusCode::OK);
-        server.await.expect("server task");
-        // Allow the final FIN/ACK exchange on loopback to settle.
-        tokio::time::sleep(Duration::from_millis(5)).await;
-
+        let waited_for_fin = server.await.expect("server task");
         assert!(
-            !tcp_tuple_in_time_wait(client_addr, server_addr),
+            !saw_shutdown.load(std::sync::atomic::Ordering::SeqCst),
+            "client must not actively half-close (poll_shutdown) before receiving server FIN"
+        );
+        assert!(
+            waited_for_fin,
+            "client closed stream before waiting for server FIN"
+        );
+
+        // Wait until the loopback FIN/ACK teardown leaves transitional states (01 ESTABLISHED,
+        // 04 FIN_WAIT1, 05 FIN_WAIT2, 08 CLOSE_WAIT, 09 LAST_ACK).
+        let settle_deadline = Instant::now() + Duration::from_secs(2);
+        let final_state = loop {
+            let st = tcp_tuple_state(client_addr, server_addr);
+            if !matches!(st.as_deref(), Some("01" | "04" | "05" | "08" | "09"))
+                || Instant::now() >= settle_deadline
+            {
+                break st;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert_ne!(
+            final_state.as_deref(),
+            Some("06"),
             "client socket {client_addr} -> {server_addr} entered TIME_WAIT instead of passive close"
         );
     }
