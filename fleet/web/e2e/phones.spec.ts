@@ -57,6 +57,33 @@ test("shows the four phones seamless: one picture, every phone drawn at the comm
   expect(shot.pixels.some((px) => px[0] + px[1] + px[2] > 60)).toBe(true);
 });
 
+test("the phones stream at lo first, then all at std once the link has carried lo, and none loses its picture on the way", async ({ page }) => {
+  await openPhones(page);
+  const asked = async () => (await view(page)).plan.direct.map((d) => new URL(d.url!).searchParams.get("q") ?? "std");
+  expect(await asked()).toEqual(Array(PHONES).fill("lo"));
+  await page.evaluate(() => window.__phones!.client.traceStart());
+  const seen = new Set<string>();
+  await expect
+    .poll(
+      async () => {
+        const q = await asked();
+        seen.add(q.join());
+        return q;
+      },
+      { timeout: 60_000 },
+    )
+    .toEqual(Array(PHONES).fill("std"));
+  // Never one phone at another quality than its neighbour.
+  expect([...seen]).toEqual([Array(PHONES).fill("lo").join(), Array(PHONES).fill("std").join()]);
+  // The new sockets deliver: the picture moves on, at one t for every phone.
+  const t = await page.evaluate(() => window.__phones!.client.getState().frames!.T!);
+  await expect.poll(async () => page.evaluate(() => window.__phones!.client.getState().frames!.T!), { timeout: 15_000 }).toBeGreaterThan(t + 1);
+  await expect.poll(async () => page.evaluate(() => window.__phones!.client.bench?.tilesSynced ?? 0), { timeout: 15_000 }).toBe(PHONES);
+  const trace = await page.evaluate(() => window.__phones!.client.traceStop());
+  expect(trace.length).toBeGreaterThan(20);
+  expect(trace.filter((x) => x.missing > 0)).toEqual([]);
+});
+
 test("asleep: the wall's sleep card with its Wake button, and a click wakes the fleet", async ({ page }) => {
   const power = async () => ((await mockState()).state as unknown as { fleet: { power: { state: string } } }).fleet.power.state;
   await openPhones(page);

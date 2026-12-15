@@ -13,9 +13,10 @@ import {
   ZOOM_MS,
   type Box,
 } from "./layout.ts";
-import { streamBitrate } from "./bandwidth.ts";
+import { pictureBitrate, streamBitrate, type Quality } from "./bandwidth.ts";
 import * as fmt from "./format.ts";
 import { frameSocketUrl, mirrorSocketUrl, streamUrl } from "./net.ts";
+import { PHONES_LINK } from "./linkbudget.ts";
 import { megabytes, mbits } from "./meter.ts";
 import { sameViewer, type Admission, type GpuInfo, type VmStats, type PhoneTile, type Phones, type Tile } from "./protocol.ts";
 import { serverNow } from "./clock.ts";
@@ -38,8 +39,10 @@ import {
 export const PHONES_TITLE = "Phones";
 export const NO_PHONES = "This fleet runs no phones.";
 
-/** A phone's screen, width over height (720 x 1280). */
-export const PHONE_ASPECT = 720 / 1280;
+/** A phone's screen, pixels. */
+export const PHONE_SCREEN = { w: 720, h: 1280 } as const;
+/** A phone's screen, width over height. */
+export const PHONE_ASPECT = PHONE_SCREEN.w / PHONE_SCREEN.h;
 /** How far a stream's picture may stray from the phone's screen shape before the page draws it as
  *  another shape. The page asks each stream at the size it draws, and the encoder rounds that size to
  *  whole pixels, so the first frame after a resize has a width over height a few thousandths off the
@@ -369,6 +372,8 @@ export interface PhonesPlanInput {
   reducedMotion: boolean;
   /** A phone whose video this viewer does not receive (its holder chose the GPU mirror alone). */
   noVideo?: string | null;
+  /** What the streams may add up to, bits per second (core/linkbudget.ts); the budget's start when absent. */
+  budgetBps?: number;
 }
 
 export interface DirectPlanInput {
@@ -437,9 +442,23 @@ export function directPlan(inp: DirectPlanInput): DrawPlan {
   };
 }
 
-/** The phones' plan: one direct stream per phone placed. */
+/** What one phone's stream costs: its streamer sends the whole screen, whatever height is asked. */
+export function phoneBitrate(q: Quality): number {
+  return pictureBitrate(PHONE_SCREEN.w * PHONE_SCREEN.h, q);
+}
+
+/**
+ * The quality of `n` phones' streams on a budget: std when all of them fit at std, else lo, so
+ * phones side by side never differ. An opened phone is the only one placed, so it has std on a
+ * budget that holds the overview at lo. Nothing under lo exists to ask for.
+ */
+export function phonesQuality(n: number, budgetBps: number): Quality {
+  return n * phoneBitrate("std") <= budgetBps ? "std" : "lo";
+}
+
+/** The phones' plan: one direct stream per phone placed, at the quality the budget allows. */
 export function phonesPlan(inp: PhonesPlanInput): DrawPlan {
-  return directPlan({
+  const plan = directPlan({
     state: inp.state,
     tiles: inp.phones.tiles,
     imageAspect: inp.phones.image_aspect,
@@ -448,6 +467,14 @@ export function phonesPlan(inp: PhonesPlanInput): DrawPlan {
     reducedMotion: inp.reducedMotion,
     noVideo: inp.noVideo ?? null,
   });
+  const n = plan.direct.length;
+  const quality = phonesQuality(n, inp.budgetBps ?? PHONES_LINK.startBps);
+  return {
+    ...plan,
+    direct: plan.direct.map((d) => ({ ...d, url: d.url === null ? null : frameSocketUrl(d.url, d.height, quality) })),
+    estimatedBps: n * phoneBitrate(quality),
+    bestBps: n * phoneBitrate("std"),
+  };
 }
 
 // ---- the view -----------------------------------------------------------------------
@@ -731,6 +758,8 @@ export interface PhonesInput {
   mirrorPicture?: MirrorPicture | null;
   /** Why this browser cannot show the mirror (no WebGL2), or null. */
   mirrorUnavailable?: string | null;
+  /** The phones' streams' bandwidth budget, bits per second (the budget's start when absent). */
+  budgetBps?: number;
 }
 
 /**
@@ -996,7 +1025,7 @@ export function phonesView(inp: PhonesInput): PhonesView {
     cards,
     panel,
     plan: layout
-      ? phonesPlan({ state: s, phones, layout, dpr: inp.dpr, reducedMotion: inp.reducedMotion, noVideo: mirrorView === "mirror" ? heldTile!.id : null })
+      ? phonesPlan({ state: s, phones, layout, dpr: inp.dpr, reducedMotion: inp.reducedMotion, noVideo: mirrorView === "mirror" ? heldTile!.id : null, budgetBps: inp.budgetBps })
       : BLANK_PLAN(s, inp.dpr),
     mirror,
     taps,

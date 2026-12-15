@@ -427,6 +427,16 @@ time 150 ms over its own lowest) or a quarter of the tiles fall behind, two repo
 step it back down and hold that rung off for 60 s, doubling to 10 minutes. A 3460 x 1946
 wall of 16 tiles needs 135 Mbit/s at std and 43 at lo, so on a link that carries it the
 wall streams std after about 10 s. A browser that asks to save data keeps 80 Mbit/s.
+A link that does not carry 80 Mbit/s makes the renderers drop the streams' queues and restart
+them at a keyframe. When more than half of the streams restart twice within 10 s the budget
+steps down to 40, 20 and 10 Mbit/s, one step at a time, and comes back up the same way.
+
+The phones page (`?mode=phones`) follows the link by the same rules from the lowest rung. A
+phone's stream always carries its whole 720 x 1280 screen (20 Mbit/s at std, 6.9 at lo), so
+only its quality moves, for all phones on screen together. They start at lo, and std comes
+when the budget holds every phone placed at std: after 10 s for two phones and 15 s for four,
+on a link that carries it. A step the link does not carry is taken back within two seconds. An
+opened phone is the only one streaming, so it has std from 20 Mbit/s.
 The page models `lo` as half the default rate and floor, and `hi` as double; the renderer
 has not documented its figures yet. With a tile
 opened, the tiles still on screen around it keep their wall height at `q=lo` (they are

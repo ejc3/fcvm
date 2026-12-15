@@ -9,6 +9,7 @@ import { Landing } from "./Landing.tsx";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import {
   HIDDEN_PAUSE_MS,
+  PHONES_LINK,
   mirrorLeadMs,
   mirrorBanded,
   serverNow,
@@ -40,7 +41,7 @@ import { VerifyCard } from "./Turnstile.tsx";
 import { ModeSwitch } from "./ModeSwitch.tsx";
 import { WakeCard } from "./Overlays.tsx";
 import { Timeline } from "./FocusPanel.tsx";
-import { boxOf, sameBox, useMedia } from "./hooks.ts";
+import { boxOf, budgetParam, sameBox, saveData, useMedia } from "./hooks.ts";
 import "./phones.css";
 
 const localNow = () => performance.timeOrigin + performance.now();
@@ -218,7 +219,7 @@ function PanelView({
 }
 
 export function Phones({ coordUrl, directUrl }: { coordUrl: string; directUrl: string | null; mediaUrl: string }) {
-  const client = useMemo(() => new WallClient(coordUrl, (st) => st.phones?.tiles ?? [], directUrl), [coordUrl, directUrl]);
+  const client = useMemo(() => new WallClient(coordUrl, (st) => st.phones?.tiles ?? [], directUrl, false, PHONES_LINK), [coordUrl, directUrl]);
   const state = useSyncExternalStore(client.subscribe, client.getState, client.getState);
   const [now, setNow] = useState(0);
   const [canDecode, setCanDecode] = useState(true);
@@ -412,8 +413,10 @@ export function Phones({ coordUrl, directUrl }: { coordUrl: string; directUrl: s
         readouts,
         mirrorPicture,
         mirrorUnavailable: mirrorGl === "unavailable" ? "This browser has no WebGL2, so it can show the video only." : null,
+        // ?budget= fixes it; a browser asking to save data stays at lo
+        budgetBps: budgetParam() ?? (saveData() ? PHONES_LINK.startBps : client.linkBudgetBps),
       }),
-    // readouts change with now and the worker's reports
+    // readouts and the link's budget change with now and the worker's reports
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [state, now, dpr, stage, progress, narrow, reducedMotion, openId, canDecode, takeover, mirrorStats, mirrorNote, mirrorGl],
   );

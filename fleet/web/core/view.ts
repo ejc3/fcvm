@@ -1225,6 +1225,8 @@ export interface DrawPlan {
   darkFill: string;
   /** What the direct streams cost at the renderer's bit rate, bits per second. */
   estimatedBps: number;
+  /** What they would cost with every stream at its best, where the page fits them to the link in steps (the phones). */
+  bestBps?: number;
   /** The poster drawn where no stream has shown a frame yet. */
   poster: string | null;
   /** Hold the picture still. */

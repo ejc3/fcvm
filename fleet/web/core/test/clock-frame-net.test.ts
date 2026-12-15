@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { clockReceived, initialClock, pingSent, serverNow, shouldPing, PING_TIMEOUT_MS } from "../clock.ts";
-import { admitChunk, heightSent, heightToSend, MAX_DECODE_QUEUE, newStream, streamOpened, wantHeight } from "../stream.ts";
+import { admitChunk, heightSent, heightToSend, MAX_DECODE_QUEUE, newStream, RestartCounter, streamOpened, wantHeight } from "../stream.ts";
 import { buildFrame, codecFromSps, innerRect, NO_CROP, parseFrame, parseStreamHeader, splitNals, nalType } from "../frame.ts";
 import { frameOpenDeadlineMs, frameSocketUrl, reconnectDelayMs, sameStreamAtAnyHeight, urlHost } from "../net.ts";
 
@@ -149,5 +149,49 @@ describe("review findings, pinned (clock and streams)", () => {
     expect(r).toEqual({ decode: false, waitingKey: true });
     r = admitChunk(r, { keyframe: true, queueSize: 0 });
     expect(r).toEqual({ decode: true, waitingKey: false });
+  });
+});
+
+describe("RestartCounter", () => {
+  const f = (k: number, frame: number, keyframe = false) => ({ t: k / 30, frame, keyframe });
+  const started = () => {
+    const c = new RestartCounter();
+    c.opened();
+    c.onHeader("scene 720x1280");
+    c.arrived(f(0, 100, true));
+    c.arrived(f(1, 101));
+    return c;
+  };
+
+  it("counts a keyframe after skipped frame numbers, with the same header sent again", () => {
+    const c = started();
+    c.onHeader("scene 720x1280");
+    c.arrived(f(8, 108, true));
+    expect(c.count).toBe(1);
+    c.arrived(f(9, 109));
+    c.arrived(f(60, 160, true));
+    expect(c.count).toBe(2);
+  });
+
+  it("does not count a still screen, sent again once a second under one number, with a keyframe every 2 s", () => {
+    const c = started();
+    for (let s = 1; s < 10; s++) c.arrived(f(1 + 30 * s, 101, s % 2 === 0));
+    // the app draws again: the next number, at the periodic keyframe
+    c.arrived(f(330, 102, true));
+    expect(c.count).toBe(0);
+  });
+
+  it("does not count a new size or picture, a new socket, a new scene clock, or a frame or two missed", () => {
+    const c = started();
+    c.onHeader("screen 720x1280");
+    c.arrived(f(20, 120, true));
+    c.opened();
+    c.onHeader("screen 720x1280");
+    c.arrived(f(60, 160, true));
+    c.arrived(f(63, 163, true));
+    c.arrived(f(60_000, 200, true));
+    c.arrived(f(10, 300, true));
+    c.arrived(f(30, 320));
+    expect(c.count).toBe(0);
   });
 });

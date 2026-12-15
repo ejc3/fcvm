@@ -66,6 +66,8 @@ export interface TileFrameStats {
   bytes?: number;
   /** Sockets that closed (or missed their open deadline) since the stream last decoded a frame. */
   failures?: number;
+  /** Times the renderer dropped this stream's queue and restarted it at a keyframe (core/stream.ts, RestartCounter). */
+  restarts?: number;
   /** Local Unix ms the next socket opens, while the stream waits out its reconnect delay; null otherwise. */
   retryAt?: number | null;
 }
