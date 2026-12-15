@@ -5,11 +5,11 @@
 // draws the view model core/potato.ts computes; every word on it comes from there.
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import { placeReadout, potatoColour, potatoView, slotsLayout, SITE, type Box, type PotatoButton, type RingTile, type PotatoView } from "../../core/index.ts";
+import { placeReadout, potatoColour, potatoView, slotsLayout, type Box, type PotatoButton, type RingTile, type PotatoView } from "../../core/index.ts";
 import { WallClient } from "./wall-client.ts";
 import { VerifyCard } from "./Turnstile.tsx";
 import { ModeSwitch } from "./ModeSwitch.tsx";
-import { Landing } from "./Landing.tsx";
+import { PageCaption } from "./Landing.tsx";
 import { ChartCard, CpuSlots, DensityCard, LadderBars } from "./PotatoCards.tsx";
 import { WakeCard } from "./Overlays.tsx";
 import { useMedia } from "./hooks.ts";
@@ -49,21 +49,19 @@ declare global {
 
 const at = (b: Box): CSSProperties => ({ left: b.x, top: b.y, width: b.w, height: b.h });
 
+/** A game button; its note is the tooltip, and stands beside it too while the button cannot be used. */
 function ActionButton({ b, name, onClick }: { b: PotatoButton; name: string; onClick: () => void }) {
   return (
-    <div className="potato-action">
-      <button type="button" className="btn" disabled={b.disabled} onClick={onClick} data-testid={`potato-${name}`} aria-describedby={b.note ? `potato-${name}-note` : undefined}>
-        {b.label}
-      </button>
-      {/* Rendered without a note too: it keeps the note's lines, so a note coming or going does not move the ring. */}
-      {b.note ? (
+    <span className="noted">
+      {b.disabled && b.note ? (
         <span className="note" id={`potato-${name}-note`} data-testid={`potato-${name}-note`}>
           {b.note}
         </span>
-      ) : (
-        <span className="note" aria-hidden="true" />
-      )}
-    </div>
+      ) : null}
+      <button type="button" className={`btn ${name === "faster" ? "accent" : "quiet"}`} disabled={b.disabled} onClick={onClick} data-testid={`potato-${name}`} title={b.note || undefined} aria-describedby={b.disabled && b.note ? `potato-${name}-note` : undefined}>
+        {b.label}
+      </button>
+    </span>
   );
 }
 
@@ -189,18 +187,11 @@ export function Potato({ coordUrl, directUrl }: { coordUrl: string; directUrl: s
 
   return (
     <main className="potato-page" data-testid="potato" data-landing-root="">
-      <header className="potato-top">
-        <div className="masthead">
-          <div className="brand">
-            <span className="site">{SITE}</span>
-            <h1>{view.title}</h1>
-          </div>
-          <Landing landing={view.landing} colour={SWATCH} />
-          <ModeSwitch current="potato" />
-        </div>
-        <div className="potato-actions" role="group" aria-label="Game">
-          <ActionButton b={view.faster} name="faster" onClick={() => void client.act("potato_faster")} />
+      <header className="top-bar">
+        <ModeSwitch current="potato" />
+        <div className="actions" role="group" aria-label="Game">
           <ActionButton b={view.restart} name="restart" onClick={() => void client.act("potato_restart")} />
+          <ActionButton b={view.faster} name="faster" onClick={() => void client.act("potato_faster")} />
         </div>
       </header>
       {view.banner ? (
@@ -324,6 +315,7 @@ export function Potato({ coordUrl, directUrl }: { coordUrl: string; directUrl: s
               <CpuSlots slots={view.cpuSlots} />
             </div>
           ) : null}
+          <PageCaption title={view.title} landing={view.landing} colour={SWATCH} />
         </section>
         <div className="potato-side">
           {view.drop ? (

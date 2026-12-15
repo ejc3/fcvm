@@ -61,29 +61,31 @@ const PAIRS: [string, string, string, string][] = [
 
 test("the ring stays put whatever the actions say, and the buttons stay apart and on screen, at 360 and 320 px", async ({ page }) => {
   await open(page);
-  // Both actions render a note element, with a note or without one: the reserved lines go with it.
-  await expect(page.locator(".potato-action .note")).toHaveCount(2);
+  const row = page.locator(".top-bar .actions");
+  await expect(row.locator(".btn")).toHaveCount(2);
   for (const width of [360, 320]) {
     await page.setViewportSize({ width, height: 760 });
     // Every pair is set and measured in one synchronous step, so no render of the page's own
     // clock comes between them: each measurement is of the layout that pair gives.
-    const seen = await page.locator(".potato-actions").evaluate((row, pairs) => {
+    const seen = await row.evaluate((row, pairs) => {
       const stage = document.querySelector('[data-testid="potato-stage"]')!;
-      const actions = Array.from(row.querySelectorAll(".potato-action"));
+      const actions = Array.from(row.querySelectorAll<HTMLElement>(".noted"));
       return pairs.map((pair) => {
         actions.forEach((a, i) => {
-          a.querySelector(".btn")!.textContent = pair[2 * i]!;
-          a.querySelector(".note")!.textContent = pair[2 * i + 1]!;
+          const [label, note] = pair.slice(2 * (1 - i));
+          a.querySelector(".btn")!.textContent = label!;
+          a.querySelector(".note")?.remove();
+          if (note) a.insertAdjacentHTML("afterbegin", `<span class="note">${note}</span>`);
         });
-        const [f, r] = actions.map((a) => a.querySelector(".btn")!.getBoundingClientRect());
+        const [r, f] = actions.map((a) => a.querySelector(".btn")!.getBoundingClientRect());
         return { pair: pair.join(" / "), top: stage.getBoundingClientRect().top, fasterLeft: f!.left, fasterRight: f!.right, restartLeft: r!.left, restartRight: r!.right };
       });
     }, PAIRS);
     for (const m of seen) {
       expect(m.top, `at ${width} px the stage's top with ${m.pair}`).toBe(seen[0]!.top);
-      expect(m.fasterRight, `at ${width} px with ${m.pair}, Faster ends before Restart starts`).toBeLessThanOrEqual(m.restartLeft);
-      expect(m.restartRight, `at ${width} px with ${m.pair}, Restart is on screen`).toBeLessThanOrEqual(width);
-      expect(m.fasterLeft).toBeGreaterThanOrEqual(0);
+      expect(m.restartRight, `at ${width} px with ${m.pair}, Restart ends before Faster starts`).toBeLessThanOrEqual(m.fasterLeft);
+      expect(m.fasterRight, `at ${width} px with ${m.pair}, Faster is on screen`).toBeLessThanOrEqual(width);
+      expect(m.restartLeft).toBeGreaterThanOrEqual(0);
     }
   }
 });

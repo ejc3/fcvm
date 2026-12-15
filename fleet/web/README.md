@@ -2,8 +2,9 @@
 
 The page for `docs/fleet/ARCHITECTURE.md`: one image tiled across every GPU, fcvm on the
 left and EC2 on the right, each side as wide as the GPUs it has live, live from each tile's own renderer. The render is the
-page: the image fills the screen (contain-fit, centred), with a row of controls over its top and a strip over its
-bottom (the one button, "Restart all N GPUs", the last race in one line, the next scheduled restart, and what draws the
+page: the image fills the screen (contain-fit, centred), with one row over its top (the site's name, a link to each
+view, then the page's controls; all five views start with the same row, in the same place) and, over its bottom, the
+page's caption (its title and one line) and a strip (the one button, "Restart all N GPUs", the last race in one line, the next scheduled restart, and what draws the
 image: resolution, GPUs, frame rate). Everything over the top and bottom of the image fades when the pointer rests and is back when it moves. A race is drawn on the picture: every
 dark tile counts, each half has one large clock (fcvm freezes when its last tile is back, EC2 keeps counting), each tile
 shows its own time as it relights, and a card gives the result for 8 s before the strip's line takes it over. Each tile asks its renderer for at most `MAX_TILE_PX` (0.5 M)

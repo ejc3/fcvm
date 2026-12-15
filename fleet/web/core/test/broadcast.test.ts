@@ -24,7 +24,7 @@ import { admitMessage, frameSocketUrl, sameStreamAtAnyHeight } from "../net.ts";
 import { seatMessage } from "../protocol.ts";
 import type { Admission, FleetState } from "../protocol.ts";
 import { initialState, reduce, type ClientState } from "../store.ts";
-import { streamModeView, wallView } from "../view.ts";
+import { streamModeLabel, wallView } from "../view.ts";
 import { EPOCH, fleet, snapshotText } from "./fixtures.ts";
 
 const PLAYBACK = "https://playback.example/channel.m3u8?token=jwt";
@@ -407,24 +407,23 @@ describe("a frame from before the fleet slept", () => {
   });
 });
 
-describe("the stream mode beside Wall / Phones", () => {
+describe("the stream mode over the stream switches", () => {
   const base = (): ClientState => initialState();
   // Only whether the worker has reported a draw matters here.
   const drawn = {} as NonNullable<ClientState["frames"]>;
-  it("names the mode the worker draws, and says when a switch to the other is pending", () => {
+  it("names the mode the worker draws, not the one a switch is waiting for", () => {
     const s = base();
     s.frames = drawn;
     s.ui = { ...s.ui, mode: "direct", shownMode: "aggregated" };
-    const v = streamModeView(s, false, "direct");
-    expect(v.label).toBe("Combined streams");
-    expect(v.detail).toMatch(/^Switching to direct streams/);
+    expect(streamModeLabel(s, false, "direct")).toBe("Combined streams");
     s.ui = { ...s.ui, shownMode: "direct" };
-    expect(streamModeView(s, false, "direct").label).toBe("Direct streams");
+    expect(streamModeLabel(s, false, "direct")).toBe("Direct streams");
+    expect(streamModeLabel(s, true, "direct")).toBe("Broadcast");
   });
   it("before the worker has drawn anything, names the planned mode", () => {
     const s = base();
     s.frames = null;
-    expect(streamModeView(s, false, "direct").label).toBe("Direct streams");
+    expect(streamModeLabel(s, false, "direct")).toBe("Direct streams");
   });
 });
 

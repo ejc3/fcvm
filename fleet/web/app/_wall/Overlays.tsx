@@ -172,7 +172,11 @@ export function Overlays({ view, phone, onWake }: { view: WallView; phone: boole
     <div className="layer" data-testid="overlays">
       {showMosaic && img ? (
         <>
-          {L.halfLineX !== null ? <div className="half-line" data-testid="half-line" style={{ left: L.halfLineX - 1, top: img.y, height: img.h }} aria-hidden="true" /> : null}
+          {L.halfLineX !== null ? (
+            <div className="lines" aria-hidden="true">
+              <div className="half-line" data-testid="half-line" style={{ left: L.halfLineX - 1, top: img.y, height: img.h }} />
+            </div>
+          ) : null}
           {view.labels.empty ? (
             <span
               className={`empty-side plate ${view.labels.empty.half}`}
@@ -222,19 +226,21 @@ export function Overlays({ view, phone, onWake }: { view: WallView; phone: boole
                 ) : null,
               )
             : null}
-          <svg className={`seams${seams.visible ? " on" : ""}`} data-testid="seams" data-visible={seams.visible ? "1" : "0"} aria-hidden="true">
-            {seams.segments.map((s, i) => (
-              <line key={i} x1={s.x0} y1={s.y0} x2={s.x1} y2={s.y1} stroke="rgba(255,255,255,0.25)" strokeWidth={seams.lineWidth} shapeRendering="crispEdges" />
-            ))}
-          </svg>
-          {seams.outline ? (
-            <div
-              className="hover-outline"
-              data-testid="hover-outline"
-              data-tile={seams.label?.id}
-              style={{ ...accent(seams.outline.color), left: seams.outline.box.x, top: seams.outline.box.y, width: seams.outline.box.w, height: seams.outline.box.h }}
-            />
-          ) : null}
+          <div className="lines">
+            <svg className={`seams${seams.visible ? " on" : ""}`} data-testid="seams" data-visible={seams.visible ? "1" : "0"} aria-hidden="true">
+              {seams.segments.map((s, i) => (
+                <line key={i} x1={s.x0} y1={s.y0} x2={s.x1} y2={s.y1} stroke="rgba(255,255,255,0.25)" strokeWidth={seams.lineWidth} shapeRendering="crispEdges" />
+              ))}
+            </svg>
+            {seams.outline ? (
+              <div
+                className="hover-outline"
+                data-testid="hover-outline"
+                data-tile={seams.label?.id}
+                style={{ ...accent(seams.outline.color), left: seams.outline.box.x, top: seams.outline.box.y, width: seams.outline.box.w, height: seams.outline.box.h }}
+              />
+            ) : null}
+          </div>
           {view.labels.sides.map((l) => (
             <span
               key={l.half}

@@ -6,7 +6,7 @@
 // buttons of a touch layout) over that tile's socket. The page measures the stage, ticks a clock
 // and draws the view model core/minecraft.ts computes; every word on it comes from there.
 
-import { Landing, RELEASE_HELD_EVENT } from "./Landing.tsx";
+import { PageCaption, RELEASE_HELD_EVENT } from "./Landing.tsx";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import {
   cellAt,
@@ -26,7 +26,6 @@ import {
   type WaveFrozen,
   Driver,
   minecraftView,
-  SITE,
   type Box,
   type DriveInput,
   type McRenderer,
@@ -692,22 +691,15 @@ export function Minecraft({ coordUrl, directUrl }: { coordUrl: string; directUrl
   return (
     <>
       <main className="win-page mc-page" data-testid="minecraft">
-        <header className="win-top">
-          <div className="win-top-row">
-            <div className="masthead">
-              <div className="brand">
-                <span className="site">{SITE}</span>
-                <h1>{view.title}</h1>
-              </div>
-              <div className="landing-row">
-                <ModeSwitch current="minecraft" />
-                <Landing landing={view.landing} colour="" />
-              </div>
-            </div>
-            <button type="button" className="btn" disabled={view.resetAll.disabled || resetAllPending} onClick={() => void client.act("minecraft_reset", { all: true })} data-testid="mc-reset-all">
+        <header className="top-bar">
+          <ModeSwitch current="minecraft" />
+          <div className="actions">
+            <button type="button" className="btn quiet" disabled={view.resetAll.disabled || resetAllPending} onClick={() => void client.act("minecraft_reset", { all: true })} data-testid="mc-reset-all">
               {view.resetAll.label}
             </button>
           </div>
+        </header>
+        <div className="win-top">
           {h ? (
             <div className="win-stats" data-testid="mc-stats">
               <span data-testid="mc-up">{h.up}</span>
@@ -724,8 +716,11 @@ export function Minecraft({ coordUrl, directUrl }: { coordUrl: string; directUrl
               {h.drawn}
             </p>
           ) : null}
-        </header>
+        </div>
         <div ref={stageRef} className="win-stage" data-testid="mc-stage" />
+        <footer className="page-foot">
+          <PageCaption title={view.title} landing={view.landing} />
+        </footer>
       </main>
       {view.banner ? (
         <p className="win-banner" role="status" data-testid="mc-banner">

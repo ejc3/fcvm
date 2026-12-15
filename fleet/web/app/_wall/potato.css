@@ -1,7 +1,6 @@
 /* Potato mode. A page of its own over the wall's ground: it scrolls inside itself (the body does
-   not), follows the viewer's light or dark preference, and keeps the wall's rules (text 14 px or
-   more, controls at least 44 px). Buttons and cards come from wall.css; the tokens they read are
-   redefined here for the light theme. A tile's colour is the player's state, the same in both. */
+   not) and keeps the wall's rules (text 14 px or more, controls at least 40 px). Buttons and
+   cards come from wall.css. A tile's colour is the player's state. */
 
 .potato-page {
   --p-bg: #0b0d10;
@@ -21,44 +20,9 @@
   overscroll-behavior: contain;
   background: var(--p-bg);
   color: var(--text);
-  padding: 0 24px 32px;
+  padding: 0 24px 14px;
 }
-@media (prefers-color-scheme: light) {
-  .potato-page {
-    --bg: #ffffff;
-    --panel: #ffffff;
-    --plate: rgba(255, 255, 255, 0.9);
-    --line: #d4d9e0;
-    --text: #15191e;
-    --muted: #4a5360;
-    --dim: #56606d;
-    --control: #7a8594;
-    --fcvm: #0a64b8;
-    --refused: #b3261e;
-    --p-bg: #f3f5f8;
-    --p-ring: rgba(0, 0, 0, 0.12);
-    --p-track: #dde2e8;
-    --p-short: #b3261e;
-    --p-ball: #e0a800;
-    --p-ball-edge: #5c4500;
-    --p-tile-edge: rgba(0, 0, 0, 0.25);
-    --p-holder: #15191e;
-    --p-current: rgba(10, 100, 184, 0.1);
-    color-scheme: light;
-  }
-  .potato-page .card { border-color: var(--line); }
-  .potato-page .mode-switch { background: #ffffff; }
-  .potato-page .mode-link[aria-current="page"] { background: rgba(0, 0, 0, 0.08); }
-  .potato-page .brand { text-shadow: none; }
-  .potato-page .btn:hover:not(:disabled) { border-color: #3c4652; }
-}
-
-.potato-top { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 12px 24px; padding: 14px 0 8px; }
-.potato-page .brand h1 { font-size: 24px; }
-.potato-actions { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: flex-start; }
-.potato-action { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; max-width: 240px; }
-.potato-action .btn { min-width: 112px; justify-content: center; }
-.potato-action .note { font-size: 14px; color: var(--muted); }
+.potato-page .top-bar { padding: 0; }
 .potato-swatch { position: relative; flex: 0 0 auto; width: 44px; height: 44px; border-radius: 22%; background: var(--c); box-shadow: inset 0 0 0 1px var(--p-tile-edge); }
 .potato-banner, .potato-notice { margin: 0 0 12px; padding: 10px 14px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel); font-size: 15px; max-width: 72ch; }
 .potato-notice { border-color: var(--refused); color: var(--refused); }
@@ -68,7 +32,7 @@
 .potato-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 440px); gap: 24px; align-items: start; }
 .potato-ring-wrap { min-width: 0; position: sticky; top: 8px; }
 .potato-caption { margin: 0; }
-.potato-stage { position: relative; width: 100%; height: min(calc(100dvh - 190px), 760px); min-height: 320px; }
+.potato-stage { position: relative; width: 100%; height: min(calc(100dvh - 128px), 900px); min-height: 320px; }
 /* The circle the tiles stand on. */
 .potato-track { position: absolute; border-radius: 50%; border: 2px solid var(--p-ring); pointer-events: none; }
 
@@ -93,7 +57,7 @@
 .potato-ball { position: absolute; border-radius: 50%; background: radial-gradient(circle at 35% 35%, #fff6cf, var(--p-ball) 60%); box-shadow: 0 0 0 2px var(--p-ball-edge), 0 4px 14px rgba(0, 0, 0, 0.35); pointer-events: none; z-index: 2; }
 .potato-ball[data-dropped="true"] { filter: grayscale(0.7); opacity: 0.8; }
 
-.potato-side { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.potato-side { padding-top: 8px; display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 .potato-side .card p { font-size: 15px; overflow-wrap: anywhere; }
 .potato-side .card .muted { color: var(--muted); }
 .potato-drop { border-color: var(--refused); }
@@ -124,11 +88,11 @@
 .potato-chart .dot { fill: var(--fcvm); }
 .potato-chart .now { fill: var(--fcvm); stroke: var(--text); stroke-width: 2; }
 .potato-ladder-bars ol { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
-.potato-ladder-bars li { display: grid; grid-template-columns: 2.4em 5.2em minmax(0, 1fr) 4.6em; align-items: center; gap: 8px; padding: 4px 6px; border-radius: 8px; font-size: 14px; }
+.potato-ladder-bars li { display: grid; grid-template-columns: 2.4em 6.4em minmax(0, 1fr) 4.6em; align-items: center; gap: 8px; padding: 4px 6px; border-radius: 8px; font-size: 14px; }
 .potato-ladder-bars li[aria-current="true"] { background: var(--p-current); }
 .potato-ladder-bars li[data-skipped] { color: var(--muted); }
 .potato-ladder-bars .size { font-family: var(--mono); }
-.potato-ladder-bars .per { color: var(--muted); }
+.potato-ladder-bars .per { color: var(--muted); white-space: nowrap; }
 .potato-ladder-bars .bar { position: relative; height: 12px; border-radius: 6px; background: var(--p-track); overflow: hidden; }
 .potato-ladder-bars .fill { position: absolute; left: 0; top: 0; bottom: 0; background: var(--muted); border-radius: 6px; }
 .potato-ladder-bars li[aria-current="true"] .fill { background: var(--fcvm); }
@@ -174,12 +138,13 @@
 }
 @media (max-width: 700px) {
   .potato-page { padding: 0 16px 24px; }
-  .potato-page .brand h1 { font-size: 20px; }
-  /* One row, with two lines kept for each note (14 px at line height 1.4), so a countdown losing a
-     digit or a note coming or going does not move the ring. Each action keeps its button's width. */
-  .potato-actions { flex-wrap: nowrap; }
-  .potato-action { max-width: none; }
-  .potato-action .note { min-height: 2.8em; }
+  .potato-page .top-bar { padding: 4px 0 0; margin-right: -8px; }
+  /* The longest labels ("Restart requested") still share the first line, so the ring never moves. */
+  .potato-page .actions { gap: 0; }
+  .potato-page .actions .btn { padding: 0 8px; }
+}
+@media (max-width: 480px) {
+  .potato-page .site { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   .potato-tile { transition: none; }

@@ -166,7 +166,8 @@ test("Restart waits 10 s into a round, then starts the same size again without a
   await expect(page.getByTestId("potato-restart-note")).toHaveText(/^possible 10 s into a round, in \d+ s$/);
   const id = (await mockPotato()).round!.id;
   await expect(restart).toBeEnabled({ timeout: 15_000 });
-  await expect(page.getByTestId("potato-restart-note")).toHaveText("ring of 8 again");
+  await expect(page.getByTestId("potato-restart-note")).toHaveCount(0);
+  await expect(restart).toHaveAttribute("title", "ring of 8 again");
   await restart.click();
   await expect.poll(async () => (await mockPotato()).round?.id ?? null, { timeout: 10_000 }).toBe(id + 1);
   const p = await mockPotato();
@@ -216,22 +217,19 @@ test("on a phone: no sideways scroll, and no text under 14 px, during a round an
   await ctx.close();
 });
 
-for (const scheme of ["light", "dark"] as const) {
-  test(`${scheme}: the page follows the viewer's theme and its text reads at 4.5:1 or better`, async ({ page }) => {
-    await startAt(8);
-    await page.emulateMedia({ colorScheme: scheme });
-    await openPotato(page);
-    await expect(tiles(page)).toHaveCount(8);
-    await expect(page.getByTestId("potato-density")).toBeVisible();
-    // with a player asleep, so its dimmed tile's number is checked too
-    await expect(page.locator('[data-testid="potato-tile"][data-phase="asleep"]').first()).toBeAttached({ timeout: 10_000 });
-    const bg = await page.getByTestId("potato").evaluate((e) => getComputedStyle(e).backgroundColor);
-    const [r, g, b] = bg.match(/\d+/g)!.map(Number) as [number, number, number];
-    if (scheme === "light") expect(Math.min(r, g, b)).toBeGreaterThan(200);
-    else expect(Math.max(r, g, b)).toBeLessThan(40);
-    expect(await textProblems(page)).toEqual([]);
-  });
-}
+test("the page is dark like the other views, whatever theme the viewer prefers, and its text reads at 4.5:1 or better", async ({ page }) => {
+  await startAt(8);
+  await page.emulateMedia({ colorScheme: "light" });
+  await openPotato(page);
+  await expect(tiles(page)).toHaveCount(8);
+  await expect(page.getByTestId("potato-density")).toBeVisible();
+  // with a player asleep, so its dimmed tile's number is checked too
+  await expect(page.locator('[data-testid="potato-tile"][data-phase="asleep"]').first()).toBeAttached({ timeout: 10_000 });
+  const bg = await page.getByTestId("potato").evaluate((e) => getComputedStyle(e).backgroundColor);
+  const [r, g, b] = bg.match(/\d+/g)!.map(Number) as [number, number, number];
+  expect(Math.max(r, g, b)).toBeLessThan(40);
+  expect(await textProblems(page)).toEqual([]);
+});
 
 test("the header switch: the wall links to the potato page, which links back to the wall and the phones", async ({ page }) => {
   await page.goto("/?debug=1");
@@ -601,7 +599,7 @@ test("density: one ball, two waking, one saving and four free on 8 CPUs take the
   expect(rows, "the chips stand in two rows").toBe(2);
 });
 
-test("potato: the legend's marks keep their colours in the panel, in the dark and the light scheme", async ({ page }) => {
+test("potato: the legend's marks keep their colours in the panel, which is dark under either colour scheme, as every view is", async ({ page }) => {
   await startAt(8);
   for (const scheme of ["dark", "light"] as const) {
     await page.emulateMedia({ colorScheme: scheme });
@@ -618,11 +616,9 @@ test("potato: the legend's marks keep their colours in the panel, in the dark an
     if (await holder.count()) expect(await holder.evaluate((el) => getComputedStyle(el).boxShadow), `${scheme}: the holder's ring`).toMatch(/rgb/);
     const ball = panel.locator(".lg-ball").first();
     if (await ball.count()) expect(await ball.evaluate((el) => getComputedStyle(el).backgroundImage), `${scheme}: the ball has a fill`).toMatch(/gradient/);
-    // the panel's own colours follow the page's scheme
     const panelBg = await panel.evaluate((el) => getComputedStyle(el).backgroundColor);
     const [r, g, b] = panelBg.match(/\d+/g)!.map(Number) as [number, number, number];
-    if (scheme === "light") expect(Math.min(r, g, b), "a light panel").toBeGreaterThan(200);
-    else expect(Math.max(r, g, b), "a dark panel").toBeLessThan(60);
+    expect(Math.max(r, g, b), `${scheme}: a dark panel`).toBeLessThan(60);
     await page.keyboard.press("Escape");
   }
 });

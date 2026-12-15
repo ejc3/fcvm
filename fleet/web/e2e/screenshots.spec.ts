@@ -53,10 +53,10 @@ test("screenshots", async ({ page, browser }) => {
   await admin("/mock/schedule", { clear_cooldown: true, cooldown_s: 0, next_in_ms: 41_000 });
   await page.waitForTimeout(1500);
   await shot(page, "wall-desktop");
-  await page.getByTestId("isolation-link").click();
-  await expect(page.locator("#isolation-title")).toBeFocused();
+  await page.getByTestId("menu").click();
+  await expect(page.locator("#about-title")).toBeFocused();
   await page.waitForTimeout(300);
-  await shot(page, "isolation");
+  await shot(page, "about");
   await page.getByRole("button", { name: "Close" }).click();
 
   const b = await tileBox(page, "ec2:3");
