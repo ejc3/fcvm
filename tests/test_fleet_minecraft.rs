@@ -1134,3 +1134,57 @@ async fn an_agent_without_an_ipv6_prefix_runs_its_servers_rootless() {
         .unwrap();
     assert!(status.success(), "{status}");
 }
+
+/// The servers' HTTP ports run up from `--base-port`, so with enough of them they reach the TLS
+/// ports that run up from `--tls-publish-base`, and the later of the two VMs could never publish
+/// its port. The agent refuses such a pair before it starts anything, whichever place it is:
+/// eight GPUs and 100 servers on the documented bases, or the gold alone.
+///
+/// RED BEFORE THE FIX: both agents started and said hello.
+#[tokio::test]
+async fn an_agent_refuses_a_server_port_another_listener_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let podman = path.join("podman");
+    std::fs::write(&podman, "#!/bin/sh\nprintf 'img-1\\tPumpkin test\\n'\n").unwrap();
+    std::fs::set_permissions(&podman, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let gpus: Vec<String> = (0..8).map(|i| format!("0000:0{i}:00.0=GPU")).collect();
+    // 8 GPUs take 20100 to 20107 and N servers the ports from 20108; the gold follows them.
+    for (servers, clash) in [
+        ("100", Some("GPU 0 (TLS) and Minecraft server 92")),
+        ("92", Some("GPU 0 (TLS) and the Minecraft gold VM")),
+        ("91", None),
+    ] {
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_fcvm"));
+        cmd.args(["fleet", "agent", "--stdio", "--host", "h", "--image", "x"])
+            .args(["--base-port", "20100", "--tls-publish-base", "20200"])
+            .args(["--gpus", &gpus.join(","), "--minecraft", servers])
+            .args(["--fcvm", "/bin/false", "--sysfs-root"])
+            .arg(path.join("sysfs"))
+            .arg("--windows-podman")
+            .arg(&podman)
+            .arg("--minecraft-snapshot-dir")
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        arm_test_pdeathsig(&mut cmd);
+        let out = tokio::time::timeout(Duration::from_secs(20), cmd.output())
+            .await
+            .expect("the agent ends with its connection")
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        let hello = String::from_utf8_lossy(&out.stdout).contains("\"hello\"");
+        match clash {
+            Some(pair) => {
+                assert!(!out.status.success() && !hello, "{servers} servers: {said}");
+                assert!(
+                    said.contains(&format!("{pair} would both listen on host port 20200")),
+                    "{servers} servers: {said}"
+                );
+            }
+            None => assert!(out.status.success() && hello, "{servers} servers: {said}"),
+        }
+    }
+}
