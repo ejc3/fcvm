@@ -154,6 +154,21 @@ fcvm's lockfile.
   handling and timer, the mock coordinator's servers and a mock tile, and Playwright tests on
   desktop and phone layouts.
 
+### Without an IPv6 prefix
+
+An agent started without `--ipv6-prefix` runs its servers in fcvm's rootless mode, so it needs
+neither root nor an IPv6 prefix. The gold VM and every server publish their tile's HTTP port (8080
+in the VM) on the host. A server's port is `--base-port` plus the number of GPUs and sandboxes
+plus its index, on `--publish-ip`, and its `frame_url` is `ws://<frame host>:<port>/view`. The gold
+takes the port after the last server's, on loopback. A restore can move a port its snapshot
+published but cannot add one, so a rootless gold and a routed one are different snapshots with
+different keys.
+
+Three things a routed host has are absent. A server's game port (25565) is not published, so
+nobody joins from the Java Edition client. The join limits are therefore not installed. The
+neighbour-table check does not run: its allowances were counted on routed servers, and a rootless
+agent may run in a container where the limits cannot be read.
+
 ### Many servers on one host
 
 A host can run hundreds of servers, far more than a page draws. The snapshot would grow with

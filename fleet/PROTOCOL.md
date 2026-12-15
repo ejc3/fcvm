@@ -2280,6 +2280,7 @@ fcvm fleet agent (--stdio | --dial <wss url> [--access-secret <secret>]) --image
                  [--tls-publish-base <port> [--public-ipv4-from-imds]]
                  [--windows <n> --windows-image <dir> [--windows-bridge-image <image>]
                   [--windows-state-dir <dir>] [--windows-snapshot-dir <dir>] [--windows-idle-cpu <share>]]
+                 [--minecraft <n> [--minecraft-image <image>] [--minecraft-snapshot-dir <dir>]]
 ```
 
 `--host-from-imds` names the host by its EC2 instance id. `--tls-secret` hands the fleet's
@@ -2321,6 +2322,9 @@ servers as its IPv6 neighbour table, store, memory and CPUs hold, and at most th
 (docs/fleet/minecraft.md, "What bounds N"); the agent refuses a count the neighbour tables
 have no room for (about 39 servers at the kernel's default of 1024 IPv6 entries). Over IPv6
 each server has its own address in the host's prefix, on 443.
+
+Without a prefix the servers run in rootless mode, each published at a host port of its own
+(docs/fleet/minecraft.md, "Without an IPv6 prefix").
 
 #### The IPv4 front
 

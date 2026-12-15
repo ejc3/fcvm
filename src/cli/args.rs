@@ -1016,12 +1016,13 @@ pub struct FleetAgentArgs {
     pub windows_podman: std::path::PathBuf,
 
     /// Minecraft mode: run N Pumpkin servers on this host, each a clone of one gold snapshot of
-    /// a server with its world loaded and its bots joined (docs/fleet/minecraft.md); needs the
-    /// host's IPv6 prefix
+    /// a server with its world loaded and its bots joined (docs/fleet/minecraft.md). With an IPv6
+    /// prefix each server runs in fcvm's routed mode at its own address; without one it runs in
+    /// rootless mode, published on --publish-ip at the port after the GPUs' and the sandboxes'
     #[arg(long, default_value_t = 0)]
     pub minecraft: u32,
 
-    /// The tile image (make minecraft-image), in root's podman store
+    /// The tile image (make minecraft-image), in the podman store of the user the agent runs as
     #[arg(long, default_value = "localhost/fcvm-minecraft:fleet")]
     pub minecraft_image: String,
 
