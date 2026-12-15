@@ -16,6 +16,9 @@
 use super::addr::Prefix;
 use super::ring_cpus::{Cpus, Holder, RingCgroup};
 use super::vm::Vm;
+use crate::firecracker::FcNetworkMode;
+use crate::network::GuestPort;
+use crate::storage::snapshot::SnapshotManager;
 use anyhow::{bail, Context, Result};
 use fleet_core::potato::{CpuSlot, PotatoEvent, PotatoKind, PotatoProof, PotatoRound, RingStats};
 use fleet_core::protocol::AgentMsg;
@@ -146,6 +149,8 @@ impl Net {
 pub struct PotatoCfg {
     pub fcvm: PathBuf,
     pub image: String,
+    /// A player snapshot made elsewhere, which this agent clones in place of one of its own.
+    pub snapshot: Option<String>,
     /// The most players this host runs.
     pub players: u32,
     pub net: Net,
@@ -187,6 +192,11 @@ impl PotatoCfg {
             args.push(dir.display().to_string());
         }
         args
+    }
+
+    /// The snapshot every player is a clone of.
+    fn gold_tag(&self) -> &str {
+        self.snapshot.as_deref().unwrap_or(GOLD)
     }
 
     fn gold_args(&self) -> Result<Vec<String>> {
@@ -602,6 +612,54 @@ fn proof(p: &fleet_potato::Proof) -> PotatoProof {
         counter: p.counter,
         chain: p.chain.clone(),
     }
+}
+
+/// The memory of a player snapshot made elsewhere (`--potato-snapshot`), in MiB, once it is one
+/// this agent can clone its players from.
+pub async fn given_gold(tag: &str, rootless: bool) -> Result<u32> {
+    let snapshot = SnapshotManager::new(crate::paths::snapshot_dir())
+        .load_snapshot(tag)
+        .await
+        .with_context(|| format!("--potato-snapshot {tag}"))?
+        .metadata;
+    check_gold(
+        snapshot.network_mode,
+        &snapshot.guest_ports(),
+        &snapshot.forward_localhost,
+        rootless,
+    )
+    .with_context(|| format!("--potato-snapshot {tag}"))?;
+    Ok(snapshot.memory_mib)
+}
+
+/// A clone keeps its snapshot's network mode and the ports its guest was set up with.
+fn check_gold(
+    mode: FcNetworkMode,
+    published: &[GuestPort],
+    forwarded: &[u16],
+    rootless: bool,
+) -> Result<()> {
+    let wanted = if rootless {
+        FcNetworkMode::Rootless
+    } else {
+        FcNetworkMode::Routed
+    };
+    let named = |mode: FcNetworkMode| format!("{mode:?}").to_lowercase();
+    anyhow::ensure!(
+        mode == wanted,
+        "it was made with --network {}, and this agent's players run {}",
+        named(mode),
+        named(wanted)
+    );
+    anyhow::ensure!(
+        !rootless || published.iter().any(|p| p.port == BALL_PORT),
+        "it does not publish the players' ball port {BALL_PORT}"
+    );
+    anyhow::ensure!(
+        forwarded.contains(&REPORT_PORT),
+        "it does not forward the players' report port {REPORT_PORT}"
+    );
+    Ok(())
 }
 
 /// Run potato mode until the agent stops. `orders` is the coordinator's round; every event
@@ -1185,9 +1243,13 @@ impl Ops for FcvmOps {
         self.tasks.lock().unwrap().abort_all();
     }
 
-    /// The gold snapshot: an unassigned player, booted and put to sleep.
+    /// The gold snapshot: an unassigned player, booted and put to sleep, or the one given.
     fn make_gold(&self, done: mpsc::UnboundedSender<Done>) {
         let cfg = self.cfg.clone();
+        if cfg.snapshot.is_some() {
+            let _ = done.send(Done::Gold(Ok(()), Exited::none()));
+            return;
+        }
         let holder = self.holder();
         let failed = |error, exited| Done::Gold(Err(error), exited);
         let op = "making of the player snapshot".to_string();
@@ -1254,7 +1316,7 @@ impl Ops for FcvmOps {
                 let r = async {
                     let _slot = slots.acquire().await.map_err(|e| unstarted(e.into()))?;
                     let addr = cfg.net.player(n).map_err(unstarted)?;
-                    let args = cfg.restore_args(GOLD, n).map_err(unstarted)?;
+                    let args = cfg.restore_args(cfg.gold_tag(), n).map_err(unstarted)?;
                     let mut vm =
                         holder.hold(start_vm(&cfg, &args, &PotatoCfg::tag(n)).map_err(unstarted)?);
                     let assigned = while_running(&mut vm, &PotatoCfg::tag(n), async {
@@ -2328,6 +2390,7 @@ mod tests {
             cfg: Arc::new(PotatoCfg {
                 fcvm: "fcvm".into(),
                 image: "img".into(),
+                snapshot: None,
                 players,
                 net: Net::Routed(Prefix::parse("2001:db8::/80").unwrap()),
                 mem_mib: 256,
@@ -3015,6 +3078,7 @@ mod tests {
             cfg: Arc::new(PotatoCfg {
                 fcvm: "/nonexistent/fcvm".into(),
                 image: "img".into(),
+                snapshot: None,
                 players: 2,
                 net: Net::Routed(Prefix::parse("2001:db8::/80").unwrap()),
                 mem_mib: 256,
@@ -3433,6 +3497,7 @@ mod tests {
             cfg: Arc::new(PotatoCfg {
                 fcvm,
                 image: "img".into(),
+                snapshot: None,
                 players: 4,
                 net: Net::Routed(Prefix::parse("2001:db8::/80").unwrap()),
                 mem_mib: 256,
@@ -4091,6 +4156,7 @@ mod tests {
             cfg: Arc::new(PotatoCfg {
                 fcvm,
                 image: "img".into(),
+                snapshot: None,
                 players: 2,
                 net: Net::Routed(Prefix::parse("2001:db8::/80").unwrap()),
                 mem_mib: 256,
@@ -4132,6 +4198,52 @@ mod tests {
                 "the failure names fcvm's exit and its last lines: {e}"
             );
         }
+    }
+
+    /// An agent given a player snapshot makes none, and its players are clones of that one.
+    #[tokio::test]
+    async fn a_given_snapshot_is_cloned_and_none_is_made() {
+        let (d, ..) = driver(2);
+        let mut cfg = (*d.cfg).clone();
+        cfg.fcvm = "/no/fcvm/here".into();
+        cfg.snapshot = Some("made-elsewhere".into());
+        let ops = FcvmOps {
+            cfg: Arc::new(cfg),
+            sleep_memory: None,
+            boot_slots: Arc::new(Semaphore::new(BOOT_PARALLEL)),
+            tasks: Default::default(),
+            saves: Default::default(),
+            aborted: Default::default(),
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        ops.make_gold(tx);
+        match rx.recv().await {
+            Some(Done::Gold(Ok(()), _)) => {}
+            Some(Done::Gold(Err(e), _)) => panic!("it made one: {e:#}"),
+            _ => panic!("no snapshot"),
+        }
+        assert_eq!(ops.cfg.gold_tag(), "made-elsewhere");
+        assert_eq!(d.cfg.gold_tag(), GOLD);
+    }
+
+    #[test]
+    fn a_given_snapshot_has_the_ports_the_players_use() {
+        let ball = [GuestPort {
+            port: BALL_PORT,
+            proto: crate::network::Protocol::Tcp,
+            loopback_client: false,
+        }];
+        let refused = |mode, published: &[GuestPort], forwarded: &[u16], rootless| {
+            check_gold(mode, published, forwarded, rootless)
+                .map_or_else(|e| e.to_string(), |()| String::new())
+        };
+        let (rootless, routed) = (FcNetworkMode::Rootless, FcNetworkMode::Routed);
+        assert_eq!(refused(rootless, &ball, &[REPORT_PORT], true), "");
+        assert_eq!(refused(routed, &[], &[REPORT_PORT], false), "");
+        assert!(refused(routed, &ball, &[REPORT_PORT], true).contains("--network routed"));
+        assert!(refused(rootless, &ball, &[REPORT_PORT], false).contains("--network rootless"));
+        assert!(refused(rootless, &[], &[REPORT_PORT], true).contains("ball port 7070"));
+        assert!(refused(rootless, &ball, &[], true).contains("report port 7071"));
     }
 
     // ---- every interleaving ---------------------------------------------------------------

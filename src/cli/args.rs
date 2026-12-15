@@ -927,6 +927,17 @@ pub struct FleetAgentArgs {
     #[arg(long, default_value = "localhost/fcvm-potato:fleet")]
     pub potato_image: String,
 
+    /// Clone every potato player from this snapshot of an unassigned player, made before by an
+    /// agent (its `potato-gold`), and make none: the host then needs neither podman nor the
+    /// player image
+    #[arg(
+        long,
+        value_name = "TAG",
+        requires = "potato_players",
+        conflicts_with_all = ["potato_image", "potato_mem"]
+    )]
+    pub potato_snapshot: Option<String>,
+
     /// Memory of each potato player VM, in MiB
     #[arg(long, default_value_t = 256)]
     pub potato_mem: u32,

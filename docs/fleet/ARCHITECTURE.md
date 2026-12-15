@@ -1862,7 +1862,7 @@ at a port of the host's loopback, and the ball goes from one VM to the next thro
 player program keeps three
 things in guest RAM and nowhere else: its colour (an index into a ring of 12), a catch counter
 and a hash chain over every ball it caught. Every player of a host is a clone of one snapshot
-of an unassigned player; the agent gives a new clone its number over its ball port, and the
+of an unassigned player, which the agent makes when it starts or is given (`--potato-snapshot`); the agent gives a new clone its number over its ball port, and the
 player then draws its first colour from the guest's random pool.
 
 1. **Catch.** The ball arrives over TCP from the previous player's VM, one JSON line:

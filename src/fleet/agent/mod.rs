@@ -354,16 +354,21 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
                 None
             }
         };
+        let mem_mib = match &args.potato_snapshot {
+            Some(tag) => potato::given_gold(tag, ipv6_prefix.is_none()).await?,
+            None => args.potato_mem,
+        };
         Some(potato::PotatoCfg {
             fcvm: fcvm.clone(),
             image: args.potato_image.clone(),
+            snapshot: args.potato_snapshot.clone(),
             players: args.potato_players,
             net,
-            mem_mib: args.potato_mem,
+            mem_mib,
             sleep_memory_dir: Some(args.potato_sleep_memory_dir.clone())
                 .filter(|dir| !dir.as_os_str().is_empty()),
             sleep_memory_cap_mib: match args.potato_sleep_memory_cap_mib {
-                0 => 2 * u64::from(args.potato_players) * u64::from(args.potato_mem),
+                0 => 2 * u64::from(args.potato_players) * u64::from(mem_mib),
                 cap => cap,
             },
             cpus,
