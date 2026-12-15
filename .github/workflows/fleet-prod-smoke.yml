@@ -41,8 +41,9 @@ jobs:
     if: ${{ !cancelled() && needs.ipv6.result != 'skipped' && github.repository == 'ejc3/fcvm' && github.ref == 'refs/heads/main' && vars.FLEET_PROD_ENABLED == 'true' }}
     runs-on: ubuntu-24.04
     environment: fleet-prod-deploy
-    # A held seat (hold_minutes, up to 30) and the second viewer path need up to 45 more minutes.
-    timeout-minutes: ${{ (inputs.hold_minutes || '0') != '0' && 90 || 45 }}
+    # The run's own deadline (stage-smoke.py main) is 52 minutes with a quota hold; a held seat
+    # (hold_minutes, up to 30) and the second viewer path need up to 70 more.
+    timeout-minutes: ${{ (inputs.hold_minutes || '0') != '0' && 130 || 60 }}
     # A prod coordinator release (fleet-prod-promote.yml, fleet-prod-rollback.yml) takes this group too.
     concurrency:
       group: fleet-prod-viewer-smoke
@@ -95,7 +96,8 @@ jobs:
     if: github.repository == 'ejc3/fcvm' && github.ref == 'refs/heads/main' && vars.FLEET_PROD_ENABLED == 'true'
     runs-on: [self-hosted, Linux, ARM64]
     environment: fleet-prod-deploy
-    timeout-minutes: 45
+    # The run's own deadline (stage-smoke.py main) is 52 minutes with a quota hold.
+    timeout-minutes: 60
     concurrency:
       group: fleet-prod-viewer-smoke
       cancel-in-progress: false
