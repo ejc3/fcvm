@@ -45,6 +45,8 @@ const SOCK_DIAG_BY_FAMILY: u16 = 20;
 const SOCK_DESTROY: u16 = 21;
 const IPPROTO_TCP: u8 = 6;
 const TCP_TIME_WAIT: u8 = 6;
+pub const TCP_CLOSE: u8 = 7;
+pub const TCP_CLOSE_WAIT: u8 = 8;
 const TCP_LISTEN: u8 = 10;
 const TCP_STATE_MAX: u8 = 12;
 const INET_DIAG_NOCOOKIE: u32 = u32::MAX;
@@ -2784,6 +2786,90 @@ fn open_diag_channel() -> Result<KernelChannel> {
         .context("opening a sock_diag socket (guest kernel needs CONFIG_INET_DIAG=y)")
 }
 
+/// The state of the TCP socket `fd`: the first byte of its TCP_INFO.
+pub fn tcp_state(fd: std::os::fd::RawFd) -> io::Result<u8> {
+    let mut state = 0u8;
+    let mut length = 1 as libc::socklen_t;
+    // SAFETY: the kernel writes at most `length` bytes, the size of `state`.
+    let result = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            (&mut state as *mut u8).cast(),
+            &mut length,
+        )
+    };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(state)
+}
+
+/// Whether the TCP socket from `local` to `remote` in this network namespace is one no
+/// process holds, as after a close(2). A socket that is not there is not such a one: it
+/// can be in another namespace.
+pub fn tcp_socket_has_no_owner(
+    local: std::net::SocketAddr,
+    remote: std::net::SocketAddr,
+) -> Result<bool> {
+    let words = |ip: IpAddr| -> [u32; 4] {
+        match ip {
+            IpAddr::V4(v4) => [u32::from_ne_bytes(v4.octets()), 0, 0, 0],
+            IpAddr::V6(v6) => {
+                let octets = v6.octets();
+                std::array::from_fn(|i| {
+                    u32::from_ne_bytes(std::array::from_fn(|j| octets[i * 4 + j]))
+                })
+            }
+        }
+    };
+    let family = if local.is_ipv4() {
+        libc::AF_INET
+    } else {
+        libc::AF_INET6
+    };
+    let request = InetDiagRequest {
+        family: family as u8,
+        protocol: IPPROTO_TCP,
+        extensions: 0,
+        pad: 0,
+        states: u32::MAX,
+        id: InetDiagSockId {
+            source_port_be: local.port().to_be(),
+            destination_port_be: remote.port().to_be(),
+            source: words(local.ip()),
+            destination: words(remote.ip()),
+            interface_id: 0,
+            cookie: [INET_DIAG_NOCOOKIE; 2],
+        },
+    };
+    let sequence = NEXT_NETLINK_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let mut message = Vec::with_capacity(DIAG_REQUEST_MESSAGE_LEN);
+    append_diag_request_message(
+        &mut message,
+        SOCK_DIAG_BY_FAMILY,
+        NLM_F_REQUEST,
+        &request,
+        sequence,
+    );
+    let mut channel = open_diag_channel()?;
+    channel.send(&message)?;
+    let mut unowned = false;
+    for_each_netlink_message(channel.receive()?, |header, payload| {
+        if header.message_type == NLMSG_ERROR {
+            let (error, _) = decode_netlink_error(payload)?;
+            if error != -libc::ENOENT {
+                bail!("SOCK_DIAG lookup: {}", io::Error::from_raw_os_error(-error));
+            }
+        } else if header.message_type == SOCK_DIAG_BY_FAMILY {
+            unowned = read_unaligned::<InetDiagMessage>(payload)?.inode == 0;
+        }
+        Ok(false)
+    })?;
+    Ok(unowned)
+}
+
 /// Bytes of one netlink message carrying an `InetDiagRequest`. Already
 /// aligned, so the messages of a batch pack back to back.
 const DIAG_REQUEST_MESSAGE_LEN: usize =
@@ -5146,7 +5232,6 @@ mod tests {
     #[test]
     fn a_lone_loopback_end_is_named_and_retired_whatever_its_state() {
         const TCP_SYN_SENT: u8 = 2;
-        const TCP_CLOSE_WAIT: u8 = 8;
         let empty = SnapshotNetworkManifest {
             version: MANIFEST_VERSION,
             routes: Vec::new(),

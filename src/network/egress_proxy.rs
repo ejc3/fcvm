@@ -482,7 +482,18 @@ async fn handle_stream(
 ) {
     // Connect to real destination (works for both IPv4 and IPv6). The guest's gateway
     // stands for this host's loopback, as it does for UDP.
-    let tcp = match connect_destination(dest_ip, dest_port).await {
+    //
+    // The guest sends nothing for a stream before OPEN_OK but a RST, when its application
+    // has closed the connection. Dropping the connect closes the socket, which would
+    // otherwise send SYNs until the kernel gave up. The end of the session does the same.
+    let connected = tokio::select! {
+        connected = connect_destination(dest_ip, dest_port) => connected,
+        _ = stream_rx.recv() => {
+            debug!(stream_id, "egress proxy: the guest ended the stream during the connect");
+            return;
+        }
+    };
+    let tcp = match connected {
         Ok(s) => s,
         Err(e) => {
             warn!(
@@ -659,6 +670,42 @@ mod tests {
             median < LIMIT,
             "median {median:?} for a request in two frames"
         );
+    }
+
+    /// A RST while the destination has not answered the connect ends the dial: the guest's
+    /// application is gone, and the socket would send SYNs until the kernel gave up.
+    #[tokio::test]
+    async fn a_reset_from_the_guest_ends_a_dial_in_progress() {
+        // The kernel drops the SYNs for a listener whose accept queue is full.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut queued = Vec::new();
+        while let Ok(client) =
+            tokio::time::timeout(Duration::from_millis(500), TcpStream::connect(addr)).await
+        {
+            queued.push(client.unwrap());
+        }
+        let (mut guest, host) = UnixStream::pair().unwrap();
+        let registry = ActivityRegistry::default();
+        let session = tokio::spawn(relay_mux_session(host, registry.clone()));
+        let mut open = vec![AF_INET, 127, 0, 0, 1];
+        open.extend(addr.port().to_be_bytes());
+        guest.write_all(&frame(5, FRAME_OPEN, &open)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let dialing = registry.lock().unwrap().get(&5).cloned().unwrap();
+        assert!(!dialing.connected.load(Ordering::Relaxed));
+        guest.write_all(&frame(5, FRAME_RST, &[])).await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            while !registry.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(ended.is_ok(), "the dial outlived the guest's reset by 5 s");
+        drop(guest);
+        let _ = session.await;
     }
 
     /// A request the destination never answers is reported once, with the bytes written

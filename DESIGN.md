@@ -925,12 +925,16 @@ CLOSE frame when done                  ───→     Close TCP, cleanup
 - Single writer task serializes frame writes to vsock
 - Reader task routes incoming frames to per-stream channels via `DashMap`
 - Per-connection handler: accept → SO_ORIGINAL_DST → OPEN → relay DATA
+- An application that closes its socket before OPEN_OK gets its stream a RST. One that only
+  ended its sending side keeps its stream: a sock_diag lookup of the application's socket,
+  every 500 ms, tells the two apart
 
 **Host Side** (`src/network/egress_proxy.rs`):
 - Accepts vsock connections from guest
 - OPEN frames spawn TCP connections to real destinations
 - DATA frames relayed bidirectionally between vsock and TCP
 - CLOSE/RST frames trigger cleanup
+- A RST during the connect drops the connecting socket, so it stops sending SYNs
 
 **Snapshot Restore**: After `VIRTIO_VSOCK_EVENT_TRANSPORT_RESET`, a `tokio::sync::Notify`
 signal breaks the stale mux session and triggers immediate vsock reconnection.
