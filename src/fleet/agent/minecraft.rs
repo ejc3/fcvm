@@ -280,16 +280,36 @@ pub fn restore_argv(
 struct ForkSnapshot {
     dir: PathBuf,
     tag: String,
+    removals: Removals,
 }
 
 impl Drop for ForkSnapshot {
-    /// The removal waits for the snapshot's generation lock (another fork's create can hold it
-    /// while it reads this snapshot as its base), so it runs on a task of its own.
     fn drop(&mut self) {
         let (dir, tag) = (std::mem::take(&mut self.dir), std::mem::take(&mut self.tag));
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(async move { remove_snapshot(&dir, &tag).await });
-        }
+        self.removals.start(dir, tag);
+    }
+}
+
+/// The removals of fork snapshots under way. Each waits for its snapshot's generation lock
+/// (another fork's create can hold it while it reads the snapshot as its base), so each is a
+/// task of its own.
+#[derive(Clone, Default)]
+struct Removals(Arc<Mutex<tokio::task::JoinSet<()>>>);
+
+impl Removals {
+    fn start(&self, dir: PathBuf, tag: String) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let mut tasks = self.0.lock().unwrap();
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn_on(async move { remove_snapshot(&dir, &tag).await }, &rt);
+    }
+
+    /// Wait for every removal that has started.
+    async fn finish(&self) {
+        let mut tasks = std::mem::take(&mut *self.0.lock().unwrap());
+        while tasks.join_next().await.is_some() {}
     }
 }
 
@@ -454,6 +474,7 @@ struct Servers {
     /// How many fork snapshots this agent has named. The count is part of each one's tag: a
     /// tag used again would name another VM's memory than the one its holders were given.
     forks: u64,
+    removals: Removals,
 }
 
 struct Up {
@@ -463,6 +484,10 @@ struct Up {
     /// The fork snapshot the server's next one is written against. None for a server whose
     /// last snapshot is the gold one, which stays.
     base: Option<Arc<ForkSnapshot>>,
+    /// Held from before a snapshot of this server is made until `base` names it. Two servers
+    /// can ask for a copy of this one at once, and `base` has to be the snapshot fcvm made
+    /// last, not the one whose create returned last.
+    snapshots: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Servers {
@@ -853,12 +878,14 @@ impl Minecraft {
             flow.abort();
             let _ = flow.await;
         }
+        // The removals first: one that ran after the sweep would make its lock file again.
         // Bounded: a snapshot create past its deadline still holds its lock, and the next
         // agent's start removes what it leaves.
-        let _ = tokio::time::timeout(
-            self.agent.stop_grace,
-            sweep_fork_snapshots(&self.cfg.snapshot_dir),
-        )
+        let removals = self.running.lock().unwrap().removals.clone();
+        let _ = tokio::time::timeout(self.agent.stop_grace, async {
+            removals.finish().await;
+            sweep_fork_snapshots(&self.cfg.snapshot_dir).await;
+        })
         .await;
     }
 }
@@ -1289,7 +1316,7 @@ impl Server {
                     .unwrap()
                     .up
                     .get(&f.index)
-                    .map(|up| (f.clone(), up.pid, up.place))
+                    .map(|up| (f.clone(), up.pid, up.place, up.snapshots.clone()))
             });
         *copying = source.is_some();
         // What the reports of a gold restore that stands in for a copy carry.
@@ -1306,8 +1333,9 @@ impl Server {
         // What the copy was restored from: its base once it runs, dropped when it does not.
         let mut base = None;
         let tag = match source {
-            Some((f, pid, place)) => {
+            Some((f, pid, place, snapshots)) => {
                 self.report("forking", generation, BTreeMap::new(), None, None, None);
+                let _one_at_a_time = snapshots.lock().await;
                 let before = health(&self.http, &place).await.map(|h| h.sessions);
                 let tag = self.running.lock().unwrap().fork_tag(&self.id, generation);
                 let ts = Instant::now();
@@ -1320,14 +1348,14 @@ impl Server {
                 )
                 .await
                 .map_err(|e| format!("snapshotting {} for the fork: {e:#}", f.slot))?;
+                let mut servers = self.running.lock().unwrap();
                 let made = Arc::new(ForkSnapshot {
                     dir: self.cfg.snapshot_dir.clone(),
                     tag: tag.clone(),
+                    removals: servers.removals.clone(),
                 });
-                self.running
-                    .lock()
-                    .unwrap()
-                    .snapshotted(f.index, pid, &made);
+                servers.snapshotted(f.index, pid, &made);
+                drop(servers);
                 base = Some(made);
                 timings.insert("snapshot_ms".to_string(), ts.elapsed().as_millis() as u64);
                 tracing::info!(target: "fcvm::fleet::minecraft", server = %self.id, from = %f.slot, snapshot_ms = timings["snapshot_ms"], "forking");
@@ -1415,6 +1443,7 @@ impl Server {
                 pid: vm.pid,
                 place: self.place,
                 base,
+                snapshots: Arc::default(),
             },
         );
         tracing::info!(target: "fcvm::fleet::minecraft", server = %self.id, generation, forked = timings.contains_key("snapshot_ms"), ?timings, "server up");
@@ -2096,6 +2125,34 @@ mod tests {
         // and last of all, after its VM is stopped
         assert!(body.rfind("ctx.stop(&mut l).await;").unwrap() < last);
         assert_eq!(body[last + clear.len()..].trim(), "");
+    }
+
+    /// A removal that began before the agent's stop ends before the sweep: one that ran after it
+    /// would find no snapshot, and leave the lock file it made to look.
+    ///
+    /// RED BEFORE THE FIX: the stop did not wait for removals; here the snapshot was still there.
+    #[tokio::test]
+    async fn the_stop_waits_for_removals_and_then_sweeps() {
+        let d = tempfile::tempdir().unwrap();
+        let snap = d.path().join("mc-fork-mc-2-3-1");
+        std::fs::create_dir_all(&snap).unwrap();
+        std::fs::write(snap.join("config.json"), "{}").unwrap();
+        let removals = Removals::default();
+        drop(ForkSnapshot {
+            dir: d.path().to_path_buf(),
+            tag: "mc-fork-mc-2-3-1".into(),
+            removals: removals.clone(),
+        });
+        // this runtime has one thread, and nothing has yielded to the removal yet
+        assert!(snap.exists());
+        removals.finish().await;
+        assert!(!snap.exists());
+        let src = include_str!("minecraft.rs");
+        let stop = &src[src.find("pub async fn stop(mut self)").unwrap()..];
+        let stop = &stop[..stop.find("\n    }\n").unwrap()];
+        let last_server = stop.find("in self.retired").unwrap();
+        let finish = stop.find("removals.finish()").unwrap();
+        assert!(last_server < finish && finish < stop.find("sweep_fork_snapshots(").unwrap());
     }
 
     #[test]
