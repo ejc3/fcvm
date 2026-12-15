@@ -12,7 +12,7 @@ fails the check, and a check that cannot run (no ffmpeg, a viewer that does not 
 blocks.
 
     stage-smoke.py [--target stage|prod] [--family v4|v6] [--single-family] [--modes wall,phones,...]
-                   [--relaunch] [--takeover] [--broadcast]
+                   [--relaunch] [--takeover] [--broadcast] [--hold-seconds N [--soak-servers N]]
     stage-smoke.py --target prod --unverified [--family v4|v6] [--single-family]
 
 `--target prod` points the same checks at the production fleet: /live through its Access hostname
@@ -20,6 +20,9 @@ blocks.
 plays the broadcast over the family (a playlist and a segment). `--unverified` is a visitor who has
 not passed Turnstile, on the public /live (PROD_PUBLIC_URL): it must be asked to verify, get no
 seat and no direct token, and its wake must be refused without waking the fleet.
+
+`--soak-servers N` makes the held seat a soak of Minecraft mode: every server of every host, not
+only the ones the state lists as tiles, from the hosts' status rows (`Soak`).
 
 Failure output carries no URL, host name or token: tile ids, the mode, the family and fixed text
 (and, for potato, the numbers and fixed words PotatoWatch keeps).
@@ -1208,6 +1211,206 @@ class PotatoWatch:
                 "phases": dict(sorted(phases.items()))}
 
 
+def percentile(values, share):
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, int(len(ordered) * share))]
+
+
+class Soak:
+    """Minecraft mode over a held seat: every server of every host, from the status rows /live
+    sends about once a second (fleet/PROTOCOL.md, "Many servers: the field and the status rows"),
+    beside the wall's frame rates from the snapshots. `status` and `see` take the messages,
+    `report` gives the verdict: a line of numbers and fixed text. Hosts are numbered in the order
+    they reported; no name or key is printed.
+
+    A server is well in a row that has it running at `min_tps` or more. The coordinator resets
+    each server 30 minutes after its launch, so a server that is briefly not running is no
+    failure; one that is not well for DOWN_WITHIN seconds on end is, and so is a host that sends
+    no rows for that long, whatever the reason."""
+
+    DOWN_WITHIN = 120
+    # Of a host's readings of running servers, the share that may be low or unanswered.
+    LOW_SHARE = 0.01
+    # A wall tile's frame rate is read from the snapshots at most this often.
+    FPS_EVERY = 5
+    RUNNING, NONE = 3, 255
+
+    def __init__(self, servers, min_tps=19.5, max_busy=70.0, max_memory_percent=80.0, min_fps=29.0):
+        self.servers, self.min_tps, self.max_busy = servers, min_tps, max_busy
+        self.max_memory_percent, self.min_fps = max_memory_percent, min_fps
+        self.start(0.0)
+
+    def start(self, now):
+        """Begin measuring: what came before (servers still starting) is dropped."""
+        self.started, self.hosts, self.listed, self.fps, self.fps_at = now, {}, {}, [], None
+
+    def host(self, key):
+        return self.hosts.setdefault(key, {
+            "last": self.started, "gap": 0.0, "rows": None, "since": {}, "longest": 0.0, "fewest": None,
+            "restarts": 0, "age": {}, "readings": 0, "low": 0, "unanswered": 0, "lowest": None, "busy": [], "memory": [],
+            "cpus": None, "total": None})
+
+    def status(self, message, now):
+        """A `minecraft_status` message."""
+        key = message.get("host")
+        try:
+            rows = base64.b64decode(message.get("rows") or "", validate=True)
+        except (TypeError, ValueError):
+            return
+        if not isinstance(key, str) or not rows or len(rows) % 8:
+            return
+        h = self.host(key)
+        h["gap"], h["last"] = max(h["gap"], now - h["last"]), now
+        # Phase, ticks per second times ten, seconds since the launch's first chunk.
+        h["rows"] = rows = [(rows[i], rows[i + 1], rows[i + 4] | rows[i + 5] << 8) for i in range(0, len(rows), 8)]
+        running = 0
+        for i, (phase, tps, age) in enumerate(rows):
+            if age != 65535:
+                # A restore can finish between two rows; the launch's age then starts again.
+                h["restarts"] += age < h["age"].get(i, 0)
+                h["age"][i] = age
+            well = phase == self.RUNNING
+            if well:
+                running += 1
+                h["readings"] += 1
+                if tps == self.NONE:
+                    h["unanswered"] += 1
+                    well = False
+                else:
+                    h["lowest"] = tps / 10 if h["lowest"] is None else min(h["lowest"], tps / 10)
+                    if tps < self.min_tps * 10:
+                        h["low"] += 1
+                        well = False
+            if well:
+                h["since"].pop(i, None)
+            else:
+                h["longest"] = max(h["longest"], now - h["since"].setdefault(i, now))
+        h["fewest"] = running if h["fewest"] is None else min(h["fewest"], running)
+        number = lambda v: v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+        if number(message.get("busy")) is not None:
+            h["busy"].append(message["busy"])
+        if number(message.get("mem_used_mib")) is not None and number(message.get("mem_total_mib")):
+            h["memory"].append(message["mem_used_mib"])
+            h["total"] = message["mem_total_mib"]
+        h["cpus"] = number(message.get("cpus"))
+
+    def see(self, state, now):
+        """A snapshot: the servers the coordinator names, and the wall's frame rates."""
+        minecraft = state.get("minecraft") or {}
+        field = minecraft.get("field")
+        if isinstance(field, dict):
+            self.listed = {h["key"]: len(h["servers"]) for h in field.get("hosts") or []}
+            for key in self.listed:
+                self.host(key)  # a host that never sends a row is one that stays silent
+        else:
+            self.listed = {None: len(minecraft.get("tiles") or [])}
+        if self.fps_at is None or now - self.fps_at >= self.FPS_EVERY:
+            self.fps_at = now
+            self.fps += [t["fps"] for t in state.get("tiles") or [] if t.get("half") == "fcvm"
+                         and t.get("phase") in ("running", "borrowed") and isinstance(t.get("fps"), (int, float))]
+
+    def all_well(self):
+        """Every server the coordinator names runs, `servers` on each host, each at its tick rate."""
+        reported = {k: len(h["rows"] or []) for k, h in self.hosts.items()}
+        if not reported or sum(reported.values()) != sum(self.listed.values()):
+            return False
+        return all(n == self.servers for n in reported.values()) and not any(h["since"] for h in self.hosts.values())
+
+    def report(self, now):
+        failed, hosts = [], []
+        def need(ok, text):
+            if not ok and text not in failed:
+                failed.append(text)
+        need(self.hosts, "no host sent a status row")
+        named = {k: n for k, n in self.listed.items() if k is not None}
+        for n, (key, h) in enumerate(self.hosts.items(), 1):
+            gap = max(h["gap"], now - h["last"])
+            longest = max([h["longest"]] + [now - since for since in h["since"].values()])
+            count, line = len(h["rows"] or []), {"host": n}
+            readings, low = h["readings"], h["low"] + h["unanswered"]
+            line.update(servers=count, fewestRunning=h["fewest"], restarts=h["restarts"], longestNotWellS=round(longest),
+                        longestSilenceS=round(gap), readings=readings, lowReadings=h["low"],
+                        unansweredReadings=h["unanswered"], lowestTps=h["lowest"])
+            need(count == self.servers and named.get(key, count) == count, "a host does not run the expected number of servers")
+            need(gap <= self.DOWN_WITHIN, "a host sent no status rows for too long")
+            need(longest <= self.DOWN_WITHIN, "a server was down, unanswered or under its tick rate for too long")
+            need(readings and low <= readings * self.LOW_SHARE, "too many tick readings low or unanswered")
+            need(h["busy"], "a host reported no CPU reading")
+            need(h["memory"], "a host reported no memory reading")
+            if h["busy"]:
+                line.update(cpus=h["cpus"], busyMedian=round(percentile(h["busy"], .5), 1),
+                            busyP95=round(percentile(h["busy"], .95), 1), busyMax=round(max(h["busy"]), 1))
+                need(percentile(h["busy"], .95) <= self.max_busy, "a host's CPUs were busier than the limit")
+            if h["memory"]:
+                gib = lambda mib: round(mib / 1024, 1)
+                line.update(memoryGiB=gib(h["total"]), memoryFirstGiB=gib(h["memory"][0]),
+                            memoryLastGiB=gib(h["memory"][-1]), memoryMaxGiB=gib(max(h["memory"])))
+                need(max(h["memory"]) * 100 <= h["total"] * self.max_memory_percent, "a host used more memory than the limit")
+            hosts.append(line)
+        wall = {}
+        need(self.fps, "no wall tile reported a frame rate")
+        if self.fps:
+            wall = {"readings": len(self.fps), "fpsMedian": round(percentile(self.fps, .5), 1),
+                    "fpsP5": round(percentile(self.fps, .05), 1), "fpsMin": round(min(self.fps), 1)}
+            need(percentile(self.fps, .05) >= self.min_fps, "the wall's frame rate fell below the limit")
+        out = {"mode": "minecraft", "tile": "soak", "ok": not failed, "seconds": round(now - self.started),
+               "servers": sum(len(h["rows"] or []) for h in self.hosts.values()), "hosts": hosts, "wall": wall}
+        if failed:
+            out.update(step="soak", error="; ".join(failed))
+        return out
+
+
+def unlisted_servers(state):
+    """The servers `minecraft.field` names and `minecraft.tiles` does not list, as tiles
+    (`probe_tile`): with more than 16 the coordinator lists the first 16 and the lent ones."""
+    minecraft = state.get("minecraft") or {}
+    listed = {t.get("slot") for t in minecraft.get("tiles") or []}
+    tiles = []
+    for host in (minecraft.get("field") or {}).get("hosts") or []:
+        for i, n in enumerate(host["servers"]):
+            slot = f"mc-{n}"
+            if slot in listed:
+                continue
+            tile = {"id": slot, "slot": slot}
+            for key, frames in (("frame_url", host.get("frames")), ("frame_url_v4", host.get("frames_v4"))):
+                name = frames["names"][i] if frames else None
+                tile[key] = None if name is None else frames["prefix"] + name + frames["suffix"]
+            tiles.append(tile)
+    return tiles
+
+
+# How many of the unlisted servers' view sockets are opened at once, and how long after a sweep a
+# server that did not answer is asked once more: a scheduled reset takes a server's name with it.
+SWEEP_AT_ONCE = 16
+SWEEP_AGAIN = 30
+
+
+def sweep_unlisted(family, resolvers, until, now):
+    """Open the view socket of every server the state does not list as a tile, over `family`;
+    prints a line per failure and one for the sweep, and returns how many failed."""
+    failed, asked, only = [], 0, None
+    for attempt in range(2):
+        state, admission, viewer = now()
+        token = (admission.get("direct") or {}).get("value")
+        tiles = [t for t in unlisted_servers(state) if only is None or t["id"] in only]
+        asked = asked or len(tiles)
+        failed = []
+        for i in range(0, len(tiles), SWEEP_AT_ONCE):
+            batch = tiles[i:i + SWEEP_AT_ONCE]
+            failed += [p for p in probe_all([("minecraft", "fcvm", t, family, token, viewer, resolvers) for t in batch])
+                       if not p.ok]
+            # The sockets are read outside /live: take what came meanwhile.
+            until(lambda s: False, by=time.monotonic() + 1)
+        if not failed or attempt:
+            break
+        only = {p.tile for p in failed}
+        until(lambda s: False, by=time.monotonic() + SWEEP_AGAIN)
+    for p in failed:
+        print(json.dumps(p.line()), flush=True)
+    print(json.dumps({"unlistedServers": asked, "family": family, "failed": len(failed)}), flush=True)
+    return len(failed)
+
+
 def relaunch_interval_seconds():
     # The image and this probe come from the same commit. Read its server default
     # instead of copying a rate limit that could drift when the core changes.
@@ -1371,9 +1574,11 @@ def plain(host, port):
 
 
 def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, agents=False,
-         settle_seconds=SETTLE_SECONDS, target="stage", unverified=False, broadcast=False, hold_seconds=0):
+         settle_seconds=SETTLE_SECONDS, target="stage", unverified=False, broadcast=False, hold_seconds=0,
+         soak=None):
     """The smoke. With no `modes` it is the deploy probe alone (Access, the relaunch and fresh
-    names); `modes` adds the viewer path over `family` for every tile of each mode."""
+    names); `modes` adds the viewer path over `family` for every tile of each mode. `soak` (a
+    Soak) measures every Minecraft server while the seat is held."""
     if unverified:
         step(f"viewer: this runner as a {family} viewer")
         prove_viewer(family, single)
@@ -1426,10 +1631,16 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
     step("/live connect")
     connection = live()
     failures = 0
+    def join(ticket):
+        """A connection's first message, a page's seat ticket; a soak then asks for the
+        Minecraft status rows, as the page does in that mode."""
+        connection.send({"type": "seat", "ticket": ticket})
+        if soak is not None:
+            connection.send({"type": "visibility", "visible": True, "minecraft": True})
     try:
-        # The first message on /live: a page's seat ticket (none here).
-        connection.send({"type": "seat", "ticket": None})
-        deadline = time.monotonic() + 720 + (900 if modes else 0) + (hold_seconds + 900 if hold_seconds else 0)
+        join(None)
+        deadline = time.monotonic() + 720 + (900 if modes else 0) + (hold_seconds + 900 if hold_seconds else 0) \
+            + (settle_seconds + 900 if soak is not None else 0)
         interval, next_relaunch = relaunch_interval_seconds(), 0.0
         cooldown = ec2_relaunch_cooldown_seconds()
         state, admission = {}, {}
@@ -1440,6 +1651,10 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
             nonlocal state, admission, seat, viewer
             if message.get("type") == "snapshot":
                 state = message["state"]
+                if soak is not None:
+                    soak.see(state, time.monotonic())
+            elif message.get("type") == "minecraft_status" and soak is not None:
+                soak.status(message, time.monotonic())
             elif message.get("type") == "admission":
                 admission = message
                 seat = message.get("seat")
@@ -1458,7 +1673,7 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
             state, admission = {}, {}
             reconnects += 1
             connection = live()
-            connection.send({"type": "seat", "ticket": seat})
+            join(seat)
             print(json.dumps({"reconnect": reconnects}), flush=True)
             return True
         def until(predicate, by=None):
@@ -1548,8 +1763,20 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
             if hold_seconds:
                 # A drill (a Spot reclaim, a host replacement) runs while this viewer keeps its seat,
                 # which keeps the fleet awake; then every tile must reach this viewer again.
+                if soak is not None:
+                    step("/live: wait for every Minecraft server to run")
+                    waited = time.monotonic()
+                    until(lambda s: soak.all_well(), by=waited + settle_seconds)
+                    print(json.dumps({"allServersWell": soak.all_well(), "waitedS": round(time.monotonic() - waited)}), flush=True)
+                    step("view sockets of the servers past the listed ones")
+                    failures += sweep_unlisted(family, resolvers, until, lambda: (state, admission, viewer))
+                    soak.start(time.monotonic())
                 step(f"/live: hold the seat for {hold_seconds} s")
                 until(lambda s: False, by=time.monotonic() + hold_seconds)
+                if soak is not None:
+                    line = soak.report(time.monotonic())
+                    print(json.dumps(line), flush=True)
+                    failures += not line["ok"]
                 print(json.dumps({"held": hold_seconds, "reconnects": reconnects}), flush=True)
                 failures += viewer_path(family, modes, takeover, resolvers, until, commit,
                                         lambda: (state, admission, viewer), settle_seconds)
@@ -1830,6 +2057,12 @@ def arguments(argv):
                         help=f"how long to wait for every mode's tiles to run (1 to {SETTLE_SECONDS})")
     parser.add_argument("--hold-seconds", type=int, default=0,
                         help=f"after the viewer path, keep the seat this long (0 to {HOLD_SECONDS}), then run it again")
+    parser.add_argument("--soak-servers", type=int, default=0,
+                        help="with --hold-seconds: Minecraft servers each host must run through the hold (0: no soak)")
+    parser.add_argument("--soak-min-tps", type=float, default=19.5, help="the lowest tick rate of a server that is well")
+    parser.add_argument("--soak-max-busy", type=float, default=70.0, help="a host's busy CPUs, 95th percentile")
+    parser.add_argument("--soak-max-memory-percent", type=float, default=80.0, help="the most memory a host may use")
+    parser.add_argument("--soak-min-fps", type=float, default=29.0, help="the fcvm wall tiles' frame rate, 5th percentile")
     args = parser.parse_args(argv)
     if not 0 <= args.hold_seconds <= HOLD_SECONDS:
         parser.error(f"--hold-seconds is 0 to {HOLD_SECONDS}")
@@ -1840,6 +2073,8 @@ def arguments(argv):
         parser.error("unknown mode")
     if args.hold_seconds and not modes:
         parser.error("--hold-seconds needs --modes: it holds a viewer and checks it again")
+    if args.soak_servers < 0 or args.soak_servers and (not args.hold_seconds or "minecraft" not in modes or "wall" not in modes):
+        parser.error("--soak-servers needs --hold-seconds and --modes with wall and minecraft")
     if args.agents and (modes or args.relaunch or args.takeover):
         parser.error("--agents reads the coordinator's agents and nothing else")
     if args.unverified and (args.target != "prod" or modes or args.relaunch or args.takeover
@@ -1850,7 +2085,9 @@ def arguments(argv):
     return dict(family=args.family, single=args.single_family, modes=modes,
                 relaunch=args.relaunch, takeover=args.takeover, agents=args.agents,
                 settle_seconds=args.settle_seconds, target=args.target, unverified=args.unverified,
-                broadcast=args.broadcast, hold_seconds=args.hold_seconds)
+                broadcast=args.broadcast, hold_seconds=args.hold_seconds,
+                soak=Soak(args.soak_servers, args.soak_min_tps, args.soak_max_busy, args.soak_max_memory_percent,
+                          args.soak_min_fps) if args.soak_servers else None)
 
 
 def run(argv=None):

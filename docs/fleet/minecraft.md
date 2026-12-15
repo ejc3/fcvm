@@ -230,6 +230,8 @@ IPv6 neighbour limit was Ubuntu's 1024 for the first two runs and 16384 after.
      Until #2119 it declared 4 published ports and the agent with `--tls-publish-base` refused a
      fifth server. This run gave the agent no base.
   Addresses do not bound it: a server takes one of the host's /80.
+- **On the fleet's own hosts**, the viewer smoke's soak measures a count while the other modes run
+  (ARCHITECTURE.md, "When a mode counts as working").
 - **Not measured:** a local NVMe store, an x86 host, the fleet's GPU host with its other modes
   running, and more than 512 servers through this path.
 

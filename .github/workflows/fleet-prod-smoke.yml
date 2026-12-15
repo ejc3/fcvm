@@ -23,6 +23,10 @@ on:
         description: "IPv4 viewer: keep its seat this many minutes after the viewer path, then check again (0 to 30; a drill runs meanwhile)"
         required: false
         default: "0"
+      soak_servers:
+        description: "With hold_minutes: Minecraft servers each host must run, well, through the hold (0: no soak)"
+        required: false
+        default: "0"
 
 permissions:
   contents: read
@@ -41,8 +45,8 @@ jobs:
     if: ${{ !cancelled() && needs.ipv6.result != 'skipped' && github.repository == 'ejc3/fcvm' && github.ref == 'refs/heads/main' && vars.FLEET_PROD_ENABLED == 'true' }}
     runs-on: ubuntu-24.04
     environment: fleet-prod-deploy
-    # A held seat (hold_minutes, up to 30) and the second viewer path need up to 45 more minutes.
-    timeout-minutes: ${{ (inputs.hold_minutes || '0') != '0' && 90 || 45 }}
+    # A held seat (hold_minutes, up to 30), a soak's waits and the second viewer path need up to 75 more minutes.
+    timeout-minutes: ${{ (inputs.hold_minutes || '0') != '0' && 120 || 45 }}
     # A prod coordinator release (fleet-prod-promote.yml, fleet-prod-rollback.yml) takes this group too.
     concurrency:
       group: fleet-prod-viewer-smoke
@@ -67,11 +71,13 @@ jobs:
           CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
           CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
           HOLD_MINUTES: ${{ inputs.hold_minutes || '0' }}
+          SOAK_SERVERS: ${{ inputs.soak_servers || '0' }}
         run: |
           set -o pipefail
           case "$HOLD_MINUTES" in ''|*[!0-9]*) echo "hold_minutes must be a whole number" >&2; exit 2;; esac
+          case "$SOAK_SERVERS" in ''|*[!0-9]*) echo "soak_servers must be a whole number" >&2; exit 2;; esac
           python3 -B fleet/coord/stage-smoke.py --target prod --family v4 --single-family --modes "$MODES" --broadcast \
-            --hold-seconds "$((10#$HOLD_MINUTES * 60))" | tee "$RUNNER_TEMP/smoke.jsonl"
+            --hold-seconds "$((10#$HOLD_MINUTES * 60))" --soak-servers "$((10#$SOAK_SERVERS))" | tee "$RUNNER_TEMP/smoke.jsonl"
       # prod-page-check.sh also runs fleet/web/scripts/media-check.ts, which needs Node 22.18 or later.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         if: vars.PROD_SITE_LIVE == 'true'
@@ -82,6 +88,12 @@ jobs:
         env:
           PROD_ORIGIN: ${{ vars.PROD_ORIGIN }}
         run: fleet/coord/prod-page-check.sh -4 "$PROD_ORIGIN"
+      - name: The soak's numbers to the job summary
+        if: ${{ always() && (inputs.soak_servers || '0') != '0' }}
+        run: |
+          test -s "$RUNNER_TEMP/smoke.jsonl" || exit 0
+          { echo "### Minecraft soak"; echo; echo '```json'; jq 'select(.tile == "soak" or has("unlistedServers") or has("allServersWell"))' "$RUNNER_TEMP/smoke.jsonl"; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Failing tiles to the job summary
         if: ${{ failure() }}
         run: |

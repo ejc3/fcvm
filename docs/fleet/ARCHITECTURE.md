@@ -126,6 +126,24 @@ published ports; the security group's range is checked by ejc3/aws's test agains
 `fleet/published-ports.json` and, end to end, by the staging smoke. On a gpubox:
 `sudo FCVM=<fcvm> fleet/tools/viewer-acceptance.sh`.
 
+**The soak.** A dispatch of the smoke (`.github/workflows/fleet-viewer-smoke.yml`, and
+`fleet-prod-smoke.yml` for prod) with `hold_minutes` and `soak_servers` keeps the IPv4 viewer's
+seat that long and judges Minecraft mode by every server of every host, not the 16 the state
+lists as tiles (`Soak` in `fleet/coord/stage-smoke.py`). It waits for every server to run,
+opens the view socket of each server past the listed ones, then reads the hosts' status rows
+about once a second. It fails when:
+
+- a host does not run `soak_servers` servers;
+- one server is down, unanswered or under 19.5 TPS for 120 s on end, or more than 1 percent of
+  a host's readings are low or unanswered;
+- a host sends no rows for 120 s;
+- a host's busy CPUs pass 70 (95th percentile), or its memory in use passes 80 percent;
+- the fcvm wall tiles' frame rate falls below 29 (5th percentile).
+
+Its line in the log and the job summary has the numbers for each host. A server's scheduled
+reset, 30 minutes after its launch, is counted (`restarts`) and is no failure. Disk space is
+not in the feed, so the soak does not check it.
+
 ## Components
 
 ```
