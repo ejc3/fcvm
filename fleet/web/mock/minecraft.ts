@@ -496,6 +496,9 @@ export class MockMinecraft {
   /** Tests: the hosts stop sending their status rows. */
   statusOff = false;
 
+  /** Tests: the servers (by number) whose status rows say failed. */
+  failed = new Set<number>();
+
   private hosts(): Map<string, Server[]> {
     const by = new Map<string, Server[]>();
     for (const s of this.servers) by.set(s.host, [...(by.get(s.host) ?? []), s]);
@@ -516,7 +519,7 @@ export class MockMinecraft {
         const running = s.phase === "running";
         const up = s.lastRelaunch.first_frame_at;
         const launch = s.lastRelaunch.phases["total_ms"];
-        rows[i * 8] = running ? 3 : s.phase === "forking" ? 2 : 1;
+        rows[i * 8] = this.failed.has(s.n) ? 4 : running ? 3 : s.phase === "forking" ? 2 : 1;
         rows[i * 8 + 1] = running ? Math.round((19.95 + ((s.n * 7 + Math.floor(now / 1000)) % 6) / 100) * 10) : 255;
         rows[i * 8 + 2] = running ? s.bots.length : 255;
         rows.writeUInt16LE(running && up !== null ? Math.min(65534, Math.max(0, Math.floor((now - up) / 1000))) : 65535, i * 8 + 4);

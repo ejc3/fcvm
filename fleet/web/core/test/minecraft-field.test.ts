@@ -131,12 +131,23 @@ describe("the field's layout", () => {
       expect(l.cols * l.rows, why).toBeGreaterThanOrEqual(n);
       expect([l.w <= area.w, l.h <= area.h], why).toEqual([true, true]);
       expect((l.w * l.h) / (area.w * area.h), why).toBeGreaterThan(0.8);
-      expect(l.cellW / l.cellH, why).toBeGreaterThan(0.7);
+      expect(l.cellW / l.cellH, why).toBeGreaterThan(0.6);
       expect(l.cellW / l.cellH, why).toBeLessThan(2);
       expect((l.cols * l.rows - n) / l.cols, why).toBeLessThan(0.4);
     }
     // a host's 64, and two hosts' and four hosts': every row full
     expect([64, 128, 256, 512].map((n) => fieldLayout(area, n)).map((l) => l.cols * l.rows)).toEqual([64, 128, 256, 512]);
+  });
+
+  it("reaches the foot of a large screen's field: the cells grow in height too", () => {
+    // 1920 x 1080: the field's share of the stage, less its head and the words under it
+    const area = { w: 1092, h: 832 };
+    for (const n of [64, 128, 256, 512]) {
+      const l = fieldLayout(area, n);
+      expect(l.h / area.h, `${n}: ${l.cols} x ${l.rows} of ${l.cellW} x ${l.cellH}`).toBeGreaterThan(0.95);
+      expect(l.w / area.w).toBeGreaterThan(0.95);
+      expect(l.cols * l.rows).toBe(n);
+    }
   });
 
   it("scrolls on a phone rather than shrink a cell below what a finger can pick", () => {
@@ -203,9 +214,9 @@ describe("the field's painter", () => {
     const old = { from: 1, to: 2, at: 1 };
     // a fork from before the page opened is not drawn
     expect(at({ fork: old }, 0)).toBe(128);
-    // restoring: dim, and a second fill for how far it is
+    // restoring: covered, a second fill for how far it is, and its sign
     const away = running(64).map((c) => (c.n === 9 ? { ...c, phase: "restoring" as const } : c));
-    expect(at({ fork: old, cells: away }, 100)).toBe(128);
+    expect(at({ fork: old, cells: away }, 100)).toBe(129);
     expect(strokes()).toBe(0);
     // back: white, with one ring over its neighbours, until FLASH_MS has passed
     expect(at({ fork: old }, 1000)).toBe(128);
@@ -215,6 +226,37 @@ describe("the field's painter", () => {
     const fork = { from: 3, to: 40, at: 5000 };
     expect(at({ fork }, 5100)).toBe(130);
     expect(at({ fork }, 5100 + FORK_LINE_MS + 1)).toBe(128);
+  });
+});
+
+describe("a cell's state against its picture", () => {
+  it("covers the whole cell in its colour, opaque, with a sign and no world under it", () => {
+    const image = { width: 16, height: 16 } as HTMLCanvasElement;
+    /** What is painted, in order: fills with their colour and box, pictures, signs' strokes. */
+    const painted = (phase: FieldCell["phase"], reducedMotion: boolean) => {
+      const ops: string[] = [];
+      const ctx: Record<string, unknown> = { fillStyle: "", globalAlpha: 1 };
+      for (const k of ["setTransform", "clearRect", "strokeRect", "beginPath", "moveTo", "lineTo", "arc", "fill"]) ctx[k] = () => {};
+      Object.assign(ctx, {
+        getTransform: () => ({ a: 1 }),
+        measureText: () => ({ width: 10 }),
+        fillRect: (x: number, y: number, w: number, h: number) => ops.push(`${ctx["fillStyle"]} ${[x, y, w, h].map(Math.round).join(" ")}`),
+        drawImage: () => ops.push("picture"),
+        stroke: () => ops.push("sign"),
+        fillText: (t: string) => ops.push(t),
+      });
+      const cells = running(1).map((c) => ({ ...c, phase }));
+      const canvas = { width: 0, height: 0, getContext: () => ctx } as unknown as HTMLCanvasElement;
+      const layout = { cellW: 103, cellH: 83, cols: 1, rows: 1, w: 103, h: 83, scrolls: false };
+      new McField().paint(canvas, { layout, cells, shown: [], pinned: [], fork: null, pictureOf: () => ({ image, own: true }), picturesRev: 1, cursor: null, dpr: 1, reducedMotion }, 0);
+      return ops;
+    };
+    expect(painted("running", false)[0]).toBe("picture");
+    expect(painted("failed", false)).toEqual(["rgba(255,122,107,1) 0 0 100 80", "sign", "Failed", "1"]);
+    expect(painted("restoring", true)).toEqual(["rgba(124,196,255,1) 0 0 100 80", "sign", "Restoring", "1"]);
+    const coming = painted("restoring", false);
+    expect(coming[0]).toBe("rgba(77,122,158,1) 0 0 100 80");
+    expect(coming.slice(-3)).toEqual(["sign", "Restoring", "1"]);
   });
 });
 

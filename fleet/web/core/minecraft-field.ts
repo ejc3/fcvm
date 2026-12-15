@@ -130,10 +130,10 @@ export interface FieldLayout {
 
 /** The smallest cell a finger or an eye can pick out; below it the field scrolls instead. */
 export const FIELD_MIN_CELL = 9;
-export const FIELD_MAX_CELL = 140;
+export const FIELD_MAX_CELL = 200;
 /** A cell is at most this much wider than tall, or taller than wide. */
 const CELL_WIDEST = 1.9;
-const CELL_TALLEST = 1.3;
+const CELL_TALLEST = 1.6;
 
 /**
  * The columns that fill `area` with `count` cells: as large as they can be, near square, and with
