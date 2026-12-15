@@ -34,28 +34,147 @@ fn request(family: u8, sockid: &[u8]) -> Vec<u8> {
     request
 }
 
-/// Destroy every TCP socket in this namespace, in any state, and return how many there
-/// were. A socket that went away between the listing and its destruction is not an error.
-pub fn destroy_tcp_sockets() -> io::Result<usize> {
-    let mut diag = Rtnl::open_protocol(NETLINK_SOCK_DIAG)?;
-    let mut destroyed = 0;
-    for family in [libc::AF_INET as u8, libc::AF_INET6 as u8] {
-        let sockets = diag.dump(SOCK_DIAG_BY_FAMILY, &request(family, &[0u8; SOCKID_LEN]))?;
-        for socket in sockets {
-            let Some(sockid) = socket
-                .payload
-                .get(MSG_SOCKID_AT..MSG_SOCKID_AT + SOCKID_LEN)
-            else {
-                continue;
-            };
-            match diag.change(SOCK_DESTROY, 0, &request(family, sockid)) {
-                Ok(()) => destroyed += 1,
-                Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {}
-                Err(error) => return Err(error),
+const SOCKSTAT_PATH: &str = "/proc/self/net/sockstat";
+const SOCKSTAT6_PATH: &str = "/proc/self/net/sockstat6";
+
+/// Parse `TCP: inuse <N> ... tw <T>` from `/proc/self/net/sockstat`.
+///
+/// Returns `None` if either counter is missing or unparseable, which causes the caller
+/// to fall back to the unconditional `SOCK_DIAG_BY_FAMILY` dump.
+fn parse_sockstat_v4(text: &str) -> Option<(u64, u64)> {
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        if words.next() != Some("TCP:") {
+            continue;
+        }
+        let mut inuse = None;
+        let mut tw = None;
+        while let (Some(key), Some(val)) = (words.next(), words.next()) {
+            match key {
+                "inuse" => inuse = val.parse::<u64>().ok(),
+                "tw" => tw = val.parse::<u64>().ok(),
+                _ => {}
+            }
+        }
+        return match (inuse, tw) {
+            (Some(i), Some(t)) => Some((i, t)),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Parse `TCP6: inuse <N>` from `/proc/self/net/sockstat6`.
+fn parse_sockstat_v6(text: &str) -> Option<u64> {
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        if words.next() != Some("TCP6:") {
+            continue;
+        }
+        while let (Some(key), Some(val)) = (words.next(), words.next()) {
+            if key == "inuse" {
+                return val.parse::<u64>().ok();
             }
         }
     }
+    None
+}
+
+fn read_sockstat_v4(path: &str) -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    parse_sockstat_v4(&text)
+}
+
+fn read_sockstat_v6(path: &str) -> Option<u64> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse_sockstat_v6(&text),
+        // Kernel booted with IPv6 disabled (`ipv6.disable=1`): no AF_INET6 sockets exist.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(0),
+        Err(_) => None,
+    }
+}
+
+/// Decide whether `AF_INET` and `AF_INET6` need `SOCK_DIAG_BY_FAMILY` dumps from the
+/// per-namespace counters.
+///
+/// Linux `tcp_diag_dump()` walks `tcp_hashinfo.lhash2` and the host-wide
+/// `tcp_hashinfo.ehash`. Every hashed IPv4 TCP socket (except `inet_timewait_sock`)
+/// increments `TCP: inuse`, every hashed IPv6 TCP socket (including dual-stack
+/// IPv4-mapped IPv6) increments `TCP6: inuse`, and every `inet_timewait_sock`
+/// (`TCP_TIME_WAIT` and orphan `TCP_FIN_WAIT2`) for BOTH families increments `TCP: tw`.
+/// A `TCP_NEW_SYN_RECV` request socket only exists while its parent `LISTEN` socket is
+/// hashed (`inuse >= 1`).
+///
+/// Read order invariant: the caller MUST read `sockstat6` (`v6_inuse`) BEFORE
+/// `sockstat` (`v4_inuse, tw`). In `tcp_time_wait()`, the kernel increments `tw` before
+/// unhashing the parent socket and decrementing `inuse`; reading `inuse` before `tw`
+/// ensures a concurrent `sk -> TIME_WAIT` transition can never be observed as `(0, 0)`.
+fn families_needing_dump(v4: Option<(u64, u64)>, v6_inuse: Option<u64>) -> (bool, bool) {
+    let need_v4 = !matches!(v4, Some((0, 0)));
+    let need_v6 = !matches!((v6_inuse, v4), (Some(0), Some((_, 0))));
+    (need_v4, need_v6)
+}
+
+fn dump_and_destroy_family(diag: &mut Rtnl, family: u8) -> io::Result<usize> {
+    let mut destroyed = 0;
+    let sockets = diag.dump(SOCK_DIAG_BY_FAMILY, &request(family, &[0u8; SOCKID_LEN]))?;
+    for socket in sockets {
+        let Some(sockid) = socket
+            .payload
+            .get(MSG_SOCKID_AT..MSG_SOCKID_AT + SOCKID_LEN)
+        else {
+            continue;
+        };
+        match diag.change(SOCK_DESTROY, 0, &request(family, sockid)) {
+            Ok(()) => destroyed += 1,
+            Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {}
+            Err(error) => return Err(error),
+        }
+    }
     Ok(destroyed)
+}
+
+/// Destroy every TCP socket in this namespace, in any state, and return how many there
+/// were. A socket that went away between the listing and its destruction is not an error.
+pub fn destroy_tcp_sockets() -> io::Result<usize> {
+    destroy_tcp_sockets_report().map(|(destroyed, _dumps)| destroyed)
+}
+
+fn destroy_tcp_sockets_report() -> io::Result<(usize, usize)> {
+    // Read `sockstat6` BEFORE `sockstat` so `v6_inuse` is sampled before `tw`
+    // (see `families_needing_dump`). Within `sockstat` itself, Linux's
+    // `sockstat_seq_show` already reads `inuse` before `tw`.
+    let v6_inuse = read_sockstat_v6(SOCKSTAT6_PATH);
+    let v4 = read_sockstat_v4(SOCKSTAT_PATH);
+    let (need_v4, mut need_v6) = families_needing_dump(v4, v6_inuse);
+    if !need_v4 && !need_v6 {
+        return Ok((0, 0));
+    }
+
+    let mut diag = Rtnl::open_protocol(NETLINK_SOCK_DIAG)?;
+    let mut destroyed = 0;
+    let mut dumps = 0;
+
+    if need_v4 {
+        dumps += 1;
+        destroyed += dump_and_destroy_family(&mut diag, libc::AF_INET as u8)?;
+        // If `AF_INET6` was only scheduled because `tw > 0` (while `v6_inuse == 0`),
+        // re-read `v6_inuse` then `tw` (preserving the read-order invariant): when
+        // `AF_INET` destroyed the timewait socket(s) and `tw` is now 0, skip `AF_INET6`.
+        if need_v6 && v6_inuse == Some(0) {
+            let v6_after = read_sockstat_v6(SOCKSTAT6_PATH);
+            let v4_after = read_sockstat_v4(SOCKSTAT_PATH);
+            let (_, still_need_v6) = families_needing_dump(v4_after, v6_after);
+            need_v6 = still_need_v6;
+        }
+    }
+
+    if need_v6 {
+        dumps += 1;
+        destroyed += dump_and_destroy_family(&mut diag, libc::AF_INET6 as u8)?;
+    }
+
+    Ok((destroyed, dumps))
 }
 
 #[cfg(test)]
@@ -72,5 +191,247 @@ mod tests {
         let one = request(libc::AF_INET6 as u8, &[7u8; SOCKID_LEN]);
         assert_eq!(one[0], 10);
         assert_eq!(&one[8..], &[7u8; SOCKID_LEN]);
+    }
+
+    const HELPER_ENV: &str = "FCVM_SOCK_DESTROY_NETNS_HELPER";
+    const PARENT_NETNS_ENV: &str = "FCVM_SOCK_DESTROY_PARENT_NETNS";
+
+    #[test]
+    fn destroy_tcp_sockets_skips_empty_families_and_destroys_all_states() {
+        let exe = std::env::current_exe().expect("current test binary");
+        let parent_netns =
+            std::fs::read_link("/proc/self/ns/net").expect("reading parent netns inode");
+        let mut cmd = std::process::Command::new("unshare");
+        cmd.args([
+            "--user",
+            "--map-root-user",
+            "--net",
+            exe.to_str().unwrap(),
+            "--exact",
+            "network::sock_destroy::tests::netns_sock_destroy_helper",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(HELPER_ENV, "1")
+        .env(PARENT_NETNS_ENV, parent_netns.as_os_str());
+        crate::test_child::die_with_the_spawning_thread(&mut cmd);
+        let output = cmd.output().expect("spawning unshare netns helper");
+        assert!(
+            output.status.success(),
+            "netns helper failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "internal netns helper invoked via unshare"]
+    fn netns_sock_destroy_helper() {
+        use std::net::{TcpListener, TcpStream};
+        use std::time::{Duration, Instant};
+
+        if std::env::var_os(HELPER_ENV).is_none() {
+            return;
+        }
+        let parent_netns = std::env::var_os(PARENT_NETNS_ENV)
+            .expect("PARENT_NETNS_ENV must be set for netns helper");
+        let self_netns = std::fs::read_link("/proc/self/ns/net").expect("reading self netns inode");
+        assert_ne!(
+            self_netns.as_os_str(),
+            parent_netns,
+            "refusing to run destroy_tcp_sockets in the parent network namespace"
+        );
+
+        let wait_for_sockstat = |expected_v4: (u64, u64), expected_v6: u64, label: &str| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let v6 = read_sockstat_v6(SOCKSTAT6_PATH);
+                let v4 = read_sockstat_v4(SOCKSTAT_PATH);
+                if v4 == Some(expected_v4) && v6 == Some(expected_v6) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{label}: expected v4={expected_v4:?} v6={expected_v6}, got v4={v4:?} v6={v6:?}"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        let status = std::process::Command::new("ip")
+            .args(["link", "set", "lo", "up"])
+            .status()
+            .expect("bringing up loopback");
+        assert!(status.success(), "ip link set lo up failed");
+
+        // 1. Empty namespace: 0 dumps, 0 destroyed.
+        let (destroyed, dumps) = destroy_tcp_sockets_report().expect("empty netns");
+        assert_eq!(destroyed, 0, "empty netns destroyed unexpected sockets");
+        assert_eq!(
+            dumps, 0,
+            "empty netns must skip NETLINK_SOCK_DIAG dumps (got {dumps})"
+        );
+
+        // 2. IPv4-only LISTEN + ESTABLISHED: 1 dump (AF_INET only), all sockets unhashed.
+        // Destroying one end of a loopback pair sends RST to the peer, so the peer may
+        // return ENOENT (already closed) when SOCK_DESTROY reaches it.
+        let listener4 = TcpListener::bind("127.0.0.1:0").expect("bind v4");
+        let addr4 = listener4.local_addr().unwrap();
+        let _client4 = TcpStream::connect(addr4).expect("connect v4");
+        let _server4 = listener4.accept().expect("accept v4");
+        let (destroyed, dumps) = destroy_tcp_sockets_report().expect("v4 sockets");
+        assert!(
+            destroyed >= 2,
+            "expected >= 2 IPv4 sockets destroyed, got {destroyed}"
+        );
+        assert_eq!(
+            dumps, 1,
+            "IPv4-only netns must skip AF_INET6 dump (got {dumps})"
+        );
+        assert_eq!(
+            read_sockstat_v4(SOCKSTAT_PATH),
+            Some((0, 0)),
+            "all IPv4 sockets must be unhashed after destroy_tcp_sockets"
+        );
+        drop((_client4, _server4, listener4));
+
+        // 3. IPv4 TIME_WAIT only: AF_INET dumps and destroys it; AF_INET6 is skipped
+        // once tw drops to 0.
+        {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let a = l.local_addr().unwrap();
+            let c = TcpStream::connect(a).unwrap();
+            let (s, _) = l.accept().unwrap();
+            drop(c);
+            wait_for_sockstat((2, 1), 0, "v4 active close enters FIN_WAIT2 timewait");
+            drop(s);
+            drop(l);
+            wait_for_sockstat((0, 1), 0, "v4 TIME_WAIT settled");
+        }
+        let (destroyed, dumps) = destroy_tcp_sockets_report().expect("v4 TIME_WAIT");
+        assert_eq!(destroyed, 1, "expected 1 IPv4 TIME_WAIT socket destroyed");
+        assert_eq!(
+            dumps, 1,
+            "IPv4 TIME_WAIT cleanup must skip AF_INET6 once tw returns to 0 (got {dumps})"
+        );
+        assert_eq!(read_sockstat_v4(SOCKSTAT_PATH), Some((0, 0)));
+
+        // 4. IPv6-only LISTEN + ESTABLISHED: 1 dump (AF_INET6 only), all sockets unhashed.
+        let listener6 = TcpListener::bind("[::1]:0").expect("bind v6");
+        let addr6 = listener6.local_addr().unwrap();
+        let _client6 = TcpStream::connect(addr6).expect("connect v6");
+        let _server6 = listener6.accept().expect("accept v6");
+        let (destroyed, dumps) = destroy_tcp_sockets_report().expect("v6 sockets");
+        assert!(
+            destroyed >= 2,
+            "expected >= 2 IPv6 sockets destroyed, got {destroyed}"
+        );
+        assert_eq!(
+            dumps, 1,
+            "IPv6-only netns must skip AF_INET dump (got {dumps})"
+        );
+        assert_eq!(read_sockstat_v6(SOCKSTAT6_PATH), Some(0));
+        assert_eq!(read_sockstat_v4(SOCKSTAT_PATH), Some((0, 0)));
+        drop((_client6, _server6, listener6));
+
+        // 5. IPv6 TIME_WAIT only: tw > 0 triggers AF_INET (0 destroyed, tw still 1) then
+        // AF_INET6 destroys it (destroyed == 1, tw returns to 0).
+        {
+            let l = TcpListener::bind("[::1]:0").unwrap();
+            let a = l.local_addr().unwrap();
+            let c = TcpStream::connect(a).unwrap();
+            let (s, _) = l.accept().unwrap();
+            drop(c);
+            wait_for_sockstat((0, 1), 2, "v6 active close enters FIN_WAIT2 timewait");
+            drop(s);
+            drop(l);
+            wait_for_sockstat((0, 1), 0, "v6 TIME_WAIT settled");
+        }
+        let (destroyed, dumps) = destroy_tcp_sockets_report().expect("v6 TIME_WAIT");
+        assert_eq!(destroyed, 1, "expected 1 IPv6 TIME_WAIT socket destroyed");
+        assert_eq!(
+            dumps, 2,
+            "IPv6 TIME_WAIT requires checking AF_INET then AF_INET6"
+        );
+        assert_eq!(read_sockstat_v4(SOCKSTAT_PATH), Some((0, 0)));
+
+        // 6. Clean namespace again: 0 dumps, 0 destroyed.
+        let (destroyed, dumps) = destroy_tcp_sockets_report().expect("clean again");
+        assert_eq!(destroyed, 0);
+        assert_eq!(dumps, 0);
+    }
+
+    #[test]
+    fn parse_sockstat_extracts_inuse_and_tw_and_fails_safe_on_malformed() {
+        let sample = "\
+sockets: used 4
+TCP: inuse 3 orphan 1 tw 2 alloc 94 mem 5
+UDP: inuse 0 mem 1
+RAW: inuse 0
+FRAG: inuse 0 memory 0
+";
+        assert_eq!(parse_sockstat_v4(sample), Some((3, 2)));
+        assert_eq!(
+            parse_sockstat_v4("TCP: inuse 0 orphan 0 tw 0 alloc 10 mem 0\n"),
+            Some((0, 0))
+        );
+        // Missing `tw` or `inuse` or unparseable value -> None (fall back to full dump).
+        assert_eq!(parse_sockstat_v4("TCP: inuse 0 orphan 0\n"), None);
+        assert_eq!(parse_sockstat_v4("TCP: tw 0\n"), None);
+        assert_eq!(parse_sockstat_v4("TCP: inuse nope tw 0\n"), None);
+        assert_eq!(parse_sockstat_v4("UDP: inuse 0\n"), None);
+        assert_eq!(parse_sockstat_v4(""), None);
+
+        let sample6 = "TCP6: inuse 7\nUDP6: inuse 0\nRAW6: inuse 0\nFRAG6: inuse 0 memory 0\n";
+        assert_eq!(parse_sockstat_v6(sample6), Some(7));
+        assert_eq!(parse_sockstat_v6("TCP6: inuse 0\n"), Some(0));
+        assert_eq!(parse_sockstat_v6("UDP6: inuse 0\n"), None);
+        assert_eq!(parse_sockstat_v6("TCP6: inuse nope\n"), None);
+        assert_eq!(parse_sockstat_v6(""), None);
+    }
+
+    #[test]
+    fn families_needing_dump_fails_safe_on_unknown_counters() {
+        assert_eq!(families_needing_dump(Some((0, 0)), Some(0)), (false, false));
+        assert_eq!(families_needing_dump(Some((1, 0)), Some(0)), (true, false));
+        assert_eq!(families_needing_dump(Some((0, 0)), Some(1)), (false, true));
+        // `tw` covers both families, so `tw > 0` schedules both initially.
+        assert_eq!(families_needing_dump(Some((0, 1)), Some(0)), (true, true));
+        // Unknown v4 counter also hides `tw`, so both families must be dumped.
+        assert_eq!(families_needing_dump(None, Some(0)), (true, true));
+        // Unknown v6 counter only forces v6 when v4 is known empty.
+        assert_eq!(families_needing_dump(Some((0, 0)), None), (false, true));
+        assert_eq!(families_needing_dump(None, None), (true, true));
+    }
+
+    /// Exhaustively verify every interleaving between a concurrent kernel
+    /// `sk -> TIME_WAIT` transition (`tw += 1` happens-before `inuse -= 1`) and the
+    /// reader sampling `inuse` BEFORE `tw`: no interleaving can observe `(0, 0)`.
+    #[test]
+    fn prove_read_inuse_before_tw_cannot_miss_timewait_transition() {
+        // Kernel writer states for a single transitioning socket:
+        //   0: initial        (inuse = 1, tw = 0)
+        //   1: after tw += 1  (inuse = 1, tw = 1)
+        //   2: after inuse-=1 (inuse = 0, tw = 1)
+        let states = [(1u64, 0u64), (1, 1), (0, 1)];
+        for s_inuse in 0..states.len() {
+            for s_tw in s_inuse..states.len() {
+                let sampled_inuse = states[s_inuse].0;
+                let sampled_tw = states[s_tw].1;
+                let (need_v4, _) =
+                    families_needing_dump(Some((sampled_inuse, sampled_tw)), Some(0));
+                assert!(
+                    need_v4,
+                    "missed v4 transition at ({s_inuse}, {s_tw}): sampled=({sampled_inuse}, {sampled_tw})"
+                );
+                let (_, need_v6) =
+                    families_needing_dump(Some((0, sampled_tw)), Some(sampled_inuse));
+                assert!(
+                    need_v6,
+                    "missed v6 transition at ({s_inuse}, {s_tw}): sampled=({sampled_inuse}, {sampled_tw})"
+                );
+            }
+        }
     }
 }
