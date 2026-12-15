@@ -572,6 +572,7 @@ pub struct VmManager {
     decision: crate::confine::Decision,  // confined or not, from confine::resolve
     tap_owner: Option<String>,           // confined: the TAP its pre_exec makes the VMM's own
     process: Option<Child>,
+    pidfd: crate::utils::ChildPidfdSlot,
     stderr_tail: Arc<Mutex<VecDeque<String>>>, // last few Firecracker stderr lines, for launch failure errors
     // Reader task for the child's stderr pipe. Awaited (bounded) before rendering
     // `stderr_tail` on a launch failure, so the tail is complete rather than
@@ -623,6 +624,7 @@ impl VmManager {
             decision,
             tap_owner: None,
             process: None,
+            pidfd: crate::utils::ChildPidfdSlot::default(),
             stderr_tail: Arc::new(Mutex::new(VecDeque::new())),
             stderr_reader: None,
             console_lines: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1018,7 +1020,10 @@ impl VmManager {
         })
         .context("spawning Firecracker process")?;
 
-        self.process = Some(spawned.child);
+        let child = spawned.child;
+        self.pidfd.clear();
+        let _ = self.pidfd.get_or_open(&child);
+        self.process = Some(child);
         self.stderr_reader = Some(spawned.stderr_reader);
         self.start_log_follower();
 
@@ -1118,9 +1123,24 @@ impl VmManager {
                 break;
             }
 
+            let pidfd = self
+                .process
+                .as_ref()
+                .and_then(|child| self.pidfd.get_or_open(child));
+            let wait_exit = async {
+                match pidfd {
+                    Some(p) => p.exited().await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+
             if refused {
-                // Liveness verified above — retry the connect at 1ms.
-                sleep(Duration::from_millis(1)).await;
+                // Liveness verified above; retry the connect at 1ms, waking early if the
+                // child exits.
+                tokio::select! {
+                    _ = sleep(Duration::from_millis(1)) => {}
+                    _ = wait_exit => {}
+                }
                 continue;
             }
 
@@ -1134,6 +1154,10 @@ impl VmManager {
                             sleep(SOCKET_WAIT_RETRY_DELAY).await;
                         }
                     }
+                    _ = wait_exit => {
+                        // Child exited; the next loop iteration re-probes once and then
+                        // try_wait() reaps and reports the exit status + stderr.
+                    }
                     _ = tokio::time::sleep_until(deadline) => {}
                     _ = sleep(Duration::from_millis(100)) => {
                         // Safety tick: re-check child liveness + socket
@@ -1141,7 +1165,10 @@ impl VmManager {
                     }
                 }
             } else {
-                sleep(SOCKET_WAIT_RETRY_DELAY).await;
+                tokio::select! {
+                    _ = sleep(SOCKET_WAIT_RETRY_DELAY) => {}
+                    _ = wait_exit => {}
+                }
             }
         }
 
@@ -1302,12 +1329,20 @@ impl VmManager {
     /// Returns Some(ExitStatus) if the process has exited, None if still running.
     pub fn try_wait(&mut self) -> Result<Option<std::process::ExitStatus>> {
         if let Some(ref mut process) = self.process {
+            // Gate wait4(WNOHANG) on pidfd readiness so polling liveness does not acquire
+            // tasklist_lock while Firecracker is still running.
+            if let Some(pidfd) = self.pidfd.get_or_open(process) {
+                if !pidfd.has_exited() {
+                    return Ok(None);
+                }
+            }
             match process
                 .try_wait()
                 .context("checking Firecracker process status")?
             {
                 Some(status) => {
                     self.process = None;
+                    self.pidfd.clear();
                     self.release_memory();
                     self.stop_log_follower();
                     self.report_confinement_stop_now();
@@ -1326,12 +1361,16 @@ impl VmManager {
     /// Use `kill()` to terminate and cleanup the process.
     pub async fn wait(&mut self) -> Result<std::process::ExitStatus> {
         if let Some(ref mut process) = self.process {
+            if let Some(pidfd) = self.pidfd.get_or_open(process) {
+                pidfd.exited().await;
+            }
             let status = process
                 .wait()
                 .await
                 .context("waiting for Firecracker process")?;
             // Process exited naturally, clear the handle
             self.process = None;
+            self.pidfd.clear();
             self.release_memory();
             self.stop_log_follower();
             self.report_confinement_stop().await;
@@ -1401,9 +1440,17 @@ impl VmManager {
     /// returning means the guest memory is genuinely released — not just signalled.
     pub async fn reap(&mut self) {
         let reaped = if let Some(mut process) = self.process.take() {
+            let pidfd = self
+                .pidfd
+                .take_for(&process)
+                .or_else(|| crate::utils::ChildPidfd::for_child(&process));
+            if let Some(pidfd) = pidfd {
+                pidfd.exited().await;
+            }
             let _ = process.wait().await;
             true
         } else {
+            self.pidfd.clear();
             false
         };
         self.release_memory();
@@ -2371,6 +2418,207 @@ mod tests {
         assert!(
             !msg.contains("socket not ready"),
             "launch failure must not be reported as a socket timeout, got: {msg}"
+        );
+    }
+
+    #[repr(C)]
+    struct SockFilter {
+        code: u16,
+        jt: u8,
+        jf: u8,
+        k: u32,
+    }
+
+    #[repr(C)]
+    struct SockFprog {
+        len: u16,
+        filter: *const SockFilter,
+    }
+
+    fn forbid_wait_syscalls_with_eperm() {
+        const BPF_LD: u16 = 0x00;
+        const BPF_W: u16 = 0x00;
+        const BPF_ABS: u16 = 0x20;
+        const BPF_JMP: u16 = 0x05;
+        const BPF_JEQ: u16 = 0x10;
+        const BPF_K: u16 = 0x00;
+        const BPF_RET: u16 = 0x06;
+        const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+        const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+        const SECCOMP_MODE_FILTER: libc::c_ulong = 2;
+
+        let filter = [
+            // Load seccomp_data.nr (offset 0).
+            SockFilter {
+                code: BPF_LD | BPF_W | BPF_ABS,
+                jt: 0,
+                jf: 0,
+                k: 0,
+            },
+            // If nr == SYS_wait4 -> DENY.
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 1,
+                jf: 0,
+                k: libc::SYS_wait4 as u32,
+            },
+            // If nr == SYS_waitid -> DENY, else ALLOW.
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 0,
+                jf: 1,
+                k: libc::SYS_waitid as u32,
+            },
+            SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ERRNO | (libc::EPERM as u32),
+            },
+            SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ALLOW,
+            },
+        ];
+        let prog = SockFprog {
+            len: filter.len() as u16,
+            filter: filter.as_ptr(),
+        };
+        // SAFETY: setting NO_NEW_PRIVS and installing a static valid BPF program on this thread.
+        unsafe {
+            assert_eq!(
+                libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0),
+                0,
+                "PR_SET_NO_NEW_PRIVS: {}",
+                std::io::Error::last_os_error()
+            );
+            assert_eq!(
+                libc::prctl(
+                    libc::PR_SET_SECCOMP,
+                    SECCOMP_MODE_FILTER,
+                    &prog as *const SockFprog,
+                    0,
+                    0
+                ),
+                0,
+                "PR_SET_SECCOMP: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+
+    /// Polling `VmManager::try_wait` and waiting in `wait_for_socket_with` while the VMM is
+    /// alive must not invoke `wait4` or `waitid` (which acquire `tasklist_lock`).
+    #[test]
+    fn try_wait_and_wait_for_socket_do_not_call_wait4_while_child_is_alive() {
+        const CHILD_ENV: &str = "FCVM_TEST_FORBID_WAIT4_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build current_thread runtime");
+            rt.block_on(async {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let mut vm = manager_with_live_child(dir.path().join("api.sock"));
+                forbid_wait_syscalls_with_eperm();
+
+                for _ in 0..20 {
+                    let status = vm
+                        .try_wait()
+                        .expect("try_wait must not call wait4/waitid while child is alive");
+                    assert!(status.is_none(), "live child reported as exited");
+                }
+
+                let mut probe = ScriptedProbe::once([
+                    ProbeStep::NotFound,
+                    ProbeStep::Refused,
+                    ProbeStep::Refused,
+                    ProbeStep::Ready,
+                ]);
+                let mut events = ScriptedEvents::new([EventStep::Wake]);
+                vm.wait_for_socket_with(&mut probe, &mut events)
+                    .await
+                    .expect("wait_for_socket_with must not call wait4/waitid while child is alive");
+                assert_eq!(probe.calls, 4);
+
+                let _ = vm.start_kill();
+                // Exit before teardown so runtime Drop does not need wait4.
+                unsafe { libc::_exit(0) };
+            });
+            unreachable!();
+        }
+
+        let exe = std::env::current_exe().expect("current_exe");
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "firecracker::vm::tests::try_wait_and_wait_for_socket_do_not_call_wait4_while_child_is_alive",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("spawn seccomp child test");
+        assert!(
+            output.status.success(),
+            "child test failed ({}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    /// When a VMM exits before creating its API socket while `wait_for_socket_with` is parked
+    /// on inotify, the pidfd wakes the wait immediately instead of waiting for the 100ms
+    /// safety tick.
+    #[tokio::test]
+    async fn wait_for_socket_wakes_on_child_exit_before_safety_tick() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut command = crate::utils::helper_command("sh");
+        command
+            .arg("-c")
+            .arg("read line; exit 17")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut child = command.spawn().expect("spawn pipe-gated child");
+        let stdin = child.stdin.take().expect("child stdin pipe");
+
+        let mut vm = VmManager::new(
+            "exit-wake-test".to_string(),
+            dir.path().join("api.sock"),
+            None,
+            crate::confine::Decision::for_test(None),
+        );
+        vm.process = Some(child);
+
+        let mut watch = Some(crate::utils::DirWatch::new(dir.path()).expect("DirWatch"));
+        let mut probe = ScriptedProbe::repeating(ProbeStep::NotFound);
+
+        let trigger = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let closed_at = std::time::Instant::now();
+            drop(stdin);
+            closed_at
+        });
+
+        let err = vm
+            .wait_for_socket_with(&mut probe, &mut watch)
+            .await
+            .expect_err("exited child must fail wait_for_socket_with");
+        let closed_at = trigger.await.expect("trigger task");
+        let elapsed = closed_at.elapsed();
+        let msg = format!("{err:#}");
+
+        assert!(
+            msg.contains("Firecracker exited with exit status: 17"),
+            "unexpected error: {msg}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(60),
+            "wait_for_socket_with waited {:?} after child exit (expected pidfd wake well before 100ms safety tick)",
+            elapsed
         );
     }
 
