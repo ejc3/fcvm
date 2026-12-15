@@ -1019,6 +1019,42 @@ async fn fork_snapshots_left_by_an_earlier_agent_are_removed_at_start() {
     f.mc.stop().await;
 }
 
+/// The test's own fcvm dies with the test (SIGKILL on the parent's death, the parent rechecked
+/// after the fork), as tests/common/mod.rs::set_test_pdeathsig does for the VM tests.
+fn arm_test_pdeathsig(cmd: &mut tokio::process::Command) {
+    let parent = std::process::id() as libc::pid_t;
+    // SAFETY: two async-signal-safe calls in the forked child; nothing allocated.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() != parent {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Every fcvm this file starts by hand dies with the test process (PR_SET_PDEATHSIG), as the
+/// repository's per-hop teardown rule asks: nextest's SIGKILL skips kill_on_drop.
+#[test]
+fn every_fcvm_this_file_spawns_dies_with_the_test() {
+    let src = include_str!("test_fleet_minecraft.rs");
+    let needle = concat!("Command::new(env!(\"CARGO_BIN_", "EXE_fcvm\"))");
+    let mut found = 0;
+    for (i, _) in src.match_indices(needle) {
+        found += 1;
+        let after: String = src[i..].lines().take(18).collect::<Vec<_>>().join("\n");
+        assert!(
+            after.contains("arm_test_pdeathsig"),
+            "a spawn without a parent-death signal:\n{after}"
+        );
+    }
+    assert!(found > 0, "the check found no spawn to look at");
+}
+
 /// An agent on a host with no IPv6 prefix, as `fcvm fleet agent` starts it: every server runs in
 /// rootless mode, its tile published at the host's own port, and the page's URL names that port.
 ///
@@ -1040,8 +1076,8 @@ async fn an_agent_without_an_ipv6_prefix_runs_its_servers_rootless() {
     for (l, name) in listeners.into_iter().zip(names) {
         serve_tile_on(l, path, name);
     }
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_fcvm"))
-        .args(["fleet", "agent", "--stdio", "--host", "h", "--image", "x"])
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_fcvm"));
+    cmd.args(["fleet", "agent", "--stdio", "--host", "h", "--image", "x"])
         .args(["--base-port", &base.to_string(), "--minecraft", "2"])
         .args(["--sysfs-root", "/nonexistent-sysfs"])
         .arg("--fcvm")
@@ -1052,9 +1088,9 @@ async fn an_agent_without_an_ipv6_prefix_runs_its_servers_rootless() {
         .arg(&snaps)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+        .kill_on_drop(true);
+    arm_test_pdeathsig(&mut cmd);
+    let mut child = cmd.spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     let list = [

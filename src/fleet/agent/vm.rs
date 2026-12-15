@@ -34,6 +34,11 @@ pub struct VmSpec {
     pub clone_of: Option<String>,
 }
 
+/// A `--publish` mapping of the VM's port `guest`. fcvm takes an IPv6 host address in brackets.
+pub fn publish_mapping(publish_ip: &str, port: u16, guest: u16) -> String {
+    format!("{}:{port}:{guest}", super::bracket(publish_ip))
+}
+
 /// A place's TLS port (443 in the VM) published on the host's `port`, with fcvm's per-source
 /// cap on its relay (`--publish-limit-per-source`). IPv4 viewers reach this port through the
 /// agent's IPv4 front, from the host's own address, which fcvm does not count. A client that
@@ -44,7 +49,7 @@ pub struct VmSpec {
 pub fn tls_publish_args(publish_ip: &str, port: u16) -> [String; 4] {
     [
         "--publish".into(),
-        format!("{publish_ip}:{port}:{}", super::tls::PORT),
+        publish_mapping(publish_ip, port, super::tls::PORT),
         "--publish-limit-per-source".into(),
         super::sni::MAX_RELAYED_PER_SOURCE_PLACE.to_string(),
     ]
@@ -81,7 +86,7 @@ impl VmSpec {
             name,
             profile: "gpu".into(),
             sbdf,
-            publish: format!("{publish_ip}:{port}:8080"),
+            publish: publish_mapping(publish_ip, port, 8080),
             extra_args,
             image,
             command: Vec::new(),
@@ -204,7 +209,7 @@ impl VmSpec {
             name,
             profile: "phone".into(),
             sbdf,
-            publish: format!("{publish_ip}:{port}:8080"),
+            publish: publish_mapping(publish_ip, port, 8080),
             extra_args,
             image: String::new(),
             command: Vec::new(),
