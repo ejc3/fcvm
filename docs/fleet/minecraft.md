@@ -140,7 +140,10 @@ fcvm's lockfile.
   after a failure with a backoff of 1 s doubling to 30 s. A fork (the generation moves with
   `fork` set) is `fcvm snapshot create` of the source's running VM (the source is not paused for
   longer than the snapshot's own pause and is never stopped), then the target's VM stopped and
-  the fork restored at the target's address, then the fork's snapshot removed. The agent posts
+  the fork restored at the target's address. The fork's snapshot stays while it is the last one
+  of its source or of the copy, because the next fork of either then writes only the memory that
+  server changed since (about 0.5 s, against 3.5 to 4.7 s for the whole 1 GiB). It is removed
+  when both have been snapshotted again, reset or stopped. The agent posts
   each server's scene (its slot, its generation, the admission keys, its driver) and reports
   `restoring`, `forking`, `running` or `failed` with the restore's timings and the time to the
   first chunk.

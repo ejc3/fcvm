@@ -253,6 +253,51 @@ impl Fake {
             .collect()
     }
 
+    /// The tags of the snapshots made of `source` for `target`'s copies, oldest first.
+    fn fork_tags(&self, source: &str, target: &str) -> Vec<String> {
+        let prefix = format!("mc-fork-{target}-");
+        self.events()
+            .into_iter()
+            .filter(|e| e[0] == "snapshot_create" && e[1] == source && e[3].starts_with(&prefix))
+            .map(|e| e[3].clone())
+            .collect()
+    }
+
+    /// Whether each fork snapshot held its VM's changed memory (`diff`) or all of it (`full`).
+    fn fork_snapshots(&self) -> Vec<(String, String)> {
+        self.events()
+            .into_iter()
+            .filter(|e| e[3].starts_with("mc-fork-"))
+            .filter_map(|e| {
+                let how = e[0].strip_prefix("snapshot_")?;
+                ["diff", "full"]
+                    .contains(&how)
+                    .then(|| (e[1].clone(), how.to_string()))
+            })
+            .collect()
+    }
+
+    /// The fork snapshots on disk once they are `want`, which a removal gets to on its own task.
+    async fn left_on_disk(&self, want: &[&String]) {
+        let end = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut left: Vec<String> = std::fs::read_dir(&self.snaps)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .filter(|n| n.starts_with("mc-fork-") && !n.ends_with("lock"))
+                .collect();
+            left.sort();
+            if left.iter().collect::<Vec<_>>() == want {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < end,
+                "fork snapshots on disk: {left:?}, want {want:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     /// The next report of `id` in `phase` at `generation`.
     async fn report(&mut self, id: &str, phase: &str, generation: u64) -> SlotReport {
         let hit = |r: &SlotReport| r.id == id && r.phase == phase && r.generation == generation;
@@ -550,10 +595,10 @@ async fn a_fork_copies_its_running_source_into_the_target_without_stopping_the_s
     f.report("mc-2", "forking", 2).await;
     let r = f.report("mc-2", "running", 2).await;
     let ev = f.events();
-    let tag = "mc-fork-mc-2-2";
+    let tag = &f.fork_tags("mc-1", "mc-2")[0];
     let snap = ev
         .iter()
-        .position(|e| e[0] == "snapshot_create" && e[3] == tag)
+        .position(|e| e[0] == "snapshot_create" && e[3] == *tag)
         .unwrap_or_else(|| panic!("{ev:?}"));
     assert_eq!(ev[snap][1], "mc-1", "the fork snapshots its source");
     assert_eq!(
@@ -569,7 +614,7 @@ async fn a_fork_copies_its_running_source_into_the_target_without_stopping_the_s
         .unwrap();
     let run = ev
         .iter()
-        .position(|e| e[0] == "snapshot_run" && e[1] == "mc-2" && e[3] == tag)
+        .position(|e| e[0] == "snapshot_run" && e[1] == "mc-2" && e[3] == *tag)
         .unwrap();
     assert!(snap < old_exit && old_exit < run, "{ev:?}");
     assert!(
@@ -584,11 +629,131 @@ async fn a_fork_copies_its_running_source_into_the_target_without_stopping_the_s
         "6"
     );
     assert!(r.timings.contains_key("snapshot_ms"), "{:?}", r.timings);
-    assert!(
-        !f.snaps.join(tag).exists(),
-        "the fork's snapshot is removed once the copy runs"
+    f.mc.stop().await;
+}
+
+/// `fcvm snapshot create` writes the memory a VM changed since its last snapshot when that
+/// snapshot exists, and all of its memory when it does not (3.5 to 4.7 s against 0.5 s for a
+/// 1 GiB server). A fork's snapshot is the last one of its source and of its copy, so it stays
+/// while either could be forked again, and goes once neither can.
+///
+/// RED BEFORE THE FIX: the snapshot was removed as soon as the copy ran, and the second fork of
+/// the source and the fork of the copy were both `full`.
+#[tokio::test]
+async fn a_forks_snapshot_stays_while_its_source_or_its_copy_can_be_forked() {
+    let mut f = fake().await;
+    let all = |g1, g2, fork2, g3, fork3| {
+        [
+            assign("mc-1", 0, g1, None, None),
+            assign("mc-2", 1, g2, fork2, None),
+            assign("mc-3", 2, g3, fork3, None),
+        ]
+    };
+    f.mc.assign(&all(1, 1, None, 1, None));
+    for id in IDS {
+        f.report(id, "running", 1).await;
+    }
+    // mc-1 is copied to mc-2, then again to mc-3, and then the first copy is copied.
+    let of_1 = Some(("mc-1", 0));
+    f.mc.assign(&all(1, 2, of_1, 1, None));
+    f.report("mc-2", "running", 2).await;
+    let first = f.fork_tags("mc-1", "mc-2").remove(0);
+    f.left_on_disk(&[&first]).await;
+    f.mc.assign(&all(1, 2, of_1, 2, of_1));
+    f.report("mc-3", "running", 2).await;
+    let second = f.fork_tags("mc-1", "mc-3").remove(0);
+    // mc-2 still has the first as its last snapshot; mc-1 and mc-3 have the second.
+    f.left_on_disk(&[&first, &second]).await;
+    f.mc.assign(&all(1, 2, of_1, 3, Some(("mc-2", 1))));
+    f.report("mc-3", "running", 3).await;
+    let third = f.fork_tags("mc-2", "mc-3").remove(0);
+    assert_eq!(
+        f.fork_snapshots(),
+        [("mc-1", "diff"), ("mc-1", "diff"), ("mc-2", "diff")]
+            .map(|(a, b)| (a.to_string(), b.to_string())),
+        "a fork wrote its source's whole memory: {:?}",
+        f.events()
+    );
+    // The first was mc-2's until mc-2 was snapshotted again; mc-1 keeps the second.
+    f.left_on_disk(&[&second, &third]).await;
+    // Reset to the gold snapshot, no server needs a fork's snapshot any more.
+    f.mc.assign(&all(2, 3, None, 4, None));
+    for (id, generation) in [("mc-1", 2), ("mc-2", 3), ("mc-3", 4)] {
+        f.report(id, "running", generation).await;
+    }
+    f.left_on_disk(&[]).await;
+    f.mc.stop().await;
+}
+
+/// Two servers copy the same source at once, and the create that made the first snapshot returns
+/// last. The source's next snapshot is still written against the second one, which is the last
+/// that was made of it.
+///
+/// RED BEFORE THE FIX: the first create's return replaced the source's base, a reset of the
+/// second copy removed the second snapshot, and the next fork of the source was `full`.
+#[tokio::test]
+async fn two_forks_of_one_source_at_once_leave_it_its_last_snapshot() {
+    let mut f = fake_with(&[("FAKE_LINGER_SECS", "1")], |_| {}).await;
+    let all = |g2, fork2, g3, fork3| {
+        [
+            assign("mc-1", 0, 1, None, None),
+            assign("mc-2", 1, g2, fork2, None),
+            assign("mc-3", 2, g3, fork3, None),
+        ]
+    };
+    let of_1 = Some(("mc-1", 0));
+    f.mc.assign(&all(1, None, 1, None));
+    for id in IDS {
+        f.report(id, "running", 1).await;
+    }
+    f.mc.assign(&all(2, of_1, 2, of_1));
+    f.report("mc-2", "running", 2).await;
+    f.report("mc-3", "running", 2).await;
+    f.mc.assign(&all(3, None, 3, None));
+    f.report("mc-2", "running", 3).await;
+    f.report("mc-3", "running", 3).await;
+    let of_source = [f.fork_tags("mc-1", "mc-2"), f.fork_tags("mc-1", "mc-3")].concat();
+    let last = f
+        .events()
+        .into_iter()
+        .rfind(|e| e[0] == "snapshot_create" && of_source.contains(&e[3]))
+        .unwrap()[3]
+        .clone();
+    f.left_on_disk(&[&last]).await;
+    f.mc.assign(&all(4, of_1, 3, None));
+    f.report("mc-2", "running", 4).await;
+    assert_eq!(
+        f.fork_snapshots(),
+        vec![("mc-1".to_string(), "diff".to_string()); 3],
+        "{:?}",
+        f.events()
     );
     f.mc.stop().await;
+}
+
+/// An agent that has stopped its servers leaves none of their forks' snapshots.
+#[tokio::test]
+async fn a_stopped_agent_leaves_no_fork_snapshot() {
+    let mut f = fake().await;
+    f.mc.assign(&[
+        assign("mc-1", 0, 1, None, None),
+        assign("mc-2", 1, 1, None, None),
+    ]);
+    f.report("mc-1", "running", 1).await;
+    f.report("mc-2", "running", 1).await;
+    f.mc.assign(&[
+        assign("mc-1", 0, 1, None, None),
+        assign("mc-2", 1, 2, Some(("mc-1", 0)), None),
+    ]);
+    f.report("mc-2", "running", 2).await;
+    let snapshots = f.snaps.clone();
+    f.mc.stop().await;
+    let left: Vec<_> = std::fs::read_dir(snapshots)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|n| n.to_string_lossy().starts_with("mc-fork-"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
 }
 
 #[tokio::test]
@@ -832,10 +997,14 @@ async fn a_failed_copy_falls_back_to_the_gold_snapshot() {
             .any(|e| e[0] == "snapshot_run" && e[1] == "mc-2" && e[3] == gold),
         "{ev:?}"
     );
-    assert!(
-        !f.snaps.join("mc-fork-mc-2-2").exists(),
-        "the failed copy's snapshot is left"
-    );
+    // Its source's next snapshot is written against it, so it goes with the source's reset.
+    let tag = f.fork_tags("mc-1", "mc-2").remove(0);
+    f.left_on_disk(&[&tag]).await;
+    f.mc.assign(&[
+        assign("mc-1", 0, 2, None, None),
+        assign("mc-2", 1, 2, Some(("mc-1", 0)), None),
+    ]);
+    f.left_on_disk(&[]).await;
     f.mc.stop().await;
 }
 
@@ -859,7 +1028,7 @@ async fn a_fork_asked_for_during_its_sources_restore_waits_and_then_copies() {
     f.report("mc-2", "forking", 1).await;
     let r = f.report("mc-2", "running", 1).await;
     let ev = f.events();
-    let tag = "mc-fork-mc-2-1";
+    let tag = f.fork_tags("mc-1", "mc-2").remove(0);
     let at = |what: &dyn Fn(&Vec<String>) -> bool| {
         ev.iter().position(what).unwrap_or_else(|| panic!("{ev:?}"))
     };
@@ -919,10 +1088,10 @@ async fn a_failed_gold_restore_is_not_reported_as_the_copys_failure() {
 }
 
 /// A copy whose restore stalls holds its snapshot's generation lock until it is stopped: the
-/// launch stops it at its ready deadline before it removes that snapshot, so the deadline still
+/// launch stops it at its ready deadline and never waits for that lock, so the deadline still
 /// ends the launch, and the server is relaunched from the gold snapshot.
 #[tokio::test]
-async fn a_stalled_copy_is_stopped_before_its_snapshot_is_removed() {
+async fn a_stalled_copy_is_stopped_at_its_deadline() {
     let mut f = fake_with(&[("FAKE_STALL_FORK", "1")], |c| {
         c.ready_deadline = Duration::from_secs(2)
     })
@@ -960,7 +1129,11 @@ async fn a_stalled_copy_is_stopped_before_its_snapshot_is_removed() {
             .any(|e| e[0] == "exit" && e[2] == ev[stalled][2]),
         "the stalled copy was not stopped: {ev:?}"
     );
-    assert!(!f.snaps.join("mc-fork-mc-2-2").exists());
+    f.mc.assign(&[
+        assign("mc-1", 0, 2, None, None),
+        assign("mc-2", 1, 2, Some(("mc-1", 0)), None),
+    ]);
+    f.left_on_disk(&[]).await;
     f.mc.stop().await;
 }
 
