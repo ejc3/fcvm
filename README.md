@@ -543,7 +543,7 @@ See [`Containerfile`](Containerfile) for the complete dependency list used in CI
 | `fcvm snapshot serve` | Start UFFD memory server for cloning |
 | `fcvm snapshot run` | Clone from snapshot (`--publish` chooses where its ports listen) |
 | `fcvm snapshot export` | Write a Firecracker snapshot as one archive, with the image disk and the pmem images it reads, to stdout or `--output <FILE>` |
-| `fcvm snapshot import` | Install the snapshot in an archive that `snapshot export` wrote, and the image disk and pmem images this host lacks, from stdin or `--input <FILE>` |
+| `fcvm snapshot import` | Install the snapshot in an archive that `snapshot export` wrote, and the image disk and pmem images this host lacks, from stdin, `--input <FILE>` or `--input-socket <SOCKET>` |
 | `fcvm serve` | Start HTTP API server |
 | `fcvm netpool serve` | Keep `--slots` rootless network namespaces and lend them to restored clones, one after another |
 | `fcvm netpool stats` | Print the running pool's namespaces by state and its counters as one JSON line |

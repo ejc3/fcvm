@@ -73,7 +73,8 @@ use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -364,23 +365,30 @@ enum DigestStep {
     Data(Arc<Piece>, usize),
     /// The entry with this name and length has ended.
     End(String, u64),
+    /// The entry with this name is hashed by its own reader ([`ArchiveReader::split_entry`]),
+    /// which sends its record.
+    Elsewhere(String, Receiver<EntryRecord>),
 }
 
 /// Computes the entries' digests on a thread of its own, since hashing takes more of an
 /// import's time than reading the archive or writing the files.
 struct DigestThread {
     steps: SyncSender<DigestStep>,
-    records: JoinHandle<Vec<EntryRecord>>,
+    records: JoinHandle<Result<Vec<EntryRecord>>>,
 }
 
 impl DigestThread {
     /// `records` are those of the entries read before the thread starts.
-    fn spawn(mut records: Vec<EntryRecord>) -> Result<Self> {
+    fn spawn(records: Vec<EntryRecord>) -> Result<Self> {
         let (steps, given) = sync_channel(PIECES_AHEAD);
         let thread = std::thread::Builder::new()
             .name("archive-digest".into())
             .spawn(move || {
                 let mut digest = EntryDigest::new(0);
+                // A record, or where one will come from. Nothing waits for the second kind
+                // before every step was taken, so an entry read elsewhere holds up none here.
+                let mut records: Vec<Result<EntryRecord, (String, Receiver<EntryRecord>)>> =
+                    records.into_iter().map(Ok).collect();
                 for step in given {
                     match step {
                         DigestStep::Entry(len) => digest = EntryDigest::new(len),
@@ -388,11 +396,21 @@ impl DigestThread {
                         DigestStep::Data(piece, count) => digest.data(&piece.bytes[..count]),
                         DigestStep::End(name, len) => {
                             let ended = std::mem::replace(&mut digest, EntryDigest::new(0));
-                            records.push(ended.record(name, len));
+                            records.push(Ok(ended.record(name, len)));
                         }
+                        DigestStep::Elsewhere(name, record) => records.push(Err((name, record))),
                     }
                 }
                 records
+                    .into_iter()
+                    .map(|record| {
+                        record.or_else(|(name, record)| {
+                            record
+                                .recv()
+                                .map_err(|_| anyhow!("{name} was not read to its end"))
+                        })
+                    })
+                    .collect()
             })
             .context("starting the thread that computes the archive's digests")?;
         Ok(Self {
@@ -412,7 +430,7 @@ impl DigestThread {
         drop(self.steps);
         self.records
             .join()
-            .map_err(|_| anyhow!("the thread that computes the archive's digests panicked"))
+            .map_err(|_| anyhow!("the thread that computes the archive's digests panicked"))?
     }
 }
 
@@ -1102,6 +1120,36 @@ struct OpenEntry {
     read_from: bool,
 }
 
+/// Counts the bytes read from `inner`, whose first byte is the archive's byte `at`.
+struct Positioned<R> {
+    inner: R,
+    at: u64,
+}
+
+impl<R: Read> Read for Positioned<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.inner.read(buf)?;
+        self.at += count as u64;
+        Ok(count)
+    }
+}
+
+/// Opens an archive at a byte offset, for a reader that reads several of its entries at once.
+pub type OpenAt<R> = Arc<dyn Fn(u64) -> Result<R> + Send + Sync>;
+
+/// Why a reader stopped when another reader of the same archive failed first. That reader's
+/// error is the one to report.
+#[derive(Debug)]
+pub struct StoppedByAnother;
+
+impl std::fmt::Display for StoppedByAnother {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("another part of the archive could not be read")
+    }
+}
+
+impl std::error::Error for StoppedByAnother {}
+
 /// Reads one archive from `input`, which need not seek. See the module docs for what it
 /// refuses.
 ///
@@ -1115,7 +1163,11 @@ struct OpenEntry {
 ///
 /// `input` gets many reads of 512 bytes or less, so it should be buffered.
 pub struct ArchiveReader<R: Read> {
-    input: R,
+    input: Positioned<R>,
+    /// Opens the archive elsewhere, where the input can be: see [`ArchiveReader::split_entry`].
+    open_at: Option<OpenAt<R>>,
+    /// Set once a reader of this archive has failed, so the others stop too.
+    stop: Arc<AtomicBool>,
     manifest: ArchiveManifest,
     /// Makes one record per entry read, in order, to check against the trailer, which takes
     /// it away.
@@ -1135,7 +1187,21 @@ pub struct ArchiveReader<R: Read> {
 impl<R: Read> ArchiveReader<R> {
     /// Read the manifest from the start of `input`. An archive of another
     /// [`ARCHIVE_VERSION`] is refused here.
-    pub fn new(mut input: R) -> Result<Self> {
+    pub fn new(input: R) -> Result<Self> {
+        Self::start(input, None)
+    }
+
+    /// [`ArchiveReader::new`] for an archive that `open_at` opens at any offset, which lets
+    /// [`ArchiveReader::split_entry`] read entries at the same time.
+    pub fn with_open_at(open_at: OpenAt<R>) -> Result<Self> {
+        Self::start(open_at(0)?, Some(open_at))
+    }
+
+    fn start(input: R, open_at: Option<OpenAt<R>>) -> Result<Self> {
+        let mut input = Positioned {
+            inner: input,
+            at: 0,
+        };
         let entry = read_entry_headers(&mut input)?
             .context("the archive is empty: it ends before manifest.json")?;
         ensure!(
@@ -1148,6 +1214,8 @@ impl<R: Read> ArchiveReader<R> {
         let buffers = Buffers::default();
         Ok(Self {
             input,
+            open_at,
+            stop: Arc::default(),
             manifest,
             digests: Some(DigestThread::spawn(vec![plain_record(
                 MANIFEST_NAME,
@@ -1188,8 +1256,82 @@ impl<R: Read> ArchiveReader<R> {
             "an earlier read of this archive failed, so nothing in it can be trusted"
         );
         let result = self.advance();
-        self.failed = result.is_err();
+        self.note(&result);
         result
+    }
+
+    /// Remember a failure, and have the other readers of this archive stop.
+    fn note<T>(&mut self, result: &Result<T>) {
+        if result.is_err() {
+            self.failed = true;
+            self.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Give the current file, which has to be unread, to a reader of its own, and go on with
+    /// the entries behind it. `Ok(None)` where the input can only be read in order.
+    ///
+    /// The trailer is checked against what that reader read, so [`ArchiveReader::next_entry`]
+    /// returns `Ok(None)` only after its [`SplitEntry::finish`]. When either reader fails, the
+    /// other's next read fails with [`StoppedByAnother`].
+    pub fn split_entry(&mut self) -> Result<Option<SplitEntry<R>>> {
+        ensure!(
+            !self.failed,
+            "an earlier read of this archive failed, so nothing in it can be trusted"
+        );
+        let result = self.split_unread_entry();
+        self.note(&result);
+        result
+    }
+
+    fn split_unread_entry(&mut self) -> Result<Option<SplitEntry<R>>> {
+        let Some(open_at) = self.open_at.clone() else {
+            return Ok(None);
+        };
+        let entry = self
+            .current
+            .take()
+            .context("the archive reader is not inside an entry")?;
+        ensure!(
+            !entry.read_from,
+            "part of {} was already read, so another reader would lack that part",
+            entry.name
+        );
+        let data_len: u64 = entry.runs.as_slice().iter().map(|run| run.len).sum();
+        let end = self.input.at + data_len + padding(entry.stored) as u64;
+        let behind = Positioned {
+            inner: open_at(end)?,
+            at: end,
+        };
+        let digests = DigestThread::spawn(Vec::new())?;
+        digests.step(DigestStep::Entry(entry.len))?;
+        let (record, given) = sync_channel(1);
+        self.digest_step(DigestStep::Elsewhere(entry.name.clone(), given))?;
+        self.seen += 1;
+        let buffers = Buffers::default();
+        Ok(Some(SplitEntry {
+            reader: ArchiveReader {
+                input: std::mem::replace(&mut self.input, behind),
+                open_at: None,
+                stop: self.stop.clone(),
+                manifest: self.manifest.clone(),
+                digests: Some(digests),
+                seen: 0,
+                names: HashSet::new(),
+                current: Some(entry),
+                externals_seen: 0,
+                verified: false,
+                failed: false,
+                piece: Arc::new(buffers.take()),
+                buffers,
+            },
+            record,
+        }))
+    }
+
+    /// Have every reader of this archive stop at its next read.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
     }
 
     /// The next piece of the current file's data: the offset it belongs at and at most
@@ -1204,8 +1346,9 @@ impl<R: Read> ArchiveReader<R> {
             Ok(Some((offset, count))) => Ok(Some((offset, &self.piece.bytes[..count]))),
             Ok(None) => Ok(None),
             Err(e) => {
-                self.failed = true;
-                Err(e)
+                let result = Err(e);
+                self.note(&result);
+                result
             }
         }
     }
@@ -1218,16 +1361,31 @@ impl<R: Read> ArchiveReader<R> {
     /// other, the destination's included, because part of the entry may then be consumed and
     /// a second copy into another file would lack it.
     pub fn copy_entry_to(&mut self, file: &File) -> Result<()> {
+        self.copy_entry_to_with(file, |_, _| Ok(()))
+    }
+
+    /// [`ArchiveReader::copy_entry_to`] that also shows `piece` each piece of the data, in
+    /// file order, with its offset. It runs beside the write, so a piece shown may not be in
+    /// `file` yet.
+    pub fn copy_entry_to_with(
+        &mut self,
+        file: &File,
+        piece: impl FnMut(u64, &[u8]) -> Result<()>,
+    ) -> Result<()> {
         ensure!(
             !self.failed,
             "an earlier read of this archive failed, so nothing in it can be trusted"
         );
-        let result = self.copy_unread_entry_to(file);
-        self.failed = result.is_err();
+        let result = self.copy_unread_entry_to(file, piece);
+        self.note(&result);
         result
     }
 
-    fn copy_unread_entry_to(&mut self, file: &File) -> Result<()> {
+    fn copy_unread_entry_to(
+        &mut self,
+        file: &File,
+        mut piece: impl FnMut(u64, &[u8]) -> Result<()>,
+    ) -> Result<()> {
         let (name, len) = match &self.current {
             Some(entry) => {
                 ensure!(
@@ -1270,6 +1428,10 @@ impl<R: Read> ArchiveReader<R> {
                     Ok(Some((offset, count))) => {
                         if pieces.send((offset, self.piece.clone(), count)).is_err() {
                             // The writer has ended, which it does early only on an error.
+                            break;
+                        }
+                        if let Err(error) = piece(offset, &self.piece.bytes[..count]) {
+                            read = Err(error);
                             break;
                         }
                     }
@@ -1367,6 +1529,9 @@ impl<R: Read> ArchiveReader<R> {
         let Some(entry) = self.current.as_mut() else {
             return Ok(None);
         };
+        if self.stop.load(Ordering::Relaxed) {
+            return Err(StoppedByAnother.into());
+        }
         entry.read_from = true;
         if entry.run_left == 0 {
             match entry.runs.next() {
@@ -1402,6 +1567,18 @@ impl<R: Read> ArchiveReader<R> {
         self.piece = Arc::new(piece);
         self.digest_step(DigestStep::Data(self.piece.clone(), count))?;
         Ok(Some((offset, count)))
+    }
+
+    /// The record of the one entry a [`SplitEntry`] reads, once the rest of it is read.
+    fn finish_entry(&mut self) -> Result<EntryRecord> {
+        ensure!(!self.failed, "an earlier read of this file failed");
+        while self.fill()?.is_some() {}
+        self.digests
+            .take()
+            .context("the file's digest was already taken")?
+            .finish()?
+            .pop()
+            .context("the file has no digest")
     }
 
     /// Read `trailer.json` and the end of the archive, and check every entry read against it.
@@ -1446,6 +1623,66 @@ impl<R: Read> ArchiveReader<R> {
                 Err(e) => return Err(e).context("reading past the end of the archive"),
             }
         }
+    }
+}
+
+/// The current file of an archive as [`ArchiveReader::next_run`] and
+/// [`ArchiveReader::copy_entry_to_with`] give it, from the archive's reader or from a reader
+/// of the file's own.
+pub trait EntryData {
+    fn next_run(&mut self) -> Result<Option<(u64, &[u8])>>;
+    fn copy_to_with(
+        &mut self,
+        file: &File,
+        piece: impl FnMut(u64, &[u8]) -> Result<()>,
+    ) -> Result<()>;
+}
+
+impl<R: Read> EntryData for ArchiveReader<R> {
+    fn next_run(&mut self) -> Result<Option<(u64, &[u8])>> {
+        ArchiveReader::next_run(self)
+    }
+
+    fn copy_to_with(
+        &mut self,
+        file: &File,
+        piece: impl FnMut(u64, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.copy_entry_to_with(file, piece)
+    }
+}
+
+/// A reader of one file of an archive, for a thread of its own
+/// ([`ArchiveReader::split_entry`]).
+pub struct SplitEntry<R: Read> {
+    /// Inside the one entry it reads.
+    reader: ArchiveReader<R>,
+    record: SyncSender<EntryRecord>,
+}
+
+impl<R: Read> SplitEntry<R> {
+    /// Read past whatever is left of the file, and give its digest to the archive's reader,
+    /// which checks it against the trailer.
+    pub fn finish(mut self) -> Result<()> {
+        let result = self.reader.finish_entry();
+        self.reader.note(&result);
+        // A reader that has ended wants no record.
+        let _ = self.record.send(result?);
+        Ok(())
+    }
+}
+
+impl<R: Read> EntryData for SplitEntry<R> {
+    fn next_run(&mut self) -> Result<Option<(u64, &[u8])>> {
+        self.reader.next_run()
+    }
+
+    fn copy_to_with(
+        &mut self,
+        file: &File,
+        piece: impl FnMut(u64, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.reader.copy_entry_to_with(file, piece)
     }
 }
 

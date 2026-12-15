@@ -1945,14 +1945,29 @@ temporaries are left out.
 **Purpose**: Install the snapshot that an archive from `fcvm snapshot export` carries.
 
 ```bash
-fcvm snapshot import [--input <FILE>]
+fcvm snapshot import [--input <FILE> | --input-socket <SOCKET>]
 
 # Over a pipe
 ssh other-host 'fcvm snapshot export nginx-warm' | fcvm snapshot import
 ```
 
-The snapshot is installed under the tag it was exported from. Without `--input` the archive
-is read from stdin, and a terminal is refused.
+The snapshot is installed under the tag it was exported from. Without `--input` or
+`--input-socket` the archive is read from stdin, and a terminal is refused.
+
+**A pipe is read by one thread, and other inputs by several.** Each file of an archive has a
+SHA-256 of its own in the trailer, and one core computes about 1.4 GiB of it a second, so an
+archive read in order imports no faster than that. From a regular file (`--input`) or a
+server that answers for any offset (`--input-socket`), the import reads up to four files at
+once, each with a thread that reads, one that hashes and one that writes. The checks are the
+same as for a pipe, and nothing is installed before every file has passed them.
+
+`--input-socket` names a Unix socket. For each file it reads, the import connects, sends one
+HTTP/1.1 `GET /` with `Range: bytes=<offset>-`, and reads on until it has the file. The server
+answers `206` with a `Content-Range` that starts at that offset and a `Content-Length`. The
+import fails on any other answer, and on a connection that closes before that length. It
+closes the connection when it has the file, so a server has to expect a client that leaves
+early. It is for an archive that is stored in pieces, which the server fetches as they are
+asked for.
 
 **An archive is trusted as a snapshot made on this host is.** The import checks that the
 archive is whole and that it describes itself consistently. It does not make an archive
