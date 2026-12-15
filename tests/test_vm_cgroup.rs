@@ -510,3 +510,99 @@ async fn test_each_vm_and_memory_server_has_its_own_cgroup() -> Result<()> {
     );
     Ok(())
 }
+
+/// `nr_dying_descendants` of `cgroup`, from its `cgroup.stat`.
+fn dying_descendants(cgroup: &Path) -> Result<u64> {
+    let stat = std::fs::read_to_string(cgroup.join("cgroup.stat"))
+        .with_context(|| format!("reading {}/cgroup.stat", cgroup.display()))?;
+    stat.lines()
+        .find_map(|line| line.strip_prefix("nr_dying_descendants "))
+        .context("no nr_dying_descendants in cgroup.stat")?
+        .trim()
+        .parse()
+        .context("parsing nr_dying_descendants")
+}
+
+/// A scope fcvm has removed does not stay behind as a dying cgroup (#2572). Each fcvm
+/// process charges pages that outlive it to its scope (its log, the store files it wrote,
+/// the snapshot memory a VMM wrote), so on a kernel that keeps a removed memory cgroup
+/// until the last page charged to it is freed, every start left one more dying cgroup with
+/// its per-CPU statistics, and a potato burst's wake time rose with their count, 112.8 to
+/// 129.7 ms p50 over 12 jobs and 14,377 dying cgroups. A kernel that moves a removed
+/// cgroup's pages to its parent (Linux 7.1 and later, which fcvm's host kernel is) frees
+/// it. Here 40 starts, each with its log on a file it writes into, enter scopes under a
+/// parent of the test's own and remove them; the parent must have no dying descendant left.
+#[cfg(feature = "privileged-tests")]
+#[tokio::test]
+async fn test_removed_scopes_leave_no_dying_memory_cgroup() -> Result<()> {
+    const STARTS: usize = 40;
+    let relative = format!("fcvm-test-dying-{}.slice", std::process::id());
+    let parent = Path::new(CGROUP_ROOT).join(&relative);
+    let mut tree = TestTree { dirs: Vec::new() };
+    tree.mkdir(parent.clone())?;
+    let logs = tempfile::tempdir().context("making the logs' directory")?;
+    let fcvm = common::find_fcvm_binary()?;
+    for n in 0..STARTS {
+        let log_path = logs.path().join(format!("start-{n}.log"));
+        let log = std::fs::File::create(&log_path)
+            .with_context(|| format!("creating {}", log_path.display()))?;
+        let mut command = tokio::process::Command::new(&fcvm);
+        command
+            .args([
+                "snapshot",
+                "run",
+                "--snapshot",
+                "fcvm-cgroup-test-no-such-snapshot",
+            ])
+            .env(fcvm::cgroup::PARENT_ENV, &relative)
+            .env("RUST_LOG", "fcvm=debug")
+            .stdout(std::process::Stdio::null())
+            .stderr(log);
+        common::set_test_pdeathsig(&mut command);
+        let status = command.status().await.context("running fcvm")?;
+        let text = std::fs::read_to_string(&log_path)?;
+        if status.success() {
+            bail!("a snapshot run of a missing snapshot succeeded:\n{text}");
+        }
+        // Each start must have made, entered and removed a scope with a memory controller,
+        // or there is nothing to count.
+        for line in ["entered the VM's cgroup", "removed the VM's cgroup"] {
+            assert!(
+                text.lines()
+                    .any(|l| l.contains(line) && !l.contains("without a memory")),
+                "start {n} did not log {line:?}:\n{text}"
+            );
+        }
+    }
+    assert_eq!(
+        std::fs::read_dir(&parent)?
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .count(),
+        0,
+        "a scope is still listed in {}",
+        parent.display()
+    );
+    // Freeing a removed cgroup is the kernel's work after the rmdir returns (an RCU grace
+    // period and a work item), with no event to wait on, so the count is read until it is
+    // zero. 120 s is a hang guard: a kernel that keeps them keeps them for good.
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        let dying = dying_descendants(&parent)?;
+        if dying == 0 {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            bail!(
+                "{dying} of the {STARTS} scopes removed under {} are still dying cgroups 120 s \
+                 later: this kernel keeps a removed memory cgroup while a page is charged to \
+                 it, and every fcvm start adds one (#2572). Run fcvm's host kernel \
+                 (make install-host-kernel), which moves those pages to the parent",
+                parent.display()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    drop(tree);
+    Ok(())
+}
