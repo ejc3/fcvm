@@ -912,6 +912,9 @@ pub struct GoldRecord {
     /// The server's name, from the image's label.
     pub server: Option<String>,
     pub rootless: bool,
+    /// Whether the gold's tile was given a certificate file ([`MinecraftCfg::tls_dir`]). A tile
+    /// started without one listens on no TLS port, and a restore cannot tell it otherwise.
+    pub tls: bool,
     /// Whether the gold published guest port 443 ([`MinecraftCfg::publish_tls`]).
     pub publish_tls: bool,
 }
@@ -931,7 +934,13 @@ fn gold_record(dir: &Path, tag: &str) -> Option<GoldRecord> {
 /// The record of the gold snapshot `--minecraft-snapshot` names, checked against how this agent
 /// runs its servers: a restore keeps its snapshot's network mode, and moves a published port but
 /// cannot add one.
-pub fn given_gold(dir: &Path, tag: &str, rootless: bool, publish_tls: bool) -> Result<GoldRecord> {
+pub fn given_gold(
+    dir: &Path,
+    tag: &str,
+    rootless: bool,
+    tls: bool,
+    publish_tls: bool,
+) -> Result<GoldRecord> {
     let record = gold_record(dir, tag).with_context(|| {
         format!(
             "--minecraft-snapshot {tag}: {} or {} is missing or unreadable",
@@ -946,6 +955,15 @@ pub fn given_gold(dir: &Path, tag: &str, rootless: bool, publish_tls: bool) -> R
              (rootless without an IPv6 prefix, routed with one)",
             mode(record.rootless),
             mode(rootless)
+        );
+    }
+    if record.tls != tls {
+        let has = |tls: bool| if tls { "a" } else { "no" };
+        bail!(
+            "--minecraft-snapshot {tag} is of a server with {} TLS certificate, and this agent \
+             has {} one for its servers",
+            has(record.tls),
+            has(tls)
         );
     }
     if publish_tls && !record.publish_tls {
@@ -1004,6 +1022,7 @@ async fn gold_flow(
         sessions,
         server: cfg.server.clone(),
         rootless: cfg.rootless,
+        tls: cfg.tls_dir.is_some(),
         publish_tls: cfg.publish_tls,
     };
     std::fs::write(

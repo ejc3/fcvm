@@ -673,6 +673,7 @@ async fn a_gold_snapshot_made_before_is_reused() {
         sessions: 1,
         server: None,
         rootless: true,
+        tls: false,
         publish_tls: false,
     };
     std::fs::write(
@@ -1094,7 +1095,7 @@ async fn an_agent_given_a_gold_snapshot_makes_none_and_needs_no_podman() {
     std::fs::write(snaps.join("given/sessions"), "1").unwrap();
     std::fs::write(
         snaps.join("given.minecraft.json"),
-        r#"{"sessions": 1, "server": "Pumpkin given", "rootless": true, "publish_tls": false}"#,
+        r#"{"sessions": 1, "server": "Pumpkin given", "rootless": true, "tls": false, "publish_tls": false}"#,
     )
     .unwrap();
     let fcvm = wrapper(path, &snaps, &[]);
@@ -1141,27 +1142,34 @@ async fn an_agent_given_a_gold_snapshot_makes_none_and_needs_no_podman() {
         .unwrap();
 }
 
-/// A gold snapshot whose network this agent's servers cannot take is refused at start.
+/// A gold snapshot whose network or TLS this agent's servers cannot take is refused at start.
 #[test]
 fn a_given_gold_snapshot_must_match_the_agents_network() {
     use fcvm::fleet::agent::minecraft::given_gold;
     let dir = tempfile::tempdir().unwrap();
-    let error = |tag: &str, rootless, tls| {
-        let e = given_gold(dir.path(), tag, rootless, tls).unwrap_err();
+    let error = |tag: &str, rootless, tls, publish_tls| {
+        let e = given_gold(dir.path(), tag, rootless, tls, publish_tls).unwrap_err();
         format!("{e:#}")
     };
-    assert!(error("g", true, false).contains("missing or unreadable"));
+    let record = |tls: bool| {
+        std::fs::write(
+            dir.path().join("g.minecraft.json"),
+            format!(r#"{{"sessions": 1, "rootless": true, "tls": {tls}, "publish_tls": false}}"#),
+        )
+        .unwrap();
+    };
+    assert!(error("g", true, false, false).contains("missing or unreadable"));
     std::fs::create_dir_all(dir.path().join("g")).unwrap();
     std::fs::write(dir.path().join("g/config.json"), "{}").unwrap();
-    let record = dir.path().join("g.minecraft.json");
-    std::fs::write(
-        &record,
-        r#"{"sessions": 1, "rootless": true, "publish_tls": false}"#,
-    )
-    .unwrap();
-    assert!(given_gold(dir.path(), "g", true, false).is_ok());
-    assert!(error("g", false, false).contains("is of a rootless server"));
-    assert!(error("g", true, true).contains("publishes no TLS port"));
+    record(false);
+    assert!(given_gold(dir.path(), "g", true, false, false).is_ok());
+    assert!(error("g", false, false, false).contains("is of a rootless server"));
+    // A tile started without a certificate has no TLS listener, published or not.
+    assert!(error("g", true, true, false).contains("with no TLS certificate"));
+    record(true);
+    assert!(given_gold(dir.path(), "g", true, true, false).is_ok());
+    assert!(error("g", true, false, false).contains("with a TLS certificate"));
+    assert!(error("g", true, true, true).contains("publishes no TLS port"));
 }
 
 /// An agent on a host with no IPv6 prefix, as `fcvm fleet agent` starts it: every server runs in
