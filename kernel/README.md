@@ -219,6 +219,19 @@ again. `a_vcpu_restored_in_its_nested_guests_context_loads_a_shadow_stage_2` run
 `kvm_vcpu_load_hw_mmu()` in a harness and fails without the patch;
 `test_nested_clone_of_l1_snapshotted_while_l2_runs_keeps_l2_interrupts` is the runtime side.
 
+`kernel/patches-arm64-host/mm-shard-lruvec-lock-and-lists.patch` (linked from
+`kernel/patches-x86-host`) shards each `lruvec`'s spinlock, classic LRU lists, MGLRU generation
+lists and page counts, and memcg zone LRU sizes across 16 cacheline-aligned `struct lru_shard`
+entries indexed by `hash_long(folio_pfn(folio) >> MAX_PAGE_ORDER, 4)` (1 shard on `!CONFIG_SMP`).
+On a single-node 192-core host running short-lived VM clones in one memory cgroup, the single
+`lruvec->lru_lock` serializes `folio_add_lru()` (`UFFDIO_COPY`) and `folios_put_refs()`
+(`exit_mmap`), consuming 58.7% of all busy CPU at 850 starts/s and capping sustained throughput
+around 725 starts/s. Hot paths acquire one shard lock; rare lruvec-wide transitions
+(`inc_max_seq`, `try_to_inc_min_seq`, `lru_gen_change_state`, `memcg_reparent_objcgs`) acquire all
+16 shards in ascending index order. `tests/test_lru_shard_model.rs` verifies deadlock freedom,
+lock order, list integrity, and accounting conservation via exhaustive DFS and 16-shard
+deterministic concurrency fuzzing.
+
 The gpu profile applies `kernel/patches-gpu-7.3` on both arches: the
 fuse attribute patch, linked, plus one Kconfig patch that gives
 `CONFIG_MMU_NOTIFIER` a prompt. NVIDIA's nvidia-uvm needs MMU notifiers, the
