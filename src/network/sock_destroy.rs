@@ -105,10 +105,15 @@ fn read_sockstat_v6(path: &str) -> Option<u64> {
 /// A `TCP_NEW_SYN_RECV` request socket only exists while its parent `LISTEN` socket is
 /// hashed (`inuse >= 1`).
 ///
-/// Read order invariant: the caller MUST read `sockstat6` (`v6_inuse`) BEFORE
-/// `sockstat` (`v4_inuse, tw`). In `tcp_time_wait()`, the kernel increments `tw` before
-/// unhashing the parent socket and decrementing `inuse`; reading `inuse` before `tw`
-/// ensures a concurrent `sk -> TIME_WAIT` transition can never be observed as `(0, 0)`.
+/// Read order invariant: in `tcp_time_wait()`, the kernel increments `tw` before
+/// unhashing the parent socket and decrementing `inuse`. Sampling `inuse` strictly
+/// before `tw` ensures a concurrent `sk -> TIME_WAIT` transition cannot be observed as
+/// `(0, 0)`. Because Linux's `sockstat_seq_show` passes both `inuse` and `tw` reads as
+/// arguments to one `seq_printf`, C argument evaluation order is unspecified and a single
+/// `sockstat` read may evaluate `tw` before `inuse`. [`decide_initial_dumps`] enforces
+/// the order across syscalls: it reads `sockstat6` before `sockstat`, and whenever the
+/// first `sockstat` read returns `(0, 0)` it confirms `tw` with a second `sockstat`
+/// read strictly after the first completes.
 fn families_needing_dump(v4: Option<(u64, u64)>, v6_inuse: Option<u64>) -> (bool, bool) {
     let need_v4 = !matches!(v4, Some((0, 0)));
     let need_v6 = !matches!((v6_inuse, v4), (Some(0), Some((_, 0))));
@@ -140,13 +145,28 @@ pub fn destroy_tcp_sockets() -> io::Result<usize> {
     destroy_tcp_sockets_report().map(|(destroyed, _dumps)| destroyed)
 }
 
+fn decide_initial_dumps(
+    mut read_v6: impl FnMut() -> Option<u64>,
+    mut read_v4: impl FnMut() -> Option<(u64, u64)>,
+) -> (bool, bool, Option<u64>) {
+    let v6_inuse = read_v6();
+    let v4 = read_v4();
+    // If read 1 saw `(0, 0)`, confirm `tw` in a second `sockstat` read strictly after
+    // read 1 completed so reverse argument evaluation in `sockstat_seq_show` (`tw`
+    // before `inuse`) cannot hide an IPv4 `sk -> TIME_WAIT` transition.
+    let v4_confirmed = match v4 {
+        Some((0, 0)) => read_v4(),
+        other => other,
+    };
+    let (need_v4, need_v6) = families_needing_dump(v4_confirmed, v6_inuse);
+    (need_v4, need_v6, v6_inuse)
+}
+
 fn destroy_tcp_sockets_report() -> io::Result<(usize, usize)> {
-    // Read `sockstat6` BEFORE `sockstat` so `v6_inuse` is sampled before `tw`
-    // (see `families_needing_dump`). Within `sockstat` itself, Linux's
-    // `sockstat_seq_show` already reads `inuse` before `tw`.
-    let v6_inuse = read_sockstat_v6(SOCKSTAT6_PATH);
-    let v4 = read_sockstat_v4(SOCKSTAT_PATH);
-    let (need_v4, mut need_v6) = families_needing_dump(v4, v6_inuse);
+    let (need_v4, mut need_v6, v6_inuse) = decide_initial_dumps(
+        || read_sockstat_v6(SOCKSTAT6_PATH),
+        || read_sockstat_v4(SOCKSTAT_PATH),
+    );
     if !need_v4 && !need_v6 {
         return Ok((0, 0));
     }
@@ -406,8 +426,10 @@ FRAG: inuse 0 memory 0
     }
 
     /// Exhaustively verify every interleaving between a concurrent kernel
-    /// `sk -> TIME_WAIT` transition (`tw += 1` happens-before `inuse -= 1`) and the
-    /// reader sampling `inuse` BEFORE `tw`: no interleaving can observe `(0, 0)`.
+    /// `sk -> TIME_WAIT` transition (`tw += 1` happens-before `inuse -= 1`) and
+    /// `decide_initial_dumps`, INCLUDING reverse C argument evaluation order in
+    /// `sockstat_seq_show` (`tw` evaluated BEFORE `inuse` inside a single `sockstat`
+    /// read): no interleaving can skip the dump for the transitioning family.
     #[test]
     fn prove_read_inuse_before_tw_cannot_miss_timewait_transition() {
         // Kernel writer states for a single transitioning socket:
@@ -415,22 +437,59 @@ FRAG: inuse 0 memory 0
         //   1: after tw += 1  (inuse = 1, tw = 1)
         //   2: after inuse-=1 (inuse = 0, tw = 1)
         let states = [(1u64, 0u64), (1, 1), (0, 1)];
-        for s_inuse in 0..states.len() {
-            for s_tw in s_inuse..states.len() {
-                let sampled_inuse = states[s_inuse].0;
-                let sampled_tw = states[s_tw].1;
-                let (need_v4, _) =
-                    families_needing_dump(Some((sampled_inuse, sampled_tw)), Some(0));
-                assert!(
-                    need_v4,
-                    "missed v4 transition at ({s_inuse}, {s_tw}): sampled=({sampled_inuse}, {sampled_tw})"
-                );
-                let (_, need_v6) =
-                    families_needing_dump(Some((0, sampled_tw)), Some(sampled_inuse));
-                assert!(
-                    need_v6,
-                    "missed v6 transition at ({s_inuse}, {s_tw}): sampled=({sampled_inuse}, {sampled_tw})"
-                );
+
+        // Case A: IPv4 socket transitioning while `sockstat` may evaluate `inuse` and
+        // `tw` in EITHER order (a <= b for inuse-then-tw, OR b <= a for tw-then-inuse).
+        // A second `sockstat` read starts at or after max(s_inuse1, s_tw1).
+        for s_inuse1 in 0..states.len() {
+            for s_tw1 in 0..states.len() {
+                let after_read1 = s_inuse1.max(s_tw1);
+                for s_inuse2 in after_read1..states.len() {
+                    for s_tw2 in after_read1..states.len() {
+                        let mut calls = 0usize;
+                        let (need_v4, _, _) = decide_initial_dumps(
+                            || Some(0),
+                            || {
+                                calls += 1;
+                                if calls == 1 {
+                                    Some((states[s_inuse1].0, states[s_tw1].1))
+                                } else {
+                                    Some((states[s_inuse2].0, states[s_tw2].1))
+                                }
+                            },
+                        );
+                        assert!(
+                            need_v4,
+                            "missed IPv4 transition at r1=(inuse@{s_inuse1}, tw@{s_tw1}), \
+                             r2=(inuse@{s_inuse2}, tw@{s_tw2})"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Case B: IPv6 socket transitioning while `sockstat6` is read before `sockstat`
+        // (so `sockstat` read 1's `tw` is strictly at or after `s_v6`).
+        for s_v6 in 0..states.len() {
+            for s_tw1 in s_v6..states.len() {
+                for s_tw2 in s_tw1..states.len() {
+                    let mut calls = 0usize;
+                    let (_, need_v6, _) = decide_initial_dumps(
+                        || Some(states[s_v6].0),
+                        || {
+                            calls += 1;
+                            if calls == 1 {
+                                Some((0, states[s_tw1].1))
+                            } else {
+                                Some((0, states[s_tw2].1))
+                            }
+                        },
+                    );
+                    assert!(
+                        need_v6,
+                        "missed IPv6 transition at v6@{s_v6}, tw1@{s_tw1}, tw2@{s_tw2}"
+                    );
+                }
             }
         }
     }
