@@ -685,6 +685,52 @@ async fn a_forks_snapshot_stays_while_its_source_or_its_copy_can_be_forked() {
     f.mc.stop().await;
 }
 
+/// Two servers copy the same source at once, and the create that made the first snapshot returns
+/// last. The source's next snapshot is still written against the second one, which is the last
+/// that was made of it.
+///
+/// RED BEFORE THE FIX: the first create's return replaced the source's base, a reset of the
+/// second copy removed the second snapshot, and the next fork of the source was `full`.
+#[tokio::test]
+async fn two_forks_of_one_source_at_once_leave_it_its_last_snapshot() {
+    let mut f = fake_with(&[("FAKE_LINGER_SECS", "1")], |_| {}).await;
+    let all = |g2, fork2, g3, fork3| {
+        [
+            assign("mc-1", 0, 1, None, None),
+            assign("mc-2", 1, g2, fork2, None),
+            assign("mc-3", 2, g3, fork3, None),
+        ]
+    };
+    let of_1 = Some(("mc-1", 0));
+    f.mc.assign(&all(1, None, 1, None));
+    for id in IDS {
+        f.report(id, "running", 1).await;
+    }
+    f.mc.assign(&all(2, of_1, 2, of_1));
+    f.report("mc-2", "running", 2).await;
+    f.report("mc-3", "running", 2).await;
+    f.mc.assign(&all(3, None, 3, None));
+    f.report("mc-2", "running", 3).await;
+    f.report("mc-3", "running", 3).await;
+    let of_source = [f.fork_tags("mc-1", "mc-2"), f.fork_tags("mc-1", "mc-3")].concat();
+    let last = f
+        .events()
+        .into_iter()
+        .rfind(|e| e[0] == "snapshot_create" && of_source.contains(&e[3]))
+        .unwrap()[3]
+        .clone();
+    f.left_on_disk(&[&last]).await;
+    f.mc.assign(&all(4, of_1, 3, None));
+    f.report("mc-2", "running", 4).await;
+    assert_eq!(
+        f.fork_snapshots(),
+        vec![("mc-1".to_string(), "diff".to_string()); 3],
+        "{:?}",
+        f.events()
+    );
+    f.mc.stop().await;
+}
+
 /// An agent that has stopped its servers leaves none of their forks' snapshots.
 #[tokio::test]
 async fn a_stopped_agent_leaves_no_fork_snapshot() {

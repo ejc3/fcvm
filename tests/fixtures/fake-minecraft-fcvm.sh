@@ -19,6 +19,8 @@
 #                       acknowledged, unless it was given --await-restore S, in which case it
 #                       waits up to S seconds for the acknowledgement
 #   FAKE_SNAPSHOT_SECS  a snapshot create takes this long, then logs snapshot_done
+#   FAKE_LINGER_SECS    the first snapshot create for a fork returns this long after its snapshot
+#                       is made, as one whose caller is slow to hear of its end
 #   FAKE_FAIL_FORK      a VM restored from a mc-fork-* snapshot exits with status 3
 #   FAKE_FAIL_ONCE      the VM of this name exits with status 3 the first time it is started
 #   FAKE_STALL_FORK     a VM restored from a mc-fork-* snapshot holds that snapshot's generation
@@ -71,6 +73,9 @@ if [ "${1:-}" = snapshot ] && [ "${2:-}" = create ]; then
     echo '{}' > "$snaps/$tag/config.json"
     cp "$dir/sessions-$name" "$snaps/$tag/sessions"
     [ -n "$stop" ] && kill -TERM "$pid"
+    if [ -n "${FAKE_LINGER_SECS:-}" ] && [ "${tag#mc-fork-}" != "$tag" ] && mkdir "$dir/lingered" 2>/dev/null; then
+        sleep "$FAKE_LINGER_SECS"
+    fi
     exit 0
 fi
 kind="${1:-}_${2:-}"
