@@ -421,10 +421,21 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
         }
         let rootless = ipv6_prefix.is_none();
         let publish_tls = tls_on && args.tls_publish_base.is_some();
+        let tls_dir = tls_on.then(|| args.tls_dir.clone());
+        // What the fcvm this agent runs uses, from the same environment, unless told otherwise.
+        let snapshot_dir = args
+            .minecraft_snapshot_dir
+            .clone()
+            .unwrap_or_else(crate::paths::snapshot_dir);
         let (image_id, server) = match &args.minecraft_snapshot {
             Some(tag) => {
-                let dir = &args.minecraft_snapshot_dir;
-                let record = minecraft::given_gold(dir, tag, rootless, tls_on, publish_tls)?;
+                let record = minecraft::given_gold(
+                    &snapshot_dir,
+                    tag,
+                    rootless,
+                    tls_dir.as_deref(),
+                    publish_tls,
+                )?;
                 (String::new(), record.server)
             }
             None => minecraft::inspect_image(&args.windows_podman, &args.minecraft_image).await?,
@@ -437,8 +448,8 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
             mem_mib: args.minecraft_mem,
             cpus: args.minecraft_cpus,
             bots: args.minecraft_bots,
-            snapshot_dir: args.minecraft_snapshot_dir.clone(),
-            tls_dir: tls_on.then(|| args.tls_dir.clone()),
+            snapshot_dir,
+            tls_dir,
             publish_tls,
             gold_deadline: Duration::from_secs(300),
             ready_deadline: Duration::from_secs(60),
@@ -691,16 +702,18 @@ where
         }
         // The gold takes no viewers, so what it publishes is on loopback. It publishes guest port
         // 443 at the first server's port (it runs before any server) so that every restore can
-        // move it.
-        let gold = place(
-            m.count as usize,
-            "127.0.0.1",
-            mc_places.first().and_then(|p| p.tls_port),
-        )?;
-        if gold.ipv6.is_none() {
-            listeners.push(("the Minecraft gold VM".into(), gold.http.port()));
+        // move it. An agent given a gold snapshot starts no such VM.
+        if m.snapshot.is_none() {
+            let gold = place(
+                m.count as usize,
+                "127.0.0.1",
+                mc_places.first().and_then(|p| p.tls_port),
+            )?;
+            if gold.ipv6.is_none() {
+                listeners.push(("the Minecraft gold VM".into(), gold.http.port()));
+            }
+            mc_gold = Some(gold);
         }
-        mc_gold = Some(gold);
     }
     if let Some(a) = &agent.aggregate {
         listeners.push(("the aggregator".into(), a.port));
@@ -803,8 +816,8 @@ where
             scene_rx.clone(),
         )
     });
-    let mut servers = match (agent.minecraft, mc_gold) {
-        (Some(m), Some(gold)) => Some(
+    let mut servers = match agent.minecraft {
+        Some(m) => Some(
             minecraft::Minecraft::start(
                 Arc::new(m),
                 cfg.clone(),
@@ -813,7 +826,7 @@ where
                     .map(|p| p.to_string())
                     .unwrap_or_default(),
                 mc_places,
-                gold,
+                mc_gold,
                 out.clone(),
                 http.clone(),
                 scene_rx.clone(),
