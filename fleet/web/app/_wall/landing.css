@@ -40,6 +40,11 @@
 .page-caption h1 { font-size: 20px; font-weight: 600; line-height: 1.3; letter-spacing: -0.01em; }
 .page-caption .landing { flex: 0 1 auto; max-width: 100%; }
 .page-caption .landing-line { max-width: 100ch; text-wrap: balance; }
+/* What a page says once and quietly: a licence notice, a version. */
+.fine { margin: 0; flex: 1 0 100%; font-size: 12.5px; line-height: 1.4; color: var(--muted); }
+/* A page's one line of facts, under the row. */
+.facts { margin: 0; font-size: 14px; line-height: 1.4; color: var(--quiet); font-variant-numeric: tabular-nums; }
+.facts > * + *::before, .fine > * + *::before { content: " · "; white-space: pre; }
 /* On a page with no picture under it the caption is the page's last row. */
 .page-foot { padding: 0 24px 14px; }
 @media (max-width: 700px) {

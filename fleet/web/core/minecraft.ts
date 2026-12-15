@@ -14,7 +14,7 @@ import type { ClientState, Notice } from "./store.ts";
 import { streamUrl } from "./net.ts";
 import { openedArea, tenths } from "./phones.ts";
 import { noneListedText, sleepView, verifyView, type SleepView } from "./view.ts";
-import { hundredthsText, layoutCaptioned, medianMs, type CaptionSizes } from "./windows.ts";
+import { hundredthsText, layoutCaptioned, medianMs, WINDOWS_TILE_GAP, type CaptionSizes } from "./windows.ts";
 import {
   FIELD_TILES,
   fieldCells,
@@ -40,8 +40,8 @@ export const NO_MINECRAFT = "This fleet runs no Minecraft servers.";
 /** The port Java Edition players connect to. */
 export const MINECRAFT_JOIN_PORT = 25565;
 
-/** Room under a tile for its slot, ticks per second, times and buttons. */
-export const MINECRAFT_CAPTIONS: CaptionSizes = { full: 104, narrow: 112, compact: 96, fullMinW: 220 };
+/** Room under a tile for its slot, ticks per second and time to first chunk; a compact caption takes two lines. Its buttons are over the picture. */
+export const MINECRAFT_CAPTIONS: CaptionSizes = { full: 30, narrow: 30, compact: 42, fullMinW: 230 };
 
 // ---- materials and colours ----------------------------------------------------------------
 
@@ -875,7 +875,7 @@ export interface MinecraftCard {
   upIn: string | null;
   forkedFrom: string | null;
   forkSplit: string | null;
-  /** "mc-3.<zone>:25565", for Java Edition players. */
+  /** "mc-3.<zone>:25565", for Java Edition players: said under the server while it is the one on the stage. */
   join: string | null;
   timer: string | null;
   /** A viewer's pick holds it on its tile (a field's server). */
@@ -885,7 +885,7 @@ export interface MinecraftCard {
   caption: Box | null;
   dark: boolean;
   compact: boolean;
-  /** Whether the caption draws its buttons (a compact caption leaves them out while the panel is open). */
+  /** Whether the tile offers its buttons (a phone's leaves them out while the panel is open). */
   showActions: boolean;
   /** The tile's view socket and its first message; null: no socket now. `key` changes when a new socket is needed. */
   socket: { url: string; first: string; key: string } | null;
@@ -900,8 +900,6 @@ export interface MinecraftCard {
   mine: boolean;
   lent: boolean;
   ariaLabel: string;
-  /** Said on the tile when it is not the 3D view. */
-  note: string | null;
   /** The tile (by id) this server's world is a copy of. */
   forkOf: string | null;
   /** How a copy differs from its source now, said on its picture: "4 columns differ". */
@@ -910,13 +908,13 @@ export interface MinecraftCard {
   flight: { from: string; elapsedMs: number } | null;
   /** The one server on the stage, opened from the wall. */
   opened: boolean;
-  /** On an opened 3D view: what is drawn from data and what is filled in (a phone has no room for it in the header). */
-  about: string | null;
 }
 
 /** A fleet too large to draw whole: every server a cell of the field, a few of them 3D tiles. */
 export interface MinecraftFieldView {
-  /** The field's share of the stage, in the viewport: its words, its cells and the line that says what one cell is. Null while one server has the stage. */
+  /** Across the top of the stage: how many servers there are, the largest words on the page, and a line under it. Null while one server has the stage. */
+  head: Box | null;
+  /** The field's share of the stage under that, in the viewport: its cells, the line that says what one cell is and what the marks mean. Null while one server has the stage. */
   box: Box | null;
   /** Where the cells go inside it, and how they are laid out there (they scroll when they do not fit). */
   grid: Box | null;
@@ -931,19 +929,21 @@ export interface MinecraftFieldView {
   headline: FieldHeadline;
   /** The last reset of every server, while it runs and for a minute after. */
   wave: ResetWave | null;
+  /** The last fork, for the field to draw from its source's cell to the copy's. */
+  fork: { from: number; to: number; at: number } | null;
   ariaLabel: string;
 }
 
-/** The share of the stage the field takes: its width beside the tiles, or on a phone its height above them. */
-export const FIELD_SHARE = 0.4;
-export const FIELD_SHARE_NARROW = 0.38;
+/** The share of the stage's width the 3D tiles take beside the field; on a phone, where they are under it, the field takes FIELD_SHARE_NARROW of the height. */
+export const FIELD_TILES_SHARE = 0.4;
+export const FIELD_SHARE_NARROW = 0.44;
+/** Room for the count and the line under it, above the field and the tiles. */
+export const FIELD_HEAD_H = 92;
+export const FIELD_HEAD_H_NARROW = 78;
 /**
- * Room in the field for its words (above the cells), and below them for the row that says what
- * one cell is and steps to the next (a finger's height on a phone) and the two lines that say
- * what the marks mean.
+ * Room under the cells for the row that says what one cell is and steps to the next (a finger's
+ * height on a phone) and the two lines that say what the marks mean.
  */
-export const FIELD_TEXT_H = 92;
-export const FIELD_TEXT_H_NARROW = 58;
 export const FIELD_READOUT_H = 30;
 export const FIELD_READOUT_H_NARROW = 44;
 export const FIELD_LEGEND_H = 34;
@@ -954,28 +954,21 @@ export type McRenderer = "3d" | "flat";
 export const MC_FLAT_NOTE = "Flat map: no WebGL2 in this browser.";
 /** The browser had a WebGL2 context and lost it; the 3D view comes back if the browser restores it. */
 export const MC_LOST_NOTE = "3D view lost; showing the flat map.";
-/** The page draws fewer columns, or frames, to keep up (FrameBudget). */
-export const MC_REDUCED_NOTE = "Reduced detail";
-/** What is drawn from the servers' data and what the page fills in, said once. */
-export const MC_DRAWN_NOTE = "Drawn from each column's top block; trunks are filled in, and so are the forest floor and lake beds of a server that does not send them.";
-
 function diffText(k: number): string {
   return k === 0 ? "same so far" : `${k} column${k === 1 ? " differs" : "s differ"}`;
 }
 
 export interface MinecraftHeader {
+  /** The page's line of facts: "8 of 8 up", "median restore 1.24 s", "slowest 1.91 s". */
   up: string;
-  server: string | null;
   median: string;
   slowest: string;
-  /** The last fork with its age, while it is recent (HEADER_RECENT_MS); null otherwise. */
-  lastFork: string | null;
-  /** The last reset of every server with its age, while it is recent; null otherwise. */
-  lastResetAll: string | null;
-  /** For Java Edition players: the client to use, and one tile's address and port to copy, when tiles have one. */
-  join: { label: string; address: string } | null;
-  /** With the 3D view: what is drawn from data and what is filled in. */
-  drawn: string | null;
+  /** What just happened, a fork or a reset of every server, for EVENT_MS; then it goes. */
+  event: string | null;
+  /** The tiles are not the 3D view: why. */
+  note: string | null;
+  /** For Java Edition players, in the row's Join panel: the version to use, one tile's address and port to copy, and the server software. Null when no tile has an address. */
+  join: { version: string; address: string; server: string | null } | null;
 }
 
 /**
@@ -986,8 +979,8 @@ export interface MinecraftHeader {
  */
 export const MC_CONNECT_DEADLINE_MS = 5000;
 
-/** How long the header keeps the last fork and the last reset all: past this they are history, not news. */
-export const HEADER_RECENT_MS = 60 * 60 * 1000;
+/** How long the page says that a fork or a reset of every server happened: past this it is history, not news. */
+export const EVENT_MS = 15_000;
 
 export interface MinecraftPanel {
   id: string;
@@ -1082,12 +1075,17 @@ function firstChangeText(samples: readonly number[]): string {
   return `Key to first change: last ${Math.round(last)} ms, median ${Math.round(med)} ms (${fmt.count(samples.length, "key", "keys")})`;
 }
 
+/** A held or opened view this wide has its slot, rate, time and address on one line; a narrower one has this much room for two. */
+const HELD_ONE_LINE_W = 520;
+const HELD_TWO_LINES_H = 46;
+
 /**
  * The held server's place: the largest square in `area` that leaves room for a caption under it,
  * at the top and centred across. `area` is the room beside the panel (above it on a phone).
  */
 export function heldLayout(area: Box, id: string, narrow: boolean, dpr: number): { id: string; box: Box; caption: Box; compact: boolean } {
-  const capH = narrow ? MINECRAFT_CAPTIONS.compact : MINECRAFT_CAPTIONS.full;
+  // its caption has its address too: on a view too narrow for all of it on one line, two
+  const capH = narrow ? MINECRAFT_CAPTIONS.compact : Math.min(area.w, area.h - MINECRAFT_CAPTIONS.full) >= HELD_ONE_LINE_W ? MINECRAFT_CAPTIONS.full : HELD_TWO_LINES_H;
   const side = Math.max(0, Math.floor(Math.min(area.w, area.h - capH) * dpr) / dpr);
   const x = area.x + Math.round((area.w - side) / 2);
   return { id, box: { x, y: area.y, w: side, h: side }, caption: { x, y: area.y + side, w: side, h: capH }, compact: narrow };
@@ -1125,43 +1123,49 @@ function tileOfCell(c: FieldCell): MinecraftTile {
   };
 }
 
+/** A fork as the numbers of its two servers; null when either name is not a field server's. */
+function forkOnField(f: NonNullable<Minecraft["last_fork"]>): MinecraftFieldView["fork"] {
+  const n = (slot: string) => Number(/^mc-(\d+)$/.exec(slot)?.[1] ?? Number.NaN);
+  const [from, to] = [n(f.from), n(f.to)];
+  return Number.isNaN(from) || Number.isNaN(to) ? null : { from, to, at: f.first_chunk_at ?? f.clicked_at };
+}
+
 function fieldAria(field: NonNullable<Minecraft["field"]>, cells: readonly FieldCell[], statuses: Readonly<Record<string, FieldStatus>>, now: number): string {
   const h = fieldHeadline(field, cells, statuses, now);
   return `${h.servers}: ${h.states.replaceAll(" · ", ", ")}`;
 }
 
-function headerOf(m: Minecraft, you: string | null, srvNow: number, renderer: McRenderer | null, cells: readonly FieldCell[] | null = null, silent: string | null = null): MinecraftHeader {
+/** `listed` are the servers the coordinator lists as tiles, drawn here or not: they are the ones with an address. */
+function headerOf(m: Minecraft, listed: readonly MinecraftTile[], you: string | null, srvNow: number, note: string | null, cells: readonly FieldCell[] | null = null, silent: string | null = null): MinecraftHeader {
   // With a field the figures are every server's, from the hosts' rows; else the listed tiles'.
   const times = cells === null ? upTimes(m.tiles) : cells.filter((c) => c.launchMs !== null).map((c) => c.launchMs!);
   const median = medianMs(times);
   const up = cells === null ? m.tiles.filter((t) => t.phase === "running").length : cells.filter((c) => c.phase === "running").length;
   const total = cells === null ? m.tiles.length : cells.length;
   const unreportedCount = cells === null ? 0 : cells.filter((c) => c.phase === "none").length;
-  const servers = total === 1 ? "server" : "servers";
-  const recent = (at: number) => srvNow - at <= HEADER_RECENT_MS;
+  const recent = (at: number) => srvNow - at <= EVENT_MS;
   const f = m.last_fork;
-  let lastFork: string | null = null;
-  if (f !== null && recent(f.first_chunk_at ?? f.clicked_at)) {
+  const forkAt = f === null ? 0 : (f.first_chunk_at ?? f.clicked_at);
+  const r = m.last_reset_all;
+  let event: string | null = null;
+  // with a field its own line counts the reset (`wave`)
+  if (r !== null && cells === null && recent(r.clicked_at) && r.clicked_at >= forkAt) event = `${fmt.count(r.servers, "server", "servers")} reset by ${who(r.by, you)}`;
+  else if (f !== null && recent(forkAt)) {
     const total = f.total_ms ?? (f.first_chunk_at === null ? null : f.first_chunk_at - f.clicked_at);
     const split = forkSplitText(f.snapshot_ms, f.restore_ms);
-    lastFork = `Last fork ${fmt.ago(srvNow - (f.first_chunk_at ?? f.clicked_at))}: ${f.from} to ${f.to}${total === null ? "" : ` in ${hundredthsText(total)}`}${split ? ` (${split})` : ""}`;
+    event = `${f.from} forked to ${f.to}${total === null ? "" : ` in ${hundredthsText(total)}`}${split ? ` (${split})` : ""}`;
   }
-  const r = m.last_reset_all;
-  const lastResetAll =
-    r === null || !recent(r.clicked_at) ? null : `Last reset all ${fmt.ago(srvNow - r.clicked_at)}: ${fmt.count(r.servers, "server", "servers")}, by ${who(r.by, you)}`;
-  const joinable = m.tiles.find((t) => t.join !== null && t.phase === "running") ?? m.tiles.find((t) => t.join !== null);
+  const joinable = listed.find((t) => t.join !== null && t.phase === "running") ?? listed.find((t) => t.join !== null);
   const version = javaVersion(m.server);
   return {
     // with no server of a field reported there is no count to give: never a zero nobody read
     // and servers nobody reported are not down: the count is over the reported ones, and they are named beside it
-    up: silent !== null ? `${total} ${servers}, ${silent}` : unreportedCount > 0 ? `${up} of ${total - unreportedCount} ${total - unreportedCount === 1 ? "server" : "servers"} up, ${unreportedCount} not reported` : `${up} of ${total} ${servers} up`,
-    server: m.server,
-    median: `Median restore to first chunk ${median === null ? "--" : hundredthsText(median)}`,
-    slowest: `Slowest ${times.length === 0 ? "--" : hundredthsText(Math.max(...times))}`,
-    lastFork,
-    lastResetAll,
-    join: joinable === undefined ? null : { label: `Join with Java Edition${version ? ` ${version}` : ""}:`, address: `${joinable.join}:${MINECRAFT_JOIN_PORT}` },
-    drawn: renderer === "3d" ? MC_DRAWN_NOTE : null,
+    up: silent !== null ? silent : unreportedCount > 0 ? `${up} of ${total - unreportedCount} up, ${unreportedCount} not reported` : `${up} of ${total} up`,
+    median: `median restore ${median === null ? "--" : hundredthsText(median)}`,
+    slowest: `slowest ${times.length === 0 ? "--" : hundredthsText(Math.max(...times))}`,
+    event,
+    note,
+    join: joinable === undefined ? null : { version: `Java Edition${version ? ` ${version}` : ""}`, address: `${joinable.join}:${MINECRAFT_JOIN_PORT}`, server: m.server },
   };
 }
 
@@ -1235,18 +1239,32 @@ export function minecraftView(inp: MinecraftInput): MinecraftView {
   // opened from the wall takes the stage the same way.
   const opened = held === null ? (m.tiles.find((t) => t.id === (inp.opened ?? null)) ?? null) : null;
   const alone = held ?? opened;
-  // With a field the stage is shared: the field beside the 3D tiles (above them on a phone).
+  // With a field the stage is shared: the count across its top, then the field beside the 3D
+  // tiles (above them on a phone).
+  let headBox: Box | null = null;
   let fieldBox: Box | null = null;
   let tilesArea = area;
   if (cells !== null && area !== null && alone === null) {
+    const headH = inp.narrow ? FIELD_HEAD_H_NARROW : FIELD_HEAD_H;
+    headBox = { x: area.x, y: area.y, w: area.w, h: headH };
+    const body: Box = { x: area.x, y: area.y + headH, w: area.w, h: Math.max(0, area.h - headH) };
     if (inp.narrow) {
-      const h = Math.round(area.h * FIELD_SHARE_NARROW);
-      fieldBox = { x: area.x, y: area.y, w: area.w, h };
-      tilesArea = { x: area.x, y: area.y + h + FIELD_GAP, w: area.w, h: Math.max(0, area.h - h - FIELD_GAP) };
+      const h = Math.round(body.h * FIELD_SHARE_NARROW);
+      fieldBox = { ...body, h };
+      tilesArea = { ...body, y: body.y + h + FIELD_GAP, h: Math.max(0, body.h - h - FIELD_GAP) };
     } else {
-      const w = Math.round(area.w * FIELD_SHARE);
-      fieldBox = { x: area.x, y: area.y, w, h: area.h };
-      tilesArea = { x: area.x + w + FIELD_GAP, y: area.y, w: Math.max(0, area.w - w - FIELD_GAP), h: area.h };
+      const tilesW = Math.round(body.w * FIELD_TILES_SHARE);
+      const w = Math.max(0, body.w - tilesW - 2 * FIELD_GAP);
+      fieldBox = { ...body, w };
+      tilesArea = { ...body, x: body.x + w + 2 * FIELD_GAP, w: tilesW };
+      // Two columns of three, each as wide as its column: a 3D view is any shape. The map from
+      // above is a square of blocks, so it stays one.
+      if (inp.renderer !== "flat") {
+        const rows = FIELD_TILES / 2;
+        const tall = (body.h - rows * MINECRAFT_CAPTIONS.full - (rows - 1) * WINDOWS_TILE_GAP) / rows;
+        const wide = (tilesW - WINDOWS_TILE_GAP) / 2;
+        if (tall > 0) m = { ...m, image_aspect: 1.5 * Math.min(2, Math.max(1, wide / tall)) };
+      }
     }
   }
   const walled = cells === null ? m.tiles : m.tiles.slice(0, sample!.length);
@@ -1257,7 +1275,7 @@ export function minecraftView(inp: MinecraftInput): MinecraftView {
         ? [[alone.id, heldLayout(area, alone.id, inp.narrow, inp.dpr)]]
         : cells !== null
           ? layoutCaptioned({ area: tilesArea!, tiles: walled, imageAspect: m.image_aspect, narrow: inp.narrow, panel: false, dpr: inp.dpr, fill: true }, MINECRAFT_CAPTIONS).map((b) => [b.id, b] as const)
-        : layoutCaptioned({ area, tiles: m.tiles, imageAspect: m.image_aspect, narrow: inp.narrow, panel: panelOpen, dpr: inp.dpr }, MINECRAFT_CAPTIONS).map((b) => [b.id, b]),
+        : layoutCaptioned({ area, tiles: m.tiles, imageAspect: m.image_aspect, narrow: inp.narrow, panel: panelOpen, dpr: inp.dpr, fill: true }, MINECRAFT_CAPTIONS).map((b) => [b.id, b]),
   );
   const first = viewFirstMessage(s);
   /** What a running tile's stream says while its world is not in, and whether it failed. */
@@ -1327,7 +1345,7 @@ export function minecraftView(inp: MinecraftInput): MinecraftView {
       upIn: upInText(t),
       forkedFrom: forkedFromText(t),
       forkSplit: split,
-      join: t.join === null ? null : `${t.join}:${MINECRAFT_JOIN_PORT}`,
+      join: t.join === null || alone?.id !== t.id ? null : `${t.join}:${MINECRAFT_JOIN_PORT}`,
       timer: isMcRestoring(t) ? mcTimerText(t, srvNow) : null,
       error: t.phase === "failed" ? mcFailedText(t) : null,
       box: p?.box ?? null,
@@ -1342,16 +1360,14 @@ export function minecraftView(inp: MinecraftInput): MinecraftView {
       fork: { label: "Fork", disabled: !online || !running || target === null, title: forkTitle },
       take: { label: "Take over", disabled: !online || !running || t.borrowed !== null || held !== null || live?.open !== true, title: takeTitle },
       pinned: pinnedNow.has(slot),
-      lentText: mine(t) ? "Yours" : lentToOther ? `Lent to another viewer until ${fmt.utcClock(t.borrowed!.until)} UTC` : null,
+      lentText: mine(t) ? "Yours" : lentToOther ? `Lent until ${fmt.utcClock(t.borrowed!.until)} UTC` : null,
       mine: mine(t),
       lent: lentToOther,
       ariaLabel: said.filter((x) => x !== null).join(", "),
-      note: flat ? (inp.lost === true ? MC_LOST_NOTE : MC_FLAT_NOTE) : reduced ? MC_REDUCED_NOTE : null,
       forkOf: source?.id ?? null,
       diff: differ === null ? null : diffText(differ),
       flight: flies ? { from: source.id, elapsedMs: Math.max(0, srvNow - (t.last_relaunch?.clicked_at ?? srvNow)) } : null,
       opened: opened?.id === t.id,
-      about: opened?.id === t.id && inp.renderer === "3d" ? MC_DRAWN_NOTE : null,
     };
   });
   let panel: MinecraftPanel | null = null;
@@ -1386,14 +1402,13 @@ export function minecraftView(inp: MinecraftInput): MinecraftView {
       giveBack: "Give back",
     };
   }
-  const textH = inp.narrow ? FIELD_TEXT_H_NARROW : FIELD_TEXT_H;
   const belowH = (inp.narrow || inp.touch ? FIELD_READOUT_H_NARROW : FIELD_READOUT_H) + FIELD_LEGEND_H;
-  const grid = fieldBox === null ? null : { x: fieldBox.x, y: fieldBox.y + textH, w: fieldBox.w, h: Math.max(0, fieldBox.h - textH - belowH) };
+  const grid = fieldBox === null ? null : { ...fieldBox, h: Math.max(0, fieldBox.h - belowH) };
   return {
     ...common,
     empty: null,
     banner,
-    header: headerOf(m, s.you, srvNow, inp.renderer ?? null, cells, cells === null || m.field === null ? null : unreported(m.field, cells, inp.statuses ?? {}, inp.now)),
+    header: headerOf(m, all, s.you, srvNow, inp.renderer === "flat" ? (inp.lost === true ? MC_LOST_NOTE : MC_FLAT_NOTE) : null, cells, cells === null || m.field === null ? null : unreported(m.field, cells, inp.statuses ?? {}, inp.now)),
     resetAll: { label: "Reset all", disabled: !online || m.tiles.length === 0 },
     cards,
     panel,
@@ -1403,6 +1418,7 @@ export function minecraftView(inp: MinecraftInput): MinecraftView {
       cells === null || m.field === null
         ? null
         : {
+            head: headBox,
             box: fieldBox,
             grid,
             layout: grid === null ? null : fieldLayout(grid, cells.length),
@@ -1412,6 +1428,7 @@ export function minecraftView(inp: MinecraftInput): MinecraftView {
             pinned: (inp.pins ?? []).filter((p) => inp.now - p.at < PIN_MS && sample!.includes(p.n)).map((p) => p.n),
             headline: fieldHeadline(m.field, cells, inp.statuses ?? {}, inp.now),
             wave: m.last_reset_all === null ? null : resetWave(cells, m.last_reset_all, srvNow, inp.waveFrozen ?? null),
+            fork: m.last_fork === null ? null : forkOnField(m.last_fork),
             ariaLabel: fieldAria(m.field, cells, inp.statuses ?? {}, inp.now),
           },
   };

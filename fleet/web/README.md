@@ -127,10 +127,10 @@ drawn from its own stream (16:9 tiles in the number of columns that makes them l
 the room under the header), labelled with its slot and "Desktop in X.XX s" (click to first desktop
 frame). A tile whose stream has not drawn says it is connecting, or that it cannot reach the
 desktop over the viewer's address family and when it tries again (a frame socket that has not
-opened in 5 s is closed and tried again). The header gives the sandboxes up, the median and
-slowest time to desktop, the last "Reset all", the image's edition, build and age, its warning,
-refusal and gold snapshot state, and, once on the page, "Windows Server 2025 evaluation, for
-demonstration only". Clicking a tile resets that sandbox (`windows_reset`) and it shows a running
+opened in 5 s is closed and tried again). A line under the row gives the sandboxes up, the median
+and slowest time to desktop, and the last "Reset all" once there was one. The caption at the
+bottom gives, once on the page, "Windows Server 2025 evaluation, for demonstration only", with the
+image's edition, build and age, its warning, refusal and gold snapshot state. Clicking a tile resets that sandbox (`windows_reset`) and it shows a running
 timer until its desktop is back; "Reset all" resets every sandbox. "Take over" borrows one
 (`claim_windows`) and opens a panel of the fixed actions its host lists, plus Reset and Give back.
 There is no free input: nothing typed or pointed at reaches Windows. The mock has none unless
@@ -149,9 +149,11 @@ no asset of the game), each player a block figure with its name, from a camera t
 the world. Without WebGL2 it draws the map from above on the tile's own canvas and says so. A
 tile is labelled with
 its slot, the ticks per second its server reports, "Up in X.XX s" (click to first chunk) and, for
-a copy, "Forked from mc-N in X.XX s", with Reset, Fork and Take over. The header gives the
-servers up, the server's name and version, the median and slowest restore, the last fork with
-its snapshot and restore times, the last reset all, and the address Java Edition players join.
+a copy, "Forked from mc-N in X.XX s"; Reset, Fork and Take over are over the picture's lower edge
+under a pointer or the keyboard's focus, and always on a touch screen. A line under the row gives
+the servers up and the median and slowest restore, and for 15 s the last fork or reset of all.
+"Join", in the row, has the version Java Edition players need, a server's address to copy, and the
+server software.
 Take over borrows one (`claim_minecraft`); W A S D, the arrow keys or a drag, space, shift, E and
 Q then drive its first bot over the tile's socket (on-screen buttons on a touch screen), and the
 panel shows the time from a key to the first change it made. Escape or Give back returns it. The

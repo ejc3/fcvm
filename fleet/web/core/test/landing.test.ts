@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { landingPanelText, landingView, POTATO_STRIP, SHARED_LINE, type LandingPage } from "../landing.ts";
+import { landingPanelText, landingView, MC_DRAWN_NOTE, POTATO_STRIP, SHARED_LINE, type LandingPage } from "../landing.ts";
 
 const LINES: Record<LandingPage, string> = {
   wall: "Each square is a virtual machine with its own NVIDIA GPU.",
@@ -13,7 +13,7 @@ const PANELS: Record<LandingPage, string[]> = {
   phones: ["Together they draw one scene. Open a phone to see how long its restore took, or take it over for a short time."],
   potato: ["The hold gets a tenth shorter each lap, until a player is still waking when the ball arrives."],
   windows: ["Click a tile to reset it, or take one over for a fixed set of actions."],
-  minecraft: ["Fork copies a running server's world into the next server on its host. A Java Edition client can join at the address shown."],
+  minecraft: ["Fork copies a running server's world into the next server on its host. A Java Edition client can join one: Join has the address.", MC_DRAWN_NOTE],
 };
 
 describe("landing text", () => {

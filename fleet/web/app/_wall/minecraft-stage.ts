@@ -246,7 +246,7 @@ export class McStage {
     this.everyMs = every;
     const step = this.budgetOn ? this.budget.step : 1;
     // A tile that moved is drawn in its new place at once, whatever the pace.
-    const layout = `${f.stage.x},${f.stage.y},${f.stage.w},${f.stage.h},${f.dpr}|${f.tiles.map((t) => (t.box ? `${t.id}:${t.box.x},${t.box.y},${t.box.w}` : "")).join()}`;
+    const layout = `${f.stage.x},${f.stage.y},${f.stage.w},${f.stage.h},${f.dpr}|${f.tiles.map((t) => (t.box ? `${t.id}:${t.box.x},${t.box.y},${t.box.w},${t.box.h}` : "")).join()}`;
     if (layout === this.lastLayout && now - this.lastDrawAt < every - 4) return false;
     this.lastLayout = layout;
     if (still) {
