@@ -1507,14 +1507,27 @@ pub fn check_neighbour_room(
     Ok(warnings)
 }
 
-/// The image's id and the servers' name from its labels (`podman image inspect`).
+/// The label that names the servers of an image.
+const SERVER_LABEL: &str = "fcvm.minecraft.server";
+
+/// The image's id and the servers' name from its labels: from podman, or, for an image given as
+/// a file, from the file, whose digest is then the id.
 pub async fn inspect_image(podman: &Path, image: &str) -> Result<(String, Option<String>)> {
+    if let Some(archive) = crate::image_archive::path_of(image) {
+        return tokio::task::spawn_blocking(move || {
+            let mut labels = crate::image_archive::read(&archive)?.labels;
+            let id = crate::utils::image_disk_digest(&archive)?;
+            Ok((id, labels.remove(SERVER_LABEL)))
+        })
+        .await
+        .context("reading the image's archive")?;
+    }
     let out = child(podman)
         .args([
             "image",
             "inspect",
             "--format",
-            "{{.Id}}\t{{index .Labels \"fcvm.minecraft.server\"}}",
+            &format!("{{{{.Id}}}}\t{{{{index .Labels \"{SERVER_LABEL}\"}}}}"),
             image,
         ])
         .output()
@@ -1550,6 +1563,28 @@ pub fn tile_admit_keys(scene: &SharedScene) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    /// Minecraft mode on a host without podman: the image's id and the servers' name come from
+    /// the file. The id is part of the gold key, so another image at the same path is another.
+    #[tokio::test]
+    async fn an_image_given_as_a_file_is_inspected_without_podman() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.tar");
+        let image = format!("docker-archive:{}", path.display());
+        let mut ids = vec![];
+        for server in ["Pumpkin 1", "Pumpkin 2"] {
+            crate::image_archive::tests::write(
+                &path,
+                r#"[{"Config":"config.json","RepoTags":["localhost/mc:gold"]}]"#,
+                &format!(r#"{{"config":{{"Labels":{{"fcvm.minecraft.server":"{server}"}}}}}}"#),
+            );
+            let no_podman = Path::new("/nonexistent/podman");
+            let (id, label) = super::inspect_image(no_podman, &image).await.unwrap();
+            assert_eq!(label.as_deref(), Some(server));
+            ids.push(id);
+        }
+        assert_ne!(ids[0], ids[1]);
+    }
+
     /// A coordinator without a broadcast checks no direct stream (`admit_keys` empty), and a
     /// fleet Minecraft tile with no keys refuses every view socket. Found by the host-image
     /// viewer-path acceptance (fleet/tools/viewer-acceptance.sh): every view socket closed with

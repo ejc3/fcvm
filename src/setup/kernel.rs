@@ -44,6 +44,13 @@ pub async fn ensure_kernel(
         )
     })?;
 
+    if profile_name == "default" {
+        if let Some(given) = &super::rootfs::load_plan()?.0.guest.kernel {
+            return super::guest_files::in_store(given, paths::kernel_dir(), "given-", ".bin")
+                .await;
+        }
+    }
+
     if profile.inherits_kernel() {
         // Runtime-only profile — uses default kernel
         if profile_name == "default" {
