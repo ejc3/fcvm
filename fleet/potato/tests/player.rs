@@ -732,6 +732,98 @@ fn a_refusal_that_says_ok_is_not_a_catch() {
     }
 }
 
+/// An attempt the flight window cuts has no answer to decode. The drop's reason stays the
+/// refusal an earlier attempt got, not the empty line the cut attempt read.
+#[test]
+fn a_throw_cut_at_the_window_keeps_the_refusal_as_its_reason() {
+    let (report, reports, _conns, _latest) = report_server();
+    let catcher = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cp = catcher.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let mut held = vec![];
+        for (n, c) in catcher.incoming().enumerate() {
+            let mut c = c.unwrap();
+            let mut line = String::new();
+            BufReader::new(c.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            if n == 0 {
+                writeln!(c, "{{\"type\":\"refused\",\"reason\":\"not now\"}}").unwrap();
+            } else {
+                // never answers: the thrower's read runs until its window ends
+                held.push(c);
+            }
+        }
+    });
+    let (_a, pa) = player(11, report);
+    let _ = next(&reports); // hello
+    let ball = Ball {
+        round: 1,
+        seq: 0,
+        ring: vec![format!("127.0.0.1:{pa}"), format!("127.0.0.1:{cp}")],
+        hold_ms: 50,
+        hold_us: None,
+        shrink_permille: 0,
+        min_hold_ms: 50,
+        flight_ms: 50,
+        trail: vec![],
+    };
+    send_ball(pa, &ball);
+    assert!(matches!(next(&reports), Report::Caught { .. }));
+    match next(&reports) {
+        Report::Dropped {
+            reason, attempts, ..
+        } => {
+            assert!(attempts > 1, "{attempts}");
+            assert!(reason.contains("refused: not now"), "{reason}");
+            assert!(!reason.contains("not an answer"), "{reason}");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+/// A rootless catcher's host accepts for it before it is awake: the first connection opens and is
+/// never answered. The throw does not wait on it for the rest of its flight, and the catcher,
+/// awake by the next attempt, gets the ball.
+///
+/// RED BEFORE THE FIX: the first attempt held the whole flight and the ball was dropped after 1 try.
+#[test]
+fn an_attempt_nobody_answers_gives_way_to_the_next() {
+    let (report, reports, _conns, _latest) = report_server();
+    let catcher = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cp = catcher.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let (_asleep, _) = catcher.accept().unwrap();
+        for c in catcher.incoming() {
+            let mut c = c.unwrap();
+            let mut line = String::new();
+            BufReader::new(c.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            writeln!(c, "{{\"type\":\"ok\"}}").unwrap();
+        }
+    });
+    let (_a, pa) = player(13, report);
+    let _ = next(&reports); // hello
+    let ball = Ball {
+        round: 1,
+        seq: 0,
+        ring: vec![format!("127.0.0.1:{pa}"), format!("127.0.0.1:{cp}")],
+        hold_ms: 1000,
+        hold_us: None,
+        shrink_permille: 0,
+        min_hold_ms: 1000,
+        flight_ms: 1000,
+        trail: vec![],
+    };
+    send_ball(pa, &ball);
+    assert!(matches!(next(&reports), Report::Caught { .. }));
+    match next(&reports) {
+        Report::Threw { attempts, .. } => assert!(attempts > 1, "{attempts}"),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
 /// A thrower tries for no longer than it held the ball: a lap must not complete at a hold
 /// the throws did not keep. The catcher here never listens, so the drop comes when the
 /// flight window ends.
