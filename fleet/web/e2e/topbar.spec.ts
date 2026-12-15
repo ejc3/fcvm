@@ -1,4 +1,4 @@
-// The top bar of every mode (the title row, the mode switch and the controls beside it) on
+// The top row of every mode (the views and the controls at its other end) on
 // phone and desktop screens (#2099): each control lies wholly inside the viewport, the page
 // does not scroll sideways, the mode switch hides no link behind its own scroll, and on a
 // touch screen each control is at least 44 px tall. The modes are read from the switch the
@@ -9,6 +9,10 @@ import { mkdirSync } from "node:fs";
 const SIZES = [
   { name: "phone-390", width: 390, height: 844, touch: true },
   { name: "phone-360", width: 360, height: 780, touch: true },
+  { name: "narrow-701", width: 701, height: 900, touch: false },
+  { name: "narrow-761", width: 761, height: 900, touch: false },
+  { name: "narrow-901", width: 901, height: 800, touch: false },
+  { name: "narrow-941", width: 941, height: 800, touch: false },
   { name: "desktop-1280", width: 1280, height: 800, touch: false },
   { name: "desktop-1728", width: 1728, height: 996, touch: false },
 ];
@@ -36,7 +40,10 @@ for (const size of SIZES) {
         await expect(page.locator("nav.mode-switch")).toBeVisible();
         // The controls that arrive with the fleet's first snapshot are awaited, so the
         // measurement below always includes them.
-        if (href === "/") await expect(page.getByTestId("stream-mode")).toBeVisible();
+        if (href === "/") await expect(page.getByTestId(size.touch ? "phone-play" : "play")).toBeVisible();
+        // Live joins the row once the picture is, and "Get your own GPU" once the fleet lends them
+        if (href === "/") await expect(page.locator("header").getByTestId("live")).toHaveCount(1, { timeout: 20_000 });
+        if (href === "/" && !size.touch) await expect(page.locator("header .btn.accent")).toBeVisible();
         if (href.includes("phones")) await expect(page.getByTestId("phones-zoom")).toBeVisible();
         if (href.includes("minecraft")) await expect(page.getByTestId("mc-join-copy")).toBeVisible();
         if (shots) await page.screenshot({ path: `${shots}/${size.name}-${href.replace(/\W+/g, "_")}.png` });
@@ -55,6 +62,15 @@ for (const size of SIZES) {
               if (r.left < -0.5 || r.right > w + 0.5) out.push(`${name} spans x ${Math.round(r.left)}..${Math.round(r.right)} of ${w}`);
               if (coarse && r.height < 43.5) out.push(`${name} is ${Math.round(r.height)} px tall`);
             }
+            // nothing in the row runs into the thing beside it
+            const row = Array.from(document.querySelectorAll("header .site, header h1, header .live, header button, header a")).map((el) => ({ el, r: el.getBoundingClientRect() })).filter(({ r }) => r.width > 0 && r.height > 0);
+            row.forEach((a, i) => {
+              for (const b of row.slice(i + 1)) {
+                const x = Math.min(a.r.right, b.r.right) - Math.max(a.r.left, b.r.left);
+                const y = Math.min(a.r.bottom, b.r.bottom) - Math.max(a.r.top, b.r.top);
+                if (x > 0.5 && y > 0.5) out.push(`${a.el.className || a.el.tagName} and ${b.el.className || b.el.tagName} share ${Math.round(x)} x ${Math.round(y)} px`);
+              }
+            });
             const nav = document.querySelector("nav.mode-switch");
             if (nav && nav.scrollWidth > nav.clientWidth + 1) out.push(`mode switch scrolls inside itself (${nav.scrollWidth} > ${nav.clientWidth})`);
             if (document.documentElement.scrollWidth > w) out.push(`page scrolls sideways (${document.documentElement.scrollWidth} > ${w})`);
@@ -68,3 +84,63 @@ for (const size of SIZES) {
     });
   });
 }
+
+/** Everything the pages write around their picture: the row's parts, the caption, the facts, the halves' names and the wall's bottom row. */
+const WRITTEN = [
+  ".site", "h1", ".mode-link", "header button", "header a:not(.mode-link)",
+  "[data-testid=live]", "[data-testid=viewers]", "[data-testid=landing-line]", ".side-tag", ".lines", "[data-testid=restart-all]", ".info > *",
+  "[data-testid=win-stats]", "[data-testid=win-label]", "[data-testid=mc-stats]",
+  "[data-testid=phones-stage]", "[data-testid=win-stage]", "[data-testid=mc-stage]", "[data-testid=potato-stage]",
+].join(", ");
+
+test.describe("the row and the caption", () => {
+  test("no two of the row's parts, the labels, the facts and the caption touch, and the row is the same on every page", async ({ page }) => {
+    test.setTimeout(180_000);
+    const hrefs = await modes(page);
+    const faults: string[] = [];
+    for (const width of [1024, 1280, 1440, 1920]) {
+      await page.setViewportSize({ width, height: 800 });
+      const row = new Set<string>();
+      for (const href of hrefs) {
+        await page.goto(href);
+        await expect(page.locator("nav.mode-switch")).toBeVisible();
+        if (href === "/") {
+          await expect(page.getByTestId("side-ec2")).toBeVisible();
+          await expect(page.getByTestId("live")).toBeVisible();
+          await expect(page.getByTestId("half-line")).toBeVisible();
+        }
+        if (href.includes("windows")) await expect(page.getByTestId("win-up")).toBeVisible();
+        if (href.includes("minecraft")) await expect(page.getByTestId("mc-up")).toBeVisible();
+        const got = await page.evaluate((sel) => {
+          /** Where an element draws: its box, less what a clip takes from its top and bottom. */
+          const shape = (el: Element) => {
+            const r = el.getBoundingClientRect();
+            const [top = 0, , bottom = top] = (/^inset\((.*)\)$/.exec(getComputedStyle(el).clipPath)?.[1] ?? "0").split(" ").map(Number.parseFloat);
+            return new DOMRect(r.x, r.y + top, r.width, r.height - top - bottom);
+          };
+          const parts = [...document.querySelectorAll<HTMLElement>(sel)]
+            .map((el) => ({ el, r: shape(el), name: el.dataset["testid"] ?? (el.className || el.tagName) }))
+            // drawn, and not a thing kept for a screen reader alone
+            .filter(({ el, r }) => r.width > 2 && r.height > 2 && getComputedStyle(el).visibility !== "hidden");
+          const touching: string[] = [];
+          parts.forEach((a, i) => {
+            for (const b of parts.slice(i + 1)) {
+              if (a.el.contains(b.el) || b.el.contains(a.el)) continue;
+              // the tiles' edges are under the picture's labels by nature; they keep off the row and the caption
+              if ([a, b].some((x) => x.name === "lines") && ![a, b].some((x) => x.el.closest("header, footer"))) continue;
+              const w = Math.min(a.r.right, b.r.right) - Math.max(a.r.left, b.r.left);
+              const h = Math.min(a.r.bottom, b.r.bottom) - Math.max(a.r.top, b.r.top);
+              if (w > 0.5 && h > 0.5) touching.push(`${a.name} and ${b.name} share ${Math.round(w)} x ${Math.round(h)} px`);
+            }
+          });
+          const links = [...document.querySelectorAll(".mode-link")].map((el) => el.getBoundingClientRect());
+          return { touching, links: links.map((r) => [r.left, r.top, r.width, r.height].map(Math.round).join(",")).join(" ") };
+        }, WRITTEN);
+        for (const t of got.touching) faults.push(`${href} at ${width}: ${t}`);
+        row.add(got.links);
+      }
+      if (row.size !== 1) faults.push(`at ${width} the views' links stand in ${row.size} different places: ${[...row].join(" | ")}`);
+    }
+    expect(faults, faults.join("\n")).toEqual([]);
+  });
+});

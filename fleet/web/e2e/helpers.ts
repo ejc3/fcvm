@@ -310,7 +310,7 @@ export async function wholeWithin(page: Page, id: string, within: string): Promi
 
 /**
  * The landing line and its "What is this?" control, on the page as it stands: the line is visible
- * below the title and clear of the stage, the control opens and closes by keyboard and by a click
+ * in the caption, beside or below its title, and clear of the stage, the control opens and closes by keyboard and by a click
  * outside, focus returns to it, and on a phone the line is at most two lines high.
  */
 export async function expectLanding(page: Page, o: { stage?: string | null; phone: boolean }): Promise<void> {
@@ -319,8 +319,7 @@ export async function expectLanding(page: Page, o: { stage?: string | null; phon
   await expect(line).toBeVisible();
   const h1 = await page.locator("h1").first().boundingBox();
   const l = (await line.boundingBox())!;
-  // the Wall hides its title on a phone; where there is one, the line sits below it
-  if (h1) expect(l.y, "the line sits below the title").toBeGreaterThanOrEqual(h1.y + h1.height - 1);
+  if (h1) expect(l.y >= h1.y + h1.height - 1 || l.x >= h1.x + h1.width - 1, "the line is beside its title or below it").toBe(true);
   if (opts.stage) {
     const s = await page.getByTestId(opts.stage).boundingBox();
     const apart = l.y + l.height <= s!.y + 1 || s!.y + s!.height <= l.y + 1 || l.x + l.width <= s!.x + 1 || s!.x + s!.width <= l.x + 1;

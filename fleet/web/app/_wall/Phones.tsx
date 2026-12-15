@@ -5,7 +5,7 @@
 // (state.phones.zoomed_out); which phone is opened is this viewer's own. The page measures the
 // stage, forwards input as actions and draws the view model core/phones.ts computes.
 
-import { Landing } from "./Landing.tsx";
+import { PageCaption } from "./Landing.tsx";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import {
   HIDDEN_PAUSE_MS,
@@ -13,7 +13,6 @@ import {
   mirrorLeadMs,
   mirrorBanded,
   serverNow,
-  SITE,
   streamsSuspended,
   zoomProgressAt,
   phonesView,
@@ -613,31 +612,27 @@ export function Phones({ coordUrl, directUrl }: { coordUrl: string; directUrl: s
     <>
       <canvas ref={canvasRef} className={`frames${painted ? " painted" : ""}`} aria-hidden="true" />
       <main className="phones-page" data-testid="phones" data-progress={view.layout?.eased.toFixed(3) ?? ""}>
-        <header className="phones-top">
-          <div className="masthead">
-            <div className="brand">
-              <span className="site">{SITE}</span>
-              <h1>{view.title}</h1>
-            </div>
-            <div className="landing-row">
-              <ModeSwitch current="phones" />
-              <Landing landing={view.landing} colour="" />
-            </div>
+        <header className="top-bar">
+          <ModeSwitch current="phones" />
+          <div className="actions">
+            {!panelOpen ? (
+              <button
+                type="button"
+                className="btn quiet"
+                disabled={view.zoom.disabled || zoomPending}
+                aria-pressed={view.zoom.out}
+                onClick={() => client.act("phones_zoom", { out: !view.zoom.out })}
+                data-testid="phones-zoom"
+              >
+                {view.zoom.label}
+              </button>
+            ) : null}
           </div>
-          {!panelOpen ? (
-            <button
-              type="button"
-              className="btn"
-              disabled={view.zoom.disabled || zoomPending}
-              aria-pressed={view.zoom.out}
-              onClick={() => client.act("phones_zoom", { out: !view.zoom.out })}
-              data-testid="phones-zoom"
-            >
-              {view.zoom.label}
-            </button>
-          ) : null}
         </header>
         <div ref={stageRef} className="phones-stage" data-testid="phones-stage" />
+        <footer className="page-foot">
+          <PageCaption title={view.title} landing={view.landing} />
+        </footer>
       </main>
       {view.banner ? (
         <p className="phones-banner" role="status" data-testid="phones-banner">

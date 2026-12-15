@@ -6,11 +6,10 @@
 // on a tile resets that sandbox. The page measures the stage, ticks a clock and draws the view
 // model core/windows.ts computes; every word on it comes from there.
 
-import { Landing } from "./Landing.tsx";
+import { PageCaption } from "./Landing.tsx";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import {
   HIDDEN_PAUSE_MS,
-  SITE,
   streamsSuspended,
   WINDOWS_ACTION_INTERVAL_MS,
   windowsView,
@@ -229,22 +228,15 @@ export function Windows({ coordUrl, directUrl }: { coordUrl: string; directUrl: 
     <>
       <canvas ref={canvasRef} className={`frames${painted ? " painted" : ""}`} aria-hidden="true" />
       <main className="win-page" data-testid="windows">
-        <header className="win-top">
-          <div className="win-top-row">
-            <div className="masthead">
-              <div className="brand">
-                <span className="site">{SITE}</span>
-                <h1>{view.title}</h1>
-              </div>
-              <div className="landing-row">
-                <ModeSwitch current="windows" />
-                <Landing landing={view.landing} colour="" />
-              </div>
-            </div>
-            <button type="button" className="btn" disabled={view.resetAll.disabled || resetAllPending} onClick={() => void client.act("windows_reset", { all: true })} data-testid="win-reset-all">
+        <header className="top-bar">
+          <ModeSwitch current="windows" />
+          <div className="actions">
+            <button type="button" className="btn quiet" disabled={view.resetAll.disabled || resetAllPending} onClick={() => void client.act("windows_reset", { all: true })} data-testid="win-reset-all">
               {view.resetAll.label}
             </button>
           </div>
+        </header>
+        <div className="win-top">
           {h ? (
             <div className="win-stats" data-testid="win-stats">
               <span data-testid="win-up">{h.up}</span>
@@ -274,8 +266,11 @@ export function Windows({ coordUrl, directUrl }: { coordUrl: string; directUrl: 
               {h.gold}
             </p>
           ) : null}
-        </header>
+        </div>
         <div ref={stageRef} className="win-stage" data-testid="win-stage" />
+        <footer className="page-foot">
+          <PageCaption title={view.title} landing={view.landing} />
+        </footer>
       </main>
       {view.banner ? (
         <p className="win-banner" role="status" data-testid="win-banner">

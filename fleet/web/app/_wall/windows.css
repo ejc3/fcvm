@@ -3,10 +3,7 @@
    the panel of the sandbox this viewer holds. Colours and controls come from wall.css. */
 
 .win-page { position: fixed; inset: 0; z-index: 1; display: flex; flex-direction: column; pointer-events: none; }
-.win-top { display: flex; flex-direction: column; gap: 6px; padding: 14px 24px 8px; background-image: linear-gradient(rgba(0, 0, 0, 0.72), rgba(0, 0, 0, 0)); }
-.win-top-row { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 8px 24px; }
-.win-top .btn { pointer-events: auto; background: rgba(11, 13, 16, 0.55); }
-.win-page .win-top .brand h1 { font-size: 24px; }
+.win-top { display: flex; flex-direction: column; gap: 6px; padding: 0 24px 8px; pointer-events: auto; }
 .win-stats { display: flex; flex-wrap: wrap; gap: 2px 18px; font: 500 14px var(--mono); font-variant-numeric: tabular-nums; color: var(--text); text-shadow: 0 1px 6px rgba(0, 0, 0, 0.8); }
 .win-warning, .win-refused, .win-gold { margin: 0; font-size: 14px; max-width: 80ch; }
 /* The evaluation notice, once on the page. */
@@ -14,7 +11,7 @@
 .win-warning, .win-gold { color: var(--fcvm-soft); }
 .win-refused { color: var(--refused); }
 /* The room the desktops are laid out in, measured by the page. */
-.win-stage { flex: 1; min-height: 0; margin: 0 24px 24px; }
+.win-stage { flex: 1; min-height: 0; margin: 0 24px 12px; }
 
 .win-layer { position: fixed; inset: 0; z-index: 2; pointer-events: none; }
 .win-layer > * { position: absolute; }
@@ -58,7 +55,8 @@
 
 /* ---- the sandbox this viewer holds ---------------------------------------------------- */
 
-.win-sheet { position: fixed; z-index: 5; top: 72px; right: 16px; bottom: 16px; width: 380px; max-width: calc(100vw - 32px); display: flex; flex-direction: column; border-radius: 14px; background: rgba(13, 16, 20, 0.86); border: 1px solid rgba(255, 255, 255, 0.09); backdrop-filter: blur(16px) saturate(1.2); -webkit-backdrop-filter: blur(16px) saturate(1.2); box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45); }
+/* It ends above the page's caption, which keeps its whole line. */
+.win-sheet { position: fixed; z-index: 5; top: 72px; right: 16px; bottom: 72px; width: 380px; max-width: calc(100vw - 32px); display: flex; flex-direction: column; border-radius: 14px; background: rgba(13, 16, 20, 0.86); border: 1px solid rgba(255, 255, 255, 0.09); backdrop-filter: blur(16px) saturate(1.2); -webkit-backdrop-filter: blur(16px) saturate(1.2); box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45); }
 .win-sheet-body { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 8px; padding: 10px; }
 .win-sheet .card { background: rgba(255, 255, 255, 0.035); border-color: rgba(255, 255, 255, 0.08); padding: 10px 12px; gap: 8px; }
 .win-sheet .card h2 { font: 600 18px var(--mono); color: var(--fcvm); white-space: nowrap; }
@@ -70,8 +68,7 @@
 /* Narrow screens: the sandboxes on top, the panel a bottom sheet under them (its top is set inline). */
 .win-sheet.narrow { top: auto; left: 0; right: 0; bottom: 0; width: auto; max-width: none; border-radius: 16px 16px 0 0; border-bottom: 0; padding-bottom: env(safe-area-inset-bottom); }
 @media (max-width: 700px) {
-  .win-top { padding: 8px 16px 6px; }
-  .win-page .win-top .brand h1 { font-size: 20px; }
+  .win-top { gap: 2px; padding: 0 16px 4px; }
   .win-stats { font-size: 12px; gap: 0 12px; }
   .win-stage { margin: 0 8px 8px; }
 }

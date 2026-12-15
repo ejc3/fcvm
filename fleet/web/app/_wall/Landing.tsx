@@ -1,7 +1,7 @@
 "use client";
 
-// The line under a page's title and its "What is this?" control. One component for all five
-// pages; the words come from core/landing.ts.
+// A page's caption, at the bottom left: its title, a line on what it shows, and the "What is
+// this?" control. One component for all five pages; the words come from core/landing.ts.
 
 import { createPortal } from "react-dom";
 import { useEffect, useId, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
@@ -72,8 +72,19 @@ export function PotatoLegend({ legend, colour, id }: { legend: NonNullable<Landi
   );
 }
 
-/** The page's line, and the "What is this?" button with its panel (a popover on a wide screen, a bottom sheet on a phone). */
-export function Landing({ landing, colour, sheet = "bottom", children }: { landing: LandingView; colour: string; sheet?: "top" | "bottom"; children?: ReactNode }) {
+/** The caption: like a film's, under the picture or over its bottom edge. `children`: what else a page says once. */
+export function PageCaption({ title, landing, colour = "", children }: { title: string; landing: LandingView; colour?: string; children?: ReactNode }) {
+  return (
+    <div className="page-caption" data-hud-box="">
+      <h1>{title}</h1>
+      <Landing landing={landing} colour={colour} />
+      {children}
+    </div>
+  );
+}
+
+/** The page's line, and the "What is this?" button with its panel (a popover above it on a wide screen, a sheet on a phone). */
+export function Landing({ landing, colour, sheet = "bottom" }: { landing: LandingView; colour: string; sheet?: "top" | "bottom" }) {
   const [open, setOpen] = useState(false);
   const btnRef = useRef<HTMLButtonElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
@@ -105,7 +116,7 @@ export function Landing({ landing, colour, sheet = "bottom", children }: { landi
         <span data-testid="landing-text">{landing.line}</span>{" "}
         <button ref={btnRef} type="button" className="landing-btn" aria-expanded={open} aria-controls={open ? panelId : undefined} data-testid="landing-button" onClick={() => {
           const r = btnRef.current?.getBoundingClientRect();
-          if (r) setAnchor({ x: r.left, y: r.bottom + 4 });
+          if (r) setAnchor({ x: r.left, y: window.innerHeight - r.top - 6 });
           releaseHeld();
           setOpen((o) => !o);
         }}>
@@ -117,7 +128,7 @@ export function Landing({ landing, colour, sheet = "bottom", children }: { landi
         <>
         {/* A tap outside takes the whole pointer sequence (down, up, click) and only closes the panel: nothing under it sees it. */}
         <div className="landing-backdrop" data-testid="landing-backdrop" onPointerDown={(e) => e.stopPropagation()} onPointerUp={(e) => e.stopPropagation()} onClick={(e) => { e.stopPropagation(); setOpen(false); }} />
-        <div ref={panelRef} id={panelId} className="landing-panel" data-sheet={sheet} role="dialog" aria-label="What this page shows" tabIndex={-1} data-testid="landing-panel" onKeyDown={keepKeys} onKeyUp={keepKeys} onFocus={releaseHeld} style={{ ["--lx" as string]: `${Math.min(anchor?.x ?? 0, Math.max(0, window.innerWidth - 436))}px`, ["--ly" as string]: `${anchor?.y ?? 0}px` }}>
+        <div ref={panelRef} id={panelId} className="landing-panel" data-sheet={sheet} role="dialog" aria-label="What this page shows" tabIndex={-1} data-testid="landing-panel" onKeyDown={keepKeys} onKeyUp={keepKeys} onFocus={releaseHeld} style={{ ["--lx" as string]: `${Math.min(anchor?.x ?? 0, Math.max(0, window.innerWidth - 436))}px`, ["--lb" as string]: `${anchor?.y ?? 0}px` }}>
           <button type="button" className="landing-close" aria-label="Close" data-testid="landing-close" onClick={() => { setOpen(false); btnRef.current?.focus(); }}>
             Close
           </button>
@@ -130,7 +141,6 @@ export function Landing({ landing, colour, sheet = "bottom", children }: { landi
         (btnRef.current?.closest("[data-landing-root]") as HTMLElement | null) ?? document.body,
       )
         : null}
-      {children}
     </div>
   );
 }
