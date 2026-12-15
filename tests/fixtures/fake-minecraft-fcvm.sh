@@ -5,7 +5,11 @@
 #                                           joined once ($FAKE_FCVM_DIR/sessions-N is 1)
 #   snapshot create --pid P --tag T [--stop]  writes $FAKE_SNAPSHOT_DIR/T/config.json and the
 #                                           sessions count of P's VM beside it, and stops P
-#                                           with --stop only
+#                                           with --stop only. It logs `snapshot_diff` when P's
+#                                           last snapshot (the one it was restored from, or the
+#                                           last made of it) still exists and `snapshot_full`
+#                                           when it does not, as fcvm writes a VM's changed
+#                                           memory or all of it
 #   snapshot run --snapshot T --name N      a VM of T: its bots join again, one past T's count
 #
 #   FAKE_UP_SECS        time before a VM's tile answers (default 0.1)
@@ -58,6 +62,11 @@ if [ "${1:-}" = snapshot ] && [ "${2:-}" = create ]; then
         sleep "$FAKE_SNAPSHOT_SECS"
         echo "snapshot_done $name $pid $tag $(date +%s%N)" >> "$log"
     fi
+    last=$(cat "$dir/last-$pid" 2>/dev/null)
+    how=full
+    [ -n "$last" ] && [ -e "$snaps/$last/config.json" ] && how=diff
+    echo "snapshot_$how $name $pid $tag $(date +%s%N)" >> "$log"
+    echo "$tag" > "$dir/last-$pid"
     mkdir -p "$snaps/$tag"
     echo '{}' > "$snaps/$tag/config.json"
     cp "$dir/sessions-$name" "$snaps/$tag/sessions"
@@ -76,6 +85,7 @@ while [ $# -gt 0 ]; do
 done
 printf '%s\n' "${argv[@]}" > "$dir/args-$name"
 echo "$name" > "$dir/pid-$$"
+echo "$tag" > "$dir/last-$$"
 echo "$kind $name $$ ${tag:--} $(date +%s%N)" >> "$log"
 stop() {
     rm -f "$dir/sessions-$name" "$dir/acked-$name"
