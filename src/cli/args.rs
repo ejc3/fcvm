@@ -1978,9 +1978,16 @@ pub struct SnapshotExportArgs {
 pub struct SnapshotImportArgs {
     /// Read the archive from FILE. Without this the archive is read from stdin, which must
     /// not be a terminal. The snapshot is installed under the tag it was exported from, which
-    /// must not exist here.
+    /// must not exist here. The snapshot's large files are read at the same time, which a
+    /// pipe does not allow.
     #[arg(long, value_name = "FILE")]
     pub input: Option<std::path::PathBuf>,
+
+    /// Read the archive from a server on the Unix socket SOCKET, which answers an HTTP/1.1
+    /// range request with the archive's bytes from an offset on. The snapshot's large files
+    /// are read at the same time, each on a connection of its own.
+    #[arg(long, value_name = "SOCKET", conflicts_with = "input")]
+    pub input_socket: Option<std::path::PathBuf>,
 }
 
 #[derive(Args, Debug)]

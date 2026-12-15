@@ -1,5 +1,7 @@
 //! `fcvm snapshot import`: install the snapshot that an archive from `snapshot export`
-//! carries (`storage::snapshot_archive`), read from a file or from stdin.
+//! carries (`storage::snapshot_archive`), read from stdin, from a file, or from a server on a
+//! Unix socket (`storage::archive_socket`). From a pipe the files are read one after another;
+//! from the other two, up to [`COPIES_AT_ONCE`] at the same time.
 //!
 //! The archive holds the snapshot's directory, and the import installs it under the tag it
 //! was exported from. It also holds the image disk the snapshot attaches and the pmem
@@ -99,7 +101,7 @@
 //! # External files
 //!
 //! A file this host has is never written: the archived copy is read, verified with the rest
-//! of the archive, and dropped, because the stream cannot skip it. A file this host lacks
+//! of the archive, and dropped, because a pipe cannot skip it. A file this host lacks
 //! is staged where its store stages its own, and published only after the trailer has
 //! verified and the staged directory has every file a restore opens:
 //!
@@ -138,7 +140,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
@@ -158,8 +160,8 @@ use crate::storage::snapshot::{
     SNAPSHOT_DISK_FILE, SNAPSHOT_MEMORY_FILE, SNAPSHOT_VMSTATE_FILE,
 };
 use crate::storage::snapshot_archive::{
-    ArchiveEntry, ArchiveManifest, ArchiveReader, ContentSha256, EntryName, ExternalRole,
-    ManifestExternal, ManifestMemory,
+    ArchiveEntry, ArchiveManifest, ArchiveReader, ContentSha256, EntryData, EntryName,
+    ExternalRole, ManifestExternal, ManifestMemory, OpenAt, StoppedByAnother, CHUNK,
 };
 use crate::storage::{validate_new_snapshot_name, SnapshotConfig, SnapshotKind};
 
@@ -174,6 +176,33 @@ const INPUT_BUFFER: usize = 64 << 10;
 /// The largest `config.json` an import reads. It is held in memory, and a real one is a few
 /// KiB.
 const MAX_CONFIG_BYTES: u64 = 16 << 20;
+
+/// How many of the archive's files are read at once, where the input can be opened at any
+/// offset. Each takes one thread to read, one to hash and one to write, and its connection.
+/// A www snapshot has three files of 31 to 55 GiB and little else.
+const COPIES_AT_ONCE: usize = 4;
+
+/// Where an import reads its archive.
+pub(crate) enum ArchiveInput<R> {
+    /// A stream, such as a pipe: the files are read one after another.
+    InOrder(R),
+    /// An archive that can be opened at any offset: large files are read at the same time.
+    OpenAt(OpenAt<R>),
+}
+
+/// The file at a byte offset, with a position of its own.
+struct FileFrom {
+    file: Arc<File>,
+    at: u64,
+}
+
+impl Read for FileFrom {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.file.read_at(buf, self.at)?;
+        self.at += count as u64;
+        Ok(count)
+    }
+}
 
 /// What the importing host is, for the checks an archive has to pass.
 #[derive(Clone)]
@@ -245,11 +274,18 @@ pub async fn cmd_snapshot_import(args: SnapshotImportArgs) -> Result<()> {
     crate::reclaim::reclaim_abandoned().await;
     let host = ImportHost::configured();
     let started = Instant::now();
-    let input = match &args.input {
-        Some(path) => {
-            File::open(path).with_context(|| format!("opening --input {}", path.display()))?
+    let input: ArchiveInput<Box<dyn Read + Send>> = match (&args.input, args.input_socket) {
+        (Some(path), _) => {
+            let file =
+                File::open(path).with_context(|| format!("opening --input {}", path.display()))?;
+            input_file(file).with_context(|| format!("reading --input {}", path.display()))?
         }
-        None => archive_input(&std::io::stdin())?,
+        (None, Some(socket)) => ArchiveInput::OpenAt(Arc::new(move |offset| {
+            Ok(Box::new(crate::storage::archive_socket::open_at(
+                &socket, offset,
+            )?))
+        })),
+        (None, None) => ArchiveInput::InOrder(Box::new(archive_input(&std::io::stdin())?)),
     };
     let imported = import_snapshot(&host, input).await?;
     info!(
@@ -317,13 +353,30 @@ fn archive_input(stdin: &(impl IsTerminal + AsFd)) -> Result<File> {
     Ok(File::from(fd))
 }
 
+/// The archive in `file`: read in order when it is a pipe or another file without offsets.
+fn input_file(file: File) -> Result<ArchiveInput<Box<dyn Read + Send>>> {
+    if !file.metadata()?.is_file() {
+        return Ok(ArchiveInput::InOrder(Box::new(file)));
+    }
+    let file = Arc::new(file);
+    Ok(ArchiveInput::OpenAt(Arc::new(move |at| {
+        Ok(Box::new(FileFrom {
+            file: file.clone(),
+            at,
+        }))
+    })))
+}
+
 /// Install the snapshot in the archive read from `input`, under the tag it was exported
 /// from. `input` is read through a buffer of [`INPUT_BUFFER`] bytes.
 ///
 /// On an error the tag is not installed and the staging directory is removed, unless the
 /// error says the snapshot is installed. External files the import published before the
 /// error stay: each is a whole, verified entry of its store.
-pub(crate) async fn import_snapshot<R>(host: &ImportHost, input: R) -> Result<Imported>
+pub(crate) async fn import_snapshot<R>(
+    host: &ImportHost,
+    input: ArchiveInput<R>,
+) -> Result<Imported>
 where
     R: Read + Send + 'static,
 {
@@ -336,7 +389,7 @@ where
 /// exist. The reader comes back positioned after the config.
 async fn check_archive<R>(
     host: &ImportHost,
-    input: R,
+    input: ArchiveInput<R>,
 ) -> Result<(ArchiveReader<BufReader<R>>, CheckedArchive)>
 where
     R: Read + Send + 'static,
@@ -543,12 +596,18 @@ struct ExternalPlan {
 
 /// Read the manifest and the archived `config.json` from `input` and check them against
 /// this host. The reader comes back positioned after the config.
-fn read_and_check<R: Read>(
+fn read_and_check<R: Read + 'static>(
     host: &ImportHost,
-    input: R,
+    input: ArchiveInput<R>,
 ) -> Result<(ArchiveReader<BufReader<R>>, CheckedArchive)> {
+    let buffered = |input| BufReader::with_capacity(INPUT_BUFFER, input);
     // Another archive version is refused here, by its manifest.
-    let mut reader = ArchiveReader::new(BufReader::with_capacity(INPUT_BUFFER, input))?;
+    let mut reader = match input {
+        ArchiveInput::InOrder(input) => ArchiveReader::new(buffered(input))?,
+        ArchiveInput::OpenAt(open_at) => {
+            ArchiveReader::with_open_at(Arc::new(move |offset| open_at(offset).map(buffered)))?
+        }
+    };
     let manifest = reader.manifest().clone();
     check_manifest(host, &manifest)?;
     // Before the lock is asked for: a tag that exists is refused without a wait behind
@@ -952,8 +1011,8 @@ enum StagedExternal<'a> {
 
 /// Write the external file `entry`, which is `plan`'s, into a temporary of the store it
 /// belongs to, or read past it when this host has the file.
-fn stage_external<'a, R: Read>(
-    reader: &mut ArchiveReader<R>,
+fn stage_external<'a>(
+    reader: &mut impl EntryData,
     entry: &ArchiveEntry,
     plan: &ExternalPlan,
     owners: &Path,
@@ -991,17 +1050,13 @@ fn stage_external<'a, R: Read>(
                 .create_new(true)
                 .open(temp.path())
                 .with_context(|| format!("creating {}", temp.path().display()))?;
-            file.set_len(entry.len)
-                .with_context(|| format!("setting the length of {}", temp.path().display()))?;
             let mut content = described.sha256.as_ref().map(|_| ContentSha256::new());
-            while let Some((offset, bytes)) = reader.next_run()? {
-                file.write_all_at(bytes, offset).with_context(|| {
-                    format!("writing {} at offset {offset}", temp.path().display())
-                })?;
-                if let Some(content) = content.as_mut() {
-                    content.piece(offset, bytes)?;
-                }
-            }
+            reader
+                .copy_to_with(&file, |offset, bytes| match content.as_mut() {
+                    Some(content) => content.piece(offset, bytes),
+                    None => Ok(()),
+                })
+                .with_context(|| format!("filling {}", temp.path().display()))?;
             if let (Some(recorded), Some(content)) = (&described.sha256, content) {
                 let found = content.finish(entry.len)?;
                 ensure!(
@@ -1220,7 +1275,7 @@ fn pmem_identities(host: &ImportHost, config: &SnapshotConfig) -> Result<Vec<(St
 /// file a restore opens, publish the external files, write the imported `config.json`,
 /// write the working set under the staged snapshot's key, and sync the directory.
 /// Runs on a blocking thread of the runtime.
-fn stage_files<R: Read>(
+fn stage_files<R: Read + Send>(
     mut reader: ArchiveReader<R>,
     staging: &Path,
     archive: &CheckedArchive,
@@ -1238,69 +1293,108 @@ fn stage_files<R: Read>(
         .then(|| PmemStore::open(&host.data_dir))
         .transpose()
         .context("opening the pmem image store")?;
-    // Dropped with their temporaries if anything below fails before they are published.
-    let mut staged_externals = Vec::new();
+    let runtime = tokio::runtime::Handle::current();
+    let room = Arc::new(tokio::sync::Semaphore::new(COPIES_AT_ONCE));
     // What is held of the archive's working set until the archive has verified.
     let mut archived_set = ArchivedSet::NotCarried;
     let mut files = vec![archive.config_entry.clone()];
-    while let Some(entry) = reader.next_entry()? {
-        let relative = match &entry.name {
-            EntryName::Snapshot(relative) => relative,
-            EntryName::External(index) => {
-                // The reader gives the external files in the manifest's order and no more
-                // of them than it lists.
-                let plan = archive
-                    .externals
-                    .get(*index)
-                    .with_context(|| format!("the archive's manifest lists no external/{index}"))?;
-                staged_externals.extend(stage_external(
-                    &mut reader,
-                    &entry,
-                    plan,
-                    &owners,
-                    store.as_ref(),
-                )?);
-                continue;
+    // Dropped with their temporaries if anything below fails before they are published.
+    let mut staged_externals = Vec::new();
+    std::thread::scope(|scope| {
+        let mut copies = Vec::new();
+        let walked = (|| {
+            while let Some(entry) = reader.next_entry()? {
+                let copy = match &entry.name {
+                    EntryName::External(index) => {
+                        // The reader gives the external files in the manifest's order and no
+                        // more of them than it lists.
+                        let plan = archive.externals.get(*index).with_context(|| {
+                            format!("the archive's manifest lists no external/{index}")
+                        })?;
+                        Copy::External {
+                            entry: entry.clone(),
+                            plan,
+                            owners: &owners,
+                            store: store.as_ref(),
+                        }
+                    }
+                    EntryName::Snapshot(relative) if *relative == sidecar => {
+                        // No file is written for it here: its key names the exporting host's
+                        // config and memory image, so it is written under the staged
+                        // snapshot's key once the archive has verified and that config exists
+                        // ([`install_working_set`]).
+                        let image = files.iter().find(
+                            |file| matches!(&file.name, EntryName::Snapshot(name) if name == memory),
+                        );
+                        archived_set = read_working_set_entry(
+                            &mut reader,
+                            &entry,
+                            &archive.manifest,
+                            image.map(|image| image.len),
+                        )?;
+                        continue;
+                    }
+                    EntryName::Snapshot(relative) => {
+                        let path = staging.join(relative);
+                        if let Some(parent) = path.parent() {
+                            crate::paths::ensure_dir(parent)
+                                .with_context(|| format!("creating {}", parent.display()))?;
+                        }
+                        let mut options = std::fs::OpenOptions::new();
+                        options.write(true);
+                        if relative == memory {
+                            // The empty file a create hands to Firecracker: nodatacow where
+                            // the store has the flag, so the image is not compressed.
+                            create_memory_file_nodatacow(&path, &archive.manifest.tag)?;
+                        } else {
+                            options.create_new(true);
+                        }
+                        let file = options
+                            .open(&path)
+                            .with_context(|| format!("creating {}", path.display()))?;
+                        files.push(entry.clone());
+                        Copy::File(file)
+                    }
+                };
+                // A file of one piece is read sooner than a second reader is opened.
+                if entry.data_len > CHUNK as u64 {
+                    let place = runtime.block_on(room.clone().acquire_owned())?;
+                    if let Some(mut own) = reader.split_entry()? {
+                        copies.push(scope.spawn(move || {
+                            let _place = place;
+                            let staged = copy.run(&mut own)?;
+                            own.finish()?;
+                            Ok(staged)
+                        }));
+                        continue;
+                    }
+                }
+                staged_externals.extend(copy.run(&mut reader)?);
             }
-        };
-        if *relative == sidecar {
-            // No file is written for it here: its key names the exporting host's config
-            // and memory image, so it is written under the staged snapshot's key once the
-            // archive has verified and that config exists ([`install_working_set`]).
-            archived_set = read_working_set_entry(
-                &mut reader,
-                &entry,
-                &archive.manifest,
-                &staging.join(memory),
-            )?;
-            continue;
+            Ok(())
+        })();
+        if walked.is_err() {
+            reader.stop();
         }
-        let path = staging.join(relative);
-        if let Some(parent) = path.parent() {
-            crate::paths::ensure_dir(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
+        let mut failures: Vec<anyhow::Error> = Vec::new();
+        for copy in copies {
+            match copy.join() {
+                Ok(Ok(staged)) => staged_externals.extend(staged),
+                Ok(Err(error)) => failures.push(error),
+                Err(_) => failures.push(anyhow!("a thread that writes the snapshot panicked")),
+            }
         }
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true);
-        if relative == memory {
-            // The empty file a create hands to Firecracker: nodatacow where the store has
-            // the flag, so the image is not compressed.
-            create_memory_file_nodatacow(&path, &archive.manifest.tag)?;
-        } else {
-            options.create_new(true);
-        }
-        let file = options
-            .open(&path)
-            .with_context(|| format!("creating {}", path.display()))?;
-        // Each data run at its offset, so a hole is never written.
-        reader.copy_entry_to(&file)?;
-        files.push(entry);
-    }
+        failures.extend(walked.err());
+        // One failure stops every reader, and the walk then misses the record of the file
+        // that failed. The error to report is the one that did not come from another.
+        failures.sort_by_key(|error| error.is::<StoppedByAnother>());
+        failures.into_iter().next().map_or(Ok(()), Err)
+    })?;
 
     // The reader has verified the trailer: every file above is the one the export wrote.
     // An archive can verify and still lack a file: the trailer says the files are the ones
     // the export wrote, not that they are all a restore opens.
-    tokio::runtime::Handle::current().block_on(check_generation_files(
+    runtime.block_on(check_generation_files(
         staging,
         &archive.config,
         &format!("imported snapshot {}", archive.manifest.tag),
@@ -1344,6 +1438,35 @@ fn stage_files<R: Read>(
     })
 }
 
+/// Where the data of one of the archive's files goes.
+enum Copy<'a> {
+    /// A file of the staging directory, created empty.
+    File(File),
+    /// A file outside it.
+    External {
+        entry: ArchiveEntry,
+        plan: &'a ExternalPlan,
+        owners: &'a Path,
+        store: Option<&'a PmemStore>,
+    },
+}
+
+impl<'a> Copy<'a> {
+    /// Write the file `data` gives.
+    fn run(self, data: &mut impl EntryData) -> Result<Option<StagedExternal<'a>>> {
+        match self {
+            // Each data run at its offset, so a hole is never written.
+            Copy::File(file) => data.copy_to_with(&file, |_, _| Ok(())).map(|()| None),
+            Copy::External {
+                entry,
+                plan,
+                owners,
+                store,
+            } => stage_external(data, &entry, plan, owners, store),
+        }
+    }
+}
+
 /// What an import holds of its archive's working-set sidecar from the entry's place in the
 /// archive until the archive has verified.
 enum ArchivedSet {
@@ -1375,16 +1498,16 @@ fn another_image_length(manifest_len: u64, staged_len: u64) -> String {
 /// reader's.
 ///
 /// Nothing is held unless the snapshot has a memory image, the manifest gives the sidecar
-/// this build's format version, `staged_memory` is staged whole (an export writes the
-/// memory image ahead of its sidecar) with the length the manifest gives for it, and the
-/// entry is no longer than a working set of that length can be (`max_recorded_len`). So
+/// this build's format version, the archive has the memory image ahead of it (an export
+/// writes them in that order) with the length the manifest gives for it, `image_len`, and
+/// the entry is no longer than a working set of that length can be (`max_recorded_len`). So
 /// the bytes held are bounded by the length of the image that is installed, not by a
-/// length the manifest claims.
+/// length the manifest claims. The image may still be on its way into its file.
 fn read_working_set_entry<R: Read>(
     reader: &mut ArchiveReader<R>,
     entry: &ArchiveEntry,
     manifest: &ArchiveManifest,
-    staged_memory: &Path,
+    image_len: Option<u64>,
 ) -> Result<ArchivedSet> {
     let not_held = |why: String| Ok(ArchivedSet::NotHeld(why));
     let Some(memory) = &manifest.memory else {
@@ -1398,19 +1521,11 @@ fn read_working_set_entry<R: Read>(
             manifest.working_set_version
         ));
     }
-    let staged_len = match std::fs::metadata(staged_memory) {
-        Ok(staged) => staged.len(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return not_held(
-                "the archive has it ahead of the memory image, and an export writes it after"
-                    .to_string(),
-            )
-        }
-        Err(error) => {
-            return not_held(format!(
-                "reading the size of the staged memory image failed: {error}"
-            ))
-        }
+    let Some(staged_len) = image_len else {
+        return not_held(
+            "the archive has it ahead of the memory image, and an export writes it after"
+                .to_string(),
+        );
     };
     if staged_len != memory.len {
         return not_held(another_image_length(memory.len, staged_len));
@@ -1558,6 +1673,14 @@ mod tests {
     use std::io::Cursor;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::time::Duration;
+
+    /// An import from a pipe that carries `input`.
+    async fn import_snapshot<R>(host: &ImportHost, input: R) -> Result<Imported>
+    where
+        R: Read + Send + 'static,
+    {
+        super::import_snapshot(host, ArchiveInput::InOrder(input)).await
+    }
 
     /// The importing host a fake snapshot was exported on: the same directories, and every
     /// kernel profile configured.
@@ -1871,6 +1994,238 @@ mod tests {
         );
         assert_eq!(staging_records(&fake), Vec::<String>::new());
         remove_snapshot_dir(&dir).await.unwrap();
+    }
+
+    /// An archive with two large files, `memory.bin` and `disk/disk.raw`, whose bytes are
+    /// all data.
+    async fn with_large_files() -> (Fake, Vec<u8>) {
+        let (fake, archive) = exported().await;
+        let mut unpacked = Unpacked::of(&archive);
+        let mut large = 0;
+        for (name, bytes) in &mut unpacked.files {
+            if [Path::new("memory.bin"), Path::new("disk/disk.raw")].contains(&name.as_path()) {
+                *bytes = pattern(large + 1, bytes.len() as u64);
+                assert!(
+                    bytes.len() > 2 * CHUNK,
+                    "control: {} is large",
+                    name.display()
+                );
+                large += 1;
+            }
+        }
+        assert_eq!(large, 2, "control: the archive has both files");
+        (fake, unpacked.pack())
+    }
+
+    /// Opens `archive` at any offset, and counts how often it did.
+    struct Openings {
+        archive: Vec<u8>,
+        count: std::sync::Mutex<usize>,
+        opened: std::sync::Condvar,
+    }
+
+    /// The archive from one offset on. The first one opened serves its last MiB only once
+    /// three are open.
+    struct Opening {
+        from: Arc<Openings>,
+        at: u64,
+        first: bool,
+    }
+
+    impl Openings {
+        fn of(archive: Vec<u8>) -> Arc<Self> {
+            Arc::new(Self {
+                archive,
+                count: std::sync::Mutex::new(0),
+                opened: std::sync::Condvar::new(),
+            })
+        }
+
+        fn input(self: &Arc<Self>) -> ArchiveInput<Opening> {
+            let from = self.clone();
+            ArchiveInput::OpenAt(Arc::new(move |at| {
+                let mut count = from.count.lock().unwrap();
+                *count += 1;
+                from.opened.notify_all();
+                Ok(Opening {
+                    from: from.clone(),
+                    at,
+                    first: *count == 1,
+                })
+            }))
+        }
+    }
+
+    impl Read for Opening {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let mut count = self.from.count.lock().unwrap();
+            if self.first && *count > 1 {
+                let wait = Duration::from_secs(20);
+                let timeout;
+                (count, timeout) = self
+                    .from
+                    .opened
+                    .wait_timeout_while(count, wait, |count| *count < 3)
+                    .unwrap();
+                if timeout.timed_out() {
+                    return Err(std::io::Error::other(
+                        "the second large file was not started while the first was read",
+                    ));
+                }
+            }
+            drop(count);
+            let rest = self.from.archive.get(self.at as usize..);
+            let read = rest.unwrap_or_default().read(buf)?;
+            self.at += read as u64;
+            Ok(read)
+        }
+    }
+
+    /// From an input that opens at any offset, a second large file is read while the first
+    /// still is, and what is installed is what a pipe installs.
+    #[tokio::test]
+    async fn large_files_are_read_at_the_same_time() {
+        let (fake, archive) = with_large_files().await;
+        let host = host_of(&fake);
+        import_snapshot(&host, Cursor::new(archive.clone()))
+            .await
+            .unwrap();
+        let from_a_pipe = image_of(&fake.dir());
+        remove_snapshot_dir(&fake.dir()).await.unwrap();
+
+        let openings = Openings::of(archive);
+        let imported = super::import_snapshot(&host, openings.input())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *openings.count.lock().unwrap(),
+            3,
+            "the archive is opened at its start and behind each large file"
+        );
+        let installed = image_of(&fake.dir());
+        assert_eq!(imported.files.len(), installed.len());
+        assert_eq!(installed.len(), from_a_pipe.len());
+        for (file, expected) in installed.iter().zip(&from_a_pipe) {
+            assert!(
+                // Every import writes a config of its own.
+                file.name == Path::new(CONFIG_FILE) || file == expected,
+                "{} differs from what a pipe installs",
+                file.name.display()
+            );
+        }
+        remove_snapshot_dir(&fake.dir()).await.unwrap();
+    }
+
+    /// A large file that is read on its own is held to the trailer like any other: a changed
+    /// byte, and an input that ends early, install nothing.
+    #[tokio::test]
+    async fn a_large_file_that_does_not_verify_installs_nothing() {
+        let (fake, archive) = with_large_files().await;
+        let memory = position_of(&archive, &pattern_piece(&archive, "memory.bin"));
+        let host = host_of(&fake);
+        let failure = |openings: Arc<Openings>| {
+            let (fake, host) = (&fake, &host);
+            async move {
+                let error = super::import_snapshot(host, openings.input())
+                    .await
+                    .unwrap_err();
+                assert!(!fake.dir().exists() && !staging_of(fake).exists());
+                assert_eq!(staging_records(fake), Vec::<String>::new());
+                format!("{error:#}")
+            }
+        };
+
+        let mut changed = archive.clone();
+        changed[memory + CHUNK] ^= 1;
+        let message = failure(Openings::of(changed)).await;
+        assert!(message.contains("snapshot/memory.bin"), "{message}");
+
+        let mut cut = archive;
+        cut.truncate(memory + CHUNK);
+        let message = failure(Openings::of(cut)).await;
+        assert!(message.contains("cut short"), "{message}");
+    }
+
+    /// Serve `archive` on a Unix socket as `--input-socket` expects it, except that an answer
+    /// for a byte behind the first sends `cut` bytes at most.
+    fn serve(socket: &Path, archive: Vec<u8>, cut: usize) {
+        let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        std::thread::spawn(move || {
+            std::thread::scope(|scope| {
+                for stream in listener.incoming() {
+                    let archive = &archive;
+                    scope.spawn(move || {
+                        let mut stream = BufReader::new(stream.unwrap());
+                        let mut request = String::new();
+                        while !request.ends_with("\r\n\r\n") {
+                            std::io::BufRead::read_line(&mut stream, &mut request).unwrap();
+                        }
+                        let (_, range) = request.split_once("Range: bytes=").unwrap();
+                        let from: usize = range.split_once('-').unwrap().0.parse().unwrap();
+                        let (body, end) = (&archive[from..], archive.len());
+                        let head = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {from}-{}/{end}\r\n\
+                             Content-Length: {}\r\n\r\n",
+                            end - 1,
+                            body.len()
+                        );
+                        let sent = if from == 0 { body.len() } else { body.len().min(cut) };
+                        let mut stream = stream.into_inner();
+                        stream.write_all(head.as_bytes()).unwrap();
+                        // The import closes a connection it needs no more of.
+                        let _ = stream.write_all(&body[..sent]);
+                    });
+                }
+            });
+        });
+    }
+
+    /// `--input-socket` installs the snapshot, and an answer that ends early installs nothing.
+    #[tokio::test]
+    async fn an_archive_is_imported_from_a_socket() {
+        let (fake, archive) = with_large_files().await;
+        let sockets = tempfile::tempdir().unwrap();
+        let from = |name: &str, cut: usize| {
+            let socket = sockets.path().join(name);
+            serve(&socket, archive.clone(), cut);
+            ArchiveInput::OpenAt(Arc::new(move |offset| {
+                crate::storage::archive_socket::open_at(&socket, offset)
+            }))
+        };
+
+        let error = super::import_snapshot(&host_of(&fake), from("cut", CHUNK))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("the server closed the connection"),
+            "{error:#}"
+        );
+        assert!(!fake.dir().exists() && !staging_of(&fake).exists());
+        assert_eq!(staging_records(&fake), Vec::<String>::new());
+
+        super::import_snapshot(&host_of(&fake), from("whole", usize::MAX))
+            .await
+            .unwrap();
+        let expected = Unpacked::of(&archive);
+        for (name, bytes) in &expected.files {
+            if [Path::new("memory.bin"), Path::new("disk/disk.raw")].contains(&name.as_path()) {
+                let installed = std::fs::read(fake.dir().join(name)).unwrap();
+                assert!(installed == *bytes, "{} differs", name.display());
+            }
+        }
+        remove_snapshot_dir(&fake.dir()).await.unwrap();
+    }
+
+    /// The first bytes of the file `name` of `archive`, which are nowhere else in it.
+    fn pattern_piece(archive: &[u8], name: &str) -> Vec<u8> {
+        let unpacked = Unpacked::of(archive);
+        let (_, bytes) = unpacked
+            .files
+            .iter()
+            .find(|(file, _)| file == Path::new(name))
+            .unwrap();
+        bytes[..4096].to_vec()
     }
 
     /// The imported config is the archived one as a generation of its own: a new generation
@@ -2403,7 +2758,9 @@ mod tests {
     async fn a_tag_created_while_the_import_waits_for_its_lock_is_refused_and_kept() {
         let (fake, archive) = exported().await;
         let host = host_of(&fake);
-        let (reader, checked) = check_archive(&host, Cursor::new(archive)).await.unwrap();
+        let (reader, checked) = check_archive(&host, ArchiveInput::InOrder(Cursor::new(archive)))
+            .await
+            .unwrap();
         let dir = fake.dir();
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join(CONFIG_FILE), b"another create's snapshot").unwrap();
@@ -4001,8 +4358,7 @@ mod tests {
             }
         };
         let staging = staged_for_working_set(&fake, MEMORY_LEN);
-        let staged_memory = staging.join(SNAPSHOT_MEMORY_FILE);
-        match read_working_set_entry(&mut reader, &entry, &manifest, &staged_memory).unwrap() {
+        match read_working_set_entry(&mut reader, &entry, &manifest, Some(MEMORY_LEN)).unwrap() {
             ArchivedSet::NotHeld(why) => {
                 assert_eq!(why, another_image_length(CLAIMED, MEMORY_LEN))
             }
@@ -4016,7 +4372,8 @@ mod tests {
         std::fs::remove_dir_all(&staging).unwrap();
 
         let (fake, archive) = exported().await;
-        let (_, checked) = read_and_check(&host_of(&fake), Cursor::new(archive)).unwrap();
+        let (_, checked) =
+            read_and_check(&host_of(&fake), ArchiveInput::InOrder(Cursor::new(archive))).unwrap();
         let staging = staged_for_working_set(&fake, MEMORY_LEN - PAGE);
         let held = ArchivedSet::Held {
             bytes: b"not a working set".to_vec(),
@@ -4068,7 +4425,11 @@ mod tests {
             .unwrap()
             .1
             .clone();
-        let (_, checked) = read_and_check(&host_of(&fake), Cursor::new(unpacked.pack())).unwrap();
+        let (_, checked) = read_and_check(
+            &host_of(&fake),
+            ArchiveInput::InOrder(Cursor::new(unpacked.pack())),
+        )
+        .unwrap();
         let staging = staged_for_working_set(&fake, MEMORY_LEN);
         std::fs::create_dir(staging.join(SIDECAR)).unwrap();
         let held = ArchivedSet::Held {
@@ -4284,7 +4645,7 @@ mod tests {
         let source = include_str!("snapshot_import.rs");
         assert_in_order(
             "stage_files",
-            body_of(source, "fn stage_files<R: Read>("),
+            body_of(source, "fn stage_files<R: Read + Send>("),
             &[
                 "reader.next_entry()",
                 "check_generation_files(",
