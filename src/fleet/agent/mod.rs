@@ -446,7 +446,7 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
             .minecraft_snapshot_dir
             .clone()
             .unwrap_or_else(crate::paths::snapshot_dir);
-        let (image_id, server) = match &args.minecraft_snapshot {
+        let image = match &args.minecraft_snapshot {
             Some(tag) => {
                 let record = minecraft::given_gold(
                     &snapshot_dir,
@@ -455,7 +455,11 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
                     tls_dir.as_deref(),
                     publish_tls,
                 )?;
-                (String::new(), record.server)
+                minecraft::Image {
+                    run: args.minecraft_image.clone(),
+                    id: String::new(),
+                    server: record.server,
+                }
             }
             None => {
                 let (podman, cache) = (&args.windows_podman, crate::paths::image_cache_dir());
@@ -464,9 +468,9 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
         };
         Some(minecraft::MinecraftCfg {
             count: args.minecraft,
-            image: args.minecraft_image.clone(),
-            image_id,
-            server,
+            image: image.run,
+            image_id: image.id,
+            server: image.server,
             mem_mib: args.minecraft_mem,
             cpus: args.minecraft_cpus,
             bots: args.minecraft_bots,
