@@ -21,9 +21,11 @@ export const PIN_MS = 60_000;
 export const BACK_HOLD_S = 4;
 /** A cell flashes this long when its server comes back from a restore. */
 export const FLASH_MS = 1500;
+/** A fork is drawn this long as a line from its source's cell to the copy's. */
+export const FORK_LINE_MS = 3000;
 
-export type CellPhase = "none" | "restoring" | "forking" | "running" | "failed";
-const PHASES: readonly CellPhase[] = ["none", "restoring", "forking", "running", "failed"];
+export type CellPhase = "none" | "waiting" | "restoring" | "forking" | "running" | "failed";
+const PHASES: readonly CellPhase[] = ["waiting", "restoring", "forking", "running", "failed"];
 
 /** One server of the field. Whatever its host did not read is null, and is drawn as nothing. */
 export interface FieldCell {
@@ -37,7 +39,10 @@ export interface FieldCell {
   id: string;
   frame: string | null;
   frameV4: string | null;
-  /** "none": its host has not reported it (no rows, rows too old, or a row that says so). */
+  /**
+   * "none": its host has not reported (no rows, or rows too old). "waiting": its host reports
+   * other servers and has nothing of this one yet, because it restores only a few at a time.
+   */
   phase: CellPhase;
   tps: number | null;
   players: number | null;
@@ -89,10 +94,12 @@ export function fieldCells(field: MinecraftField, statuses: Readonly<Record<stri
   for (const h of field.hosts) {
     const st = statuses[h.key];
     const rows = st !== undefined && now - st.at <= STATUS_STALE_MS ? statusRows(st, h.servers.length) : null;
+    // a host whose every row is empty has stopped its servers: that is no report, not a queue
+    const says = rows !== null && h.servers.some((_, i) => rows[i * STATUS_ROW_BYTES] !== 0);
     h.servers.forEach((n, i) => {
       const o = i * STATUS_ROW_BYTES;
-      const phase = rows === null ? "none" : (PHASES[rows[o]!] ?? "none");
-      const known = rows !== null && phase !== "none";
+      const phase = rows === null || !says ? "none" : (PHASES[rows[o]!] ?? "none");
+      const known = rows !== null && phase !== "none" && phase !== "waiting";
       out.push({
         n,
         slot: `mc-${n}`,
@@ -115,8 +122,9 @@ export function fieldCells(field: MinecraftField, statuses: Readonly<Record<stri
 // ---- layout ---------------------------------------------------------------------------------
 
 export interface FieldLayout {
-  /** A cell's side with its gap, CSS pixels. */
-  cell: number;
+  /** A cell with its gap, CSS pixels. */
+  cellW: number;
+  cellH: number;
   cols: number;
   rows: number;
   /** The grid's own size: taller than the area when it scrolls. */
@@ -127,32 +135,49 @@ export interface FieldLayout {
 
 /** The smallest cell a finger or an eye can pick out; below it the field scrolls instead. */
 export const FIELD_MIN_CELL = 9;
-export const FIELD_MAX_CELL = 28;
+export const FIELD_MAX_CELL = 200;
+/** A cell is at most this much wider than tall, or taller than wide. */
+const CELL_WIDEST = 1.9;
+const CELL_TALLEST = 1.6;
 
-/** The largest whole cell that fits `count` cells in `area`; when even the smallest does not fit, that one, and the field scrolls. */
+/**
+ * The columns that fill `area` with `count` cells: as large as they can be, near square, and with
+ * the last row full or nearly (64 are 8 rows of 8, not 5 of 12 and four left over). When cells of
+ * FIELD_MIN_CELL do not fit, cells of that size, and the field scrolls.
+ */
 export function fieldLayout(area: { w: number; h: number }, count: number): FieldLayout {
-  const fit = (cell: number) => {
-    const cols = Math.max(1, Math.floor(area.w / cell));
+  let best: FieldLayout | null = null;
+  let score = 0;
+  for (let cols = 1; cols <= count; cols++) {
     const rows = Math.ceil(count / cols);
-    return { cell, cols, rows, w: cols * cell, h: rows * cell, scrolls: rows * cell > area.h };
-  };
-  for (let cell = FIELD_MAX_CELL; cell > FIELD_MIN_CELL; cell--) {
-    const l = fit(cell);
-    if (!l.scrolls) return l;
+    const w = Math.min(FIELD_MAX_CELL, Math.floor(area.w / cols));
+    const h = Math.min(FIELD_MAX_CELL, Math.floor(area.h / rows));
+    const cellW = Math.min(w, Math.floor(h * CELL_WIDEST));
+    const cellH = Math.min(h, Math.floor(w * CELL_TALLEST));
+    if (cellW < FIELD_MIN_CELL || cellH < FIELD_MIN_CELL) continue;
+    const empty = (cols * rows - count) / cols;
+    const is = cellW * cellH * (Math.min(cellW, cellH) / Math.max(cellW, cellH)) ** 0.3 * (empty === 0 ? 1 : 0.75 * (1 - 0.4 * empty));
+    if (is > score) [best, score] = [{ cellW, cellH, cols, rows, w: cols * cellW, h: rows * cellH, scrolls: false }, is];
   }
-  return fit(FIELD_MIN_CELL);
+  if (best !== null) return best;
+  const cell = FIELD_MIN_CELL;
+  const cols = Math.max(1, Math.floor(area.w / cell));
+  const rows = Math.ceil(count / cols);
+  return { cellW: cell, cellH: cell, cols, rows, w: cols * cell, h: rows * cell, scrolls: true };
 }
 
 /** The cell (its index in the field) at a point of the grid, or null between and beyond the cells. */
 export function cellAt(l: FieldLayout, count: number, x: number, y: number): number | null {
   if (x < 0 || y < 0 || x >= l.w) return null;
-  const i = Math.floor(y / l.cell) * l.cols + Math.floor(x / l.cell);
+  const i = Math.floor(y / l.cellH) * l.cols + Math.floor(x / l.cellW);
   return i < count ? i : null;
 }
 
 /** A cell's place in the grid. */
 export function cellBox(l: FieldLayout, i: number): Box {
-  return { x: (i % l.cols) * l.cell, y: Math.floor(i / l.cols) * l.cell, w: l.cell - 1, h: l.cell - 1 };
+  const least = Math.min(l.cellW, l.cellH);
+  const gap = least >= 40 ? 3 : least >= 20 ? 2 : 1;
+  return { x: (i % l.cols) * l.cellW, y: Math.floor(i / l.cols) * l.cellH, w: l.cellW - gap, h: l.cellH - gap };
 }
 
 /**
@@ -171,7 +196,7 @@ export function moveCursor(l: FieldLayout, count: number, cursor: number | null,
 export function scrollTo(l: FieldLayout, i: number, top: number, view: number): number {
   const b = cellBox(l, i);
   if (b.y < top) return b.y;
-  if (b.y + l.cell > top + view) return b.y + l.cell - view;
+  if (b.y + l.cellH > top + view) return b.y + l.cellH - view;
   return top;
 }
 
@@ -180,34 +205,40 @@ export function scrollTo(l: FieldLayout, i: number, top: number, view: number): 
 export type Rgb = readonly [number, number, number];
 /** Not reported: an outline of this, and no fill. */
 export const CELL_NONE: Rgb = [52, 58, 66];
+/** Waiting for its turn to be restored: filled, so that it is no hole in the grid, and quiet. */
+export const CELL_WAITING: Rgb = [44, 60, 84];
 export const CELL_RESTORING: Rgb = [124, 196, 255];
 export const CELL_FORKING: Rgb = [255, 237, 140];
 export const CELL_FAILED: Rgb = [255, 122, 107];
-/** Running at 20 ticks a second, and running slow. */
-export const CELL_RUNNING: Rgb = [84, 176, 96];
+/** Running at 20 ticks a second is the normal state, so it is quiet: a colour in the field is something happening. Running slow is not quiet. */
+export const CELL_RUNNING: Rgb = [27, 37, 40];
 export const CELL_SLOW: Rgb = [214, 148, 52];
 /** A running server whose tile did not say its tick rate. */
-export const CELL_SILENT: Rgb = [58, 96, 66];
+export const CELL_SILENT: Rgb = [20, 25, 30];
+/** The mark in a server's cell that keeps up, and what its cell glows with while it is just up. */
+export const CELL_MARK: Rgb = [84, 176, 96];
 
 /** A running server keeps up at this tick rate or above. */
 export const HOLD_TPS = 19.5;
 
 /** What the field's marks mean, in the order they are explained: a colour (null: an outline only) and its word. */
 export const FIELD_LEGEND: readonly { key: string; rgb: Rgb | null; text: string }[] = [
-  { key: "running", rgb: CELL_RUNNING, text: "20 TPS" },
   { key: "slow", rgb: CELL_SLOW, text: "slower" },
+  { key: "waiting", rgb: CELL_WAITING, text: "waiting" },
   { key: "restoring", rgb: CELL_RESTORING, text: "restoring" },
   { key: "forking", rgb: CELL_FORKING, text: "forking" },
   { key: "failed", rgb: CELL_FAILED, text: "failed" },
-  { key: "none", rgb: null, text: "not reported" },
+  { key: "none", rgb: null, text: "no report" },
 ];
 /** The two marks that are not a state. */
 export const FIELD_LEGEND_RING = "ringed: in 3D";
-export const FIELD_LEGEND_YOUNG = "lighter: just up";
+export const FIELD_LEGEND_YOUNG = "glowing: just up";
 
 /** A cell's colour: its state, and for a running server how its tick rate stands. */
 export function cellColor(c: FieldCell): Rgb {
   switch (c.phase) {
+    case "waiting":
+      return CELL_WAITING;
     case "restoring":
       return CELL_RESTORING;
     case "forking":
@@ -225,11 +256,11 @@ export function cellColor(c: FieldCell): Rgb {
   }
 }
 
-/** A running server's cell is lighter for this long after its launch's first chunk, fading as it ages: a reset of many servers shows as a wave. */
+/** A running server's cell glows for this long after its launch's first chunk, fading as it ages: a reset of many servers shows as a wave. */
 export const YOUNG_S = 60;
-export const YOUNG_LIFT = 0.45;
+export const YOUNG_LIFT = 0.8;
 
-/** How far toward white a cell is lifted for its server's age, 0 to YOUNG_LIFT. An age that was not read lifts nothing. */
+/** How far toward CELL_MARK a cell is lifted for its server's age, 0 to YOUNG_LIFT. An age that was not read lifts nothing. */
 export function youngLift(c: FieldCell): number {
   if (c.phase !== "running" || c.ageS === null || c.ageS >= YOUNG_S) return 0;
   return YOUNG_LIFT * (1 - c.ageS / YOUNG_S);
@@ -237,11 +268,12 @@ export function youngLift(c: FieldCell): number {
 
 /**
  * What a cell says when it is pointed at: "mc-217 · running · 20.0 TPS · 3 players · up 4 min 12 s
- * · restored in 0.41 s"; `short` (a phone's row, between its buttons): "mc-217 · running · 20.0 TPS".
+ * · restored in 0.41 s · picture 34 s old" (`picture`: what is said of its picture); `short` (a phone's row, between its buttons): "mc-217 · running · 20.0 TPS".
  */
-export function cellText(c: FieldCell, short = false): string {
+export function cellText(c: FieldCell, short = false, picture: string | null = null): string {
   if (c.phase === "none") return `${c.slot} · not reported`;
-  if (short) return [c.slot, c.phase, c.tps === null ? null : `${c.tps.toFixed(1)} TPS`].filter((x) => x !== null).join(" · ");
+  if (c.phase === "waiting") return `${c.slot} · waiting to be restored`;
+  if (short) return [c.slot, c.phase, c.tps === null ? null : `${c.tps.toFixed(1)} TPS`, picture].filter((x) => x !== null).join(" · ");
   const age = c.ageS === null ? null : c.ageS < 60 ? `up ${c.ageS} s` : `up ${Math.floor(c.ageS / 60)} min ${c.ageS % 60} s`;
   return [
     c.slot,
@@ -250,6 +282,7 @@ export function cellText(c: FieldCell, short = false): string {
     c.players === null ? null : `${c.players} player${c.players === 1 ? "" : "s"}`,
     c.phase === "running" ? age : null,
     c.launchMs === null ? null : `restored in ${(c.launchMs / 1000).toFixed(2)} s`,
+    c.phase === "running" ? picture : null,
   ]
     .filter((x) => x !== null)
     .join(" · ");
@@ -378,14 +411,18 @@ export function stepSample(prev: readonly SampleSlot[], cells: readonly FieldCel
 // ---- the headline ---------------------------------------------------------------------------
 
 export interface FieldHeadline {
-  /** "512 servers on one host" / "512 servers on 2 hosts". */
+  /** "512 servers · 1 host" / "512 servers · 2 hosts": the largest words on the page. */
   servers: string;
-  /** "510 running", with what is not: "498 running · 12 restoring · 2 not reported"; with no server reported, "not reported yet" or "no report for 8 s". */
+  /**
+   * "512 of 512 up", with what is not: "44 of 64 up · 4 restoring · 16 waiting". A server whose
+   * host is silent is in neither count, and is named after them: "250 of 256 up · 6 restoring ·
+   * 256 not reported". With no server reported, "not reported yet" or "no report for 8 s".
+   */
   states: string;
-  /** "5.2 per busy CPU (98.7 of 192 busy)"; null until every host has said its CPUs. */
-  perCpu: string | null;
-  /** "1.4 per GiB in use (362 GiB)"; null until every host has said its memory. */
-  perGib: string | null;
+  /** "0.20 CPU per server (98.7 of 192 CPUs busy)"; null until every host has said its CPUs. */
+  cpuEach: string | null;
+  /** "740 MiB per server (362 GiB in use)"; null until every host has said its memory. */
+  memEach: string | null;
   /** "20.0 TPS median, 19.8 lowest"; null with no tick rate read. */
   tps: string | null;
 }
@@ -401,6 +438,13 @@ export function unreported(field: MinecraftField, cells: readonly FieldCell[], s
   return Number.isFinite(last) && now - last > STATUS_STALE_MS ? `no report for ${Math.floor((now - last) / 1000)} s` : "not reported yet";
 }
 
+/** "95 MiB", "1.5 GiB", "362 GiB". */
+function memText(mib: number): string {
+  if (mib < 1000) return `${Math.round(mib)} MiB`;
+  const gib = mib / 1024;
+  return `${gib < 10 ? gib.toFixed(1) : Math.round(gib)} GiB`;
+}
+
 export function fieldHeadline(field: MinecraftField, cells: readonly FieldCell[], statuses: Readonly<Record<string, FieldStatus>>, now: number): FieldHeadline {
   const count = (p: CellPhase) => cells.filter((c) => c.phase === p).length;
   const running = count("running");
@@ -408,7 +452,7 @@ export function fieldHeadline(field: MinecraftField, cells: readonly FieldCell[]
   const silent = unreported(field, cells, statuses, now);
   const states =
     silent ??
-    [`${running} running`, ...(["restoring", "forking", "failed"] as const).map((p) => (count(p) > 0 ? `${count(p)} ${p}` : null)), count("none") > 0 ? `${count("none")} not reported` : null]
+    [`${running} of ${cells.length - count("none")} up`, ...(["restoring", "forking", "failed", "waiting"] as const).map((p) => (count(p) > 0 ? `${count(p)} ${p}` : null)), count("none") > 0 ? `${count("none")} not reported` : null]
       .filter((x) => x !== null)
       .join(" · ");
   const fresh = field.hosts.map((h) => statuses[h.key]).filter((s): s is FieldStatus => s !== undefined && now - s.at <= STATUS_STALE_MS);
@@ -416,13 +460,13 @@ export function fieldHeadline(field: MinecraftField, cells: readonly FieldCell[]
   const sum = (k: "busy" | "cpus" | "mem_used_mib") => (all && fresh.every((s) => s[k] !== null) ? fresh.reduce((a, s) => a + s[k]!, 0) : null);
   const busy = sum("busy");
   const cpus = sum("cpus");
-  const usedGib = sum("mem_used_mib") === null ? null : sum("mem_used_mib")! / 1024;
+  const used = sum("mem_used_mib");
   const tps = cells.filter((c) => c.tps !== null).map((c) => c.tps!).sort((a, b) => a - b);
   return {
-    servers: `${cells.length} server${cells.length === 1 ? "" : "s"} on ${field.hosts.length === 1 ? "one host" : `${field.hosts.length} hosts`}`,
+    servers: `${cells.length} server${cells.length === 1 ? "" : "s"} · ${field.hosts.length} host${field.hosts.length === 1 ? "" : "s"}`,
     states,
-    perCpu: busy === null || cpus === null || busy <= 0 || running === 0 ? null : `${(running / busy).toFixed(1)} per busy CPU (${busy.toFixed(1)} of ${cpus} busy)`,
-    perGib: usedGib === null || usedGib <= 0 || running === 0 ? null : `${(running / usedGib).toFixed(1)} per GiB in use (${Math.round(usedGib)} GiB)`,
+    cpuEach: busy === null || cpus === null || busy <= 0 || running === 0 ? null : `${(busy / running).toFixed(2)} CPU per server (${busy.toFixed(1)} of ${cpus} CPUs busy)`,
+    memEach: used === null || used <= 0 || running === 0 ? null : `${memText(used / running)} per server (${memText(used)} in use)`,
     tps: tps.length === 0 ? null : `${tps[tps.length >> 1]!.toFixed(1)} TPS median, ${tps[0]!.toFixed(1)} lowest`,
   };
 }

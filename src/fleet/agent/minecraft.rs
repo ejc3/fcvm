@@ -498,8 +498,8 @@ const STATUS_EVERY: Duration = Duration::from_millis(fleet_core::minecraft::STAT
 const STATUS_PARALLEL: usize = 64;
 const STATUS_TIMEOUT: Duration = Duration::from_millis(400);
 
-/// The host's CPU times from `/proc/stat`'s first line: (busy, total), in ticks.
-fn cpu_times(stat: &str) -> Option<(u64, u64)> {
+/// The time the host's CPUs were busy, from `/proc/stat`'s first line, in ticks.
+fn cpu_busy_ticks(stat: &str) -> Option<u64> {
     let mut f = stat.lines().next()?.split_ascii_whitespace();
     if f.next()? != "cpu" {
         return None;
@@ -508,9 +508,8 @@ fn cpu_times(stat: &str) -> Option<(u64, u64)> {
     if v.len() < 5 {
         return None;
     }
-    let total: u64 = v.iter().sum();
     // idle and iowait are the time nothing ran
-    Some((total - v[3] - v[4], total))
+    Some(v.iter().sum::<u64>() - v[3] - v[4])
 }
 
 /// `MemTotal` and what is in use (`MemTotal` less `MemAvailable`) from `/proc/meminfo`, in MiB.
@@ -526,6 +525,88 @@ fn mem_mib(meminfo: &str) -> Option<(u64, u64)> {
     };
     let (total, available) = (kb("MemTotal:")?, kb("MemAvailable:")?);
     Some((total / 1024, total.saturating_sub(available) / 1024))
+}
+
+/// The memory a cgroup uses, from its `memory.current` and `memory.stat`, in MiB: without the
+/// page cache, which the kernel gives back when it needs to (`MemAvailable` counts a host's so).
+fn cgroup_mem_mib(current: &str, stat: &str) -> Option<u64> {
+    let of = |key: &str| {
+        stat.lines()
+            .find_map(|l| l.strip_prefix(key)?.trim().parse::<u64>().ok())
+    };
+    let cache = of("active_file ")? + of("inactive_file ")?;
+    Some(current.trim().parse::<u64>().ok()?.saturating_sub(cache) >> 20)
+}
+
+/// The CPU time a cgroup has used, from its `cpu.stat`, in microseconds.
+fn cgroup_cpu_usec(stat: &str) -> Option<u64> {
+    stat.lines()
+        .find_map(|l| l.strip_prefix("usage_usec ")?.parse().ok())
+}
+
+/// A container's own cgroup, as its cgroup namespace shows it.
+const CGROUP: &str = "/sys/fs/cgroup";
+
+fn cgroup_file(name: &str) -> Option<String> {
+    std::fs::read_to_string(Path::new(CGROUP).join(name)).ok()
+}
+
+/// What this agent's servers run on: its container when it runs in one, because the rest of that
+/// machine is somebody else's, and otherwise the whole host.
+struct Machine {
+    container: bool,
+    cpus: Option<u32>,
+    /// The last CPU reading: the time every CPU was busy, in microseconds, and when it was read.
+    cpu: Option<(u64, Instant)>,
+}
+
+impl Machine {
+    fn new() -> Machine {
+        // The root cgroup of a host has no `memory.current`; every other cgroup has one.
+        let container = Path::new(CGROUP).join("memory.current").exists();
+        let mut m = Machine {
+            container,
+            // what a cgroup's `cpu.max` allows, where one does
+            cpus: std::thread::available_parallelism()
+                .map(|n| n.get() as u32)
+                .ok(),
+            cpu: None,
+        };
+        m.busy();
+        m
+    }
+
+    fn cpu_usec(&self) -> Option<u64> {
+        if self.container {
+            return cgroup_cpu_usec(&cgroup_file("cpu.stat")?);
+        }
+        let ticks = cpu_busy_ticks(&std::fs::read_to_string("/proc/stat").ok()?)?;
+        let hz = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
+        Some(ticks * 1_000_000 / hz.max(1))
+    }
+
+    /// CPUs busy since the last call, to a tenth.
+    fn busy(&mut self) -> Option<f64> {
+        let next = self.cpu_usec().map(|used| (used, Instant::now()));
+        let last = std::mem::replace(&mut self.cpu, next);
+        let ((u0, t0), (u1, t1)) = (last?, next?);
+        let passed = (t1 - t0).as_micros() as f64;
+        (passed > 0.0).then(|| (u1.saturating_sub(u0) as f64 / passed * 10.0).round() / 10.0)
+    }
+
+    /// Memory there is and memory in use, in MiB.
+    fn mem_mib(&self) -> Option<(u64, u64)> {
+        let (total, used) = mem_mib(&std::fs::read_to_string("/proc/meminfo").ok()?)?;
+        if !self.container {
+            return Some((total, used));
+        }
+        let used = cgroup_mem_mib(
+            &cgroup_file("memory.current")?,
+            &cgroup_file("memory.stat")?,
+        )?;
+        let limit = cgroup_file("memory.max").and_then(|m| m.trim().parse::<u64>().ok());
+        Some((limit.map_or(total, |l| total.min(l >> 20)), used))
+    }
 }
 
 /// One second's status rows: a row per place, from what each server last reported and what
@@ -566,18 +647,9 @@ async fn status_loop(
     use futures_util::StreamExt;
     let mut tick = tokio::time::interval(STATUS_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let read_cpu = || {
-        std::fs::read_to_string("/proc/stat")
-            .ok()
-            .as_deref()
-            .and_then(cpu_times)
-    };
-    let mut cpu = read_cpu();
-    let cpus = std::thread::available_parallelism()
-        .map(|n| n.get() as u32)
-        .ok();
+    let mut machine = Machine::new();
     // Whether the last report named a server: when the board then empties, one more report
-    // says so (every row "not reported"), and after that the host is silent.
+    // says so (every row empty), and after that the host is silent.
     let mut reporting = false;
     loop {
         tokio::select! {
@@ -606,24 +678,12 @@ async fn status_loop(
             .collect()
             .await;
         let now = unix_ms();
-        let next = read_cpu();
-        let busy = match (cpu, next, cpus) {
-            (Some((b0, t0)), Some((b1, t1)), Some(n)) if t1 > t0 => Some(
-                ((b1.saturating_sub(b0)) as f64 / (t1 - t0) as f64 * n as f64 * 10.0).round()
-                    / 10.0,
-            ),
-            _ => None,
-        };
-        cpu = next;
-        let mem = std::fs::read_to_string("/proc/meminfo")
-            .ok()
-            .as_deref()
-            .and_then(mem_mib);
+        let mem = machine.mem_mib();
         let status = fleet_core::minecraft::MinecraftStatus {
             t: now,
             rows: fleet_core::minecraft::base64(&status_rows(places.len(), &seen, &healths, now)),
-            cpus,
-            busy,
+            cpus: machine.cpus,
+            busy: machine.busy(),
             mem_total_mib: mem.map(|m| m.0),
             mem_used_mib: mem.map(|m| m.1),
         };
@@ -2101,13 +2161,28 @@ mod tests {
     #[test]
     fn the_host_readings_come_from_proc() {
         let stat = "cpu  100 0 50 800 50 0 0 0 0 0\ncpu0 1 2 3 4 5 6 7 8 9 10\n";
-        assert_eq!(cpu_times(stat), Some((150, 1000)));
-        assert_eq!(cpu_times("intr 1 2 3"), None);
-        assert_eq!(cpu_times(""), None);
+        assert_eq!(cpu_busy_ticks(stat), Some(150));
+        assert_eq!(cpu_busy_ticks("intr 1 2 3"), None);
+        assert_eq!(cpu_busy_ticks(""), None);
         let meminfo =
             "MemTotal:       395264000 kB\nMemFree:        1000 kB\nMemAvailable:   374784000 kB\n";
         assert_eq!(mem_mib(meminfo), Some((386000, 20000)));
         assert_eq!(mem_mib("MemTotal: 1 kB\n"), None);
+    }
+
+    /// In a container the figures are its cgroup's: `/proc` shows the whole machine, which other
+    /// containers share, and memory per server read from that was 2.5 GiB for a 95 MiB server.
+    #[test]
+    fn a_containers_readings_come_from_its_cgroup() {
+        let stat = "anon 1887436800\nfile 3650722201\ninactive_file 3435973836\nactive_file 214748365\nslab 5\n";
+        assert_eq!(cgroup_mem_mib("5760000000\n", stat), Some(2011));
+        assert_eq!(cgroup_mem_mib("5760000000\n", "anon 1\n"), None);
+        assert_eq!(cgroup_mem_mib("max\n", stat), None);
+        assert_eq!(
+            cgroup_cpu_usec("usage_usec 184792099\nuser_usec 164453117\n"),
+            Some(184792099)
+        );
+        assert_eq!(cgroup_cpu_usec("user_usec 1\n"), None);
     }
 
     #[test]

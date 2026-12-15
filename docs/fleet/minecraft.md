@@ -419,16 +419,18 @@ rows") names more servers than the page can draw. The page then shows two things
 
 - **The field:** every server a cell on one canvas, with no element per cell, coloured by what
   its host's last status row says: running at 19.5 TPS or more, running slower, restoring,
-  forking, failed. A server whose host has sent no row, or none for 5 s, is an outline: not
-  reported, never zero and never running. Hovering, tapping or the arrow keys give one cell's
+  forking, failed, or waiting for its turn to be restored. A server whose host has sent no row,
+  or none for 5 s, is an outline with "No report" in it where the words fit: not reported, never
+  zero and never running. Hovering, tapping or the arrow keys give one cell's
   line: its state, TPS, players, time since its restore and how long the restore took. A cell
   is lighter for the first minute after its server's restore. The cells shrink to 9 px to fit;
   under that the field scrolls.
 - **Six 3D tiles**, each a real view socket to one server. They cut to other running servers
   every 12 s; a click or Enter on a cell brings that server into the first tile for a minute.
   Only the six servers in tiles, and any lent one, have a socket and a world on the GPU.
-- **The headline** counts the servers and their states from the rows, and gives servers per busy
-  CPU and per GiB in use from the hosts' own readings (`busy`, `mem_used_mib`). With a host
+- **The headline** counts the servers that are up and the states of the others from the rows,
+  and gives the CPU and the memory per server from the hosts' own readings (`busy`,
+  `mem_used_mib`). With a host
   silent, or a reading absent, that part is not shown.
 - **Reset all** is counted as it comes back: "Reset all: 212 of 512 back · 31.8 a second ·
   6.7 s", then the whole time once every server the reset was sent to is back. A reset is over
