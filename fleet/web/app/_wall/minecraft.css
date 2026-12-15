@@ -17,6 +17,10 @@
    onto its rectangle of it, and its own canvas holds only the bots' names. */
 .mc-gl { position: absolute; display: block; z-index: 0; }
 .mc-tile.gl { background: none; }
+/* While a tile's world is on its way: its server's square from the field, or faintly the starting world. */
+.mc-still { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; image-rendering: pixelated; }
+.mc-still[data-shown=""] { display: none; }
+.mc-still[data-shown="false"] { opacity: 0.35; }
 .mc-tile.gl .mc-canvas { image-rendering: auto; }
 /* In a small tile the bots' names would lie over each other and over the picture: they are there while it is pointed at. */
 @media (hover: hover) { .mc-tile.gl.small:not(:hover) .mc-canvas:not(:focus-visible) { opacity: 0; } }

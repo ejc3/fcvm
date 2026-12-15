@@ -929,6 +929,8 @@ export interface MinecraftFieldView {
   headline: FieldHeadline;
   /** The last reset of every server, while it runs and for a minute after. */
   wave: ResetWave | null;
+  /** How a server's picture is read: the first message its view socket takes and the address family to use; null while the page has neither. */
+  read: { first: string; family: "v4" | "v6" } | null;
   /** The last fork, for the field to draw from its source's cell to the copy's. */
   fork: { from: number; to: number; at: number } | null;
   ariaLabel: string;
@@ -1428,6 +1430,7 @@ export function minecraftView(inp: MinecraftInput): MinecraftView {
             pinned: (inp.pins ?? []).filter((p) => inp.now - p.at < PIN_MS && sample!.includes(p.n)).map((p) => p.n),
             headline: fieldHeadline(m.field, cells, inp.statuses ?? {}, inp.now),
             wave: m.last_reset_all === null ? null : resetWave(cells, m.last_reset_all, srvNow, inp.waveFrozen ?? null),
+            read: first === null || s.net.family === null ? null : { first, family: s.net.family },
             fork: m.last_fork === null ? null : forkOnField(m.last_fork),
             ariaLabel: fieldAria(m.field, cells, inp.statuses ?? {}, inp.now),
           },

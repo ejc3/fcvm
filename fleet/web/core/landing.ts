@@ -28,7 +28,7 @@ const ADDED: Record<LandingPage, string[]> = {
   phones: ["Together they draw one scene. Open a phone to see how long its restore took, or take it over for a short time."],
   potato: ["The hold gets a tenth shorter each lap, until a player is still waking when the ball arrives."],
   windows: ["Click a tile to reset it, or take one over for a fixed set of actions."],
-  minecraft: ["Fork copies a running server's world into the next server on its host. A Java Edition client can join one: Join has the address.", MC_DRAWN_NOTE],
+  minecraft: ["Fork copies a running server's world into the next server on its host. A Java Edition client can join one: Join has the address.", MC_DRAWN_NOTE, "With more servers than fit as tiles, each square is one server's world from above, read about once a minute."],
 };
 
 /** What a legend entry draws: a tile in a phase (with the ball when it holds it), or one of the Hold card's marks. */

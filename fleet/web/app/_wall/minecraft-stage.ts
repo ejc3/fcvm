@@ -288,6 +288,11 @@ export class McStage {
     return true;
   }
 
+  /** Whether the tile's world is on the canvas. */
+  drew(id: string): boolean {
+    return this.shots.has(id);
+  }
+
   private draw(t: StageTile, s: TileState, now: number, box: Box, f: StageFrame, still: boolean, seed: number, step: number): McShot {
     const scene = this.scene(t, s, now, !f.reducedMotion, step);
     const players = s.players.map((p) => scenePlayer(s.world!.region, p));

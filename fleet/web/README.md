@@ -162,7 +162,8 @@ view sockets (`<block+3>` in `.env.ports`); the other `FLEET_MOCK_MINECRAFT_*` k
 at the top of `mock/main.ts`. With more than 16 servers the snapshot lists the first 16 as tiles
 and names every server in `minecraft.field`, and the page draws the field: every server a cell,
 six of them in 3D tiles. `POST /mock/minecraft {"servers": 512, "per_host": 512}` runs that many
-in place of the ones there, and `{"status_off": true}` stops the hosts' status rows.
+in place of the ones there, `{"status_off": true}` stops the hosts' status rows, and `{"failed": [5]}` has them say
+server 5 failed.
 
 `/?mode=potato` shows the hot potato game (PROTOCOL.md, "Potato mode"): a ring of CPU-only
 player VMs, each drawn in its colour, bright while awake, dim while asleep and with a bar while it

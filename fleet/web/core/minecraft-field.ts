@@ -130,10 +130,10 @@ export interface FieldLayout {
 
 /** The smallest cell a finger or an eye can pick out; below it the field scrolls instead. */
 export const FIELD_MIN_CELL = 9;
-export const FIELD_MAX_CELL = 140;
+export const FIELD_MAX_CELL = 200;
 /** A cell is at most this much wider than tall, or taller than wide. */
 const CELL_WIDEST = 1.9;
-const CELL_TALLEST = 1.3;
+const CELL_TALLEST = 1.6;
 
 /**
  * The columns that fill `area` with `count` cells: as large as they can be, near square, and with
@@ -216,7 +216,6 @@ export const HOLD_TPS = 19.5;
 
 /** What the field's marks mean, in the order they are explained: a colour (null: an outline only) and its word. */
 export const FIELD_LEGEND: readonly { key: string; rgb: Rgb | null; text: string }[] = [
-  { key: "running", rgb: CELL_MARK, text: "20 TPS" },
   { key: "slow", rgb: CELL_SLOW, text: "slower" },
   { key: "restoring", rgb: CELL_RESTORING, text: "restoring" },
   { key: "forking", rgb: CELL_FORKING, text: "forking" },
@@ -259,11 +258,11 @@ export function youngLift(c: FieldCell): number {
 
 /**
  * What a cell says when it is pointed at: "mc-217 · running · 20.0 TPS · 3 players · up 4 min 12 s
- * · restored in 0.41 s"; `short` (a phone's row, between its buttons): "mc-217 · running · 20.0 TPS".
+ * · restored in 0.41 s · picture 34 s old" (`picture`: what is said of its picture); `short` (a phone's row, between its buttons): "mc-217 · running · 20.0 TPS".
  */
-export function cellText(c: FieldCell, short = false): string {
+export function cellText(c: FieldCell, short = false, picture: string | null = null): string {
   if (c.phase === "none") return `${c.slot} · not reported`;
-  if (short) return [c.slot, c.phase, c.tps === null ? null : `${c.tps.toFixed(1)} TPS`].filter((x) => x !== null).join(" · ");
+  if (short) return [c.slot, c.phase, c.tps === null ? null : `${c.tps.toFixed(1)} TPS`, picture].filter((x) => x !== null).join(" · ");
   const age = c.ageS === null ? null : c.ageS < 60 ? `up ${c.ageS} s` : `up ${Math.floor(c.ageS / 60)} min ${c.ageS % 60} s`;
   return [
     c.slot,
@@ -272,6 +271,7 @@ export function cellText(c: FieldCell, short = false): string {
     c.players === null ? null : `${c.players} player${c.players === 1 ? "" : "s"}`,
     c.phase === "running" ? age : null,
     c.launchMs === null ? null : `restored in ${(c.launchMs / 1000).toFixed(2)} s`,
+    c.phase === "running" ? picture : null,
   ]
     .filter((x) => x !== null)
     .join(" · ");

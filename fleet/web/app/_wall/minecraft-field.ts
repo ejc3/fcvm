@@ -1,10 +1,13 @@
 // Minecraft mode's field: every server a cell on one canvas (no element per cell), painted from
-// the view model's cells. What happens to a server happens to its cell: it fills up while the
-// server is restored, flashes and sends out a ring when it is back, and glows for its
-// first minute; a fork is a line from its source's cell to the copy's. The servers in the 3D
-// tiles are ringed. Painted again only when something in it changed or is moving.
+// the view model's cells. A cell is a picture of its server's world from above
+// (minecraft-sweep.ts), faint while it is not that server's own. What happens to a server
+// happens to its cell: while it is restored, takes a copy or has failed the cell is covered in
+// that state's colour, with a sign, and one on its way fills up; it flashes and sends out a ring
+// when it is back, and glows for its first minute. A fork is a line from its source's cell to
+// the copy's. The servers in the 3D tiles are ringed. Painted again only when something in it
+// changed or is moving.
 
-import { cellBox, cellColor, CELL_MARK, FLASH_MS, HOLD_TPS, FORK_LINE_MS, medianMs, youngLift, type FieldCell, type FieldLayout } from "../../core/index.ts";
+import { cellBox, cellColor, CELL_MARK, FLASH_MS, HOLD_TPS, FORK_LINE_MS, medianMs, youngLift, type Box, type FieldCell, type FieldLayout } from "../../core/index.ts";
 
 export interface FieldPaint {
   layout: FieldLayout;
@@ -14,6 +17,9 @@ export interface FieldPaint {
   pinned: readonly number[];
   /** The last fork, by its servers' numbers, and when it was done. */
   fork: { from: number; to: number; at: number } | null;
+  /** What a cell shows of its server's world, and a number that moves when any of them changed; without, cells are plain. */
+  pictureOf?: ((c: FieldCell) => { image: HTMLCanvasElement; own: boolean } | null) | undefined;
+  picturesRev?: number | undefined;
   /** The cell under the pointer or the keyboard's cursor (its index), if any. */
   cursor: number | null;
   dpr: number;
@@ -22,12 +28,33 @@ export interface FieldPaint {
 
 /** Cells this large carry their server's number; and this large, its tick rate in figures. */
 const NUMBER_MIN_CELL = 24;
+/** From this many servers on, the numbers would be most of what one sees: only the cell pointed at has its own. */
+const NUMBERS_BELOW = 128;
+/** More servers back at once than this send out no rings: side by side they would only rule lines over the field. */
+const RINGS_MAX = 12;
+/** New pictures alone paint the field again at most this often. */
+const PICTURES_EVERY_MS = 250;
 const TPS_MIN_CELL = 44;
 const INK = "#06120a";
+/** A cell this large has its state's sign, and one this large its word. */
+const SIGN_MIN_CELL = 12;
+const WORD_MIN_W = 68;
+const WORD_MIN_H = 54;
+/** How much of its colour a cell has while its server is on its way, above what it has filled. */
+const COMING = 0.62;
 /** Until a restore's own time is known, a cell fills over this long. */
 const RESTORE_GUESS_MS = 2000;
 
 const rgba = (c: readonly number[], a = 1) => `rgba(${c[0]},${c[1]},${c[2]},${a})`;
+const wash = (ctx: CanvasRenderingContext2D, b: Box, c: readonly number[], a: number) => {
+  ctx.fillStyle = rgba(c, a);
+  ctx.fillRect(b.x, b.y, b.w, b.h);
+};
+const edge = (ctx: CanvasRenderingContext2D, b: Box, c: readonly number[], a: number, w: number) => {
+  ctx.strokeStyle = rgba(c, a);
+  ctx.lineWidth = w;
+  ctx.strokeRect(b.x + w / 2, b.y + w / 2, b.w - w, b.h - w);
+};
 
 export class McField {
   /** When each server (by number) last came back: it flashes for FLASH_MS. */
@@ -38,6 +65,7 @@ export class McField {
   /** The last fork seen, and when this page first saw it. */
   private fork: { at: number; seen: number } | null = null;
   private sig = "";
+  private pictures = { rev: -1, at: Number.NEGATIVE_INFINITY };
   /** The canvas last painted: another one (the field came back to the page) is blank until painted. */
   private canvas: HTMLCanvasElement | null = null;
   /** Paints so far, and how many cells the last one drew, for the test hook. */
@@ -65,7 +93,9 @@ export class McField {
     const forking = this.fork !== null && now - this.fork.seen < FORK_LINE_MS;
     const moving = !p.reducedMotion && (this.flashes.size > 0 || this.since.size > 0 || forking);
     // a young server's lift changes with its age: every 3 s is fine enough to see it fade
-    const sig = `${p.layout.cellW},${p.layout.cellH},${p.layout.cols},${p.dpr},${p.cursor},${forking}|${p.shown.join()}|${p.pinned.join()}|${p.cells.map((c) => `${c.phase[0]}${c.tps ?? ""}${c.players ?? ""}${youngLift(c) > 0 ? `y${Math.floor(c.ageS! / 3)}` : ""}`).join()}`;
+    const rev = p.picturesRev ?? 0;
+    if (rev !== this.pictures.rev && now - this.pictures.at >= PICTURES_EVERY_MS) this.pictures = { rev, at: now };
+    const sig = `${p.layout.cellW},${p.layout.cellH},${p.layout.cols},${p.dpr},${p.cursor},${forking},${this.pictures.rev}|${p.shown.join()}|${p.pinned.join()}|${p.cells.map((c) => `${c.phase[0]}${c.tps ?? ""}${c.players ?? ""}${youngLift(c) > 0 ? `y${Math.floor(c.ageS! / 3)}` : ""}`).join()}`;
     // A canvas this painter has not painted holds nothing: the same field is painted again on
     // it, with motion or without.
     const fresh = canvas !== this.canvas;
@@ -97,18 +127,43 @@ export class McField {
       let quiet = false;
       // a running cell whose glow is mostly gone is dark enough for light words
       let dim = false;
+      // A server that is away or failed shows no world: its cell is its state's colour from edge
+      // to edge, with a sign, so it cannot pass for blocks of the bots' red or blue.
+      const state = c.phase === "restoring" || c.phase === "forking" || c.phase === "failed" ? c.phase : null;
+      const picture = c.phase === "none" || state !== null ? null : (p.pictureOf?.(c) ?? null);
+      if (picture !== null) this.picture(ctx, picture.image, b, picture.own ? 1 : 0.35);
       if (c.phase === "none") {
         // not reported: an outline, never a filled cell that could pass for a state
         ctx.strokeStyle = rgba([r, g, bl]);
         ctx.lineWidth = 1;
         ctx.strokeRect(b.x + 0.5, b.y + 0.5, b.w - 1, b.h - 1);
-      } else if (since !== undefined && !p.reducedMotion) {
-        // on its way: dim, and filling from the bottom over the time a restore takes; it is full only once the server is back
-        ctx.fillStyle = rgba([r, g, bl], 0.3);
+      } else if (state !== null) {
+        const coming = since !== undefined && !p.reducedMotion;
+        ctx.fillStyle = rgba([r, g, bl].map((v) => Math.round(v * (coming ? COMING : 1))));
         ctx.fillRect(b.x, b.y, b.w, b.h);
-        const h = b.h * Math.min(0.9, (now - since) / Math.max(400, expected));
-        ctx.fillStyle = rgba([r, g, bl]);
-        ctx.fillRect(b.x, b.y + b.h - h, b.w, h);
+        if (coming) {
+          // on its way: it lightens from the bottom over the time a restore takes, and is full only once the server is back
+          const h = b.h * Math.min(0.9, (now - since) / Math.max(400, expected));
+          ctx.fillStyle = rgba([r, g, bl]);
+          ctx.fillRect(b.x, b.y + b.h - h, b.w, h);
+        }
+        this.sign(ctx, b, state, cell);
+        ctx.font = bold;
+      } else if (picture !== null && c.phase === "running") {
+        // the picture is the healthy state; colour lies over it only for what is not: just up, or slow
+        const at = p.reducedMotion ? undefined : this.flashes.get(c.n);
+        const flash = at === undefined ? 0 : Math.max(0, 1 - (now - at) / FLASH_MS);
+        const young = youngLift(c);
+        const slow = c.tps !== null && c.tps < HOLD_TPS;
+        if (slow) wash(ctx, b, cellColor(c), 0.55);
+        else if (young > 0) edge(ctx, b, CELL_MARK, young, Math.max(2, Math.round(cell * 0.06)));
+        if (flash > 0) wash(ctx, b, [255, 255, 255], 0.85 * flash);
+        if (slow && cell >= TPS_MIN_CELL) {
+          ctx.fillStyle = INK;
+          ctx.textAlign = "right";
+          ctx.fillText(c.tps!.toFixed(1), b.x + b.w - 6, b.y + b.h - 6 - font);
+          ctx.textAlign = "left";
+        }
       } else {
         // running: quiet, glowing for a minute after it came up, and white for a moment as it does
         const at = p.reducedMotion ? undefined : this.flashes.get(c.n);
@@ -136,9 +191,14 @@ export class McField {
           ctx.font = bold;
         }
       }
-      if (cell >= NUMBER_MIN_CELL) {
+      if (cell >= NUMBER_MIN_CELL && (p.cells.length < NUMBERS_BELOW || i === p.cursor)) {
         const pad = cell >= TPS_MIN_CELL ? 6 : 3;
-        ctx.fillStyle = quiet || dim || c.phase === "none" || (c.phase === "running" && c.tps === null) || (since !== undefined && !p.reducedMotion) ? "#c4ccd6" : INK;
+        if (picture !== null) {
+          // words over a world need their own ground
+          ctx.fillStyle = "rgba(6, 8, 11, 0.62)";
+          ctx.fillRect(b.x, b.y, ctx.measureText(String(c.n)).width + 2 * pad - 1, font + 2 * pad - 3);
+        }
+        ctx.fillStyle = picture !== null ? "#f2f4f7" : quiet || dim || c.phase === "none" || (c.phase === "running" && c.tps === null) ? "#c4ccd6" : INK;
         ctx.fillText(String(c.n), b.x + pad, b.y + pad);
       }
       if (shown.has(c.n) || i === p.cursor) {
@@ -155,9 +215,56 @@ export class McField {
     return true;
   }
 
+  /** A state's sign in the middle of its cell, with its word under it where that fits: a turning arrow, a branch, a cross. */
+  private sign(ctx: CanvasRenderingContext2D, b: Box, state: "restoring" | "forking" | "failed", cell: number): void {
+    if (cell < SIGN_MIN_CELL) return;
+    const word = b.w >= WORD_MIN_W && b.h >= WORD_MIN_H;
+    const s = Math.min(26, cell * 0.5) / 2;
+    const [x, y] = [b.x + b.w / 2, b.y + b.h / 2 - (word ? 8 : 0)];
+    ctx.strokeStyle = ctx.fillStyle = INK;
+    ctx.lineWidth = Math.max(1.5, s * 0.3);
+    ctx.beginPath();
+    if (state === "failed") {
+      ctx.moveTo(x - s * 0.7, y - s * 0.7);
+      ctx.lineTo(x + s * 0.7, y + s * 0.7);
+      ctx.moveTo(x + s * 0.7, y - s * 0.7);
+      ctx.lineTo(x - s * 0.7, y + s * 0.7);
+    } else if (state === "forking") {
+      ctx.moveTo(x, y + s);
+      ctx.lineTo(x, y);
+      ctx.moveTo(x - s * 0.75, y - s);
+      ctx.lineTo(x, y);
+      ctx.lineTo(x + s * 0.75, y - s);
+    } else ctx.arc(x, y, s * 0.8, -0.1 * Math.PI, 1.5 * Math.PI);
+    ctx.stroke();
+    if (state === "restoring") {
+      // the arrow's head, where the arc ends at the top
+      ctx.beginPath();
+      ctx.moveTo(x + s * 0.65, y - s * 0.8);
+      ctx.lineTo(x - s * 0.1, y - s * 1.3);
+      ctx.lineTo(x - s * 0.1, y - s * 0.3);
+      ctx.fill();
+    }
+    if (!word) return;
+    ctx.font = "600 12px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText(state === "restoring" ? "Restoring" : state === "forking" ? "Forking" : "Failed", x, y + s + 5);
+    ctx.textAlign = "left";
+  }
+
+  /** A picture filling its cell, cut about its middle where the shapes differ; its blocks stay sharp when they are larger than a pixel. */
+  private picture(ctx: CanvasRenderingContext2D, image: HTMLCanvasElement, b: Box, alpha: number): void {
+    const side = Math.min(image.width / b.w, image.height / b.h);
+    const [w, h] = [b.w * side, b.h * side];
+    ctx.globalAlpha = alpha;
+    ctx.imageSmoothingEnabled = side > ctx.getTransform().a;
+    ctx.drawImage(image, (image.width - w) / 2, (image.height - h) / 2, w, h, b.x, b.y, b.w, b.h);
+    ctx.globalAlpha = 1;
+  }
+
   /** A server that is back sends one ring out over its neighbours. */
   private rings(ctx: CanvasRenderingContext2D, p: FieldPaint, now: number): void {
-    if (this.flashes.size === 0) return;
+    if (this.flashes.size === 0 || this.flashes.size > RINGS_MAX) return;
     p.cells.forEach((c, i) => {
       const at = this.flashes.get(c.n);
       if (at === undefined) return;
