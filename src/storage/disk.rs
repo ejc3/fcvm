@@ -964,6 +964,7 @@ pub struct DiskManager {
     vm_id: String,
     base_rootfs: PathBuf,
     vm_dir: PathBuf,
+    inline_blocking: bool,
 }
 
 impl DiskManager {
@@ -972,7 +973,13 @@ impl DiskManager {
             vm_id,
             base_rootfs,
             vm_dir,
+            inline_blocking: false,
         }
+    }
+
+    pub(in crate::storage) fn with_inline_blocking(mut self, inline_blocking: bool) -> Self {
+        self.inline_blocking = inline_blocking;
+        self
     }
 
     /// Create a CoW disk from base rootfs using btrfs reflinks
@@ -1014,9 +1021,7 @@ impl DiskManager {
         let reflink_slot = match base_dir {
             Some(dir) => {
                 let dir = dir.to_path_buf();
-                tokio::task::spawn_blocking(move || reflink_slot_while_a_create_runs(&dir))
-                    .await
-                    .context("reflink decision task panicked")?
+                reflink_slot_while_a_create_runs(&dir)
             }
             None => None,
         };
@@ -1044,7 +1049,7 @@ impl DiskManager {
                         %error,
                         "subvolume snapshot of the snapshot's disk directory failed; reflinking the disk instead"
                     );
-                    if let Err(error) = fs::remove_dir_all(&self.vm_dir).await {
+                    if let Err(error) = std::fs::remove_dir_all(&self.vm_dir) {
                         if error.kind() != std::io::ErrorKind::NotFound {
                             return Err(error).with_context(|| {
                                 format!("removing the failed snapshot at {}", self.vm_dir.display())
@@ -1060,13 +1065,27 @@ impl DiskManager {
             // While a create runs the directory is a plain one: an empty subvolume's create
             // waits out what the create has dirtied, as a subvolume snapshot does (#2338).
             if reflinked_from_snapshot_disks && reflink_slot.is_none() {
-                create_reflink_target_dir(&self.vm_dir)
-                    .await
-                    .context("creating VM directory")?;
+                if self.inline_blocking {
+                    if let Some(parent) = self.vm_dir.parent() {
+                        crate::paths::ensure_dir(parent)
+                            .with_context(|| format!("creating {}", parent.display()))?;
+                    }
+                    if let Err(error) = create_subvolume_blocking(&self.vm_dir) {
+                        debug!(
+                            dir = %self.vm_dir.display(),
+                            %error,
+                            "not a btrfs subvolume; created as a directory"
+                        );
+                        crate::paths::ensure_dir(&self.vm_dir)
+                            .with_context(|| format!("creating {}", self.vm_dir.display()))?;
+                    }
+                } else {
+                    create_reflink_target_dir(&self.vm_dir)
+                        .await
+                        .context("creating VM directory")?;
+                }
             } else {
-                crate::paths::ensure_dir_async(&self.vm_dir)
-                    .await
-                    .context("creating VM directory")?;
+                crate::paths::ensure_dir(&self.vm_dir).context("creating VM directory")?;
             }
             info!(
                 base = %self.base_rootfs.display(),
@@ -1075,9 +1094,13 @@ impl DiskManager {
             );
 
             let (base, disk) = (self.base_rootfs.clone(), disk_path.clone());
-            let cloned = tokio::task::spawn_blocking(move || reflink_file(&base, &disk))
-                .await
-                .context("reflink task panicked")?;
+            let cloned = if self.inline_blocking {
+                reflink_file(&base, &disk)
+            } else {
+                tokio::task::spawn_blocking(move || reflink_file(&base, &disk))
+                    .await
+                    .context("reflink task panicked")?
+            };
 
             if let Err(error) = cloned {
                 // No copy fallback. A reflink that silently becomes a copy is
@@ -1127,25 +1150,26 @@ impl DiskManager {
     /// exist yet, and give the base disk `disk_path`'s name.
     async fn snapshot_base_subvolume(&self, base_dir: &Path, disk_path: &Path) -> Result<()> {
         if let Some(parent) = self.vm_dir.parent() {
-            crate::paths::ensure_dir_async(parent)
-                .await
+            crate::paths::ensure_dir(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
-        snapshot_subvolume(base_dir, &self.vm_dir)
-            .await
-            .with_context(|| {
-                format!(
-                    "snapshotting the subvolume {} as {}",
-                    base_dir.display(),
-                    self.vm_dir.display()
-                )
-            })?;
+        let snapshotted = if self.inline_blocking {
+            snapshot_subvolume_blocking(base_dir, &self.vm_dir)
+        } else {
+            snapshot_subvolume(base_dir, &self.vm_dir).await
+        };
+        snapshotted.with_context(|| {
+            format!(
+                "snapshotting the subvolume {} as {}",
+                base_dir.display(),
+                self.vm_dir.display()
+            )
+        })?;
         let source_name = self
             .base_rootfs
             .file_name()
             .context("base rootfs has no file name")?;
-        fs::rename(self.vm_dir.join(source_name), disk_path)
-            .await
+        std::fs::rename(self.vm_dir.join(source_name), disk_path)
             .context("naming the clone's disk")?;
         Ok(())
     }

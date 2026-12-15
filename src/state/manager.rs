@@ -1,7 +1,6 @@
 use anyhow::{bail, Context, Result};
 use nix::fcntl::{Flock, FlockArg};
 use std::path::{Path, PathBuf};
-use tokio::fs;
 
 use super::types::VmState;
 
@@ -1108,9 +1107,7 @@ impl StateManager {
         // owner and mode; any other directory a caller names is made here.
         self.bind_runtime_dir(crate::runtime_dir::Access::Write)?;
         if std::fs::symlink_metadata(self.dir()).is_err() {
-            crate::paths::ensure_dir_async(self.dir())
-                .await
-                .context("creating state directory")?;
+            crate::paths::ensure_dir(self.dir()).context("creating state directory")?;
             use std::os::unix::fs::PermissionsExt;
             // Whatever the umask: root and the store's owner both list this directory.
             let _ = std::fs::set_permissions(self.dir(), std::fs::Permissions::from_mode(0o755));
@@ -1633,20 +1630,16 @@ impl StateManager {
     ///
     /// A claim that returns an error or whose future is dropped gives back what it made
     /// (`ClaimUndo`), so the name is free again while this process runs on. What there is
-    /// depends on the await it stopped at:
-    /// - `check_layout_for_write`, which waits only while it converts a store of layout 1:
+    /// depends on where it stopped:
+    /// - `check_layout_for_write`, which awaits only while it converts a store of layout 1:
     ///   nothing of the claim exists yet.
-    /// - the rename loop, while a dead holder's state is read and deleted (`load_state`,
-    ///   `delete_state`): the claim directory with this claim's token in it, which the undo
-    ///   removes. The slot holds no token of this claim. A dead holder's deletion left half
-    ///   done is finished by the next claim of the name or by the sweep.
+    /// - from creating the claim directory through publishing the state
+    ///   (`rename_claim_onto_slot`, `write_state`): synchronous, with no await, so a future
+    ///   drop cannot land there. An error or a panic there runs `ClaimUndo`, removing the
+    ///   claim directory, this claim's token, and the slot when that empties it; no state
+    ///   file or PID index entry exists before the state is published.
     /// - `maybe_sweep`, after the state is published: the claim is complete, and the VM
     ///   keeps its name and state until `delete_state`.
-    ///
-    /// From the rename onto the slot until the state is published there is no await
-    /// (`write_state`), so a drop cannot land there. An error or a panic there leaves this
-    /// claim's token in the slot, which the undo removes, with the slot when that empties it;
-    /// no state file or PID index entry exists before the state is published.
     pub async fn claim_name(&self, vm_state: &mut VmState) -> Result<()> {
         self.claim_name_with_hooks(vm_state, || {}, || {}).await
     }
@@ -1699,8 +1692,7 @@ impl StateManager {
             token: slot.join(token.file_name()),
             armed: true,
         };
-        self.rename_claim_onto_slot(&name, &token, &claim, &slot, before_rename)
-            .await?;
+        self.rename_claim_onto_slot(&name, &token, &claim, &slot, before_rename)?;
         after_rename();
 
         vm_state.pid = Some(pid);
@@ -1716,7 +1708,7 @@ impl StateManager {
 
     /// Build `claim` with `token` in it and rename it onto `slot`, removing a dead holder
     /// first. `Ok` means `slot` holds `token`.
-    async fn rename_claim_onto_slot(
+    fn rename_claim_onto_slot(
         &self,
         name: &str,
         token: &NameToken,
@@ -1823,12 +1815,12 @@ impl StateManager {
                     // never finds it beside the new VM. Only the state that still names
                     // this name and whose own owner is gone: the token says who claimed
                     // the name, not what the state file under that vm_id holds now.
-                    match self.load_state(&holder.vm_id).await {
+                    match self.load_state_sync(&holder.vm_id) {
                         Ok(state) if state.name.as_deref() == Some(name) => {
                             if owner_is_live(&state) {
                                 return Err(live(state.pid.unwrap_or(holder.pid), &state.vm_id));
                             }
-                            self.delete_state(&holder.vm_id).await.with_context(|| {
+                            self.delete_state_sync(&holder.vm_id).with_context(|| {
                                 format!(
                                     "deleting the state of exited VM {} that was named '{}'",
                                     holder.vm_id, name
@@ -2010,11 +2002,13 @@ impl StateManager {
 
     /// Load VM state
     pub async fn load_state(&self, vm_id: &str) -> Result<VmState> {
+        self.load_state_sync(vm_id)
+    }
+
+    fn load_state_sync(&self, vm_id: &str) -> Result<VmState> {
         self.check_layout_for_read()?;
         let state_file = self.state_file(vm_id);
-        let state_json = fs::read_to_string(&state_file)
-            .await
-            .context("reading VM state")?;
+        let state_json = std::fs::read_to_string(&state_file).context("reading VM state")?;
         let state: VmState = serde_json::from_str(&state_json).context("parsing VM state")?;
         Ok(state)
     }
@@ -2032,6 +2026,10 @@ impl StateManager {
     /// back after the lock is released (`release_name`), which takes no lock: a lookup by
     /// name never finds the name free while the VM is still listed.
     pub async fn delete_state(&self, vm_id: &str) -> Result<()> {
+        self.delete_state_sync(vm_id)
+    }
+
+    fn delete_state_sync(&self, vm_id: &str) -> Result<()> {
         self.check_layout_for_read()?;
         LOOPBACK_LEASES
             .lock()
@@ -2049,8 +2047,7 @@ impl StateManager {
         // Who the VM is, for its index entries. A VM's name and PID are set by its claim
         // and never change, so this read needs no lock. With no readable state there is
         // nothing to look up by; the sweep removes any entry left behind.
-        let known = fs::read_to_string(&state_file)
-            .await
+        let known = std::fs::read_to_string(&state_file)
             .ok()
             .and_then(|json| serde_json::from_str::<VmState>(&json).ok());
         tracing::debug!(
@@ -2064,9 +2061,9 @@ impl StateManager {
         let flock = lock_state_file(&lock_file, FlockArg::LockExclusive)
             .context("acquiring exclusive lock for state delete")?;
 
-        let result = async {
+        let result = (|| {
             // Delete state file - ignore NotFound (concurrent cleanup)
-            match fs::remove_file(&state_file).await {
+            match std::fs::remove_file(&state_file) {
                 Ok(()) => {
                     tracing::debug!(
                         vm_id = vm_id,
@@ -2103,8 +2100,7 @@ impl StateManager {
             remove_if_exists(&lock_file).context("deleting VM state lock")?;
 
             Ok(())
-        }
-        .await;
+        })();
 
         flock
             .unlock()
@@ -2735,11 +2731,11 @@ impl StateManager {
             .context("acquiring exclusive lock for state update")?;
 
         // CRITICAL: Hold lock across entire read-modify-write
-        let result: Result<Option<VmState>> = async {
+        let result: Result<Option<VmState>> = (|| {
             // Load current state. The file may have been deleted while we
-            // waited for the lock (delete_state holds the same lock) — treat
+            // waited for the lock (delete_state holds the same lock) - treat
             // that as "nothing to update" rather than recreating it.
-            let state_json = match fs::read_to_string(&state_file).await {
+            let state_json = match std::fs::read_to_string(&state_file) {
                 Ok(json) => json,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     // We may have reopened the lock after a deleter retired
@@ -2769,8 +2765,7 @@ impl StateManager {
 
             // Write to temp file
             let state_json = serde_json::to_string_pretty(&state)?;
-            fs::write(&temp_file, &state_json)
-                .await
+            std::fs::write(&temp_file, &state_json)
                 .context("writing temp state file for update")?;
 
             // Set permissions (world-readable so non-root can list VMs)
@@ -2778,8 +2773,7 @@ impl StateManager {
             {
                 use std::os::unix::fs::PermissionsExt;
                 let permissions = std::fs::Permissions::from_mode(0o644);
-                tokio::fs::set_permissions(&temp_file, permissions)
-                    .await
+                std::fs::set_permissions(&temp_file, permissions)
                     .context("setting file permissions on state file")?;
             }
 
@@ -2788,8 +2782,7 @@ impl StateManager {
                 .context("renaming temp state file for update")?;
 
             Ok(Some(state))
-        }
-        .await;
+        })();
 
         // Release lock (held until this point)
         // NOTE: We intentionally do NOT delete lock files - see allocate_loopback_ip comment
@@ -2819,8 +2812,8 @@ impl StateManager {
         else {
             return Ok(None);
         };
-        let result: Result<Option<T>> = async {
-            let state_json = match fs::read_to_string(&state_file).await {
+        let result: Result<Option<T>> = (|| {
+            let state_json = match std::fs::read_to_string(&state_file) {
                 Ok(json) => json,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(e) => return Err(e).context("reading VM state under its lock"),
@@ -2828,8 +2821,7 @@ impl StateManager {
             let state: VmState =
                 serde_json::from_str(&state_json).context("parsing VM state under its lock")?;
             Ok(Some(inspect(&state)))
-        }
-        .await;
+        })();
         flock
             .unlock()
             .map_err(|(_, err)| err)
@@ -3850,15 +3842,81 @@ mod tests {
         None
     }
 
-    /// A claim whose future is dropped at any of its awaits leaves nothing of itself, so this
-    /// process can claim the name again at once under another vm_id. The slot is held by a
-    /// dead holder, so the claim reads and deletes that holder's state before its rename,
-    /// which are its awaits. Each round polls a new claim one time more than the last and
-    /// drops it, until a round lets it complete; that claim keeps its name.
+    /// A claim aborted or dropped before its state is published leaves nothing of itself,
+    /// so this process can claim the name again at once under another vm_id.
+    ///
+    /// Covers both halves of `ClaimUndo`:
+    /// 1. Unwinding at `before_rename` (claim directory created, not yet renamed) and at
+    ///    `after_rename` (token renamed into the slot, state not yet written) leaves no
+    ///    claim directory, token, empty slot, state file, or PID index entry.
+    /// 2. Polling `claim_name` with a dead holder completes on its first poll (zero awaits
+    ///    between creating the claim directory and publishing state); if any future change
+    ///    adds an await, dropping after each poll must also leave nothing behind.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_claim_dropped_at_any_await_leaves_nothing_of_it() {
         let me = std::process::id();
-        let mut dropped = 0;
+        let assert_clean_and_reclaimable = |manager: &StateManager, label: &str| {
+            let bucket = manager.name_slot("dropped").parent().unwrap().to_path_buf();
+            let claims: Vec<String> = std::fs::read_dir(&bucket)
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.file_name().into_string().unwrap())
+                .filter(|name| name.starts_with(CLAIM_PREFIX))
+                .collect();
+            assert!(
+                claims.is_empty(),
+                "a claim {label} left its claim directory: {claims:?}"
+            );
+            let tokens = tokens_of(manager, "dropped");
+            assert!(
+                !tokens.iter().any(|token| token.ends_with(".vm-dropped")),
+                "a claim {label} left its token: {tokens:?}"
+            );
+            assert!(
+                !manager.state_file("vm-dropped").exists()
+                    && !manager.pid_entry(me, "vm-dropped").exists(),
+                "a claim {label} left a state or a PID index entry"
+            );
+        };
+
+        // Exercise ClaimUndo::drop at both seams (pre-rename claim dir and post-rename token).
+        for seam in ["before_rename", "after_rename"] {
+            let dir = tempfile::tempdir().unwrap();
+            let manager = StateManager::new(dir.path().to_path_buf());
+            let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut vm = named_state("vm-dropped", "dropped");
+                let _ = poll_then_drop(
+                    manager.claim_name_with_hooks(
+                        &mut vm,
+                        || {
+                            if seam == "before_rename" {
+                                panic!("abort at {seam}");
+                            }
+                        },
+                        || {
+                            if seam == "after_rename" {
+                                panic!("abort at {seam}");
+                            }
+                        },
+                    ),
+                    1,
+                );
+            }));
+            assert!(unwind.is_err(), "expected unwind at {seam}");
+            assert_clean_and_reclaimable(&manager, &format!("aborted at {seam}"));
+            assert!(
+                !manager.name_slot("dropped").exists(),
+                "a claim aborted at {seam} left an empty slot"
+            );
+            let mut next = named_state("vm-next", "dropped");
+            manager
+                .claim_name(&mut next)
+                .await
+                .unwrap_or_else(|error| panic!("after a claim aborted at {seam}: {error:#}"));
+            manager.delete_state("vm-next").await.unwrap();
+        }
+
+        // Poll-and-drop across any await points (with a dead holder in the slot).
         for polls in 1..=32 {
             let dir = tempfile::tempdir().unwrap();
             let manager = StateManager::new(dir.path().to_path_buf());
@@ -3872,9 +3930,9 @@ mod tests {
             let mut vm = named_state("vm-dropped", "dropped");
             if let Some(claimed) = poll_then_drop(manager.claim_name(&mut vm), polls) {
                 claimed.unwrap();
-                assert!(
-                    dropped > 0,
-                    "the claim completed at its first poll, so no await was dropped"
+                assert_eq!(
+                    polls, 1,
+                    "rename_claim_onto_slot + write_state are synchronous and must complete on the first poll"
                 );
                 assert_eq!(
                     tokens_of(&manager, "dropped"),
@@ -3887,29 +3945,8 @@ mod tests {
                 );
                 return;
             }
-            dropped = polls;
 
-            let bucket = manager.name_slot("dropped").parent().unwrap().to_path_buf();
-            let claims: Vec<String> = std::fs::read_dir(&bucket)
-                .unwrap()
-                .flatten()
-                .map(|entry| entry.file_name().into_string().unwrap())
-                .filter(|name| name.starts_with(CLAIM_PREFIX))
-                .collect();
-            assert!(
-                claims.is_empty(),
-                "a claim dropped after {polls} polls left its claim directory: {claims:?}"
-            );
-            let tokens = tokens_of(&manager, "dropped");
-            assert!(
-                !tokens.iter().any(|token| token.ends_with(".vm-dropped")),
-                "a claim dropped after {polls} polls left its token: {tokens:?}"
-            );
-            assert!(
-                !manager.state_file("vm-dropped").exists()
-                    && !manager.pid_entry(me, "vm-dropped").exists(),
-                "a claim dropped after {polls} polls left a state or a PID index entry"
-            );
+            assert_clean_and_reclaimable(&manager, &format!("dropped after {polls} polls"));
             let mut next = named_state("vm-next", "dropped");
             manager.claim_name(&mut next).await.unwrap_or_else(|error| {
                 panic!("after a claim dropped after {polls} polls: {error:#}")
@@ -5484,5 +5521,216 @@ mod tests {
         state.pid = Some(std::process::id());
         state.pid_start_time = crate::utils::process_start_time(std::process::id());
         assert!(owner_is_live(&state), "this test process is live");
+    }
+
+    #[repr(C)]
+    struct SockFilter {
+        code: u16,
+        jt: u8,
+        jf: u8,
+        k: u32,
+    }
+
+    #[repr(C)]
+    struct SockFprog {
+        len: u16,
+        filter: *const SockFilter,
+    }
+
+    fn forbid_thread_creation_with_eperm() {
+        const BPF_LD: u16 = 0x00;
+        const BPF_W: u16 = 0x00;
+        const BPF_ABS: u16 = 0x20;
+        const BPF_JMP: u16 = 0x05;
+        const BPF_JEQ: u16 = 0x10;
+        const BPF_K: u16 = 0x00;
+        const BPF_RET: u16 = 0x06;
+        const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+        const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+        const SECCOMP_MODE_FILTER: libc::c_ulong = 2;
+
+        let filter = [
+            SockFilter {
+                code: BPF_LD | BPF_W | BPF_ABS,
+                jt: 0,
+                jf: 0,
+                k: 0,
+            },
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 1,
+                jf: 0,
+                k: libc::SYS_clone3 as u32,
+            },
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 0,
+                jf: 1,
+                k: libc::SYS_clone as u32,
+            },
+            SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ERRNO | (libc::EPERM as u32),
+            },
+            SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ALLOW,
+            },
+        ];
+        let prog = SockFprog {
+            len: filter.len() as u16,
+            filter: filter.as_ptr(),
+        };
+        // SAFETY: installing a valid read-only BPF seccomp filter on this test child thread.
+        unsafe {
+            assert_eq!(
+                libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0),
+                0,
+                "PR_SET_NO_NEW_PRIVS: {}",
+                std::io::Error::last_os_error()
+            );
+            assert_eq!(
+                libc::prctl(
+                    libc::PR_SET_SECCOMP,
+                    SECCOMP_MODE_FILTER,
+                    &prog as *const SockFprog,
+                    0,
+                    0
+                ),
+                0,
+                "PR_SET_SECCOMP: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+
+    /// Hot single-VM state operations (`save_state`, `load_state`, `update_state`,
+    /// `delete_state`) and runtime-dir removal must not spawn Tokio blocking-pool OS threads
+    /// (`clone`/`clone3`), which contend on kernel `tasklist_lock` at high start rates.
+    #[test]
+    fn state_lifecycle_and_runtime_dir_spawn_no_os_threads() {
+        const CHILD_ENV: &str = "FCVM_TEST_NO_CLONE_STATE_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            use clap::Parser;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let runtime_dir = dir.path().join("vm-runtime");
+            std::fs::create_dir_all(&runtime_dir).expect("mkdir runtime_dir");
+            std::fs::write(runtime_dir.join("marker"), b"ok").expect("write marker");
+            let cli = crate::cli::Cli::try_parse_from([
+                "fcvm", "snapshot", "run", "--pid", "1", "--name", "c",
+            ])
+            .expect("parse snapshot run CLI");
+
+            forbid_thread_creation_with_eperm();
+
+            let rt = crate::cli::build_runtime(&cli.cmd)
+                .expect("build_runtime for snapshot run must not spawn OS worker threads");
+
+            rt.block_on(async {
+                let manager = StateManager::new(dir.path().to_path_buf());
+                manager.init().await.expect("init");
+                let state = named_state("vm-noclone", "noclone-slot");
+                manager.save_state(&state).await.expect("save_state");
+                let loaded = manager.load_state("vm-noclone").await.expect("load_state");
+                assert_eq!(loaded.vm_id, "vm-noclone");
+                let updated = manager
+                    .update_state("vm-noclone", |s| {
+                        s.health_status = crate::state::HealthStatus::Healthy;
+                    })
+                    .await
+                    .expect("update_state")
+                    .expect("state existed");
+                assert_eq!(updated.health_status, crate::state::HealthStatus::Healthy);
+                manager
+                    .delete_state("vm-noclone")
+                    .await
+                    .expect("delete_state");
+                crate::commands::common::remove_runtime_dir(&runtime_dir)
+                    .await
+                    .expect("remove_runtime_dir");
+                assert!(!runtime_dir.exists());
+
+                let ensured = dir.path().join("ensured/nested");
+                crate::paths::ensure_dir_async(&ensured)
+                    .await
+                    .expect("ensure_dir_async");
+                assert!(ensured.is_dir());
+
+                let vm_id = "vm-0123456789abcdef0123456789abcdef";
+                let data_dir = dir.path().join("data");
+                let vm_disks_dir = crate::paths::vm_disk_dir_under(&data_dir, vm_id).join("disks");
+                std::fs::create_dir_all(&vm_disks_dir).expect("mkdir vm_disks");
+                let rootfs = vm_disks_dir.join("rootfs.raw");
+                std::fs::write(&rootfs, b"disk").expect("write rootfs");
+                let store = crate::storage::vm_disks::VmDiskStore::open(
+                    &data_dir,
+                    crate::utils::effective_uid(),
+                );
+                let taken = store
+                    .take_inline(vm_id, &rootfs)
+                    .await
+                    .expect("take_inline");
+                assert_eq!(taken.rootfs, rootfs);
+                store.retire(vm_id).await.expect("retire");
+                assert!(!vm_disks_dir.exists());
+
+                crate::storage::cleaner::drop_deleted_subvolumes_async(dir.path()).await;
+
+                let snaps = dir.path().join("snapshots");
+                let snap_dir = snaps.join("snap1");
+                std::fs::create_dir_all(&snap_dir).expect("mkdir snap1");
+                let snap_json = r#"{
+                    "name": "snap1",
+                    "vm_id": "vm-src",
+                    "generation_id": "5d2cb020-b470-498d-a252-f6b6ca75b712",
+                    "network_boundary_version": 1,
+                    "container_start_version": 1,
+                    "source_vsock_socket_path": "/source/vsock.sock",
+                    "memory_path": "/m",
+                    "vmstate_path": "/v",
+                    "disk_path": "/d",
+                    "created_at": "2024-01-15T10:30:00Z",
+                    "snapshot_type": "User",
+                    "kind": "Full",
+                    "metadata": {
+                        "image": "alpine:latest",
+                        "vcpu": 1,
+                        "memory_mib": 128,
+                        "network_config": { "tap_device": "tap0", "guest_mac": "AA:BB:CC:DD:EE:FF" }
+                    }
+                }"#;
+                std::fs::write(snap_dir.join("config.json"), snap_json).expect("write config.json");
+                let snap_mgr = crate::storage::snapshot::SnapshotManager::new(snaps);
+                let (loaded_cfg, _gen) = snap_mgr
+                    .load_snapshot_with_generation("snap1")
+                    .await
+                    .expect("load_snapshot_with_generation");
+                assert_eq!(loaded_cfg.name, "snap1");
+            });
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("current_exe");
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "state::manager::tests::state_lifecycle_and_runtime_dir_spawn_no_os_threads",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .env_remove("FCVM_RUNTIME_WORKERS")
+            .output()
+            .expect("spawn seccomp child");
+        assert!(
+            output.status.success(),
+            "child test failed ({}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
     }
 }

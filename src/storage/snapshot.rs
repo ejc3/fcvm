@@ -603,9 +603,7 @@ impl SnapshotManager {
             anyhow::bail!("snapshot '{}' not found", name);
         }
 
-        let metadata_json = fs::read(&metadata_path)
-            .await
-            .context("reading snapshot metadata")?;
+        let metadata_json = std::fs::read(&metadata_path).context("reading snapshot metadata")?;
 
         let config = parse_snapshot_config(name, &metadata_json)?;
         let generation = SnapshotGeneration::from_config(&config, &metadata_json);
