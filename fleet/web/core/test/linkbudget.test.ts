@@ -260,6 +260,16 @@ describe("LinkBudget for the phones", () => {
     expect(phonesQuality(2, b.budgetBps)).toBe("std");
   });
 
+  it("does not hold a restart from before a step up against the new rung", () => {
+    const b = new LinkBudget(PHONES_LINK);
+    b.observe(phones(0, [{}]));
+    // one passing stall on the lowest rung, then on time
+    for (let at = 500; at < PHONES_UP_AFTER_MS; at += 500) b.observe(phones(at, [{ restarts: 1 }]));
+    expect(phonesQuality(1, b.observe(phones(PHONES_UP_AFTER_MS, [{ restarts: 1 }])))).toBe("std");
+    expect(phonesQuality(1, b.observe(phones(PHONES_UP_AFTER_MS + 500, [{ restarts: 1 }])))).toBe("std");
+    expect(phonesQuality(1, b.observe(phones(PHONES_UP_AFTER_MS + 1000, [{ restarts: 2 }])))).toBe("lo");
+  });
+
   it("steps down for a phone opened alone, from the rung its stream needs", () => {
     const { b, at } = climbed(4);
     expect(b.budgetBps).toBe(4 * STD);

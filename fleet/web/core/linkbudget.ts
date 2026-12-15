@@ -145,6 +145,11 @@ export class LinkBudget {
     this.holdMs = Math.min(HOLD_MAX_MS, this.holdMs * 2);
     this.rung = failed - 1;
     this.steppedDownAt = r.at;
+    this.forgetRestarts();
+  }
+
+  /** Restarts are evidence about the rung they happened on, not the next one. */
+  private forgetRestarts(): void {
     for (const x of this.restarts.values()) x.at = [];
   }
 
@@ -216,6 +221,7 @@ export class LinkBudget {
       this.rung = next;
       this.onTimeSince = r.at;
       this.steppedUpAt = r.at;
+      this.forgetRestarts();
     }
     return this.budgetBps;
   }
