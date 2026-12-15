@@ -122,6 +122,25 @@ impl VmDiskStore {
     /// Errors: no space, `source` missing, a reflink refused. The disk directory itself is the
     /// caller's to have made (`crate::paths::create_vm_disk_dir`).
     pub async fn take(&self, vm_id: &str, source: &Path) -> anyhow::Result<VmDisk> {
+        self.take_with(vm_id, source, true).await
+    }
+
+    /// Like [`Self::take`], but executes blocking disk operations inline on the
+    /// calling thread instead of spawning Tokio blocking-pool threads.
+    ///
+    /// Intended for sequential single-VM restore paths (pooled-namespace and
+    /// routed clones) where no other async task runs concurrently with disk
+    /// creation.
+    pub async fn take_inline(&self, vm_id: &str, source: &Path) -> anyhow::Result<VmDisk> {
+        self.take_with(vm_id, source, false).await
+    }
+
+    async fn take_with(
+        &self,
+        vm_id: &str,
+        source: &Path,
+        offload_blocking: bool,
+    ) -> anyhow::Result<VmDisk> {
         let dir = self.disk_dir(vm_id)?;
         let disks = dir.join(DISKS);
         let (rootfs, made) = crate::storage::disk::DiskManager::new(
@@ -129,6 +148,7 @@ impl VmDiskStore {
             source.to_path_buf(),
             disks.clone(),
         )
+        .with_inline_blocking(!offload_blocking)
         .create_cow_disk()
         .await?;
         let origin = match made {
@@ -139,7 +159,7 @@ impl VmDiskStore {
             // subvolume too (one created empty), so being a subvolume says nothing.
             Made::Present => {
                 let source_dir = source.parent().map(Path::to_path_buf);
-                let snapshot = tokio::task::spawn_blocking(move || {
+                let check_snapshot = move || {
                     let ids = crate::storage::disk::subvolume_ids;
                     source_dir.is_some_and(|dir| {
                         crate::storage::disk::is_btrfs_subvolume(&disks)
@@ -148,9 +168,14 @@ impl VmDiskStore {
                                 (Ok(made), Ok(from)) if made.parent_uuid == from.uuid
                             )
                     })
-                })
-                .await
-                .context("the disk origin task")?;
+                };
+                let snapshot = if offload_blocking {
+                    tokio::task::spawn_blocking(check_snapshot)
+                        .await
+                        .context("the disk origin task")?
+                } else {
+                    check_snapshot()
+                };
                 if snapshot {
                     Origin::Snapshot
                 } else {
@@ -168,16 +193,11 @@ impl VmDiskStore {
     /// Errors when the directory cannot be removed. A directory already gone is not an error.
     pub async fn retire(&self, vm_id: &str) -> anyhow::Result<()> {
         let dir = self.disk_dir(vm_id)?;
-        let path = dir.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::storage::disk_dir::make_removable(&path);
-            match std::fs::remove_dir_all(&path) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                other => other,
-            }
-        })
-        .await
-        .context("the retire task")?
+        crate::storage::disk_dir::make_removable(&dir);
+        match std::fs::remove_dir_all(&dir) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
         .with_context(|| format!("removing VM directory {}", dir.display()))
     }
 

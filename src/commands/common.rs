@@ -1934,36 +1934,108 @@ fn find_cloud_hypervisor_in(
     }
 }
 
-/// Parse Firecracker version from --version output
+/// Parse Firecracker version from `--version` output without compiling a `Regex`.
 ///
-/// Expected format: "Firecracker v1.14.0" or similar
+/// Matches the leftmost `v?(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?`
+/// occurrence (e.g. `"Firecracker v1.17.0-dev+fcvm.drive-overrides"`).
 pub(crate) fn parse_firecracker_version(output: &str) -> Result<FirecrackerVersion> {
-    // Find version number pattern vX.Y.Z, with an optional pre-release suffix (-dev).
-    let version_re =
-        regex::Regex::new(r"v?(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?")
-            .context("invalid regex")?;
+    fn is_meta_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'.' || b == b'-'
+    }
 
-    let caps = version_re
-        .captures(output)
-        .context("could not parse Firecracker version from output")?;
+    let bytes = output.as_bytes();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let digit_start = if bytes[pos] == b'v' { pos + 1 } else { pos };
+        let mut i = digit_start;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == digit_start || i >= bytes.len() || bytes[i] != b'.' {
+            pos += 1;
+            continue;
+        }
+        let major_end = i;
+        i += 1;
+        let minor_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == minor_start || i >= bytes.len() || bytes[i] != b'.' {
+            pos += 1;
+            continue;
+        }
+        let minor_end = i;
+        i += 1;
+        let patch_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == patch_start {
+            pos += 1;
+            continue;
+        }
+        let patch_end = i;
 
-    let major: u32 = caps[1].parse().context("invalid major version")?;
-    let minor: u32 = caps[2].parse().context("invalid minor version")?;
-    let patch: u32 = caps[3].parse().context("invalid patch version")?;
+        let major: u32 = output[digit_start..major_end]
+            .parse()
+            .context("invalid major version")?;
+        let minor: u32 = output[minor_start..minor_end]
+            .parse()
+            .context("invalid minor version")?;
+        let patch: u32 = output[patch_start..patch_end]
+            .parse()
+            .context("invalid patch version")?;
 
-    let build: Vec<&str> = caps
-        .get(5)
-        .map(|build| build.as_str()[1..].split('.').collect())
-        .unwrap_or_default();
-    Ok(FirecrackerVersion {
-        release: (major, minor, patch),
-        prerelease: caps.get(4).is_some(),
-        drive_overrides: build.first() == Some(&"fcvm") && build.contains(&"drive-overrides"),
-        numa_window: build.first() == Some(&"fcvm") && build.contains(&"numa-window"),
-        write_set: build.first() == Some(&"fcvm") && build.contains(&"write-set"),
-        tap_fd: build.first() == Some(&"fcvm") && build.contains(&"tap-fd"),
-        block_queues: build.first() == Some(&"fcvm") && build.contains(&"block-queues"),
-    })
+        let prerelease = if i + 1 < bytes.len() && bytes[i] == b'-' && is_meta_byte(bytes[i + 1]) {
+            i += 1;
+            while i < bytes.len() && is_meta_byte(bytes[i]) {
+                i += 1;
+            }
+            true
+        } else {
+            false
+        };
+
+        let build_slice = if i + 1 < bytes.len() && bytes[i] == b'+' && is_meta_byte(bytes[i + 1]) {
+            let start = i + 1;
+            i = start;
+            while i < bytes.len() && is_meta_byte(bytes[i]) {
+                i += 1;
+            }
+            &output[start..i]
+        } else {
+            ""
+        };
+
+        let mut build = build_slice.split('.');
+        let is_fcvm = build.next() == Some("fcvm");
+        let (mut drive_overrides, mut numa_window, mut write_set, mut tap_fd, mut block_queues) =
+            (false, false, false, false, false);
+        if is_fcvm {
+            for tag in build {
+                match tag {
+                    "drive-overrides" => drive_overrides = true,
+                    "numa-window" => numa_window = true,
+                    "write-set" => write_set = true,
+                    "tap-fd" => tap_fd = true,
+                    "block-queues" => block_queues = true,
+                    _ => {}
+                }
+            }
+        }
+        return Ok(FirecrackerVersion {
+            release: (major, minor, patch),
+            prerelease,
+            drive_overrides,
+            numa_window,
+            write_set,
+            tap_fd,
+            block_queues,
+        });
+    }
+
+    anyhow::bail!("could not parse Firecracker version from output")
 }
 
 /// A Firecracker build's version, from its `--version` output.
@@ -4366,7 +4438,7 @@ async fn prepare_clone_substrate(
         }
 
         let disk = disk_store_of(disk_dir, vm_id)?
-            .take(vm_id, &restore_config.source_disk_path)
+            .take_inline(vm_id, &restore_config.source_disk_path)
             .await
             .context("creating CoW disk from snapshot")?;
         rootfs_path = disk.rootfs;
@@ -4385,7 +4457,7 @@ async fn prepare_clone_substrate(
         // and its pasta exist. The VMM enters it through the descriptors the pool sent and
         // keeps the lease open for as long as it runs.
         let disk = disk_store_of(disk_dir, vm_id)?
-            .take(vm_id, &restore_config.source_disk_path)
+            .take_inline(vm_id, &restore_config.source_disk_path)
             .await
             .context("creating CoW disk from snapshot")?;
         rootfs_path = disk.rootfs;
@@ -4462,7 +4534,7 @@ async fn prepare_clone_substrate(
             namespace.namespace_id = Some(ns_id.to_string());
         }
         let disk = disk_store_of(disk_dir, vm_id)?
-            .take(vm_id, &restore_config.source_disk_path)
+            .take_inline(vm_id, &restore_config.source_disk_path)
             .await
             .context("creating CoW disk from snapshot")?;
         rootfs_path = disk.rootfs;
@@ -4618,7 +4690,7 @@ pub(crate) async fn remove_vm_dirs(runtime_dir: &Path, disk_dir: &Path) -> Resul
 
 /// Remove a VM's runtime directory. A missing directory is not an error.
 pub(crate) async fn remove_runtime_dir(dir: &Path) -> Result<()> {
-    match tokio::fs::remove_dir_all(dir).await {
+    match std::fs::remove_dir_all(dir) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => {
@@ -15740,6 +15812,64 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             assert!(
                 !parse_firecracker_version(other).unwrap().write_set,
                 "{other}"
+            );
+        }
+    }
+
+    /// Differential check: the hand-written `parse_firecracker_version` matches the exact
+    /// grammar of the reference regex without calling `Regex::new`.
+    #[test]
+    fn parse_firecracker_version_matches_reference_regex() {
+        let re = regex::Regex::new(r"v?(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?")
+            .unwrap();
+        let reference = |output: &str| -> Result<FirecrackerVersion> {
+            let caps = re
+                .captures(output)
+                .context("could not parse Firecracker version from output")?;
+            let major: u32 = caps[1].parse()?;
+            let minor: u32 = caps[2].parse()?;
+            let patch: u32 = caps[3].parse()?;
+            let build: Vec<&str> = caps
+                .get(5)
+                .map(|b| b.as_str()[1..].split('.').collect())
+                .unwrap_or_default();
+            Ok(FirecrackerVersion {
+                release: (major, minor, patch),
+                prerelease: caps.get(4).is_some(),
+                drive_overrides: build.first() == Some(&"fcvm")
+                    && build.contains(&"drive-overrides"),
+                numa_window: build.first() == Some(&"fcvm") && build.contains(&"numa-window"),
+                write_set: build.first() == Some(&"fcvm") && build.contains(&"write-set"),
+                tap_fd: build.first() == Some(&"fcvm") && build.contains(&"tap-fd"),
+                block_queues: build.first() == Some(&"fcvm") && build.contains(&"block-queues"),
+            })
+        };
+
+        let cases = [
+            "",
+            "no version here",
+            "v1.2",
+            "v1.2.",
+            "1.2.3",
+            "v1.2.3",
+            "vv1.2.3",
+            "Firecracker v1.14.0\n",
+            "Firecracker v1.17.0-dev+fcvm.drive-overrides.numa-window.write-set.tap-fd.block-queues\n",
+            "Firecracker v1.17.0+fcvm.drive-overrides\n",
+            "Firecracker v1.17.0-rc.1-2+fcvm.tap-fd\n",
+            "Firecracker v1.17.0-\n",
+            "Firecracker v1.17.0+\n",
+            "Firecracker v1.17.0-dev+\n",
+            "prefix 1.2.3.4 suffix",
+            "utf8 café v2.0.1-alpha+fcvm.block-queues end",
+            "99999999999999999999.1.2 v1.2.3",
+            "a.b.c v0.0.0+other.fcvm.tap-fd",
+        ];
+        for case in cases {
+            assert_eq!(
+                parse_firecracker_version(case).ok(),
+                reference(case).ok(),
+                "mismatch on input {case:?}"
             );
         }
     }

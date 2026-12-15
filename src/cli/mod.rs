@@ -20,15 +20,17 @@ pub fn default_log_filter(cmd: &Commands) -> &'static str {
 
 /// Worker threads for the tokio runtime of a command that runs one VM, or a short query.
 ///
-/// Tokio's default is one worker per CPU, 192 on a c8g.metal-48xl. A `snapshot run` clone
-/// needs a few: its tasks are its health monitor, its VM's console and its signal handlers, and
-/// its blocking work goes to the blocking pool, which this does not size. Every fork it makes
-/// (a `pre_exec` spawn) then copies the page tables and write-protects the pages of every
-/// worker's stack, and each later write by any of those threads is a copy-on-write fault with
-/// a broadcast TLB invalidation: `ptep_clear_flush` was 15.3% of all host samples while 128
-/// clones started at once (bench/start-rate). The memory server, the fleet commands and setup
-/// keep the default: they serve many peers or run parallel work.
-pub const VM_COMMAND_WORKERS: usize = 2;
+/// Tokio's default is one worker per CPU, 192 on a c9gd.metal-48xl. A `snapshot run` clone
+/// runs a single VM (health monitor, console, signal handler) and needs no background worker
+/// threads: `Builder::new_current_thread()` runs the reactor on the main thread with zero
+/// `tokio-rt-worker` clones/exits (which otherwise contend on kernel `tasklist_lock` and add
+/// `ptep_clear_flush` CoW faults on worker stacks after `fork()`). The memory server, fleet
+/// commands and setup keep the default multi-thread runtime.
+pub const VM_COMMAND_WORKERS: usize = 1;
+
+/// Cap on Tokio blocking-pool threads for `snapshot run`. Prevents overlapping
+/// blocking calls from spawning extra short-lived OS threads that contend on `tasklist_lock`.
+pub const VM_COMMAND_MAX_BLOCKING_THREADS: usize = 2;
 
 /// The worker count for `cmd`'s runtime, or `None` for tokio's default. `FCVM_RUNTIME_WORKERS`
 /// overrides it for any command (a positive integer; anything else is ignored), for measuring.
@@ -57,6 +59,40 @@ fn runtime_workers_with(cmd: &Commands, env: Option<&str>) -> Option<usize> {
     }
 }
 
+/// Build the Tokio runtime sized for `cmd`.
+///
+/// When [`runtime_workers`] returns `Some(1)`, uses `Builder::new_current_thread()` so zero
+/// background `tokio-rt-worker` threads are spawned. For `snapshot run`, also caps the
+/// blocking pool to [`VM_COMMAND_MAX_BLOCKING_THREADS`].
+pub fn build_runtime(cmd: &Commands) -> std::io::Result<tokio::runtime::Runtime> {
+    build_runtime_with(cmd, std::env::var("FCVM_RUNTIME_WORKERS").ok().as_deref())
+}
+
+fn build_runtime_with(
+    cmd: &Commands,
+    env: Option<&str>,
+) -> std::io::Result<tokio::runtime::Runtime> {
+    let workers = runtime_workers_with(cmd, env);
+    let mut builder = match workers {
+        Some(1) => tokio::runtime::Builder::new_current_thread(),
+        Some(n) => {
+            let mut b = tokio::runtime::Builder::new_multi_thread();
+            b.worker_threads(n);
+            b
+        }
+        None => tokio::runtime::Builder::new_multi_thread(),
+    };
+    if matches!(
+        cmd,
+        Commands::Snapshot(SnapshotArgs {
+            cmd: SnapshotCommands::Run(_),
+        })
+    ) {
+        builder.max_blocking_threads(VM_COMMAND_MAX_BLOCKING_THREADS);
+    }
+    builder.enable_all().build()
+}
+
 #[cfg(test)]
 mod runtime_workers_tests {
     use super::*;
@@ -83,6 +119,26 @@ mod runtime_workers_tests {
         );
     }
 
+    /// Single-VM commands build a current_thread runtime (zero background worker threads),
+    /// while an explicit FCVM_RUNTIME_WORKERS > 1 selects multi-thread with that worker count.
+    #[test]
+    fn single_vm_runtime_is_current_thread_and_spawns_no_worker_threads() {
+        let run = Cli::try_parse_from(["fcvm", "snapshot", "run", "--pid", "1", "--name", "c"])
+            .expect("parses");
+        let rt = build_runtime_with(&run.cmd, None).expect("build current_thread runtime");
+        assert_eq!(
+            rt.handle().runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::CurrentThread
+        );
+
+        let rt_multi = build_runtime_with(&run.cmd, Some("3")).expect("build 3-worker runtime");
+        assert_eq!(
+            rt_multi.handle().runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::MultiThread
+        );
+        assert_eq!(rt_multi.metrics().num_workers(), 3);
+    }
+
     /// The memory server serves every clone's faults, so it keeps one worker per CPU.
     #[test]
     fn the_memory_server_keeps_the_default() {
@@ -100,18 +156,17 @@ mod runtime_workers_tests {
         assert_eq!(workers(&run, Some("many")), Some(VM_COMMAND_WORKERS));
     }
 
-    /// main builds its runtime from runtime_workers, after parsing the command line.
+    /// main builds its runtime from build_runtime, after parsing the command line.
     #[test]
     fn main_sizes_its_runtime_from_the_command() {
         let main = include_str!("../main.rs");
         let parse = main
             .find("let cli = cli::Cli::parse();")
             .expect("main parses first");
-        let sized = main
-            .find("fcvm::cli::runtime_workers(&cli.cmd)")
-            .expect("main asks runtime_workers");
-        let built = main.find(".build()?").expect("main builds the runtime");
-        assert!(parse < sized && sized < built);
+        let built = main
+            .find("fcvm::cli::build_runtime(&cli.cmd)")
+            .expect("main builds runtime via build_runtime");
+        assert!(parse < built);
     }
 }
 

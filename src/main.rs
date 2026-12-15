@@ -96,11 +96,7 @@ fn main() -> Result<()> {
     // Parsed before the runtime exists, because the command decides the runtime's size.
     let cli = cli::Cli::parse();
 
-    let mut runtime = tokio::runtime::Builder::new_multi_thread();
-    if let Some(workers) = fcvm::cli::runtime_workers(&cli.cmd) {
-        runtime.worker_threads(workers);
-    }
-    runtime.enable_all().build()?.block_on(run(cli))
+    fcvm::cli::build_runtime(&cli.cmd)?.block_on(run(cli))
 }
 
 async fn run(cli: cli::Cli) -> Result<()> {
