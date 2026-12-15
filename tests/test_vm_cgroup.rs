@@ -523,6 +523,29 @@ fn dying_descendants(cgroup: &Path) -> Result<u64> {
         .context("parsing nr_dying_descendants")
 }
 
+/// Run `fcvm snapshot run` of a missing snapshot with its scope under `parent` (relative to
+/// the cgroup2 root) and its log to `stderr`: it enters its scope, fails and removes it.
+async fn start_under(parent: &str, stderr: std::process::Stdio) -> Result<()> {
+    let mut command = tokio::process::Command::new(common::find_fcvm_binary()?);
+    command
+        .args([
+            "snapshot",
+            "run",
+            "--snapshot",
+            "fcvm-cgroup-test-no-such-snapshot",
+        ])
+        .env(fcvm::cgroup::PARENT_ENV, parent)
+        .env("RUST_LOG", "fcvm=debug")
+        .stdout(std::process::Stdio::null())
+        .stderr(stderr);
+    common::set_test_pdeathsig(&mut command);
+    let status = command.status().await.context("running fcvm")?;
+    if status.success() {
+        bail!("a snapshot run of a missing snapshot succeeded");
+    }
+    Ok(())
+}
+
 /// A scope fcvm has removed does not stay behind as a dying cgroup (#2572). Each fcvm
 /// process charges pages that outlive it to its scope (its log, the store files it wrote,
 /// the snapshot memory a VMM wrote), so on a kernel that keeps a removed memory cgroup
@@ -541,29 +564,12 @@ async fn test_removed_scopes_leave_no_dying_memory_cgroup() -> Result<()> {
     let mut tree = TestTree { dirs: Vec::new() };
     tree.mkdir(parent.clone())?;
     let logs = tempfile::tempdir().context("making the logs' directory")?;
-    let fcvm = common::find_fcvm_binary()?;
     for n in 0..STARTS {
         let log_path = logs.path().join(format!("start-{n}.log"));
         let log = std::fs::File::create(&log_path)
             .with_context(|| format!("creating {}", log_path.display()))?;
-        let mut command = tokio::process::Command::new(&fcvm);
-        command
-            .args([
-                "snapshot",
-                "run",
-                "--snapshot",
-                "fcvm-cgroup-test-no-such-snapshot",
-            ])
-            .env(fcvm::cgroup::PARENT_ENV, &relative)
-            .env("RUST_LOG", "fcvm=debug")
-            .stdout(std::process::Stdio::null())
-            .stderr(log);
-        common::set_test_pdeathsig(&mut command);
-        let status = command.status().await.context("running fcvm")?;
+        start_under(&relative, log.into()).await?;
         let text = std::fs::read_to_string(&log_path)?;
-        if status.success() {
-            bail!("a snapshot run of a missing snapshot succeeded:\n{text}");
-        }
         // Each start must have made, entered and removed a scope with a memory controller,
         // or there is nothing to count.
         for line in ["entered the VM's cgroup", "removed the VM's cgroup"] {
@@ -583,6 +589,17 @@ async fn test_removed_scopes_leave_no_dying_memory_cgroup() -> Result<()> {
         "a scope is still listed in {}",
         parent.display()
     );
+    // The logs are dirty pages of the scopes' writeback, and a kernel that moves a removed
+    // cgroup's pages to its parent still keeps the cgroup while its writeback holds an inode
+    // it has not handed on. It hands them on when a later memory cgroup is removed, for the
+    // inodes already written back: in a guest of fcvm's kernel, 50 such cgroups stayed dying
+    // for the 90 s after their writeback ended, and went when the next ones were removed or
+    // at a sync. So: write everything back, then make and remove one memory cgroup with
+    // nothing charged to it, whose removal runs that hand-over (`wb_memcg_offline`).
+    nix::unistd::sync();
+    let trigger = parent.join("trigger");
+    std::fs::create_dir(&trigger).with_context(|| format!("creating {}", trigger.display()))?;
+    std::fs::remove_dir(&trigger).with_context(|| format!("removing {}", trigger.display()))?;
     // Freeing a removed cgroup is the kernel's work after the rmdir returns (an RCU grace
     // period and a work item), with no event to wait on, so the count is read until it is
     // zero. 120 s is a hang guard: a kernel that keeps them keeps them for good.
