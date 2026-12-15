@@ -235,7 +235,7 @@ fn throw(player: u32, ball: Ball, flight: Duration, tx: &Sender<Msg>) {
                 let cut = e.kind() == std::io::ErrorKind::TimedOut
                     && e.to_string().starts_with("no answer");
                 if cut {
-                    answer_wait *= 2;
+                    answer_wait = answer_wait.saturating_mul(2);
                 } else {
                     last_answer = Some(e.to_string());
                 }
@@ -396,9 +396,12 @@ fn handle(mut conn: TcpStream, shared: &Shared) {
             let caught_at = Instant::now();
             let stepped = {
                 let mut s = state.lock().unwrap();
-                if s.last == Some((ball.round, ball.seq)) {
+                if s.last
+                    .is_some_and(|(round, seq)| round == ball.round && ball.seq <= seq)
+                {
                     // the thrower did not see the acknowledgement of this catch and sent it
-                    // again: the catch stands, once
+                    // again: the catch stands, once. The copy may be read after a later catch of
+                    // the round, so every ball up to the last one caught is such a copy
                     Err(None)
                 } else if ball.round < s.floor {
                     Err(Some("that round is over"))

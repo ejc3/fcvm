@@ -85,6 +85,7 @@ impl Net {
         u16::try_from(n)
             .ok()
             .and_then(|n| ports_from.checked_add(n))
+            .filter(|port| *port != 0)
             .with_context(|| format!("no host port is left for potato player {n}"))
     }
 
@@ -2456,12 +2457,14 @@ mod tests {
         assert_eq!(d.player_of("10.0.2.2:21003"), None, "the gold is no player");
         let ports: Vec<u16> = net.host_ports().unwrap().iter().map(|p| p.1).collect();
         assert_eq!(ports, [21000, 21001, 21002, 21003]);
-        assert!(Net::Rootless {
-            ports_from: 65534,
-            players: 2
+        // Past the last port, and port 0, for which the host picks another one.
+        for ports_from in [65534, 0] {
+            let net = Net::Rootless {
+                ports_from,
+                players: 2,
+            };
+            assert!(net.host_ports().is_err(), "from port {ports_from}");
         }
-        .host_ports()
-        .is_err());
 
         let routed = Net::Routed(Prefix::parse("2001:db8::/80").unwrap());
         assert_eq!(routed.gold().unwrap().to_string(), "[2001:db8::fff]:7070");
