@@ -137,6 +137,18 @@ test("each tile draws its world from its own view socket, and says its slot, tic
   await expect(page.getByTestId("mc-join-panel")).toContainText("Join with Java Edition 26.3:");
   await expect(page.getByTestId("mc-server")).toHaveText(SERVER);
   await expect(page.getByTestId("mc-join-panel")).toBeInViewport({ ratio: 1 });
+  // and it is over the tiles, all of it, where they reach under it: a press on it is not one on a server
+  const size = page.viewportSize()!;
+  if (!isPhone(info)) await page.setViewportSize({ width: 720, height: 900 });
+  await page.waitForTimeout(200);
+  const over = await page.getByTestId("mc-join-panel").evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    const tiles = [...document.querySelectorAll(".mc-tile")].map((t) => t.getBoundingClientRect());
+    const at = [0.05, 0.35, 0.65, 0.95].flatMap((x) => [0.1, 0.5, 0.9].map((y) => [r.x + x * r.width, r.y + y * r.height] as const));
+    return { tile: at.some(([x, y]) => tiles.some((t) => x > t.left && x < t.right && y > t.top && y < t.bottom)), covered: at.filter(([x, y]) => !el.contains(document.elementFromPoint(x, y))).length };
+  });
+  expect(over).toEqual({ tile: true, covered: 0 });
+  await page.setViewportSize(size);
   await page.keyboard.press("Escape");
   await expect(page.getByTestId("mc-join-panel")).toHaveCount(0);
   await expect(page.getByTestId("mc-join")).toBeFocused();

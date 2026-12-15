@@ -464,7 +464,7 @@ test("hovering the image fades in every seam, outlines the tile and labels it, o
   await expect(label).toContainText(/launch time not recorded|last restart \d/);
   // Under the seam's own labels: the hover label covers none of them.
   const top = v.tiles.find((x) => x.id === "fcvm:2")!;
-  await page.mouse.move(top.box!.x + top.box!.w / 2, top.box!.y + 12);
+  await page.mouse.move(top.box!.x + top.box!.w / 2, top.box!.y + 40); // just under the row, whose links take the pointer
   await expect(page.getByTestId("hover-outline")).toHaveAttribute("data-tile", "fcvm VM 2");
   const covered = await page.evaluate(() => {
     const l = document.querySelector(".hover-label")!.getBoundingClientRect();

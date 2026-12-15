@@ -1075,12 +1075,17 @@ function firstChangeText(samples: readonly number[]): string {
   return `Key to first change: last ${Math.round(last)} ms, median ${Math.round(med)} ms (${fmt.count(samples.length, "key", "keys")})`;
 }
 
+/** A held or opened view this wide has its slot, rate, time and address on one line; a narrower one has this much room for two. */
+const HELD_ONE_LINE_W = 520;
+const HELD_TWO_LINES_H = 46;
+
 /**
  * The held server's place: the largest square in `area` that leaves room for a caption under it,
  * at the top and centred across. `area` is the room beside the panel (above it on a phone).
  */
 export function heldLayout(area: Box, id: string, narrow: boolean, dpr: number): { id: string; box: Box; caption: Box; compact: boolean } {
-  const capH = narrow ? MINECRAFT_CAPTIONS.compact : MINECRAFT_CAPTIONS.full;
+  // its caption has its address too: on a view too narrow for all of it on one line, two
+  const capH = narrow ? MINECRAFT_CAPTIONS.compact : Math.min(area.w, area.h - MINECRAFT_CAPTIONS.full) >= HELD_ONE_LINE_W ? MINECRAFT_CAPTIONS.full : HELD_TWO_LINES_H;
   const side = Math.max(0, Math.floor(Math.min(area.w, area.h - capH) * dpr) / dpr);
   const x = area.x + Math.round((area.w - side) / 2);
   return { id, box: { x, y: area.y, w: side, h: side }, caption: { x, y: area.y + side, w: side, h: capH }, compact: narrow };

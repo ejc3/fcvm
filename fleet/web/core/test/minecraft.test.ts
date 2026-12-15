@@ -932,7 +932,8 @@ describe("the 3D view's words", () => {
     expect(v.opened).toBe("mc-3");
     expect(v.cards.map((c) => c.box !== null)).toEqual([false, false, true, false]);
     const c = v.cards[2]!;
-    expect(c.box!.w).toBe(STAGE.h - 30);
+    // two lines under it: at this size its address does not fit beside the rest
+    expect(c.box!.w).toBe(STAGE.h - 46);
     // its own address is said now that it is the one on the stage
     expect(v.cards.map((x) => x.join)).toEqual([null, null, "mc-3.example.test:25565", null]);
     expect(c.box!.w).toBe(c.box!.h);
@@ -1011,6 +1012,16 @@ describe("a fleet with a field", () => {
     for (const c of flat) expect(c.box!.w).toBe(c.box!.h);
     // a fleet listed whole has no field
     expect(viewOf(minecraftOf(8)).field).toBeNull();
+  });
+
+  it("gives an opened server's caption a second line where its address does not fit beside the rest", () => {
+    const at = (h: number) => viewOf(minecraftOf(4), { opened: "mc:2", stage: { x: 0, y: 60, w: 960, h } }).cards.find((c) => c.slot === "mc-2")!;
+    const [tall, short] = [at(700), at(420)];
+    expect(tall.join).toBe("mc-2.example.test:25565");
+    expect([tall.caption!.w > 520, tall.caption!.h]).toEqual([true, 30]);
+    // two lines of 13 px at 1.4, under 6 px
+    expect(short.caption!.h).toBeGreaterThanOrEqual(6 + 2 * 13 * 1.4);
+    expect(short.caption!.y + short.caption!.h).toBeLessThanOrEqual(480);
   });
 
   it("has an address to join while any listed server has one, whichever servers the 3D tiles show", () => {

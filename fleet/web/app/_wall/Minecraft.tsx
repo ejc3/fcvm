@@ -133,6 +133,10 @@ function Caption({ c, onUnpin }: { c: MinecraftCard; onUnpin: () => void }) {
   );
 }
 
+const onTop = (el: HTMLElement | null) => {
+  if (el && !el.matches(":popover-open")) el.showPopover();
+};
+
 /** For Java Edition players: a button in the row, and under it the version, one server's address to copy, and where the others' are. */
 function Join({ join }: { join: NonNullable<MinecraftHeader["join"]> }) {
   const [open, setOpen] = useState(false);
@@ -174,7 +178,8 @@ function Join({ join }: { join: NonNullable<MinecraftHeader["join"]> }) {
         Join
       </button>
       {open ? (
-        <section id="mc-join-panel" className="mc-join-panel" aria-label="Join a server" data-testid="mc-join-panel">
+        // a popover: in the top layer, so over the tiles, which are drawn over the row's page
+        <section ref={onTop} popover="manual" id="mc-join-panel" className="mc-join-panel" aria-label="Join a server" data-testid="mc-join-panel">
           <p>
             Join with <strong>{join.version}</strong>:
           </p>

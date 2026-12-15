@@ -4,13 +4,12 @@
 
 .mc-page { background: #06080b; }
 /* What a player needs to join, under its button in the row. */
-.mc-join { position: relative; }
-.mc-join-panel { position: absolute; top: calc(100% + 4px); right: 0; z-index: 7; width: max-content; max-width: min(440px, calc(100vw - 32px)); display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--line); background: var(--panel); box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45); font-size: 14px; }
+.mc-join-panel { position: fixed; inset: 60px 24px auto auto; margin: 0; color: var(--text); width: max-content; max-width: min(440px, calc(100vw - 32px)); display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--line); background: var(--panel); box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45); font-size: 14px; }
 .mc-join-panel p { margin: 0; }
 .mc-join-panel .address { display: flex; align-items: center; gap: 8px; }
 .mc-join-panel code { min-width: 0; overflow-wrap: anywhere; padding: 6px 8px; border-radius: 6px; background: rgba(255, 255, 255, 0.06); font: 500 13px var(--mono); user-select: all; }
 .mc-join-panel .btn { flex: none; }
-@media (max-width: 700px) { .mc-join-panel { position: fixed; top: auto; left: 16px; right: 16px; width: auto; } }
+@media (max-width: 700px) { .mc-join-panel { inset: 56px 16px auto; width: auto; } }
 
 .mc-tile { position: absolute; border-radius: 4px; overflow: hidden; background: #06080b; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.06); }
 .mc-tile.mine { box-shadow: 0 0 0 2px var(--fcvm); }
