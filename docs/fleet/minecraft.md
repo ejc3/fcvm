@@ -129,18 +129,21 @@ fcvm's lockfile.
   tile on 443, as it reaches a GPU slot or a sandbox. The range is not published (no security
   group admits it) and holds 1024 servers, so the front is the only IPv4 path to a server and
   the port count does not bound how many a host runs. The game port (25565) is IPv6 only and
-  not part of the front. At
-  start it boots one gold VM (`mc-gold`), waits until its `/health` says
-  ready (the server listens, every bot spawned, every column of the map known) and the tick rate
-  has read 20 for 5 s, and puts it to sleep with `fcvm snapshot create --stop`. Every server is
-  a `fcvm snapshot run` of that snapshot at its own address. A server relaunches when its
-  desired generation moves (a reset, a borrow ending), and after a failure with a backoff of 1 s
-  doubling to 30 s. A fork (the generation moves with `fork` set) is `fcvm snapshot create` of
-  the source's running VM (the source is not paused for longer than the snapshot's own pause and
-  is never stopped), then the target's VM stopped and the fork restored at the target's address,
-  then the fork's snapshot removed. The agent posts each server's scene (its slot, its
-  generation, the admission keys, its driver) and reports `restoring`, `forking`, `running` or
-  `failed` with the restore's timings and the time to the first chunk.
+  not part of the front. At start it boots one gold VM (`mc-gold`), waits until its `/health`
+  says ready (the server listens, every bot spawned, every column of the map known) and the tick
+  rate has read 20 for 5 s, and puts it to sleep with `fcvm snapshot create --stop`. Every server
+  is a `fcvm snapshot run` of that snapshot at its own address. At most one server for every
+  eight of the host's CPUs restores at a time, and at least four (`restores_at_once`): a host's
+  servers all restore together once the gold is made, on a reset of all and at the 30-minute
+  reset, and the wall's GPU slots draw on the same CPUs. A server waiting for its turn keeps its
+  old VM. A server relaunches when its desired generation moves (a reset, a borrow ending), and
+  after a failure with a backoff of 1 s doubling to 30 s. A fork (the generation moves with
+  `fork` set) is `fcvm snapshot create` of the source's running VM (the source is not paused for
+  longer than the snapshot's own pause and is never stopped), then the target's VM stopped and
+  the fork restored at the target's address, then the fork's snapshot removed. The agent posts
+  each server's scene (its slot, its generation, the admission keys, its driver) and reports
+  `restoring`, `forking`, `running` or `failed` with the restore's timings and the time to the
+  first chunk.
 - **The coordinator.** `state.minecraft` mirrors `state.windows`: tiles with `frame_url` (the
   view socket), `join`, `phase`, `last_relaunch` (click to first chunk), the borrow, and the last
   fork. Intents: `minecraft_reset` (one, or all), `claim_minecraft`, `release_minecraft`,

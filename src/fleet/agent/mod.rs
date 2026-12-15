@@ -438,6 +438,9 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
             poll: Duration::from_millis(20),
             up_attempt: minecraft::UP_PROBE_TIMEOUT,
             steady: 5,
+            restores: minecraft::restores_at_once(
+                std::thread::available_parallelism().map_or(1, |n| n.get()),
+            ),
         })
     } else {
         None
