@@ -160,6 +160,25 @@ impl Place {
         }
     }
 
+    /// The view socket of server `id` as a browser opens it. A routed server is reached at its
+    /// own address, on 443 by name. A rootless one is reached on the port the host publishes.
+    fn frame_url(&self, id: &str, zone: Option<&str>, frame_host: &str) -> String {
+        match zone {
+            Some(zone) => match self.tls_port.filter(|_| self.ipv6.is_none()) {
+                Some(p) => format!("wss://{id}.{zone}:{p}/view"),
+                None => format!("wss://{id}.{zone}/view"),
+            },
+            None if self.ipv6.is_none() => {
+                format!(
+                    "ws://{}:{}/view",
+                    super::bracket(frame_host),
+                    self.http.port()
+                )
+            }
+            None => format!("ws://{}/view", self.http),
+        }
+    }
+
     /// What a server reports of its IPv4 path: the host's one public address and this server's
     /// TLS listener port, which the front records as the route for the server's id and reports
     /// as 443. The coordinator names it `<label>-v4` and the page falls back to it when the
@@ -1005,14 +1024,11 @@ struct Live {
 
 impl Server {
     fn frame_url(&self) -> String {
-        match &self.agent.frame_zone {
-            Some(zone) => format!("wss://{}.{zone}/view", self.id),
-            None if self.place.ipv6.is_none() => {
-                let host = super::bracket(&self.agent.frame_host);
-                format!("ws://{host}:{}/view", self.place.http.port())
-            }
-            None => format!("ws://{}/view", self.place.http),
-        }
+        self.place.frame_url(
+            &self.id,
+            self.agent.frame_zone.as_deref(),
+            &self.agent.frame_host,
+        )
     }
 
     fn report(
@@ -1834,6 +1850,21 @@ mod tests {
         // Without the IPv4 path neither publishes.
         let plain = Place::routed("2001:db8::9".parse().unwrap(), None);
         assert!(published_guest_ports(&gold_argv(&cfg(), "2001:db8::/64", &plain)).is_empty());
+    }
+
+    #[test]
+    fn a_rootless_servers_url_names_the_port_the_host_publishes() {
+        let routed = Place::routed("2001:db8::2".parse().unwrap(), Some(21503));
+        let rootless = Place::rootless("127.0.0.1:21001".parse().unwrap(), Some(21503));
+        let url = |p: &Place, zone, host: &str| p.frame_url("mc-1", zone, host);
+        assert_eq!(url(&routed, Some("z.test"), "h"), "wss://mc-1.z.test/view");
+        assert_eq!(url(&routed, None, "h"), "ws://[2001:db8::2]:8080/view");
+        assert_eq!(
+            url(&rootless, Some("z.test"), "h"),
+            "wss://mc-1.z.test:21503/view"
+        );
+        assert_eq!(url(&rootless, None, "h"), "ws://h:21001/view");
+        assert_eq!(url(&rootless, None, "::1"), "ws://[::1]:21001/view");
     }
 
     #[test]
