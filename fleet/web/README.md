@@ -16,7 +16,7 @@ minute; its camera flies the coordinator's autopilot loop from the first frame u
 viewer pauses it (the Pause button or Space) or drags, scrolls or presses a camera key. It runs against a mock fleet (`mock/`) until the coordinator and renderers are
 deployed.
 
-![The wall at rest](docs/screenshots/wall-desktop.jpg)
+![The wall with its controls showing](docs/screenshots/wall-desktop.jpg)
 
 | | |
 |---|---|

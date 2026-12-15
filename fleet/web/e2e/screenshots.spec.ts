@@ -8,6 +8,9 @@ import { admin, openWall, raceOver, setTimeOfDay } from "./helpers.ts";
 
 async function shot(page: Page, name: string): Promise<void> {
   const dir = process.env.FLEET_SCREENSHOT_DIR ?? test.info().outputPath();
+  // The rows over the wall's image fade at rest; a move seen by the window alone shows them and hovers nothing.
+  await page.evaluate(() => window.dispatchEvent(new Event("pointermove")));
+  await expect(page.locator(".wall.idle")).toHaveCount(0);
   await page.screenshot({ path: `${dir}/${name}.jpg`, type: "jpeg", quality: 86 });
 }
 
