@@ -186,8 +186,9 @@ with the same CPU. The agent then makes no gold and asks podman for nothing, so 
 neither podman nor the tile image. It reads `<tag>/` and `<tag>.minecraft.json` in
 `--minecraft-snapshot-dir`. `fcvm snapshot export` carries the snapshot without that record, so
 copy the record next to an imported snapshot. The record names the server for the page's header
-and says how the gold's network was set up. An agent whose servers would run in the other mode,
-or publish a TLS port the gold did not, refuses to start.
+and says how the gold's network and TLS were set up. The agent refuses to start when its servers
+would run in the other mode or publish a TLS port the gold did not, and when only one of the
+agent and the gold has a TLS certificate: the tile opens its TLS port at its start or never.
 
 ### Many servers on one host
 

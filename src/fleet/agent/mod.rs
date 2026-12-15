@@ -424,7 +424,7 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
         let (image_id, server) = match &args.minecraft_snapshot {
             Some(tag) => {
                 let dir = &args.minecraft_snapshot_dir;
-                let record = minecraft::given_gold(dir, tag, rootless, publish_tls)?;
+                let record = minecraft::given_gold(dir, tag, rootless, tls_on, publish_tls)?;
                 (String::new(), record.server)
             }
             None => minecraft::inspect_image(&args.windows_podman, &args.minecraft_image).await?,
