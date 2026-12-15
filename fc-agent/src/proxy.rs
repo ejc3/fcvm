@@ -655,7 +655,16 @@ async fn relay_connection(
     state.send_frame(stream_id, FRAME_OPEN, &open_payload).await;
 
     // Wait for OPEN_OK or OPEN_FAIL
-    let response = tokio::time::timeout(std::time::Duration::from_secs(30), stream_rx.recv()).await;
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(30), stream_rx.recv());
+    let response = tokio::select! {
+        response = answer => response,
+        () = closed_by_application(&client, SocketAddr::new(dest_addr, dest_port)) => {
+            state.streams.remove(&stream_id);
+            drop(client);
+            state.send_frame(stream_id, FRAME_RST, &[]).await;
+            return Ok(());
+        }
+    };
 
     match response {
         Ok(Some((FRAME_OPEN_OK, _))) => activity.open_ok.store(true, Ordering::Relaxed),
@@ -665,6 +674,9 @@ async fn relay_connection(
         }
         _ => {
             state.streams.remove(&stream_id);
+            // The send can wait for room in the writer's queue. The application does not.
+            drop(client);
+            state.send_frame(stream_id, FRAME_RST, &[]).await;
             anyhow::bail!(
                 "timeout waiting for OPEN_OK for {}:{}",
                 dest_addr,
@@ -729,6 +741,44 @@ async fn relay_connection(
     state.streams.remove(&stream_id);
     drop(open_stream);
     Ok(())
+}
+
+/// How often a stream whose dial is in progress looks for its application.
+const APPLICATION_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Returns once the application has closed the connection accepted as `client`, which it
+/// made to `destination`.
+///
+/// The application's end of stream alone does not say that. One that sends a request, ends
+/// its sending side and waits for the reply looks the same from here, so the kernel is
+/// asked whether a process still holds the socket.
+async fn closed_by_application(client: &tokio::net::TcpStream, destination: SocketAddr) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Ok(application) = client.peer_addr() else {
+        return;
+    };
+    let start = tokio::time::Instant::now() + APPLICATION_CHECK_INTERVAL;
+    let mut checks = tokio::time::interval_at(start, APPLICATION_CHECK_INTERVAL);
+    loop {
+        checks.tick().await;
+        let gone = match crate::snapshot_network::tcp_state(client.as_raw_fd()) {
+            Ok(crate::snapshot_network::TCP_CLOSE) => Ok(true),
+            Ok(crate::snapshot_network::TCP_CLOSE_WAIT) => {
+                crate::snapshot_network::tcp_socket_has_no_owner(application, destination)
+            }
+            Ok(_) => Ok(false),
+            Err(e) => Err(e.into()),
+        };
+        match gone {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(e) => {
+                if !WARNED.swap(true, Ordering::Relaxed) {
+                    eprintln!("[fc-agent] WARNING: egress proxy cannot tell whether an application closed its connection, so its dial goes on: {e:#}");
+                }
+            }
+        }
+    }
 }
 
 /// Listen backlog for the proxy listener. With 8000+ concurrent connections,
@@ -1882,6 +1932,88 @@ mod tests {
             median < LIMIT,
             "median {median:?} for a reply in two frames"
         );
+    }
+
+    /// An application that has sent `hello` to a destination the host is still dialing,
+    /// the relay of its connection, and the frames the relay sends the host.
+    async fn a_dial_in_progress() -> (
+        tokio::net::TcpStream,
+        Arc<ProxyState>,
+        tokio::task::JoinHandle<anyhow::Result<()>>,
+        mpsc::Receiver<Vec<u8>>,
+    ) {
+        let (writer_tx, mut writer_rx) = mpsc::channel(16);
+        let state = Arc::new(ProxyState {
+            streams: DashMap::new(),
+            writer_tx,
+            next_stream_id: AtomicU32::new(1),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut app = tokio::net::TcpStream::connect(addr).await.unwrap();
+        app.write_all(b"hello").await.unwrap();
+        let (accepted, _) = listener.accept().await.unwrap();
+        let relay = tokio::spawn(relay_connection(
+            accepted,
+            addr.ip(),
+            addr.port(),
+            state.clone(),
+        ));
+        assert_eq!(writer_rx.recv().await.unwrap()[4], FRAME_OPEN);
+        (app, state, relay, writer_rx)
+    }
+
+    /// An application that closes its socket before the host has connected is reported to
+    /// the host, so the host stops dialing for it.
+    #[tokio::test]
+    async fn an_application_that_closes_during_the_dial_resets_the_stream() {
+        let (app, state, relay, mut writer_rx) = a_dial_in_progress().await;
+        drop(app);
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), writer_rx.recv())
+            .await
+            .expect("no frame 5 s after the application closed its socket")
+            .unwrap();
+        assert_eq!(frame[4], FRAME_RST);
+        relay.await.unwrap().unwrap();
+        assert!(state.streams.is_empty());
+    }
+
+    /// An application whose dial ran out of time has its connection closed at once, also
+    /// while the frames for the host wait for room.
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_out_of_time_closes_the_application_while_the_writer_is_full() {
+        let (mut app, state, relay, mut writer_rx) = a_dial_in_progress().await;
+        while state.writer_tx.try_send(Vec::new()).is_ok() {}
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(std::time::Duration::from_secs(60), app.read(&mut byte))
+            .await
+            .expect("the application's connection is still open 30 s after its dial ran out");
+        assert!(!matches!(read, Ok(1..)), "{read:?}");
+        while writer_rx.recv().await.unwrap().get(4) != Some(&FRAME_RST) {}
+        relay.await.unwrap().unwrap_err();
+    }
+
+    /// An application that only ends its sending side still waits for the reply: its dial
+    /// goes on, and what it sent reaches the host.
+    #[tokio::test]
+    async fn an_application_that_half_closes_during_the_dial_keeps_its_stream() {
+        let (mut app, state, relay, mut writer_rx) = a_dial_in_progress().await;
+        app.shutdown().await.unwrap();
+        let early = tokio::time::timeout(std::time::Duration::from_secs(1), writer_rx.recv()).await;
+        assert!(early.is_err(), "a half-closed application lost its stream");
+        let send = |frame_type: u8| {
+            let stream = state.streams.get(&1).unwrap();
+            stream.send((frame_type, Vec::new())).unwrap();
+        };
+        send(FRAME_OPEN_OK);
+        let data = writer_rx.recv().await.unwrap();
+        assert_eq!(
+            (data[4], &data[FRAME_HEADER_SIZE..]),
+            (FRAME_DATA, &b"hello"[..])
+        );
+        assert_eq!(writer_rx.recv().await.unwrap()[4], FRAME_CLOSE);
+        send(FRAME_CLOSE);
+        relay.await.unwrap().unwrap();
     }
 
     /// DATA frames and a CLOSE queued together reach the application as every byte and
