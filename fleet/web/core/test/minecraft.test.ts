@@ -1004,10 +1004,10 @@ describe("a fleet with a field", () => {
     expect(far.upIn).toBe("Up in 0.41 s");
     // the headline and the header's figures are every server's, from the rows
     expect(f.headline.servers).toBe("512 servers · 1 host");
-    expect(f.headline.perCpu).toBe("5.1 per busy CPU (100.0 of 192 busy)");
+    expect(f.headline.cpuEach).toBe("0.20 CPU per server (100.0 of 192 CPUs busy)");
     expect(v.header!.up).toBe("512 of 512 up");
     expect(v.header!.median).toBe("median restore 0.41 s");
-    expect(f.ariaLabel).toBe("512 servers · 1 host: 512 running");
+    expect(f.ariaLabel).toBe("512 servers · 1 host: 512 of 512 up");
     const flat = viewOf(big(), { statuses: statuses(), renderer: "flat" }).cards.filter((c) => c.box !== null);
     for (const c of flat) expect(c.box!.w).toBe(c.box!.h);
     // a fleet listed whole has no field
@@ -1050,13 +1050,14 @@ describe("a fleet with a field", () => {
     // rows that stopped coming: the same, with how long ago
     const gone = minecraftView(input(stateWith(big()), { statuses: statuses(), renderer: "3d", now: NOW + 9000 }));
     expect(gone.header!.up).toBe("no report for 9 s");
-    // Some servers reported: the count is over those, and the rest are named as not reported
-    // (they are not down: "500 of 512 servers up" would say twelve were).
+    // a host that restores a few at a time: the others wait, and the count is over all of them
     const some = viewOf(big(), { statuses: statuses(Array.from({ length: N }, (_, i) => (i < 500 ? row(3, 200, 3, 100, 410) : row(0)))), renderer: "3d" });
-    expect([some.header!.up, some.field!.headline.states]).toEqual(["500 of 500 up, 12 not reported", "500 running · 12 not reported"]);
-    // one host of two reporting, some of its servers restoring
+    expect([some.header!.up, some.field!.headline.states]).toEqual(["500 of 512 up", "500 of 512 up · 12 waiting"]);
+    const queued = viewOf(big(), { statuses: statuses(Array.from({ length: N }, (_, i) => (i < 299 ? row(3, 200, 3, 100, 410) : row(0)))), renderer: "3d", pins: [{ n: 300, at: NOW - 1000 }] }).cards.find((c) => c.slot === "mc-300")!;
+    expect([queued.dark, queued.timer, queued.ariaLabel]).toEqual([true, "Waiting", "mc-300, waiting to be restored"]);
+    // some up, some restoring, the rest waiting
     const half = viewOf(big(), { statuses: statuses(Array.from({ length: N }, (_, i) => (i < 250 ? row(3, 200, 3, 100, 410) : i < 256 ? row(1) : row(0)))), renderer: "3d" });
-    expect(half.header!.up).toBe("250 of 256 up, 256 not reported");
+    expect(half.header!.up).toBe("250 of 512 up");
   });
 
   it("puts a server the viewer picked into one tile, marks it, and moves no other", () => {

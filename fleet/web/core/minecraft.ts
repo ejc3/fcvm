@@ -768,7 +768,7 @@ export function serverName(t: { id: string; slot: string | null }): string {
   return t.slot ?? t.id;
 }
 
-const TRANSIENT = new Set(["restoring", "forking", "relaunching", "pending", "requested", "starting", "stopping", "not_reported"]);
+const TRANSIENT = new Set(["restoring", "forking", "relaunching", "pending", "requested", "starting", "stopping", "not_reported", "waiting"]);
 
 export function isMcRestoring(t: { phase: string }): boolean {
   return TRANSIENT.has(t.phase);
@@ -807,6 +807,7 @@ export function forkSplitText(snapshotMs: number | null | undefined, restoreMs: 
 /** The dark tile's running timer from the click: "Restoring 1.4 s", "Forking 0.6 s". */
 export function mcTimerText(t: MinecraftTile, srvNow: number): string {
   if (t.phase === MC_NOT_REPORTED) return "Not reported";
+  if (t.phase === MC_WAITING) return "Waiting";
   const word = t.phase === "forking" ? "Forking" : "Restoring";
   const lr = t.last_relaunch;
   return lr === null ? word : `${word} ${tenths(srvNow - lr.clicked_at)}`;
@@ -1095,6 +1096,8 @@ export function heldLayout(area: Box, id: string, narrow: boolean, dpr: number):
 
 /** The phase the page gives a field server its host has not reported: no coordinator sends it. */
 export const MC_NOT_REPORTED = "not_reported";
+/** The phase the page gives a field server that waits for its turn to be restored: no coordinator sends it. */
+export const MC_WAITING = "waiting";
 
 /** A server that is not a listed tile, as a tile: what its cell and its host's rows say, and nothing they do not. */
 function tileOfCell(c: FieldCell): MinecraftTile {
@@ -1104,7 +1107,7 @@ function tileOfCell(c: FieldCell): MinecraftTile {
     side: "fcvm",
     rect: { x: 0, y: 0, w: 1, h: 1 },
     // not reported is not running: the tile is dark, and says so, until its host says what it is
-    phase: c.phase === "none" ? MC_NOT_REPORTED : c.phase,
+    phase: c.phase === "none" ? MC_NOT_REPORTED : c.phase === "waiting" ? MC_WAITING : c.phase,
     slot: c.slot,
     vm: null,
     generation: null,
@@ -1322,7 +1325,7 @@ export function minecraftView(inp: MinecraftInput): MinecraftView {
     // Of a field's servers only the ones on the stage open a view socket.
     const socket = url !== null && first !== null && (cells === null || p !== undefined) ? { url, first, key: `${url}#${t.generation ?? 0}` } : null;
     const stream = streamOf(t, socket !== null);
-    const state = running ? "running" : t.phase === "failed" ? "failed" : t.phase === "forking" ? "forking" : t.phase === MC_NOT_REPORTED ? "not reported" : "restoring";
+    const state = running ? "running" : t.phase === "failed" ? "failed" : t.phase === "forking" ? "forking" : t.phase === MC_NOT_REPORTED ? "not reported" : t.phase === MC_WAITING ? "waiting to be restored" : "restoring";
     // The world this one is a copy of, while that server still runs the launch it was copied from.
     const from = t.forked_from === null ? null : (m.tiles.find((x) => x.id !== t.id && serverName(x) === t.forked_from) ?? null);
     const source = from !== null && (from.last_relaunch?.clicked_at ?? 0) <= (t.last_relaunch?.clicked_at ?? 0) ? from : null;
