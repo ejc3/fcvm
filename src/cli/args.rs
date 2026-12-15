@@ -16,6 +16,12 @@ pub struct Cli {
     pub cmd: Commands,
 }
 
+/// A path that may be empty, which the parser clap picks for a path refuses.
+fn path_or_empty() -> impl clap::builder::TypedValueParser<Value = std::path::PathBuf> {
+    use clap::builder::TypedValueParser;
+    clap::builder::OsStringValueParser::new().map(std::path::PathBuf::from)
+}
+
 #[derive(Subcommand, Debug)]
 pub enum Commands {
     /// List running VMs
@@ -947,7 +953,11 @@ pub struct FleetAgentArgs {
     /// tmpfs, so a sleep commits no btrfs transaction and a wake reads the memory from RAM.
     /// It takes each sleeping player's memory size there, and is lost on a reboot, as the
     /// players are. Empty: keep the memory in the snapshot directory on the store.
-    #[arg(long, default_value = "/dev/shm/fcvm-potato")]
+    #[arg(
+        long,
+        default_value = "/dev/shm/fcvm-potato",
+        value_parser = path_or_empty()
+    )]
     pub potato_sleep_memory_dir: std::path::PathBuf,
 
     /// The most sleeping players' memory may take in --potato-sleep-memory-dir, in MiB,
@@ -3025,6 +3035,37 @@ mod tests {
         ]);
         assert_eq!(run.publish, vec!["8080:80", "8443:443"]);
         assert_eq!(run.forward_localhost, vec![1421u16, 9099]);
+    }
+
+    /// An empty --potato-sleep-memory-dir keeps the sleeping players' memory with their snapshots.
+    ///
+    /// RED BEFORE THE FIX: "a value is required for '--potato-sleep-memory-dir'".
+    #[test]
+    fn the_players_sleep_memory_directory_may_be_empty() {
+        let argv = [
+            "fcvm",
+            "fleet",
+            "agent",
+            "--stdio",
+            "--host",
+            "h",
+            "--image",
+            "i",
+            "--base-port",
+            "21000",
+            "--potato-players",
+            "4",
+            "--potato-sleep-memory-dir",
+            "",
+        ];
+        let cli = Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{e}"));
+        let Commands::Fleet(fleet) = cli.cmd else {
+            panic!("expected `fleet` command");
+        };
+        let FleetCommand::Agent(agent) = fleet.cmd else {
+            panic!("expected `fleet agent` command");
+        };
+        assert!(agent.potato_sleep_memory_dir.as_os_str().is_empty());
     }
 
     /// Parse a `fcvm balloon` command line.
