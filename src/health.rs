@@ -1287,6 +1287,87 @@ fn default_host_header(address: std::net::IpAddr, port: u16) -> String {
     }
 }
 
+/// Bounded wait for a server's `FIN` after a `Connection: close` response completes, so the
+/// client socket in the VM's network namespace performs a passive close instead of entering
+/// `TIME_WAIT`.
+const PASSIVE_CLOSE_WAIT: Duration = Duration::from_millis(25);
+
+/// Whether the HTTP response commits the server to closing the TCP connection after the body
+/// (RFC 9112 section 9.3 and 9.6).
+fn response_promises_close(version: hyper::Version, headers: &hyper::HeaderMap) -> bool {
+    let mut has_close = false;
+    let mut has_keep_alive = false;
+    for value in headers.get_all(hyper::header::CONNECTION) {
+        let Ok(text) = value.to_str() else {
+            continue;
+        };
+        for token in text.split(',').map(str::trim) {
+            if token.eq_ignore_ascii_case("close") {
+                has_close = true;
+            } else if token.eq_ignore_ascii_case("keep-alive") {
+                has_keep_alive = true;
+            }
+        }
+    }
+    if version == hyper::Version::HTTP_10 {
+        has_close || !has_keep_alive
+    } else {
+        has_close
+    }
+}
+
+/// Wrapper around a transport passed to `hyper` that suppresses `hyper`'s automatic
+/// `poll_shutdown` (`shutdown(SHUT_WR)`) when tearing down a `Connection: close` response.
+/// Suppressing active half-close lets `http_get_status` wait briefly for the server's `FIN`
+/// first so the client socket performs a passive close instead of entering `TIME_WAIT`.
+struct DeferShutdown<S> {
+    inner: S,
+}
+
+impl<S> DeferShutdown<S> {
+    fn new(inner: S) -> Self {
+        Self { inner }
+    }
+
+    fn into_inner(self) -> S {
+        self.inner
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for DeferShutdown<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for DeferShutdown<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
 /// One `GET` of `path` over `stream`, with the response read to its end, and its status.
 /// `default_host` is sent as the Host header unless the health check URL named a virtual
 /// host ([`default_host_header`]).
@@ -1301,10 +1382,11 @@ where
 {
     use http_body_util::BodyExt;
 
-    let (mut sender, connection) =
-        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
-            .await
-            .context("starting HTTP")?;
+    let (mut sender, mut connection) = hyper::client::conn::http1::handshake(
+        hyper_util::rt::TokioIo::new(DeferShutdown::new(stream)),
+    )
+    .await
+    .context("starting HTTP")?;
     let request = hyper::Request::get(path)
         .header(hyper::header::HOST, host_header.unwrap_or(default_host))
         .header(
@@ -1315,30 +1397,56 @@ where
         .header(hyper::header::CONNECTION, "close")
         .body(http_body_util::Empty::<hyper::body::Bytes>::new())
         .context("building the request")?;
-    let exchange = async {
-        let response = sender
-            .send_request(request)
-            .await
-            .context("sending the request")?;
-        let status = response.status();
-        // To the end, as curl reads it: a response that breaks off is not a healthy one.
-        let mut body = response.into_body();
-        while let Some(frame) = body.frame().await {
-            frame.context("reading the response")?;
+    let (status, peer_will_close) = {
+        let exchange = async move {
+            let response = sender
+                .send_request(request)
+                .await
+                .context("sending the request")?;
+            let status = response.status();
+            let peer_will_close = response_promises_close(response.version(), response.headers());
+            // To the end, as curl reads it: a response that breaks off is not a healthy one.
+            let mut body = response.into_body();
+            while let Some(frame) = body.frame().await {
+                frame.context("reading the response")?;
+            }
+            Ok::<_, anyhow::Error>((status, peer_will_close))
+        };
+        // The connection is what moves bytes; it runs beside the exchange.
+        tokio::pin!(exchange);
+        tokio::select! {
+            result = &mut exchange => result?,
+            closed = &mut connection => {
+                closed.context("the connection failed")?;
+                // The connection ended cleanly: the exchange has everything it will get.
+                exchange.await?
+            }
         }
-        Ok::<_, anyhow::Error>(status)
     };
-    // The connection is what moves bytes; it runs beside the exchange and is dropped with it.
-    tokio::pin!(connection);
-    tokio::pin!(exchange);
-    tokio::select! {
-        status = &mut exchange => status,
-        closed = &mut connection => {
-            closed.context("the connection failed")?;
-            // The connection ended cleanly: the exchange has everything it will get.
-            exchange.await
-        }
+    if peer_will_close {
+        // Wait briefly for the server's FIN so this side performs a passive close
+        // (CLOSE_WAIT -> LAST_ACK -> CLOSED) instead of entering TIME_WAIT inside the VM's
+        // network namespace. A leftover TIME_WAIT socket forces netns reset to scan the
+        // kernel TCP hash table via SOCK_DIAG instead of skipping the empty namespace.
+        let mut stream = connection.into_parts().io.into_inner().into_inner();
+        let mut discard = [0u8; 64];
+        let mut drained = 0usize;
+        let _ = tokio::time::timeout(PASSIVE_CLOSE_WAIT, async {
+            loop {
+                match tokio::io::AsyncReadExt::read(&mut stream, &mut discard).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        drained += n;
+                        if drained >= 256 {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .await;
     }
+    Ok(status)
 }
 
 /// Check if HTTP service is responding via `ip netns exec` (routed mode)
@@ -2371,5 +2479,162 @@ mod tests {
         );
         assert!(status.success(), "the probe child failed: {status}");
         assert_eq!(guest_hits, 1);
+    }
+
+    /// Check whether `/proc/self/net/tcp` holds a `TIME_WAIT` (`st == 06`) entry for the
+    /// exact client four-tuple `local -> remote`.
+    fn tcp_tuple_in_time_wait(
+        local: std::net::SocketAddrV4,
+        remote: std::net::SocketAddrV4,
+    ) -> bool {
+        let fmt_addr = |addr: std::net::SocketAddrV4| -> String {
+            let ip = u32::from_ne_bytes(addr.ip().octets());
+            format!("{ip:08X}:{:04X}", addr.port())
+        };
+        let want_local = fmt_addr(local);
+        let want_remote = fmt_addr(remote);
+        let table = std::fs::read_to_string("/proc/self/net/tcp").expect("read /proc/self/net/tcp");
+        table.lines().skip(1).any(|line| {
+            let mut cols = line.split_whitespace();
+            let _slot = cols.next();
+            let loc = cols.next();
+            let rem = cols.next();
+            let st = cols.next();
+            loc == Some(want_local.as_str())
+                && rem == Some(want_remote.as_str())
+                && st == Some("06")
+        })
+    }
+
+    /// When a guest HTTP server honors `Connection: close` and closes right after writing the
+    /// response body, `http_get_status` must perform a passive close so the host-side netns
+    /// socket does not enter `TIME_WAIT` (which otherwise forces `netns_agent::reset` to run a
+    /// full kernel `SOCK_DIAG` TCP hash dump).
+    #[tokio::test]
+    async fn http_get_status_passive_closes_without_client_time_wait() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let server_addr = match listener.local_addr().expect("listener addr") {
+            std::net::SocketAddr::V4(v4) => v4,
+            other => panic!("expected v4 addr, got {other}"),
+        };
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut req = [0u8; 1024];
+            let _ = sock.read(&mut req).await;
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+                .await
+                .expect("write response");
+            // Simulate the sub-millisecond gap between a guest writing the response body and
+            // its FIN arriving on the host side of the netns.
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            drop(sock);
+        });
+
+        let stream = tokio::net::TcpStream::connect(server_addr)
+            .await
+            .expect("connect to loopback server");
+        let client_addr = match stream.local_addr().expect("client addr") {
+            std::net::SocketAddr::V4(v4) => v4,
+            other => panic!("expected v4 addr, got {other}"),
+        };
+
+        let status = http_get_status(stream, &server_addr.to_string(), "/", None)
+            .await
+            .expect("http_get_status");
+        assert_eq!(status, hyper::StatusCode::OK);
+        server.await.expect("server task");
+        // Allow the final FIN/ACK exchange on loopback to settle.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        assert!(
+            !tcp_tuple_in_time_wait(client_addr, server_addr),
+            "client socket {client_addr} -> {server_addr} entered TIME_WAIT instead of passive close"
+        );
+    }
+
+    /// If a server ignores `Connection: close` and advertises keep-alive, `http_get_status`
+    /// must return immediately without waiting for a passive-close timeout.
+    #[tokio::test]
+    async fn http_get_status_does_not_delay_on_keep_alive_server() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let server_addr = listener.local_addr().expect("listener addr");
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut req = [0u8; 1024];
+            let _ = sock.read(&mut req).await;
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nOK",
+            )
+            .await
+            .expect("write response");
+            let _ = done_rx.await;
+            drop(sock);
+        });
+
+        let stream = tokio::net::TcpStream::connect(server_addr)
+            .await
+            .expect("connect");
+        let started = Instant::now();
+        let status = http_get_status(stream, &server_addr.to_string(), "/", None)
+            .await
+            .expect("http_get_status");
+        let elapsed = started.elapsed();
+        assert_eq!(status, hyper::StatusCode::OK);
+        let _ = done_tx.send(());
+        server.await.expect("server task");
+        assert!(
+            elapsed < Duration::from_millis(20),
+            "keep-alive response took {elapsed:?} (should not wait for passive-close timeout)"
+        );
+    }
+
+    #[test]
+    fn response_promises_close_follows_http_connection_rules() {
+        let headers = |vals: &[&str]| {
+            let mut map = hyper::HeaderMap::new();
+            for v in vals {
+                map.append(hyper::header::CONNECTION, v.parse().unwrap());
+            }
+            map
+        };
+        assert!(response_promises_close(
+            hyper::Version::HTTP_11,
+            &headers(&["close"])
+        ));
+        assert!(response_promises_close(
+            hyper::Version::HTTP_11,
+            &headers(&["keep-alive, Close"])
+        ));
+        assert!(!response_promises_close(
+            hyper::Version::HTTP_11,
+            &headers(&["keep-alive"])
+        ));
+        assert!(!response_promises_close(
+            hyper::Version::HTTP_11,
+            &headers(&[])
+        ));
+        assert!(response_promises_close(
+            hyper::Version::HTTP_10,
+            &headers(&[])
+        ));
+        assert!(!response_promises_close(
+            hyper::Version::HTTP_10,
+            &headers(&["keep-alive"])
+        ));
+        assert!(response_promises_close(
+            hyper::Version::HTTP_10,
+            &headers(&["keep-alive", "close"])
+        ));
     }
 }
