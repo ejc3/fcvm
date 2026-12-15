@@ -368,6 +368,10 @@ pub enum AgentMsg {
     WindowsImage(crate::windows::WindowsImage),
     /// Potato mode: something that happened to one of the host's players.
     Potato(crate::potato::PotatoEvent),
+    /// Potato mode: how far the host is with the snapshot every player starts from. Sent only
+    /// while the round's order asks for it (`snapshot_steps`): with the order, when a step
+    /// starts, and when the snapshot is there. No player runs before that.
+    PotatoSnapshot(crate::potato::SnapshotReport),
     /// Pages mode: the host's summary of both sides. A host sends it only after its first
     /// `renders` order: a coordinator built before the mode never sends one, and would close
     /// the connection on this message.

@@ -409,6 +409,18 @@ export function placeLabels(tiles: RingTile[], centre: Point, area: Box, fixed: 
   }
 }
 
+/** What the host does before the first player can start, and for how long it has. */
+export interface PotatoMaking {
+  title: string;
+  line: string;
+}
+
+export function makingOf(p: NonNullable<Potato["snapshot"]>, now: number): PotatoMaking {
+  const title = "Making the machine every player is a copy of";
+  if (p.step === "retry") return { title, line: "It did not start. The next try is a few seconds away." };
+  return { title, line: `${p.step === "boot" ? "starting it" : "saving it"}, ${seconds(now - p.at)}` };
+}
+
 function ringOf(p: Potato, area: Box | null, now: number, reducedMotion: boolean): RingView | null {
   const r = p.round;
   const drop = r === null && p.next_round_at !== null ? p.last_drop : null;
@@ -452,13 +464,15 @@ function ringOf(p: Potato, area: Box | null, now: number, reducedMotion: boolean
   }
   const ladderRung = r ? p.ladder.find((x) => x.size === r.size) : undefined;
   const flash = r !== null && ladderRung?.record_pace_at != null && ladderRung.record_prev_pace != null && now - ladderRung.record_pace_at < 2500 && ladderRung.record_pace_at >= r.started_at;
-  const caption = r
-    ? r.seq === null
-      ? `Ring of ${r.size}: waiting for the first catch`
-      : `Ring of ${r.size}: player ${r.holder} has the ball, catch ${r.seq + 1}`
-    : drop
-      ? `Ring of ${drop.size}: the ball dropped`
-      : `Next: a ring of ${players.length}`;
+  const caption = p.snapshot
+    ? Object.values(makingOf(p.snapshot, now)).join(": ")
+    : r
+      ? r.seq === null
+        ? `Ring of ${r.size}: waiting for the first catch`
+        : `Ring of ${r.size}: player ${r.holder} has the ball, catch ${r.seq + 1}`
+      : drop
+        ? `Ring of ${drop.size}: the ball dropped`
+        : `Next: a ring of ${players.length}`;
   const fixed: Box[] = [];
   if (ball && !ball.flying) fixed.push({ x: ball.at.x - ball.size / 2, y: ball.at.y - ball.size / 2, w: ball.size, h: ball.size });
   if (arc) fixed.push({ x: arc.labelAt.x - LABEL_HALF_W, y: arc.labelAt.y - LABEL_HALF_H, w: 2 * LABEL_HALF_W, h: 2 * LABEL_HALF_H });
@@ -925,6 +939,8 @@ export interface PotatoView {
   banner: string | null;
   ring: RingView | null;
   density: DensityView | null;
+  /** What the host makes before the first player can start; null once it is there. */
+  making: PotatoMaking | null;
   cpuSlots: CpuSlotsView | null;
   chart: ChartView | null;
   drop: DropCard | null;
@@ -957,6 +973,7 @@ export function potatoView(inp: PotatoInput): PotatoView {
       empty: s.accepted === null ? (s.connection === "closed" ? "Cannot reach the fleet yet. Trying again." : "Connecting to the fleet.") : NO_POTATO,
       ring: null,
       density: null,
+      making: null,
       cpuSlots: null,
       chart: null,
       drop: null,
@@ -971,7 +988,9 @@ export function potatoView(inp: PotatoInput): PotatoView {
     empty: p.round === null && p.capacity === 0 ? NO_HOST : null,
     ring: ringOf(p, inp.stage, now, inp.reducedMotion),
     density: p.round ? densityOf(p, p.round) : null,
-    cpuSlots: p.round ? cpuSlotsOf(p, p.round) : null,
+    making: p.snapshot && makingOf(p.snapshot, now),
+    // The players hold the slots, and none is there before that machine is.
+    cpuSlots: p.round && p.snapshot === null ? cpuSlotsOf(p, p.round) : null,
     chart: p.round ? chartOf(p, p.round) : null,
     drop,
     ladder: ladderBarsOf(p),

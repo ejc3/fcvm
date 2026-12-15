@@ -720,6 +720,12 @@ export interface Potato {
   colours: number;
   /** The players the potato host runs; 0 while none is connected. */
   capacity: number;
+  /**
+   * What the host does for the snapshot every player starts from (`boot`: a machine is
+   * starting, `save`: it is being saved, `retry`: that failed and is tried again), since `at`.
+   * Null once the snapshot is there; no player runs before.
+   */
+  snapshot: { step: string; at: number } | null;
   /** The CPU allotment the ladder was played under; null when the agent reports none. */
   cpus: number | null;
   /** True: a cpuset of exactly `cpus` host CPUs. False: only a cap on machines not asleep. */
@@ -1310,6 +1316,13 @@ function players(o: Obj, k: string, where: string): number[] {
   });
 }
 
+function parsePotatoSnapshot(v: unknown): Potato["snapshot"] {
+  if (v === null || v === undefined) return null;
+  const w = "potato.snapshot";
+  if (!isObj(v)) throw new ProtocolError(`${w} is not an object`);
+  return { step: str(v, "step", w), at: num(v, "at", w) };
+}
+
 function parsePotatoRound(v: unknown): PotatoRound | null {
   if (v === null || v === undefined) return null;
   const w = "potato.round";
@@ -1407,6 +1420,7 @@ function parsePotato(v: unknown): Potato | null {
       longest_round: parsePotatoRecord(rec["longest_round"], `${w}.records.longest_round`),
     },
     last_drop: parsePotatoDrop(v["last_drop"], `${w}.last_drop`),
+    snapshot: parsePotatoSnapshot(v["snapshot"]),
     next_round_at: numOrNull(v, "next_round_at", w),
     colours,
     capacity: numOrNull(v, "capacity", w) ?? 0,
