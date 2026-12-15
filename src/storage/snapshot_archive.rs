@@ -73,6 +73,9 @@ use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -102,6 +105,11 @@ pub const MAX_ENTRIES: usize = 1024;
 
 /// The copy buffer: the most bytes [`ArchiveReader::next_run`] hands over at once.
 pub const CHUNK: usize = 1 << 20;
+
+/// How many pieces of data may wait for the digest thread, and for the thread that writes a
+/// file. A reader holds at most twice this many buffers of [`CHUNK`] bytes and the few the
+/// three threads have in hand.
+const PIECES_AHEAD: usize = 8;
 
 const BLOCK: usize = 512;
 const BLOCK_U64: u64 = BLOCK as u64;
@@ -312,6 +320,99 @@ impl EntryDigest {
             data_len: self.data_len,
             sha256: hex::encode(self.hasher.finalize()),
         }
+    }
+}
+
+/// The buffers a reader reads into, which it uses again once every holder is done with one.
+#[derive(Clone, Default)]
+struct Buffers(Arc<Mutex<Vec<Vec<u8>>>>);
+
+impl Buffers {
+    fn take(&self) -> Piece {
+        let free = self.lock().pop();
+        Piece {
+            bytes: free.unwrap_or_else(|| vec![0; CHUNK]),
+            home: self.clone(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Vec<u8>>> {
+        // A push or a pop leaves the list whole, so a panic elsewhere spoils nothing.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A buffer of [`CHUNK`] bytes with a piece of an entry's data at its start, shared by the
+/// reader, the digest thread and the thread that writes the file.
+struct Piece {
+    bytes: Vec<u8>,
+    home: Buffers,
+}
+
+impl Drop for Piece {
+    fn drop(&mut self) {
+        self.home.lock().push(std::mem::take(&mut self.bytes));
+    }
+}
+
+/// What the digest thread is given, in archive order.
+enum DigestStep {
+    /// An entry of this length starts.
+    Entry(u64),
+    Run(Run),
+    /// The first `usize` bytes of the piece are the entry's next data.
+    Data(Arc<Piece>, usize),
+    /// The entry with this name and length has ended.
+    End(String, u64),
+}
+
+/// Computes the entries' digests on a thread of its own, since hashing takes more of an
+/// import's time than reading the archive or writing the files.
+struct DigestThread {
+    steps: SyncSender<DigestStep>,
+    records: JoinHandle<Vec<EntryRecord>>,
+}
+
+impl DigestThread {
+    /// `records` are those of the entries read before the thread starts.
+    fn spawn(mut records: Vec<EntryRecord>) -> Result<Self> {
+        let (steps, given) = sync_channel(PIECES_AHEAD);
+        let thread = std::thread::Builder::new()
+            .name("archive-digest".into())
+            .spawn(move || {
+                let mut digest = EntryDigest::new(0);
+                for step in given {
+                    match step {
+                        DigestStep::Entry(len) => digest = EntryDigest::new(len),
+                        DigestStep::Run(run) => digest.run(run),
+                        DigestStep::Data(piece, count) => digest.data(&piece.bytes[..count]),
+                        DigestStep::End(name, len) => {
+                            let ended = std::mem::replace(&mut digest, EntryDigest::new(0));
+                            records.push(ended.record(name, len));
+                        }
+                    }
+                }
+                records
+            })
+            .context("starting the thread that computes the archive's digests")?;
+        Ok(Self {
+            steps,
+            records: thread,
+        })
+    }
+
+    fn step(&self, step: DigestStep) -> Result<()> {
+        self.steps
+            .send(step)
+            .map_err(|_| anyhow!("the thread that computes the archive's digests has ended"))
+    }
+
+    /// The record of every entry, once all of them are hashed.
+    fn finish(self) -> Result<Vec<EntryRecord>> {
+        drop(self.steps);
+        self.records
+            .join()
+            .map_err(|_| anyhow!("the thread that computes the archive's digests panicked"))
     }
 }
 
@@ -999,7 +1100,6 @@ struct OpenEntry {
     run_left: u64,
     /// Whether any of the entry's data has been asked for.
     read_from: bool,
-    digest: EntryDigest,
 }
 
 /// Reads one archive from `input`, which need not seek. See the module docs for what it
@@ -1017,14 +1117,19 @@ struct OpenEntry {
 pub struct ArchiveReader<R: Read> {
     input: R,
     manifest: ArchiveManifest,
-    /// One record per entry read, in order, to check against the trailer.
-    seen: Vec<EntryRecord>,
+    /// Makes one record per entry read, in order, to check against the trailer, which takes
+    /// it away.
+    digests: Option<DigestThread>,
+    /// How many entries were read, the manifest among them.
+    seen: usize,
     names: HashSet<String>,
     current: Option<OpenEntry>,
     externals_seen: usize,
     verified: bool,
     failed: bool,
-    buf: Vec<u8>,
+    buffers: Buffers,
+    /// The piece handed over last.
+    piece: Arc<Piece>,
 }
 
 impl<R: Read> ArchiveReader<R> {
@@ -1040,17 +1145,30 @@ impl<R: Read> ArchiveReader<R> {
         );
         let json = read_json(&mut input, &entry)?;
         let manifest = parse_manifest(&json)?;
+        let buffers = Buffers::default();
         Ok(Self {
             input,
             manifest,
-            seen: vec![plain_record(MANIFEST_NAME, &json)],
+            digests: Some(DigestThread::spawn(vec![plain_record(
+                MANIFEST_NAME,
+                &json,
+            )])?),
+            seen: 1,
             names: HashSet::from([MANIFEST_NAME.to_string()]),
             current: None,
             externals_seen: 0,
             verified: false,
             failed: false,
-            buf: vec![0; CHUNK],
+            piece: Arc::new(buffers.take()),
+            buffers,
         })
+    }
+
+    fn digest_step(&self, step: DigestStep) -> Result<()> {
+        self.digests
+            .as_ref()
+            .context("the archive's digests were already checked")?
+            .step(step)
     }
 
     /// The archive's manifest. Like everything read, it is unverified until
@@ -1083,7 +1201,7 @@ impl<R: Read> ArchiveReader<R> {
             "an earlier read of this archive failed, so nothing in it can be trusted"
         );
         match self.fill() {
-            Ok(Some((offset, count))) => Ok(Some((offset, &self.buf[..count]))),
+            Ok(Some((offset, count))) => Ok(Some((offset, &self.piece.bytes[..count]))),
             Ok(None) => Ok(None),
             Err(e) => {
                 self.failed = true;
@@ -1132,11 +1250,43 @@ impl<R: Read> ArchiveReader<R> {
         );
         file.set_len(len)
             .with_context(|| format!("setting the length of {name} to {len}"))?;
-        while let Some((offset, bytes)) = self.next_run()? {
-            file.write_all_at(bytes, offset)
-                .with_context(|| format!("writing {name} at offset {offset}"))?;
-        }
-        Ok(())
+        // The file is written on a thread of its own while the next pieces are read.
+        std::thread::scope(|scope| {
+            let (pieces, given) = sync_channel::<(u64, Arc<Piece>, usize)>(PIECES_AHEAD);
+            let name = &name;
+            let writer = std::thread::Builder::new()
+                .name("archive-write".into())
+                .spawn_scoped(scope, move || -> Result<()> {
+                    for (offset, piece, count) in given {
+                        file.write_all_at(&piece.bytes[..count], offset)
+                            .with_context(|| format!("writing {name} at offset {offset}"))?;
+                    }
+                    Ok(())
+                })
+                .context("starting the thread that writes the file")?;
+            let mut read = Ok(());
+            loop {
+                match self.fill() {
+                    Ok(Some((offset, count))) => {
+                        if pieces.send((offset, self.piece.clone(), count)).is_err() {
+                            // The writer has ended, which it does early only on an error.
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        read = Err(error);
+                        break;
+                    }
+                }
+            }
+            drop(pieces);
+            let written = writer
+                .join()
+                .map_err(|_| anyhow!("the thread that writes {name} panicked"))?;
+            // A failed write ended the reading too, so it is the error to report.
+            written.and(read)
+        })
     }
 
     fn advance(&mut self) -> Result<Option<ArchiveEntry>> {
@@ -1170,7 +1320,7 @@ impl<R: Read> ArchiveReader<R> {
 
         // `seen` holds the manifest's row as well.
         ensure!(
-            self.seen.len() <= MAX_ENTRIES,
+            self.seen <= MAX_ENTRIES,
             "the archive holds more than {MAX_ENTRIES} files"
         );
         let name = parse_entry_name(&entry.name)?;
@@ -1194,6 +1344,7 @@ impl<R: Read> ArchiveReader<R> {
         }
         let runs = read_sparse_map(&mut self.input, &entry.name, len, entry.stored)?;
         let data_len = runs.iter().map(|run| run.len).sum();
+        self.digest_step(DigestStep::Entry(len))?;
         self.current = Some(OpenEntry {
             name: entry.name,
             len,
@@ -1202,7 +1353,6 @@ impl<R: Read> ArchiveReader<R> {
             offset: 0,
             run_left: 0,
             read_from: false,
-            digest: EntryDigest::new(len),
         });
         Ok(Some(ArchiveEntry {
             name,
@@ -1221,9 +1371,9 @@ impl<R: Read> ArchiveReader<R> {
         if entry.run_left == 0 {
             match entry.runs.next() {
                 Some(run) => {
-                    entry.digest.run(run);
                     entry.offset = run.offset;
                     entry.run_left = run.len;
+                    self.digest_step(DigestStep::Run(run))?;
                 }
                 None => {
                     read_padding(
@@ -1232,21 +1382,25 @@ impl<R: Read> ArchiveReader<R> {
                         &format!("the padding after {}", entry.name),
                     )?;
                     let entry = self.current.take().expect("checked above");
-                    self.seen.push(entry.digest.record(entry.name, entry.len));
+                    self.digest_step(DigestStep::End(entry.name, entry.len))?;
+                    self.seen += 1;
                     return Ok(None);
                 }
             }
         }
+        let entry = self.current.as_mut().expect("checked above");
         let count = usize::try_from(entry.run_left).map_or(CHUNK, |left| left.min(CHUNK));
+        let mut piece = self.buffers.take();
         read_full(
             &mut self.input,
-            &mut self.buf[..count],
+            &mut piece.bytes[..count],
             &format!("the data of {}", entry.name),
         )?;
-        entry.digest.data(&self.buf[..count]);
         let offset = entry.offset;
         entry.offset += count as u64;
         entry.run_left -= count as u64;
+        self.piece = Arc::new(piece);
+        self.digest_step(DigestStep::Data(self.piece.clone(), count))?;
         Ok(Some((offset, count)))
     }
 
@@ -1259,7 +1413,11 @@ impl<R: Read> ArchiveReader<R> {
             "trailer.json says archive version {}, not {ARCHIVE_VERSION}",
             trailer.archive_version
         );
-        check_trailer(&self.seen, &trailer.entries)?;
+        let digests = self
+            .digests
+            .take()
+            .context("the archive's digests were already checked")?;
+        check_trailer(&digests.finish()?, &trailer.entries)?;
         ensure!(
             self.externals_seen == self.manifest.externals.len(),
             "the manifest lists {} external files and the archive holds {}",
@@ -1276,11 +1434,12 @@ impl<R: Read> ArchiveReader<R> {
                 "the archive has an entry after trailer.json"
             );
         }
+        let mut rest = self.buffers.take();
         loop {
-            match self.input.read(&mut self.buf) {
+            match self.input.read(&mut rest.bytes) {
                 Ok(0) => return Ok(()),
                 Ok(count) => ensure!(
-                    self.buf[..count].iter().all(|&byte| byte == 0),
+                    rest.bytes[..count].iter().all(|&byte| byte == 0),
                     "the archive has data after its end"
                 ),
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
@@ -2542,6 +2701,39 @@ mod tests {
         assert!(reader.next_run().is_err());
         assert!(reader.next_entry().is_err());
         println!("after a failed copy: {error}");
+    }
+
+    /// A write fails on the thread that writes, after the reader has gone on.
+    #[test]
+    fn a_write_that_fails_fails_the_copy_and_the_reader() {
+        let dir = test_dir();
+        let (archive, _) = small_archive(dir.path());
+        let mut reader = ArchiveReader::new(archive.as_slice()).unwrap();
+        reader.next_entry().unwrap().unwrap();
+
+        // Sealed against writes, a memfd still takes a length.
+        // SAFETY: the name is a C string, and the descriptor is owned by `sealed` alone.
+        let sealed = unsafe {
+            let fd = libc::memfd_create(c"sealed".as_ptr(), libc::MFD_ALLOW_SEALING);
+            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+            <File as std::os::fd::FromRawFd>::from_raw_fd(fd)
+        };
+        // SAFETY: the descriptor is open, and the call takes no pointer.
+        let added = unsafe {
+            libc::fcntl(
+                std::os::fd::AsRawFd::as_raw_fd(&sealed),
+                libc::F_ADD_SEALS,
+                libc::F_SEAL_WRITE,
+            )
+        };
+        assert_eq!(added, 0, "{}", std::io::Error::last_os_error());
+
+        let error = format!("{:#}", reader.copy_entry_to(&sealed).unwrap_err());
+        assert!(
+            error.contains("writing snapshot/config.json at offset 0"),
+            "{error}"
+        );
+        assert!(reader.next_entry().is_err());
     }
 
     #[test]
