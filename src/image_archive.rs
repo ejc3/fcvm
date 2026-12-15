@@ -15,6 +15,11 @@ pub fn path_of(image: &str) -> Option<PathBuf> {
     image.strip_prefix(PREFIX).map(PathBuf::from)
 }
 
+/// The name of the image in the file at `path`.
+pub fn name_of(path: &Path) -> String {
+    format!("{PREFIX}{}", path.display())
+}
+
 /// What a run needs to know of the image in an archive.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ArchivedImage {

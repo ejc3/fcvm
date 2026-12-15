@@ -1785,20 +1785,30 @@ pub fn check_neighbour_room(
 /// The label that names the servers of an image.
 const SERVER_LABEL: &str = "fcvm.minecraft.server";
 
-/// The image's id and the servers' name from its labels: from podman, or, for an image given as
-/// a file, from its copy in the image cache, whose digest is then the id.
-pub async fn inspect_image(
-    podman: &Path,
-    image: &str,
-    image_cache_dir: &Path,
-) -> Result<(String, Option<String>)> {
+/// The image the servers run.
+#[derive(Debug)]
+pub struct Image {
+    /// What to give `fcvm podman run`. An image given as a file is its copy in the image cache,
+    /// so what runs is what `id` names, also when the file is replaced later.
+    pub run: String,
+    pub id: String,
+    /// The servers' name, from the image's labels.
+    pub server: Option<String>,
+}
+
+/// Look the image up in podman, or, when it is given as a file, take it into the image cache;
+/// the copy's digest is then its id.
+pub async fn inspect_image(podman: &Path, image: &str, image_cache_dir: &Path) -> Result<Image> {
     if let Some(given) = crate::image_archive::path_of(image) {
         let cache = image_cache_dir.to_path_buf();
         return tokio::task::spawn_blocking(move || {
             let archive = crate::commands::podman::cached_image_archive(&given, &cache)?;
             let mut labels = crate::image_archive::read(&archive)?.labels;
-            let id = crate::utils::image_disk_digest(&archive)?;
-            Ok((id, labels.remove(SERVER_LABEL)))
+            Ok(Image {
+                run: crate::image_archive::name_of(&archive),
+                id: crate::utils::image_disk_digest(&archive)?,
+                server: labels.remove(SERVER_LABEL),
+            })
         })
         .await
         .context("reading the image's archive")?;
@@ -1823,10 +1833,11 @@ pub async fn inspect_image(
     let text = String::from_utf8_lossy(&out.stdout);
     let (id, label) = text.trim().split_once('\t').unwrap_or((text.trim(), ""));
     let label = label.trim();
-    Ok((
-        id.to_string(),
-        (!label.is_empty() && label != "<no value>").then(|| label.to_string()),
-    ))
+    Ok(Image {
+        run: image.to_string(),
+        id: id.to_string(),
+        server: (!label.is_empty() && label != "<no value>").then(|| label.to_string()),
+    })
 }
 
 /// The keys a server checks its view sockets' direct tokens with. A fleet tile admits only a
@@ -1845,14 +1856,15 @@ pub fn tile_admit_keys(scene: &SharedScene) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     /// Minecraft mode on a host without podman: the image's id and the servers' name come from
-    /// the file. The id is part of the gold key, so another image at the same path is another.
+    /// the file. The id is part of the gold key, so another image at the same path is another,
+    /// and what the gold runs is still the image with that id.
     #[tokio::test]
     async fn an_image_given_as_a_file_is_inspected_without_podman() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("image.tar");
         let cache = dir.path().join("cache");
         let image = format!("docker-archive:{}", path.display());
-        let mut ids = vec![];
+        let mut images: Vec<Image> = vec![];
         for server in ["Pumpkin 1", "Pumpkin 2"] {
             crate::image_archive::tests::write(
                 &path,
@@ -1860,13 +1872,15 @@ mod tests {
                 &format!(r#"{{"config":{{"Labels":{{"fcvm.minecraft.server":"{server}"}}}}}}"#),
             );
             let no_podman = Path::new("/nonexistent/podman");
-            let (id, label) = super::inspect_image(no_podman, &image, &cache)
-                .await
-                .unwrap();
-            assert_eq!(label.as_deref(), Some(server));
-            ids.push(id);
+            let given = inspect_image(no_podman, &image, &cache).await.unwrap();
+            assert_eq!(given.server.as_deref(), Some(server));
+            images.push(given);
         }
-        assert_ne!(ids[0], ids[1]);
+        assert_ne!(images[0].id, images[1].id);
+        for image in &images {
+            let runs = crate::image_archive::path_of(&image.run).unwrap();
+            assert_eq!(crate::utils::image_disk_digest(&runs).unwrap(), image.id);
+        }
         // Both were read from copies nothing rewrites.
         assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 2);
     }
