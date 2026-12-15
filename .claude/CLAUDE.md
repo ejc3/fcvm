@@ -4036,15 +4036,15 @@ separately.
   under, the handler moves the generation when it records a REMOVE, a worker checks it before
   each copy, and a stale job goes back to the handler, which plans it again against the
   given-back pages, as it does with a job it still held when the generation moved. The check
-  and the copy are kept apart from the read by a spin gate (`ReplayGate`): the handler holds
+  and the copy are kept apart from the read by a futex-backed gate (`ReplayGate`): the handler holds
   it across each event read and waits for the copies in flight first, a worker holds it from
   its check through one copy (at most 64 KiB on 4 KiB pages, one page on 2 MiB hugetlb
-  pages), and a worker that finds the handler reading waits for the read. The handler takes the gate only when the queue is readable (one `poll`
-  before each chunk it plans), because a read-write lock taken for every read, the empty ones
-  included, made eight threads slower than one (replay 16.5 s against 14.3 s on that set).
-  The spin itself costs about 1.5 s of replay against no exclusion (6.4 to 6.9 s against
-  5.1 s); beginning the read and planning runs while the copies in flight finished measured
-  the same (6.3 to 6.6 s), so the handler spins. The runs of a planned range come out of a
+  pages), and a worker that finds the handler reading parks until the read ends. The uncontended
+  fast path is one atomic CAS with zero syscalls; contended callers park on separate reader and
+  copier bitsets (`FUTEX_WAIT_BITSET` / `FUTEX_WAKE_BITSET`, private) instead of spinning across
+  blocking `UFFDIO_COPY` / `read_events` syscalls or preemptions (spinning burned 25 to 28 CPU-ms
+  per start at 700 to 775 starts/s on 192 cores). The handler takes the gate only when the queue is
+  readable (one `poll` before each chunk it plans). The runs of a planned range come out of a
   cursor (`PlainRuns`) one at a time, so a dense 128 GiB set, 2 M runs of 64 KiB, costs the
   fault server no list. A
   pool that cannot start means the handler copies alone, as it does in minor mode, and the

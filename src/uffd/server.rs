@@ -4190,26 +4190,49 @@ async fn replay_then_serve(
 /// Reading a REMOVE lets the kernel zap the range and then accept copies into it again. A
 /// worker that checked a job before the REMOVE was read and copied after the zap would install
 /// the snapshot's bytes in memory the guest gave back, which the handler answers with zeros
-/// ([`RemovedPages`]). So the handler holds `reading` while it reads an event and, for a
-/// REMOVE, records the range and bumps `generation`; a worker holds a `copiers` count from its
+/// ([`RemovedPages`]). So the handler holds `READING` while it reads an event and, for a
+/// REMOVE, records the range and bumps `generation`; a worker holds a copier count from its
 /// check of a job's generation through one copy, and skips a job whose generation is stale.
 /// The two exclude each other: the handler waits for the copies in flight to finish before it
-/// reads, and a worker that finds `reading` set backs off until it is clear. Both wait by
-/// spinning, because every wait is one copy or one read long: worker copies are at most
-/// [`ReplayWorkers::COPY_BYTES`], and the handler takes the gate only when the queue is
-/// readable ([`drain_if_readable`]), not before every chunk it plans. A read-write lock here,
-/// taken for every event read including the empty ones, made eight threads slower than one
-/// (replay 16.5 s against 14.3 s on a 2.4 M page set).
+/// reads, and a worker that finds `READING` set waits until it is clear.
+///
+/// Fast path is one lock-free atomic CAS with zero syscalls; contended callers park immediately
+/// via process-private `FUTEX_WAIT_BITSET_PRIVATE` on separate reader and copier bitsets so a
+/// wakeup for the handler can never wake a copier instead, and waiting threads burn 0 CPU while
+/// the holder runs a blocking `UFFDIO_COPY` or `read_events` syscall or is preempted (spinning
+/// burned 25-28 CPU-ms/start at 700-775 starts/s on a 192-core host).
 #[derive(Debug, Default)]
 pub(crate) struct ReplayGate {
     generation: std::sync::atomic::AtomicU64,
-    reading: std::sync::atomic::AtomicBool,
-    copiers: AtomicUsize,
+    /// Packed state word:
+    /// - bit 31 (`READING`): a reader owns or is draining active copiers.
+    /// - bit 30 (`READER_WAITING`): a reader is parked on `BIT_READER` waiting for copiers == 0.
+    /// - bit 29 (`COPIERS_WAITING`): copiers (or a second reader) are parked on `BIT_COPIER`
+    ///   waiting for `READING` to clear.
+    /// - bits 0..29 (`COPIER_MASK`): count of active copiers.
+    state: std::sync::atomic::AtomicU32,
 }
 
 impl ReplayGate {
+    const READING: u32 = 1 << 31;
+    const READER_WAITING: u32 = 1 << 30;
+    const COPIERS_WAITING: u32 = 1 << 29;
+    const COPIER_MASK: u32 = (1 << 29) - 1;
+    const BIT_READER: u32 = 1 << 0;
+    const BIT_COPIER: u32 = 1 << 1;
+
     fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn copiers(&self) -> u32 {
+        self.state.load(Ordering::SeqCst) & Self::COPIER_MASK
+    }
+
+    #[cfg(test)]
+    fn is_reading(&self) -> bool {
+        self.state.load(Ordering::SeqCst) & Self::READING != 0
     }
 
     /// Bump when a REMOVE was recorded.
@@ -4218,28 +4241,142 @@ impl ReplayGate {
     }
 
     /// Hold while reading an event and recording a REMOVE. Returns once no copy is in flight;
-    /// a worker that arrives meanwhile waits.
+    /// a worker that arrives meanwhile parks until the read finishes.
     fn reading(&self) -> ReadingGuard<'_> {
-        self.reading.store(true, Ordering::SeqCst);
-        while self.copiers.load(Ordering::SeqCst) != 0 {
-            std::hint::spin_loop();
+        // Phase 1: acquire the exclusive READING bit.
+        loop {
+            let s = self.state.load(Ordering::Acquire);
+            if s & Self::READING == 0 {
+                if self
+                    .state
+                    .compare_exchange_weak(
+                        s,
+                        s | Self::READING,
+                        Ordering::Acquire,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    break;
+                }
+                continue;
+            }
+            let expected = if s & Self::COPIERS_WAITING == 0 {
+                if self
+                    .state
+                    .compare_exchange_weak(
+                        s,
+                        s | Self::COPIERS_WAITING,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    )
+                    .is_err()
+                {
+                    continue;
+                }
+                s | Self::COPIERS_WAITING
+            } else {
+                s
+            };
+            futex_wait_bitset(&self.state, expected, Self::BIT_COPIER);
         }
-        ReadingGuard(self)
+
+        // Phase 2: wait for active copiers to drain to 0. Because READING is set, no new
+        // copier can increment COPIER_MASK.
+        loop {
+            let s = self.state.load(Ordering::Acquire);
+            if s & Self::COPIER_MASK == 0 {
+                return ReadingGuard(self);
+            }
+            let expected = if s & Self::READER_WAITING == 0 {
+                if self
+                    .state
+                    .compare_exchange_weak(
+                        s,
+                        s | Self::READER_WAITING,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    )
+                    .is_err()
+                {
+                    continue;
+                }
+                s | Self::READER_WAITING
+            } else {
+                s
+            };
+            futex_wait_bitset(&self.state, expected, Self::BIT_READER);
+        }
     }
 
     /// Hold from the check of a job's generation through one copy. Returns once the handler is
     /// not reading.
     fn copying(&self) -> CopyingGuard<'_> {
         loop {
-            self.copiers.fetch_add(1, Ordering::SeqCst);
-            if !self.reading.load(Ordering::SeqCst) {
-                return CopyingGuard(self);
+            let s = self.state.load(Ordering::Acquire);
+            if s & Self::READING == 0 {
+                debug_assert!((s & Self::COPIER_MASK) < Self::COPIER_MASK);
+                if self
+                    .state
+                    .compare_exchange_weak(s, s + 1, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    return CopyingGuard(self);
+                }
+                continue;
             }
-            self.copiers.fetch_sub(1, Ordering::SeqCst);
-            while self.reading.load(Ordering::SeqCst) {
-                std::hint::spin_loop();
-            }
+            let expected = if s & Self::COPIERS_WAITING == 0 {
+                if self
+                    .state
+                    .compare_exchange_weak(
+                        s,
+                        s | Self::COPIERS_WAITING,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    )
+                    .is_err()
+                {
+                    continue;
+                }
+                s | Self::COPIERS_WAITING
+            } else {
+                s
+            };
+            futex_wait_bitset(&self.state, expected, Self::BIT_COPIER);
         }
+    }
+}
+
+fn futex_wait_bitset(atom: &std::sync::atomic::AtomicU32, expected: u32, bitset: u32) {
+    // SAFETY: `atom` is a valid aligned `u32` for the duration of the syscall;
+    // `FUTEX_WAIT_BITSET_PRIVATE` with null timeout reads `*atom` and parks only if it equals
+    // `expected`, returning on wakeup, `EAGAIN`, or `EINTR` (all handled by the caller's loop).
+    unsafe {
+        libc::syscall(
+            libc::SYS_futex,
+            atom as *const std::sync::atomic::AtomicU32 as *const u32,
+            libc::FUTEX_WAIT_BITSET | libc::FUTEX_PRIVATE_FLAG,
+            expected,
+            std::ptr::null::<libc::timespec>(),
+            std::ptr::null::<u32>(),
+            bitset,
+        );
+    }
+}
+
+fn futex_wake_bitset(atom: &std::sync::atomic::AtomicU32, count: i32, bitset: u32) {
+    // SAFETY: `atom` is a valid aligned `u32`; `FUTEX_WAKE_BITSET_PRIVATE` wakes up to `count`
+    // process-private waiters parked with a matching `bitset`.
+    unsafe {
+        libc::syscall(
+            libc::SYS_futex,
+            atom as *const std::sync::atomic::AtomicU32 as *const u32,
+            libc::FUTEX_WAKE_BITSET | libc::FUTEX_PRIVATE_FLAG,
+            count,
+            std::ptr::null::<libc::timespec>(),
+            std::ptr::null::<u32>(),
+            bitset,
+        );
     }
 }
 
@@ -4248,7 +4385,18 @@ struct ReadingGuard<'a>(&'a ReplayGate);
 
 impl Drop for ReadingGuard<'_> {
     fn drop(&mut self) {
-        self.0.reading.store(false, Ordering::SeqCst);
+        let prev = self.0.state.fetch_and(
+            !(ReplayGate::READING | ReplayGate::READER_WAITING | ReplayGate::COPIERS_WAITING),
+            Ordering::Release,
+        );
+        debug_assert_eq!(
+            prev & ReplayGate::COPIER_MASK,
+            0,
+            "copier entered while reading guard was held"
+        );
+        if prev & ReplayGate::COPIERS_WAITING != 0 {
+            futex_wake_bitset(&self.0.state, i32::MAX, ReplayGate::BIT_COPIER);
+        }
     }
 }
 
@@ -4257,7 +4405,28 @@ struct CopyingGuard<'a>(&'a ReplayGate);
 
 impl Drop for CopyingGuard<'_> {
     fn drop(&mut self) {
-        self.0.copiers.fetch_sub(1, Ordering::SeqCst);
+        loop {
+            let s = self.0.state.load(Ordering::Relaxed);
+            debug_assert!((s & ReplayGate::COPIER_MASK) >= 1, "copier count underflow");
+            let wake_reader =
+                (s & ReplayGate::COPIER_MASK) == 1 && (s & ReplayGate::READER_WAITING) != 0;
+            let next = if wake_reader {
+                (s - 1) & !ReplayGate::READER_WAITING
+            } else {
+                s - 1
+            };
+            if self
+                .0
+                .state
+                .compare_exchange_weak(s, next, Ordering::Release, Ordering::Relaxed)
+                .is_ok()
+            {
+                if wake_reader {
+                    futex_wake_bitset(&self.0.state, i32::MAX, ReplayGate::BIT_READER);
+                }
+                break;
+            }
+        }
     }
 }
 
@@ -14797,8 +14966,421 @@ mod tests {
         );
         worker.join().unwrap();
         handler.join().unwrap();
-        assert_eq!(gate.copiers.load(Ordering::SeqCst), 0);
-        assert!(!gate.reading.load(Ordering::SeqCst));
+        assert_eq!(gate.copiers(), 0);
+        assert!(!gate.is_reading());
+    }
+
+    fn thread_cpu_time() -> Duration {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid writable `timespec` for the calling thread's CPU clock.
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        assert_eq!(rc, 0, "clock_gettime(CLOCK_THREAD_CPUTIME_ID) failed");
+        Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+    }
+
+    /// Waiting on `ReplayGate::copying()` or `ReplayGate::reading()` must park the thread
+    /// instead of spinning in user space while the holder is in a blocking syscall or sleep.
+    /// Before this fix, spinning burned ~25-28 CPU-ms/start (13-14% of a 192-core host).
+    #[test]
+    fn replay_gate_parks_instead_of_spinning_under_contention() {
+        let gate = Arc::new(ReplayGate::default());
+        let hold = Duration::from_millis(120);
+
+        // Direction 1: copier waits while handler holds `reading()`. Holder waits until the
+        // contender sets `COPIERS_WAITING` before starting the 120 ms hold so scheduler delay
+        // between threads cannot shrink the measured wait window.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = {
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || {
+                let guard = gate.reading();
+                tx.send(()).unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let mut parked = false;
+                while std::time::Instant::now() < deadline {
+                    if gate.state.load(Ordering::Acquire) & ReplayGate::COPIERS_WAITING != 0 {
+                        parked = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                if parked {
+                    std::thread::sleep(hold);
+                }
+                drop(guard);
+                assert!(parked, "copier never set COPIERS_WAITING within 5 s");
+            })
+        };
+        rx.recv().unwrap();
+        let cpu0 = thread_cpu_time();
+        let wall0 = std::time::Instant::now();
+        let c = gate.copying();
+        let copier_wall = wall0.elapsed();
+        let copier_cpu = thread_cpu_time().saturating_sub(cpu0);
+        drop(c);
+        reader.join().unwrap();
+        assert!(
+            copier_wall >= Duration::from_millis(100),
+            "copier did not wait for the full hold ({copier_wall:?})"
+        );
+        assert!(
+            copier_cpu < Duration::from_millis(20),
+            "copier spun instead of parking: wall={copier_wall:?}, thread_cpu={copier_cpu:?}"
+        );
+
+        // Direction 2: handler waits in `reading()` while a copier holds `copying()`.
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let copier = {
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || {
+                let guard = gate.copying();
+                tx2.send(()).unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let mut parked = false;
+                while std::time::Instant::now() < deadline {
+                    if gate.state.load(Ordering::Acquire) & ReplayGate::READER_WAITING != 0 {
+                        parked = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                if parked {
+                    std::thread::sleep(hold);
+                }
+                drop(guard);
+                assert!(parked, "reader never set READER_WAITING within 5 s");
+            })
+        };
+        rx2.recv().unwrap();
+        let cpu1 = thread_cpu_time();
+        let wall1 = std::time::Instant::now();
+        let r = gate.reading();
+        let reader_wall = wall1.elapsed();
+        let reader_cpu = thread_cpu_time().saturating_sub(cpu1);
+        drop(r);
+        copier.join().unwrap();
+        assert!(
+            reader_wall >= Duration::from_millis(100),
+            "reader did not wait for the full hold ({reader_wall:?})"
+        );
+        assert!(
+            reader_cpu < Duration::from_millis(20),
+            "reader spun instead of parking: wall={reader_wall:?}, thread_cpu={reader_cpu:?}"
+        );
+    }
+
+    /// Exhaustively verify mutual exclusion, deadlock freedom, and wake-bitset soundness of
+    /// `ReplayGate`'s packed `AtomicU32` + `FUTEX_WAIT_BITSET_PRIVATE` state machine across
+    /// every reachable atomic interleaving of 2 readers and 2 copiers (including ABA races on
+    /// `COPIERS_WAITING` and preemptions between CAS and futex sleep/wake).
+    #[test]
+    fn prove_replay_gate_futex_protocol_exhaustively() {
+        const READING: u32 = ReplayGate::READING;
+        const READER_WAITING: u32 = ReplayGate::READER_WAITING;
+        const COPIERS_WAITING: u32 = ReplayGate::COPIERS_WAITING;
+        const COPIER_MASK: u32 = ReplayGate::COPIER_MASK;
+
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+        enum ReaderPc {
+            Idle,
+            WantReading,
+            AboutToWaitCopierBit(u32),
+            ParkedCopierBit,
+            WaitCopiersZero,
+            AboutToWaitReaderBit(u32),
+            ParkedReaderBit,
+            Holding,
+            DropNeedsWake,
+            Done,
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+        enum CopierPc {
+            Idle,
+            WantCopying,
+            AboutToWaitCopierBit(u32),
+            ParkedCopierBit,
+            Holding,
+            DropNeedsWake,
+            Done,
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+        struct World {
+            state: u32,
+            readers: [ReaderPc; 2],
+            copiers: [CopierPc; 2],
+        }
+
+        fn wake_copier_bit(w: &mut World) {
+            for r in &mut w.readers {
+                if *r == ReaderPc::ParkedCopierBit {
+                    *r = ReaderPc::WantReading;
+                }
+            }
+            for c in &mut w.copiers {
+                if *c == CopierPc::ParkedCopierBit {
+                    *c = CopierPc::WantCopying;
+                }
+            }
+        }
+
+        fn wake_reader_bit(w: &mut World) {
+            for r in &mut w.readers {
+                if *r == ReaderPc::ParkedReaderBit {
+                    *r = ReaderPc::WaitCopiersZero;
+                }
+            }
+        }
+
+        fn step_reader(w: &World, i: usize) -> Option<World> {
+            let mut n = *w;
+            match w.readers[i] {
+                ReaderPc::Idle => n.readers[i] = ReaderPc::WantReading,
+                ReaderPc::WantReading => {
+                    let s = n.state;
+                    if s & READING == 0 {
+                        n.state = s | READING;
+                        n.readers[i] = ReaderPc::WaitCopiersZero;
+                    } else if s & COPIERS_WAITING == 0 {
+                        n.state = s | COPIERS_WAITING;
+                        n.readers[i] = ReaderPc::AboutToWaitCopierBit(s | COPIERS_WAITING);
+                    } else {
+                        n.readers[i] = ReaderPc::AboutToWaitCopierBit(s);
+                    }
+                }
+                ReaderPc::AboutToWaitCopierBit(exp) => {
+                    if n.state == exp {
+                        n.readers[i] = ReaderPc::ParkedCopierBit;
+                    } else {
+                        // Kernel returns EAGAIN immediately; caller loops.
+                        n.readers[i] = ReaderPc::WantReading;
+                    }
+                }
+                ReaderPc::WaitCopiersZero => {
+                    let s = n.state;
+                    if s & COPIER_MASK == 0 {
+                        n.readers[i] = ReaderPc::Holding;
+                    } else if s & READER_WAITING == 0 {
+                        n.state = s | READER_WAITING;
+                        n.readers[i] = ReaderPc::AboutToWaitReaderBit(s | READER_WAITING);
+                    } else {
+                        n.readers[i] = ReaderPc::AboutToWaitReaderBit(s);
+                    }
+                }
+                ReaderPc::AboutToWaitReaderBit(exp) => {
+                    if n.state == exp {
+                        n.readers[i] = ReaderPc::ParkedReaderBit;
+                    } else {
+                        n.readers[i] = ReaderPc::WaitCopiersZero;
+                    }
+                }
+                ReaderPc::Holding => {
+                    let prev = n.state;
+                    assert_eq!(prev & COPIER_MASK, 0, "copier entered while reader held");
+                    n.state = prev & !(READING | READER_WAITING | COPIERS_WAITING);
+                    if prev & COPIERS_WAITING != 0 {
+                        n.readers[i] = ReaderPc::DropNeedsWake;
+                    } else {
+                        n.readers[i] = ReaderPc::Done;
+                    }
+                }
+                ReaderPc::DropNeedsWake => {
+                    wake_copier_bit(&mut n);
+                    n.readers[i] = ReaderPc::Done;
+                }
+                ReaderPc::ParkedCopierBit | ReaderPc::ParkedReaderBit | ReaderPc::Done => {
+                    return None;
+                }
+            }
+            Some(n)
+        }
+
+        fn step_copier(w: &World, i: usize) -> Option<World> {
+            let mut n = *w;
+            match w.copiers[i] {
+                CopierPc::Idle => n.copiers[i] = CopierPc::WantCopying,
+                CopierPc::WantCopying => {
+                    let s = n.state;
+                    if s & READING == 0 {
+                        n.state = s + 1;
+                        n.copiers[i] = CopierPc::Holding;
+                    } else if s & COPIERS_WAITING == 0 {
+                        n.state = s | COPIERS_WAITING;
+                        n.copiers[i] = CopierPc::AboutToWaitCopierBit(s | COPIERS_WAITING);
+                    } else {
+                        n.copiers[i] = CopierPc::AboutToWaitCopierBit(s);
+                    }
+                }
+                CopierPc::AboutToWaitCopierBit(exp) => {
+                    if n.state == exp {
+                        n.copiers[i] = CopierPc::ParkedCopierBit;
+                    } else {
+                        n.copiers[i] = CopierPc::WantCopying;
+                    }
+                }
+                CopierPc::Holding => {
+                    let s = n.state;
+                    assert!((s & COPIER_MASK) >= 1, "copier count underflow");
+                    let wake_reader = (s & COPIER_MASK) == 1 && (s & READER_WAITING) != 0;
+                    n.state = if wake_reader {
+                        (s - 1) & !READER_WAITING
+                    } else {
+                        s - 1
+                    };
+                    n.copiers[i] = if wake_reader {
+                        CopierPc::DropNeedsWake
+                    } else {
+                        CopierPc::Done
+                    };
+                }
+                CopierPc::DropNeedsWake => {
+                    wake_reader_bit(&mut n);
+                    n.copiers[i] = CopierPc::Done;
+                }
+                CopierPc::ParkedCopierBit | CopierPc::Done => return None,
+            }
+            Some(n)
+        }
+
+        let start = World {
+            state: 0,
+            readers: [ReaderPc::Idle; 2],
+            copiers: [CopierPc::Idle; 2],
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = vec![start];
+        seen.insert(start);
+        let mut transitions = 0usize;
+        let mut saw_both_parked = false;
+        let mut saw_all_done = false;
+
+        while let Some(w) = stack.pop() {
+            let active_readers = w
+                .readers
+                .iter()
+                .filter(|r| matches!(r, ReaderPc::Holding))
+                .count();
+            let active_copiers = w
+                .copiers
+                .iter()
+                .filter(|c| matches!(c, CopierPc::Holding))
+                .count();
+            assert!(active_readers <= 1, "two readers held gate: {w:?}");
+            assert!(
+                !(active_readers > 0 && active_copiers > 0),
+                "reader and copier held gate together: {w:?}"
+            );
+            assert_eq!(
+                (w.state & COPIER_MASK) as usize,
+                active_copiers,
+                "COPIER_MASK diverged from active copiers: {w:?}"
+            );
+            if w.readers.contains(&ReaderPc::ParkedReaderBit)
+                && w.copiers.contains(&CopierPc::ParkedCopierBit)
+            {
+                saw_both_parked = true;
+            }
+
+            let mut nexts = Vec::with_capacity(4);
+            for i in 0..2 {
+                if let Some(n) = step_reader(&w, i) {
+                    nexts.push(n);
+                }
+                if let Some(n) = step_copier(&w, i) {
+                    nexts.push(n);
+                }
+            }
+            let all_done = w.readers.iter().all(|r| *r == ReaderPc::Done)
+                && w.copiers.iter().all(|c| *c == CopierPc::Done);
+            if all_done {
+                assert_eq!(
+                    w.state, 0,
+                    "state not zero when all threads finished: {w:?}"
+                );
+                saw_all_done = true;
+            } else {
+                assert!(
+                    !nexts.is_empty(),
+                    "DEADLOCK: no runnable thread before completion: {w:?}"
+                );
+            }
+            for n in nexts {
+                transitions += 1;
+                if seen.insert(n) {
+                    assert!(seen.len() < 250_000, "unexpected state explosion");
+                    stack.push(n);
+                }
+            }
+        }
+        assert!(
+            seen.len() >= 1_000,
+            "too few states explored: {}",
+            seen.len()
+        );
+        assert!(transitions >= 3_000);
+        assert!(
+            saw_both_parked,
+            "search never reached simultaneous reader+copier parked state"
+        );
+        assert!(saw_all_done, "search never reached clean completion");
+    }
+
+    /// Multi-threaded stress test: 8 copiers and 2 readers contend heavily on one `ReplayGate`,
+    /// asserting strict mutual exclusion on every entry and monotonic generation visibility.
+    #[test]
+    fn replay_gate_stress_mutual_exclusion_and_generation_visibility() {
+        let gate = Arc::new(ReplayGate::default());
+        let active_readers = Arc::new(AtomicUsize::new(0));
+        let active_copiers = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+
+        for _ in 0..2 {
+            let gate = Arc::clone(&gate);
+            let ar = Arc::clone(&active_readers);
+            let ac = Arc::clone(&active_copiers);
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..500 {
+                    let g = gate.reading();
+                    assert_eq!(ar.fetch_add(1, Ordering::SeqCst), 0);
+                    assert_eq!(ac.load(Ordering::SeqCst), 0);
+                    gate.removed();
+                    std::thread::yield_now();
+                    assert_eq!(ac.load(Ordering::SeqCst), 0);
+                    assert_eq!(ar.fetch_sub(1, Ordering::SeqCst), 1);
+                    drop(g);
+                }
+            }));
+        }
+
+        for _ in 0..8 {
+            let gate = Arc::clone(&gate);
+            let ar = Arc::clone(&active_readers);
+            let ac = Arc::clone(&active_copiers);
+            handles.push(std::thread::spawn(move || {
+                let mut prev_gen = 0u64;
+                for _ in 0..1_000 {
+                    let g = gate.copying();
+                    ac.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(ar.load(Ordering::SeqCst), 0);
+                    let cur_gen = gate.generation();
+                    assert!(cur_gen >= prev_gen);
+                    prev_gen = cur_gen;
+                    ac.fetch_sub(1, Ordering::SeqCst);
+                    drop(g);
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(gate.copiers(), 0);
+        assert!(!gate.is_reading());
+        assert_eq!(gate.generation(), 1_000);
     }
 
     /// The handler reads events under the gate and a worker copies under it: pinned at the
