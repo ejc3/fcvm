@@ -164,6 +164,11 @@ takes the port after the last server's, on loopback. A restore can move a port i
 published but cannot add one, so a rootless gold and a routed one are different snapshots with
 different keys.
 
+The servers' HTTP ports run up from `--base-port` and every TLS port from `--tls-publish-base`,
+so keep the two further apart than the number of GPUs, sandboxes and servers plus one. With 20100
+and 20200, 100 servers beside 8 GPUs would take the GPUs' TLS ports. The agent refuses to start
+when any two of its listeners would share a host port, and names both.
+
 With `--frame-zone` and `--tls-publish-base` the `frame_url` is
 `wss://<server>.<zone>:<TLS port>/view` instead. A coordinator that publishes DNS names shows a
 view only for a server that reports an address, as it does for every tile. A rootless server
