@@ -1326,6 +1326,7 @@ impl<R: Read> ArchiveReader<R> {
                 buffers,
             },
             record,
+            finished: false,
         }))
     }
 
@@ -1658,6 +1659,8 @@ pub struct SplitEntry<R: Read> {
     /// Inside the one entry it reads.
     reader: ArchiveReader<R>,
     record: SyncSender<EntryRecord>,
+    /// Whether [`SplitEntry::finish`] gave the digest.
+    finished: bool,
 }
 
 impl<R: Read> SplitEntry<R> {
@@ -1668,7 +1671,18 @@ impl<R: Read> SplitEntry<R> {
         self.reader.note(&result);
         // A reader that has ended wants no record.
         let _ = self.record.send(result?);
+        self.finished = true;
         Ok(())
+    }
+}
+
+/// A file whose thread gave up on it, for a reason of the reader's or of its own, makes the
+/// import fail, so the archive's other readers stop too.
+impl<R: Read> Drop for SplitEntry<R> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.reader.stop();
+        }
     }
 }
 
@@ -2108,6 +2122,33 @@ mod tests {
             ),
             Err(e) => format!("{e:#}"),
         }
+    }
+
+    /// A file read on its own whose thread fails for a reason the reader does not know (the
+    /// image disk is another build, say) stops the archive's reader too.
+    #[test]
+    fn a_split_file_that_is_given_up_stops_the_archives_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = small_archive(dir.path()).0;
+        let open = |give_up: bool| {
+            let archive = archive.clone();
+            let mut reader = ArchiveReader::with_open_at(Arc::new(move |at| {
+                Ok(std::io::Cursor::new(archive[at as usize..].to_vec()))
+            }))
+            .unwrap();
+            reader.next_entry().unwrap().unwrap();
+            let own = reader.split_entry().unwrap().unwrap();
+            if give_up {
+                drop(own);
+            } else {
+                own.finish().unwrap();
+            }
+            while reader.next_entry()?.is_some() {}
+            anyhow::Ok(())
+        };
+        open(false).unwrap();
+        let error = open(true).unwrap_err();
+        assert!(error.is::<StoppedByAnother>(), "{error:#}");
     }
 
     /// A small archive: two snapshot files, an empty one and one external file. About 20 KiB,
