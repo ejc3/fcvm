@@ -61,7 +61,7 @@ test("the mosaic draws every GPU live, 15 tiles at one common t, each side as wi
   await expect(page.locator(".dark-tile")).toHaveCount(0);
 });
 
-test("the render is the page: the image fills the screen, the controls sit over it and fade when the pointer rests", async ({ page }) => {
+test("the render is the page: the image fills the screen, everything over it fades when the pointer rests", async ({ page }) => {
   await openWall(page, 15);
   const vp = page.viewportSize()!;
   const L = await page.evaluate(() => window.__fleet!.view().layout!);
@@ -97,10 +97,9 @@ test("the render is the page: the image fills the screen, the controls sit over 
   await page.mouse.move(t.x + t.w / 2, t.y + t.h / 2);
   await expect(page.getByTestId("hint")).toHaveText("Click a square to look at its VM.");
   await expect(page.getByTestId("hint")).toHaveCount(0, { timeout: 8000 });
-  // At rest the controls fade, but not the title; any pointer move brings them back.
-  await expect(page.locator(".wall")).toHaveClass(/\bidle\b/, { timeout: 6000 });
-  expect(await page.locator(".hud-top .actions").evaluate((el) => getComputedStyle(el).opacity)).toBe("0");
-  expect(await page.locator(".brand").evaluate((el) => getComputedStyle(el).opacity)).toBe("1");
+  // At rest only the picture and what is drawn on it are left; any pointer move brings the rest back.
+  await expect.poll(() => rowsNotAt(page, 0), { timeout: 8000 }).toEqual([]);
+  await expect(page.getByTestId("side-fcvm")).toBeVisible();
   // Resting over the image, the seams and the outline have gone too.
   await expect(page.getByTestId("seams")).toHaveAttribute("data-visible", "0");
   await expect(page.getByTestId("hover-outline")).toHaveCount(0);
@@ -112,6 +111,72 @@ test("the render is the page: the image fills the screen, the controls sit over 
   await page.mouse.move(t.x + t.w / 2, t.y + t.h / 2 + 3);
   await page.waitForTimeout(500);
   await expect(page.getByTestId("hint")).toHaveCount(0);
+});
+
+/**
+ * The parts of the two rows over the image (the rows themselves, with their scrims, and
+ * everything in them) that are not drawn at `opacity`, an element's being its own times its
+ * ancestors'.
+ */
+const rowsNotAt = (page: Page, opacity: 0 | 1) =>
+  page.evaluate((want) => {
+    const drawn = (el: Element | null): number => (el === null ? 1 : Number(getComputedStyle(el).opacity) * drawn(el.parentElement));
+    const parts = [...document.querySelectorAll(".hud-top, .hud-bottom, .hud-top *, .hud-bottom *")].filter((el) => !el.closest("svg"));
+    if (parts.length < 10) return [`only ${parts.length} parts found`];
+    return parts.filter((el) => drawn(el) !== want).map((el) => el.getAttribute("data-testid") ?? (el.className || el.tagName));
+  }, opacity);
+
+/** Longer than the page waits with nothing moving, plus the fade. */
+const REST_MS = 4500;
+
+test("after a click on a control everything around the picture fades at rest and one move brings it back; the keyboard or an open panel holds it", async ({ page }) => {
+  await openWall(page, 1);
+  // The click leaves focus on the button, which must not hold the rows.
+  await page.getByTestId("pause").click();
+  await expect(page.getByTestId("pause")).toBeFocused();
+  await expect.poll(() => rowsNotAt(page, 0), { timeout: 8000 }).toEqual([]);
+  const fade = () => page.locator(".hud-top").evaluate((el) => getComputedStyle(el).transitionDuration);
+  expect(await fade()).toBe("0.5s");
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  expect(await fade()).toBe("0s");
+  await page.emulateMedia({ reducedMotion: null });
+  // Back at once: no fade in once the page has seen the move.
+  await page.mouse.move(300, 300);
+  await expect(page.locator(".wall")).not.toHaveClass(/\bidle\b/);
+  expect(await rowsNotAt(page, 1)).toEqual([]);
+
+  // Faded, the controls are still in the Tab order, and the one with the keyboard on it stays.
+  await expect.poll(() => rowsNotAt(page, 0), { timeout: 8000 }).toEqual([]);
+  await page.keyboard.press("Tab");
+  await expect(page.getByTestId("play")).toBeFocused();
+  await page.waitForTimeout(REST_MS);
+  expect(await rowsNotAt(page, 1)).toEqual([]);
+
+  // An open panel holds them too, and closing it lets them go.
+  for (const id of ["landing-button", "menu"]) {
+    await page.getByTestId(id).click();
+    await expect(page.getByTestId(id)).toHaveAttribute("aria-expanded", "true");
+    await page.waitForTimeout(REST_MS);
+    expect(await rowsNotAt(page, 1), `${id} open`).toEqual([]);
+    await page.getByRole("button", { name: "Close" }).click();
+    await expect.poll(() => rowsNotAt(page, 0), { timeout: 8000, message: `${id} closed` }).toEqual([]);
+  }
+});
+
+test("touch: a tap where a faded control sits brings the controls back without pressing it", async ({ browser }) => {
+  const ctx = await browser.newContext({ hasTouch: true, isMobile: true, viewport: { width: 1000, height: 700 }, deviceScaleFactor: 1 });
+  const page = await ctx.newPage();
+  await openWall(page, 1);
+  const b = (await page.getByTestId("mode-phones").boundingBox())!;
+  const tap = () => page.touchscreen.tap(b.x + b.width / 2, b.y + b.height / 2);
+  await expect(page.locator(".wall")).toHaveClass(/\bidle\b/, { timeout: 8000 });
+  await tap();
+  await expect(page.locator(".wall")).not.toHaveClass(/\bidle\b/);
+  await page.waitForTimeout(500);
+  expect(new URL(page.url()).searchParams.get("mode")).toBeNull();
+  await tap();
+  await expect(page).toHaveURL(/mode=phones/);
+  await ctx.close();
 });
 
 test("every control stays on screen from just above the phone breakpoint up", async ({ page }) => {

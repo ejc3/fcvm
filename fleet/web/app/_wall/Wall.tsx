@@ -2,7 +2,7 @@
 
 // The wall page: the render is the page. The image fills the screen (contain-fit,
 // centred); a row of controls sits over its top and a strip over its bottom, both on
-// scrims, and the controls fade when the pointer rests. Everything else is in the
+// scrims, and both rows fade when the pointer rests. Everything else is in the
 // drawer. The page measures the screen, forwards input as actions, and draws the
 // view model core/ computes. It computes nothing itself.
 
@@ -55,7 +55,7 @@ import type { DrawSettings } from "./worker-msgs.ts";
 const localNow = () => performance.timeOrigin + performance.now();
 const MODE_KEY = "fleet-wall.mode";
 const HINT_KEY = "fleet-wall.hint-seen";
-/** The controls fade after this long with no pointer, key or touch. */
+/** The rows over the image fade after this long with no pointer, key or touch. */
 const IDLE_MS = 3000;
 /** How long the one-time hint stays. */
 const HINT_MS = 4000;
@@ -241,23 +241,45 @@ export function Wall({ coordUrl, directUrl, mediaUrl }: { coordUrl: string; dire
   const [idle, setIdle] = useState(false);
   const [hint, setHint] = useState<"unseen" | "showing" | "seen">("seen");
 
-  // The controls fade when nothing moves for IDLE_MS, and come back on any pointer move,
-  // key or touch; never while one of them has focus.
+  // The rows over the image fade when nothing moves for IDLE_MS, and come back on any pointer
+  // move, key or touch. They stay while the keyboard is on one of their controls or one has its
+  // panel open. A mouse click leaves focus on its button too, without :focus-visible, and does
+  // not hold them.
   useEffect(() => {
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const wake = () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let resting = false;
+    // A touch that lands while the rows are hidden brings them back; it does not also press the
+    // control under it, which the viewer could not see. A mouse shows them by moving first.
+    let wakingTouch = false;
+    const rest = () => {
+      if (document.querySelector('[data-hud] :focus-visible, [data-hud] [aria-expanded="true"]')) {
+        timer = setTimeout(rest, IDLE_MS);
+        return;
+      }
+      resting = true;
+      setIdle(true);
+    };
+    const wake = (e?: Event) => {
+      if (e?.type === "pointerdown" || e?.type === "keydown") wakingTouch = resting && (e as PointerEvent).pointerType === "touch";
+      resting = false;
       setIdle(false);
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(() => {
-        if (document.activeElement?.closest("[data-hud]")) return;
-        setIdle(true);
-      }, IDLE_MS);
+      clearTimeout(timer);
+      timer = setTimeout(rest, IDLE_MS);
+    };
+    const click = (e: Event) => {
+      if (wakingTouch && (e.target as Element).closest("[data-hud]")) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+      wakingTouch = false;
     };
     wake();
+    window.addEventListener("click", click, true);
     const events = ["pointermove", "pointerdown", "keydown", "wheel", "touchstart", "focusin"] as const;
     for (const e of events) window.addEventListener(e, wake, { passive: true });
     return () => {
-      if (timer) clearTimeout(timer);
+      clearTimeout(timer);
+      window.removeEventListener("click", click, true);
       for (const e of events) window.removeEventListener(e, wake);
     };
   }, []);
@@ -948,7 +970,7 @@ export function Wall({ coordUrl, directUrl, mediaUrl }: { coordUrl: string; dire
           {stage}
           <header className="hud-top" data-hud="">
             {brand}
-            <div className="actions fades" data-hud-box="">
+            <div className="actions" data-hud-box="">
               {view.viewers ? <span className="viewers" data-testid="viewers">{view.viewers}</span> : null}
               <button
                 type="button"
@@ -992,7 +1014,7 @@ export function Wall({ coordUrl, directUrl, mediaUrl }: { coordUrl: string; dire
           </header>
           <footer className="hud-bottom" data-hud="">
             <div className="strip" data-hud-box="">
-              <div className="fades">{restart}</div>
+              {restart}
               {info}
             </div>
           </footer>

@@ -94,10 +94,11 @@ a.icon-btn { text-decoration: none; }
 .icon-btn:hover { border-color: #9aa5b3; }
 .icon-btn[aria-pressed="true"] { background: #1d2a36; border-color: var(--fcvm); }
 .hud-top .btn { background: rgba(11, 13, 16, 0.55); }
-.fades { transition: opacity 500ms ease-out; }
-.wall.idle .fades { opacity: 0; }
+/* At rest both rows fade out, scrims and all, leaving the picture. The transition is on the idle
+   state alone, so they are back at once. Opacity only: a screen reader and the Tab key still reach them. */
+.wall.idle .hud-top, .wall.idle .hud-bottom { opacity: 0; transition: opacity 500ms ease-out; }
 .strip { display: flex; align-items: center; gap: 10px 24px; flex-wrap: wrap; }
-.strip .fades { flex: none; }
+.strip .restart { flex: none; }
 .info { display: flex; align-items: baseline; gap: 6px 22px; flex-wrap: wrap; min-width: 0; font-size: 15px; text-shadow: 0 1px 6px rgba(0, 0, 0, 0.9); }
 .last-race { color: var(--text); font-weight: 500; }
 .out-of-rotation { color: var(--refused); }
@@ -376,7 +377,7 @@ a.icon-btn { text-decoration: none; }
   .brand h1 { font-size: 20px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .seams, .poster, .switch::after, .fades, .relit .chip { transition: none; }
+  .seams, .poster, .switch::after, .wall.idle .hud-top, .wall.idle .hud-bottom, .relit .chip { transition: none; }
   .wall.arrive, .tick, .toast, .relit.fresh, .end-card { animation: none; }
 }
 
