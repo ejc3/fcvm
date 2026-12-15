@@ -322,6 +322,13 @@ test("the owner's schedule: a shared countdown, a restart by the schedule, a coo
   await expect(page.getByTestId("dark-ec2:1")).toHaveAttribute("data-kind", "capacity");
   await expect(page.locator(".key-grid button[aria-label^='EC2 VM 1,']")).toHaveAttribute("aria-label", /AWS had no spot GPU/);
   await expect(page.getByTestId("dark-ec2:1")).toHaveClass(/hatched/);
+  // and the hatching stops short of the row and the caption, whose words it would run through
+  const clear = await page.getByTestId("dark-ec2:1").evaluate((el) => {
+    const [top, , bottom] = (/^inset\((.*)\)$/.exec(getComputedStyle(el.parentElement!).clipPath)?.[1] ?? "0px 0px 0px").split(" ").map(Number.parseFloat);
+    const box = (s: string) => document.querySelector(s)!.getBoundingClientRect();
+    return { row: top! >= box(".hud-top .actions").bottom, caption: innerHeight - bottom! <= box(".page-caption").top };
+  });
+  expect(clear).toEqual({ row: true, caption: true });
   await raceOver();
   const st = await fleetNow();
   expect(st.relaunch_all!.by).toBe("schedule");

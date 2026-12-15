@@ -29,7 +29,7 @@
 .potato-sleep { margin-bottom: 12px; }
 
 /* The ring on the left, the cards beside it; one column on a narrow screen. */
-.potato-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 440px); gap: 24px; align-items: start; }
+.potato-body { display: grid; grid-template-columns: minmax(0, 1fr) min(440px, 40%); gap: 24px; align-items: start; }
 .potato-ring-wrap { min-width: 0; position: sticky; top: 8px; }
 .potato-caption { margin: 0; }
 .potato-stage { position: relative; width: 100%; height: min(calc(100dvh - 128px), 900px); min-height: 320px; }

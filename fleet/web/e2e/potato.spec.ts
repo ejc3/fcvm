@@ -552,7 +552,7 @@ test("density: one ball, two waking, one saving and four free on 8 CPUs take the
   // on a resize and draws on the frame after, so the form and the width are read in one task after two frames.
   let found = false;
   const tried: string[] = [];
-  for (const [vw, vh] of [[1280, 800], [1200, 760], [1120, 720], [1040, 700], [980, 680], [920, 660], [860, 640]] as const) {
+  for (const [vw, vh] of [[1280, 800], [1200, 760], [1120, 720], [1040, 700], [980, 680], [920, 660], [860, 640], [960, 620], [960, 600], [960, 580], [960, 560], [960, 540]] as const) {
     await page.setViewportSize({ width: vw, height: vh });
     const now = await cpus.evaluate(
       (el) =>

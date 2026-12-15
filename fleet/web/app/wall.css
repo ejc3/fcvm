@@ -191,7 +191,7 @@ h1, h2, h3, p { margin: 0; }
 
 /* ---- over the image ------------------------------------------------------------ */
 
-/* What is drawn on the tiles' edges stops short of the row and of the caption: no line runs through their words. */
+/* What is drawn on the tiles and their edges stops short of the row and of the caption: no line or hatching runs through their words. */
 .lines { position: fixed; inset: 0; }
 .wall ~ .layer .lines { clip-path: inset(64px 0 88px); }
 .half-line { position: absolute; width: 2px; background: rgba(255, 255, 255, 0.4); }

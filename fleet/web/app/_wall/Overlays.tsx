@@ -187,7 +187,7 @@ export function Overlays({ view, phone, onWake }: { view: WallView; phone: boole
               {view.labels.empty.text}
             </span>
           ) : null}
-          {view.tiles.map((t) => (t.dark && t.box ? <DarkTile key={t.id} t={t} /> : null))}
+          <div className="lines">{view.tiles.map((t) => (t.dark && t.box ? <DarkTile key={t.id} t={t} /> : null))}</div>
           {view.tiles.map((t) =>
             t.chip && t.box ? (
               <div
