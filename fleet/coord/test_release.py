@@ -1770,8 +1770,11 @@ class SoakTests(unittest.TestCase):
         self.assertIn("no host sent a status row", soak.report(2.0)["error"])
         soak.status(self.message(self.HOSTS[0], status_rows(4)), 2.0)
         self.assertFalse(soak.all_well(), "the second host has not reported")
+        soak.see(tiles, 2.0)
+        self.assertEqual(soak.report(3.0)["error"], "the hosts' rows do not cover every server the coordinator names")
         soak.status(self.message(self.HOSTS[1], status_rows(4)), 2.0)
         self.assertTrue(soak.all_well())
+        self.assertTrue(soak.report(3.0)["ok"])
 
     def test_the_servers_the_state_does_not_list_are_swept_over_the_family(self):
         state = self.state()

@@ -1322,6 +1322,9 @@ class Soak:
             if not ok and text not in failed:
                 failed.append(text)
         need(self.hosts, "no host sent a status row")
+        # With 16 servers or fewer the state names no host, so a silent one shows only in the total.
+        need(sum(len(h["rows"] or []) for h in self.hosts.values()) == sum(self.listed.values()),
+             "the hosts' rows do not cover every server the coordinator names")
         named = {k: n for k, n in self.listed.items() if k is not None}
         for n, (key, h) in enumerate(self.hosts.items(), 1):
             gap = max(h["gap"], now - h["last"])
