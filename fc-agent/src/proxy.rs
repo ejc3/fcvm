@@ -660,6 +660,7 @@ async fn relay_connection(
         response = answer => response,
         () = closed_by_application(&client, SocketAddr::new(dest_addr, dest_port)) => {
             state.streams.remove(&stream_id);
+            drop(client);
             state.send_frame(stream_id, FRAME_RST, &[]).await;
             return Ok(());
         }
@@ -673,6 +674,8 @@ async fn relay_connection(
         }
         _ => {
             state.streams.remove(&stream_id);
+            // The send can wait for room in the writer's queue. The application does not.
+            drop(client);
             state.send_frame(stream_id, FRAME_RST, &[]).await;
             anyhow::bail!(
                 "timeout waiting for OPEN_OK for {}:{}",
@@ -1973,6 +1976,21 @@ mod tests {
         assert_eq!(frame[4], FRAME_RST);
         relay.await.unwrap().unwrap();
         assert!(state.streams.is_empty());
+    }
+
+    /// An application whose dial ran out of time has its connection closed at once, also
+    /// while the frames for the host wait for room.
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_out_of_time_closes_the_application_while_the_writer_is_full() {
+        let (mut app, state, relay, mut writer_rx) = a_dial_in_progress().await;
+        while state.writer_tx.try_send(Vec::new()).is_ok() {}
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(std::time::Duration::from_secs(60), app.read(&mut byte))
+            .await
+            .expect("the application's connection is still open 30 s after its dial ran out");
+        assert!(!matches!(read, Ok(1..)), "{read:?}");
+        while writer_rx.recv().await.unwrap().get(4) != Some(&FRAME_RST) {}
+        relay.await.unwrap().unwrap_err();
     }
 
     /// An application that only ends its sending side still waits for the reply: its dial
