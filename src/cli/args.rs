@@ -1038,9 +1038,10 @@ pub struct FleetAgentArgs {
     #[arg(long, default_value_t = 3)]
     pub minecraft_bots: u32,
 
-    /// fcvm's snapshot directory, where the gold snapshot and the forks are made
-    #[arg(long, default_value = "/mnt/fcvm-btrfs/snapshots")]
-    pub minecraft_snapshot_dir: std::path::PathBuf,
+    /// The snapshot directory of the fcvm the agent runs, where the gold snapshot and the forks
+    /// are made [default: `snapshots` in the data directory, which FCVM_DATA_DIR sets]
+    #[arg(long)]
+    pub minecraft_snapshot_dir: Option<std::path::PathBuf>,
 
     /// Restore every server from this gold snapshot, made before by an agent (its `<tag>` folder
     /// and `<tag>.minecraft.json` in --minecraft-snapshot-dir), and make none: the host then

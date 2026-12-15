@@ -632,7 +632,7 @@ pub struct Minecraft {
     agent: Arc<AgentCfg>,
     prefix: String,
     places: Vec<Place>,
-    gold_place: Place,
+    gold_place: Option<Place>,
     out: mpsc::UnboundedSender<AgentMsg>,
     http: reqwest::Client,
     gold: watch::Receiver<GoldState>,
@@ -663,7 +663,8 @@ impl Minecraft {
         agent: Arc<AgentCfg>,
         prefix: String,
         places: Vec<Place>,
-        gold_place: Place,
+        // Where the gold VM runs; none when the agent was given a gold snapshot.
+        gold_place: Option<Place>,
         out: mpsc::UnboundedSender<AgentMsg>,
         http: reqwest::Client,
         scene: watch::Receiver<Option<SharedScene>>,
@@ -677,8 +678,8 @@ impl Minecraft {
                 (cfg.clone(), agent.clone(), prefix.clone(), http.clone());
             tokio::spawn(async move {
                 loop {
-                    let r =
-                        gold_flow(&cfg, &agent, &prefix, &gold_place, &http, stop_rx.clone()).await;
+                    let place = gold_place.as_ref();
+                    let r = gold_flow(&cfg, &agent, &prefix, place, &http, stop_rx.clone()).await;
                     match r {
                         Ok((tag, sessions)) => {
                             tracing::info!(target: "fcvm::fleet::minecraft", %tag, sessions, "the gold snapshot is ready");
@@ -912,9 +913,9 @@ pub struct GoldRecord {
     /// The server's name, from the image's label.
     pub server: Option<String>,
     pub rootless: bool,
-    /// Whether the gold's tile was given a certificate file ([`MinecraftCfg::tls_dir`]). A tile
-    /// started without one listens on no TLS port, and a restore cannot tell it otherwise.
-    pub tls: bool,
+    /// The host directory the gold's tile reads its certificate from ([`MinecraftCfg::tls_dir`]).
+    /// A tile started without one listens on no TLS port, and every restore maps this one.
+    pub tls_dir: Option<PathBuf>,
     /// Whether the gold published guest port 443 ([`MinecraftCfg::publish_tls`]).
     pub publish_tls: bool,
 }
@@ -938,7 +939,7 @@ pub fn given_gold(
     dir: &Path,
     tag: &str,
     rootless: bool,
-    tls: bool,
+    tls_dir: Option<&Path>,
     publish_tls: bool,
 ) -> Result<GoldRecord> {
     let record = gold_record(dir, tag).with_context(|| {
@@ -957,13 +958,15 @@ pub fn given_gold(
             mode(rootless)
         );
     }
-    if record.tls != tls {
-        let has = |tls: bool| if tls { "a" } else { "no" };
+    if record.tls_dir.as_deref() != tls_dir {
+        let cert = |dir: Option<&Path>| match dir {
+            Some(dir) => format!("its TLS certificate in {}", dir.display()),
+            None => "no TLS certificate".to_string(),
+        };
         bail!(
-            "--minecraft-snapshot {tag} is of a server with {} TLS certificate, and this agent \
-             has {} one for its servers",
-            has(record.tls),
-            has(tls)
+            "--minecraft-snapshot {tag} is of a server with {}, and this agent has {}",
+            cert(record.tls_dir.as_deref()),
+            cert(tls_dir)
         );
     }
     if publish_tls && !record.publish_tls {
@@ -991,7 +994,7 @@ async fn gold_flow(
     cfg: &MinecraftCfg,
     agent: &AgentCfg,
     prefix: &str,
-    place: &Place,
+    place: Option<&Place>,
     http: &reqwest::Client,
     stop: watch::Receiver<bool>,
 ) -> Result<(String, u64)> {
@@ -1000,9 +1003,9 @@ async fn gold_flow(
         tracing::info!(target: "fcvm::fleet::minecraft", %tag, "reusing the gold snapshot");
         return Ok((tag, record.sessions));
     }
-    if cfg.snapshot.is_some() {
+    let Some(place) = place else {
         bail!("gold snapshot {tag} is gone, and --minecraft-snapshot makes none");
-    }
+    };
     let t0 = Instant::now();
     tracing::info!(target: "fcvm::fleet::minecraft", %tag, image = %cfg.image, "making the gold snapshot");
     let mut vm = Vm::spawn_args(&agent.fcvm, &gold_argv(cfg, prefix, place), GOLD_VM)?;
@@ -1022,7 +1025,7 @@ async fn gold_flow(
         sessions,
         server: cfg.server.clone(),
         rootless: cfg.rootless,
-        tls: cfg.tls_dir.is_some(),
+        tls_dir: cfg.tls_dir.clone(),
         publish_tls: cfg.publish_tls,
     };
     std::fs::write(
