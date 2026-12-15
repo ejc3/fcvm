@@ -269,6 +269,7 @@ struct ModelServe {
     published_version: u64,
     in_flight: u64,
     unpublished: bool,
+    had_write_err: bool,
     started_all_frozen: bool,
     freeze_logs: u8,
     /// Split-phase snapshot taken under `known.lock()` before acquiring the sidecar flock.
@@ -291,6 +292,7 @@ impl ModelServe {
             published_version: 0,
             in_flight: 0,
             unpublished: false,
+            had_write_err: false,
             started_all_frozen,
             freeze_logs: 0,
             pub_snap: None,
@@ -425,6 +427,11 @@ impl ModelServe {
             self.published_tier_completed[0] = self.published_tier_completed[0].max(local[0]);
             self.published_tier_completed[1] = self.published_tier_completed[1].max(local[1]);
             self.published_version = self.published_version.max(dirty_version);
+            if !self.has_unpublished_changes() {
+                self.had_write_err = false;
+            }
+        } else if !write_ok {
+            self.had_write_err = true;
         }
         self.unpublished = false;
         let reconcile_target = if superseded {
@@ -458,6 +465,7 @@ impl ModelServe {
             dirty: self.has_unpublished_changes(),
             in_flight: self.in_flight,
             unpublished: self.unpublished,
+            had_write_err: self.had_write_err,
             freeze_logs: self.freeze_logs,
             pub_snap: self.pub_snap.as_ref().map(|(m, l, dv)| SnapKey {
                 stamps: [stamp_of(m, 0).unwrap_or(0), stamp_of(m, 1).unwrap_or(0)],
@@ -486,6 +494,7 @@ struct ServeKey {
     dirty: bool,
     in_flight: u64,
     unpublished: bool,
+    had_write_err: bool,
     freeze_logs: u8,
     pub_snap: Option<SnapKey>,
 }
@@ -880,8 +889,14 @@ fn explore_protocol(bound: ProtoBound) -> ExplorationStats {
         {
             stats.saw_remote_freeze_log = true;
         }
-        if matches!(ev, ProtoEvent::FinishPublish(s, PubOutcome::Ok) if at.errors_left == 0 && bound.errors_left > 0 && at.serves[s].has_unpublished_changes() && !next.serves[s].has_unpublished_changes())
-        {
+        if matches!(
+            ev,
+            ProtoEvent::FinishPublish(s, PubOutcome::Ok)
+                if !at.superseded
+                    && at.serves[s].had_write_err
+                    && at.serves[s].has_unpublished_changes()
+                    && !next.serves[s].has_unpublished_changes()
+        ) {
             stats.saw_write_err_recovery = true;
         }
         if matches!(ev, ProtoEvent::FinishPublish(s, PubOutcome::Ok) if at.serves[s].unpublished && !next.serves[s].unpublished)
@@ -1243,10 +1258,11 @@ fn fuzz_real_working_set_stores_deterministically() {
                 );
             }
 
-            // Assert cross-key isolation: `other_key` never observes `primary_key`'s pages.
+            // Assert cross-key isolation on disk: publishing or retrying under `primary_key`
+            // must never create or write `other_key`'s sidecar.
             assert!(
-                isolated.to_prefetch().is_empty(),
-                "world {world} step {step}: cross-key contamination"
+                !isolated.sidecar_path().exists(),
+                "world {world} step {step}: cross-key contamination wrote other workload sidecar"
             );
 
             // Assert disk invariants.
@@ -1322,8 +1338,15 @@ fn fuzz_real_working_set_stores_deterministically() {
             }
         }
 
-        // Clean up active recorders before dropping.
+        // Clean up active recorders before dropping, and reopen `other_key` from disk to
+        // confirm cross-key isolation end-to-end.
         persistence.drain(Duration::from_secs(5));
+        let reopened_other =
+            WorkingSetStore::open(&mem, mem_len, &config, &lock, &other_key).unwrap();
+        assert!(
+            reopened_other.to_prefetch().is_empty(),
+            "world {world}: reopened other_key loaded pages from primary_key"
+        );
         for (idx, mut recs) in active.into_iter().enumerate() {
             for rec in recs.drain(..) {
                 stores[idx].finish_recording(&rec, [false; TIERS]);

@@ -5021,6 +5021,10 @@ enum Replay {
     },
 }
 
+fn replay_should_finish_lane(ran: &Result<ReplayedSegments>) -> bool {
+    matches!(ran, Ok(r) if !r.exited)
+}
+
 async fn replay_working_set(
     ctx: &VmContext<'_>,
     async_uffd: &AsyncFd<Uffd>,
@@ -5058,11 +5062,18 @@ async fn replay_working_set(
         progress.begin();
     }
     let ran = replay_segments(ctx, async_uffd, recorded, state, &mut workers).await;
-    // A replay error enters the fail-closed path, which kills the VMM: the lane is dropped,
-    // which takes its queued jobs out of the pool, with no flush and no wait for outcomes
-    // ahead of the kill. The normal path finishes it.
+    if matches!(&ran, Ok(r) if r.exited) {
+        state
+            .service_ended
+            .get_or_insert_with(std::time::Instant::now);
+    }
+    // A replay error enters the fail-closed path, which kills the VMM, and an exited clone
+    // already stopped faulting: in both cases drop the lane without flushing or waiting for
+    // outcomes. The live path finishes it.
     let tally = match workers.take() {
-        Some(workers) if ran.is_ok() => workers.finish(ctx, async_uffd, state).await?,
+        Some(workers) if replay_should_finish_lane(&ran) => {
+            workers.finish(ctx, async_uffd, state).await?
+        }
         Some(workers) => {
             drop(workers);
             ReplayWorkersTally::default()
@@ -5073,6 +5084,9 @@ async fn replay_working_set(
     drop(running);
     let mut ran = ran?;
     if tally.vm_gone {
+        state
+            .service_ended
+            .get_or_insert_with(std::time::Instant::now);
         return Ok(Replay::Exited);
     }
     ran.refused += tally.refused;
@@ -7970,6 +7984,73 @@ mod tests {
         assert!(
             stamp_pos < retire_pos,
             "service_ended must be captured before retire_fault_workers()"
+        );
+    }
+
+    /// When `replay_segments` observes `VmGone` (`exited: true`), `replay_working_set` must
+    /// stamp `service_ended` immediately and drop the replay lane without calling
+    /// `workers.finish(...)`, so lane-cleanup waits cannot inflate exit-time tier coverage.
+    #[test]
+    fn replay_exit_skips_lane_finish_and_records_service_end() {
+        let exited = ReplayedSegments {
+            exited: true,
+            started: std::time::Instant::now(),
+            bytes: 0,
+            segments: 0,
+            refused: 0,
+            filled_holes_mapped: 0,
+            hole_skipped: 0,
+            hole_zero_filled: 0,
+            hole_written_private: 0,
+            hole_queries_failed: 0,
+            yields: 0,
+            hole_map_at_start: "ready",
+            limited: false,
+        };
+        assert!(
+            !replay_should_finish_lane(&Ok(exited)),
+            "exited replay must not flush or wait on replay workers"
+        );
+        let alive = ReplayedSegments {
+            exited: false,
+            started: std::time::Instant::now(),
+            bytes: 0,
+            segments: 0,
+            refused: 0,
+            filled_holes_mapped: 0,
+            hole_skipped: 0,
+            hole_zero_filled: 0,
+            hole_written_private: 0,
+            hole_queries_failed: 0,
+            yields: 0,
+            hole_map_at_start: "ready",
+            limited: false,
+        };
+        assert!(
+            replay_should_finish_lane(&Ok(alive)),
+            "live replay must still finish its replay lane"
+        );
+        assert!(
+            !replay_should_finish_lane(&Err(anyhow::anyhow!("replay error"))),
+            "errored replay must drop its replay lane"
+        );
+
+        let source = include_str!("server.rs");
+        let replay_fn = &source[source.find("async fn replay_working_set(").unwrap()..];
+        let replay_fn = &replay_fn[..replay_fn.find("\n}\n").unwrap()];
+        let stamp_pos = replay_fn
+            .find(".service_ended")
+            .expect("replay_working_set must record service_ended on replay exit");
+        let take_pos = replay_fn
+            .find("workers.take()")
+            .expect("replay_working_set must take replay workers");
+        assert!(
+            stamp_pos < take_pos,
+            "service_ended must be stamped before taking/dropping replay workers"
+        );
+        assert!(
+            replay_fn.contains("replay_should_finish_lane(&ran)"),
+            "replay_working_set must guard workers.finish with replay_should_finish_lane(&ran)"
         );
     }
 
@@ -14804,11 +14885,12 @@ mod tests {
             source.contains("impl Drop for ReplayWorkers"),
             "ReplayWorkers has no Drop backstop"
         );
-        // A replay error goes to the fail-closed kill without finish's flush and outcome wait:
-        // the lane is dropped, which takes its queued jobs out of the pool.
+        // A replay error goes to the fail-closed kill, and an exited clone already stopped
+        // faulting: in both cases the lane is dropped without finish's flush and outcome wait,
+        // taking its queued jobs out of the pool.
         assert!(
-            body.contains("if ran.is_ok()") && body.contains("drop(workers)"),
-            "a replay error must drop the lane instead of finishing it"
+            body.contains("if replay_should_finish_lane(&ran)") && body.contains("drop(workers)"),
+            "a replay error or exit must drop the lane instead of finishing it"
         );
         // A job the handler holds across a wait is split again against the given-back pages
         // when the generation moved, never re-stamped with the new generation.
