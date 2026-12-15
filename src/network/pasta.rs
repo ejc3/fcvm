@@ -5698,34 +5698,18 @@ mod tests {
             let holder = spawn_scratch_namespace_holder();
             let holder_pid = holder.id();
 
+            let network = PastaNetwork::new("no-fwd".into(), "tap0".into(), vec![]);
+            let args = network.build_pasta_args(
+                &pid_file,
+                holder_pid,
+                None,
+                nix::unistd::geteuid().is_root(),
+            );
             let mut cmd = Command::new(pasta_bin);
-            cmd.args([
-                "--foreground",
-                "--quiet",
-                "-P",
-                pid_file.to_str().unwrap(),
-                "--ns-ifname",
-                "pasta0",
-                "-a",
-                GUEST_IP,
-                "-n",
-                "255.255.255.0",
-                "-g",
-                GUEST_GATEWAY,
-                "--no-dhcp",
-                "-t",
-                "none",
-                "-u",
-                "none",
-                "-T",
-                "none",
-                "-U",
-                "none",
-                &holder_pid.to_string(),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(stderr_writer));
+            cmd.args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::from(stderr_writer));
             let pasta = spawn_traced_child(cmd);
             let pasta_pid = pasta.pid();
 
