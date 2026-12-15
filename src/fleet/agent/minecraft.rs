@@ -27,7 +27,7 @@ use std::net::{Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::JoinHandle;
 
 /// The gold VM's name.
@@ -71,6 +71,16 @@ pub struct MinecraftCfg {
     pub up_attempt: Duration,
     /// Polls in a row the gold server must be ready at 20 ticks a second.
     pub steady: u32,
+    /// The most restores (and forks) this host runs at once ([`restores_at_once`]).
+    pub restores: usize,
+}
+
+/// How many of a host's servers restore at once: one for every eight of its CPUs, and at least
+/// four. The servers of a host all restore together once its gold snapshot is made, on a reset
+/// of all, and 30 minutes after they last did (`fleet_core::minecraft::AUTO_RESET_MS`), beside
+/// GPU slots that are drawing by then. A server waiting for its turn keeps its old VM.
+pub fn restores_at_once(cpus: usize) -> usize {
+    (cpus / 8).max(4)
 }
 
 impl MinecraftCfg {
@@ -572,6 +582,8 @@ pub struct Minecraft {
     gold: watch::Receiver<GoldState>,
     scene: watch::Receiver<Option<SharedScene>>,
     running: Running,
+    /// A turn to restore: [`MinecraftCfg::restores`] of them for the host.
+    restores: Arc<Semaphore>,
     board: Board,
     servers: BTreeMap<String, Handle>,
     retired: Vec<(u32, JoinHandle<()>)>,
@@ -601,6 +613,7 @@ impl Minecraft {
         scene: watch::Receiver<Option<SharedScene>>,
     ) -> Minecraft {
         sweep_fork_snapshots(&cfg.snapshot_dir).await;
+        let restores = Arc::new(Semaphore::new(cfg.restores));
         let (gold_tx, gold) = watch::channel(GoldState::Building);
         let (stop, stop_rx) = watch::channel(false);
         let flow = {
@@ -652,6 +665,7 @@ impl Minecraft {
             gold,
             scene,
             running: Arc::default(),
+            restores,
             board,
             servers: BTreeMap::new(),
             retired: Vec::new(),
@@ -717,6 +731,7 @@ impl Minecraft {
                 http: self.http.clone(),
                 scene: self.scene.clone(),
                 running: self.running.clone(),
+                restores: self.restores.clone(),
                 board: self.board.clone(),
             };
             let (before, kept) = std::mem::take(&mut self.retired)
@@ -944,6 +959,8 @@ struct Server {
     http: reqwest::Client,
     scene: watch::Receiver<Option<SharedScene>>,
     running: Running,
+    /// A turn to restore: [`MinecraftCfg::restores`] of them for the host.
+    restores: Arc<Semaphore>,
     board: Board,
 }
 
@@ -1317,6 +1334,10 @@ async fn supervise(
                     _ = removed(&mut desired) => break,
                 }
             }
+            let _turn = tokio::select! {
+                turn = ctx.restores.acquire() => turn.expect("the restores' semaphore is never closed"),
+                _ = removed(&mut desired) => break,
+            };
             let want = desired.borrow_and_update().clone();
             let no_copy = fork_failed
                 .as_ref()
@@ -1670,6 +1691,7 @@ mod tests {
             poll: Duration::from_millis(20),
             up_attempt: UP_PROBE_TIMEOUT,
             steady: 5,
+            restores: 4,
         }
     }
 
