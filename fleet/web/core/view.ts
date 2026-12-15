@@ -1227,6 +1227,8 @@ export interface DrawPlan {
   estimatedBps: number;
   /** What they would cost with every stream at its best, where the page fits them to the link in steps (the phones). */
   bestBps?: number;
+  /** Draw frames on an even schedule, a little later than they arrive (core/pace.ts). */
+  paced?: boolean;
   /** The poster drawn where no stream has shown a frame yet. */
   poster: string | null;
   /** Hold the picture still. */

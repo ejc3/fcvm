@@ -887,4 +887,13 @@ describe("the phones' streams fit the link", () => {
     expect(lo.bestBps).toBe(80_000_000);
     expect(at(4, { budgetBps: 80_000_000 }).plan.estimatedBps).toBe(80_000_000);
   });
+
+  it("draws on the even schedule, except a phone this viewer holds, whose taps should show at once", () => {
+    expect(at(2).plan.paced).toBe(true);
+    expect(at(2, { openId: "phone:1" }).plan.paced).toBe(true);
+    const mine = phonesOf(2);
+    mine.tiles[0]!.borrowed = { until: EPOCH + 60_000, viewer: "v-1", session: "s-1" };
+    expect(phonesView(input(stateWith(mine), { openId: "phone:1" })).plan.paced).toBe(false);
+    expect(phonesView(input(stateWith(mine))).plan.paced).toBe(true);
+  });
 });

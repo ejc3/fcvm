@@ -437,6 +437,12 @@ only its quality moves, for all phones on screen together. They start at lo, and
 when the budget holds every phone placed at std: after 10 s for two phones and 15 s for four,
 on a link that carries it. A step the link does not carry is taken back within two seconds. An
 opened phone is the only one streaming, so it has std from 20 Mbit/s.
+
+The phones page also draws on an even schedule (`core/pace.ts`). A frame drawn on the first
+refresh after it arrives is held 17, 33 or 50 ms, as the jitter of its arrival has it. The
+page instead draws scene time plus a delay that 95 percent of the last 3 s of frames arrived
+within, about 15 ms later than before. A phone the viewer holds is drawn as its frames arrive,
+so that a tap shows as soon as it can.
 The page models `lo` as half the default rate and floor, and `hi` as double; the renderer
 has not documented its figures yet. With a tile
 opened, the tiles still on screen around it keep their wall height at `q=lo` (they are
