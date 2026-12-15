@@ -419,8 +419,16 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
                 tracing::warn!(target: "fcvm::fleet::minecraft", "{warning}");
             }
         }
-        let (image_id, server) =
-            minecraft::inspect_image(&args.windows_podman, &args.minecraft_image).await?;
+        let rootless = ipv6_prefix.is_none();
+        let publish_tls = tls_on && args.tls_publish_base.is_some();
+        let (image_id, server) = match &args.minecraft_snapshot {
+            Some(tag) => {
+                let dir = &args.minecraft_snapshot_dir;
+                let record = minecraft::given_gold(dir, tag, rootless, publish_tls)?;
+                (String::new(), record.server)
+            }
+            None => minecraft::inspect_image(&args.windows_podman, &args.minecraft_image).await?,
+        };
         Some(minecraft::MinecraftCfg {
             count: args.minecraft,
             image: args.minecraft_image.clone(),
@@ -431,7 +439,7 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
             bots: args.minecraft_bots,
             snapshot_dir: args.minecraft_snapshot_dir.clone(),
             tls_dir: tls_on.then(|| args.tls_dir.clone()),
-            publish_tls: tls_on && args.tls_publish_base.is_some(),
+            publish_tls,
             gold_deadline: Duration::from_secs(300),
             ready_deadline: Duration::from_secs(60),
             snapshot_deadline: Duration::from_secs(120),
@@ -441,7 +449,8 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
             restores: minecraft::restores_at_once(
                 std::thread::available_parallelism().map_or(1, |n| n.get()),
             ),
-            rootless: ipv6_prefix.is_none(),
+            rootless,
+            snapshot: args.minecraft_snapshot.clone(),
         })
     } else {
         None

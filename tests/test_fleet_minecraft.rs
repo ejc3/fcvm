@@ -8,7 +8,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use fcvm::fleet::agent::minecraft::{Minecraft, MinecraftCfg, Place};
+use fcvm::fleet::agent::minecraft::{GoldRecord, Minecraft, MinecraftCfg, Place};
 use fcvm::fleet::agent::slot::AgentCfg;
 use fleet_core::protocol::{AgentMsg, AssignMinecraft, AssignSlot, ForkFrom, SlotReport};
 use std::net::SocketAddr;
@@ -226,6 +226,7 @@ fn mc_cfg(snaps: &Path) -> MinecraftCfg {
         steady: 2,
         restores: 3,
         rootless: true,
+        snapshot: None,
     }
 }
 
@@ -668,9 +669,15 @@ async fn a_gold_snapshot_made_before_is_reused() {
     std::fs::create_dir_all(f.snaps.join(&tag)).unwrap();
     std::fs::write(f.snaps.join(&tag).join("config.json"), "{}").unwrap();
     std::fs::write(f.snaps.join(&tag).join("sessions"), "1").unwrap();
+    let record = GoldRecord {
+        sessions: 1,
+        server: None,
+        rootless: true,
+        publish_tls: false,
+    };
     std::fs::write(
         f.snaps.join(format!("{tag}.minecraft.json")),
-        r#"{"sessions":1}"#,
+        serde_json::to_vec(&record).unwrap(),
     )
     .unwrap();
     f.mc.assign(&[assign("mc-1", 0, 1, None, None)]);
@@ -1055,6 +1062,108 @@ fn every_fcvm_this_file_spawns_dies_with_the_test() {
     assert!(found > 0, "the check found no spawn to look at");
 }
 
+/// `fcvm fleet agent` on a host with no IPv6 prefix, speaking on its stdin and stdout.
+fn rootless_agent(fcvm: &Path, podman: &Path, snaps: &Path, base: u16) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_fcvm"));
+    cmd.args(["fleet", "agent", "--stdio", "--host", "h", "--image", "x"])
+        .args(["--base-port", &base.to_string()])
+        .args(["--sysfs-root", "/nonexistent-sysfs"])
+        .arg("--fcvm")
+        .arg(fcvm)
+        .arg("--windows-podman")
+        .arg(podman)
+        .arg("--minecraft-snapshot-dir")
+        .arg(snaps)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    arm_test_pdeathsig(&mut cmd);
+    cmd
+}
+
+/// An agent given a gold snapshot (`--minecraft-snapshot`) restores its servers from it, boots no
+/// gold VM and runs no podman, and its hello names the server from the snapshot's record.
+#[tokio::test]
+async fn an_agent_given_a_gold_snapshot_makes_none_and_needs_no_podman() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let snaps = path.join("snapshots");
+    std::fs::create_dir_all(snaps.join("given")).unwrap();
+    std::fs::write(snaps.join("given/config.json"), "{}").unwrap();
+    std::fs::write(snaps.join("given/sessions"), "1").unwrap();
+    std::fs::write(
+        snaps.join("given.minecraft.json"),
+        r#"{"sessions": 1, "server": "Pumpkin given", "rootless": true, "publish_tls": false}"#,
+    )
+    .unwrap();
+    let fcvm = wrapper(path, &snaps, &[]);
+    let (base, listeners) = ports_in_a_row(1).await;
+    for l in listeners {
+        serve_tile_on(l, path, "mc-1");
+    }
+    let mut child = rootless_agent(&fcvm, Path::new("/nonexistent/podman"), &snaps, base)
+        .args(["--minecraft=1", "--minecraft-snapshot=given"])
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let msg = serde_json::to_string(&fleet_core::protocol::CoordMsg::Assign {
+        slots: vec![assign("mc-1", 0, 1, None, None)],
+        region: None,
+    })
+    .unwrap();
+    let _ = stdin.write_all(format!("{msg}\n").as_bytes()).await;
+    let end = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut server = None;
+    loop {
+        let line = tokio::time::timeout_at(end, lines.next_line())
+            .await
+            .expect("the server running within 30 s")
+            .unwrap()
+            .expect("the agent stopped before its server ran");
+        match serde_json::from_str(&line) {
+            Ok(AgentMsg::Hello {
+                minecraft_server, ..
+            }) => server = minecraft_server,
+            Ok(AgentMsg::Slot(r)) if r.phase == "running" => break,
+            _ => {}
+        }
+    }
+    assert_eq!(server.as_deref(), Some("Pumpkin given"));
+    let args = std::fs::read_to_string(path.join("args-mc-1")).unwrap();
+    assert!(args.contains("--snapshot\ngiven\n"), "{args}");
+    assert!(!path.join("args-mc-gold").exists(), "a gold VM was started");
+    drop(stdin);
+    tokio::time::timeout(Duration::from_secs(20), child.wait())
+        .await
+        .expect("the agent stops with its connection")
+        .unwrap();
+}
+
+/// A gold snapshot whose network this agent's servers cannot take is refused at start.
+#[test]
+fn a_given_gold_snapshot_must_match_the_agents_network() {
+    use fcvm::fleet::agent::minecraft::given_gold;
+    let dir = tempfile::tempdir().unwrap();
+    let error = |tag: &str, rootless, tls| {
+        let e = given_gold(dir.path(), tag, rootless, tls).unwrap_err();
+        format!("{e:#}")
+    };
+    assert!(error("g", true, false).contains("missing or unreadable"));
+    std::fs::create_dir_all(dir.path().join("g")).unwrap();
+    std::fs::write(dir.path().join("g/config.json"), "{}").unwrap();
+    let record = dir.path().join("g.minecraft.json");
+    std::fs::write(
+        &record,
+        r#"{"sessions": 1, "rootless": true, "publish_tls": false}"#,
+    )
+    .unwrap();
+    assert!(given_gold(dir.path(), "g", true, false).is_ok());
+    assert!(error("g", false, false).contains("is of a rootless server"));
+    assert!(error("g", true, true).contains("publishes no TLS port"));
+}
+
 /// An agent on a host with no IPv6 prefix, as `fcvm fleet agent` starts it: every server runs in
 /// rootless mode, its tile published at the host's own port, and the page's URL names that port.
 ///
@@ -1076,21 +1185,10 @@ async fn an_agent_without_an_ipv6_prefix_runs_its_servers_rootless() {
     for (l, name) in listeners.into_iter().zip(names) {
         serve_tile_on(l, path, name);
     }
-    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_fcvm"));
-    cmd.args(["fleet", "agent", "--stdio", "--host", "h", "--image", "x"])
-        .args(["--base-port", &base.to_string(), "--minecraft", "2"])
-        .args(["--sysfs-root", "/nonexistent-sysfs"])
-        .arg("--fcvm")
-        .arg(&fcvm)
-        .arg("--windows-podman")
-        .arg(&podman)
-        .arg("--minecraft-snapshot-dir")
-        .arg(&snaps)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    arm_test_pdeathsig(&mut cmd);
-    let mut child = cmd.spawn().unwrap();
+    let mut child = rootless_agent(&fcvm, &podman, &snaps, base)
+        .arg("--minecraft=2")
+        .spawn()
+        .unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     let list = [
