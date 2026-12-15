@@ -107,7 +107,32 @@ fn resolve_image_mode(args: &RunArgs) -> crate::firecracker::ImageMode {
 /// A disk-only clone has the image in its captured container storage and
 /// exports nothing.
 fn exports_localhost_image(args: &RunArgs) -> bool {
-    args.image.starts_with("localhost/") && args.rootfs_override.is_none()
+    args.image.starts_with("localhost/")
+        && args.rootfs_override.is_none()
+        && args.image_disk_override.is_none()
+}
+
+/// Take an image given as a file (`docker-archive:<path>`) as it is: it is attached and loaded
+/// in the guest, so the host needs no podman, and from here on the image goes by the name its
+/// archive gives it.
+fn resolve_image_archive(args: &mut RunArgs) -> Result<()> {
+    let Some(path) = crate::image_archive::path_of(&args.image) else {
+        return Ok(());
+    };
+    anyhow::ensure!(
+        !matches!(args.image_mode, Some(crate::cli::ImageMode::Overlay)),
+        "--image-mode overlay needs podman on the host to unpack {}",
+        args.image
+    );
+    let mode = match resolve_image_mode(args) {
+        crate::firecracker::ImageMode::Btrfs => crate::cli::ImageMode::Btrfs,
+        _ => crate::cli::ImageMode::Archive,
+    };
+    let path = std::fs::canonicalize(path).with_context(|| format!("image {}", args.image))?;
+    args.image = crate::image_archive::read(&path)?.name;
+    args.image_mode = Some(mode);
+    args.image_disk_override = Some(path);
+    Ok(())
 }
 
 /// Whether the guest of this run gets an image disk: one exported from a
@@ -1688,6 +1713,7 @@ async fn prepare_vm_for_lifecycle(
 ) -> Result<VmPreparation> {
     // Every podman launch, the library's start_vm and prepare_vm included, comes here first.
     crate::cgroup::require_swap_disabled(args.no_swap)?;
+    resolve_image_archive(&mut args)?;
     // Before any side effect: a start that must be confined and cannot be is refused here.
     let decision = crate::confine::resolve(&crate::confine::Request {
         flag: args.confine,
@@ -1895,6 +1921,9 @@ async fn prepare_vm_for_lifecycle(
     // NOT require the original host image tag to still exist (or re-export it).
     let (image_identifier, localhost_image_id) = if args.rootfs_override.is_some() {
         (args.image.clone(), None)
+    } else if let Some(archive) = &args.image_disk_override {
+        // The archive's bytes, not its path: another image at the same path is another key.
+        (crate::utils::image_disk_digest(archive)?, None)
     } else {
         let image_ref = get_image_cache_ref(&args.image).await?;
         (image_ref.cache_key, image_ref.image_id)
@@ -4749,6 +4778,47 @@ mod tests {
             "the probe passes {} through",
             crate::uffd::WORKING_SET_KEY_ENV
         );
+    }
+
+    /// An image given as a file is attached as it is, under the name its archive gives it, and
+    /// podman on the host is asked for nothing. Without the resolution the reference went to
+    /// the guest as the name of an image to pull.
+    #[test]
+    fn a_docker_archive_is_attached_without_podman_on_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.tar");
+        for tag in ["localhost/player:fleet", "example.com/player:1"] {
+            crate::image_archive::tests::tagged(&path, tag);
+            let mut args = test_args();
+            args.image = format!("docker-archive:{}", path.display());
+            resolve_image_archive(&mut args).unwrap();
+            assert_eq!(args.image, tag);
+            assert_eq!(args.image_disk_override, Some(path.canonicalize().unwrap()));
+            assert_eq!(
+                resolve_image_mode(&args),
+                crate::firecracker::ImageMode::Archive
+            );
+            assert!(attaches_image_disk(&args) && !exports_localhost_image(&args));
+
+            args.image = format!("docker-archive:{}", path.display());
+            args.image_mode = Some(crate::cli::ImageMode::Overlay);
+            let refused = format!("{:#}", resolve_image_archive(&mut args).unwrap_err());
+            assert!(refused.contains("--image-mode overlay"), "{refused}");
+        }
+    }
+
+    /// The snapshot key of an archive image comes from its bytes, before the branch that asks
+    /// podman: a cached snapshot of one image must not answer for another at the same path.
+    #[test]
+    fn a_docker_archive_is_keyed_by_its_content() {
+        let source = include_str!("mod.rs");
+        let body = &source[source.find("async fn prepare_vm_for_lifecycle(").unwrap()..];
+        let digest = body
+            .find("crate::utils::image_disk_digest(archive)?")
+            .unwrap();
+        assert!(digest < body.find("get_image_cache_ref(&args.image)").unwrap());
+        let resolved = body.find("resolve_image_archive(&mut args)?").unwrap();
+        assert!(resolved < body.find("attaches_image_disk(&args)").unwrap());
     }
 
     fn test_args() -> RunArgs {

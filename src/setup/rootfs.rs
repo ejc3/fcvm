@@ -42,6 +42,9 @@ pub struct Plan {
     /// `[confine]`: whether this host requires every VMM to be confined (`crate::confine`).
     #[serde(default)]
     pub confine: crate::confine::ConfineConfig,
+    /// `[guest]`: a kernel and root disk made elsewhere, in place of setup's own.
+    #[serde(default)]
+    pub guest: super::guest_files::GuestFiles,
     pub base: BaseConfig,
     pub packages: PackagesConfig,
     pub services: ServicesConfig,
@@ -1672,6 +1675,14 @@ pub fn compute_sha256(data: &[u8]) -> String {
 /// If `allow_create` is false, bail if rootfs doesn't exist.
 pub async fn ensure_rootfs(allow_create: bool, rootfs_type: Option<&str>) -> Result<PathBuf> {
     let (plan, _plan_sha_full, _plan_sha_short) = load_plan()?;
+
+    if let Some(given) = &plan.guest.rootfs {
+        anyhow::ensure!(
+            rootfs_type != Some("btrfs"),
+            "[guest] rootfs is an ext4 disk, and this kernel profile boots a btrfs one"
+        );
+        return super::guest_files::in_store(given, paths::rootfs_dir(), "given-", ".raw").await;
+    }
 
     // Generate all scripts and compute hash of the complete init script
     let setup_script = generate_setup_script(&plan);

@@ -36,6 +36,14 @@ mode = "off"
 # this is true; a start in log mode warns and is shown as "seccomp-log", never "seccomp".
 allow_seccomp_log = false
 
+# A guest kernel and root disk made elsewhere, for a host that already has both files and
+# neither podman nor the network to make them with `fcvm setup`. The kernel stands in for the
+# default profile's. The root disk is one ext4 filesystem with no partition table, holding
+# systemd, podman and what fc-agent runs. Unset (the default): setup makes both.
+# [guest]
+# kernel = "/opt/example/vmlinux"
+# rootfs = "/opt/example/rootfs.ext4"
+
 # Pinned pasta (passt) build
 # This upstream commit contains the fix that keeps `-a`, `-g` and `-n` on a
 # host with no IPv4 interface for pasta to copy its configuration from
