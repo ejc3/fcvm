@@ -2773,6 +2773,23 @@ pub fn ensure_sbin_on_path() {
 /// for its 122 MB renderer storage image, page cache warm. An unwritable cache
 /// directory degrades to hashing on every launch.
 pub fn image_disk_digest(path: &std::path::Path) -> anyhow::Result<String> {
+    image_disk_digest_under(path, |_| String::new())
+}
+
+/// [`image_disk_digest`] of a file its owner may rewrite in place, with the old mtime set
+/// again: the digest is memoised under the file's inode and ctime too, which such a rewrite
+/// changes and nobody can set.
+pub fn given_file_digest(path: &std::path::Path) -> anyhow::Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    image_disk_digest_under(path, |md| {
+        format!(":{}:{}.{:09}", md.ino(), md.ctime(), md.ctime_nsec())
+    })
+}
+
+fn image_disk_digest_under(
+    path: &std::path::Path,
+    also: impl Fn(&std::fs::Metadata) -> String,
+) -> anyhow::Result<String> {
     let file =
         std::fs::File::open(path).with_context(|| format!("open image disk {}", path.display()))?;
     let md = file
@@ -2785,7 +2802,7 @@ pub fn image_disk_digest(path: &std::path::Path) -> anyhow::Result<String> {
             path.display()
         )
     })?;
-    let namespace = format!("{IMAGE_DISK_DIGEST_NAMESPACE}:{fingerprint}");
+    let namespace = format!("{IMAGE_DISK_DIGEST_NAMESPACE}:{fingerprint}{}", also(&md));
     crate::version_cache::derived_from_file(path, &namespace, |cached_under| {
         sha256_of_open_file(&file, path, opened, cached_under)
     })

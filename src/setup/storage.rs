@@ -52,13 +52,23 @@ enum StoreFs {
     /// (`--map`, served by fuse-pipe). `statfs` reports the FUSE magic whatever
     /// backs it, so the backing store is told apart by what it can do.
     Fuse,
+    /// A container's own files. Whether they can be cloned depends on what is under it.
+    Overlay,
     Other,
 }
 
 fn store_fs(path: &Path) -> StoreFs {
-    match nix::sys::statfs::statfs(path).map(|fs| fs.filesystem_type()) {
-        Ok(nix::sys::statfs::BTRFS_SUPER_MAGIC) => StoreFs::Btrfs,
-        Ok(nix::sys::statfs::FUSE_SUPER_MAGIC) => StoreFs::Fuse,
+    match nix::sys::statfs::statfs(path) {
+        Ok(fs) => store_fs_of(fs.filesystem_type()),
+        Err(_) => StoreFs::Other,
+    }
+}
+
+fn store_fs_of(fs_type: nix::sys::statfs::FsType) -> StoreFs {
+    match fs_type {
+        nix::sys::statfs::BTRFS_SUPER_MAGIC => StoreFs::Btrfs,
+        nix::sys::statfs::FUSE_SUPER_MAGIC => StoreFs::Fuse,
+        nix::sys::statfs::OVERLAYFS_SUPER_MAGIC => StoreFs::Overlay,
         _ => StoreFs::Other,
     }
 }
@@ -104,6 +114,9 @@ fn reflink_probe(dir: &Path) -> std::io::Result<()> {
 /// builders already use, because `flock` does not cross fuse-pipe). It does not
 /// need the guest to see btrfs: the host side of the map does the cloning, and
 /// a clone that works proves it is btrfs there.
+///
+/// An overlay is accepted on the same proof. Without it the caller goes on, because a root
+/// container can still mount btrfs over the directory.
 fn judge_store_fs(
     fs: StoreFs,
     dir: &Path,
@@ -112,6 +125,7 @@ fn judge_store_fs(
     match fs {
         StoreFs::Btrfs => Ok(true),
         StoreFs::Other => Ok(false),
+        StoreFs::Overlay => Ok(probe(dir).is_ok()),
         StoreFs::Fuse => match probe(dir) {
             Ok(()) => Ok(true),
             Err(err) => anyhow::bail!(
@@ -391,6 +405,16 @@ mod store_fs_tests {
     fn btrfs_is_the_store_and_other_filesystems_are_not_probed() {
         assert!(judge_store_fs(StoreFs::Btrfs, Path::new("/m"), no_probe).unwrap());
         assert!(!judge_store_fs(StoreFs::Other, Path::new("/m"), no_probe).unwrap());
+    }
+
+    /// A container on a host with a btrfs or xfs disk keeps the store in its own files, with
+    /// no root and no volume. Without the proof the directory is only not a store yet.
+    #[test]
+    fn an_overlay_holds_the_store_when_files_clone_on_it() {
+        let overlay = store_fs_of(nix::sys::statfs::OVERLAYFS_SUPER_MAGIC);
+        assert!(judge_store_fs(overlay, Path::new("/m"), |_| Ok(())).unwrap());
+        let refuse = |_: &Path| Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+        assert!(!judge_store_fs(overlay, Path::new("/m"), refuse).unwrap());
     }
 
     /// The probe leaves nothing behind, success or failure. tmpfs and ext4
