@@ -838,14 +838,14 @@ export function Minecraft({ coordUrl, directUrl }: { coordUrl: string; directUrl
                 <>
                   {narrow ? null : <span data-testid="mc-median">{h.median}</span>}
                   {narrow ? null : <span data-testid="mc-slowest">{h.slowest}</span>}
-                  {fieldView.headline.perCpu ? (
-                    <span title={fieldView.headline.perCpu} data-testid="mc-field-density">
-                      {brief(fieldView.headline.perCpu)}
+                  {fieldView.headline.cpuEach ? (
+                    <span title={fieldView.headline.cpuEach} data-testid="mc-field-density">
+                      {brief(fieldView.headline.cpuEach)}
                     </span>
                   ) : null}
-                  {fieldView.headline.perGib ? (
-                    <span title={fieldView.headline.perGib} data-testid="mc-field-density-mem">
-                      {brief(fieldView.headline.perGib)}
+                  {fieldView.headline.memEach ? (
+                    <span title={fieldView.headline.memEach} data-testid="mc-field-density-mem">
+                      {brief(fieldView.headline.memEach)}
                     </span>
                   ) : null}
                   {fieldView.headline.tps && !narrow ? <span data-testid="mc-field-tps">{fieldView.headline.tps}</span> : null}
@@ -895,7 +895,7 @@ export function Minecraft({ coordUrl, directUrl }: { coordUrl: string; directUrl
                 </>
               ) : null}
               <p id="mc-cell-readout" data-testid="mc-cell-readout" aria-live="polite">
-                {pointed ? cellText(pointed, fieldTouch, pictureText(sweep.current?.about(pointed, now) ?? null)) : fieldTouch ? "Tap a square to see which server it is." : "Each square is one server's world from above, read about once a minute, close in on what its bots built. Click one to see it in 3D."}
+                {pointed ? cellText(pointed, fieldTouch, pictureText(sweep.current?.about(pointed, now) ?? null)) : fieldTouch ? "Tap a square to see which server it is." : "Each square is one server's world from above. Click one to see it in 3D."}
               </p>
               {fieldTouch && pointed ? (
                 pointedPinned ? (

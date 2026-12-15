@@ -7,6 +7,7 @@ import {
   YOUNG_LIFT,
   cellText,
   CELL_NONE,
+  CELL_WAITING,
   CELL_RUNNING,
   CELL_SILENT,
   fieldCells,
@@ -63,13 +64,15 @@ describe("the field's cells", () => {
     expect(cells.map((c) => [c.slot, c.id, c.phase, c.tps, c.players, c.ageS, c.launchMs])).toEqual([
       ["mc-1", "field:1", "running", 20, 3, 125, 412],
       ["mc-2", "field:2", "restoring", null, null, null, null],
-      ["mc-3", "field:3", "none", null, null, null, null],
+      // its host reports the others and has nothing of this one: it waits for its turn
+      ["mc-3", "field:3", "waiting", null, null, null, null],
       // running, but its tile did not answer: no tick rate, not zero
       ["mc-4", "field:4", "running", null, null, null, null],
     ]);
     expect(cells[0]!.frame).toBe("ws://[2001:db8::2]:8080/view");
     // no rows yet, rows too old, rows for another count of servers, rows that are not base64: every server is not reported
-    const cases: Record<string, FieldStatus>[] = [{}, { aaaaaaaaaaaa: status([row(3), row(3), row(3), row(3)], { at: NOW - STATUS_STALE_MS - 1 }) }, { aaaaaaaaaaaa: status([row(3), row(3), row(3)]) }, { aaaaaaaaaaaa: status([], { rows: "***" }) }];
+    // (so is a host whose every row is empty: it has stopped its servers)
+    const cases: Record<string, FieldStatus>[] = [{}, { aaaaaaaaaaaa: status([row(0), row(0), row(0), row(0)]) }, { aaaaaaaaaaaa: status([row(3), row(3), row(3), row(3)], { at: NOW - STATUS_STALE_MS - 1 }) }, { aaaaaaaaaaaa: status([row(3), row(3), row(3)]) }, { aaaaaaaaaaaa: status([], { rows: "***" }) }];
     for (const statuses of cases) expect(fieldCells(f, statuses, NOW).map((c) => c.phase)).toEqual(["none", "none", "none", "none"]);
     expect(statusRows({ rows: Buffer.from(row(3)).toString("base64") }, 1)).toHaveLength(8);
     expect(statusRows({ rows: Buffer.from(row(3)).toString("base64") }, 2)).toBeNull();
@@ -101,15 +104,18 @@ describe("the field's cells", () => {
   });
 
   it("says what a cell is, and colours it by its state and its tick rate", () => {
-    const [ok, slow, silent, none] = fieldCells(field(4), { aaaaaaaaaaaa: status([row(3, 200, 3, 252, 410), row(3, 120, 3, 9, 700), row(3), row(0)]) }, NOW);
+    const [ok, slow, silent, waiting] = fieldCells(field(4), { aaaaaaaaaaaa: status([row(3, 200, 3, 252, 410), row(3, 120, 3, 9, 700), row(3), row(0)]) }, NOW);
     expect(cellText(ok!)).toBe("mc-1 · running · 20.0 TPS · 3 players · up 4 min 12 s · restored in 0.41 s");
     expect(cellText(slow!)).toBe("mc-2 · running · 12.0 TPS · 3 players · up 9 s · restored in 0.70 s");
     expect(cellText(silent!)).toBe("mc-3 · running");
+    expect(cellText(waiting!)).toBe("mc-4 · waiting to be restored");
+    const none = fieldCells(field(4), {}, NOW)[3];
     expect(cellText(none!)).toBe("mc-4 · not reported");
     // a phone's row has room for the name, the state and the rate
     expect([cellText(ok!, true), cellText(silent!, true), cellText(none!, true)]).toEqual(["mc-1 · running · 20.0 TPS", "mc-3 · running", "mc-4 · not reported"]);
     expect(cellColor(ok!)).toEqual(CELL_RUNNING);
     expect(cellColor(silent!)).toEqual(CELL_SILENT);
+    expect(cellColor(waiting!)).toEqual(CELL_WAITING);
     expect(cellColor(none!)).toEqual(CELL_NONE);
     // a slow server is not the colour of one that keeps up
     expect(cellColor(slow!)).not.toEqual(CELL_RUNNING);
@@ -443,33 +449,41 @@ describe("which servers the 3D tiles show", () => {
 });
 
 describe("the headline", () => {
-  it("counts the servers and says how many a busy CPU and a GiB in use carry, from the host's readings only", () => {
+  it("counts the servers that are up, and says what one costs, from the host's readings only", () => {
     const f = field(512);
     const rows = Array.from({ length: 512 }, (_, i) => (i < 500 ? row(3, i === 0 ? 191 : 200, 3, 100, 400) : i < 510 ? row(1) : row(0)));
     const statuses = { aaaaaaaaaaaa: status(rows) };
     const h = fieldHeadline(f, fieldCells(f, statuses, NOW), statuses, NOW);
     expect(h).toEqual({
       servers: "512 servers · 1 host",
-      states: "500 running · 10 restoring · 2 not reported",
-      perCpu: "5.0 per busy CPU (100.0 of 192 busy)",
-      perGib: "2.5 per GiB in use (200 GiB)",
+      states: "500 of 512 up · 10 restoring · 2 waiting",
+      cpuEach: "0.20 CPU per server (100.0 of 192 CPUs busy)",
+      memEach: "410 MiB per server (200 GiB in use)",
       tps: "20.0 TPS median, 19.1 lowest",
     });
     // a host that did not say its CPUs or its memory: no ratio, never one from a zero
     const bare = { aaaaaaaaaaaa: status(rows, { busy: null, mem_used_mib: null }) };
     const b = fieldHeadline(f, fieldCells(f, bare, NOW), bare, NOW);
-    expect([b.perCpu, b.perGib]).toEqual([null, null]);
-    expect(b.states).toBe("500 running · 10 restoring · 2 not reported");
+    expect([b.cpuEach, b.memEach]).toEqual([null, null]);
+    expect(b.states).toBe("500 of 512 up · 10 restoring · 2 waiting");
+    // eight servers in a container of their own, and a larger server
+    const small = (over: Partial<FieldStatus>) => {
+      const s = { aaaaaaaaaaaa: status(Array.from({ length: 8 }, () => row(3, 200)), over) };
+      return fieldHeadline(field(8), fieldCells(field(8), s, NOW), s, NOW);
+    };
+    expect(small({ busy: 2.1, cpus: 4, mem_used_mib: 760 }).cpuEach).toBe("0.26 CPU per server (2.1 of 4 CPUs busy)");
+    expect(small({ mem_used_mib: 760 }).memEach).toBe("95 MiB per server (760 MiB in use)");
+    expect(small({ mem_used_mib: 12288 }).memEach).toBe("1.5 GiB per server (12 GiB in use)");
     // no rows at all: no count, never "0 running" that nobody read
     const none = fieldHeadline(f, fieldCells(f, {}, NOW), {}, NOW);
-    expect(none).toEqual({ servers: "512 servers · 1 host", states: "not reported yet", perCpu: null, perGib: null, tps: null });
+    expect(none).toEqual({ servers: "512 servers · 1 host", states: "not reported yet", cpuEach: null, memEach: null, tps: null });
     expect(unreported(f, fieldCells(f, {}, NOW), {}, NOW)).toBe("not reported yet");
     // rows that stopped coming: how long ago, by the page's clock
     const later = NOW + STATUS_STALE_MS + 3200;
     expect(fieldHeadline(f, fieldCells(f, statuses, later), statuses, later).states).toBe("no report for 8 s");
     // every server restoring is a count that was read: zero running is said
     const down = { aaaaaaaaaaaa: status(Array.from({ length: 512 }, () => row(1))) };
-    expect(fieldHeadline(f, fieldCells(f, down, NOW), down, NOW).states).toBe("0 running · 512 restoring");
+    expect(fieldHeadline(f, fieldCells(f, down, NOW), down, NOW).states).toBe("0 of 512 up · 512 restoring");
     expect(unreported(f, fieldCells(f, down, NOW), down, NOW)).toBeNull();
   });
 });

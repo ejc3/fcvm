@@ -36,6 +36,9 @@ const RINGS_MAX = 12;
 const PICTURES_EVERY_MS = 250;
 const TPS_MIN_CELL = 44;
 const INK = "#06120a";
+/** Words on a dark cell. */
+const LIGHT_INK = "#c4ccd6";
+const SIGN_WORDS = { waiting: "Waiting", restoring: "Restoring", forking: "Forking", failed: "Failed" } as const;
 /** A cell this large has its state's sign, and one this large its word. */
 const SIGN_MIN_CELL = 12;
 const WORD_MIN_W = 68;
@@ -95,7 +98,7 @@ export class McField {
     // a young server's lift changes with its age: every 3 s is fine enough to see it fade
     const rev = p.picturesRev ?? 0;
     if (rev !== this.pictures.rev && now - this.pictures.at >= PICTURES_EVERY_MS) this.pictures = { rev, at: now };
-    const sig = `${p.layout.cellW},${p.layout.cellH},${p.layout.cols},${p.dpr},${p.cursor},${forking},${this.pictures.rev}|${p.shown.join()}|${p.pinned.join()}|${p.cells.map((c) => `${c.phase[0]}${c.tps ?? ""}${c.players ?? ""}${youngLift(c) > 0 ? `y${Math.floor(c.ageS! / 3)}` : ""}`).join()}`;
+    const sig = `${p.layout.cellW},${p.layout.cellH},${p.layout.cols},${p.dpr},${p.cursor},${forking},${this.pictures.rev}|${p.shown.join()}|${p.pinned.join()}|${p.cells.map((c) => `${c.phase}${c.tps ?? ""}${c.players ?? ""}${youngLift(c) > 0 ? `y${Math.floor(c.ageS! / 3)}` : ""}`).join()}`;
     // A canvas this painter has not painted holds nothing: the same field is painted again on
     // it, with motion or without.
     const fresh = canvas !== this.canvas;
@@ -129,7 +132,7 @@ export class McField {
       let dim = false;
       // A server that is away or failed shows no world: its cell is its state's colour from edge
       // to edge, with a sign, so it cannot pass for blocks of the bots' red or blue.
-      const state = c.phase === "restoring" || c.phase === "forking" || c.phase === "failed" ? c.phase : null;
+      const state = c.phase === "waiting" || c.phase === "restoring" || c.phase === "forking" || c.phase === "failed" ? c.phase : null;
       const picture = c.phase === "none" || state !== null ? null : (p.pictureOf?.(c) ?? null);
       if (picture !== null) this.picture(ctx, picture.image, b, picture.own ? 1 : 0.35);
       if (c.phase === "none") {
@@ -137,6 +140,11 @@ export class McField {
         ctx.strokeStyle = rgba([r, g, bl]);
         ctx.lineWidth = 1;
         ctx.strokeRect(b.x + 0.5, b.y + 0.5, b.w - 1, b.h - 1);
+        // in words where they fit: an empty box looks broken
+        if (b.w >= WORD_MIN_W && b.h >= WORD_MIN_H) {
+          this.word(ctx, "No report", b.x + b.w / 2, b.y + b.h / 2 - 6, LIGHT_INK);
+          ctx.font = bold;
+        }
       } else if (state !== null) {
         const coming = since !== undefined && !p.reducedMotion;
         ctx.fillStyle = rgba([r, g, bl].map((v) => Math.round(v * (coming ? COMING : 1))));
@@ -198,7 +206,7 @@ export class McField {
           ctx.fillStyle = "rgba(6, 8, 11, 0.62)";
           ctx.fillRect(b.x, b.y, ctx.measureText(String(c.n)).width + 2 * pad - 1, font + 2 * pad - 3);
         }
-        ctx.fillStyle = picture !== null ? "#f2f4f7" : quiet || dim || c.phase === "none" || (c.phase === "running" && c.tps === null) ? "#c4ccd6" : INK;
+        ctx.fillStyle = picture !== null ? "#f2f4f7" : quiet || dim || c.phase === "none" || c.phase === "waiting" || (c.phase === "running" && c.tps === null) ? LIGHT_INK : INK;
         ctx.fillText(String(c.n), b.x + pad, b.y + pad);
       }
       if (shown.has(c.n) || i === p.cursor) {
@@ -215,16 +223,22 @@ export class McField {
     return true;
   }
 
-  /** A state's sign in the middle of its cell, with its word under it where that fits: a turning arrow, a branch, a cross. */
-  private sign(ctx: CanvasRenderingContext2D, b: Box, state: "restoring" | "forking" | "failed", cell: number): void {
+  /** A state's sign in the middle of its cell, with its word under it where that fits: a clock, a turning arrow, a branch, a cross. */
+  private sign(ctx: CanvasRenderingContext2D, b: Box, state: "waiting" | "restoring" | "forking" | "failed", cell: number): void {
     if (cell < SIGN_MIN_CELL) return;
     const word = b.w >= WORD_MIN_W && b.h >= WORD_MIN_H;
     const s = Math.min(26, cell * 0.5) / 2;
     const [x, y] = [b.x + b.w / 2, b.y + b.h / 2 - (word ? 8 : 0)];
-    ctx.strokeStyle = ctx.fillStyle = INK;
-    ctx.lineWidth = Math.max(1.5, s * 0.3);
+    const ink = state === "waiting" ? LIGHT_INK : INK;
+    ctx.strokeStyle = ctx.fillStyle = ink;
+    ctx.lineWidth = Math.max(1.5, s * (state === "waiting" ? 0.18 : 0.3));
     ctx.beginPath();
-    if (state === "failed") {
+    if (state === "waiting") {
+      ctx.arc(x, y, s * 0.8, 0, 2 * Math.PI);
+      ctx.moveTo(x, y - s * 0.45);
+      ctx.lineTo(x, y);
+      ctx.lineTo(x + s * 0.35, y + s * 0.2);
+    } else if (state === "failed") {
       ctx.moveTo(x - s * 0.7, y - s * 0.7);
       ctx.lineTo(x + s * 0.7, y + s * 0.7);
       ctx.moveTo(x + s * 0.7, y - s * 0.7);
@@ -245,10 +259,14 @@ export class McField {
       ctx.lineTo(x - s * 0.1, y - s * 0.3);
       ctx.fill();
     }
-    if (!word) return;
+    if (word) this.word(ctx, SIGN_WORDS[state], x, y + s + 5, ink);
+  }
+
+  private word(ctx: CanvasRenderingContext2D, text: string, x: number, y: number, ink: string): void {
     ctx.font = "600 12px system-ui, sans-serif";
+    ctx.fillStyle = ink;
     ctx.textAlign = "center";
-    ctx.fillText(state === "restoring" ? "Restoring" : state === "forking" ? "Forking" : "Failed", x, y + s + 5);
+    ctx.fillText(text, x, y);
     ctx.textAlign = "left";
   }
 

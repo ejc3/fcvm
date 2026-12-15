@@ -1649,13 +1649,16 @@ a snapshot of 271,732 bytes (525 a server). So:
   ```
 
   `rows` is 8 bytes for each of the host's servers, in the order of `field.hosts[].servers`:
-  the phase (0 not reported, 1 restoring, 2 forking, 3 running, 4 failed), ticks per second
+  the phase (0 nothing yet, 1 restoring, 2 forking, 3 running, 4 failed), ticks per second
   times ten (255: none), players (255: none), a zero, then two little-endian 16-bit numbers:
   seconds since this launch's first chunk, and the launch's milliseconds to that chunk (65535:
   none; a larger value is 65534). "None" is what the host did not read, and a page draws
-  nothing for it, never a zero. `t` is the host's clock. `cpus`, `busy` (CPUs busy over the last
-  second) and the memory figures (`MemTotal`, and `MemTotal` less `MemAvailable`) are the whole
-  host's, whatever else it runs; each is absent when the host could not read it. A page whose
+  nothing for it, never a zero. A server with phase 0 beside others with a phase waits for its
+  turn: a host restores a few at a time. `t` is the host's clock. `cpus`, `busy` (CPUs busy over
+  the last second) and the memory figures (`MemTotal`, and `MemTotal` less `MemAvailable`) are the
+  whole host's, whatever else it runs. For an agent in a container they are the container's own
+  (its cgroup's CPU time, its limit, and its memory without the page cache), because the rest of
+  that machine is somebody else's. Each is absent when the agent could not read it. A page whose
   rows are not 8 bytes for each server of the host in its snapshot ignores them. The messages
   are no part of the state: they move no version, nothing stores them, and a page that asks
   later gets each host's latest at its next report. A page from before them sends no
@@ -1664,8 +1667,8 @@ a snapshot of 271,732 bytes (525 a server). So:
   Rows are a reading, and an old reading is none. `received_at` is the coordinator's clock when
   the report reached it; rows older than 5 s (`STATUS_EXPIRE_MS`, five missed reports) are
   sent to no page, and a page that holds them shows their servers as not reported, never as
-  they last were. A host whose last server is unassigned sends one report with every row not
-  reported and then none. The coordinator takes a report only from the host's current
+  they last were. A host whose last server is unassigned sends one report with every row's phase
+  0 and then none. The coordinator takes a report only from the host's current
   connection and only when `rows` is base64 of whole rows for no more servers than the host's
   hello said it runs; anything else is dropped. It takes them no closer together than 500 ms
   (an agent sends one a second): of those that come sooner it keeps the latest and takes it

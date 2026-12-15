@@ -900,7 +900,7 @@ test.describe("a fleet of hundreds of servers · 1 host", () => {
     await page.goto("/?mode=minecraft&debug=1");
     await page.waitForFunction(() => window.__minecraft !== undefined);
     await expect(page.getByTestId("mc-field-servers")).toHaveText(`${servers} servers · 1 host`, { timeout: 20_000 });
-    await expect(page.getByTestId("mc-field-states")).toHaveText(`${servers} running`, { timeout: 20_000 });
+    await expect(page.getByTestId("mc-field-states")).toHaveText(`${servers} of ${servers} up`, { timeout: 20_000 });
   };
 
   test.beforeAll(() => resize(512, 512));
@@ -909,9 +909,9 @@ test.describe("a fleet of hundreds of servers · 1 host", () => {
   test("512 servers are 512 cells with real state, six of them drawn in 3D, and only those six hold a view socket open", async ({ page }, info) => {
     await openField(page, 512);
     // the headline: the count, and the density from the host's own readings
-    await expect(page.getByTestId("mc-field-density")).toHaveText(/^\d+\.\d per busy CPU$/);
-    await expect(page.getByTestId("mc-field-density")).toHaveAttribute("title", /^\d+\.\d per busy CPU \(\d+\.\d of 192 busy\)$/);
-    await expect(page.getByTestId("mc-field-density-mem")).toHaveText(/^\d+\.\d per GiB in use$/);
+    await expect(page.getByTestId("mc-field-density")).toHaveText(/^\d+\.\d\d CPU per server$/);
+    await expect(page.getByTestId("mc-field-density")).toHaveAttribute("title", /^\d+\.\d\d CPU per server \(\d+\.\d of 192 CPUs busy\)$/);
+    await expect(page.getByTestId("mc-field-density-mem")).toHaveText(/^\d+ MiB per server$/);
     // the count is the largest thing said on the page, and the words fit their room: no line is cut off or laid over another
     const text = await page.locator(".mc-head").evaluate((el) => ({ room: el.clientHeight, need: el.scrollHeight, cut: [...el.querySelectorAll("p")].filter((p) => p.scrollWidth > p.clientWidth + 1).length }));
     expect(text.need).toBeLessThanOrEqual(text.room);
@@ -969,7 +969,7 @@ test.describe("a fleet of hundreds of servers · 1 host", () => {
     expect(under.legendBottom).toBeLessThanOrEqual(under.fieldBottom + 0.5);
     expect(under.readoutBottom).toBeLessThanOrEqual(under.legendTop + 0.5);
     expect(under.scrollBottom).toBeLessThanOrEqual(under.legendTop + 0.5);
-    await expect(page.getByTestId("mc-field-legend")).toHaveText("slowerrestoringforkingfailednot reportedringed: in 3Dglowing: just up");
+    await expect(page.getByTestId("mc-field-legend")).toHaveText("slowerwaitingrestoringforkingfailedno reportringed: in 3Dglowing: just up");
     // every word of it is inside its room: none cut at the right edge or pushed below
     const legend = await page.getByTestId("mc-field-legend").evaluate((el) => {
       const box = el.getBoundingClientRect();
@@ -1005,7 +1005,7 @@ test.describe("a fleet of hundreds of servers · 1 host", () => {
     const i = Array.from({ length: 40 }, (_, k) => k).find((k) => !f.shown.includes(k + 1))!;
     const canvas = (await page.getByTestId("mc-field-canvas").boundingBox())!;
     const at = { x: canvas.x + (i % f.layout!.cols) * f.layout!.cellW + f.layout!.cellW / 2, y: canvas.y + Math.floor(i / f.layout!.cols) * f.layout!.cellH + f.layout!.cellH / 2 };
-    await expect(page.getByTestId("mc-cell-readout")).toHaveText(phone ? "Tap a square to see which server it is." : "Each square is one server's world from above, read about once a minute, close in on what its bots built. Click one to see it in 3D.");
+    await expect(page.getByTestId("mc-cell-readout")).toHaveText(phone ? "Tap a square to see which server it is." : "Each square is one server's world from above. Click one to see it in 3D.");
     // nothing is offered for a server nobody has pointed at
     for (const id of ["mc-cell-prev", "mc-cell-next", "mc-cell-show"]) await expect(page.getByTestId(id)).toHaveCount(0);
     await page.mouse.move(at.x, at.y);
@@ -1226,7 +1226,7 @@ test.describe("a fleet of hundreds of servers · 1 host", () => {
     await openField(page, 512);
     await page.getByTestId("mc-reset-all").click();
     await expect(page.getByTestId("mc-wave")).toHaveText(/^Reset all: \d+ of 512 back · \d+\.\d a second · \d+\.\d s$/, { timeout: 10_000 });
-    await expect(page.getByTestId("mc-field-states")).toHaveText(/^\d+ running · \d+ restoring$/);
+    await expect(page.getByTestId("mc-field-states")).toHaveText(/^\d+ of 512 up · \d+ restoring$/);
     // The tiles keep their servers through it: over the wave's first 5 s at most three tiles cut
     // (one a turn, 2 s apart), where an index into the running servers moved all six every second.
     const cuts = await page.evaluate(
@@ -1251,7 +1251,7 @@ test.describe("a fleet of hundreds of servers · 1 host", () => {
     const early = await back();
     await expect.poll(back, { timeout: 20_000 }).toBeGreaterThan(early);
     await expect(page.getByTestId("mc-wave")).toHaveText(/^Reset all: 512 servers back in \d+ s \(\d+\.\d a second\)$/, { timeout: 60_000 });
-    await expect(page.getByTestId("mc-field-states")).toHaveText("512 running");
+    await expect(page.getByTestId("mc-field-states")).toHaveText("512 of 512 up");
     // the time stands still once it is whole
     const said = await page.getByTestId("mc-wave").textContent();
     await page.waitForTimeout(1500);
@@ -1278,7 +1278,7 @@ test.describe("a fleet of hundreds of servers · 1 host", () => {
     } finally {
       await admin("/mock/minecraft", { status_off: false });
     }
-    await expect(page.getByTestId("mc-field-states")).toHaveText("512 running", { timeout: 15_000 });
+    await expect(page.getByTestId("mc-field-states")).toHaveText("512 of 512 up", { timeout: 15_000 });
   });
 
   test("256 servers fit the same way, in larger cells", async ({ page }, info) => {
