@@ -969,8 +969,14 @@ pub fn given_gold(
             cert(tls_dir)
         );
     }
-    if publish_tls && !record.publish_tls {
-        bail!("--minecraft-snapshot {tag} publishes no TLS port, and --tls-publish-base needs one");
+    // A restore given no TLS port keeps the gold's: every server would take the same one.
+    if record.publish_tls != publish_tls {
+        bail!(
+            "--minecraft-snapshot {tag} publishes {} TLS port, and this agent has {} \
+             --tls-publish-base for its servers",
+            if record.publish_tls { "a" } else { "no" },
+            if publish_tls { "a" } else { "no" }
+        );
     }
     Ok(record)
 }
