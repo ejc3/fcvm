@@ -107,36 +107,8 @@ fn resolve_image_mode(args: &RunArgs) -> crate::firecracker::ImageMode {
 /// A disk-only clone has the image in its captured container storage and
 /// exports nothing.
 fn exports_localhost_image(args: &RunArgs) -> bool {
-    args.image.starts_with("localhost/")
-        && args.rootfs_override.is_none()
-        && args.image_disk_override.is_none()
+    args.image.starts_with("localhost/") && args.rootfs_override.is_none()
 }
-
-/// An image given as a file, `docker-archive:<path>` (what `podman save` and `skopeo copy`
-/// write). It is attached as it is and loaded in the guest, so the host needs no podman, and
-/// from here on the image goes by the name its archive gives it.
-fn resolve_image_archive(args: &mut RunArgs) -> Result<()> {
-    let Some(path) = args.image.strip_prefix(DOCKER_ARCHIVE) else {
-        return Ok(());
-    };
-    let path = std::fs::canonicalize(path).with_context(|| format!("image {}", args.image))?;
-    let mode = match resolve_image_mode(args) {
-        crate::firecracker::ImageMode::Btrfs => crate::cli::ImageMode::Btrfs,
-        _ => crate::cli::ImageMode::Archive,
-    };
-    anyhow::ensure!(
-        !matches!(args.image_mode, Some(crate::cli::ImageMode::Overlay)),
-        "--image-mode overlay needs podman to unpack the image on the host, which {DOCKER_ARCHIVE} \
-         does without"
-    );
-    args.image = image::docker_archive_name(&path)?;
-    args.image_mode = Some(mode);
-    args.image_disk_override = Some(path);
-    Ok(())
-}
-
-/// The prefix of an image given as a file.
-const DOCKER_ARCHIVE: &str = "docker-archive:";
 
 /// Whether the guest of this run gets an image disk: one exported from a
 /// `localhost/` image, or the one a disk-only snapshot recorded.
@@ -1716,7 +1688,6 @@ async fn prepare_vm_for_lifecycle(
 ) -> Result<VmPreparation> {
     // Every podman launch, the library's start_vm and prepare_vm included, comes here first.
     crate::cgroup::require_swap_disabled(args.no_swap)?;
-    resolve_image_archive(&mut args)?;
     // Before any side effect: a start that must be confined and cannot be is refused here.
     let decision = crate::confine::resolve(&crate::confine::Request {
         flag: args.confine,
@@ -1924,9 +1895,6 @@ async fn prepare_vm_for_lifecycle(
     // NOT require the original host image tag to still exist (or re-export it).
     let (image_identifier, localhost_image_id) = if args.rootfs_override.is_some() {
         (args.image.clone(), None)
-    } else if let Some(archive) = &args.image_disk_override {
-        // The archive's bytes, not its path: another image at the same path is another key.
-        (crate::utils::image_disk_digest(archive)?, None)
     } else {
         let image_ref = get_image_cache_ref(&args.image).await?;
         (image_ref.cache_key, image_ref.image_id)
@@ -4759,73 +4727,6 @@ mod tests {
         assert!(!synced
             .iter()
             .any(|p| p.ends_with("memory.bin.working-set.tmp")));
-    }
-
-    /// A Docker archive holding `manifest`, at `path`.
-    fn docker_archive(path: &Path, manifest: &str) {
-        let mut archive = tar::Builder::new(std::fs::File::create(path).unwrap());
-        for (name, bytes) in [("layer.tar", "layer"), ("manifest.json", manifest)] {
-            let mut header = tar::Header::new_gnu();
-            header.set_size(bytes.len() as u64);
-            header.set_mode(0o644);
-            archive
-                .append_data(&mut header, name, bytes.as_bytes())
-                .unwrap();
-        }
-        archive.finish().unwrap();
-    }
-
-    /// An image given as a file is attached as it is, under the name its archive gives it, and
-    /// podman on the host is asked for nothing. Without the resolution the reference went to
-    /// the guest as the name of an image to pull.
-    #[test]
-    fn a_docker_archive_is_attached_without_podman_on_the_host() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("image.tar");
-        for tag in ["localhost/player:fleet", "example.com/player:1"] {
-            docker_archive(&path, &format!(r#"[{{"RepoTags":["{tag}"],"Layers":[]}}]"#));
-            let mut args = test_args();
-            args.image = format!("docker-archive:{}", path.display());
-            resolve_image_archive(&mut args).unwrap();
-            assert_eq!(args.image, tag);
-            assert_eq!(args.image_disk_override, Some(path.canonicalize().unwrap()));
-            assert_eq!(
-                resolve_image_mode(&args),
-                crate::firecracker::ImageMode::Archive
-            );
-            assert!(attaches_image_disk(&args) && !exports_localhost_image(&args));
-        }
-    }
-
-    #[test]
-    fn a_docker_archive_that_cannot_run_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("image.tar");
-        let refused = |mode| {
-            let mut args = test_args();
-            args.image = format!("docker-archive:{}", path.display());
-            args.image_mode = mode;
-            format!("{:#}", resolve_image_archive(&mut args).unwrap_err())
-        };
-        assert!(refused(None).contains("image.tar"), "a missing file");
-        docker_archive(&path, r#"[{"RepoTags":null,"Layers":[]}]"#);
-        assert!(refused(None).contains("no tag"));
-        docker_archive(&path, r#"[{"RepoTags":["localhost/a:b"],"Layers":[]}]"#);
-        assert!(refused(Some(crate::cli::ImageMode::Overlay)).contains("--image-mode overlay"));
-    }
-
-    /// The snapshot key of an archive image comes from its bytes, before the branch that asks
-    /// podman: a cached snapshot of one image must not answer for another at the same path.
-    #[test]
-    fn a_docker_archive_is_keyed_by_its_content() {
-        let source = include_str!("mod.rs");
-        let body = &source[source.find("async fn prepare_vm_for_lifecycle(").unwrap()..];
-        let digest = body
-            .find("crate::utils::image_disk_digest(archive)?")
-            .unwrap();
-        assert!(digest < body.find("get_image_cache_ref(&args.image)").unwrap());
-        let resolved = body.find("resolve_image_archive(&mut args)?").unwrap();
-        assert!(resolved < body.find("attaches_image_disk(&args)").unwrap());
     }
 
     fn test_args() -> RunArgs {

@@ -111,36 +111,6 @@ pub(super) fn validate_docker_archive(archive_path: &Path) -> Result<bool> {
     Ok(false)
 }
 
-/// The name the image in a Docker archive goes by once it is loaded: the first tag its
-/// manifest gives it.
-pub(super) fn docker_archive_name(archive_path: &Path) -> Result<String> {
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "PascalCase")]
-    struct Image {
-        repo_tags: Option<Vec<String>>,
-    }
-    let shown = archive_path.display();
-    let file = std::fs::File::open(archive_path).with_context(|| format!("opening {shown}"))?;
-    let mut archive = tar::Archive::new(file);
-    for entry in archive
-        .entries()
-        .with_context(|| format!("reading {shown}"))?
-    {
-        let entry = entry.with_context(|| format!("reading {shown}"))?;
-        if entry.path()?.to_str() != Some("manifest.json") {
-            continue;
-        }
-        let images: Vec<Image> = serde_json::from_reader(entry)
-            .with_context(|| format!("the manifest.json of {shown}"))?;
-        return images
-            .into_iter()
-            .flat_map(|image| image.repo_tags.unwrap_or_default())
-            .next()
-            .with_context(|| format!("the image in {shown} has no tag to run it by"));
-    }
-    bail!("{shown} is not a Docker archive: it has no manifest.json")
-}
-
 /// An image's cache key and (for localhost images) its immutable export source.
 ///
 /// `cache_key` is the snapshot/image-cache key: the SHA256 manifest digest for
