@@ -5577,6 +5577,216 @@ mod tests {
             assert!(answered.is_empty(), "{}", answered.join("\n\n"));
         }
 
+        /// Count how many `clone`/`vfork`/`fork` calls `pasta_bin` makes after it has
+        /// finished startup (written its PID file plus 300 ms settle) over `observe` when
+        /// invoked with `-t none -u none -T none -U none`. Uses `PTRACE_O_TRACEVFORK |
+        /// PTRACE_O_TRACECLONE | PTRACE_O_TRACEFORK` scoped to pasta's own process group so
+        /// it is arch-independent and never interferes with sibling tests.
+        fn count_periodic_pasta_clones(pasta_bin: &Path, observe: Duration) -> usize {
+            use std::io::{BufRead, BufReader};
+            use std::os::unix::process::CommandExt;
+
+            let dir = tempfile::tempdir().expect("tempdir for pasta pid file");
+            let pid_file = dir.path().join("pasta.pid");
+            let stderr_file = dir.path().join("pasta.stderr");
+            let stderr_writer =
+                std::fs::File::create(&stderr_file).expect("creating pasta stderr log");
+
+            let mut holder = Command::new("unshare")
+                .args(["-U", "-n", "sh", "-c", "echo ready; exec sleep 30"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawning scratch namespace holder");
+            let holder_pid = holder.id();
+            {
+                let stdout = holder.stdout.take().expect("holder stdout");
+                let mut line = String::new();
+                let n = BufReader::new(stdout)
+                    .read_line(&mut line)
+                    .expect("waiting for namespace holder readiness");
+                assert!(
+                    n > 0 && line.trim() == "ready",
+                    "scratch namespace holder did not become ready (got {line:?})"
+                );
+            }
+
+            let mut cmd = Command::new(pasta_bin);
+            cmd.args([
+                "--foreground",
+                "--quiet",
+                "-P",
+                pid_file.to_str().unwrap(),
+                "--ns-ifname",
+                "pasta0",
+                "-a",
+                GUEST_IP,
+                "-n",
+                "255.255.255.0",
+                "-g",
+                GUEST_GATEWAY,
+                "--no-dhcp",
+                "-t",
+                "none",
+                "-u",
+                "none",
+                "-T",
+                "none",
+                "-U",
+                "none",
+                &holder_pid.to_string(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr_writer));
+            // SAFETY: only async-signal-safe `setpgid` and `ptrace(PTRACE_TRACEME)` before exec.
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setpgid(0, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let mut pasta = cmd.spawn().expect("spawning traced pasta");
+            let pasta_pid = pasta.id() as libc::pid_t;
+
+            // Wait for the initial execve SIGTRAP stop and arm clone/vfork tracing.
+            let mut status: libc::c_int = 0;
+            // SAFETY: `pasta_pid` is our traced child.
+            let waited = unsafe { libc::waitpid(pasta_pid, &mut status, 0) };
+            assert_eq!(waited, pasta_pid, "waiting for traced pasta exec stop");
+            assert!(libc::WIFSTOPPED(status), "pasta did not stop on exec");
+            let opts = (libc::PTRACE_O_TRACEVFORK
+                | libc::PTRACE_O_TRACECLONE
+                | libc::PTRACE_O_TRACEFORK) as libc::c_long;
+            // SAFETY: `pasta_pid` is stopped under ptrace.
+            unsafe {
+                assert_eq!(
+                    libc::ptrace(libc::PTRACE_SETOPTIONS, pasta_pid, 0, opts),
+                    0,
+                    "PTRACE_SETOPTIONS failed"
+                );
+                assert_eq!(libc::ptrace(libc::PTRACE_CONT, pasta_pid, 0, 0), 0);
+            }
+
+            let startup_deadline = Instant::now() + Duration::from_secs(10);
+            let mut ready_at: Option<Instant> = None;
+            let mut periodic_clones = 0usize;
+            let mut early_exit: Option<libc::c_int> = None;
+            loop {
+                if ready_at.is_none()
+                    && std::fs::read_to_string(&pid_file)
+                        .ok()
+                        .is_some_and(|s| !s.trim().is_empty())
+                {
+                    ready_at = Some(Instant::now());
+                }
+                if let Some(t) = ready_at {
+                    if t.elapsed() >= observe + Duration::from_millis(300) {
+                        break;
+                    }
+                } else if Instant::now() >= startup_deadline {
+                    break;
+                }
+
+                // Wait only on pasta's own process group (`-pasta_pid`).
+                // SAFETY: waits non-blockingly on our traced child's process group.
+                let p =
+                    unsafe { libc::waitpid(-pasta_pid, &mut status, libc::__WALL | libc::WNOHANG) };
+                if p > 0 {
+                    if libc::WIFSTOPPED(status) {
+                        let sig = libc::WSTOPSIG(status);
+                        let event = (status >> 16) & 0xff;
+                        if p == pasta_pid
+                            && sig == libc::SIGTRAP
+                            && matches!(
+                                event,
+                                libc::PTRACE_EVENT_VFORK
+                                    | libc::PTRACE_EVENT_CLONE
+                                    | libc::PTRACE_EVENT_FORK
+                            )
+                            && ready_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(300))
+                        {
+                            periodic_clones += 1;
+                        }
+                        let deliver =
+                            if sig == libc::SIGTRAP || (p != pasta_pid && sig == libc::SIGSTOP) {
+                                0
+                            } else {
+                                sig
+                            };
+                        // SAFETY: `p` is currently stopped under ptrace.
+                        unsafe {
+                            libc::ptrace(libc::PTRACE_CONT, p, 0, deliver as libc::c_long);
+                        }
+                    } else if p == pasta_pid {
+                        early_exit = Some(status);
+                        break;
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+
+            // Terminate and reap pasta and any traced children in its process group.
+            // SAFETY: `-pasta_pid` is the process group created in `pre_exec`.
+            unsafe {
+                libc::kill(-pasta_pid, libc::SIGKILL);
+                let mut reap_status: libc::c_int = 0;
+                while libc::waitpid(-pasta_pid, &mut reap_status, libc::__WALL) > 0 {}
+            }
+            let _ = pasta.wait();
+            let _ = holder.kill();
+            let _ = holder.wait();
+
+            if let Some(st) = early_exit {
+                let stderr = std::fs::read_to_string(&stderr_file).unwrap_or_default();
+                panic!(
+                    "traced pasta exited before the observation window finished (status={st:#x}): {stderr}"
+                );
+            }
+            if ready_at.is_none() {
+                let stderr = std::fs::read_to_string(&stderr_file).unwrap_or_default();
+                panic!("traced pasta did not write its PID file within 10 s: {stderr}");
+            }
+            periodic_clones
+        }
+
+        /// With `-t none -u none -T none -U none`, an idle pasta must not spawn periodic
+        /// `NS_CALL` children every second (`fwd_scan_ports_timer` -> `fwd_listen_sync`).
+        /// Without `scripts/passt-skip-empty-fwd-sync.patch`, every pooled pasta called
+        /// `clone(CLONE_VFORK)` + `waitid()` every second (26.1 CPU-ms/start at 700/s on
+        /// 192 cores).
+        #[test]
+        fn pasta_with_no_forwarding_rules_spawns_no_periodic_children() {
+            let (config, _, _) =
+                crate::setup::rootfs::load_config(None).expect("loading the fcvm config");
+            let tree: toml::Value = toml::from_str(include_str!("../../rootfs-config.toml"))
+                .expect("parsing this tree's rootfs-config.toml");
+            let pinned = |key: &str| tree["pasta"][key].as_str().expect("the [pasta] pin");
+            assert_eq!(
+                config.pasta.as_ref().map(|pasta| (
+                    pasta.repo.as_str(),
+                    pasta.commit.as_str(),
+                    pasta.archive_sha256.as_str()
+                )),
+                Some((pinned("repo"), pinned("commit"), pinned("archive_sha256"))),
+                "BLOCKED: active fcvm config does not carry this tree's pasta archive pin"
+            );
+            let pasta_bin = crate::setup::get_pasta_for_config(config.pasta.as_ref())
+                .expect("resolving the pasta binary");
+            let clones = count_periodic_pasta_clones(&pasta_bin, Duration::from_millis(2600));
+            assert_eq!(
+                clones, 0,
+                "idle pasta with -t none -u none -T none -U none spawned {clones} periodic child(ren)"
+            );
+        }
+
         /// A loopback address and a port on it, TCP and UDP, that only pasta can bind while
         /// the test holds what comes with them.
         fn free_loopback_port() -> (crate::test_ports::Held, String, u16) {
