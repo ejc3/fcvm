@@ -375,8 +375,43 @@ export class MockMinecraft {
         sockets: new Set(),
       };
       s.bots = spawnBots(s.rng);
+      if (count > TILES_LISTED) this.settle(s, back);
       this.servers.push(s);
     }
+  }
+
+  /**
+   * What a server's bots have built in the `upMs` it has been up: a build about every two
+   * minutes, each a short walk from the last, in the shapes the real bots plan
+   * (fleet/minecraft/src/plan.rs): a wall, the outline of a house with a gap for its door, a
+   * tower. So no two servers' worlds are alike, and an old one holds more than a young one.
+   */
+  private settle(s: Server, upMs: number): void {
+    const pick = (n: number) => Math.floor(s.rng() * n);
+    for (const b of s.bots.filter((x) => x.name !== BOT_NAMES[2])) {
+      for (let k = Math.floor(upMs / 120_000); k > 0; k--) {
+        const step = (v: number, lo: number) => Math.max(lo + 12, Math.min(lo + MC_SIDE - 12, v + (s.rng() - 0.5) * 24));
+        for (let tries = 0; tries < 20; tries++) {
+          [b.x, b.z] = [step(b.x, MC_REGION.x0), step(b.z, MC_REGION.z0)];
+          const m = this.column(s, b.x, b.z)?.m;
+          if (m !== M.water && m !== M.leaves) break;
+        }
+        const shape = pick(3);
+        const len = 4 + pick(3);
+        const along = pick(2) === 0;
+        const at: [number, number][] =
+          shape === 0
+            ? [[1, 0]]
+            : shape === 1
+              ? Array.from({ length: len + 1 }, (_, i) => (along ? [i, 1] : [1, i]) as [number, number])
+              : Array.from({ length: len * len }, (_, i) => [i % len, Math.floor(i / len)] as [number, number]).filter(([x, z]) => (x === 0 || z === 0 || x === len - 1 || z === len - 1) && !(z === 0 && x === 2));
+        for (const [dx, dz] of at) {
+          const c = this.column(s, b.x + dx, b.z + dz);
+          if (c && c.m !== M.water && c.m !== M.leaves) this.setColumn(s, c.i, b.dye, c.y + (shape === 0 ? 4 : 2));
+        }
+      }
+    }
+    s.changed.clear();
   }
 
   /** Tests: run `count` servers, `perHost` on each host, in place of the ones there. Their viewers' sockets close. */

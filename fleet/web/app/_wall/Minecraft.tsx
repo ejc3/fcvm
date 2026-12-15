@@ -14,6 +14,9 @@ import {
   cellAt,
   cellText,
   driveInputOf,
+  fieldKey,
+  pictureText,
+  streamUrl,
   FIELD_LEGEND,
   FIELD_LEGEND_H,
   FIELD_LEGEND_RING,
@@ -38,6 +41,7 @@ import { WallClient } from "./wall-client.ts";
 import { McTiles } from "./minecraft-tiles.ts";
 import { McStage, type StageDebug } from "./minecraft-stage.ts";
 import { McField } from "./minecraft-field.ts";
+import { McSweep } from "./minecraft-sweep.ts";
 import { VerifyCard } from "./Turnstile.tsx";
 import { ModeSwitch } from "./ModeSwitch.tsx";
 import { WakeCard } from "./Overlays.tsx";
@@ -61,6 +65,8 @@ declare global {
       setBudget: (on: boolean) => void;
       /** The field's painter: how often it painted, and how many cells its last paint drew. */
       field: () => { paints: number; cells: number };
+      /** What the field's pictures have cost so far, the sockets open for them, and the servers whose own picture is there. */
+      sweep: () => (McSweep["stats"] & { open: number; own: number[] }) | null;
     };
   }
 }
@@ -285,6 +291,10 @@ export function Minecraft({ coordUrl, directUrl }: { coordUrl: string; directUrl
   // This page shows Minecraft mode: it asks for the servers' status rows with its visibility.
   const client = useMemo(() => new WallClient(coordUrl, (st) => st.minecraft?.tiles ?? [], directUrl, true), [coordUrl, directUrl]);
   const fieldPainter = useMemo(() => new McField(), []);
+  /** Each server's world from above, read in turn; made in the browser alone (it draws). */
+  const sweep = useRef<McSweep | null>(null);
+  /** Per tile id: the square shown in the tile while its world is on its way. */
+  const stills = useRef(new Map<string, HTMLCanvasElement>());
   const fieldCanvas = useRef<HTMLCanvasElement | null>(null);
   // Servers picked from the field (each keeps a 3D tile for a while), the cell pointed at, and
   // which server each 3D tile showed last (the view steps from it, so a tile keeps its server).
@@ -383,7 +393,10 @@ export function Minecraft({ coordUrl, directUrl }: { coordUrl: string; directUrl
   useEffect(() => {
     const send = () => {
       client.setVisible(document.visibilityState === "visible");
-      if (document.visibilityState !== "visible") stage3d.current?.release();
+      if (document.visibilityState !== "visible") {
+        stage3d.current?.release();
+        sweep.current?.stop();
+      }
     };
     send();
     document.addEventListener("visibilitychange", send);
@@ -477,6 +490,7 @@ export function Minecraft({ coordUrl, directUrl }: { coordUrl: string; directUrl
     const next = d.driver.nextAt(localNow());
     if (next !== null) pumpTimer.current = setTimeout(pump, Math.max(0, next - localNow()));
   }, [tiles]);
+  useEffect(() => () => sweep.current?.stop(), []);
   useEffect(() => () => {
     if (pumpTimer.current) clearTimeout(pumpTimer.current);
   }, []);
@@ -643,7 +657,41 @@ export function Minecraft({ coordUrl, directUrl }: { coordUrl: string; directUrl
       // The field: every server a cell, on its one canvas.
       const f = v?.field;
       if (f && f.layout && fieldCanvas.current) {
-        fieldPainter.paint(fieldCanvas.current, { layout: f.layout, cells: f.cells, shown: f.shown, pinned: f.pinned, fork: f.fork, cursor: cursorRef.current, dpr, reducedMotion }, localNow());
+        const read = f.read;
+        const s = (sweep.current ??= new McSweep());
+        if (document.visibilityState === "visible") {
+          s.step(
+            {
+              cells: f.cells,
+              aspect: f.layout.cellW / f.layout.cellH,
+              socketOf: (c) => {
+                const url = read === null ? null : streamUrl({ frame_url: c.frame, frame_url_v4: c.frameV4 }, read.family);
+                return url === null ? null : { url, first: read!.first };
+              },
+              held: new Map(f.shown.map((n) => {
+                const t = tiles.peek(fieldKey(n));
+                return [n, t?.world ? { world: t.world, remap: t.remap } : null];
+              })),
+            },
+            localNow(),
+          );
+        }
+        const at = localNow();
+        fieldPainter.paint(fieldCanvas.current, { layout: f.layout, cells: f.cells, shown: f.shown, pinned: f.pinned, fork: f.fork, pictureOf: (c) => s.pictureOf(c, at), picturesRev: s.rev, cursor: cursorRef.current, dpr, reducedMotion }, localNow());
+      }
+      else sweep.current?.stop();
+      // A tile whose world is still on its way shows its server's square until its own picture is drawn.
+      for (const [cid, el] of stills.current) {
+        const c = f?.cells.find((x) => x.id === cid);
+        const come = renderer === "3d" ? st?.drew(cid) === true : tiles.peek(cid)?.world != null;
+        const p = come || c === undefined ? null : (sweep.current?.pictureOf(c, localNow()) ?? null);
+        const shown = p === null ? "" : `${p.own}`;
+        if (p !== null && (el.dataset["shown"] !== shown || el.width !== p.image.width || el.height !== p.image.height)) {
+          el.width = p.image.width;
+          el.height = p.image.height;
+          el.getContext("2d")?.drawImage(p.image, 0, 0);
+        }
+        if (el.dataset["shown"] !== shown) el.dataset["shown"] = shown;
       }
       if (v && renderer === "flat") {
         for (const c of v.cards) {
@@ -676,6 +724,7 @@ export function Minecraft({ coordUrl, directUrl }: { coordUrl: string; directUrl
           if (stage3d.current) stage3d.current.budgetOn = on;
         },
         field: () => ({ paints: fieldPainter.paints, cells: fieldPainter.lastCells }),
+        sweep: () => (sweep.current === null ? null : { ...sweep.current.stats, open: sweep.current.open, own: (viewRef.current?.field?.cells ?? []).filter((c) => sweep.current!.about(c, localNow()) !== null).map((c) => c.n) }),
       };
     }
   }, [client, tiles, fieldPainter]);
@@ -846,7 +895,7 @@ export function Minecraft({ coordUrl, directUrl }: { coordUrl: string; directUrl
                 </>
               ) : null}
               <p id="mc-cell-readout" data-testid="mc-cell-readout" aria-live="polite">
-                {pointed ? cellText(pointed, fieldTouch) : fieldTouch ? "Tap a square to see which server it is." : "Click a square to see that server in 3D."}
+                {pointed ? cellText(pointed, fieldTouch, pictureText(sweep.current?.about(pointed, now) ?? null)) : fieldTouch ? "Tap a square to see which server it is." : "Each square is one server's world from above, read about once a minute, close in on what its bots built. Click one to see it in 3D."}
               </p>
               {fieldTouch && pointed ? (
                 pointedPinned ? (
@@ -884,6 +933,18 @@ export function Minecraft({ coordUrl, directUrl }: { coordUrl: string; directUrl
               data-testid={`mc-tile-${c.slot}`}
               data-phase={c.dark ? "dark" : "live"}
             >
+              {fieldView && !c.dark ? (
+                <canvas
+                  ref={(el) => {
+                    if (el) stills.current.set(c.id, el);
+                    else stills.current.delete(c.id);
+                  }}
+                  className="mc-still"
+                  aria-hidden="true"
+                  data-shown=""
+                  data-testid={`mc-still-${c.slot}`}
+                />
+              ) : null}
               {/* the picture is the canvas: the stream message and its Retry stay outside it, in reach of a screen reader */}
               <canvas
                 role={!c.dark && !c.mine && !c.opened ? "button" : "img"}
