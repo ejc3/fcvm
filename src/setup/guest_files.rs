@@ -34,36 +34,46 @@ pub(super) async fn in_store(
     suffix: &'static str,
 ) -> Result<PathBuf> {
     let given = given.to_path_buf();
-    tokio::task::spawn_blocking(move || copy_in(&given, &dir, prefix, suffix))
-        .await
-        .context("copying a guest file into the store")?
+    tokio::task::spawn_blocking(move || {
+        let name = |digest: &str| format!("{prefix}{}{suffix}", &digest[..12]);
+        copy_under_digest(&given, &dir, name)
+            .with_context(|| format!("[guest] {} in rootfs-config.toml", given.display()))
+    })
+    .await
+    .context("copying a guest file into the store")?
 }
 
-fn copy_in(given: &Path, dir: &Path, prefix: &str, suffix: &str) -> Result<PathBuf> {
-    let named = || format!("[guest] {} in rootfs-config.toml", given.display());
-    let digest = crate::utils::image_disk_digest(given).with_context(named)?;
-    let short = &digest.trim_start_matches("sha256:")[..12];
-    let stored = dir.join(format!("{prefix}{short}{suffix}"));
+/// A copy of `given` in `dir`, named by `name` after the SHA-256 of its bytes, in hex. One that
+/// is there already is returned as it is. The digest is the copy's own, so a file replaced
+/// while it is read never stands under another file's digest.
+pub(crate) fn copy_under_digest(
+    given: &Path,
+    dir: &Path,
+    name: impl Fn(&str) -> String,
+) -> Result<PathBuf> {
+    let digest = crate::utils::given_file_digest(given)?;
+    let digest = digest.trim_start_matches("sha256:");
+    let stored = dir.join(name(digest));
     if stored.exists() {
         return Ok(stored);
     }
     crate::paths::ensure_dir(dir)?;
     let temp = super::StoreTemp::new(&stored)?;
-    let from = std::fs::File::open(given).with_context(named)?;
+    let from = std::fs::File::open(given)?;
     let to = std::fs::File::create_new(temp.path())
         .with_context(|| format!("creating {}", temp.path().display()))?;
     crate::storage::pmem_store::copy_image(&from, &to, from.metadata()?.len())
         .with_context(|| format!("copying {} into the store", given.display()))?;
-    to.sync_all().context("syncing a guest file")?;
+    to.sync_all().context("syncing the copy")?;
     anyhow::ensure!(
-        crate::utils::image_disk_digest(given)? == digest,
+        crate::utils::given_file_digest(temp.path())?.ends_with(digest),
         "{} changed while it was copied",
         given.display()
     );
     temp.rename_into(&stored)
         .with_context(|| format!("publishing {}", stored.display()))?;
     super::give_store_entry_to_invoker(&stored);
-    info!(given = %given.display(), stored = %stored.display(), "copied a guest file into the store");
+    info!(given = %given.display(), stored = %stored.display(), "copied a file into the store");
     Ok(stored)
 }
 
@@ -78,14 +88,15 @@ mod tests {
     fn a_given_file_is_stored_under_its_content() {
         let dir = tempfile::tempdir().unwrap();
         let (given, store) = (dir.path().join("rootfs.ext4"), dir.path().join("rootfs"));
+        let name = |digest: &str| format!("given-{digest}.raw");
         std::fs::write(&given, [7u8; 9000]).unwrap();
-        let first = copy_in(&given, &store, "given-", ".raw").unwrap();
+        let first = copy_under_digest(&given, &store, name).unwrap();
         assert_eq!(first.parent(), Some(store.as_path()));
         assert_eq!(std::fs::read(&first).unwrap(), [7u8; 9000]);
-        assert_eq!(copy_in(&given, &store, "given-", ".raw").unwrap(), first);
+        assert_eq!(copy_under_digest(&given, &store, name).unwrap(), first);
 
         std::fs::write(&given, [8u8; 9001]).unwrap();
-        let second = copy_in(&given, &store, "given-", ".raw").unwrap();
+        let second = copy_under_digest(&given, &store, name).unwrap();
         assert_ne!(second, first);
         assert_eq!(std::fs::read(&second).unwrap(), [8u8; 9001]);
         assert_eq!(std::fs::read(&first).unwrap(), [7u8; 9000]);
@@ -96,11 +107,39 @@ mod tests {
         );
     }
 
+    /// A build that fixes its times and lengths can differ in one byte alone. The lookup's
+    /// sampled fingerprint does not read that byte, and the first file's copy answered for it.
     #[test]
-    fn a_given_file_that_is_missing_is_named() {
+    fn a_byte_changed_under_the_same_times_is_another_file() {
+        use std::os::unix::fs::FileExt;
         let dir = tempfile::tempdir().unwrap();
-        let error = copy_in(&dir.path().join("no.ext4"), dir.path(), "given-", ".raw").unwrap_err();
-        let error = format!("{error:#}");
+        let given = dir.path().join("rootfs.ext4");
+        let name = |digest: &str| digest.to_string();
+        std::fs::write(&given, vec![0u8; 16 << 20]).unwrap();
+        let file = std::fs::File::options().write(true).open(&given).unwrap();
+        let mtime = file.metadata().unwrap().modified().unwrap();
+        let first = copy_under_digest(&given, dir.path(), name).unwrap();
+        file.write_all_at(&[1], (3 << 20) + (64 << 10)).unwrap();
+        file.set_modified(mtime).unwrap();
+        assert_ne!(copy_under_digest(&given, dir.path(), name).unwrap(), first);
+    }
+
+    /// The name of a stored file is the digest of the stored bytes, not of the given file read
+    /// a second time, which can have been another one while it was copied.
+    #[test]
+    fn the_stored_bytes_are_the_ones_that_are_checked() {
+        let source = include_str!("guest_files.rs");
+        let copied = &source[source.find("copy_image(&from").unwrap()..];
+        let published = copied.find("temp.rename_into(").unwrap();
+        assert!(copied[..published].contains("given_file_digest(temp.path())"));
+    }
+
+    #[tokio::test]
+    async fn a_given_file_that_is_missing_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let given = dir.path().join("no.ext4");
+        let stored = in_store(&given, dir.path().to_path_buf(), "given-", ".raw").await;
+        let error = format!("{:#}", stored.unwrap_err());
         assert!(
             error.contains("[guest]") && error.contains("no.ext4"),
             "{error}"

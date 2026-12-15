@@ -438,7 +438,10 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
                 )?;
                 (String::new(), record.server)
             }
-            None => minecraft::inspect_image(&args.windows_podman, &args.minecraft_image).await?,
+            None => {
+                let (podman, cache) = (&args.windows_podman, crate::paths::image_cache_dir());
+                minecraft::inspect_image(podman, &args.minecraft_image, &cache).await?
+            }
         };
         Some(minecraft::MinecraftCfg {
             count: args.minecraft,

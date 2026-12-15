@@ -1786,10 +1786,16 @@ pub fn check_neighbour_room(
 const SERVER_LABEL: &str = "fcvm.minecraft.server";
 
 /// The image's id and the servers' name from its labels: from podman, or, for an image given as
-/// a file, from the file, whose digest is then the id.
-pub async fn inspect_image(podman: &Path, image: &str) -> Result<(String, Option<String>)> {
-    if let Some(archive) = crate::image_archive::path_of(image) {
+/// a file, from its copy in the image cache, whose digest is then the id.
+pub async fn inspect_image(
+    podman: &Path,
+    image: &str,
+    image_cache_dir: &Path,
+) -> Result<(String, Option<String>)> {
+    if let Some(given) = crate::image_archive::path_of(image) {
+        let cache = image_cache_dir.to_path_buf();
         return tokio::task::spawn_blocking(move || {
+            let archive = crate::commands::podman::cached_image_archive(&given, &cache)?;
             let mut labels = crate::image_archive::read(&archive)?.labels;
             let id = crate::utils::image_disk_digest(&archive)?;
             Ok((id, labels.remove(SERVER_LABEL)))
@@ -1844,6 +1850,7 @@ mod tests {
     async fn an_image_given_as_a_file_is_inspected_without_podman() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("image.tar");
+        let cache = dir.path().join("cache");
         let image = format!("docker-archive:{}", path.display());
         let mut ids = vec![];
         for server in ["Pumpkin 1", "Pumpkin 2"] {
@@ -1853,11 +1860,15 @@ mod tests {
                 &format!(r#"{{"config":{{"Labels":{{"fcvm.minecraft.server":"{server}"}}}}}}"#),
             );
             let no_podman = Path::new("/nonexistent/podman");
-            let (id, label) = super::inspect_image(no_podman, &image).await.unwrap();
+            let (id, label) = super::inspect_image(no_podman, &image, &cache)
+                .await
+                .unwrap();
             assert_eq!(label.as_deref(), Some(server));
             ids.push(id);
         }
         assert_ne!(ids[0], ids[1]);
+        // Both were read from copies nothing rewrites.
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 2);
     }
 
     /// A coordinator without a broadcast checks no direct stream (`admit_keys` empty), and a
