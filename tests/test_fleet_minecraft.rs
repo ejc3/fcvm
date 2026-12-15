@@ -198,6 +198,7 @@ fn mc_cfg(snaps: &Path) -> MinecraftCfg {
         poll: Duration::from_millis(20),
         up_attempt: fcvm::fleet::agent::minecraft::UP_PROBE_TIMEOUT,
         steady: 2,
+        restores: 3,
     }
 }
 
@@ -588,6 +589,48 @@ async fn a_fork_whose_source_does_not_run_here_restores_the_gold_snapshot() {
             .any(|e| e[0] == "snapshot_create" && e[1] != "mc-gold"),
         "{ev:?}"
     );
+    f.mc.stop().await;
+}
+
+/// With one restore at a time, a server starts its restore only once the one before it is up, on
+/// the first start and on a reset of all; and a server waiting for its turn keeps its old VM.
+#[tokio::test]
+async fn servers_take_turns_to_restore_and_a_waiting_one_keeps_running() {
+    let mut f = fake_with(&[("FAKE_UP_SECS", "0.3")], |c| c.restores = 1).await;
+    for generation in [1, 2] {
+        let all: Vec<AssignSlot> = (0..)
+            .zip(IDS)
+            .map(|(i, id)| assign(id, i, generation, None, None))
+            .collect();
+        f.mc.assign(&all);
+        for id in IDS {
+            f.report(id, "running", generation).await;
+        }
+    }
+    let ev = f.events();
+    let restores: Vec<u128> = ev
+        .iter()
+        .filter(|e| e[0] == "snapshot_run")
+        .map(|e| e.last().unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(restores.len(), 6, "{ev:?}");
+    for w in restores.windows(2) {
+        assert!(
+            w[1] - w[0] >= 300_000_000,
+            "a restore started before the one ahead of it was up: {ev:?}"
+        );
+    }
+    // The reset of all: each server's old VM stops when its own restore starts, not before.
+    let reset: Vec<(&str, &str)> = ev
+        .iter()
+        .skip_while(|e| !(e[0] == "exit" && IDS.contains(&e[1].as_str())))
+        .map(|e| (e[0].as_str(), e[1].as_str()))
+        .collect();
+    assert_eq!(reset.len(), 6, "{ev:?}");
+    for pair in reset.chunks(2) {
+        assert_eq!((pair[0].0, pair[1].0), ("exit", "snapshot_run"), "{ev:?}");
+        assert_eq!(pair[0].1, pair[1].1, "{ev:?}");
+    }
     f.mc.stop().await;
 }
 
