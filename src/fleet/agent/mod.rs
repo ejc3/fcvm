@@ -400,24 +400,24 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
         _ => None,
     };
     let minecraft = if args.minecraft > 0 {
-        anyhow::ensure!(
-            ipv6_prefix.is_some(),
-            "--minecraft needs the host's IPv6 prefix (--ipv6-prefix or --ipv6-prefix-from-imds)"
-        );
-        // Everything else this agent may run shares the host's neighbour tables: a wall tile
-        // for each place, the phones, the potato players and the sandboxes. They refuse
-        // nothing and are only warned about.
-        let other_vms = args.capacity.unwrap_or(gpus.len())
-            + phones.len()
-            + args.potato_players as usize
-            + args.windows as usize;
-        for warning in minecraft::check_neighbour_room(
-            args.minecraft,
-            u32::try_from(other_vms).unwrap_or(u32::MAX),
-            &minecraft::read_neighbour_limit(std::path::Path::new(minecraft::NEIGH_LIMIT))?,
-            &minecraft::read_neighbour_limit(std::path::Path::new(minecraft::NEIGH_LIMIT_V4))?,
-        )? {
-            tracing::warn!(target: "fcvm::fleet::minecraft", "{warning}");
+        // The neighbour tables bound routed servers only, and a rootless agent may run where the
+        // limits cannot be read (docs/fleet/minecraft.md, "Without an IPv6 prefix").
+        if ipv6_prefix.is_some() {
+            // Everything else this agent may run shares the host's neighbour tables: a wall tile
+            // for each place, the phones, the potato players and the sandboxes. They refuse
+            // nothing and are only warned about.
+            let other_vms = args.capacity.unwrap_or(gpus.len())
+                + phones.len()
+                + args.potato_players as usize
+                + args.windows as usize;
+            for warning in minecraft::check_neighbour_room(
+                args.minecraft,
+                u32::try_from(other_vms).unwrap_or(u32::MAX),
+                &minecraft::read_neighbour_limit(std::path::Path::new(minecraft::NEIGH_LIMIT))?,
+                &minecraft::read_neighbour_limit(std::path::Path::new(minecraft::NEIGH_LIMIT_V4))?,
+            )? {
+                tracing::warn!(target: "fcvm::fleet::minecraft", "{warning}");
+            }
         }
         let (image_id, server) =
             minecraft::inspect_image(&args.windows_podman, &args.minecraft_image).await?;
@@ -441,6 +441,7 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
             restores: minecraft::restores_at_once(
                 std::thread::available_parallelism().map_or(1, |n| n.get()),
             ),
+            rootless: ipv6_prefix.is_none(),
         })
     } else {
         None
@@ -634,36 +635,54 @@ where
             tls_port,
         });
     }
-    // Minecraft servers take the addresses after the sandboxes', and the gold VM the one after
-    // the last server's.
+    // Minecraft servers take the addresses, or without a prefix the host ports, after the
+    // sandboxes', and the gold VM the one after the last server's.
     let base = all.len() + agent.windows.as_ref().map_or(0, |w| w.count) as usize;
     let mut mc_places = Vec::new();
     let mut mc_gold = None;
     if let Some(m) = &agent.minecraft {
-        let prefix = agent
-            .cfg
-            .ipv6_prefix
-            .as_ref()
-            .context("Minecraft mode needs the host's IPv6 prefix")?;
+        let place = |k: usize, host: &str, tls_port: Option<u16>| -> Result<minecraft::Place> {
+            let i = base + k;
+            if let Some(prefix) = &agent.cfg.ipv6_prefix {
+                return Ok(minecraft::Place::routed(prefix.slot_address(i)?, tls_port));
+            }
+            let port = u16::try_from(i)
+                .ok()
+                .and_then(|i| agent.base_port.checked_add(i))
+                .with_context(|| {
+                    format!(
+                        "--base-port {} leaves no port for Minecraft server {k}",
+                        agent.base_port
+                    )
+                })?;
+            let http = format!("{host}:{port}").parse().with_context(|| {
+                format!("--publish-ip {} is not an IP address", agent.cfg.publish_ip)
+            })?;
+            Ok(minecraft::Place::rootless(http, tls_port))
+        };
+        let host = agent.cfg.health_host();
         // The view sockets' IPv4 path, in the servers' declared range, when the servers have a
         // certificate to serve it with.
         for (k, tls_port) in tls.minecraft[..m.count as usize].iter().enumerate() {
-            let i = base + k;
-            let port = tls_port.filter(|_| m.publish_tls);
-            mc_places.push(minecraft::Place::routed(prefix.slot_address(i)?, port));
+            mc_places.push(place(k, &host, tls_port.filter(|_| m.publish_tls))?);
         }
-        // The gold takes no viewers. It publishes guest port 443 on loopback at the first
-        // server's port (it runs before any server) so that every restore can move it.
-        mc_gold = Some(minecraft::Place::routed(
-            prefix.slot_address(base + m.count as usize)?,
+        // The gold takes no viewers, so what it publishes is on loopback. It publishes guest port
+        // 443 at the first server's port (it runs before any server) so that every restore can
+        // move it.
+        mc_gold = Some(place(
+            m.count as usize,
+            "127.0.0.1",
             mc_places.first().and_then(|p| p.tls_port),
-        ));
-        // The servers take public joins (TCP 25565 over IPv6, routed through this host): no server
-        // starts without the per-source limits in place (joinguard.rs).
-        joinguard::install("FORWARD", joinguard::JOIN_PORT)
-            .context("installing the public join limits for Minecraft mode")?;
-        // Netavark puts its own FORWARD jump first when the Windows bridge containers start.
-        tokio::spawn(joinguard::keep_first("FORWARD", joinguard::JOIN_PORT));
+        )?);
+        if !m.rootless {
+            // The servers take public joins (TCP 25565 over IPv6, routed through this host): no
+            // server starts without the per-source limits in place (joinguard.rs). A rootless
+            // server's game port is not published, so nothing outside its VM can join.
+            joinguard::install("FORWARD", joinguard::JOIN_PORT)
+                .context("installing the public join limits for Minecraft mode")?;
+            // Netavark puts its own FORWARD jump first when the Windows bridge containers start.
+            tokio::spawn(joinguard::keep_first("FORWARD", joinguard::JOIN_PORT));
+        }
     }
     let (out, writer) = spawn_writer::<AgentMsg, _>(output, "coordinator");
     // Every report passes the front, which reports each place's IPv4 path on its own port.
