@@ -179,6 +179,18 @@ nobody joins from the Java Edition client. The join limits are therefore not ins
 neighbour-table check does not run: its allowances were counted on routed servers, and a rootless
 agent may run in a container where the limits cannot be read.
 
+### A gold snapshot made elsewhere
+
+`--minecraft-snapshot <tag>` names a gold snapshot an agent made before, on this host or on one
+with the same CPU. The agent then makes no gold and asks podman for nothing, so the host needs
+neither podman nor the tile image. It reads `<tag>/` and `<tag>.minecraft.json` in fcvm's
+snapshot directory. `fcvm snapshot export` carries the snapshot without that record, so copy the
+record next to an imported snapshot. The record names the server for the page's header and says
+how the gold's network and TLS were set up. The agent refuses to start when its servers would
+run in the other mode, when only one of the two publishes a TLS port, and when its TLS
+certificate is not where the gold's was (`--tls-dir`, or none): the tile opens its TLS port at
+its start or never, and every restore reads the certificate from the gold's directory.
+
 ### Many servers on one host
 
 A host can run hundreds of servers, far more than a page draws. The snapshot would grow with
