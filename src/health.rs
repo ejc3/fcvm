@@ -1234,15 +1234,33 @@ pub async fn check_http_health_agent(
     let target = std::net::SocketAddr::new(address, port).to_string();
     let default_host = default_host_header(address, port);
     let start = Instant::now();
-    let probe = async {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+    let stream = match tokio::time::timeout_at(deadline, async {
         let socket = agent.tcp_socket(&address).await?;
-        let stream = socket
+        socket
             .connect(std::net::SocketAddr::new(address, port))
             .await
-            .context("connecting")?;
-        http_get_status(stream, &default_host, health_path, host_header).await
+            .context("connecting")
+    })
+    .await
+    {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(error)) => {
+            anyhow::bail!("Health check of {target} from the namespace failed: {error:#}")
+        }
+        Err(_) => anyhow::bail!(
+            "Health check of {target} from the namespace timed out after {timeout_secs}s"
+        ),
     };
-    let status = match tokio::time::timeout(Duration::from_secs(timeout_secs), probe).await {
+    let status = match http_get_status_with_deadline(
+        stream,
+        &default_host,
+        health_path,
+        host_header,
+        deadline,
+    )
+    .await
+    {
         Ok(Ok(status)) => status,
         Ok(Err(error)) => {
             anyhow::bail!("Health check of {target} from the namespace failed: {error:#}")
@@ -1368,15 +1386,44 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for DeferShutdown<S
     }
 }
 
-/// One `GET` of `path` over `stream`, with the response read to its end, and its status.
-/// `default_host` is sent as the Host header unless the health check URL named a virtual
-/// host ([`default_host_header`]).
-async fn http_get_status<S>(
+/// Wait up to `budget` for the server's `FIN` so this side performs a passive close
+/// (`CLOSE_WAIT -> LAST_ACK -> CLOSED`) instead of entering `TIME_WAIT` inside the VM's
+/// network namespace. A leftover `TIME_WAIT` socket forces netns reset to scan the kernel TCP
+/// hash table via `SOCK_DIAG` instead of skipping the empty namespace.
+async fn drain_peer_fin<S>(mut stream: S, budget: Duration)
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    if budget.is_zero() {
+        return;
+    }
+    let mut discard = [0u8; 64];
+    let mut drained = 0usize;
+    let _ = tokio::time::timeout(budget, async {
+        loop {
+            match tokio::io::AsyncReadExt::read(&mut stream, &mut discard).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    drained += n;
+                    if drained >= 256 {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await;
+}
+
+/// Perform one HTTP `GET` over `stream` and read the full response body. Returns the status
+/// and, when the response committed the server to closing the connection, the underlying
+/// stream so the caller can wait briefly for the server's `FIN`.
+async fn http_exchange_status<S>(
     stream: S,
     default_host: &str,
     path: &str,
     host_header: Option<&str>,
-) -> Result<hyper::StatusCode>
+) -> Result<(hyper::StatusCode, Option<S>)>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -1423,28 +1470,60 @@ where
             }
         }
     };
-    if peer_will_close {
-        // Wait briefly for the server's FIN so this side performs a passive close
-        // (CLOSE_WAIT -> LAST_ACK -> CLOSED) instead of entering TIME_WAIT inside the VM's
-        // network namespace. A leftover TIME_WAIT socket forces netns reset to scan the
-        // kernel TCP hash table via SOCK_DIAG instead of skipping the empty namespace.
-        let mut stream = connection.into_parts().io.into_inner().into_inner();
-        let mut discard = [0u8; 64];
-        let mut drained = 0usize;
-        let _ = tokio::time::timeout(PASSIVE_CLOSE_WAIT, async {
-            loop {
-                match tokio::io::AsyncReadExt::read(&mut stream, &mut discard).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        drained += n;
-                        if drained >= 256 {
-                            break;
-                        }
-                    }
-                }
-            }
-        })
-        .await;
+    let close_stream =
+        peer_will_close.then(|| connection.into_parts().io.into_inner().into_inner());
+    Ok((status, close_stream))
+}
+
+/// One `GET` of `path` over `stream` bounded by `deadline`. An incomplete response times out
+/// (`Err(Elapsed)`); a completed response preserves its status and limits any optional
+/// passive-close `FIN` wait to the remaining budget before `deadline` (capped at
+/// [`PASSIVE_CLOSE_WAIT`]).
+async fn http_get_status_with_deadline<S>(
+    stream: S,
+    default_host: &str,
+    path: &str,
+    host_header: Option<&str>,
+    deadline: tokio::time::Instant,
+) -> std::result::Result<Result<hyper::StatusCode>, tokio::time::error::Elapsed>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let exchange = tokio::time::timeout_at(
+        deadline,
+        http_exchange_status(stream, default_host, path, host_header),
+    )
+    .await?;
+    let (status, close_stream) = match exchange {
+        Ok(done) => done,
+        Err(error) => return Ok(Err(error)),
+    };
+    if let Some(stream) = close_stream {
+        let budget = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(PASSIVE_CLOSE_WAIT);
+        drain_peer_fin(stream, budget).await;
+    }
+    Ok(Ok(status))
+}
+
+/// One `GET` of `path` over `stream`, with the response read to its end, and its status.
+/// `default_host` is sent as the Host header unless the health check URL named a virtual
+/// host ([`default_host_header`]).
+#[cfg(test)]
+async fn http_get_status<S>(
+    stream: S,
+    default_host: &str,
+    path: &str,
+    host_header: Option<&str>,
+) -> Result<hyper::StatusCode>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (status, close_stream) =
+        http_exchange_status(stream, default_host, path, host_header).await?;
+    if let Some(stream) = close_stream {
+        drain_peer_fin(stream, PASSIVE_CLOSE_WAIT).await;
     }
     Ok(status)
 }
@@ -2626,6 +2705,69 @@ mod tests {
         assert_eq!(
             elapsed, PASSIVE_CLOSE_WAIT,
             "stalled Connection: close peer should bound wait to PASSIVE_CLOSE_WAIT"
+        );
+    }
+
+    /// A response that finishes just before the probe deadline must still succeed even if the
+    /// server's TCP FIN arrives after the deadline; the optional passive-close wait must not
+    /// convert a completed 200 response into a timeout or exceed the deadline.
+    #[tokio::test(start_paused = true)]
+    async fn completed_probe_near_deadline_is_not_turned_into_timeout() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client, mut server_io) = tokio::io::duplex(1024);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let mut req = [0u8; 1024];
+            let _ = server_io.read(&mut req).await;
+            tokio::time::sleep(Duration::from_millis(990)).await;
+            server_io
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+                .await
+                .expect("write response");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = done_rx.await;
+            drop(server_io);
+        });
+
+        let started = tokio::time::Instant::now();
+        let deadline = started + Duration::from_secs(1);
+        let outcome = http_get_status_with_deadline(client, "127.0.0.1", "/", None, deadline).await;
+        let elapsed = started.elapsed();
+        let _ = done_tx.send(());
+        server.await.expect("server task");
+
+        let status = outcome
+            .expect("completed 200 response at 990ms must not time out during optional FIN wait")
+            .expect("http_get_status_with_deadline");
+        assert_eq!(status, hyper::StatusCode::OK);
+        assert!(
+            elapsed <= Duration::from_secs(1),
+            "optional FIN wait exceeded the 1s probe budget ({elapsed:?})"
+        );
+
+        // Control: an incomplete response that stalls past the deadline still times out.
+        let (client2, mut server_io2) = tokio::io::duplex(1024);
+        let (done2_tx, done2_rx) = tokio::sync::oneshot::channel::<()>();
+        let server2 = tokio::spawn(async move {
+            let mut req = [0u8; 1024];
+            let _ = server_io2.read(&mut req).await;
+            server_io2
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nO")
+                .await
+                .expect("write partial response");
+            let _ = done2_rx.await;
+            drop(server_io2);
+        });
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(1);
+        let outcome2 =
+            http_get_status_with_deadline(client2, "127.0.0.1", "/", None, deadline2).await;
+        let _ = done2_tx.send(());
+        server2.await.expect("server2 task");
+        assert!(
+            outcome2.is_err(),
+            "incomplete response past deadline must still time out"
         );
     }
 
