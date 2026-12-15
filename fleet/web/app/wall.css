@@ -101,11 +101,13 @@ h1, h2, h3, p { margin: 0; }
   .play svg { display: block; }
   .play .word { display: none; }
 }
-@media (max-width: 900px) {
+@media (max-width: 960px) {
   .hud-top .site, .hud-top a.icon-btn { display: none; }
   .hud-top .status { margin-right: 0; }
 }
-@media (max-width: 760px) { .hud-top { gap: 0; padding-left: 12px; padding-right: 12px; } .mode-link { padding: 0 8px; } .mode-link[aria-current="page"]::after { left: 8px; right: 8px; } }
+/* The dot stands for Live before the row meets the views. */
+@media (max-width: 760px) { .hud-top .live { font-size: 0; gap: 0; } }
+@media (max-width: 820px) { .hud-top { gap: 0; padding-left: 12px; padding-right: 12px; } .mode-link { padding: 0 8px; } .mode-link[aria-current="page"]::after { left: 8px; right: 8px; } }
 /* On a phone the views take a line of their own under the name and the controls. */
 @media (max-width: 700px) {
   .top-bar { height: auto; flex-wrap: wrap; padding: 4px 8px 0 16px; }

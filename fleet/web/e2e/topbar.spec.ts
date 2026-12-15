@@ -9,6 +9,9 @@ import { mkdirSync } from "node:fs";
 const SIZES = [
   { name: "phone-390", width: 390, height: 844, touch: true },
   { name: "phone-360", width: 360, height: 780, touch: true },
+  { name: "narrow-701", width: 701, height: 900, touch: false },
+  { name: "narrow-761", width: 761, height: 900, touch: false },
+  { name: "narrow-901", width: 901, height: 800, touch: false },
   { name: "desktop-1280", width: 1280, height: 800, touch: false },
   { name: "desktop-1728", width: 1728, height: 996, touch: false },
 ];
@@ -37,8 +40,9 @@ for (const size of SIZES) {
         // The controls that arrive with the fleet's first snapshot are awaited, so the
         // measurement below always includes them.
         if (href === "/") await expect(page.getByTestId(size.touch ? "phone-play" : "play")).toBeVisible();
-        // on a phone Live stands in the row beside the title, once the picture is
-        if (href === "/" && size.touch) await expect(page.locator("header").getByTestId("live")).toBeVisible({ timeout: 20_000 });
+        // Live joins the row once the picture is, and "Get your own GPU" once the fleet lends them
+        if (href === "/") await expect(page.locator("header").getByTestId("live")).toHaveCount(1, { timeout: 20_000 });
+        if (href === "/" && !size.touch) await expect(page.locator("header .btn.accent")).toBeVisible();
         if (href.includes("phones")) await expect(page.getByTestId("phones-zoom")).toBeVisible();
         if (href.includes("minecraft")) await expect(page.getByTestId("mc-join-copy")).toBeVisible();
         if (shots) await page.screenshot({ path: `${shots}/${size.name}-${href.replace(/\W+/g, "_")}.png` });
