@@ -27,6 +27,7 @@ Failure output carries no URL, host name or token: tile ids, the mode, the famil
 import ast
 import base64
 import errno
+import functools
 import hashlib
 import http.client
 import ipaddress
@@ -644,6 +645,16 @@ PROBE_SECONDS = 40
 # How long the viewer path waits for every mode's tiles to run before it probes what it has. A
 # tile still not running then fails its probe as "the tile is not running".
 SETTLE_SECONDS = 600
+# How much longer than the settle wait the viewer path waits while the coordinator reports that
+# EC2 refused a GPU host launch for the account's G vCPU quota (`fleet_cause`). Staging and prod
+# share the on-demand quota in us-east-1 (384 vCPU, ejc3/aws#1036), and a terminated g4dn.metal
+# keeps counting against it while it shuts down, so a wake within about 21 minutes of a sleep is
+# refused its host. From the coordinators' logs, 2026-11-22 to 2026-12-15: refusals lasted 8 to
+# 22.5 minutes after a wake and cleared 20 to 21 minutes after the hosts holding the quota were
+# terminated; the tiles then ran within 2.5 minutes. While refusals are reported the wait runs
+# to `settle_seconds` after the last one, and no further than this past its own end. The tiles
+# still have to run and send pixels: the hold moves when the probes start, not what they need.
+QUOTA_HOLD_SECONDS = 1500
 HOLD_SECONDS = 1800
 CONNECT_SECONDS = 10
 # Control endpoints that say whether this viewer has a family at all: Cloudflare's resolver,
@@ -1067,6 +1078,7 @@ def probe_all(jobs):
 # (`failures`, fleet/PROTOCOL.md). Seven of the eight staging and prod smoke failures of
 # 2026-11-21 to 11-24 were one of these, and each line said only "the tile is not running" or
 # "the coordinator reports no tiles of this mode"; the cause was in the coordinator's log.
+@functools.lru_cache(maxsize=None)
 def quota_codes():
     # The coordinator's own list (src/fleet/coord/hosts.rs QUOTA_CODES), from the same commit.
     source = (Path(__file__).resolve().parent.parent.parent / "src/fleet/coord/hosts.rs").read_text()
@@ -1074,6 +1086,9 @@ def quota_codes():
     if value is None:
         raise ValueError("coordinator quota codes unavailable")
     return tuple(re.findall(r'"([A-Za-z]+)"', value[1]))
+
+
+QUOTA_CAUSE = "EC2 refused a GPU host launch for the account's quota"
 
 
 def fleet_cause(state, half=None):
@@ -1091,7 +1106,7 @@ def fleet_cause(state, half=None):
         # Each refusal in the reason starts "<region> <market>: <code>: ..." (hosts.rs).
         codes = {part.split(":", 1)[0].strip() for part in str(failure.get("reason") or "").split(": ")[1:]}
         if codes & set(quota_codes()):
-            return "EC2 refused a GPU host launch for the account's quota"
+            return QUOTA_CAUSE
         return "the coordinator's GPU host scaling is degraded"
     return None
 
@@ -1429,7 +1444,9 @@ def main(family="v4", single=False, modes=(), relaunch=True, takeover=False, age
     try:
         # The first message on /live: a page's seat ticket (none here).
         connection.send({"type": "seat", "ticket": None})
-        deadline = time.monotonic() + 720 + (900 if modes else 0) + (hold_seconds + 900 if hold_seconds else 0)
+        # Each viewer path may wait out a quota hold (QUOTA_HOLD_SECONDS) besides its settle wait.
+        path = 900 + QUOTA_HOLD_SECONDS
+        deadline = time.monotonic() + 720 + (path if modes else 0) + (hold_seconds + path if hold_seconds else 0)
         interval, next_relaunch = relaunch_interval_seconds(), 0.0
         cooldown = ec2_relaunch_cooldown_seconds()
         state, admission = {}, {}
@@ -1729,8 +1746,32 @@ def viewer_path(family, modes, takeover, resolvers, until, commit, now, settle_s
     """Every tile of every mode over `family`, as a viewer's browser reaches it; prints a line per
     tile and returns how many failed. `until`, `commit` and `now` are main's /live helpers."""
     step("/live: wait for every mode's tiles to run")
-    settle_by = time.monotonic() + settle_seconds
-    until(lambda s: settled(s, modes, now()[2]), by=settle_by)
+    started = time.monotonic()
+    settle_by = started + settle_seconds
+    bound = settle_by + QUOTA_HOLD_SECONDS
+    # When a snapshot first and last said EC2 refused a GPU host for the quota. Each wait
+    # returns the snapshot it holds at its end, so a refusal counts once per snapshot /live sent.
+    refused = {}
+    seen = [None]
+    def ready(s):
+        if s is not seen[0]:
+            seen[0] = s
+            if fleet_cause(s) == QUOTA_CAUSE:
+                refused.setdefault("first", time.monotonic())
+                refused["last"] = time.monotonic()
+        return settled(s, modes, now()[2])
+    while True:
+        until(ready, by=settle_by)
+        if settled(now()[0], modes, now()[2]) or not refused:
+            break
+        later = min(refused["last"] + settle_seconds, bound)
+        if later <= settle_by:
+            break
+        settle_by = later
+    if refused:
+        print(json.dumps({"family": family, "quotaHold": True,
+                          "refusedSeconds": round(refused["last"] - refused["first"]),
+                          "waitedSeconds": round(time.monotonic() - started)}), flush=True)
     state, admission, viewer = now()
     token = (admission.get("direct") or {}).get("value")
     catches = ((state.get("potato") or {}).get("round") or {}).get("seq")

@@ -1221,6 +1221,118 @@ class FleetCauseTests(unittest.TestCase):
                 self.assertIn('\\(.cause // "-")', row, workflow)
 
 
+class QuotaHoldTests(unittest.TestCase):
+    """While the coordinator reports that EC2 refused a GPU host for the account's G vCPU quota,
+    the viewer path waits for the hold to clear before it probes. A terminated g4dn.metal counts
+    against the quota while it shuts down, so a wake within about 21 minutes of the hosts' sleep
+    is refused. On 2026-12-15 the prod promote smoke (49516600905) failed and rolled back a
+    release because prod's host was refused from 10:21:05 to 10:34:16 while its settle wait
+    ended at 10:32:17, and the staging deploy smoke (49480242514) failed Windows and Minecraft
+    because staging's host was refused from 07:00:54 to 07:08:45 and the tiles ran at 07:11:26,
+    after its wait ended at 07:10:51."""
+
+    QUOTA = {"kind": "coordinator_degraded", "component": "scale", "since": 1,
+             "reason": "us-east-1 on-demand: VcpuLimitExceeded: You have requested more vCPU capacity"}
+    OTHER = {"kind": "coordinator_degraded", "component": "scale", "since": 1,
+             "reason": "us-east-1 on-demand: InternalError: try again"}
+
+    def run_main(self, refused_until, running_at, failure=None, silent_after=None):
+        """main() over one wall tile: the snapshot carries `failure` (the quota refusal by
+        default) until `refused_until` seconds after the start and the tile runs from
+        `running_at` (None: never). From `silent_after` seconds /live sends nothing more.
+        Returns the result, the seconds the run took, and its lines."""
+        failure = failure or self.QUOTA
+        clock = [100.0]
+        start = clock[0]
+        def state():
+            t = clock[0] - start
+            running = running_at is not None and t >= running_at
+            s = {"tiles": [{"id": "fcvm:1", "slot": "s-1", "half": "fcvm",
+                            "phase": "running" if running else "waiting_capacity",
+                            "frame_url": "wss://x.tiles.fcvm.dev/frames", "frame_url_v4": None}],
+                 "fleet": {"power": {"state": "waking"}}}
+            if t < refused_until:
+                s["failures"] = [failure]
+            return s
+        class Live:
+            def __init__(self, *a, **k):
+                self.queue = [{"type": "hello", "viewer": "v-1"},
+                              {"type": "admission", "capacity": 500, "direct": {"value": "tok"}}]
+            def send(self, m): pass
+            def message(self, deadline):
+                clock[0] += 10
+                if clock[0] >= deadline or (silent_after is not None and clock[0] - start > silent_after):
+                    clock[0] = max(clock[0], deadline)
+                    raise TimeoutError("WebSocket response timeout")
+                if self.queue:
+                    return 1, json.dumps(self.queue.pop(0)).encode()
+                return 1, json.dumps({"type": "snapshot", "state": state()}).encode()
+            def close(self): pass
+        def probe(mode, half, t, family, admit, viewer, resolvers, takeover=None):
+            p = smoke.Probe(mode, t["id"], family)
+            p.ok = True
+            return p
+        env = {"STAGING_API_URL": "https://api.example.test", "STAGING_ORIGIN": "https://stage.example.test",
+               "CF_ACCESS_CLIENT_ID": "synthetic-id", "CF_ACCESS_CLIENT_SECRET": "synthetic-secret"}
+        def get(url, headers=None):
+            return ((403 if url.endswith("/agent") else 200), {}, b"") if headers else (
+                302, {"Location": "https://login.cloudflareaccess.com/login"}, b"")
+        out = io.StringIO()
+        with patch.dict(os.environ, env), patch.object(smoke, "Socket", Live), patch.object(smoke, "get", get), \
+                patch.object(smoke, "prove_viewer", lambda f, s: None), patch.object(smoke, "probe_tile", probe), \
+                patch.object(smoke.time, "monotonic", lambda: clock[0]), contextlib.redirect_stdout(out):
+            failed = smoke.main(family="v6", modes=("wall",), relaunch=False, settle_seconds=600)
+        return failed, clock[0] - start, [json.loads(l) for l in out.getvalue().splitlines()]
+
+    def test_tiles_that_run_after_a_quota_hold_longer_than_the_settle_wait_pass(self):
+        # The longest hold measured from a coordinator's log: refused 21 minutes, tiles running
+        # 2.5 minutes after the host was accepted.
+        failed, _, lines = self.run_main(refused_until=1260, running_at=1410)
+        self.assertEqual(failed, 0, lines)
+        hold = [l for l in lines if l.get("quotaHold")]
+        self.assertEqual(len(hold), 1, lines)
+        self.assertEqual(hold[0]["family"], "v6")
+        self.assertGreaterEqual(hold[0]["refusedSeconds"], 1200)
+
+    def test_a_quota_hold_that_never_clears_fails_at_its_bound_with_its_cause(self):
+        failed, took, lines = self.run_main(refused_until=10**6, running_at=None)
+        self.assertEqual(failed, 1, lines)
+        tile = next(l for l in lines if l.get("tile") == "fcvm:1")
+        self.assertEqual(tile["cause"], "EC2 refused a GPU host launch for the account's quota")
+        self.assertGreaterEqual(took, 600 + smoke.QUOTA_HOLD_SECONDS)
+        self.assertLess(took, 600 + smoke.QUOTA_HOLD_SECONDS + 120)
+
+    def test_a_quota_snapshot_read_again_does_not_extend_the_wait(self):
+        # /live sends its last snapshot at 30 s and nothing after. Each settle wait returns that
+        # same snapshot at its end; reading it again is no new refusal, so the wait ends 600 s
+        # after the last one /live sent and not at the bound.
+        failed, took, lines = self.run_main(refused_until=10**6, running_at=None, silent_after=30)
+        self.assertEqual(failed, 1, lines)
+        self.assertLess(took, 600 + 60, lines)
+        hold = [l for l in lines if l.get("quotaHold")]
+        self.assertEqual(len(hold), 1, lines)
+        self.assertLessEqual(hold[0]["refusedSeconds"], 30)
+
+    def test_another_scale_failure_does_not_extend_the_wait(self):
+        failed, took, lines = self.run_main(refused_until=10**6, running_at=900, failure=self.OTHER)
+        self.assertEqual(failed, 1, lines)
+        self.assertLess(took, 600 + 120)
+        self.assertFalse(any(l.get("quotaHold") for l in lines))
+
+    def test_the_smoke_jobs_outlast_the_longest_wait(self):
+        # The run's own deadline with modes (main), held seat excluded.
+        need = (720 + 900 + smoke.QUOTA_HOLD_SECONDS) / 60
+        root = HERE.parent.parent / ".github/workflows"
+        for workflow in ("fleet-viewer-smoke.yml", "fleet-prod-smoke.yml"):
+            text = (root / workflow).read_text()
+            for job in ("ipv4", "ipv6"):
+                body = re.split(r"(?m)^  (?=[\w-]+:\n)", text.split(f"\n  {job}:\n", 1)[1])[0]
+                minutes = re.search(r"(?m)^    timeout-minutes: (.*)$", body)[1]
+                plain = re.fullmatch(r"[0-9]+", minutes)
+                unheld = int(minutes) if plain else int(re.search(r"\|\| ([0-9]+) \}\}$", minutes)[1])
+                self.assertGreaterEqual(unheld, need + 5, f"{workflow} {job}: {minutes}")
+
+
 class PotatoEvidenceTests(unittest.TestCase):
     """A potato check that sees no catch names what the game did while the smoke watched: the
     rounds, the drops with their reason and stage, the player phases and how many snapshots
@@ -1655,7 +1767,10 @@ class SmokeHoldTests(unittest.TestCase):
             got = subprocess.run(["bash", "-c", 'echo "$((10#$HOLD_MINUTES * 60))"'], env={"HOLD_MINUTES": given},
                                  capture_output=True, text=True, check=True).stdout.strip()
             self.assertEqual(got, seconds, given)
-        self.assertIn("timeout-minutes: ${{ (inputs.hold_minutes || '0') != '0' && 90 || 45 }}", wf)
+        self.assertIn("timeout-minutes: ${{ (inputs.hold_minutes || '0') != '0' && 130 || 60 }}", wf)
+        # The run's deadline with a held seat: two viewer paths, each with its quota hold.
+        held = (720 + 2 * (900 + smoke.QUOTA_HOLD_SECONDS) + smoke.HOLD_SECONDS) / 60
+        self.assertGreaterEqual(130, held + 5)
         self.assertNotIn("${{ inputs.hold_minutes }}\n", wf.split("run: |", 1)[1].split("\n\n", 1)[0])
 
 
