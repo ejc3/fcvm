@@ -2558,44 +2558,74 @@ mod tests {
     }
 
     /// If a server ignores `Connection: close` and advertises keep-alive, `http_get_status`
-    /// must return immediately without waiting for a passive-close timeout.
-    #[tokio::test]
+    /// must return immediately without arming `PASSIVE_CLOSE_WAIT`. Uses an in-memory duplex
+    /// transport under paused Tokio time so virtual time advances by 0 only if no timeout ran.
+    #[tokio::test(start_paused = true)]
     async fn http_get_status_does_not_delay_on_keep_alive_server() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind loopback listener");
-        let server_addr = listener.local_addr().expect("listener addr");
+        let (client, mut server_io) = tokio::io::duplex(1024);
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
 
         let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.expect("accept");
             let mut req = [0u8; 1024];
-            let _ = sock.read(&mut req).await;
-            sock.write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nOK",
-            )
-            .await
-            .expect("write response");
+            let _ = server_io.read(&mut req).await;
+            server_io
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nOK",
+                )
+                .await
+                .expect("write response");
             let _ = done_rx.await;
-            drop(sock);
+            drop(server_io);
         });
 
-        let stream = tokio::net::TcpStream::connect(server_addr)
-            .await
-            .expect("connect");
-        let started = Instant::now();
-        let status = http_get_status(stream, &server_addr.to_string(), "/", None)
+        let before = tokio::time::Instant::now();
+        let status = http_get_status(client, "127.0.0.1", "/", None)
             .await
             .expect("http_get_status");
-        let elapsed = started.elapsed();
+        let elapsed = before.elapsed();
         assert_eq!(status, hyper::StatusCode::OK);
         let _ = done_tx.send(());
         server.await.expect("server task");
-        assert!(
-            elapsed < Duration::from_millis(20),
-            "keep-alive response took {elapsed:?} (should not wait for passive-close timeout)"
+        assert_eq!(
+            elapsed,
+            Duration::ZERO,
+            "keep-alive response must not enter PASSIVE_CLOSE_WAIT (advanced virtual time by {elapsed:?})"
+        );
+    }
+
+    /// If a server sends `Connection: close` but never closes the stream, `http_get_status`
+    /// bounds the wait to `PASSIVE_CLOSE_WAIT` and still returns the healthy status.
+    #[tokio::test(start_paused = true)]
+    async fn http_get_status_bounds_passive_close_wait_when_peer_stalls() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client, mut server_io) = tokio::io::duplex(1024);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let mut req = [0u8; 1024];
+            let _ = server_io.read(&mut req).await;
+            server_io
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+                .await
+                .expect("write response");
+            let _ = done_rx.await;
+            drop(server_io);
+        });
+
+        let before = tokio::time::Instant::now();
+        let status = http_get_status(client, "127.0.0.1", "/", None)
+            .await
+            .expect("http_get_status");
+        let elapsed = before.elapsed();
+        assert_eq!(status, hyper::StatusCode::OK);
+        let _ = done_tx.send(());
+        server.await.expect("server task");
+        assert_eq!(
+            elapsed, PASSIVE_CLOSE_WAIT,
+            "stalled Connection: close peer should bound wait to PASSIVE_CLOSE_WAIT"
         );
     }
 
