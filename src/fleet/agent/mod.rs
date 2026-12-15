@@ -419,8 +419,9 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
         )? {
             tracing::warn!(target: "fcvm::fleet::minecraft", "{warning}");
         }
+        let cache = crate::paths::image_cache_dir();
         let (image_id, server) =
-            minecraft::inspect_image(&args.windows_podman, &args.minecraft_image).await?;
+            minecraft::inspect_image(&args.windows_podman, &args.minecraft_image, &cache).await?;
         Some(minecraft::MinecraftCfg {
             count: args.minecraft,
             image: args.minecraft_image.clone(),
