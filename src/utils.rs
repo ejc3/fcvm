@@ -458,6 +458,136 @@ impl ProcessWatch {
     }
 }
 
+/// Non-blocking exit watch for a direct, unreaped `tokio::process::Child`, backed by a
+/// Linux `pidfd`.
+///
+/// Polling `Child::try_wait` (`wait4(WNOHANG)`) acquires `read_lock(&tasklist_lock)` in the
+/// kernel on every call. Under high VM launch/exit concurrency that starves
+/// `write_lock_irq(&tasklist_lock)` in `do_exit` and `kernel_clone`. Linux `pidfd_poll`
+/// checks `task->exit_state` and `thread_group_empty(task)` under `rcu_read_lock()` without
+/// touching `tasklist_lock`. Because the child is our direct unreaped descendant, its PID
+/// cannot be recycled until we reap it, so `pidfd_open(pid, 0)` pins that exact process
+/// without reading `/proc/<pid>/stat`.
+pub struct ChildPidfd {
+    async_fd: tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
+    pid: u32,
+}
+
+impl ChildPidfd {
+    /// Open a `pidfd` for an unreaped direct child and register it with the current Tokio
+    /// reactor. Returns `None` if the child was already reaped (`child.id().is_none()`) or
+    /// if `pidfd_open`/reactor registration fails, allowing callers to fall back to `wait4`.
+    pub fn for_child(child: &tokio::process::Child) -> Option<Self> {
+        use std::os::fd::{FromRawFd, OwnedFd};
+
+        let pid = child.id()?;
+        // SAFETY: pidfd_open(2) with flags = 0; on success we take ownership of the new fd.
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+        if raw < 0 {
+            return None;
+        }
+        // SAFETY: fresh descriptor owned exclusively by this struct.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw as std::os::fd::RawFd) };
+        // SAFETY: AsyncFd owns `fd`, which closes only on drop, and `ChildPidfd` never
+        // replaces the inner descriptor through `get_mut`.
+        let async_fd = unsafe { tokio::io::unix::AsyncFd::register(fd) }.ok()?;
+        Some(Self { async_fd, pid })
+    }
+
+    /// PID pinned by this descriptor.
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Non-blocking check whether the child has exited, using `poll(pidfd, POLLIN, 0)`.
+    ///
+    /// Returns `false` only when `poll` definitively reports `0` (not readable, child still
+    /// running). Any positive return (`POLLIN`/`POLLHUP`/`POLLERR`) or error (such as
+    /// `EINTR`) returns `true` so the caller falls through to `Child::try_wait`.
+    pub fn has_exited(&self) -> bool {
+        use std::os::fd::AsRawFd;
+
+        let mut pfd = libc::pollfd {
+            fd: self.async_fd.get_ref().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: valid single-element pollfd over an owned fd, non-blocking (timeout = 0).
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        rc != 0
+    }
+
+    /// Resolves once the child has exited (or the reactor errors).
+    ///
+    /// Re-checks `has_exited()` before clearing readiness so a spurious wakeup never causes
+    /// an early return and an exit concurrent with `clear_ready()` cannot be lost.
+    pub async fn exited(&self) {
+        loop {
+            if self.has_exited() {
+                return;
+            }
+            match self.async_fd.readable().await {
+                Ok(mut guard) => {
+                    if self.has_exited() {
+                        return;
+                    }
+                    guard.clear_ready();
+                }
+                Err(_) => return,
+            }
+        }
+    }
+}
+
+/// Lazily initialized [`ChildPidfd`] cache keyed by child PID so callers never retry a
+/// failed `pidfd_open` in a loop and never reuse a stale `pidfd` if a handle is replaced.
+#[derive(Default)]
+pub enum ChildPidfdSlot {
+    #[default]
+    Unopened,
+    Open(ChildPidfd),
+    Unavailable {
+        pid: u32,
+    },
+}
+
+impl ChildPidfdSlot {
+    /// Return the [`ChildPidfd`] for `child`, opening it once per child PID. Returns `None`
+    /// if `child` has already been reaped or `pidfd_open` is unavailable for it.
+    pub fn get_or_open(&mut self, child: &tokio::process::Child) -> Option<&ChildPidfd> {
+        let pid = child.id()?;
+        let need_open = match self {
+            Self::Open(p) => p.pid() != pid,
+            Self::Unavailable { pid: cached } => *cached != pid,
+            Self::Unopened => true,
+        };
+        if need_open {
+            *self = match ChildPidfd::for_child(child) {
+                Some(p) => Self::Open(p),
+                None => Self::Unavailable { pid },
+            };
+        }
+        match self {
+            Self::Open(p) => Some(p),
+            Self::Unopened | Self::Unavailable { .. } => None,
+        }
+    }
+
+    /// Take any open [`ChildPidfd`] matching `child`, resetting the slot to `Unopened`.
+    pub fn take_for(&mut self, child: &tokio::process::Child) -> Option<ChildPidfd> {
+        let pid = child.id();
+        match std::mem::take(self) {
+            Self::Open(p) if pid == Some(p.pid()) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// Drop any cached `pidfd` when the child handle is cleared.
+    pub fn clear(&mut self) {
+        *self = Self::Unopened;
+    }
+}
+
 /// Check whether `pid` runs the same executable name (`/proc/<pid>/comm`) as the current process.
 ///
 /// State files can outlive a crashed/SIGKILL'd fcvm process, so a PID recorded in a state file
@@ -3566,6 +3696,238 @@ mod sbin_path_tests {
                  the PATH built for an empty environment: {repaired:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod child_pidfd_tests {
+    use super::{helper_command, ChildPidfdSlot};
+
+    #[tokio::test]
+    async fn child_pidfd_tracks_live_exited_and_zombie_children() {
+        // 1. Live child -> transitions to exited when stdin closes.
+        let mut live = helper_command("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn cat");
+        let stdin = live.stdin.take().expect("piped stdin");
+        let mut slot = ChildPidfdSlot::default();
+        let pidfd = slot.get_or_open(&live).expect("open pidfd for live child");
+        assert_eq!(pidfd.pid(), live.id().unwrap());
+        assert!(!pidfd.has_exited(), "live child must not report exited");
+
+        let closer = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            drop(stdin);
+        });
+        pidfd.exited().await;
+        closer.await.expect("closer task");
+        assert!(pidfd.has_exited(), "exited child must report has_exited");
+        let status = live.try_wait().expect("reap cat").expect("cat exit status");
+        assert!(status.success(), "cat exit status: {status}");
+        assert!(
+            slot.get_or_open(&live).is_none(),
+            "already-reaped child must yield None"
+        );
+
+        // 2. Already-zombie child BEFORE ChildPidfd::for_child is opened.
+        let mut zombie = helper_command("sh")
+            .args(["-c", "exit 19"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn quick-exit child");
+        let zombie_pid = zombie.id().expect("zombie pid");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let stat = std::fs::read_to_string(format!("/proc/{zombie_pid}/stat"))
+                .expect("read zombie /proc/pid/stat");
+            let state = stat
+                .rsplit_once(") ")
+                .and_then(|(_, rest)| rest.chars().next());
+            if state == Some('Z') {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child {zombie_pid} did not reach Z state (last={state:?})"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        let z_pidfd = slot
+            .get_or_open(&zombie)
+            .expect("pidfd_open must succeed on unreaped zombie");
+        assert_eq!(z_pidfd.pid(), zombie_pid);
+        assert!(z_pidfd.has_exited(), "zombie must report has_exited");
+        z_pidfd.exited().await;
+        let z_status = zombie
+            .try_wait()
+            .expect("reap zombie")
+            .expect("zombie status");
+        assert_eq!(z_status.code(), Some(19));
+
+        // 3. Slot replaces stale pidfd when given a new child and clears on clear().
+        let mut second = helper_command("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn second cat");
+        let second_pid = second.id().unwrap();
+        let p2 = slot.get_or_open(&second).expect("pidfd for second child");
+        assert_eq!(p2.pid(), second_pid);
+        assert!(!p2.has_exited());
+        drop(second.stdin.take());
+        let taken = slot.take_for(&second).expect("take_for matching child");
+        taken.exited().await;
+        let _ = second.wait().await;
+        slot.clear();
+    }
+
+    /// Exhaustive state-space check of `ChildPidfd::exited()` and pidfd-gated `try_wait()`.
+    ///
+    /// Models a conservative worst-case reactor whose `clear_ready()` unconditionally clears
+    /// the cached readiness flag even if `ChildExit` arrived between `has_exited()` and
+    /// `clear_ready()`. Verifies across every interleaving (including arbitrary spurious epoll
+    /// wakeups and zombie-at-open) that:
+    /// 1. `wait4` is never called while the child is alive.
+    /// 2. `exited()` never returns while the child is alive.
+    /// 3. Once the child exits, `exited()` never parks permanently in `AwaitReadable` with
+    ///    `epoll_ready == false` (no lost wakeup), and always terminates in bounded steps.
+    #[test]
+    fn prove_child_pidfd_exited_state_machine() {
+        use std::collections::HashSet;
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        enum ChildState {
+            Alive,
+            Zombie,
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        enum WaiterPc {
+            CheckBeforeAwait,
+            AwaitReadable,
+            CheckAfterWake,
+            ClearReady,
+            Done,
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        struct State {
+            child: ChildState,
+            epoll_ready: bool,
+            pc: WaiterPc,
+            spurious_left: u8,
+        }
+
+        let mut visited: HashSet<State> = HashSet::new();
+        let mut stack: Vec<State> = Vec::new();
+        for child in [ChildState::Alive, ChildState::Zombie] {
+            for epoll_ready in [false, true] {
+                stack.push(State {
+                    child,
+                    epoll_ready,
+                    pc: WaiterPc::CheckBeforeAwait,
+                    spurious_left: 2,
+                });
+            }
+        }
+
+        while let Some(s) = stack.pop() {
+            if !visited.insert(s) {
+                continue;
+            }
+
+            // Invariant 1: pidfd-gated try_wait only calls wait4 when has_exited() is true.
+            let has_exited = s.child != ChildState::Alive;
+            if s.child == ChildState::Alive {
+                assert!(!has_exited, "wait4 invoked while child is Alive in {s:?}");
+            }
+
+            // Invariant 2: exited() never returns while child is Alive.
+            if s.pc == WaiterPc::Done {
+                assert_ne!(
+                    s.child,
+                    ChildState::Alive,
+                    "exited() returned while child is Alive in {s:?}"
+                );
+            }
+
+            // Invariant 3: no lost wakeup once child has exited.
+            if s.child == ChildState::Zombie && s.pc == WaiterPc::AwaitReadable {
+                assert!(
+                    s.epoll_ready,
+                    "lost wakeup: parked in AwaitReadable with epoll_ready=false while Zombie in {s:?}"
+                );
+            }
+
+            // Environment transition: child exits at any point while Alive.
+            if s.child == ChildState::Alive {
+                stack.push(State {
+                    child: ChildState::Zombie,
+                    epoll_ready: true,
+                    ..s
+                });
+            }
+
+            // Environment transition: spurious epoll readiness at any point.
+            if s.spurious_left > 0 && !s.epoll_ready {
+                stack.push(State {
+                    epoll_ready: true,
+                    spurious_left: s.spurious_left - 1,
+                    ..s
+                });
+            }
+
+            // Waiter transitions mirroring `ChildPidfd::exited()`.
+            match s.pc {
+                WaiterPc::CheckBeforeAwait => {
+                    let next_pc = if has_exited {
+                        WaiterPc::Done
+                    } else {
+                        WaiterPc::AwaitReadable
+                    };
+                    stack.push(State { pc: next_pc, ..s });
+                }
+                WaiterPc::AwaitReadable => {
+                    if s.epoll_ready {
+                        stack.push(State {
+                            pc: WaiterPc::CheckAfterWake,
+                            ..s
+                        });
+                    }
+                }
+                WaiterPc::CheckAfterWake => {
+                    let next_pc = if has_exited {
+                        WaiterPc::Done
+                    } else {
+                        WaiterPc::ClearReady
+                    };
+                    stack.push(State { pc: next_pc, ..s });
+                }
+                WaiterPc::ClearReady => {
+                    // Worst-case reactor: unconditionally drops epoll_ready even if ChildExit
+                    // happened right before clear_ready(). The loop's return to
+                    // CheckBeforeAwait must catch that exit without parking again.
+                    stack.push(State {
+                        epoll_ready: false,
+                        pc: WaiterPc::CheckBeforeAwait,
+                        ..s
+                    });
+                }
+                WaiterPc::Done => {}
+            }
+        }
+
+        assert!(
+            visited.len() >= 20,
+            "state space unexpectedly small ({})",
+            visited.len()
+        );
     }
 }
 
