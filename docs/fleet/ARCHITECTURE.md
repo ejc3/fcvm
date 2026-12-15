@@ -1856,7 +1856,10 @@ a conductor that pings each VM and VMs that throw to each other, "thrower is bet
 
 A ring of N players, each a small CPU-only fcvm VM (`fleet/potato`: an alpine image holding
 one static program, 256 MiB, one vCPU, no GPU) at its own address,
-`<host prefix>::<0x1000 + player>` in fcvm's routed mode. The player program keeps three
+`<host prefix>::<0x1000 + player>` in fcvm's routed mode. An agent with no IPv6 prefix, such
+as one in a container without root, runs them rootless: each player's ball port is published
+at a port of the host's loopback, and the ball goes from one VM to the next through it. The
+player program keeps three
 things in guest RAM and nowhere else: its colour (an index into a ring of 12), a catch counter
 and a hash chain over every ball it caught. Every player of a host is a clone of one snapshot
 of an unassigned player; the agent gives a new clone its number over its ball port, and the
@@ -1874,7 +1877,9 @@ player then draws its first colour from the guest's random pool.
    with its colour on the trail. Nothing relays the ball: the agent and the coordinator only
    read reports. If the connection is refused or not answered, the thrower tries again every
    2 ms until the flight window has passed since the first try, then reports the ball
-   dropped. The window is `flight_ms` or the hold the thrower kept, whichever is shorter: a
+   dropped. An attempt that connects waits 10 ms for its answer, and twice as long after each
+   that got none: a rootless catcher's host accepts for it before it is awake, and the ball a
+   catcher gets twice is caught once. The window is `flight_ms` or the hold the thrower kept, whichever is shorter: a
    thrower that retried for 100 ms at a 10 ms hold would complete laps at a pace its throws
    did not keep.
    From the moment it throws until it is woken, a player refuses the ball: it is going to
