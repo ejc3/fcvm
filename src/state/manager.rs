@@ -5722,6 +5722,7 @@ mod tests {
                 "--nocapture",
             ])
             .env(CHILD_ENV, "1")
+            .env_remove("FCVM_RUNTIME_WORKERS")
             .output()
             .expect("spawn seccomp child");
         assert!(
