@@ -30,6 +30,7 @@ import {
   parseFrame,
   parseStreamHeader,
   reconnectDelayMs,
+  RestartCounter,
   frameOpenDeadlineMs,
   admitMessage,
   sameStreamAtAnyHeight,
@@ -105,6 +106,8 @@ class TileStream {
   appearedAt: number | null = null;
   /** When each recent frame arrived, was decoded and was first drawn in step (core/lag.ts). */
   readonly log = new FrameLog();
+  /** Times the renderer dropped this stream's queue: the link did not carry it (core/linkbudget.ts). */
+  readonly restarts = new RestartCounter();
 
   /** The direct token the next socket sends first (the newest the page was given). */
   admit: string | null;
@@ -133,6 +136,7 @@ class TileStream {
     ws.binaryType = "arraybuffer";
     this.ws = ws;
     this.ctl = { ...newStream(this.height), wanted: this.height };
+    this.restarts.opened();
     this.clearOpenDeadline();
     // A connect whose packets are dropped never fails on its own: close it, which retries.
     this.openDeadline = setTimeout(() => {
@@ -203,6 +207,7 @@ class TileStream {
   private onHeader(text: string): void {
     const h = parseStreamHeader(text);
     if (!h) return;
+    this.restarts.onHeader(text);
     this.crop = h.crop;
     this.grid = h.grid;
     this.configure(h.codec, h.width, h.height);
@@ -230,6 +235,7 @@ class TileStream {
     if (!p.ok) return;
     const f = p.frame;
     this.log.arrived(f.t, arrivedAt);
+    this.restarts.arrived(f);
     if (f.keyframe && (f.width !== this.codedW || f.height !== this.codedH || !this.decoder || this.decoder.state !== "configured")) {
       // A size change, or no header: take the codec from the keyframe's SPS.
       const sps = splitNals(f.data).find((n) => nalType(n) === NAL_SPS);
@@ -1100,6 +1106,7 @@ function report(): void {
       lag: s.log.summary(),
       bytes: s.bytes,
       failures: s.attempt,
+      restarts: s.restarts.count,
       retryAt: s.retryAt,
     };
   }

@@ -18,6 +18,7 @@ import {
   initialState,
   intentsToResend,
   LinkBudget,
+  WALL_LINK,
   makeIntent,
   needsVerify,
   nextPingDelay,
@@ -33,6 +34,8 @@ import {
   type Family,
   type FleetState,
   type IntentName,
+  type LinkPolicy,
+  type LinkReport,
   type HistoryEntry,
   type ShownFrame,
   type Tile,
@@ -106,8 +109,10 @@ export class WallClient {
   lateShare: number | null = null;
   private lateSamples: number[] = [];
   /** The direct streams' budget from what this link carries (core/linkbudget.ts). */
-  private readonly link = new LinkBudget();
-  linkBudgetBps: number = this.link.budgetBps;
+  private readonly link: LinkBudget;
+  linkBudgetBps: number;
+  /** What the plan in force would cost with every stream at its best (DrawPlan.bestBps). */
+  private bestBps: number | undefined = undefined;
   private traceWaiters = new Map<number, (e: TraceEntry[]) => void>();
   /** The canvas has painted the poster or a frame. */
   painted = false;
@@ -139,8 +144,13 @@ export class WallClient {
     return this.urls[this.live.index]!;
   }
 
-  /** `minecraft`: this page shows Minecraft mode, and asks for the servers' status rows with its visibility. */
-  constructor(url: string, probeTiles: (st: FleetState) => readonly Tile[] = (st) => st.tiles, directUrl: string | null = null, minecraft = false) {
+  /**
+   * `minecraft`: this page shows Minecraft mode, and asks for the servers' status rows with its visibility.
+   * `link`: how its streams' budget follows the link.
+   */
+  constructor(url: string, probeTiles: (st: FleetState) => readonly Tile[] = (st) => st.tiles, directUrl: string | null = null, minecraft = false, link: LinkPolicy = WALL_LINK) {
+    this.link = new LinkBudget(link);
+    this.linkBudgetBps = this.link.budgetBps;
     this.urls = directUrl === null ? [url] : [directUrl, url];
     this.probeTiles = probeTiles;
     this.minecraft = minecraft;
@@ -467,13 +477,14 @@ export class WallClient {
           if (this.lateSamples.length > 20) this.lateSamples.shift();
           if (this.lateSamples.length >= 10) this.lateShare = this.lateSamples.reduce((a, b) => a + b, 0) / this.lateSamples.length;
         }
-        const tiles: Record<string, { arriveMs: number; fps: number }> = {};
-        for (const [id, t] of Object.entries(m.stats.tiles)) if (t.connected && t.lag) tiles[id] = { arriveMs: t.lag.arrive, fps: t.fps };
+        const tiles: LinkReport["tiles"] = {};
+        for (const [id, t] of Object.entries(m.stats.tiles)) if (t.connected && t.lag) tiles[id] = { arriveMs: t.lag.arrive, fps: t.fps, restarts: t.restarts };
         this.linkBudgetBps = this.link.observe({
           at: m.stats.at,
           direct: this.state.ui.shownMode === "direct",
           tiles,
           behindShare: m.bench.tilesDrawn > 0 ? m.bench.tilesBehind / m.bench.tilesDrawn : null,
+          bestBps: this.bestBps,
         });
         this.dispatch({ type: "frame-stats", stats: m.stats });
       } else if (m.type === "camera-drawn") {
@@ -522,6 +533,7 @@ export class WallClient {
 
   plan(plan: DrawPlan, settings: DrawSettings): void {
     if (!this.worker) return;
+    this.bestBps = plan.bestBps;
     const key = JSON.stringify([plan, settings]);
     if (key === this.lastPlan) return;
     this.lastPlan = key;

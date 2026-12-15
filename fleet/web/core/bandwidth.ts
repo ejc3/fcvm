@@ -15,10 +15,15 @@ export const STREAM_FPS = 30;
 /** What the page lets its direct streams add up to. */
 export const BANDWIDTH_BUDGET_BPS = 80_000_000;
 
+/** The encoder's bit rate for a picture of this many pixels at quality q. */
+export function pictureBitrate(pixels: number, q: Quality): number {
+  return Math.min(MAX_STREAM_BPS[q], Math.max(MIN_STREAM_BPS[q], pixels * ENC_BPP[q] * STREAM_FPS));
+}
+
 /** The renderer's bit rate for a tile asked at height h and quality q. */
 export function streamBitrate(rect: Rect, imageAspect: number, h: number, q: Quality = "std"): number {
   const d = deliveredGeometry(tileGeometry(rect, imageAspect, h));
-  return Math.min(MAX_STREAM_BPS[q], Math.max(MIN_STREAM_BPS[q], d.width * d.height * ENC_BPP[q] * STREAM_FPS));
+  return pictureBitrate(d.width * d.height, q);
 }
 
 export interface StreamAsk {

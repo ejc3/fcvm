@@ -309,7 +309,7 @@ describe("the draw plan", () => {
     // A phone that is restoring has no stream to open; the other two do, in the viewer's family.
     expect(plan.direct.map((d) => d.id)).toEqual(["d:phone:1", "d:phone:3"]);
     expect(plan.direct[0]!.baseUrl).toBe("ws://example-host:1/frames/phone-1");
-    expect(plan.direct[0]!.url).toMatch(/^ws:\/\/example-host:1\/frames\/phone-1\?h=\d+$/);
+    expect(plan.direct[0]!.url).toMatch(/^ws:\/\/example-host:1\/frames\/phone-1\?h=\d+&q=lo$/);
     expect(plan.direct[0]!.box).toEqual(v.layout!.phones[0]!.box);
     expect(plan.tiles.map((x) => [x.id, x.dark])).toEqual([["phone:1", false], ["phone:2", true], ["phone:3", false]]);
   });
@@ -862,5 +862,29 @@ describe("taps on the held phone's screen", () => {
     expect(read()).toEqual(["browser", "app"]);
     state.phones.tiles[0]!["front"] = "settings";
     expect(read()).toEqual([null, "app"]);
+  });
+});
+
+describe("the phones' streams fit the link", () => {
+  const asked = (v: ReturnType<typeof phonesView>) => v.plan.direct.map((d) => new URL(d.url!).searchParams.get("q") ?? "std");
+  const at = (n: number, over: Partial<PhonesInput> = {}) => phonesView(input(stateWith(phonesOf(n)), over));
+
+  it("asks for every phone at lo first, and at std once the budget holds them all", () => {
+    expect(asked(at(2))).toEqual(["lo", "lo"]);
+    expect(asked(at(2, { budgetBps: 20_000_000 }))).toEqual(["lo", "lo"]);
+    expect(asked(at(2, { budgetBps: 40_000_000 }))).toEqual(["std", "std"]);
+    expect(asked(at(4, { budgetBps: 40_000_000 }))).toEqual(["lo", "lo", "lo", "lo"]);
+  });
+
+  it("gives an opened phone std on a budget that holds the overview at lo", () => {
+    expect(asked(at(4, { budgetBps: 20_000_000 }))).toEqual(["lo", "lo", "lo", "lo"]);
+    expect(asked(at(4, { budgetBps: 20_000_000, openId: "phone:2" }))).toEqual(["std"]);
+  });
+
+  it("counts a phone's stream at the whole screen it sends: 6.9 Mbit/s at lo and 20 at std", () => {
+    const lo = at(4).plan;
+    expect(lo.estimatedBps / 4).toBeCloseTo(6.912e6, 0);
+    expect(lo.bestBps).toBe(80_000_000);
+    expect(at(4, { budgetBps: 80_000_000 }).plan.estimatedBps).toBe(80_000_000);
   });
 });

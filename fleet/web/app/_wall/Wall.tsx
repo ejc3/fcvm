@@ -43,7 +43,7 @@ import {
 } from "../../core/index.ts";
 import { ModeSwitch } from "./ModeSwitch.tsx";
 import { canDecodeH264, newClaimToken, WallClient } from "./wall-client.ts";
-import { boxOf, sameBox, useMedia } from "./hooks.ts";
+import { boxOf, budgetParam, sameBox, saveData, useMedia } from "./hooks.ts";
 import { FocusPanel } from "./FocusPanel.tsx";
 import { OwnGpu } from "./OwnGpu.tsx";
 import { HalfClockView, Overlays, WakeCard } from "./Overlays.tsx";
@@ -62,26 +62,12 @@ const HINT_MS = 4000;
 /** Pointer moves are passed on at most this often (they only refresh the seams' hold). */
 const MOVE_EVERY_MS = 250;
 
-/** A bandwidth budget from ?budget=<Mbit/s>, for trying the q=lo rule on a fast link. */
-function budgetParam(): number | undefined {
-  if (typeof window === "undefined") return undefined;
-  const v = Number(new URLSearchParams(window.location.search).get("budget"));
-  return Number.isFinite(v) && v > 0 ? v * 1e6 : undefined;
-}
-
 /** The hidden-tab limit; tests shorten it with ?debug=1&hidden_ms=<ms>. */
 function hiddenLimitMs(): number {
   if (typeof window === "undefined") return HIDDEN_PAUSE_MS;
   const q = new URLSearchParams(window.location.search);
   const v = Number(q.get("hidden_ms"));
   return q.get("debug") === "1" && Number.isFinite(v) && v > 0 ? v : HIDDEN_PAUSE_MS;
-}
-
-/** The browser asks to save data (Chrome's Data Saver, a low-data mode). */
-function saveData(): boolean {
-  if (typeof navigator === "undefined") return false;
-  const c = (navigator as unknown as { connection?: { saveData?: unknown } }).connection;
-  return c?.saveData === true;
 }
 
 /** The browser's downlink estimate in Mbit/s, where it gives one (Chrome). */
