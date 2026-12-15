@@ -183,7 +183,7 @@ fn network_args(prefix: &str, place: &Place, publish_ip: &str) -> Vec<String> {
         Some(a) => s(&["--ipv6-prefix", prefix, "--ipv6-address", &a.to_string()]),
         None => s(&[
             "--publish",
-            &format!("{publish_ip}:{}:{VIEW_PORT}", place.http.port()),
+            &super::vm::publish_mapping(publish_ip, place.http.port(), VIEW_PORT),
         ]),
     }
 }
@@ -1865,6 +1865,10 @@ mod tests {
                 RESTORE_HOOK
             ])
         );
+        // Given on IPv6, the address is bracketed, which is the form fcvm accepts.
+        let six = restore_argv("mc-gold-x", "mc-1", "", &p, "::");
+        assert!(six.contains(&"[::]:21001:8080".to_string()), "{six:?}");
+        crate::network::types::PortMapping::parse("[::]:21001:8080").unwrap();
         // A restore moves a port its snapshot published, so a rootless server never restores a
         // routed gold, and a routed gold keeps the key it had before there was a rootless mode.
         assert_ne!(c.gold_key(), {
