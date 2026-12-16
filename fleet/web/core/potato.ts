@@ -624,6 +624,11 @@ export function slotsLayout(g: RingGeometry, k: number): SlotsLayout {
   return { form: "below", rows: 1, chip: 36, w: 0, h: 0 };
 }
 
+/** Whether what the host makes fits inside the ring at the width of its panel (`.potato-making`), else it goes under the ring. */
+export function makingFits(g: RingGeometry): boolean {
+  return centreClear(g, 260, 90);
+}
+
 export interface ArcView {
   /** The ball's tile and the furthest machine being woken, as ring places (indices into the ring's tiles). */
   fromIndex: number;
