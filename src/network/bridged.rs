@@ -659,15 +659,11 @@ impl NetworkManager for BridgedNetwork {
 
         // Step 4b: a restore drops datagrams to its published UDP ports until the guest
         // acknowledges, from before the TAP is connected to anything.
+        let enter = ["ip", "netns", "exec", namespace_id.as_str()];
         let gated = self.gated_udp_ports();
-        if !gated.is_empty() {
-            let script = super::udp_gate::close_script(&self.tap_device, &gated);
-            if let Err(e) =
-                namespace::exec_in_namespace_checked(&namespace_id, &["sh", "-c", &script]).await
-            {
-                let _ = self.cleanup().await;
-                return Err(e).context("closing the restored clone's UDP gate");
-            }
+        if let Err(e) = super::udp_gate::close(&enter, &self.tap_device, &gated).await {
+            let _ = self.cleanup().await;
+            return Err(e);
         }
 
         // Step 5: Connect TAP to network - different for clones vs baseline
