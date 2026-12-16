@@ -1407,15 +1407,10 @@ fn stage_files<R: Read + Send>(
 
     // The config is written last, as a create writes it. `create_new`, so the archive
     // cannot have supplied it.
-    let disk_extents = crate::storage::disk::dir_extents_up_to(
-        &snapshot_disk_dir(staging),
-        crate::storage::disk::CLONE_REFLINK_MAX_EXTENTS,
+    let disk_extents = crate::storage::disk::refresh_imported_snapshot_disk_extents(
+        staging,
+        archive.config.disk_extents.is_some(),
     );
-    if archive.config.disk_extents.is_some()
-        && matches!(disk_extents, Some(n) if n <= crate::storage::disk::CLONE_REFLINK_MAX_EXTENTS)
-    {
-        crate::storage::disk::create_snapshot_disk_shards(staging);
-    }
     let config_path = staging.join(CONFIG_FILE);
     let config_json = imported_config_json(&archive.config_json, &pmem_identities, disk_extents)?;
     std::fs::OpenOptions::new()

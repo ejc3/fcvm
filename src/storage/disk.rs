@@ -340,9 +340,10 @@ fn reflink_source_for_clone(base_rootfs: &Path, vm_id: &str) -> PathBuf {
 /// Compact small CoW extents in a newly published snapshot's `disk/` directory when the total
 /// extent count sits in `(CLONE_REFLINK_MAX_EXTENTS, REFLINK_MAX_EXTENTS]` and the clone
 /// reflink path is enabled, materialize `disk-shards/` when the resulting extent count fits
-/// `<= CLONE_REFLINK_MAX_EXTENTS`, and return the resulting extent count (capped at
-/// `CLONE_REFLINK_MAX_EXTENTS + 1`). Skips defrag when `commit_free` (`--memory-dir`) is set
-/// or when `FCVM_REFLINK_MAX_EXTENTS=0` / `FCVM_CLONE_REFLINK_MAX_EXTENTS=0`.
+/// `<= CLONE_REFLINK_MAX_EXTENTS`, and return the exact extent count (or `None` if the count
+/// exceeds the scan limit or cannot be read, so a capped lower bound is never persisted as an
+/// exact count). Skips defrag when `commit_free` (`--memory-dir`) is set or when
+/// `FCVM_REFLINK_MAX_EXTENTS=0` / `FCVM_CLONE_REFLINK_MAX_EXTENTS=0`.
 pub(crate) fn prepare_snapshot_disk_extents(snap_dir: &Path, commit_free: bool) -> Option<u64> {
     let disk_dir = crate::storage::snapshot::snapshot_disk_dir(snap_dir);
     let clone_limit = clone_reflink_max_extents(
@@ -350,49 +351,69 @@ pub(crate) fn prepare_snapshot_disk_extents(snap_dir: &Path, commit_free: bool) 
         std::env::var(REFLINK_MAX_EXTENTS_ENV).ok().as_deref(),
     );
     let reflink_limit = reflink_max_extents(std::env::var(REFLINK_MAX_EXTENTS_ENV).ok().as_deref());
-    let scan_limit = if !commit_free && clone_limit > 0 {
-        reflink_limit.max(clone_limit)
-    } else {
-        clone_limit.max(CLONE_REFLINK_MAX_EXTENTS)
-    };
-    let before = dir_extents_up_to(&disk_dir, scan_limit)?;
-    let result = if commit_free || clone_limit == 0 || before <= clone_limit || before > reflink_limit
-    {
-        before.min(CLONE_REFLINK_MAX_EXTENTS + 1)
-    } else {
-        if let Ok(entries) = std::fs::read_dir(&disk_dir) {
-            for entry in entries.flatten() {
-                if !entry.file_type().is_ok_and(|k| k.is_file()) {
-                    continue;
-                }
-                let path = entry.path();
-                match defrag_snapshot_disk(&path) {
-                    Ok(Some((b, a))) => {
-                        info!(
-                            disk = %path.display(),
-                            extents_before = b,
-                            extents_after = a,
-                            "compacted small extents in snapshot disk"
-                        );
+    let scan_limit = reflink_limit
+        .max(clone_limit)
+        .max(CLONE_REFLINK_MAX_EXTENTS);
+    let before = exact_dir_extents_within(&disk_dir, scan_limit)?;
+    let result =
+        if commit_free || clone_limit == 0 || before <= clone_limit || before > reflink_limit {
+            before
+        } else {
+            if let Ok(entries) = std::fs::read_dir(&disk_dir) {
+                for entry in entries.flatten() {
+                    if !entry.file_type().is_ok_and(|k| k.is_file()) {
+                        continue;
                     }
-                    Ok(None) => {}
-                    Err(error) => {
-                        debug!(
-                            disk = %path.display(),
-                            %error,
-                            "could not compact snapshot disk extents; keeping as-is"
-                        );
+                    let path = entry.path();
+                    match defrag_snapshot_disk(&path) {
+                        Ok(Some((b, a))) => {
+                            info!(
+                                disk = %path.display(),
+                                extents_before = b,
+                                extents_after = a,
+                                "compacted small extents in snapshot disk"
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            debug!(
+                                disk = %path.display(),
+                                %error,
+                                "could not compact snapshot disk extents; keeping as-is"
+                            );
+                        }
                     }
                 }
             }
-        }
-        dir_extents_up_to(&disk_dir, CLONE_REFLINK_MAX_EXTENTS)?
-            .min(CLONE_REFLINK_MAX_EXTENTS + 1)
-    };
+            exact_dir_extents_within(&disk_dir, scan_limit)?
+        };
     if !commit_free && clone_limit > 0 && result <= clone_limit {
         create_snapshot_disk_shards(snap_dir);
     }
     Some(result)
+}
+
+/// Count an imported snapshot's disk extents on this host (returning `None` when the scan
+/// exceeds the scan limit or fails, never a capped sentinel) and build `disk-shards/` when
+/// the archived config carried `disk_extents` and the exact count fits the clone reflink limit.
+pub(crate) fn refresh_imported_snapshot_disk_extents(
+    snap_dir: &Path,
+    had_disk_extents: bool,
+) -> Option<u64> {
+    let disk_dir = crate::storage::snapshot::snapshot_disk_dir(snap_dir);
+    let clone_limit = clone_reflink_max_extents(
+        std::env::var(CLONE_REFLINK_MAX_EXTENTS_ENV).ok().as_deref(),
+        std::env::var(REFLINK_MAX_EXTENTS_ENV).ok().as_deref(),
+    );
+    let reflink_limit = reflink_max_extents(std::env::var(REFLINK_MAX_EXTENTS_ENV).ok().as_deref());
+    let scan_limit = reflink_limit
+        .max(clone_limit)
+        .max(CLONE_REFLINK_MAX_EXTENTS);
+    let extents = exact_dir_extents_within(&disk_dir, scan_limit)?;
+    if had_disk_extents && clone_limit > 0 && extents <= clone_limit {
+        create_snapshot_disk_shards(snap_dir);
+    }
+    Some(extents)
 }
 
 /// Make `dest`, which must not exist, a read-write snapshot of the btrfs subvolume `src`
@@ -642,6 +663,14 @@ pub fn dir_extents_up_to(dir: &Path, limit: u64) -> Option<u64> {
         .map(|entry| entry.path())
         .collect();
     crate::storage::extents::extents_in_files_up_to(&files, limit).ok()
+}
+
+/// Count extents across all regular files directly inside `dir`, returning `Some(count)`
+/// only when the exact count is `<= limit`. Returns `None` if the count exceeds `limit`
+/// (so a capped lower bound is never mistaken for an exact count) or cannot be read.
+pub fn exact_dir_extents_within(dir: &Path, limit: u64) -> Option<u64> {
+    let count = dir_extents_up_to(dir, limit)?;
+    (count <= limit).then_some(count)
 }
 
 /// A reflink slot for a clone of the snapshot disk subvolume `base_dir`, taken when a
@@ -2056,7 +2085,10 @@ mod snapshot_dir_tests {
             reflink_max_extents(Some("0"))
         ));
         // unconditional clone reflink limit and its cap by FCVM_REFLINK_MAX_EXTENTS
-        assert_eq!(clone_reflink_max_extents(None, None), CLONE_REFLINK_MAX_EXTENTS);
+        assert_eq!(
+            clone_reflink_max_extents(None, None),
+            CLONE_REFLINK_MAX_EXTENTS
+        );
         assert_eq!(clone_reflink_max_extents(Some("0"), None), 0);
         assert_eq!(clone_reflink_max_extents(None, Some("0")), 0);
         assert_eq!(clone_reflink_max_extents(Some("256"), Some("64")), 64);
@@ -2515,6 +2547,69 @@ mod snapshot_dir_tests {
         assert!(
             unshared < 24 << 20,
             "compaction unshared too much of the base disk: {unshared} bytes"
+        );
+    }
+
+    /// A snapshot disk whose extent count exceeds `CLONE_REFLINK_MAX_EXTENTS` must never be
+    /// recorded as a clamped lower bound (`CLONE_REFLINK_MAX_EXTENTS + 1`): if a caller later
+    /// raises `FCVM_CLONE_REFLINK_MAX_EXTENTS`, a clamped value would falsely qualify a
+    /// heavily fragmented disk for reflink. Exact counts within the scan limit are recorded
+    /// verbatim; disks exceeding the scan limit record `None`.
+    #[test]
+    fn prepared_disk_extents_never_records_a_capped_lower_bound() {
+        use std::os::unix::fs::FileExt;
+        let dir = btrfs_tempdir();
+        let snap_disk_dir = dir.path().join("disk");
+        std::fs::create_dir_all(&snap_disk_dir).unwrap();
+        let disk = snap_disk_dir.join("disk.raw");
+
+        // 200 isolated 4 KiB extents (between CLONE_REFLINK_MAX_EXTENTS=128 and
+        // REFLINK_MAX_EXTENTS=4096).
+        let f = std::fs::File::create(&disk).unwrap();
+        let count_mid = CLONE_REFLINK_MAX_EXTENTS + 72; // 200
+        for i in 0..count_mid {
+            f.write_all_at(&[0xA5; 4096], i * 8192).unwrap();
+        }
+        f.sync_all().unwrap();
+        drop(f);
+
+        let recorded_mid = prepare_snapshot_disk_extents(dir.path(), true);
+        assert_eq!(
+            recorded_mid,
+            Some(count_mid),
+            "expected exact count {count_mid}, not a capped lower bound"
+        );
+        assert!(
+            !reflink_is_cheaper(recorded_mid, count_mid - 1),
+            "raising clone limit below exact extent count must not reflink"
+        );
+        assert_eq!(
+            refresh_imported_snapshot_disk_extents(dir.path(), true),
+            Some(count_mid),
+            "import refresh must also record exact count {count_mid}"
+        );
+
+        // Now push past REFLINK_MAX_EXTENTS so the scan caps out.
+        let f = std::fs::OpenOptions::new().write(true).open(&disk).unwrap();
+        for i in count_mid..(REFLINK_MAX_EXTENTS + 32) {
+            f.write_all_at(&[0x5A; 4096], i * 8192).unwrap();
+        }
+        f.sync_all().unwrap();
+        drop(f);
+
+        let recorded_over = prepare_snapshot_disk_extents(dir.path(), true);
+        assert_eq!(
+            recorded_over, None,
+            "a disk exceeding the scan cap must record None, not a capped sentinel"
+        );
+        assert_eq!(
+            refresh_imported_snapshot_disk_extents(dir.path(), true),
+            None,
+            "import refresh must return None when extent scan caps out"
+        );
+        assert!(
+            !reflink_is_cheaper(recorded_over, 1_000_000),
+            "raising clone limit arbitrarily must not reflink a capped-out disk"
         );
     }
 

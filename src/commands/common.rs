@@ -6963,8 +6963,8 @@ async fn publish_snapshot_dir(
             .await
             .context("disk extent preparation task panicked")?;
         }
-        let config_json =
-            serde_json::to_string_pretty(&config_to_write).context("serializing snapshot config")?;
+        let config_json = serde_json::to_string_pretty(&config_to_write)
+            .context("serializing snapshot config")?;
         tokio::fs::write(temp_snapshot_dir.join("config.json"), &config_json)
             .await
             .context("writing snapshot config")
