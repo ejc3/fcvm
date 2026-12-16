@@ -89,25 +89,45 @@ fn runtime_workers(cmd: &Commands, env: Option<&str>, cpus: usize) -> usize {
 /// background `tokio-rt-worker` threads are spawned. For `snapshot run`, also caps the
 /// blocking pool to [`VM_COMMAND_MAX_BLOCKING_THREADS`].
 ///
-/// The process exits with an error when the system refuses it a worker thread. Tokio panics
-/// there, and the unwind then waits for ever: it drops the pool that holds the workers already
-/// started, which joins them, and nothing has told them to stop. A `snapshot create` that hung
-/// so held its caller for as long as the caller waited.
+/// It first installs [`exit_when_a_thread_cannot_start`], so a worker thread the system
+/// refuses ends the command with an error, here or later.
 pub fn build_runtime(cmd: &Commands) -> std::io::Result<tokio::runtime::Runtime> {
     let env = std::env::var("FCVM_RUNTIME_WORKERS").ok();
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    exit_when_a_thread_cannot_start();
+    build_runtime_with(cmd, env.as_deref(), cpus)
+}
+
+/// The start of tokio's panic message when the system refuses it a thread: a runtime worker,
+/// a blocking-pool thread or `block_in_place`'s replacement worker (`runtime/blocking/pool.rs`).
+const THREAD_REFUSED: &str = "OS can't spawn worker thread";
+
+/// For the rest of the process, a panic because the system refused a thread (RLIMIT_NPROC,
+/// a cgroup's pids.max, memory for a stack) prints one error and exits 1. Other panics go to
+/// the hook that was installed before.
+///
+/// Tokio panics when it cannot start a thread, wherever that happens. In the runtime's
+/// builder the unwind then waits for ever: it drops the pool that holds the workers already
+/// started, which joins them, and nothing has told them to stop. A `snapshot create` that hung
+/// so held its caller for as long as the caller waited. A blocking-pool thread refused later
+/// panicked the task that asked for it, and the command exited 101, a crash to its caller
+/// (#2627).
+fn exit_when_a_thread_cannot_start() {
     let before = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|panic| {
-        // `writeln!`, not `eprintln!`: that one panics when stderr's reader is gone.
-        let _ = writeln!(
-            std::io::stderr(),
-            "Error: fcvm could not start its worker threads: {panic}"
-        );
-        std::process::exit(1);
+    std::panic::set_hook(Box::new(move |panic| {
+        if panic
+            .payload_as_str()
+            .is_some_and(|message| message.starts_with(THREAD_REFUSED))
+        {
+            // `writeln!`, not `eprintln!`: that one panics when stderr's reader is gone.
+            let _ = writeln!(
+                std::io::stderr(),
+                "Error: fcvm could not start its worker threads: {panic}"
+            );
+            std::process::exit(1);
+        }
+        before(panic);
     }));
-    let runtime = build_runtime_with(cmd, env.as_deref(), cpus);
-    std::panic::set_hook(before);
-    runtime
 }
 
 fn build_runtime_with(
