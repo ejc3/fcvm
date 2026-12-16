@@ -485,18 +485,52 @@ pub async fn ext4_disk_image(
 
 /// The Firecracker process that fcvm process `fcvm_pid` has started, if it has one now.
 pub fn firecracker_child_of(fcvm_pid: u32) -> Option<u32> {
-    std::fs::read_dir(format!("/proc/{fcvm_pid}/task"))
-        .ok()?
-        .filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("children")).ok())
-        .flat_map(|list| {
-            list.split_whitespace()
-                .filter_map(|pid| pid.parse::<u32>().ok())
-                .collect::<Vec<_>>()
+    firecracker_children(fcvm_pid).into_iter().next()
+}
+
+/// Every process's PID and its parent's, from `/proc/<pid>/stat`. A process that exits
+/// during the scan is left out.
+fn parent_pids() -> Vec<(u32, u32)> {
+    std::fs::read_dir("/proc")
+        .expect("reading /proc")
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+        .filter_map(|pid| {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            // The command name can hold spaces and parentheses; the fields after the
+            // last ')' are the state, then the parent's PID.
+            let (_, rest) = stat.rsplit_once(')')?;
+            Some((pid, rest.split_whitespace().nth(1)?.parse().ok()?))
         })
-        .find(|pid| {
-            std::fs::read_to_string(format!("/proc/{pid}/comm"))
-                .is_ok_and(|comm| comm.starts_with("firecracker"))
-        })
+        .collect()
+}
+
+/// The processes whose parent is `parent`, found by the parent PID in each process's
+/// `/proc/<pid>/stat`. Tests never read `/proc/<pid>/task/<tid>/children`: a kernel built
+/// without `CONFIG_PROC_CHILDREN` has no such file, and a test that took its absence for
+/// "no children" failed for that alone (#2605). `no_test_reads_the_proc_children_file`
+/// (tests/test_proc_children.rs) holds every test to this.
+pub fn children_of(parent: u32) -> Vec<u32> {
+    parent_pids()
+        .into_iter()
+        .filter(|&(_, ppid)| ppid == parent)
+        .map(|(pid, _)| pid)
+        .collect()
+}
+
+/// Every process below `pid` (not `pid` itself), from one scan of `/proc`.
+pub fn descendants_of(pid: u32) -> Vec<u32> {
+    let all = parent_pids();
+    let mut found = Vec::new();
+    let mut queue = vec![pid];
+    while let Some(parent) = queue.pop() {
+        for &(child, ppid) in &all {
+            if ppid == parent {
+                found.push(child);
+                queue.push(child);
+            }
+        }
+    }
+    found
 }
 
 /// The NUMA policy of process `pid`'s largest mapping (`/proc/<pid>/numa_maps`) and the file

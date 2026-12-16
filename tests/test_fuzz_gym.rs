@@ -806,36 +806,21 @@ impl Started {
 
     /// Record the helpers now under `pid`, for the teardown oracle.
     fn track(&mut self, pid: u32) {
-        let mut stack = vec![pid];
-        while let Some(p) = stack.pop() {
-            let Ok(tasks) = std::fs::read_dir(format!("/proc/{p}/task")) else {
-                continue;
-            };
-            for task in tasks.flatten() {
-                let children =
-                    std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
-                for child in children
-                    .split_whitespace()
-                    .filter_map(|c| c.parse::<u32>().ok())
-                {
-                    let comm =
-                        std::fs::read_to_string(format!("/proc/{child}/comm")).unwrap_or_default();
-                    let comm = comm.trim();
-                    if [
-                        "firecracker",
-                        "cloud-hyperviso",
-                        "pasta",
-                        "sleep",
-                        "unshare",
-                    ]
-                    .iter()
-                    .any(|c| comm.starts_with(c))
-                    {
-                        if let Some(start) = fcvm::utils::process_start_time(child) {
-                            self.helpers.push((child, start, comm.to_string()));
-                        }
-                    }
-                    stack.push(child);
+        for child in common::descendants_of(pid) {
+            let comm = std::fs::read_to_string(format!("/proc/{child}/comm")).unwrap_or_default();
+            let comm = comm.trim();
+            if [
+                "firecracker",
+                "cloud-hyperviso",
+                "pasta",
+                "sleep",
+                "unshare",
+            ]
+            .iter()
+            .any(|c| comm.starts_with(c))
+            {
+                if let Some(start) = fcvm::utils::process_start_time(child) {
+                    self.helpers.push((child, start, comm.to_string()));
                 }
             }
         }

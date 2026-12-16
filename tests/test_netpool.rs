@@ -568,18 +568,10 @@ impl Pool {
 
     /// The pool's child processes: its holders and pastas.
     fn children(&self) -> Vec<i32> {
-        let mut children = Vec::new();
-        for task in std::fs::read_dir(format!("/proc/{}/task", self.pid))
-            .unwrap()
-            .flatten()
-        {
-            let list = std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
-            children.extend(
-                list.split_whitespace()
-                    .map(|pid| pid.parse::<i32>().unwrap()),
-            );
-        }
-        children
+        common::children_of(self.pid)
+            .into_iter()
+            .map(|pid| pid as i32)
+            .collect()
     }
 
     /// SIGTERM the pool, wait for it to destroy its namespaces, remove its data directory.
@@ -1114,21 +1106,7 @@ fn sockets_of(pid: u32) -> Vec<String> {
 /// `pid` and every process below it.
 fn tree_of(pid: u32) -> Vec<u32> {
     let mut tree = vec![pid];
-    let mut next = 0;
-    while next < tree.len() {
-        let Ok(tasks) = std::fs::read_dir(format!("/proc/{}/task", tree[next])) else {
-            next += 1;
-            continue;
-        };
-        for task in tasks.flatten() {
-            let list = std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
-            tree.extend(
-                list.split_whitespace()
-                    .map(|child| child.parse::<u32>().unwrap()),
-            );
-        }
-        next += 1;
-    }
+    tree.extend(common::descendants_of(pid));
     tree
 }
 
@@ -1161,20 +1139,8 @@ fn tun_fds_of(pid: u32) -> Vec<bool> {
 
 /// The Firecracker process that is a child of the fcvm process `pid`.
 fn vmm_of(pid: u32) -> u32 {
-    for task in std::fs::read_dir(format!("/proc/{pid}/task"))
-        .unwrap()
-        .flatten()
-    {
-        let list = std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
-        for child in list.split_whitespace() {
-            let comm = std::fs::read_to_string(format!("/proc/{child}/comm")).unwrap_or_default();
-            // The binary is named after its build (`firecracker-<hash>.bin`).
-            if comm.trim().starts_with("firecracker") {
-                return child.parse().unwrap();
-            }
-        }
-    }
-    panic!("fcvm {pid} has no firecracker child");
+    common::firecracker_child_of(pid)
+        .unwrap_or_else(|| panic!("fcvm {pid} has no firecracker child"))
 }
 
 /// A data directory with a pool and one snapshot of a healthy nginx VM to clone.
