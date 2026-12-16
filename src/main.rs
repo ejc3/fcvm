@@ -113,13 +113,17 @@ async fn run(cli: cli::Cli) -> Result<()> {
         Commands::Setup(_) => {
             // Setup handles its own path initialization after loading config
         }
+        // It runs the fcvm beside it, and reads and writes the same folders as that one.
+        Commands::Fleet(cli::FleetArgs {
+            cmd: cli::FleetCommand::Agent(_),
+        }) => paths::init_from_config()?,
         Commands::Completions(_)
         | Commands::Fleet(_)
         | Commands::Gpu(_)
         | Commands::Vm(cli::VmArgs {
             cmd: cli::VmCommands::NsHelper(_),
         }) => {
-            // Shell completions, the fleet control plane, the GPU pool commands and the
+            // Shell completions, the rest of the fleet, the GPU pool commands and the
             // raw VM's namespace helper don't need config
             paths::init_with_defaults();
         }

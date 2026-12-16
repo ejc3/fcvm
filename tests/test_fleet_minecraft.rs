@@ -1315,6 +1315,75 @@ async fn an_agent_given_a_gold_snapshot_makes_none_and_needs_no_podman() {
         .unwrap();
 }
 
+/// An agent given its image as a file, as `fcvm fleet agent` starts it: the copy it takes is in
+/// the image cache of the configured `assets_dir`, where the fcvm it runs looks for it, and the
+/// gold VM boots that copy.
+///
+/// RED BEFORE THE FIX: the agent copied the image to /mnt/fcvm-btrfs whatever the config said,
+/// and in a container, where nobody can write there, it stopped with "Permission denied".
+#[tokio::test]
+async fn an_agent_keeps_a_given_image_in_the_configured_assets_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let (snaps, assets) = (path.join("snapshots"), path.join("assets"));
+    std::fs::create_dir_all(&snaps).unwrap();
+    std::fs::create_dir_all(path.join("config/fcvm")).unwrap();
+    let config = include_str!("../rootfs-config.toml");
+    let line = "assets_dir = \"/mnt/fcvm-btrfs\"\n";
+    assert_eq!(config.matches(line).count(), 1);
+    std::fs::write(
+        path.join("config/fcvm/rootfs-config.toml"),
+        config.replace(line, &format!("assets_dir = \"{}\"\n", assets.display())),
+    )
+    .unwrap();
+    let image = path.join("image.tar");
+    let mut archive = tar::Builder::new(std::fs::File::create(&image).unwrap());
+    for (name, bytes) in [
+        (
+            "config.json",
+            r#"{"config":{"Labels":{"fcvm.minecraft.server":"Given"}}}"#,
+        ),
+        (
+            "manifest.json",
+            r#"[{"Config":"config.json","RepoTags":["localhost/mc:1"]}]"#,
+        ),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(bytes.len() as u64);
+        header.set_mode(0o644);
+        archive
+            .append_data(&mut header, name, bytes.as_bytes())
+            .unwrap();
+    }
+    archive.finish().unwrap();
+    let fcvm = wrapper(path, &snaps, &[]);
+    let (base, listeners) = ports_in_a_row(2).await;
+    drop(listeners);
+    let mut child = rootless_agent(&fcvm, Path::new("/nonexistent/podman"), &snaps, base)
+        .env("FCVM_CONFIG_DIR", path.join("config"))
+        .arg("--minecraft=1")
+        .arg(format!(
+            "--minecraft-image=docker-archive:{}",
+            image.display()
+        ))
+        .spawn()
+        .unwrap();
+    let end = tokio::time::Instant::now() + Duration::from_secs(30);
+    let args = loop {
+        if let Ok(args) = std::fs::read_to_string(path.join("args-mc-gold")) {
+            if args.contains("docker-archive:") {
+                break args;
+            }
+        }
+        let ended = child.try_wait().unwrap();
+        assert!(ended.is_none(), "the agent stopped: {ended:?}");
+        assert!(tokio::time::Instant::now() < end, "no gold VM in 30 s");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let cache = format!("docker-archive:{}/image-cache/", assets.display());
+    assert!(args.contains(&cache), "{args}");
+}
+
 /// A gold snapshot whose network or TLS this agent's servers cannot take is refused at start.
 #[test]
 fn a_given_gold_snapshot_must_match_the_agents_network() {
