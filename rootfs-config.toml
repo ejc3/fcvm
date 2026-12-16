@@ -256,32 +256,32 @@ commit = "41e5ae726f0a4a97da12bdf7db4003b7327b9a83"
 repo = "ejc3/fcvm"
 
 [[vmm_artifacts.files]]
-name = "cloud-hypervisor-184bd44bb193.bin"
-commit = "a42bc5231d447ac3c2dd852e0218b2850bc6e95c"
-arch = "x86_64"
-libc = "libc-2.39"
-sha256 = "9c2b2f78b55934ad32fd4355a7fe570a14bf0133ca531e9c111873029d807cf7"
-
-[[vmm_artifacts.files]]
-name = "cloud-hypervisor-41b129c5dd7a.bin"
-commit = "a42bc5231d447ac3c2dd852e0218b2850bc6e95c"
+name = "cloud-hypervisor-0d189ae296af.bin"
+commit = "41e5ae726f0a4a97da12bdf7db4003b7327b9a83"
 arch = "x86_64"
 libc = "libc-2.36"
-sha256 = "83d3b827edbcd0c07b7a6b443a587c07fb0236bf5c9f25f2512cbc3cc2f10159"
+sha256 = "c5578c53042d1990f7fcde0616a9510096f21aab1f0a058cfb26e8007af09d96"
 
 [[vmm_artifacts.files]]
-name = "cloud-hypervisor-5143650bd9c5.bin"
-commit = "a42bc5231d447ac3c2dd852e0218b2850bc6e95c"
-arch = "aarch64"
-libc = "libc-2.36"
-sha256 = "6701bf1cfa5e5acf510725198d274248aec504718e5f3c3ab44215b7ade33b70"
-
-[[vmm_artifacts.files]]
-name = "cloud-hypervisor-7d6f676fc316.bin"
-commit = "a42bc5231d447ac3c2dd852e0218b2850bc6e95c"
+name = "cloud-hypervisor-6c3724249c10.bin"
+commit = "41e5ae726f0a4a97da12bdf7db4003b7327b9a83"
 arch = "aarch64"
 libc = "libc-2.39"
-sha256 = "b82468234de17029f06aa59d6f9e54824ca8d996dbee929abf289482d9a46ad0"
+sha256 = "03881b590a9793256da0c3e21ed5975cfe705d66914c1883b96543f90f3823a1"
+
+[[vmm_artifacts.files]]
+name = "cloud-hypervisor-e3a03858281c.bin"
+commit = "41e5ae726f0a4a97da12bdf7db4003b7327b9a83"
+arch = "aarch64"
+libc = "libc-2.36"
+sha256 = "83aaa51889b3667868e0f69f8ff027bd119c7b4c1f7fc94879338a1fff89b5a2"
+
+[[vmm_artifacts.files]]
+name = "cloud-hypervisor-f32c26abe8b7.bin"
+commit = "41e5ae726f0a4a97da12bdf7db4003b7327b9a83"
+arch = "x86_64"
+libc = "libc-2.39"
+sha256 = "596e7983b40491a91a945ee604bc8672ed22a04f8455963feb60fa47f6d471d9"
 
 [[vmm_artifacts.files]]
 name = "container-runtime-bebd9c98acad-aarch64.tar.xz"
