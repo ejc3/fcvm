@@ -50,13 +50,38 @@ const STORE_CHOWNED: &str = "fcvm-store-chowned";
 /// image set it.
 #[tokio::test]
 async fn test_localhost_overlay_mode_with_user_runs_on_the_store() -> Result<()> {
-    run_on_the_store("1000:1000", "localhost-overlay-user-store").await
-}
-
-async fn run_on_the_store(user: &str, suffix: &str) -> Result<()> {
+    let suffix = "localhost-overlay-user-store";
     let image_name = image_name_for_suffix(suffix);
     build_marker_image(&image_name, suffix).await?;
+    run_on_the_store(&image_name, "1000:1000", suffix).await
+}
 
+/// A podman store given as a file runs as the image it holds, on a host whose podman does not
+/// have that image: the tag is removed before the run, so nothing can come from it.
+#[tokio::test]
+async fn test_podman_store_file_runs_without_the_image_on_the_host() -> Result<()> {
+    let suffix = "podman-store-file";
+    let image_name = image_name_for_suffix(suffix);
+    build_marker_image(&image_name, suffix).await?;
+    // build_storage_image runs mkfs.ext4 by name from /usr/sbin, which fcvm's main puts on
+    // PATH and a test binary does not.
+    fcvm::utils::ensure_sbin_on_path();
+    let dir = tempfile::tempdir_in("/mnt/fcvm-btrfs").context("creating the store's dir")?;
+    let (archive, store) = (dir.path().join("image.tar"), dir.path().join("store.ext4"));
+    let id = podman_image_id(&image_name).await?;
+    fcvm::commands::podman::export_image_archive(&id, &image_name, &archive, None).await?;
+    fcvm::commands::podman::build_storage_image(&archive, &store).await?;
+    let untagged = tokio::process::Command::new("podman")
+        .args(["untag", &image_name])
+        .output()
+        .await?;
+    anyhow::ensure!(untagged.status.success(), "podman untag: {untagged:?}");
+    let image = format!("podman-store:{}", store.display());
+    run_on_the_store(&image, "1000:1000", suffix).await
+}
+
+/// Run `image` in overlay mode as `user` and check that its files are in the store alone.
+async fn run_on_the_store(image: &str, user: &str, suffix: &str) -> Result<()> {
     let (vm_name, _, _, _) = common::unique_names(suffix);
     let args = [
         "podman",
@@ -67,7 +92,7 @@ async fn run_on_the_store(user: &str, suffix: &str) -> Result<()> {
         "overlay",
         "--user",
         user,
-        &image_name,
+        image,
     ];
     let (mut child, fcvm_pid) = common::spawn_fcvm(&args).await.context("spawning fcvm")?;
 
