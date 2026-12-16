@@ -1805,7 +1805,7 @@ pub async fn inspect_image(podman: &Path, image: &str, image_cache_dir: &Path) -
             let archive = crate::commands::podman::cached_image_archive(&given, &cache)?;
             let mut labels = crate::image_archive::read(&archive)?.labels;
             Ok(Image {
-                run: crate::image_archive::name_of(&archive),
+                run: crate::image_archive::name_of(&archive)?,
                 id: crate::utils::image_disk_digest(&archive)?,
                 server: labels.remove(SERVER_LABEL),
             })
