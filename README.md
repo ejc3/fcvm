@@ -798,6 +798,12 @@ or on a host without cgroup2.
 | **Btrfs** | `--image-mode btrfs` | Native btrfs subvolumes, reflink-copied per VM |
 | **Archive** | `--image-mode archive` | Docker tar archive, `podman load` at boot (slowest) |
 
+An image can also be given as a file, and then the host needs no podman. `docker-archive:FILE`
+is what `podman save` writes; the guest loads it at boot. `podman-store:FILE` is an ext4 image of
+a podman store (`overlay/`, `overlay-images/`, `overlay-layers/`) that holds one image; the guest
+mounts it, as in overlay mode, and loads nothing. Its files must have the ids they have in the
+container, which they have when root or `podman unshare mkfs.ext4 -d` writes the image.
+
 Btrfs mode requires a btrfs kernel profile: `./fcvm setup --kernel-profile btrfs --build-kernels`
 
 ### Guest OS and Kernel

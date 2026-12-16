@@ -3183,6 +3183,16 @@ pub fn ensure_sbin_on_path() {
     }
 }
 
+/// A command for `tool`, found in the sbin directories too when PATH does not name them. For
+/// code that a unit test runs without fcvm's `main`, which repairs PATH for the whole process.
+pub(crate) fn sbin_command(tool: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(tool);
+    if let Some(path) = path_with_sbin(&std::env::var("PATH").unwrap_or_default()) {
+        command.env("PATH", path);
+    }
+    command
+}
+
 /// How many mappings this host lets a process have (`vm.max_map_count`).
 pub(crate) fn read_max_map_count() -> anyhow::Result<u64> {
     const PATH: &str = "/proc/sys/vm/max_map_count";
