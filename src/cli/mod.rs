@@ -43,8 +43,9 @@ pub const SNAPSHOT_CREATE_WORKERS: usize = 2;
 /// blocking pool.
 ///
 /// Without a cap each such process has a thread per CPU. A container that shows 174 CPUs and
-/// allows 2,048 processes ran out of them with 16 VMs taking turns on it.
-pub const MAX_WORKERS: usize = 16;
+/// allows 2,048 processes ran out of them with 16 VMs taking turns on it. With 16 workers small
+/// reads through a volume were 3% slower than with 192, with 32 they were not.
+pub const MAX_WORKERS: usize = 32;
 
 /// The most worker threads for `snapshot serve`. Its workers copy the pages its clones fault
 /// on, so more of them serve more clones at the same moment. One serve has all the clones of
