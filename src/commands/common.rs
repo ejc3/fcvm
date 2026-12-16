@@ -3125,6 +3125,8 @@ pub struct SnapshotRestoreConfig {
     pub extra_disks: Vec<crate::storage::snapshot::SnapshotExtraDisk>,
     /// Snapshot directory for extra disk source files
     pub snapshot_dir: Option<PathBuf>,
+    /// Run the VM on the snapshot's own disk file (`--take-cached-disk`).
+    pub cached_disk: Option<crate::storage::cached_disk::CachedDisk>,
     /// The Cloud Hypervisor build that wrote the snapshot, as its metadata records it
     /// (`SnapshotMetadata::cloud_hypervisor_version`). A Cloud Hypervisor restore refuses a
     /// snapshot another build wrote; a Firecracker restore does not read it.
@@ -4650,6 +4652,12 @@ async fn prepare_clone_substrate(
     if let Err(error) = extra_disks_result {
         cleanup_failed_clone_holder(&mut holder_child, "copying clone extra disks").await;
         return Err(error);
+    }
+    if let Some(cached_disk) = &restore_config.cached_disk {
+        if let Err(error) = cached_disk.take(&restore_config.source_disk_path, &rootfs_path) {
+            cleanup_failed_clone_holder(&mut holder_child, "taking the snapshot's disk").await;
+            return Err(error);
+        }
     }
 
     Ok(CloneSubstrate {
