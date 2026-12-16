@@ -259,6 +259,11 @@ pub struct FleetStartsDemoArgs {
     #[arg(long)]
     pub remember_store: Option<std::path::PathBuf>,
 
+    /// Optional tmpfs directory passed to `fcvm snapshot create --memory-dir` in Remember mode
+    /// so stateful lineage snapshots write memory in RAM with zero btrfs transaction commits
+    #[arg(long)]
+    pub remember_memory_dir: Option<std::path::PathBuf>,
+
     /// Max concurrent in-flight clones per store (admission control)
     #[arg(long, default_value_t = 128)]
     pub max_inflight_per_store: usize,

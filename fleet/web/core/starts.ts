@@ -112,6 +112,8 @@ export interface StartsEngineState {
   digestsMismatched: number;
   /** Rolling per-second FNV-64 accumulators (handles ticks straddling a second boundary). */
   accumBySec: Map<number, { digest: bigint; count: number }>;
+  /** Coordinator unix second when the client first connected (pre-connect/connect seconds are partial). */
+  connectedCoordSec: number | null;
   /** All 1,000 Solari split-flap tiles. */
   tiles: TileFlapState[];
   /** Active Mode 2 stateful lineages keyed by tile index. */
@@ -166,6 +168,7 @@ export function createStartsState(): StartsEngineState {
     digestsMatched: 0,
     digestsMismatched: 0,
     accumBySec: new Map(),
+    connectedCoordSec: null,
     tiles,
     lineages: new Map(),
     pending: [],
@@ -240,6 +243,9 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
   }
 
   if (frame.kind === "keyframe") {
+    if (state.connectedCoordSec === null && frame.baseUs > 0) {
+      state.connectedCoordSec = Math.floor(frame.baseUs / 1_000_000);
+    }
     state.sceneId = frame.sceneId;
     const n = Math.min(BOARD_TILES, frame.cols * frame.rows);
     for (let i = 0; i < n; i++) {
@@ -274,6 +280,8 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
   if (frame.kind === "summary") {
     const isFirstPartialSec = state.lastSummary === null;
     const s = frame.summary;
+    const isConnectPartial =
+      isFirstPartialSec || (state.connectedCoordSec !== null && s.secUnix <= state.connectedCoordSec);
     state.lastSummary = s;
     state.sceneId = s.sceneId;
     state.rateHistory.push(s.verifiedCount);
@@ -284,7 +292,7 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
     if (acc && acc.count > 0) {
       if (acc.digest === s.digestFnv64 && acc.count === s.verifiedCount) {
         state.digestsMatched += 1;
-      } else if (!isFirstPartialSec) {
+      } else if (!isConnectPartial) {
         state.digestsMismatched += 1;
       }
       state.accumBySec.delete(s.secUnix);

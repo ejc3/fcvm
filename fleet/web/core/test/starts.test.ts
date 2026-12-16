@@ -232,4 +232,111 @@ describe("starts binary protocol", () => {
       expect(visualCellToTile(p.col, p.row, true)).toBe(tile);
     }
   });
+
+  it("does not count partial pre-connect or connect-second summaries as digest mismatches", () => {
+    const state = createStartsState();
+    // Client connects mid-second S=100 (at 100.400s).
+    ingestStreamFrame(state, {
+      kind: "keyframe",
+      mode: "ping",
+      flags: 0,
+      seq: 1,
+      baseUs: 100_400_000,
+      cols: BOARD_COLS,
+      rows: BOARD_ROWS,
+      sceneId: 0,
+      board: new Uint8Array(BOARD_TILES * 4),
+      lineages: [],
+    });
+    // Late record from S-1=99 arrives, followed by S-1 summary covering more records from before connect.
+    ingestStreamFrame(state, {
+      kind: "tick",
+      mode: "ping",
+      flags: 0,
+      seq: 2,
+      baseUs: 100_420_000,
+      records: [sampleRec({ tStartDu: -490_000, dReady10us: 3000, dPongUs: 200 })],
+    });
+    ingestStreamFrame(state, {
+      kind: "summary",
+      mode: "ping",
+      flags: 0,
+      seq: 3,
+      baseUs: 100_420_000,
+      summary: {
+        secUnix: 99,
+        verifiedCount: 50,
+        failedCount: 0,
+        p50StartToPongUs: 30_200,
+        p99StartToPongUs: 40_000,
+        p50PongRttUs: 200,
+        beatErrP50Us: 0,
+        beatErrP99Us: 0,
+        digestFnv64: 0xdeadbeefn,
+        activeHosts: 1,
+        sceneId: 0,
+      },
+    });
+    // Now partial second S=100 (where client only saw records from .400..999) closes.
+    ingestStreamFrame(state, {
+      kind: "tick",
+      mode: "ping",
+      flags: 0,
+      seq: 4,
+      baseUs: 100_500_000,
+      records: [sampleRec({ tStartDu: -40_000, dReady10us: 3000, dPongUs: 200 })],
+    });
+    ingestStreamFrame(state, {
+      kind: "summary",
+      mode: "ping",
+      flags: 0,
+      seq: 5,
+      baseUs: 101_200_000,
+      summary: {
+        secUnix: 100,
+        verifiedCount: 60,
+        failedCount: 0,
+        p50StartToPongUs: 30_200,
+        p99StartToPongUs: 40_000,
+        p50PongRttUs: 200,
+        beatErrP50Us: 0,
+        beatErrP99Us: 0,
+        digestFnv64: 0xcafebaben,
+        activeHosts: 1,
+        sceneId: 0,
+      },
+    });
+    expect(state.digestsMismatched).toBe(0);
+
+    // A full post-connect second S=101 MUST still detect a real digest mismatch.
+    ingestStreamFrame(state, {
+      kind: "tick",
+      mode: "ping",
+      flags: 0,
+      seq: 6,
+      baseUs: 101_500_000,
+      records: [sampleRec({ tStartDu: -40_000, dReady10us: 3000, dPongUs: 200 })],
+    });
+    ingestStreamFrame(state, {
+      kind: "summary",
+      mode: "ping",
+      flags: 0,
+      seq: 7,
+      baseUs: 102_200_000,
+      summary: {
+        secUnix: 101,
+        verifiedCount: 1,
+        failedCount: 0,
+        p50StartToPongUs: 30_200,
+        p99StartToPongUs: 40_000,
+        p50PongRttUs: 200,
+        beatErrP50Us: 0,
+        beatErrP99Us: 0,
+        digestFnv64: 0x12345678n,
+        activeHosts: 1,
+        sceneId: 0,
+      },
+    });
+    expect(state.digestsMismatched).toBe(1);
+  });
 });
