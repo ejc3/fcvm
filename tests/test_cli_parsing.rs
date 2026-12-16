@@ -530,11 +530,12 @@ fn a_command_refused_a_blocking_pool_thread_exits() {
     let dir = tempfile::tempdir().expect("make a directory");
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))
         .expect("open the directory");
+    // fcvm reads `$FCVM_CONFIG_DIR/fcvm/rootfs-config.toml`.
     let config_dir = dir.path().join("config");
-    std::fs::create_dir(&config_dir).expect("make the config directory");
+    std::fs::create_dir_all(config_dir.join("fcvm")).expect("make the config directory");
     std::fs::copy(
         fcvm::setup::rootfs::find_config_file(None).expect("find the config"),
-        config_dir.join("rootfs-config.toml"),
+        config_dir.join("fcvm").join("rootfs-config.toml"),
     )
     .expect("copy the config");
     let data_dir = dir.path().join("data");
