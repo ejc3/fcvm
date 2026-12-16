@@ -1139,6 +1139,7 @@ fn snapshot_restore_args(
         name: Some(args.name.clone()),
         rootless_stack: args.rootless_stack,
         exec: None,
+        take_cached_disk: false,
         no_dirty_tracking: false, // podman needs dirty tracking for later snapshots
         no_swap: args.no_swap,
         confine: args.confine,

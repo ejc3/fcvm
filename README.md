@@ -121,6 +121,15 @@ Snapshot a running VM and restore clones from it. Two modes: UFFD (memory server
 ./fcvm snapshot run --pid <serve_pid> --exec "curl localhost"
 ```
 
+A clone's disk is a copy-on-write copy of the snapshot's, and Linux caches a file by its
+inode, so the clone's reads start with nothing in memory, even right after a `snapshot
+import` has left the whole disk there. `snapshot run --snapshot <TAG> --take-cached-disk`
+gives the clone the snapshot's own file and leaves the snapshot the copy. Use it on a host
+that restores a snapshot once. The clone keeps a copy, with a warning, while another command
+uses the snapshot, when another user owns the disk, or when the snapshot is in a btrfs
+subvolume of its own, where fcvm puts it on btrfs when it can. On overlayfs, as in most
+containers, there are no subvolumes and the exchange works.
+
 A clone inherits the snapshot's port mappings, host address included. An address and
 port belong to one VM at a time, so a clone of a VM published on a host address fails
 to start with "Address already in use" while its source or another clone runs.
