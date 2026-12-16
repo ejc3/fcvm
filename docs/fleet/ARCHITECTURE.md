@@ -526,8 +526,10 @@ browser: IVS web player; the overlay drawn from the state in effect at the shown
 - **Every viewer has a broadcast toggle.** A seated viewer may switch to the broadcast and
   back; switching does not give up the seat.
 - **A late viewer**, one that connects while all N seats are held, is admitted to the
-  broadcast only. Its toggle is shown on and disabled, with the reason ("Direct streams are
-  full, so you are watching the broadcast"). It never receives a direct token, and
+  broadcast only. Its toggle is shown on and disabled, with the coordinator's reason ("Direct
+  streams are full.") and the page's "You are watching the broadcast." The reason names no
+  broadcast because Phones, Windows and Minecraft have none; those pages say their streams stay
+  dark until a seat is free. It never receives a direct token, and
   `claim_gpu` (a private GPU, also a direct stream) is refused to it.
 - **No promotion mid-session.** A late viewer stays on the broadcast for as long as its
   connection lasts. When a seat is free the coordinator says so in the admission message and
