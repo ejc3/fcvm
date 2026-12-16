@@ -19,12 +19,12 @@
 
 use crate::cli::FleetStartsDemoArgs;
 use anyhow::{bail, Context, Result};
-use axum::extract::ws::{Message, WebSocket};
+use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use axum::extract::{Query, State, WebSocketUpgrade};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
-use axum::Router;
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use fleet_starts::scenes::{
     diff_board_frames, remember_tile_index, render_scene_frame, REMEMBER_COUNT,
 };
@@ -50,6 +50,10 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::process::{Child, Command};
 use tokio::sync::{broadcast, mpsc, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, info, warn};
+
+/// Environment variable carrying the bearer token protecting `POST /admit-keys` on the private
+/// listener when supervised by `fcvm fleet agent`.
+pub const ADMIT_TOKEN_ENV: &str = "FCVM_STARTS_ADMIT_TOKEN";
 
 /// Solari color palette matching `fleet/web/core/starts-scenes.ts`.
 const PALETTE: [(u8, u8, u8); 8] = [
@@ -399,6 +403,11 @@ struct SharedEngine {
     tx: broadcast::Sender<Arc<Vec<u8>>>,
     active_hosts: u16,
     simulated: bool,
+    /// Optional bearer token protecting `POST /admit-keys` (set when supervised by the fleet agent).
+    admit_token: Mutex<Option<String>>,
+    /// Coordinator direct-stream admission keys (hex). `None` before the supervising agent posts
+    /// its first scene, `Some(vec![])` when admission is disabled, or `Some(keys)` when enabled.
+    admit_keys: std::sync::RwLock<Option<Vec<String>>>,
 }
 
 impl SharedEngine {
@@ -439,7 +448,17 @@ impl SharedEngine {
             tx,
             active_hosts,
             simulated,
+            admit_token: Mutex::new(None),
+            admit_keys: std::sync::RwLock::new(None),
         })
+    }
+
+    fn require_admit_token(&self, token: String) {
+        *self.admit_token.lock().unwrap() = Some(token);
+    }
+
+    fn set_admit_keys(&self, keys: Vec<String>) {
+        *self.admit_keys.write().unwrap() = Some(keys);
     }
 
     fn mark_keyframe_dirty(&self) {
@@ -2449,9 +2468,76 @@ async fn serve_ws(socket: WebSocket, engine: Arc<SharedEngine>) {
     writer.abort();
 }
 
+async fn post_admit_keys_handler(
+    headers: HeaderMap,
+    State(engine): State<Arc<SharedEngine>>,
+    Json(keys): Json<Vec<String>>,
+) -> StatusCode {
+    let required = engine.admit_token.lock().unwrap().clone();
+    if let Some(expected) = required {
+        let auth = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok());
+        if auth != Some(format!("Bearer {expected}").as_str()) {
+            return StatusCode::FORBIDDEN;
+        }
+    }
+    engine.set_admit_keys(keys);
+    StatusCode::OK
+}
+
+/// Public TLS listener `/starts/v1`: enforces coordinator admission before subscribing to the
+/// engine broadcast channel (so unverified or unseated connections never receive frames, never
+/// trigger microVM launches under `--idle-pause`, and cannot mutate board mode/scene).
+async fn admitted_ws_handler(
+    ws: WebSocketUpgrade,
+    State(engine): State<Arc<SharedEngine>>,
+) -> Response {
+    let supervised = engine.admit_token.lock().unwrap().is_some();
+    let keys = engine.admit_keys.read().unwrap().clone();
+    let keys = match keys {
+        Some(k) => k,
+        None if supervised => {
+            return (StatusCode::SERVICE_UNAVAILABLE, "no admission keys yet").into_response();
+        }
+        None => Vec::new(),
+    };
+    ws.max_message_size(crate::fleet::aggregate::MAX_VIEWER_MESSAGE)
+        .on_upgrade(move |mut socket| async move {
+            if !keys.is_empty() {
+                let first =
+                    tokio::time::timeout(crate::fleet::aggregate::ADMIT_WAIT, socket.recv()).await;
+                let token = match first {
+                    Ok(Some(Ok(Message::Text(t)))) => crate::fleet::aggregate::admit_message(&t),
+                    _ => None,
+                };
+                if !crate::fleet::aggregate::admitted(&keys, token.as_deref()) {
+                    let _ = socket
+                        .send(Message::Close(Some(CloseFrame {
+                            code: 1008,
+                            reason: "a direct token is required".into(),
+                        })))
+                        .await;
+                    return;
+                }
+            }
+            serve_ws(socket, engine).await;
+        })
+        .into_response()
+}
+
 fn build_router(engine: Arc<SharedEngine>) -> Router {
     Router::new()
         .route("/starts/v1", get(ws_handler))
+        .route("/starts/audit", get(audit_handler))
+        .route("/admit-keys", post(post_admit_keys_handler))
+        .route("/healthz", get(|| async { "ok" }))
+        .with_state(engine)
+}
+
+fn public_router(engine: Arc<SharedEngine>) -> Router {
+    Router::new()
+        .route("/starts/v1", get(admitted_ws_handler))
         .route("/starts/audit", get(audit_handler))
         .route("/healthz", get(|| async { "ok" }))
         .with_state(engine)
@@ -2681,6 +2767,11 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
     let fcvm_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("fcvm"));
     let engine =
         SharedEngine::new_with_simulated(stores.len().max(1) as u16, args.sim_unix_sock.is_some());
+    if let Ok(token) = std::env::var(ADMIT_TOKEN_ENV) {
+        if !token.is_empty() {
+            engine.require_admit_token(token);
+        }
+    }
     let run_id = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
 
     let snapshot = if args.sim_unix_sock.is_some() {
@@ -2748,7 +2839,7 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
         for addr in &args.tls_listen {
             let l = crate::fleet::aggregate::tls::TlsListener::bind(addr, certs.clone()).await?;
             info!(local = %l.address(), "starts-demo serving TLS");
-            let app = build_router(Arc::clone(&engine));
+            let app = public_router(Arc::clone(&engine));
             let addr = addr.clone();
             public.spawn(async move { (addr, axum::serve(l, app).await) });
         }
@@ -4310,5 +4401,114 @@ exit 1
             .join("starts-base")
             .join("config.json")
             .is_file());
+    }
+
+    #[tokio::test]
+    async fn public_router_enforces_direct_admission_before_subscribing() {
+        use crate::fleet::coord::admission::AdmitKey;
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+        let engine = SharedEngine::new_with_simulated(1, true);
+        engine.require_admit_token("secret-agent-token".into());
+
+        let pub_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pub_addr = pub_listener.local_addr().unwrap();
+        let pub_router = public_router(Arc::clone(&engine));
+        let pub_server = tokio::spawn(async move {
+            let _ = axum::serve(pub_listener, pub_router).await;
+        });
+
+        let priv_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let priv_addr = priv_listener.local_addr().unwrap();
+        let priv_router = build_router(Arc::clone(&engine));
+        let priv_server = tokio::spawn(async move {
+            let _ = axum::serve(priv_listener, priv_router).await;
+        });
+
+        let http = crate::tls_provider::client_builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+
+        // 1. Before any admission keys are posted, public /starts/v1 refuses with 503.
+        let pre = crate::tls_provider::ws_connect(format!("ws://{pub_addr}/starts/v1")).await;
+        assert!(
+            pre.is_err(),
+            "public /starts/v1 must refuse before admission keys arrive"
+        );
+
+        // 2. Wrong bearer token on POST /admit-keys is refused with 403.
+        let key = AdmitKey([7; 32]);
+        let bad_post = http
+            .post(format!("http://{priv_addr}/admit-keys"))
+            .bearer_auth("wrong-token")
+            .json(&vec![key.hex()])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_post.status(), StatusCode::FORBIDDEN);
+
+        // 3. Valid bearer posts admission keys.
+        let ok_post = http
+            .post(format!("http://{priv_addr}/admit-keys"))
+            .bearer_auth("secret-agent-token")
+            .json(&vec![key.hex()])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_post.status(), StatusCode::OK);
+
+        // 4. An unadmitted client sending a mode command is closed with 1008 without
+        // subscribing or changing board mode.
+        let (mut bad_ws, _) = crate::tls_provider::ws_connect(format!("ws://{pub_addr}/starts/v1"))
+            .await
+            .unwrap();
+        bad_ws
+            .send(WsMsg::Text(r#"{"type":"mode","mode":"show"}"#.into()))
+            .await
+            .unwrap();
+        let close_msg = tokio::time::timeout(Duration::from_secs(2), bad_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        match close_msg {
+            WsMsg::Close(Some(cf)) => assert_eq!(u16::from(cf.code), 1008),
+            other => panic!("expected Close(1008) for unadmitted client, got {other:?}"),
+        }
+        assert_eq!(engine.tx.receiver_count(), 0);
+        assert_eq!(engine.current_mode(), StartsMode::Ping);
+
+        // 5. An admitted client presenting a valid direct token subscribes and receives Keyframe.
+        let exp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 600;
+        let token = key.direct_token("v-1", exp);
+        let (mut ok_ws, _) = crate::tls_provider::ws_connect(format!("ws://{pub_addr}/starts/v1"))
+            .await
+            .unwrap();
+        ok_ws
+            .send(WsMsg::Text(
+                crate::fleet::aggregate::admit_first_message(&token).into(),
+            ))
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(2), ok_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let WsMsg::Binary(bytes) = first else {
+            panic!("expected initial binary Keyframe after valid admit token, got {first:?}");
+        };
+        let frame = StreamFrame::decode(&bytes).unwrap();
+        assert!(matches!(frame.payload, StreamPayload::Keyframe { .. }));
+        assert_eq!(engine.tx.receiver_count(), 1);
+
+        drop(ok_ws);
+        pub_server.abort();
+        priv_server.abort();
     }
 }

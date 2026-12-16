@@ -144,6 +144,13 @@ export function Starts({
 
   const fleetStarts = fleetState?.accepted?.starts ?? null;
   const fleetFamily = fleetState?.net.family ?? null;
+  const fleetAdmission = fleetState?.admission ?? null;
+  const directToken = fleetAdmission?.direct?.value ?? null;
+  const admissionBlocked =
+    startsUrl === null &&
+    fleetAdmission !== null &&
+    (fleetAdmission.locked || (fleetAdmission.verify && directToken === null));
+
   const { primaryStreamUrl, fallbackStreamUrl } = useMemo(() => {
     if (startsUrl !== null) {
       return {
@@ -151,7 +158,7 @@ export function Starts({
         fallbackStreamUrl: startsDirectUrl && startsDirectUrl !== startsUrl ? startsUrl : null,
       };
     }
-    if (!fleetStarts) {
+    if (admissionBlocked || !fleetStarts) {
       return { primaryStreamUrl: null, fallbackStreamUrl: null };
     }
     if (fleetFamily === "v4" && fleetStarts.v4_url) {
@@ -161,11 +168,17 @@ export function Starts({
       return { primaryStreamUrl: fleetStarts.url, fallbackStreamUrl: fleetStarts.v4_url };
     }
     return { primaryStreamUrl: fleetStarts.v4_url, fallbackStreamUrl: null };
-  }, [startsUrl, startsDirectUrl, fleetStarts?.url, fleetStarts?.v4_url, fleetFamily]);
+  }, [startsUrl, startsDirectUrl, admissionBlocked, fleetStarts?.url, fleetStarts?.v4_url, fleetFamily]);
 
   const client = useMemo(
-    () => new StartsClient(fallbackStreamUrl ?? primaryStreamUrl, primaryStreamUrl),
-    [fallbackStreamUrl, primaryStreamUrl],
+    () =>
+      new StartsClient(
+        fallbackStreamUrl ?? primaryStreamUrl,
+        primaryStreamUrl,
+        undefined,
+        startsUrl === null ? directToken : null,
+      ),
+    [fallbackStreamUrl, primaryStreamUrl, startsUrl, directToken],
   );
   const hud = useSyncExternalStore(client.subscribeHud, client.getHud, client.getHud);
   const reducedMotion = useMedia("(prefers-reduced-motion: reduce)");
@@ -340,7 +353,7 @@ export function Starts({
     const wantMusic = soundOn && !paused && hud.mode === "show" && hud.audioSyncActive && scene.hasMusic;
     audio.btOffsetMs = btOffsetMs;
     void audio.setEnabled(soundOn && !paused, wantMusic);
-  }, [soundOn, paused, hud.mode, hud.sceneId, hud.audioSyncActive, btOffsetMs]);
+  }, [client, soundOn, paused, hud.mode, hud.sceneId, hud.audioSyncActive, btOffsetMs]);
 
   const activeColor = FLAP_PALETTE[selectedColorIdx] ?? FLAP_PALETTE[0]!;
   const isPaintMode = hud.mode === "show" && hud.sceneId === 4;
@@ -538,6 +551,11 @@ export function Starts({
       </header>
 
       <main className="starts-main">
+        {fleetClient !== null && fleetSleep !== null && primaryStreamUrl !== null ? (
+          <div className="starts-sleep-bar" data-testid="starts-sleep-bar">
+            <WakeCard sleep={fleetSleep} onWake={() => void fleetClient.act("wake")} />
+          </div>
+        ) : null}
         <section className="starts-hero" aria-label="MicroVM throughput overview">
           <div className="starts-hero-copy">
             <div className="starts-hero-title-row">
@@ -678,10 +696,18 @@ export function Starts({
                         <span className="starts-wait-title">
                           {fleetState?.connection !== "open"
                             ? "Connecting to fleet coordinator…"
-                            : "Starting microVM board on fleet host…"}
+                            : fleetAdmission?.locked
+                              ? "All live seats are full"
+                              : fleetAdmission?.verify && directToken === null
+                                ? "Verification required for live stream"
+                                : "Starting microVM board on fleet host…"}
                         </span>
                         <span className="starts-wait-sub">
-                          The host wakes on demand and publishes a live dual-stack TLS stream once its base snapshot is ready.
+                          {fleetAdmission?.locked
+                            ? "Retrying automatically as soon as a direct stream seat opens."
+                            : fleetAdmission?.verify && directToken === null
+                              ? "Complete the check to connect to the live dual-stack microVM board."
+                              : "The host wakes on demand and publishes a live dual-stack TLS stream once its base snapshot is ready."}
                         </span>
                       </div>
                     )}

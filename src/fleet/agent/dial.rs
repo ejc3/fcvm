@@ -85,7 +85,7 @@ impl Replay {
             }
             "slot" => format!("slot/{}", s("id")),
             "aggregate" => "aggregate".into(),
-            "starts" => "starts".into(),
+            "starts" | "starts_stopped" => "starts".into(),
             "draining" => "draining".into(),
             "quarantine" => format!("quarantine/{}", s("sbdf")),
             // The Windows image's age and the gold snapshot's state: only the latest is true.
@@ -503,5 +503,10 @@ mod tests {
         let lines = r.lines();
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[1].contains(r#""type":"starts""#), "{lines:?}");
+        // A retraction replaces the replayed readiness report so reconnects do not re-advertise it.
+        r.note(r#"{"type":"starts_stopped"}"#);
+        let lines = r.lines();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].contains(r#""type":"starts_stopped""#), "{lines:?}");
     }
 }

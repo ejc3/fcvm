@@ -329,6 +329,11 @@
   backdrop-filter: blur(4px);
 }
 
+.starts-sleep-bar {
+  display: flex;
+  justify-content: center;
+}
+
 .starts-wait-card {
   display: flex;
   flex-direction: column;

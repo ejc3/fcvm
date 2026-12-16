@@ -2,7 +2,7 @@
   "config": {
     "names_published": true
   },
-  "description": "Starts mode: a host reports its starts-demo service with IPv6 and IPv4 SNI addresses; once DNS publishes starts-<host>-<token>, the snapshot view exposes both wss:// URLs on /starts/v1.",
+  "description": "Starts mode: two hosts report their starts-demo services with IPv6 and IPv4 SNI addresses; once DNS publishes starts-<host>-<token>, the snapshot view exposes dual-stack wss:// URLs on /starts/v1, and when the first host retracts with starts_stopped, the view switches immediately to the second host.",
   "events": [
     {
       "at": 1000,
@@ -22,11 +22,40 @@
       "type": "agent"
     },
     {
+      "at": 1100,
+      "host": "h2",
+      "msg": {
+        "arch": "x86_64",
+        "capacity": 1,
+        "gpus": [
+          {
+            "name": "T4",
+            "sbdf": "0000:00:1e.0"
+          }
+        ],
+        "host": "h2",
+        "type": "hello"
+      },
+      "type": "agent"
+    },
+    {
       "at": 1500,
       "host": "h1",
       "msg": {
         "ipv4": "192.0.2.10",
         "ipv6": "2001:db8::2000",
+        "stream_url": "ws://127.0.0.1:20310/starts/v1",
+        "type": "starts",
+        "v4_port": 443
+      },
+      "type": "agent"
+    },
+    {
+      "at": 1600,
+      "host": "h2",
+      "msg": {
+        "ipv4": "192.0.2.20",
+        "ipv6": "2001:db8:2::2000",
         "stream_url": "ws://127.0.0.1:20310/starts/v1",
         "type": "starts",
         "v4_port": 443
@@ -46,23 +75,55 @@
       },
       "slot": "starts-h1",
       "type": "published"
+    },
+    {
+      "at": 2100,
+      "names": {
+        "frame_url": "wss://starts-h2-efgh5678.tiles.example.test/starts/v1",
+        "frame_url_v4": "wss://starts-h2-efgh5678-v4.tiles.example.test/starts/v1",
+        "generation": 0,
+        "ipv4": "192.0.2.20",
+        "ipv6": "2001:db8:2::2000",
+        "label": "starts-h2-efgh5678",
+        "v4_port": 443
+      },
+      "slot": "starts-h2",
+      "type": "published"
+    },
+    {
+      "at": 2500,
+      "host": "h1",
+      "msg": {
+        "type": "starts_stopped"
+      },
+      "type": "agent"
     }
   ],
   "expect": [
     {
-      "after": 1,
+      "after": 3,
       "checks": {
         "/view/starts": null
       },
       "note": "unpublished host starts service is not exposed until DNS publishes its launch name"
     },
     {
-      "after": 2,
+      "after": 5,
       "checks": {
+        "/view/starts/host": "h1",
         "/view/starts/url": "wss://starts-h1-abcd1234.tiles.example.test/starts/v1",
         "/view/starts/v4_url": "wss://starts-h1-abcd1234-v4.tiles.example.test/starts/v1"
       },
-      "note": "published host starts service exposes dual-stack wss:// URLs on /starts/v1"
+      "note": "published host h1 is selected first with dual-stack wss:// URLs on /starts/v1"
+    },
+    {
+      "after": 6,
+      "checks": {
+        "/view/starts/host": "h2",
+        "/view/starts/url": "wss://starts-h2-efgh5678.tiles.example.test/starts/v1",
+        "/view/starts/v4_url": "wss://starts-h2-efgh5678-v4.tiles.example.test/starts/v1"
+      },
+      "note": "retracting h1 with starts_stopped immediately fails over snapshot.starts to h2"
     }
   ],
   "final_view": {
@@ -108,6 +169,11 @@
             "first_at": 1000,
             "last_at": 1000,
             "name": "h1"
+          },
+          {
+            "first_at": 1100,
+            "last_at": 1100,
+            "name": "h2"
           }
         ],
         "since": 0
@@ -115,8 +181,8 @@
       "ec2_instances": 0,
       "ec2_n": 0,
       "ec2_waiting": 0,
-      "fcvm_gpus": 1,
-      "gpus": 1,
+      "fcvm_gpus": 2,
+      "gpus": 2,
       "hosts": [
         {
           "arch": "x86_64",
@@ -128,6 +194,17 @@
             }
           ],
           "name": "h1"
+        },
+        {
+          "arch": "x86_64",
+          "draining": false,
+          "gpus": [
+            {
+              "name": "T4",
+              "sbdf": "0000:00:1e.0"
+            }
+          ],
+          "name": "h2"
         }
       ],
       "max_tiles": 100,
@@ -145,7 +222,9 @@
       },
       "standby": [],
       "standby_ready": 0,
-      "warming": []
+      "warming": [
+        "slot-2"
+      ]
     },
     "image_aspect": 1.7777777777777777,
     "layout": {
@@ -384,9 +463,9 @@
       "fcvm": null
     },
     "starts": {
-      "host": "h1",
-      "url": "wss://starts-h1-abcd1234.tiles.example.test/starts/v1",
-      "v4_url": "wss://starts-h1-abcd1234-v4.tiles.example.test/starts/v1"
+      "host": "h2",
+      "url": "wss://starts-h2-efgh5678.tiles.example.test/starts/v1",
+      "v4_url": "wss://starts-h2-efgh5678-v4.tiles.example.test/starts/v1"
     },
     "tiles": [
       {

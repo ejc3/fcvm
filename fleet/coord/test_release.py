@@ -1717,6 +1717,28 @@ class AttributionTests(unittest.TestCase):
                 time.monotonic() + 5,
                 smoke.Probe("starts", "starts", "v4"),
             )
+        # When admission is active, probe_tile must send {"admit": token} before prove_starts.
+        admit_sent = []
+        class AdmitSocket:
+            def __init__(self, url, opener=None):
+                self._msgs = [
+                    (2, keyframe),
+                    (1, json.dumps({"type": "sync_reply", "id": 1, "t_client_ms": 0, "t_coord_ms": 2000}).encode()),
+                    (2, tick),
+                ]
+            def send(self, msg):
+                admit_sent.append(msg)
+            def message(self, _deadline):
+                return self._msgs.pop(0)
+            def close(self):
+                pass
+        with patch.object(smoke, "Socket", AdmitSocket):
+            p = smoke.probe_tile("starts", "fcvm", tile, "v4", "direct-tok-1", "v-1", [])
+        self.assertTrue(p.ok, p.error)
+        self.assertTrue(
+            admit_sent and admit_sent[0] == {"admit": "direct-tok-1"},
+            f"expected first starts message to be admit token, got {admit_sent!r}",
+        )
 
     def test_the_summary_line_holds_digests_and_no_line_holds_an_id(self):
         clock, current = [0.0], [{"potato": {"capacity": 96, "host": "i-0example0host00b",

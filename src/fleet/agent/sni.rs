@@ -287,6 +287,12 @@ impl Front {
         r.insert(id.to_string(), port);
     }
 
+    /// Remove any backend route for `id`.
+    fn unroute(&self, id: &str) {
+        let mut r = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+        r.remove(id);
+    }
+
     /// The listener port of the place `name` is for.
     pub fn backend(&self, name: &str) -> Option<u16> {
         let id = place_of(name)?;
@@ -344,6 +350,12 @@ impl Front {
                     ipv4,
                     v4_port,
                 }
+            }
+            AgentMsg::StartsStopped => {
+                if let Some(id) = &self.starts_id {
+                    self.unroute(id);
+                }
+                AgentMsg::StartsStopped
             }
             other => other,
         }
@@ -679,6 +691,14 @@ mod tests {
         assert_eq!(
             front_with_starts.backend("starts-host-1-abcdefgh-v4.fcvm.dev"),
             Some(22224)
+        );
+        assert_eq!(
+            front_with_starts.publish(AgentMsg::StartsStopped),
+            AgentMsg::StartsStopped
+        );
+        assert_eq!(
+            front_with_starts.backend("starts-host-1-abcdefgh-v4.fcvm.dev"),
+            None
         );
         // A place with no IPv4 path keeps none, and other messages pass unchanged.
         assert_eq!(v4_port(&front.publish(report("slot-4", None))), None);

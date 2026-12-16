@@ -62,6 +62,7 @@ export function startsAuditUrl(coordUrl: string, secUnix: number): string {
 export class StartsClient {
   readonly state: StartsEngineState = createStartsState();
   private readonly candidates: readonly string[];
+  private readonly admitToken: string | null;
   private tryState: LiveTry = FIRST_LIVE_TRY;
   private readonly openDeadlineMs: number;
   url: string;
@@ -85,7 +86,13 @@ export class StartsClient {
   private hudListeners = new Set<() => void>();
   private hudCache: StartsHudSnapshot;
 
-  constructor(coordUrl: string | null, directUrl: string | null, openDeadlineMs = LIVE_OPEN_DEADLINE_MS) {
+  constructor(
+    coordUrl: string | null,
+    directUrl: string | null,
+    openDeadlineMs = LIVE_OPEN_DEADLINE_MS,
+    admitToken: string | null = null,
+  ) {
+    this.admitToken = admitToken;
     if (coordUrl === null && directUrl === null) {
       this.candidates = [];
       this.auditBaseCoordUrl = "";
@@ -257,6 +264,9 @@ export class StartsClient {
       this.hasConnectedOnce = true;
       this.tryState = { index: this.tryState.index, failedInRow: 0 };
       this.bestRttMs = Number.POSITIVE_INFINITY;
+      if (this.admitToken !== null) {
+        this.sendJson({ admit: this.admitToken });
+      }
       this.sendSync();
       this.syncTimer = setInterval(() => this.sendSync(), 2000);
       this.emitHud();

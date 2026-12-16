@@ -407,6 +407,9 @@ pub enum AgentMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         v4_port: Option<u16>,
     },
+    /// The host's Starts split-flap demo exited or failed to start; retract its published
+    /// endpoint so viewers fail over to any other host serving Starts.
+    StartsStopped,
     /// A GPU scrub finished (`ok`), or failed with `error`.
     Scrub {
         slot: String,

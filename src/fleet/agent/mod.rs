@@ -164,9 +164,17 @@ impl StartsCfg {
     }
 }
 
-/// Keep `argv` (`fcvm fleet starts-demo ...`; `--listen <listen>` is added) running.
-/// `on_ready` runs each time a started child answers `/healthz`.
-async fn supervise_starts(argv: Vec<String>, listen: String, on_ready: impl Fn() + Send + 'static) {
+/// Keep `argv` (`fcvm fleet starts-demo ...`; `--listen <listen>` is added) running, push the
+/// coordinator's admission keys from `scene_rx` whenever the child starts or the scene rotates,
+/// call `on_ready` when `/healthz` answers, and call `on_stopped` whenever a previously ready
+/// child exits or fails to restart so the coordinator retracts stale endpoints.
+async fn supervise_starts(
+    argv: Vec<String>,
+    listen: String,
+    mut scene_rx: watch::Receiver<Option<SharedScene>>,
+    on_ready: impl Fn() + Send + 'static,
+    on_stopped: impl Fn() + Send + 'static,
+) {
     let http = crate::tls_provider::client_builder()
         .no_proxy()
         .build()
@@ -175,12 +183,15 @@ async fn supervise_starts(argv: Vec<String>, listen: String, on_ready: impl Fn()
         "http://{}",
         crate::fleet::aggregate::child::connect_addr(&listen)
     );
+    let token = uuid::Uuid::new_v4().simple().to_string();
     let mut backoff = Duration::from_secs(1);
+    let mut reported_ready = false;
     loop {
         let started = std::time::Instant::now();
         let mut cmd = tokio::process::Command::new(&argv[0]);
         cmd.args(&argv[1..])
             .args(["--listen", &listen])
+            .env(crate::fleet::starts::ADMIT_TOKEN_ENV, &token)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::inherit())
             .stderr(std::process::Stdio::inherit())
@@ -190,6 +201,10 @@ async fn supervise_starts(argv: Vec<String>, listen: String, on_ready: impl Fn()
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!(cmd = ?argv, error = %e, "cannot start starts-demo");
+                if reported_ready {
+                    on_stopped();
+                    reported_ready = false;
+                }
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(30));
                 continue;
@@ -214,11 +229,67 @@ async fn supervise_starts(argv: Vec<String>, listen: String, on_ready: impl Fn()
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         if ready {
+            let keys = scene_rx
+                .borrow_and_update()
+                .as_ref()
+                .map(|s| s.admit_keys.clone());
+            if let Some(keys) = keys {
+                if let Err(e) = http
+                    .post(format!("{base}/admit-keys"))
+                    .bearer_auth(&token)
+                    .json(&keys)
+                    .send()
+                    .await
+                    .and_then(|r| r.error_for_status())
+                {
+                    tracing::warn!(error = %e, "admit keys not posted to starts-demo");
+                }
+            }
             on_ready();
-            let status = child.wait().await;
-            tracing::warn!(?status, "starts-demo exited");
+            reported_ready = true;
+            loop {
+                tokio::select! {
+                    status = child.wait() => {
+                        tracing::warn!(?status, "starts-demo exited");
+                        break;
+                    }
+                    changed = scene_rx.changed() => {
+                        if changed.is_err() {
+                            let _ = child.kill().await;
+                            if reported_ready {
+                                on_stopped();
+                            }
+                            return;
+                        }
+                        let keys = scene_rx
+                            .borrow_and_update()
+                            .as_ref()
+                            .map(|s| s.admit_keys.clone());
+                        if let Some(keys) = keys {
+                            if let Err(e) = http
+                                .post(format!("{base}/admit-keys"))
+                                .bearer_auth(&token)
+                                .json(&keys)
+                                .send()
+                                .await
+                                .and_then(|r| r.error_for_status())
+                            {
+                                tracing::warn!(error = %e, "admit keys not posted to starts-demo");
+                            }
+                        }
+                    }
+                }
+            }
+            if reported_ready {
+                on_stopped();
+                reported_ready = false;
+            }
         } else {
             let _ = child.kill().await;
+            if reported_ready {
+                on_stopped();
+                reported_ready = false;
+            }
         }
         if started.elapsed() >= Duration::from_secs(60) {
             backoff = Duration::from_secs(1);
@@ -1053,10 +1124,19 @@ where
         let (argv, listen) = s.command(&cfg.publish_ip);
         let stream_url = format!("ws://{}:{}/starts/v1", bracket(&cfg.frame_host), s.port);
         let report = s.report(stream_url);
-        let out = out.clone();
-        tokio::spawn(supervise_starts(argv, listen, move || {
-            let _ = out.send(report.clone());
-        }))
+        let out_ready = out.clone();
+        let out_stopped = out.clone();
+        tokio::spawn(supervise_starts(
+            argv,
+            listen,
+            scene_rx.clone(),
+            move || {
+                let _ = out_ready.send(report.clone());
+            },
+            move || {
+                let _ = out_stopped.send(AgentMsg::StartsStopped);
+            },
+        ))
     });
     let mut region: Option<fleet_core::tiling::Rect> = None;
     let mut placed: Vec<AssignSlot> = Vec::new();
@@ -1402,5 +1482,92 @@ mod tests {
             .unwrap();
         let phones = source.find("let phones = gpus.split_off").unwrap();
         assert!(refuse < phones, "refused before the GPUs are split");
+    }
+
+    #[tokio::test]
+    async fn supervise_starts_pushes_admit_keys_and_retracts_on_exit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Pick an ephemeral port, then release it for our fake child HTTP server.
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let dir = tempfile::tempdir().unwrap();
+        let keys_file = dir.path().join("admit-keys.txt");
+        let script = dir.path().join("fake-starts.py");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/usr/bin/env python3
+import http.server, os, sys, threading
+listen = sys.argv[sys.argv.index("--listen") + 1]
+host, port = listen.rsplit(":", 1)
+expected = "Bearer " + os.environ["FCVM_STARTS_ADMIT_TOKEN"]
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(n).decode()
+        if self.headers.get("Authorization") != expected:
+            self.send_response(403); self.end_headers(); return
+        with open({keys_file:?}, "w") as f: f.write(body)
+        self.send_response(200); self.end_headers()
+        threading.Timer(0.15, lambda: os._exit(0)).start()
+http.server.HTTPServer((host, int(port)), H).serve_forever()
+"#,
+                keys_file = keys_file.to_string_lossy()
+            ),
+        )
+        .unwrap();
+
+        let scene = fleet_core::protocol::SharedScene {
+            epoch_unix_ms: 0,
+            image_aspect: 16.0 / 9.0,
+            camera: vec![],
+            time_of_day: 0.5,
+            words: vec![],
+            lights: vec![],
+            admit_keys: vec!["01020304".into()],
+            weather: vec![],
+            mirror_keys: vec![],
+        };
+        let (scene_tx, scene_rx) = tokio::sync::watch::channel(Some(scene));
+        let ready_count = std::sync::Arc::new(AtomicUsize::new(0));
+        let stopped_count = std::sync::Arc::new(AtomicUsize::new(0));
+        let r_c = ready_count.clone();
+        let s_c = stopped_count.clone();
+
+        let sup = tokio::spawn(super::supervise_starts(
+            vec!["python3".into(), script.to_string_lossy().into_owned()],
+            format!("127.0.0.1:{port}"),
+            scene_rx,
+            move || {
+                r_c.fetch_add(1, Ordering::SeqCst);
+            },
+            move || {
+                s_c.fetch_add(1, Ordering::SeqCst);
+            },
+        ));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while stopped_count.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        sup.abort();
+        drop(scene_tx);
+
+        assert!(ready_count.load(Ordering::SeqCst) >= 1, "expected on_ready");
+        assert!(
+            stopped_count.load(Ordering::SeqCst) >= 1,
+            "expected on_stopped retraction when child exited"
+        );
+        let posted = std::fs::read_to_string(&keys_file).unwrap_or_default();
+        assert!(
+            posted.contains("01020304"),
+            "expected admit_keys posted, got {posted:?}"
+        );
     }
 }

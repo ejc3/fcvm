@@ -677,6 +677,15 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
                         h.starts_v4_port = *v4_port;
                     }
                 }
+                AgentMsg::StartsStopped => {
+                    if let Some(h) = state.fleet.hosts.get_mut(host) {
+                        h.starts_url = None;
+                        h.starts_ipv6 = None;
+                        h.starts_ipv4 = None;
+                        h.starts_v4_port = None;
+                        h.starts_published = None;
+                    }
+                }
                 AgentMsg::Scrub { ok, .. } => {
                     let c = &mut state.fleet.counters;
                     if *ok {

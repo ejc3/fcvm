@@ -1108,19 +1108,18 @@ def probe_tile(mode, half, tile, family, admit, viewer, resolvers, takeover=None
         connection = Socket(socket_url, opener=opener(family, resolvers))
         try:
             deadline = time.monotonic() + PROBE_SECONDS
+            if admit is not None:
+                connection.send({"admit": admit})
+            elif mode == "minecraft":
+                connection.send({"viewer": viewer})
             if mode == "starts":
                 probe.detail = prove_starts(connection, deadline, probe)
+            elif mode == "minecraft":
+                probe.detail = prove_view(connection, tile.get("slot"), deadline, probe)
+                if takeover:
+                    probe.detail.update(drive_round_trip(connection, deadline + 20, probe))
             else:
-                if admit is not None:
-                    connection.send({"admit": admit})
-                elif mode == "minecraft":
-                    connection.send({"viewer": viewer})
-                if mode == "minecraft":
-                    probe.detail = prove_view(connection, tile.get("slot"), deadline, probe)
-                    if takeover:
-                        probe.detail.update(drive_round_trip(connection, deadline + 20, probe))
-                else:
-                    probe.detail = prove_stream(connection, deadline, probe)
+                probe.detail = prove_stream(connection, deadline, probe)
         finally:
             connection.close()
         probe.ok = True
