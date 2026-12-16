@@ -516,6 +516,12 @@ async fn run_fcvm(
     Ok(text)
 }
 
+/// How long a save's `fcvm snapshot create` may take. It waits up to
+/// [`RESTORE_ACKNOWLEDGEMENT_WAIT_SECS`] for a restore and then takes 0.3 to 3 s. One that never
+/// returned (its process could start no thread) left its player saving for ever, and every
+/// later round ended when the ball came to that player.
+const SAVE_DEADLINE: Duration = Duration::from_secs(30);
+
 /// How long the agent waits for a slept player's fcvm to exit after `snapshot create --stop`.
 const REAP_DEADLINE: Duration = Duration::from_secs(40);
 
@@ -633,6 +639,7 @@ pub async fn run(
     let ops = Arc::new(FcvmOps {
         cfg: cfg.clone(),
         sleep_memory,
+        save_deadline: SAVE_DEADLINE,
         boot_slots: Arc::new(Semaphore::new(BOOT_PARALLEL)),
         tasks: Default::default(),
         saves: Default::default(),
@@ -932,6 +939,8 @@ impl SleepMemory {
 }
 
 pub(crate) struct FcvmOps {
+    /// [`SAVE_DEADLINE`], shorter in a test.
+    save_deadline: Duration,
     cfg: Arc<PotatoCfg>,
     /// None: sleeps keep their memory on the store.
     sleep_memory: Option<Arc<SleepMemory>>,
@@ -1302,6 +1311,7 @@ impl Ops for FcvmOps {
         let vm = vm.map(|vm| holder.hold(vm));
         let failed = move |error, exited| Done::Slept(n, Err(error), 0.0, exited);
         let op = format!("save of player {n}");
+        let deadline = self.save_deadline;
         self.spawn_op(true, op, holder, done.clone(), failed, async move {
             let started = Instant::now();
             if let (Some(round), Ok(addr)) = (stop, cfg.net.player(n)) {
@@ -1322,12 +1332,20 @@ impl Ops for FcvmOps {
             let create = Instant::now();
             let reservation = sleep_memory.as_ref().and_then(|m| m.reserve(n));
             let memory_dir = reservation.as_ref().map(|r| r.memory.dir.clone());
-            let r = run_fcvm(
-                &cfg.fcvm,
-                &PotatoCfg::sleep_args(n, vm.pid, memory_dir.as_deref()),
-                cfg.cgroup.as_deref(),
+            let args = PotatoCfg::sleep_args(n, vm.pid, memory_dir.as_deref());
+            // At the deadline the command is killed (`kill_on_drop`), and its VM is stopped below
+            // as after any save that failed.
+            let r = match tokio::time::timeout(
+                deadline,
+                run_fcvm(&cfg.fcvm, &args, cfg.cgroup.as_deref()),
             )
-            .await;
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => Err(anyhow::anyhow!(
+                    "fcvm snapshot create had not returned after {deadline:?}"
+                )),
+            };
             match (reservation, &sleep_memory) {
                 (Some(reservation), _) => reservation.finish(),
                 (None, Some(memory)) if r.is_ok() => memory.left(n),
@@ -3027,6 +3045,7 @@ mod tests {
                 cgroup: None,
             }),
             sleep_memory: None,
+            save_deadline: SAVE_DEADLINE,
             boot_slots: Arc::new(Semaphore::new(0)),
             tasks: Default::default(),
             saves: Default::default(),
@@ -3445,6 +3464,7 @@ mod tests {
                 cgroup: None,
             }),
             sleep_memory: None,
+            save_deadline: SAVE_DEADLINE,
             boot_slots: Arc::new(Semaphore::new(BOOT_PARALLEL)),
             tasks: Default::default(),
             saves: Default::default(),
@@ -3515,6 +3535,39 @@ mod tests {
             gone(create),
             "fcvm snapshot create does not run on without the agent"
         );
+    }
+
+    /// A save whose `fcvm snapshot create` never returns fails at its deadline: the command and
+    /// the VM it was saving are gone, and the driver hears of it, so the player starts again
+    /// from the gold. The player used to stay saving for ever.
+    #[tokio::test]
+    async fn a_save_that_never_returns_fails_at_its_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ops = fake_fcvm(dir.path(), "trap '' TERM; ready; exec sleep 30", "exit 0");
+        Arc::get_mut(&mut ops).unwrap().save_deadline = Duration::from_millis(500);
+        let (vm, vm_pid) = stand_in(dir.path(), ": > \"$READY\"; exec sleep 30").await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        ops.sleep(0, Some(vm), None, tx);
+        let create = pid_in(&dir.path().join("create.pid")).await;
+        let done = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("the save ends at its deadline");
+        let Some(Done::Slept(0, Err(e), _, _)) = done else {
+            panic!("the save did not fail");
+        };
+        assert!(
+            format!("{e:#}").contains("had not returned after 500ms"),
+            "{e:#}"
+        );
+        assert!(gone(vm_pid), "the VM is gone when the failure is told");
+        // the command was killed at the deadline; tokio reaps it a moment later
+        for _ in 0..200 {
+            if gone(create) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("fcvm snapshot create runs on");
     }
 
     /// A save that finishes within the ring's time is left to finish: its snapshot is whole,
@@ -4103,6 +4156,7 @@ mod tests {
                 cgroup: None,
             }),
             sleep_memory: None,
+            save_deadline: SAVE_DEADLINE,
             boot_slots: Arc::new(Semaphore::new(BOOT_PARALLEL)),
             tasks: Default::default(),
             saves: Default::default(),
