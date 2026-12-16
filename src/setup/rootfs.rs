@@ -2183,88 +2183,32 @@ pub async fn ensure_fc_agent_initrd(allow_create: bool) -> Result<PathBuf> {
         "creating fc-agent initrd"
     );
 
-    // Directory for the initrd contents, unique to this builder and removed when
-    // `build_dir` drops.
-    let build_dir =
-        super::StoreTemp::new(&initrd_dir.join(format!(".initrd-build-{}", initrd_sha_short)))?;
-    let temp_dir = build_dir.path();
-    crate::paths::ensure_dir_async(temp_dir).await?;
-    // A killed root run leaves this directory behind; hand it to the invoker so a
-    // rootless operator can remove it.
-    super::give_store_entry_to_invoker(temp_dir);
-
-    // Create directory structure
-    for dir in &["bin", "sbin", "dev", "proc", "sys", "newroot"] {
-        crate::paths::ensure_dir_async(temp_dir.join(dir)).await?;
-    }
-
-    // Find busybox (prefer static version)
-    let busybox_path = find_busybox()?;
-
-    // Copy busybox
-    tokio::fs::copy(&busybox_path, temp_dir.join("bin/busybox")).await?;
-
-    // Make busybox executable
-    build_dir
-        .command("chmod")?
-        .args(["755", temp_dir.join("bin/busybox").to_str().unwrap()])
-        .output()
-        .await?;
-
-    // Write init script
-    tokio::fs::write(temp_dir.join("init"), INITRD_INIT_SCRIPT).await?;
-    build_dir
-        .command("chmod")?
-        .args(["755", temp_dir.join("init").to_str().unwrap()])
-        .output()
-        .await?;
-
-    // Copy fc-agent binary
-    tokio::fs::copy(&fc_agent_path, temp_dir.join("fc-agent")).await?;
-    build_dir
-        .command("chmod")?
-        .args(["755", temp_dir.join("fc-agent").to_str().unwrap()])
-        .output()
-        .await?;
-
-    // Write service files (normal and strace version)
-    tokio::fs::write(temp_dir.join("fc-agent.service"), FC_AGENT_SERVICE).await?;
-    tokio::fs::write(
-        temp_dir.join("fc-agent.service.strace"),
-        FC_AGENT_SERVICE_STRACE,
-    )
-    .await?;
-
-    // Create cpio archive (initrd format)
-    // Use bash with pipefail so cpio errors aren't masked by gzip success (v3)
+    let busybox = std::fs::read(find_busybox()?).context("reading busybox")?;
+    let fc_agent = std::fs::read(&fc_agent_path).context("reading fc-agent")?;
+    use super::cpio::Entry;
+    let archive = super::cpio::newc(&[
+        ("bin", Entry::Dir),
+        ("sbin", Entry::Dir),
+        ("dev", Entry::Dir),
+        ("proc", Entry::Dir),
+        ("sys", Entry::Dir),
+        ("newroot", Entry::Dir),
+        ("bin/busybox", Entry::Program(&busybox)),
+        ("init", Entry::Program(INITRD_INIT_SCRIPT.as_bytes())),
+        ("fc-agent", Entry::Program(&fc_agent)),
+        ("fc-agent.service", Entry::File(FC_AGENT_SERVICE.as_bytes())),
+        (
+            "fc-agent.service.strace",
+            Entry::File(FC_AGENT_SERVICE_STRACE.as_bytes()),
+        ),
+    ]);
     let temp_initrd = super::StoreTemp::new(&initrd_path)?;
-    let output = temp_initrd
-        .command("bash")?
-        .args([
-            "-c",
-            &format!(
-                "set -o pipefail && cd {} && find . | cpio -o -H newc | gzip > {}",
-                temp_dir.display(),
-                temp_initrd.path().display()
-            ),
-        ])
-        .output()
+    tokio::fs::write(temp_initrd.path(), &archive)
         .await
-        .context("creating initrd cpio archive")?;
-
-    if !output.status.success() {
-        // Release lock before bailing
-        let _ = flock.unlock();
-        bail!(
-            "Failed to create initrd: stdout={}, stderr={}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+        .context("writing the initrd")?;
 
     // Rename to final path (atomic)
     temp_initrd.publish(&initrd_path, "initrd").await?;
-    drop(build_dir);
 
     info!(
         path = %initrd_path.display(),
