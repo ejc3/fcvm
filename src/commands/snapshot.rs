@@ -3928,6 +3928,7 @@ async fn cmd_snapshot_run_inner(
     // with, is right for the only clone that keeps this copy.
     vm_state.config.balloon_mib = snapshot_config.metadata.balloon_mib;
     vm_state.config.kernel_profile = snapshot_config.metadata.kernel_profile.clone();
+    vm_state.config.drive_queues = snapshot_config.metadata.drive_queues;
     vm_state.config.image_mode = snapshot_config.metadata.image_mode.clone();
     vm_state.config.image_disk_path = snapshot_config.metadata.image_disk_path.clone();
     vm_state.config.image_disk_identity = snapshot_config.metadata.image_disk_identity.clone();
@@ -6795,6 +6796,8 @@ fn run_args_from_snapshot_metadata(
         publish_limit_per_source: None,
         balloon: balloon.map(|device| device.target_mib),
         free_page_reporting: balloon.is_some_and(|device| device.free_page_reporting),
+        // The source's count, or fewer when this boot has fewer vCPUs.
+        drive_queues: meta.drive_queues.unwrap_or(1).min(u16::from(cpu)).max(1),
         network,
         rootless_stack: crate::cli::RootlessStack::Pasta,
         // Cold-boot the clone/reboot under the SAME backend that created the snapshot —
@@ -8901,6 +8904,7 @@ mod tests {
             cloud_hypervisor_version: None,
             balloon_mib: None,
             balloon_free_page_reporting: false,
+            drive_queues: None,
             page_reporting_order: None,
             parked_gpus: 0,
             guest: Default::default(),
@@ -8941,6 +8945,32 @@ mod tests {
         );
         assert_eq!(args.env, vec!["USER=ubuntu".to_string()]);
         assert_eq!(args.user.as_deref(), Some("1000:1000"));
+
+        // The drives get the source's queues, no more than the boot has vCPUs, and one where
+        // the snapshot records none, as every snapshot from before the option.
+        let queues = |recorded, cpu| {
+            let mut meta = meta.clone();
+            meta.drive_queues = recorded;
+            run_args_from_snapshot_metadata(
+                &meta,
+                &[],
+                "clone".to_string(),
+                cpu,
+                1024,
+                None,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .drive_queues
+        };
+        assert_eq!(queues(Some(8), 8), 8);
+        assert_eq!(queues(Some(8), 2), 2);
+        assert_eq!(queues(None, 8), 1);
 
         // Without a recorded user there must be no USER env.
         let mut meta2 = meta.clone();

@@ -382,6 +382,12 @@ pub struct SnapshotMetadata {
     /// device.
     #[serde(default)]
     pub balloon_free_page_reporting: bool,
+    /// Queues of each drive when the source was booted with more than one (--drive-queues). A
+    /// memory restore gets them back with the devices, and nothing can change them there. A
+    /// cold boot of the disk attaches its drives with as many. None for one queue, which is
+    /// also what a snapshot without the field has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive_queues: Option<u16>,
     /// The order the guest reported free pages at (`page_reporting_order`; a reported block
     /// is at least 4 KiB << order), read from the guest's
     /// `/sys/module/page_reporting/parameters/page_reporting_order` just before the pause
@@ -1213,6 +1219,7 @@ mod tests {
                 cloud_hypervisor_version: None,
                 balloon_mib: None,
                 balloon_free_page_reporting: false,
+                drive_queues: None,
                 page_reporting_order: None,
                 parked_gpus: 0,
                 guest: Default::default(),
@@ -1433,6 +1440,7 @@ mod tests {
                 cloud_hypervisor_version: None,
                 balloon_mib: None,
                 balloon_free_page_reporting: false,
+                drive_queues: None,
                 page_reporting_order: None,
                 parked_gpus: 0,
                 guest: Default::default(),
@@ -1536,6 +1544,7 @@ mod tests {
                     cloud_hypervisor_version: None,
                     balloon_mib: None,
                     balloon_free_page_reporting: false,
+                    drive_queues: None,
                     page_reporting_order: None,
                     parked_gpus: 0,
                     guest: Default::default(),
@@ -1626,6 +1635,7 @@ mod tests {
                 cloud_hypervisor_version: None,
                 balloon_mib: None,
                 balloon_free_page_reporting: false,
+                drive_queues: None,
                 page_reporting_order: None,
                 parked_gpus: 0,
                 guest: Default::default(),
@@ -1841,6 +1851,7 @@ mod tests {
                 cloud_hypervisor_version: None,
                 balloon_mib: None,
                 balloon_free_page_reporting: false,
+                drive_queues: None,
                 page_reporting_order: None,
                 parked_gpus: 0,
                 guest: Default::default(),
@@ -2041,6 +2052,7 @@ mod tests {
             cloud_hypervisor_version: None,
             balloon_mib: None,
             balloon_free_page_reporting: false,
+            drive_queues: None,
             page_reporting_order: None,
             parked_gpus: 0,
             guest: Default::default(),

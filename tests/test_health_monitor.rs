@@ -91,6 +91,7 @@ fn vm_state(vm_id: &str, pid: u32, network: NetworkConfig, health_check_url: &st
             firecracker_bin: None,
             balloon_mib: None,
             balloon_free_page_reporting: false,
+            drive_queues: None,
             gpus: Vec::new(),
             container_start_version: None,
             guest: Default::default(),

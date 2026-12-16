@@ -1631,6 +1631,16 @@ pub struct RunArgs {
     #[arg(long)]
     pub free_page_reporting: bool,
 
+    /// Queues of each drive (default: 1). Firecracker serves a queue on a thread of its own,
+    /// one request at a time, so with one queue every read of a drive waits for the read
+    /// before it. More queues let that many vCPUs read at once, which helps a guest that reads
+    /// data its host has not cached. No more than --cpu, and Firecracker only.
+    /// Each drive costs one host thread per queue.
+    /// Part of the snapshot key: the guest finds its queues at boot, so a restored VM keeps
+    /// the number it was booted with.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=32))]
+    pub drive_queues: u16,
+
     /// Network mode: bridged (requires sudo) or rootless (no sudo)
     #[arg(long, value_enum, default_value_t = NetworkMode::Rootless)]
     pub network: NetworkMode,
@@ -1851,6 +1861,11 @@ pub struct RunArgs {
 }
 
 impl RunArgs {
+    /// `--drive-queues` when it asks for more than the one queue every VM has.
+    pub fn several_drive_queues(&self) -> Option<u16> {
+        (self.drive_queues > 1).then_some(self.drive_queues)
+    }
+
     /// The guest's memory in MiB. The podman launch sets `mem` from `--mem` or the kernel
     /// profile's default before anything reads it (`podman::resolve_mem`).
     pub fn mem_mib(&self) -> u32 {

@@ -1583,6 +1583,7 @@ pub(crate) fn build_launch_config(
                 target_mib,
                 free_page_reporting: args.free_page_reporting,
             }),
+        drive_queues: args.several_drive_queues(),
         agent_strace: args.strace_agent,
         extra_boot_args: effective_extra_boot_args(runtime_config),
         // Launch-only config: never hashed into a snapshot key, so the image
