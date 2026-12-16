@@ -938,6 +938,7 @@ fn snapshot_files(dir: &Path, memory_by_config: bool) -> Result<Vec<PathBuf>> {
             if is_lock_or_temporary(&entry.file_name())
                 || is_write_set(&entry.file_name())
                 || is_keyed_working_set(&entry.file_name())
+                || relative == Path::new(crate::storage::snapshot::SNAPSHOT_DISK_SHARDS_SUBDIR)
             {
                 continue;
             }
@@ -1584,6 +1585,36 @@ pub(crate) mod tests {
         assert!(
             !names.iter().any(|name| name.contains('@')),
             "a keyed working set was exported: {names:?}"
+        );
+    }
+
+    /// Host-local reflink shards (`disk-shards/`) stay behind on export and are rebuilt on
+    /// import if needed.
+    #[tokio::test]
+    async fn an_export_leaves_disk_shards_behind() {
+        let fake = fake_snapshot();
+        let shards_dir = fake
+            .dir()
+            .join(crate::storage::snapshot::SNAPSHOT_DISK_SHARDS_SUBDIR);
+        std::fs::create_dir(&shards_dir).unwrap();
+        std::fs::write(shards_dir.join("0.raw"), pattern(8, 400)).unwrap();
+
+        let (archive, _) = export_snapshot(&fake.host, TAG, Vec::new()).await.unwrap();
+        let (_, files) = read_archive(&archive).unwrap();
+
+        let names: Vec<&str> = files
+            .iter()
+            .map(|file| file.name.to_str().unwrap())
+            .collect();
+        assert!(
+            names.contains(&"disk/disk.raw"),
+            "control: disk/disk.raw is carried: {names:?}"
+        );
+        assert!(
+            !names
+                .iter()
+                .any(|name| name.starts_with(crate::storage::snapshot::SNAPSHOT_DISK_SHARDS_SUBDIR)),
+            "disk-shards were exported: {names:?}"
         );
     }
 

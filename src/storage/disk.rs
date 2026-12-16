@@ -53,13 +53,29 @@ pub fn can_own_subvolume_snapshot_of(base_dir: &Path) -> bool {
 /// subvolume and commit a transaction; a clone of such a snapshot reflinks them again, since
 /// an ordinary directory cannot be snapshotted. A reflink costs one extent reference per
 /// extent, about 12 to 25 us each (a 860,177-extent disk took 9 to 11 s), so at this limit it
-/// stays near 100 ms. A clone of a snapshot whose disks are a subvolume reflinks disks within
-/// this limit only while a snapshot create runs on the store ([`DiskManager::create_cow_disk`]).
+/// stays near 100 ms. A clone of a snapshot whose disks are a subvolume reflinks disks up to
+/// [`CLONE_REFLINK_MAX_EXTENTS`] into an ordinary directory unconditionally, and larger disks
+/// within this limit only while a snapshot create runs on the store ([`DiskManager::create_cow_disk`]).
 pub const REFLINK_MAX_EXTENTS: u64 = 4096;
 
 /// `FCVM_REFLINK_MAX_EXTENTS` replaces [`REFLINK_MAX_EXTENTS`] when it holds a number. `0`
-/// gives every disk that has an extent the subvolume snapshot at snapshot create.
+/// gives every disk that has an extent the subvolume snapshot at snapshot create and clone.
 pub const REFLINK_MAX_EXTENTS_ENV: &str = "FCVM_REFLINK_MAX_EXTENTS";
+
+/// Clones of a snapshot whose disk directory has at most this many extents reflink into an
+/// ordinary directory even when no snapshot create is in flight. On NVMe btrfs under open-loop
+/// clone+teardown at 640-1024/s (1 s VM lifetime, 64 KiB dirty writes), reflinking <= 128
+/// extents averaged 0.18-0.61 ms (max 0.35-3.32 ms) with zero transaction commits and zero
+/// `subvol_sem` create/delete convoys, whereas subvolume snapshots collapsed into a commit
+/// convoy above ~355/s per store. At 256+ extents single-tree reflink latency hits its
+/// serialization knee (38.6 ms avg at 256 extents), so larger disks still take subvolume
+/// snapshots unless a create is running.
+pub const CLONE_REFLINK_MAX_EXTENTS: u64 = 128;
+
+/// `FCVM_CLONE_REFLINK_MAX_EXTENTS` replaces [`CLONE_REFLINK_MAX_EXTENTS`] when it holds a
+/// number (still capped by [`REFLINK_MAX_EXTENTS_ENV`] when that is lower, so
+/// `FCVM_REFLINK_MAX_EXTENTS=0` disables reflink on both paths).
+pub const CLONE_REFLINK_MAX_EXTENTS_ENV: &str = "FCVM_CLONE_REFLINK_MAX_EXTENTS";
 
 /// `ioctl(FICLONE)`: make the destination share the source's extents.
 const FICLONE: libc::c_ulong = 0x4004_9409;
@@ -222,6 +238,387 @@ pub(crate) fn write_contiguously(path: &Path) -> std::io::Result<Option<(u32, u3
     }
     file.sync_all()?;
     Ok(extent_count(&file).ok().map(|after| (before, after)))
+}
+
+/// Maximum extent size rewritten when compacting a newly published snapshot's disk
+/// (`defrag_snapshot_disk`). 4 MiB merges the small CoW extents a VM boot writes on top of
+/// Layer 2 (measured 864 -> 127 extents in 198 ms on a 2.75 GiB snapshot while keeping 95.4%
+/// of the base disk shared) without touching the large contiguous Layer 2 extents.
+pub(crate) const SNAPSHOT_DISK_DEFRAG_THRESH: u32 = 4 * 1024 * 1024;
+
+/// Rewrite only small extents (< `SNAPSHOT_DISK_DEFRAG_THRESH`) of an already-opened
+/// snapshot disk file so clones can take the commit-free `FICLONE` path without unsharing
+/// large contiguous base extents. Returns `Ok(None)` when the filesystem refuses defrag or
+/// cannot report extents; real I/O errors (including `sync_all()`) are returned as `Err`.
+pub(crate) fn defrag_snapshot_disk_file(
+    file: &std::fs::File,
+) -> std::io::Result<Option<(u32, u32)>> {
+    use std::os::fd::AsRawFd;
+    file.sync_all()?;
+    let Ok(before) = extent_count(file) else {
+        return Ok(None);
+    };
+    let args = BtrfsIoctlDefragRangeArgs {
+        start: 0,
+        len: u64::MAX,
+        flags: BTRFS_DEFRAG_RANGE_START_IO,
+        extent_thresh: SNAPSHOT_DISK_DEFRAG_THRESH,
+        compress_type: 0,
+        unused: [0; 4],
+    };
+    // SAFETY: `args` is a valid btrfs_ioctl_defrag_range_args that outlives the call.
+    let rc = unsafe { libc::ioctl(file.as_raw_fd(), BTRFS_IOC_DEFRAG_RANGE as _, &args) };
+    if rc != 0 {
+        file.sync_all()?;
+        return Ok(None);
+    }
+    file.sync_all()?;
+    Ok(extent_count(file).ok().map(|after| (before, after)))
+}
+
+/// Number of read-only reflinked replicas of `disk.raw` created in
+/// `<snapshot>/disk-shards/0.raw..7.raw` so concurrent `FICLONE` clones shard across
+/// independent source inodes (`lock_two_nondirectories` -> `src->i_rwsem`).
+pub const SNAPSHOT_DISK_SHARDS_COUNT: usize = 8;
+
+/// Open a directory as a pinned `O_DIRECTORY` descriptor so `*at` operations cannot cross
+/// into a replacement directory created later at the same pathname.
+pub(crate) fn open_dir_fd(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(path)
+}
+
+fn openat_file(
+    dir_fd: &std::fs::File,
+    name: &std::ffi::CStr,
+    flags: libc::c_int,
+    mode: libc::mode_t,
+) -> std::io::Result<std::fs::File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    // SAFETY: `dir_fd` is an open directory descriptor and `name` is a NUL-terminated CStr.
+    let fd = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            mode,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a newly opened descriptor owned by the returned `File`.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+/// Recursively remove `name` (file, symlink, or directory tree) strictly under the pinned
+/// directory descriptor `dir_fd`, without resolving any pathname outside `dir_fd`.
+fn remove_tree_at(dir_fd: &std::fs::File, name: &std::ffi::CStr) {
+    use std::os::fd::AsRawFd;
+    // Fast path: unlink non-directory entries (regular files, symlinks, etc.) in one call.
+    // SAFETY: `dir_fd` is an open directory descriptor and `name` is NUL-terminated.
+    if unsafe { libc::unlinkat(dir_fd.as_raw_fd(), name.as_ptr(), 0) } == 0 {
+        return;
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() != Some(libc::EISDIR) && err.raw_os_error() != Some(libc::EPERM) {
+        return;
+    }
+    if let Ok(child_fd) = openat_file(dir_fd, name, libc::O_RDONLY | libc::O_DIRECTORY, 0) {
+        // SAFETY: dup + fdopendir takes ownership of the dup'd descriptor; closedir releases it.
+        let dup_fd = unsafe { libc::fcntl(child_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        if dup_fd >= 0 {
+            let dirp = unsafe { libc::fdopendir(dup_fd) };
+            if dirp.is_null() {
+                unsafe { libc::close(dup_fd) };
+            } else {
+                let mut entries = Vec::new();
+                loop {
+                    let ent = unsafe { libc::readdir(dirp) };
+                    if ent.is_null() {
+                        break;
+                    }
+                    // SAFETY: `d_name` is NUL-terminated inside `dirent`.
+                    let cname = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+                    let bytes = cname.to_bytes();
+                    if bytes == b"." || bytes == b".." {
+                        continue;
+                    }
+                    entries.push(cname.to_owned());
+                }
+                unsafe { libc::closedir(dirp) };
+                for entry in entries {
+                    remove_tree_at(&child_fd, &entry);
+                }
+            }
+        }
+    }
+    // SAFETY: `dir_fd` is an open directory descriptor and `name` is NUL-terminated.
+    unsafe {
+        let _ = libc::unlinkat(dir_fd.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR);
+    }
+}
+
+/// Remove any pre-existing `disk-shards` entry (file, symlink, or directory tree) strictly
+/// under the pinned `snap_dir_fd`.
+fn remove_disk_shards_at(snap_dir_fd: &std::fs::File) {
+    let shards_name = std::ffi::CString::new(crate::storage::snapshot::SNAPSHOT_DISK_SHARDS_SUBDIR)
+        .expect("static subdir name has no interior NUL");
+    remove_tree_at(snap_dir_fd, &shards_name);
+}
+
+/// Create `SNAPSHOT_DISK_SHARDS_COUNT` reflinked read-only replicas of `disk/disk.raw`
+/// strictly inside the pinned directory descriptor `snap_dir_fd` (`disk-shards/0.raw..7.raw`).
+///
+/// Using `openat`/`mkdirat`/`unlinkat` on `snap_dir_fd` ensures:
+/// 1. Any pre-existing or archived `disk-shards/` entries are always removed and rebuilt from
+///    `disk/disk.raw` (never skipped via `exists()`).
+/// 2. A canceled create's background worker pinned to an unlinked staging inode can never
+///    write into or delete `disk-shards/` inside a replacement staging directory created at
+///    the same path by a subsequent generation.
+pub(crate) fn create_snapshot_disk_shards_at(snap_dir_fd: &std::fs::File) {
+    use std::os::fd::AsRawFd;
+    remove_disk_shards_at(snap_dir_fd);
+
+    let disk_dir_name = std::ffi::CString::new(crate::storage::snapshot::SNAPSHOT_DISK_SUBDIR)
+        .expect("static subdir name");
+    let disk_file_name = std::ffi::CString::new(crate::storage::snapshot::SNAPSHOT_DISK_FILE)
+        .expect("static file name");
+    let shards_name = std::ffi::CString::new(crate::storage::snapshot::SNAPSHOT_DISK_SHARDS_SUBDIR)
+        .expect("static subdir name");
+
+    let Ok(disk_dir_fd) = openat_file(
+        snap_dir_fd,
+        &disk_dir_name,
+        libc::O_RDONLY | libc::O_DIRECTORY,
+        0,
+    ) else {
+        return;
+    };
+    let Ok(src) = openat_file(&disk_dir_fd, &disk_file_name, libc::O_RDONLY, 0) else {
+        return;
+    };
+    if !src.metadata().is_ok_and(|m| m.is_file()) {
+        return;
+    }
+
+    // SAFETY: `snap_dir_fd` is open and `shards_name` is NUL-terminated.
+    let rc = unsafe { libc::mkdirat(snap_dir_fd.as_raw_fd(), shards_name.as_ptr(), 0o755) };
+    if rc != 0 {
+        return;
+    }
+    let Ok(shards_fd) = openat_file(
+        snap_dir_fd,
+        &shards_name,
+        libc::O_RDONLY | libc::O_DIRECTORY,
+        0,
+    ) else {
+        remove_disk_shards_at(snap_dir_fd);
+        return;
+    };
+
+    for i in 0..SNAPSHOT_DISK_SHARDS_COUNT {
+        let shard_name = std::ffi::CString::new(format!("{i}.raw")).expect("valid shard name");
+        let dst = match openat_file(
+            &shards_fd,
+            &shard_name,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+            0o644,
+        ) {
+            Ok(f) => f,
+            Err(_) => {
+                remove_disk_shards_at(snap_dir_fd);
+                return;
+            }
+        };
+        // SAFETY: both descriptors are open regular files.
+        let clone_rc = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, src.as_raw_fd()) };
+        if clone_rc != 0 {
+            let error = std::io::Error::last_os_error();
+            debug!(
+                shard = i,
+                %error,
+                "could not create snapshot disk shard; clones will use disk.raw directly"
+            );
+            drop(dst);
+            remove_disk_shards_at(snap_dir_fd);
+            return;
+        }
+    }
+}
+
+/// Choose the source file to `FICLONE` from for `vm_id`: if `<snapshot>/disk-shards/<idx>.raw`
+/// exists beside `base_rootfs`'s `disk/` directory, return it so clones spread across
+/// `SNAPSHOT_DISK_SHARDS_COUNT` independent inodes; otherwise return `base_rootfs`.
+fn reflink_source_for_clone(base_rootfs: &Path, vm_id: &str) -> PathBuf {
+    let Some(base_dir) = base_rootfs.parent() else {
+        return base_rootfs.to_path_buf();
+    };
+    let Some(snap_dir) = base_dir.parent() else {
+        return base_rootfs.to_path_buf();
+    };
+    if base_rootfs.file_name()
+        != Some(std::ffi::OsStr::new(
+            crate::storage::snapshot::SNAPSHOT_DISK_FILE,
+        ))
+    {
+        return base_rootfs.to_path_buf();
+    }
+    use sha2::Digest;
+    let idx = (sha2::Sha256::digest(vm_id.as_bytes())[0] as usize) % SNAPSHOT_DISK_SHARDS_COUNT;
+    snap_dir
+        .join(crate::storage::snapshot::SNAPSHOT_DISK_SHARDS_SUBDIR)
+        .join(format!("{idx}.raw"))
+}
+
+/// Compact small CoW extents in a newly published snapshot's `disk/` directory when the total
+/// extent count sits in `(CLONE_REFLINK_MAX_EXTENTS, REFLINK_MAX_EXTENTS]` and the clone
+/// reflink path is enabled, materialize `disk-shards/` inside the pinned `snap_dir_fd` when the
+/// resulting extent count fits `<= CLONE_REFLINK_MAX_EXTENTS`, and return the exact extent
+/// count (or `Ok(None)` if the count exceeds the scan limit or cannot be read, so a capped
+/// lower bound is never persisted as an exact count).
+///
+/// Real I/O errors during compaction (such as `sync_all()` failing) are returned as `Err` so
+/// publication fails loudly instead of publishing an unsynced disk; unsupported defrag on
+/// non-btrfs filesystems returns `Ok(None)` from `defrag_snapshot_disk` and is not an error.
+pub(crate) fn prepare_snapshot_disk_extents_pinned(
+    snap_dir_fd: &std::fs::File,
+    snap_dir: &Path,
+    commit_free: bool,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<Option<u64>> {
+    use std::sync::atomic::Ordering;
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let disk_dir = crate::storage::snapshot::snapshot_disk_dir(snap_dir);
+    let clone_limit = clone_reflink_max_extents(
+        std::env::var(CLONE_REFLINK_MAX_EXTENTS_ENV).ok().as_deref(),
+        std::env::var(REFLINK_MAX_EXTENTS_ENV).ok().as_deref(),
+    );
+    let reflink_limit = reflink_max_extents(std::env::var(REFLINK_MAX_EXTENTS_ENV).ok().as_deref());
+    let scan_limit = reflink_limit
+        .max(clone_limit)
+        .max(CLONE_REFLINK_MAX_EXTENTS);
+    let Some(before) = exact_dir_extents_within(&disk_dir, scan_limit) else {
+        return Ok(None);
+    };
+    let result =
+        if commit_free || clone_limit == 0 || before <= clone_limit || before > reflink_limit {
+            before
+        } else {
+            let disk_dir_name =
+                std::ffi::CString::new(crate::storage::snapshot::SNAPSHOT_DISK_SUBDIR)
+                    .expect("static subdir name");
+            if let Ok(disk_dir_fd) = openat_file(
+                snap_dir_fd,
+                &disk_dir_name,
+                libc::O_RDONLY | libc::O_DIRECTORY,
+                0,
+            ) {
+                use std::os::fd::AsRawFd;
+                let dup_fd =
+                    unsafe { libc::fcntl(disk_dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+                if dup_fd >= 0 {
+                    let dirp = unsafe { libc::fdopendir(dup_fd) };
+                    if dirp.is_null() {
+                        unsafe { libc::close(dup_fd) };
+                    } else {
+                        let mut names = Vec::new();
+                        loop {
+                            let ent = unsafe { libc::readdir(dirp) };
+                            if ent.is_null() {
+                                break;
+                            }
+                            let cname = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+                            let bytes = cname.to_bytes();
+                            if bytes == b"." || bytes == b".." {
+                                continue;
+                            }
+                            names.push(cname.to_owned());
+                        }
+                        unsafe { libc::closedir(dirp) };
+                        for cname in names {
+                            if cancelled.load(Ordering::Acquire) {
+                                return Ok(None);
+                            }
+                            let ro = match openat_file(&disk_dir_fd, &cname, libc::O_RDONLY, 0) {
+                                Ok(f) => f,
+                                Err(_) => continue,
+                            };
+                            if !ro.metadata().is_ok_and(|m| m.is_file()) {
+                                continue;
+                            }
+                            drop(ro);
+                            let rw = openat_file(&disk_dir_fd, &cname, libc::O_RDWR, 0)?;
+                            if let Some((b, a)) = defrag_snapshot_disk_file(&rw)? {
+                                info!(
+                                    disk = %cname.to_string_lossy(),
+                                    extents_before = b,
+                                    extents_after = a,
+                                    "compacted small extents in snapshot disk"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if cancelled.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            let Some(after) = exact_dir_extents_within(&disk_dir, scan_limit) else {
+                return Ok(None);
+            };
+            after
+        };
+    if !cancelled.load(Ordering::Acquire)
+        && !commit_free
+        && clone_limit > 0
+        && result <= clone_limit
+    {
+        create_snapshot_disk_shards_at(snap_dir_fd);
+    }
+    Ok(Some(result))
+}
+
+#[cfg(test)]
+pub(crate) fn prepare_snapshot_disk_extents(
+    snap_dir: &Path,
+    commit_free: bool,
+) -> std::io::Result<Option<u64>> {
+    let dir_fd = open_dir_fd(snap_dir)?;
+    let cancelled = std::sync::atomic::AtomicBool::new(false);
+    prepare_snapshot_disk_extents_pinned(&dir_fd, snap_dir, commit_free, &cancelled)
+}
+
+/// Discard any pre-existing `disk-shards/` in an imported staging directory, count its disk
+/// extents on this host (returning `None` when the scan exceeds the scan limit or fails,
+/// never a capped sentinel), and build fresh `disk-shards/` from `disk/disk.raw` when the
+/// archived config carried `disk_extents` and the exact count fits the clone reflink limit.
+pub(crate) fn refresh_imported_snapshot_disk_extents(
+    snap_dir: &Path,
+    had_disk_extents: bool,
+) -> Option<u64> {
+    let snap_dir_fd = open_dir_fd(snap_dir).ok()?;
+    remove_disk_shards_at(&snap_dir_fd);
+
+    let disk_dir = crate::storage::snapshot::snapshot_disk_dir(snap_dir);
+    let clone_limit = clone_reflink_max_extents(
+        std::env::var(CLONE_REFLINK_MAX_EXTENTS_ENV).ok().as_deref(),
+        std::env::var(REFLINK_MAX_EXTENTS_ENV).ok().as_deref(),
+    );
+    let reflink_limit = reflink_max_extents(std::env::var(REFLINK_MAX_EXTENTS_ENV).ok().as_deref());
+    let scan_limit = reflink_limit
+        .max(clone_limit)
+        .max(CLONE_REFLINK_MAX_EXTENTS);
+    let extents = exact_dir_extents_within(&disk_dir, scan_limit)?;
+    if had_disk_extents && clone_limit > 0 && extents <= clone_limit {
+        create_snapshot_disk_shards_at(&snap_dir_fd);
+    }
+    Some(extents)
 }
 
 /// Make `dest`, which must not exist, a read-write snapshot of the btrfs subvolume `src`
@@ -460,6 +857,27 @@ pub fn reflink_file(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Count extents across all regular files directly inside `dir`, stopping once the total
+/// passes `limit` (returning `Some(limit + 1)`). Returns `None` if `dir` cannot be read or
+/// any file's extents cannot be queried (for example on tmpfs).
+pub fn dir_extents_up_to(dir: &Path, limit: u64) -> Option<u64> {
+    let files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .map(|entry| entry.path())
+        .collect();
+    crate::storage::extents::extents_in_files_up_to(&files, limit).ok()
+}
+
+/// Count extents across all regular files directly inside `dir`, returning `Some(count)`
+/// only when the exact count is `<= limit`. Returns `None` if the count exceeds `limit`
+/// (so a capped lower bound is never mistaken for an exact count) or cannot be read.
+pub fn exact_dir_extents_within(dir: &Path, limit: u64) -> Option<u64> {
+    let count = dir_extents_up_to(dir, limit)?;
+    (count <= limit).then_some(count)
+}
+
 /// A reflink slot for a clone of the snapshot disk subvolume `base_dir`, taken when a
 /// snapshot create runs on the store and the subvolume's disks have at most
 /// [`REFLINK_MAX_EXTENTS`] extents in all; None otherwise, and the clone takes the subvolume
@@ -472,13 +890,8 @@ fn reflink_slot_while_a_create_runs(
     if !a_create_is_in_flight(snapshots_dir) {
         return None;
     }
-    let files: Vec<PathBuf> = std::fs::read_dir(base_dir)
-        .ok()?
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
-        .map(|entry| entry.path())
-        .collect();
-    if !files_are_cheaper_to_reflink(&files) {
+    let limit = reflink_max_extents(std::env::var(REFLINK_MAX_EXTENTS_ENV).ok().as_deref());
+    if !reflink_is_cheaper(dir_extents_up_to(base_dir, limit), limit) {
         return None;
     }
     take_reflink_slot(snapshots_dir)
@@ -489,6 +902,30 @@ fn reflink_max_extents(value: Option<&str>) -> u64 {
     value
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(REFLINK_MAX_EXTENTS)
+}
+
+/// The unconditional clone-reflink extent limit in force, from
+/// [`CLONE_REFLINK_MAX_EXTENTS_ENV`] if set, capped by [`REFLINK_MAX_EXTENTS_ENV`].
+fn clone_reflink_max_extents(clone_value: Option<&str>, reflink_value: Option<&str>) -> u64 {
+    let clone_limit = clone_value
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(CLONE_REFLINK_MAX_EXTENTS);
+    clone_limit.min(reflink_max_extents(reflink_value))
+}
+
+/// Whether a clone of a snapshot disk subvolume should reflink directly into an ordinary
+/// directory without taking a subvolume snapshot or a `creates_in_flight` slot.
+///
+/// Decides strictly from `known_extents` (recorded once in `config.json` when the snapshot
+/// was published or imported), never running `FS_IOC_FIEMAP` on the clone hot path: running
+/// `FIEMAP_FLAG_SYNC` concurrently with `FICLONE` on the same source inode causes an
+/// `i_rwsem` reader/writer convoy (`lock_two_nondirectories`).
+fn should_reflink_small_snapshot_disk(known_extents: Option<u64>) -> bool {
+    let limit = clone_reflink_max_extents(
+        std::env::var(CLONE_REFLINK_MAX_EXTENTS_ENV).ok().as_deref(),
+        std::env::var(REFLINK_MAX_EXTENTS_ENV).ok().as_deref(),
+    );
+    limit > 0 && reflink_is_cheaper(known_extents, limit)
 }
 
 /// Whether a base disk of `extents` extents (None: not counted) is cheaper to reflink than
@@ -965,6 +1402,7 @@ pub struct DiskManager {
     base_rootfs: PathBuf,
     vm_dir: PathBuf,
     inline_blocking: bool,
+    known_extents: Option<u64>,
 }
 
 impl DiskManager {
@@ -974,11 +1412,17 @@ impl DiskManager {
             base_rootfs,
             vm_dir,
             inline_blocking: false,
+            known_extents: None,
         }
     }
 
     pub(in crate::storage) fn with_inline_blocking(mut self, inline_blocking: bool) -> Self {
         self.inline_blocking = inline_blocking;
+        self
+    }
+
+    pub(in crate::storage) fn with_known_extents(mut self, known_extents: Option<u64>) -> Self {
+        self.known_extents = known_extents;
         self
     }
 
@@ -1000,32 +1444,36 @@ impl DiskManager {
         }
 
         // A base in a snapshot's disk directory (a btrfs subvolume holding the
-        // snapshot's disks and nothing else) is cloned with one subvolume
-        // snapshot of that directory, which becomes this VM's disk directory with
-        // the base disk renamed to the rootfs name (the extra disks it carried are
-        // already in place). With nothing else writing, a reflink is never the
-        // faster way on btrfs: reflinks serialize on the root of the one subvolume
-        // tree the clones land in (230 to 250 per second at any concurrency for an
-        // 871-extent disk), while subvolume snapshots batch into shared commits
-        // (13,900 per second at 512 at once). A refused snapshot falls back to a
-        // reflink.
+        // snapshot's disks and nothing else) is either:
         //
-        // The exception is a snapshot create running on the store: the snapshot's
-        // commit then waits out what the create has dirtied, and a reflink of a
-        // small disk is faster (`creates_in_flight`, #2301). Such a clone reflinks
-        // while it holds one of the store's reflink slots.
+        // 1. Small-extent (<= CLONE_REFLINK_MAX_EXTENTS, 128): reflinked directly
+        //    into an ordinary directory, avoiding BTRFS_IOC_SNAP_CREATE_V2, forced
+        //    btrfs_commit_transaction, subvol_sem create/delete convoys, and
+        //    btrfs-cleaner backlogs (0.18-0.61 ms avg at 640-1024/s per NVMe).
+        // 2. Larger-extent (> 128): cloned with one subvolume snapshot of that
+        //    directory, which becomes this VM's disk directory with the base disk
+        //    renamed to the rootfs name. Above 128 extents single-tree reflinks hit
+        //    their serialization knee (38.6 ms at 256 extents, 230-250/s at 871
+        //    extents). A refused snapshot falls back to a reflink.
+        //
+        // The exception for tier 2 is a snapshot create running on the store: the
+        // snapshot's commit then waits out what the create has dirtied, and a
+        // reflink up to REFLINK_MAX_EXTENTS is faster (`creates_in_flight`, #2301).
+        // Such a clone reflinks while it holds one of the store's reflink slots.
         let base_dir = self
             .base_rootfs
             .parent()
             .filter(|d| is_snapshot_disk_subvolume(d));
+        let small_disk_reflink =
+            base_dir.is_some() && should_reflink_small_snapshot_disk(self.known_extents);
         let reflink_slot = match base_dir {
-            Some(dir) => {
+            Some(dir) if !small_disk_reflink => {
                 let dir = dir.to_path_buf();
                 reflink_slot_while_a_create_runs(&dir)
             }
-            None => None,
+            _ => None,
         };
-        let base_dir = base_dir.filter(|_| reflink_slot.is_none());
+        let base_dir = base_dir.filter(|_| !small_disk_reflink && reflink_slot.is_none());
         let reflinked_from_snapshot_disks = self
             .base_rootfs
             .parent()
@@ -1062,9 +1510,9 @@ impl DiskManager {
 
         {
             let started = std::time::Instant::now();
-            // While a create runs the directory is a plain one: an empty subvolume's create
-            // waits out what the create has dirtied, as a subvolume snapshot does (#2338).
-            if reflinked_from_snapshot_disks && reflink_slot.is_none() {
+            // For small-extent disks and while a create runs, the directory is a plain one:
+            // creating an empty subvolume commits/waits on btrfs transactions (#2338).
+            if reflinked_from_snapshot_disks && !small_disk_reflink && reflink_slot.is_none() {
                 if self.inline_blocking {
                     if let Some(parent) = self.vm_dir.parent() {
                         crate::paths::ensure_dir(parent)
@@ -1093,11 +1541,26 @@ impl DiskManager {
                 "creating instant reflink copy (btrfs CoW)"
             );
 
-            let (base, disk) = (self.base_rootfs.clone(), disk_path.clone());
-            let cloned = if self.inline_blocking {
-                reflink_file(&base, &disk)
+            let shard_candidate = if small_disk_reflink {
+                Some(reflink_source_for_clone(&self.base_rootfs, &self.vm_id))
             } else {
-                tokio::task::spawn_blocking(move || reflink_file(&base, &disk))
+                None
+            };
+            let (base, disk) = (self.base_rootfs.clone(), disk_path.clone());
+            let do_reflink = move || {
+                if let Some(shard) = shard_candidate.as_deref() {
+                    match reflink_file(shard, &disk) {
+                        Ok(()) => return Ok(()),
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                reflink_file(&base, &disk)
+            };
+            let cloned = if self.inline_blocking {
+                do_reflink()
+            } else {
+                tokio::task::spawn_blocking(do_reflink)
                     .await
                     .context("reflink task panicked")?
             };
@@ -1804,14 +2267,13 @@ mod snapshot_dir_tests {
         );
     }
 
-    /// The extent limit: a counted set of files of at most REFLINK_MAX_EXTENTS extents is
-    /// cheaper to reflink, a larger one or one that could not be counted is not, and the
-    /// environment replaces the limit with a number. A clone's disk asks only while a
-    /// snapshot create runs (`reflink_slot_while_a_create_runs`); otherwise every clone of
-    /// a snapshot disk subvolume takes the subvolume snapshot, with no burst mark and no
-    /// extent count on the way.
+    /// The two extent limits:
+    /// 1. `CLONE_REFLINK_MAX_EXTENTS` (128, capped by `FCVM_REFLINK_MAX_EXTENTS`) decides
+    ///    unconditional small-disk reflinks into an ordinary directory.
+    /// 2. `REFLINK_MAX_EXTENTS` (4096) decides reflinks while a snapshot create runs on the
+    ///    store (`reflink_slot_while_a_create_runs`), and only counts extents when a create runs.
     #[test]
-    fn the_extent_limit_and_a_clone_that_asks_it_only_while_a_create_runs() {
+    fn the_extent_limits_and_two_tier_clone_disk_selection() {
         let limit = REFLINK_MAX_EXTENTS;
         assert!(reflink_is_cheaper(Some(0), limit));
         assert!(reflink_is_cheaper(Some(684), limit));
@@ -1827,40 +2289,41 @@ mod snapshot_dir_tests {
             Some(684),
             reflink_max_extents(Some("0"))
         ));
+        // unconditional clone reflink limit and its cap by FCVM_REFLINK_MAX_EXTENTS
+        assert_eq!(
+            clone_reflink_max_extents(None, None),
+            CLONE_REFLINK_MAX_EXTENTS
+        );
+        assert_eq!(clone_reflink_max_extents(Some("0"), None), 0);
+        assert_eq!(clone_reflink_max_extents(None, Some("0")), 0);
+        assert_eq!(clone_reflink_max_extents(Some("256"), Some("64")), 64);
+        assert_eq!(clone_reflink_max_extents(Some("256"), None), 256);
+        assert_eq!(
+            clone_reflink_max_extents(Some("many"), None),
+            CLONE_REFLINK_MAX_EXTENTS
+        );
         let source = include_str!("disk.rs");
         let create = &source[source.find("async fn create_cow_disk(").unwrap()..];
         let create = &create[..create.find("\n    }\n").unwrap()];
         assert!(
-            create.contains("if let Some(base_dir) = base_dir {")
+            create.contains("should_reflink_small_snapshot_disk(self.known_extents)")
+                && create.contains("reflink_slot_while_a_create_runs(&dir)")
                 && create.contains("self.snapshot_base_subvolume(base_dir, &disk_path).await"),
-            "create_cow_disk takes the subvolume snapshot for every base in a snapshot disk subvolume"
+            "create_cow_disk must route small disks to reflink, create-in-flight disks to a slot, and larger disks to subvolume snapshot"
         );
         assert!(
-            create.contains("reflink_slot_while_a_create_runs(&dir)")
-                && create.contains("let base_dir = base_dir.filter(|_| reflink_slot.is_none());"),
-            "create_cow_disk reflinks only with a slot taken while a create runs"
+            !create.contains("dir_extents_up_to"),
+            "create_cow_disk must never call FIEMAP directly on the clone hot path"
         );
-        for gone in [
-            "reflink_is_cheaper",
-            "reflink_max_extents",
-            "extents",
-            "mark",
-            "burst",
-        ] {
-            assert!(
-                !create.contains(gone),
-                "create_cow_disk decides by {gone}; it asks reflink_slot_while_a_create_runs alone"
-            );
-        }
         let ask = &source[source.find("fn reflink_slot_while_a_create_runs(").unwrap()..];
         let ask = &ask[..ask.find("\n}\n").unwrap()];
         let in_flight = ask
             .find("if !a_create_is_in_flight(snapshots_dir)")
             .unwrap();
-        let counted = ask.find("files_are_cheaper_to_reflink(&files)").unwrap();
+        let counted = ask.find("dir_extents_up_to(base_dir, limit)").unwrap();
         assert!(
             in_flight < counted,
-            "the extents are counted only when a create runs"
+            "the create-in-flight fallback counts extents only when a create runs"
         );
     }
 
@@ -2223,6 +2686,296 @@ mod snapshot_dir_tests {
         assert_eq!(data, 1 << 20, "the leading hole was filled");
     }
 
+    /// Targeted snapshot disk compaction merges scattered small CoW writes down under
+    /// `CLONE_REFLINK_MAX_EXTENTS` while leaving large untouched shared extents of the base
+    /// image shared.
+    #[test]
+    fn snapshot_disk_compaction_reduces_small_cow_extents_and_keeps_base_shared() {
+        use std::os::unix::fs::FileExt;
+        let dir = btrfs_tempdir();
+        let base = dir.path().join("layer2.raw");
+        let base_file = std::fs::File::create(&base).unwrap();
+        let mut chunk = vec![0u8; 1 << 20];
+        let mut state = 0x1234_5678_9ABC_DEF0u64;
+        for m in 0..32u64 {
+            for b in &mut chunk {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *b = (state as u8) | 1;
+            }
+            base_file.write_all_at(&chunk, m << 20).unwrap();
+        }
+        base_file.sync_all().unwrap();
+
+        let snap_disk_dir = dir.path().join("disk");
+        std::fs::create_dir_all(&snap_disk_dir).unwrap();
+        let snap = snap_disk_dir.join("disk.raw");
+        reflink_file(&base, &snap).unwrap();
+        // Write 200 scattered 4 KiB blocks across the first 16 MiB (creating ~400 extents),
+        // leaving the upper 16 MiB untouched and shared with `layer2.raw`.
+        let snap_file = std::fs::OpenOptions::new().write(true).open(&snap).unwrap();
+        for i in 0..200u64 {
+            snap_file
+                .write_all_at(&[(i as u8) | 1; 4096], i * 64 * 1024)
+                .unwrap();
+        }
+        snap_file.sync_all().unwrap();
+        drop(snap_file);
+
+        let before = dir_extents_up_to(&snap_disk_dir, REFLINK_MAX_EXTENTS).unwrap();
+        assert!(
+            before > CLONE_REFLINK_MAX_EXTENTS,
+            "control: expected > {} extents before compaction, got {before}",
+            CLONE_REFLINK_MAX_EXTENTS
+        );
+        let after = prepare_snapshot_disk_extents(dir.path(), false)
+            .unwrap()
+            .unwrap();
+        assert!(
+            after <= CLONE_REFLINK_MAX_EXTENTS,
+            "expected <= {} extents after compaction, got {after}",
+            CLONE_REFLINK_MAX_EXTENTS
+        );
+        // All 8 reflinked source shards were created beside disk/ and match disk.raw.
+        let shards_dir = dir
+            .path()
+            .join(crate::storage::snapshot::SNAPSHOT_DISK_SHARDS_SUBDIR);
+        for i in 0..SNAPSHOT_DISK_SHARDS_COUNT {
+            let shard = shards_dir.join(format!("{i}.raw"));
+            assert!(shard.is_file(), "missing disk shard {}", shard.display());
+        }
+        // Remove shards_dir before checking base sharing: FIEMAP_EXTENT_SHARED counts any
+        // shared reference, so keeping the 8 reflink shards would mask a full-disk rewrite.
+        std::fs::remove_dir_all(&shards_dir).unwrap();
+        let unshared = crate::storage::extents::unshared_bytes_up_to(
+            &std::fs::File::open(&snap).unwrap(),
+            32 << 20,
+        )
+        .unwrap();
+        assert!(
+            unshared > 0 && unshared < 24 << 20,
+            "expected partial compaction keeping base shared (0 < unshared < 24 MiB), got {unshared} bytes"
+        );
+    }
+
+    /// Pre-existing (e.g. archived) `disk-shards/` must be discarded on import refresh
+    /// whether or not reflinking is enabled, and any rebuilt shards must come from `disk.raw`.
+    #[test]
+    fn import_refresh_discards_preexisting_disk_shards_before_rebuilding() {
+        let dir = btrfs_tempdir();
+        let disk_dir = dir.path().join("disk");
+        std::fs::create_dir(&disk_dir).unwrap();
+        let real_bytes = vec![0x42u8; 65_536];
+        std::fs::write(disk_dir.join("disk.raw"), &real_bytes).unwrap();
+        let shards_dir = dir
+            .path()
+            .join(crate::storage::snapshot::SNAPSHOT_DISK_SHARDS_SUBDIR);
+        std::fs::create_dir(&shards_dir).unwrap();
+        std::fs::write(shards_dir.join("0.raw"), b"BOGUS_SHARD").unwrap();
+
+        // Even when the archived config did not carry `disk_extents`, stale shards are removed.
+        let _ = refresh_imported_snapshot_disk_extents(dir.path(), false);
+        assert!(
+            !shards_dir.exists(),
+            "pre-existing disk-shards must be discarded when import does not rebuild them"
+        );
+
+        // When import does rebuild shards, a pre-existing shard file must be replaced, not kept.
+        std::fs::create_dir(&shards_dir).unwrap();
+        std::fs::write(shards_dir.join("0.raw"), b"BOGUS_SHARD").unwrap();
+        let _ = refresh_imported_snapshot_disk_extents(dir.path(), true);
+        // A regular file named `disk-shards` or a nested directory tree must also be discarded.
+        std::fs::remove_dir_all(&shards_dir).unwrap();
+        std::fs::write(&shards_dir, b"NOT_A_DIR").unwrap();
+        let _ = refresh_imported_snapshot_disk_extents(dir.path(), true);
+        assert!(
+            shards_dir.is_dir(),
+            "regular file at disk-shards must be replaced by rebuilt shard directory"
+        );
+        assert_eq!(std::fs::read(shards_dir.join("0.raw")).unwrap(), real_bytes);
+
+        let nested = shards_dir.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("stale.raw"), b"NESTED").unwrap();
+        let _ = refresh_imported_snapshot_disk_extents(dir.path(), false);
+        assert!(
+            !shards_dir.exists(),
+            "nested disk-shards directory tree must be completely removed"
+        );
+    }
+
+    /// A stale blocking worker pinned to an earlier staging directory inode cannot create or
+    /// delete `disk-shards/` inside a replacement staging directory created at the same path.
+    #[test]
+    fn a_replaced_staging_dir_cannot_receive_shards_from_a_stale_worker() {
+        let parent = btrfs_tempdir();
+        let staging = parent.path().join("tag.creating");
+        let old_staging = parent.path().join("tag.creating.old");
+
+        // Generation A staging directory.
+        std::fs::create_dir(&staging).unwrap();
+        std::fs::create_dir(staging.join("disk")).unwrap();
+        std::fs::write(staging.join("disk/disk.raw"), vec![0xAAu8; 65_536]).unwrap();
+        let gen_a_fd = open_dir_fd(&staging).unwrap();
+
+        // Generation A is canceled; Generation B clears and recreates `tag.creating`.
+        std::fs::rename(&staging, &old_staging).unwrap();
+        std::fs::create_dir(&staging).unwrap();
+        std::fs::create_dir(staging.join("disk")).unwrap();
+        let gen_b_bytes = vec![0xBBu8; 65_536];
+        std::fs::write(staging.join("disk/disk.raw"), &gen_b_bytes).unwrap();
+
+        // Generation A's stale worker finishes shard creation on its pinned fd.
+        create_snapshot_disk_shards_at(&gen_a_fd);
+
+        // Generation B's directory must remain completely untouched by A's worker.
+        assert!(
+            !staging
+                .join(crate::storage::snapshot::SNAPSHOT_DISK_SHARDS_SUBDIR)
+                .exists(),
+            "stale worker wrote shards into replacement staging directory"
+        );
+
+        // Generation B creates its own shards and gets strictly its own disk bytes.
+        let gen_b_fd = open_dir_fd(&staging).unwrap();
+        create_snapshot_disk_shards_at(&gen_b_fd);
+        assert_eq!(
+            std::fs::read(
+                staging
+                    .join(crate::storage::snapshot::SNAPSHOT_DISK_SHARDS_SUBDIR)
+                    .join("0.raw")
+            )
+            .unwrap(),
+            gen_b_bytes
+        );
+    }
+
+    /// A real I/O error during snapshot disk compaction (such as `EROFS` on a read-only
+    /// subvolume, which fails even as root under `CAP_DAC_OVERRIDE`) must surface as `Err` to
+    /// the publish step instead of silently succeeding.
+    #[tokio::test]
+    async fn prepare_snapshot_disk_extents_propagates_compaction_io_errors() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::FileExt;
+        const BTRFS_IOC_SUBVOL_SETFLAGS: libc::c_ulong = 0x4008_941A;
+        const BTRFS_SUBVOL_RDONLY: u64 = 1 << 1;
+
+        let dir = btrfs_tempdir();
+        let disk_dir = dir.path().join("disk");
+        subvolume(&disk_dir).await;
+        let disk = disk_dir.join("disk.raw");
+
+        let f = std::fs::File::create(&disk).unwrap();
+        for i in 0..(CLONE_REFLINK_MAX_EXTENTS + 40) {
+            f.write_all_at(&[0x33; 4096], i * 8192).unwrap();
+        }
+        f.sync_all().unwrap();
+        drop(f);
+
+        // Mark the disk subvolume read-only so `openat(O_RDWR)` fails with EROFS even as root.
+        let subvol_fd = open_dir_fd(&disk_dir).unwrap();
+        let ro_flag: u64 = BTRFS_SUBVOL_RDONLY;
+        // SAFETY: `subvol_fd` is an open btrfs subvolume fd and `ro_flag` is a valid u64.
+        let rc = unsafe {
+            libc::ioctl(
+                subvol_fd.as_raw_fd(),
+                BTRFS_IOC_SUBVOL_SETFLAGS as _,
+                &ro_flag,
+            )
+        };
+        assert_eq!(
+            rc,
+            0,
+            "failed to set BTRFS_SUBVOL_RDONLY: {}",
+            std::io::Error::last_os_error()
+        );
+
+        let res = prepare_snapshot_disk_extents(dir.path(), false);
+
+        // Clear read-only flag and delete subvolume before TempDir drops.
+        let rw_flag: u64 = 0;
+        unsafe {
+            let _ = libc::ioctl(
+                subvol_fd.as_raw_fd(),
+                BTRFS_IOC_SUBVOL_SETFLAGS as _,
+                &rw_flag,
+            );
+        }
+        drop(subvol_fd);
+        let _ = remove_snapshot_dir(&disk_dir).await;
+
+        let err = res.expect_err("compaction EROFS must fail prepare_snapshot_disk_extents");
+        assert_eq!(
+            err.raw_os_error(),
+            Some(libc::EROFS),
+            "expected EROFS from read-only subvolume, got {err:?}"
+        );
+    }
+
+    /// A snapshot disk whose extent count exceeds `CLONE_REFLINK_MAX_EXTENTS` must never be
+    /// recorded as a clamped lower bound (`CLONE_REFLINK_MAX_EXTENTS + 1`): if a caller later
+    /// raises `FCVM_CLONE_REFLINK_MAX_EXTENTS`, a clamped value would falsely qualify a
+    /// heavily fragmented disk for reflink. Exact counts within the scan limit are recorded
+    /// verbatim; disks exceeding the scan limit record `None`.
+    #[test]
+    fn prepared_disk_extents_never_records_a_capped_lower_bound() {
+        use std::os::unix::fs::FileExt;
+        let dir = btrfs_tempdir();
+        let snap_disk_dir = dir.path().join("disk");
+        std::fs::create_dir_all(&snap_disk_dir).unwrap();
+        let disk = snap_disk_dir.join("disk.raw");
+
+        // 200 isolated 4 KiB extents (between CLONE_REFLINK_MAX_EXTENTS=128 and
+        // REFLINK_MAX_EXTENTS=4096).
+        let f = std::fs::File::create(&disk).unwrap();
+        let count_mid = CLONE_REFLINK_MAX_EXTENTS + 72; // 200
+        for i in 0..count_mid {
+            f.write_all_at(&[0xA5; 4096], i * 8192).unwrap();
+        }
+        f.sync_all().unwrap();
+        drop(f);
+
+        let recorded_mid = prepare_snapshot_disk_extents(dir.path(), true).unwrap();
+        assert_eq!(
+            recorded_mid,
+            Some(count_mid),
+            "expected exact count {count_mid}, not a capped lower bound"
+        );
+        assert!(
+            !reflink_is_cheaper(recorded_mid, count_mid - 1),
+            "raising clone limit below exact extent count must not reflink"
+        );
+        assert_eq!(
+            refresh_imported_snapshot_disk_extents(dir.path(), true),
+            Some(count_mid),
+            "import refresh must also record exact count {count_mid}"
+        );
+
+        // Now push past REFLINK_MAX_EXTENTS so the scan caps out.
+        let f = std::fs::OpenOptions::new().write(true).open(&disk).unwrap();
+        for i in count_mid..(REFLINK_MAX_EXTENTS + 32) {
+            f.write_all_at(&[0x5A; 4096], i * 8192).unwrap();
+        }
+        f.sync_all().unwrap();
+        drop(f);
+
+        let recorded_over = prepare_snapshot_disk_extents(dir.path(), true).unwrap();
+        assert_eq!(
+            recorded_over, None,
+            "a disk exceeding the scan cap must record None, not a capped sentinel"
+        );
+        assert_eq!(
+            refresh_imported_snapshot_disk_extents(dir.path(), true),
+            None,
+            "import refresh must return None when extent scan caps out"
+        );
+        assert!(
+            !reflink_is_cheaper(recorded_over, 1_000_000),
+            "raising clone limit arbitrarily must not reflink a capped-out disk"
+        );
+    }
+
     /// A btrfs subvolume at `path`, made as a snapshot's disk directory is.
     async fn subvolume(path: &Path) {
         create_dir_or_subvolume(path).await.unwrap();
@@ -2349,16 +3102,22 @@ mod snapshot_dir_tests {
         file.sync_all().unwrap();
     }
 
-    /// A clone takes the subvolume snapshot, and when the kernel refuses it (here EEXIST:
-    /// the clone's disk directory is already there) the clone reflinks the disk instead, as
-    /// it did when the btrfs tool failed.
+    /// Serializes tests that set the process-wide btrfs `creates_in_flight` mark (write lock)
+    /// against btrfs `create_cow_disk` tests that assert the no-create-in-flight path (read
+    /// lock), since all btrfs tempdirs in this process share the same filesystem UUID mark file.
+    static BTRFS_CREATE_MARK_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+    /// A clone of a disk above CLONE_REFLINK_MAX_EXTENTS takes the subvolume snapshot, and
+    /// when the kernel refuses it (here EEXIST: the clone's disk directory is already there)
+    /// the clone reflinks the disk instead, as it did when the btrfs tool failed.
     #[tokio::test]
     async fn a_refused_clone_snapshot_falls_back_to_a_reflink() {
+        let _mark_guard = BTRFS_CREATE_MARK_LOCK.read().await;
         let root = btrfs_tempdir();
         let base_dir = root.path().join("snap").join("disk");
         subvolume(&base_dir).await;
         let base = base_dir.join("disk.raw");
-        file_of_extents(&base, 8);
+        file_of_extents(&base, CLONE_REFLINK_MAX_EXTENTS + 1);
         let vm_dir = root.path().join("vm").join("disks");
         std::fs::create_dir_all(&vm_dir).unwrap();
         let disk = DiskManager::new("vm-test".to_string(), base.clone(), vm_dir.clone());
@@ -2380,31 +3139,26 @@ mod snapshot_dir_tests {
         remove_snapshot_dir(&base_dir).await.unwrap();
     }
 
-    /// Every clone of a snapshot disk subvolume takes the subvolume snapshot, a small disk
-    /// included, with nothing else running: on btrfs a reflink is never the faster way to
-    /// make a clone's disk. Reflinks of an 871-extent file ran one after another at 230 to
-    /// 250 per second at every concurrency from 1 to 512, from one file, 16 reflinked
-    /// copies or 16 byte copies (they serialize on the root of the one subvolume tree the
-    /// clones land in), while subvolume snapshots ran at 1,500 per second alone and 13,900
-    /// at 512 at once. The 8 clones of 2000 that took a reflink slot at C=512 took 4.8 to
-    /// 7.8 s each, the slowest 0.4% of the starts (p99 was 1.6 s).
-    ///
-    /// RED ON THE PREVIOUS TREE: the small disk was reflinked into a plain directory while
-    /// a reflink slot was free.
+    /// A clone of a snapshot disk subvolume above CLONE_REFLINK_MAX_EXTENTS (128) takes the
+    /// subvolume snapshot when no create runs: at 256+ extents single-tree reflinks hit their
+    /// serialization knee (38.6 ms avg at 256 extents, 230-250/s at 871 extents), whereas
+    /// subvolume snapshots stay O(1) in extent count.
     #[tokio::test]
-    async fn every_clone_of_a_snapshot_disk_subvolume_takes_the_subvolume_snapshot() {
+    async fn a_large_extent_clone_of_a_snapshot_disk_subvolume_takes_the_subvolume_snapshot() {
+        let _mark_guard = BTRFS_CREATE_MARK_LOCK.read().await;
         let root = btrfs_tempdir();
         let base_dir = root.path().join("snap").join("disk");
         subvolume(&base_dir).await;
         let base = base_dir.join("disk.raw");
-        file_of_extents(&base, 8);
+        file_of_extents(&base, CLONE_REFLINK_MAX_EXTENTS + 1);
         std::fs::write(base_dir.join("disk-dir-0.raw"), [0x6b; 4096]).unwrap();
         let vm_dir = root.path().join("vm").join("disks");
         let disk = DiskManager::new("vm-test".to_string(), base.clone(), vm_dir.clone());
-        let (made, _) = disk.create_cow_disk().await.unwrap();
+        let (made, how) = disk.create_cow_disk().await.unwrap();
+        assert_eq!(how, Made::Snapshot);
         assert!(
             is_btrfs_subvolume(&vm_dir),
-            "a clone of a small disk was reflinked"
+            "a clone of a >128-extent disk was reflinked instead of taking the subvolume snapshot"
         );
         // the extra disk came with the subvolume, and the root disk has the rootfs name
         assert_eq!(names_in(&vm_dir), ["disk-dir-0.raw", "rootfs.raw"]);
@@ -2413,7 +3167,65 @@ mod snapshot_dir_tests {
         remove_snapshot_dir(&base_dir).await.unwrap();
     }
 
-    /// While a snapshot create runs on the store, a clone of a small disk is reflinked into a
+    /// A clone of a small-extent snapshot disk (<= 128 extents, recorded via `known_extents`)
+    /// reflinks into an ordinary directory even with no snapshot create in flight, using the
+    /// snapshot's `disk-shards/` replica when present. Legacy snapshots without `known_extents`
+    /// (`None`) stay on the subvolume snapshot path so clone-time `FIEMAP` never convoys against
+    /// `FICLONE` on `src->i_rwsem`.
+    ///
+    /// RED ON THE UNFIXED TREE: a 21-extent disk takes Made::Snapshot (a btrfs subvolume
+    /// snapshot) when no snapshot create is in flight.
+    #[tokio::test]
+    async fn a_clone_of_a_small_extent_snapshot_disk_reflinks_into_a_plain_dir() {
+        let _mark_guard = BTRFS_CREATE_MARK_LOCK.read().await;
+        let root = btrfs_tempdir();
+        let snap_dir = root.path().join("snap");
+        let base_dir = snap_dir.join("disk");
+        subvolume(&base_dir).await;
+        let base = base_dir.join("disk.raw");
+        file_of_extents(&base, 21);
+        let recorded = prepare_snapshot_disk_extents(&snap_dir, false)
+            .unwrap()
+            .unwrap();
+        assert!(recorded <= CLONE_REFLINK_MAX_EXTENTS);
+
+        let vm_dir = root.path().join("vm").join("disks");
+        let disk = DiskManager::new("vm-test".to_string(), base.clone(), vm_dir.clone())
+            .with_known_extents(Some(recorded));
+        let (made, how) = disk.create_cow_disk().await.unwrap();
+        assert_eq!(
+            how,
+            Made::Reflink,
+            "a 21-extent snapshot disk should reflink without waiting for a create in flight"
+        );
+        assert!(
+            vm_dir.is_dir() && !is_btrfs_subvolume(&vm_dir),
+            "a small-extent reflinked clone must land in an ordinary directory, not a subvolume"
+        );
+        assert_eq!(std::fs::read(&made).unwrap(), std::fs::read(&base).unwrap());
+        disk.cleanup().await.unwrap();
+
+        // Legacy snapshots without recorded disk_extents (`None`) stay on subvolume snapshot
+        // so clones never run FIEMAP_FLAG_SYNC concurrently with FICLONE.
+        let disk_legacy = DiskManager::new("vm-test".to_string(), base.clone(), vm_dir.clone());
+        let (_, how_legacy) = disk_legacy.create_cow_disk().await.unwrap();
+        assert_eq!(how_legacy, Made::Snapshot);
+        assert!(is_btrfs_subvolume(&vm_dir));
+        disk_legacy.cleanup().await.unwrap();
+
+        // Precomputed known_extents past the limit also routes to a subvolume snapshot.
+        let disk_known_large =
+            DiskManager::new("vm-test".to_string(), base.clone(), vm_dir.clone())
+                .with_known_extents(Some(CLONE_REFLINK_MAX_EXTENTS + 1));
+        let (_, how_large) = disk_known_large.create_cow_disk().await.unwrap();
+        assert_eq!(how_large, Made::Snapshot);
+        assert!(is_btrfs_subvolume(&vm_dir));
+        disk_known_large.cleanup().await.unwrap();
+        remove_snapshot_dir(&snap_dir).await.unwrap();
+    }
+
+    /// While a snapshot create runs on the store, a clone of a medium-extent disk
+    /// (CLONE_REFLINK_MAX_EXTENTS < extents <= REFLINK_MAX_EXTENTS) is reflinked into a
     /// plain directory, since the subvolume snapshot's commit would wait out the create's
     /// (#2301) and so would the create of an empty subvolume (#2338), and with every reflink
     /// slot held it takes the subvolume snapshot.
@@ -2424,11 +3236,12 @@ mod snapshot_dir_tests {
         use crate::storage::creates_in_flight::{
             mark_create_in_flight, take_reflink_slot, REFLINK_SLOTS,
         };
+        let _mark_guard = BTRFS_CREATE_MARK_LOCK.write().await;
         let root = btrfs_tempdir();
         let base_dir = root.path().join("snap").join("disk");
         subvolume(&base_dir).await;
         let base = base_dir.join("disk.raw");
-        file_of_extents(&base, 8);
+        file_of_extents(&base, CLONE_REFLINK_MAX_EXTENTS + 1);
         std::fs::write(base_dir.join("disk-dir-0.raw"), [0x6b; 4096]).unwrap();
         let create = mark_create_in_flight(root.path()).unwrap();
 

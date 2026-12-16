@@ -109,6 +109,11 @@ impl std::fmt::Display for SnapshotKind {
 /// kernel flushes nothing but the disks (reflinks, so already clean) to take it.
 pub const SNAPSHOT_DISK_SUBDIR: &str = "disk";
 
+/// Host-local directory beside `disk/` holding read-only reflinked replicas of `disk.raw`
+/// (`0.raw`..`7.raw`) so concurrent `FICLONE` clones do not serialize on a single source
+/// inode's `i_rwsem` (`lock_two_nondirectories`). Skipped by `snapshot export`.
+pub const SNAPSHOT_DISK_SHARDS_SUBDIR: &str = "disk-shards";
+
 /// The memory file's name in a snapshot's directory.
 pub const SNAPSHOT_MEMORY_FILE: &str = "memory.bin";
 
@@ -181,6 +186,13 @@ pub struct SnapshotConfig {
     pub memory_path: PathBuf,
     pub vmstate_path: PathBuf,
     pub disk_path: PathBuf,
+    /// Exact total extents across the snapshot's `disk/` files, counted once when the
+    /// snapshot is published or imported. Lets clones decide between small-disk reflink and
+    /// subvolume snapshot without a clone-time FIEMAP walk. `None` when the disk exceeds the
+    /// extent scan limit, for snapshots written before this field existed, or on filesystems
+    /// that do not report extents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_extents: Option<u64>,
     pub created_at: jiff::Timestamp,
     /// Type of snapshot: User (explicit) or System (auto-generated cache)
     pub snapshot_type: SnapshotType,
@@ -1156,6 +1168,7 @@ mod tests {
             memory_path: PathBuf::from("/path/to/memory.bin"),
             vmstate_path: PathBuf::from("/path/to/vmstate.bin"),
             disk_path: PathBuf::from("/path/to/disk.raw"),
+            disk_extents: None,
             created_at: jiff::Timestamp::now(),
             snapshot_type: SnapshotType::User,
             kind: SnapshotKind::Full,
@@ -1376,6 +1389,7 @@ mod tests {
             memory_path: PathBuf::from("/memory.bin"),
             vmstate_path: PathBuf::from("/vmstate.bin"),
             disk_path: PathBuf::from("/disk.raw"),
+            disk_extents: None,
             created_at: jiff::Timestamp::now(),
             snapshot_type: SnapshotType::User,
             kind: SnapshotKind::Full,
@@ -1479,6 +1493,7 @@ mod tests {
                 memory_path: PathBuf::from("/memory.bin"),
                 vmstate_path: PathBuf::from("/vmstate.bin"),
                 disk_path: PathBuf::from("/disk.raw"),
+                disk_extents: None,
                 created_at: jiff::Timestamp::now(),
                 snapshot_type: SnapshotType::System,
                 kind: SnapshotKind::Full,
@@ -1569,6 +1584,7 @@ mod tests {
             memory_path: PathBuf::from("/memory.bin"),
             vmstate_path: PathBuf::from("/vmstate.bin"),
             disk_path: PathBuf::from("/disk.raw"),
+            disk_extents: None,
             created_at: jiff::Timestamp::now(),
             snapshot_type: SnapshotType::System,
             kind: SnapshotKind::Full,
@@ -1784,6 +1800,7 @@ mod tests {
             memory_path: PathBuf::from("/memory.bin"),
             vmstate_path: PathBuf::from("/vmstate.bin"),
             disk_path: PathBuf::from("/disk.raw"),
+            disk_extents: None,
             created_at: jiff::Timestamp::now(),
             snapshot_type: SnapshotType::User,
             kind: SnapshotKind::Full,

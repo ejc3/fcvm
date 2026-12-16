@@ -3101,6 +3101,8 @@ pub struct SnapshotRestoreConfig {
     pub memory_backend: MemoryBackend,
     /// Source disk for CoW copy
     pub source_disk_path: PathBuf,
+    /// Precomputed total extent count of the snapshot's `disk/` files, if recorded.
+    pub disk_extents: Option<u64>,
     /// Original VM lineage (from original cache creation), used for disk redirects.
     pub original_vm_id: String,
     /// Exact vsock base path embedded in the source VMM state. When the load
@@ -4438,7 +4440,11 @@ async fn prepare_clone_substrate(
         }
 
         let disk = disk_store_of(disk_dir, vm_id)?
-            .take_inline(vm_id, &restore_config.source_disk_path)
+            .take_inline_with_extents(
+                vm_id,
+                &restore_config.source_disk_path,
+                restore_config.disk_extents,
+            )
             .await
             .context("creating CoW disk from snapshot")?;
         rootfs_path = disk.rootfs;
@@ -4457,7 +4463,11 @@ async fn prepare_clone_substrate(
         // and its pasta exist. The VMM enters it through the descriptors the pool sent and
         // keeps the lease open for as long as it runs.
         let disk = disk_store_of(disk_dir, vm_id)?
-            .take_inline(vm_id, &restore_config.source_disk_path)
+            .take_inline_with_extents(
+                vm_id,
+                &restore_config.source_disk_path,
+                restore_config.disk_extents,
+            )
             .await
             .context("creating CoW disk from snapshot")?;
         rootfs_path = disk.rootfs;
@@ -4486,9 +4496,10 @@ async fn prepare_clone_substrate(
         let (mut child, holder_pid) = spawn_namespace_holder().await?;
 
         let source_disk = restore_config.source_disk_path.clone();
+        let disk_extents = restore_config.disk_extents;
         let disk_task = async {
             let disk = disk_store_of(disk_dir, vm_id)?
-                .take(vm_id, &source_disk)
+                .take_with_extents(vm_id, &source_disk, disk_extents)
                 .await
                 .context("creating CoW disk from snapshot")?;
             let rootfs_path = disk.rootfs;
@@ -4534,7 +4545,11 @@ async fn prepare_clone_substrate(
             namespace.namespace_id = Some(ns_id.to_string());
         }
         let disk = disk_store_of(disk_dir, vm_id)?
-            .take_inline(vm_id, &restore_config.source_disk_path)
+            .take_inline_with_extents(
+                vm_id,
+                &restore_config.source_disk_path,
+                restore_config.disk_extents,
+            )
             .await
             .context("creating CoW disk from snapshot")?;
         rootfs_path = disk.rootfs;
@@ -6076,6 +6091,7 @@ pub fn build_snapshot_config(
         memory_path: snapshot_dir.join("memory.bin"),
         vmstate_path: snapshot_dir.join("vmstate.bin"),
         disk_path: crate::storage::snapshot::snapshot_disk_dir(snapshot_dir).join("disk.raw"),
+        disk_extents: None,
         created_at: jiff::Timestamp::now(),
         snapshot_type,
         // Prod builder always produces Full snapshots; the disk-only path (P2)
@@ -6937,8 +6953,34 @@ async fn publish_snapshot_dir(
                 .await
                 .with_context(|| format!("writing snapshot extra file {}", filename))?;
         }
-        let config_json =
-            serde_json::to_string_pretty(snapshot_config).context("serializing snapshot config")?;
+        let mut config_to_write = snapshot_config.clone();
+        if config_to_write.disk_extents.is_none() {
+            let snap_dir = temp_snapshot_dir.to_path_buf();
+            let snap_dir_fd = crate::storage::disk::open_dir_fd(&snap_dir)
+                .with_context(|| format!("opening staging snapshot dir {}", snap_dir.display()))?;
+            let commit_free = memory_file.is_some();
+            struct CancelOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for CancelOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+            let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let _cancel_guard = CancelOnDrop(std::sync::Arc::clone(&cancelled));
+            config_to_write.disk_extents = tokio::task::spawn_blocking(move || {
+                crate::storage::disk::prepare_snapshot_disk_extents_pinned(
+                    &snap_dir_fd,
+                    &snap_dir,
+                    commit_free,
+                    &cancelled,
+                )
+            })
+            .await
+            .context("disk extent preparation task panicked")?
+            .context("preparing snapshot disk extents")?;
+        }
+        let config_json = serde_json::to_string_pretty(&config_to_write)
+            .context("serializing snapshot config")?;
         tokio::fs::write(temp_snapshot_dir.join("config.json"), &config_json)
             .await
             .context("writing snapshot config")

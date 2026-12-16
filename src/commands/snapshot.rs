@@ -4889,6 +4889,7 @@ async fn cmd_snapshot_run_inner(
         vmstate_path: snapshot_config.vmstate_path.clone(),
         memory_backend,
         source_disk_path: snapshot_config.disk_path.clone(),
+        disk_extents: snapshot_config.disk_extents,
         original_vm_id,
         source_vsock_socket_path: snapshot_config.source_vsock_socket_path.clone(),
         vsock_target_dir: clone_vsock_base.parent().map(std::path::Path::to_path_buf),
@@ -7114,6 +7115,7 @@ async fn cmd_snapshot_run_raw(
             write_set: None,
         },
         source_disk_path: snapshot_config.disk_path.clone(),
+        disk_extents: snapshot_config.disk_extents,
         original_vm_id: snapshot_config
             .original_vsock_vm_id
             .clone()

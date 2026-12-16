@@ -1407,8 +1407,12 @@ fn stage_files<R: Read + Send>(
 
     // The config is written last, as a create writes it. `create_new`, so the archive
     // cannot have supplied it.
+    let disk_extents = crate::storage::disk::refresh_imported_snapshot_disk_extents(
+        staging,
+        archive.config.disk_extents.is_some(),
+    );
     let config_path = staging.join(CONFIG_FILE);
-    let config_json = imported_config_json(&archive.config_json, &pmem_identities)?;
+    let config_json = imported_config_json(&archive.config_json, &pmem_identities, disk_extents)?;
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1620,7 +1624,11 @@ fn install_working_set(
 /// each pmem device's identity as `pmem_identities` gives it by the device's path. Only
 /// those fields are set, on the parsed JSON, so every other field is installed as the
 /// export wrote it, also one this build does not know.
-fn imported_config_json(archived: &[u8], pmem_identities: &[(String, String)]) -> Result<Vec<u8>> {
+fn imported_config_json(
+    archived: &[u8],
+    pmem_identities: &[(String, String)],
+    disk_extents: Option<u64>,
+) -> Result<Vec<u8>> {
     let mut config: serde_json::Value =
         serde_json::from_slice(archived).context("parsing the archived snapshot config")?;
     let fields = config
@@ -1636,6 +1644,18 @@ fn imported_config_json(archived: &[u8], pmem_identities: &[(String, String)]) -
     // The parent is a tag on the exporting host. Here it is absent, or names another
     // snapshot. The memory image is whole without it.
     fields.insert("parent_snapshot".to_string(), serde_json::Value::Null);
+    // Extent layout belongs to the local filesystem, not the exporting host: refresh it
+    // when the archived config carried it, and leave older configs untouched.
+    if fields.contains_key("disk_extents") {
+        match disk_extents {
+            Some(n) => {
+                fields.insert("disk_extents".to_string(), serde_json::Value::from(n));
+            }
+            None => {
+                fields.remove("disk_extents");
+            }
+        }
+    }
     // A snapshot records each pmem store entry by inode, length and modification time, and
     // a restore refuses an entry that has another identity. An entry this import installed
     // is a new file, so the exporting host's identity is not its own.
