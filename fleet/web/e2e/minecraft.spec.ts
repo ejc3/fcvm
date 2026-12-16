@@ -996,6 +996,39 @@ test.describe("a fleet of hundreds of servers · 1 host", () => {
     if (dir) await page.screenshot({ path: `${dir}/minecraft-field-512-${info.project.name}.png` });
   });
 
+  test("a 3D tile's buttons and caption are whole or not drawn, on a short phone too", async ({ page }, info) => {
+    // 2026-12-16, staging at 390x664: every tile was 58 px wide, its buttons read "R", "F", "Ta"
+    // over the picture and the caption's third line was cut off.
+    const sizes = isPhone(info) ? [page.viewportSize()!, { width: 390, height: 664 }] : [page.viewportSize()!, { width: 720, height: 640 }];
+    for (const size of sizes) {
+      await page.setViewportSize(size);
+      await openField(page, 512);
+      await expect(page.locator(".mc-tile")).toHaveCount(6);
+      await expect.poll(async () => Object.values(await tilesNow(page)).filter((t) => t.open).length, { timeout: 20_000 }).toBe(6);
+      const cut = await page.evaluate(() => {
+        const bad: string[] = [];
+        for (const tile of document.querySelectorAll<HTMLElement>(".mc-tile")) {
+          const box = tile.getBoundingClientRect();
+          for (const b of tile.querySelectorAll<HTMLElement>(".buttons .btn")) {
+            const r = b.getBoundingClientRect();
+            if (b.scrollWidth > b.clientWidth + 1 || r.left < box.left - 0.5 || r.right > box.right + 0.5) bad.push(`${tile.dataset.testid} button "${b.textContent}" is ${Math.round(b.clientWidth)} of ${b.scrollWidth} px`);
+          }
+        }
+        for (const cap of document.querySelectorAll<HTMLElement>(".mc-caption")) {
+          const box = cap.getBoundingClientRect();
+          for (const c of cap.children) {
+            const r = c.getBoundingClientRect();
+            if (r.bottom > box.bottom + 0.5 || r.right > box.right + 0.5) bad.push(`${cap.dataset.testid} "${c.textContent}" is outside its caption, ${Math.round(box.width)}x${Math.round(box.height)} px`);
+          }
+        }
+        return bad;
+      });
+      expect(cut, `${size.width}x${size.height}`).toEqual([]);
+      const dir = process.env.FLEET_SCREENSHOT_DIR;
+      if (dir) await page.screenshot({ path: `${dir}/minecraft-field-tiles-${size.width}x${size.height}.png` });
+    }
+  });
+
   test("a cell says what its server is, and picking it brings that server into a 3D tile until it is unpinned", async ({ page }, info) => {
     await openField(page, 512);
     const f = (await fieldNow(page))!;
@@ -1021,12 +1054,18 @@ test.describe("a fleet of hundreds of servers · 1 host", () => {
     await expect.poll(async () => (await drawnShare(page, `mc-${i + 1}`)).share, { timeout: 20_000 }).toBeGreaterThan(0.9);
     await expect(page.getByTestId(`mc-tps-mc-${i + 1}`)).toHaveText(/^\d+\.\d TPS$/);
     await expect(page.getByTestId(`mc-up-in-mc-${i + 1}`)).toHaveText(/^Up in \d+\.\d\d s$/);
-    for (const b of ["reset", "fork"]) await expect(page.getByTestId(`mc-${b}-mc-${i + 1}`)).toBeEnabled();
     await expect(page.getByTestId(`mc-unpin-mc-${i + 1}`)).toBeVisible();
+    // a phone's tile is too narrow for its buttons and draws none: its picture opens the server, which has them
+    if (phone) {
+      await expect(page.getByTestId(`mc-actions-mc-${i + 1}`)).toHaveCount(0);
+      await page.getByTestId(`mc-canvas-mc-${i + 1}`).tap();
+    }
+    for (const b of ["reset", "fork"]) await expect(page.getByTestId(`mc-${b}-mc-${i + 1}`)).toBeEnabled();
     // an action names the server itself: Reset on this tile resets this server and no other
     await page.getByTestId(`mc-reset-mc-${i + 1}`).click();
     await expect.poll(async () => (await record()).intents.filter((x) => x.name === "minecraft_reset").at(-1)?.args).toEqual({ slot: `mc-${i + 1}` });
     await expect.poll(async () => (await fieldNow(page))!.cells.filter((c) => c.phase === "restoring").map((c) => c.n), { timeout: 10_000 }).toEqual([i + 1]);
+    if (phone) await page.getByTestId("mc-close").click();
     // it stays on its tile through its restore, and is given back to the rotation by Unpin
     await expect(page.getByTestId(`mc-tile-mc-${i + 1}`)).toHaveAttribute("data-phase", "live", { timeout: 20_000 });
     await page.getByTestId(`mc-unpin-mc-${i + 1}`).click();

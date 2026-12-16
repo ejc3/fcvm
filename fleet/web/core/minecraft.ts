@@ -42,6 +42,17 @@ export const MINECRAFT_JOIN_PORT = 25565;
 
 /** Room under a tile for its slot, ticks per second and time to first chunk; a compact caption takes two lines. Its buttons are over the picture. */
 export const MINECRAFT_CAPTIONS: CaptionSizes = { full: 30, narrow: 30, compact: 42, fullMinW: 230 };
+/** The narrowest tile Reset, Fork and Take over fit whole in, in a small tile's style (42, 36 and 65 px, two gaps of 3, 8 of padding). A narrower tile draws none: its picture opens the server, which has them. */
+export const MC_ACTIONS_MIN_W = 160;
+/**
+ * A compact caption has two lines: the slot and ticks per second on the first, Up in on the
+ * second. The slot is 12 px IBM Plex Mono (7.2 px a character), the ticks 48 px ("20.0 TPS"),
+ * 8 px between. A wall tile whose caption is narrower than that first line leaves Up in out: it
+ * would be a third line, cut off. The server opened from the tile says it.
+ */
+export function upInFits(slot: string, captionW: number): boolean {
+  return captionW >= Math.ceil(slot.length * 7.2 + 8 + 48);
+}
 
 // ---- materials and colours ----------------------------------------------------------------
 
@@ -1349,7 +1360,7 @@ export function minecraftView(inp: MinecraftInput): MinecraftView {
       id: t.id,
       slot,
       tps: tpsText(running ? (live?.tps ?? null) : null),
-      upIn: upInText(t),
+      upIn: p !== undefined && p.compact && alone === null && !upInFits(slot, p.caption.w) ? null : upInText(t),
       forkedFrom: forkedFromText(t),
       forkSplit: split,
       join: t.join === null || alone?.id !== t.id ? null : `${t.join}:${MINECRAFT_JOIN_PORT}`,
@@ -1359,7 +1370,7 @@ export function minecraftView(inp: MinecraftInput): MinecraftView {
       caption: p?.caption ?? null,
       dark: !running,
       compact: p?.compact ?? false,
-      showActions: !(p?.compact === true && panelOpen),
+      showActions: !(p?.compact === true && panelOpen) && (p === undefined || alone !== null || p.box.w >= MC_ACTIONS_MIN_W),
       socket,
       stream: stream.text,
       streamFailed: stream.failed,

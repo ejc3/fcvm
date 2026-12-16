@@ -62,7 +62,8 @@
 .mc-caption .tps { color: var(--muted); }
 .mc-caption .join { min-width: 0; overflow: hidden; text-overflow: ellipsis; font: 500 12px var(--mono); color: var(--muted); pointer-events: auto; user-select: all; }
 .mc-caption.compact { gap: 0 8px; padding-top: 3px; font-size: 12px; line-height: 1.3; }
-.mc-caption.compact .slot { font-size: 12px; }
+/* line-height after the font shorthand: its normal height made the first line 20 px, and a second line ran past the caption */
+.mc-caption.compact .slot { font-size: 12px; line-height: 1.3; }
 
 .mc-sheet .first-change { margin: 0; font: 500 14px var(--mono); font-variant-numeric: tabular-nums; color: var(--text); }
 .mc-sheet .refused { margin: 0; font-size: 13px; color: var(--refused); }
