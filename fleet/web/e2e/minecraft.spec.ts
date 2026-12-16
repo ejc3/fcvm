@@ -1084,17 +1084,18 @@ test.describe("a fleet of hundreds of servers · 1 host", () => {
     await expect(page.getByTestId(`mc-tps-mc-${i + 1}`)).toHaveText(/^\d+\.\d TPS$/);
     await expect(page.getByTestId(`mc-up-in-mc-${i + 1}`)).toHaveText(/^Up in \d+\.\d\d s$/);
     await expect(page.getByTestId(`mc-unpin-mc-${i + 1}`)).toBeVisible();
-    // a phone's tile is too narrow for its buttons and draws none: its picture opens the server, which has them
-    if (phone) {
+    // a tile too narrow for its buttons (a phone's, or a small window's) draws none: its picture opens the server, which has them
+    const narrowTile = !(await view(page)).cards.find((c) => c.slot === `mc-${i + 1}`)!.showActions;
+    if (narrowTile) {
       await expect(page.getByTestId(`mc-actions-mc-${i + 1}`)).toHaveCount(0);
-      await page.getByTestId(`mc-canvas-mc-${i + 1}`).tap();
+      await page.getByTestId(`mc-canvas-mc-${i + 1}`).click();
     }
     for (const b of ["reset", "fork"]) await expect(page.getByTestId(`mc-${b}-mc-${i + 1}`)).toBeEnabled();
     // an action names the server itself: Reset on this tile resets this server and no other
     await page.getByTestId(`mc-reset-mc-${i + 1}`).click();
     await expect.poll(async () => (await record()).intents.filter((x) => x.name === "minecraft_reset").at(-1)?.args).toEqual({ slot: `mc-${i + 1}` });
     await expect.poll(async () => (await fieldNow(page))!.cells.filter((c) => c.phase === "restoring").map((c) => c.n), { timeout: 10_000 }).toEqual([i + 1]);
-    if (phone) await page.getByTestId("mc-close").click();
+    if (narrowTile) await page.getByTestId("mc-close").click();
     // it stays on its tile through its restore, and is given back to the rotation by Unpin
     await expect(page.getByTestId(`mc-tile-mc-${i + 1}`)).toHaveAttribute("data-phase", "live", { timeout: 20_000 });
     await page.getByTestId(`mc-unpin-mc-${i + 1}`).click();
