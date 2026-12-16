@@ -658,6 +658,11 @@ const DEFAULT_NTP_POOL: &str = "pool.ntp.org";
 /// addresses and chronyd needs only a handful to discipline a clock.
 const NTP_SERVER_LIMIT: usize = 4;
 
+/// How long a launch waits for the names of the host's NTP servers. A lookup that works
+/// takes milliseconds (see [`host_ntp_servers`]); in a container whose resolver has no
+/// answer for [`DEFAULT_NTP_POOL`] it took 30 s, all of it on the launch path.
+const NTP_LOOKUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Extract the `server`/`pool` hostnames from a chrony configuration.
 ///
 /// Both directives are collected: some distributions (Ubuntu included) ship only
@@ -748,7 +753,8 @@ fn pick_ntp_addresses(resolved: impl IntoIterator<Item = std::net::IpAddr>) -> V
 /// whose host chronyd keeps these names in the local resolver cache. That is in line
 /// with the launch path's existing millisecond-scale steps. Every configured name is
 /// resolved (Ubuntu's config names one pool), so that both families are known before
-/// `pick_ntp_addresses` chooses.
+/// `pick_ntp_addresses` chooses. A name with no answer within [`NTP_LOOKUP_LIMIT`] is left
+/// out: a guest without NTP servers still gets the host's time.
 fn host_ntp_servers() -> Vec<String> {
     let names = HOST_CHRONY_CONFS
         .iter()
@@ -760,18 +766,53 @@ fn host_ntp_servers() -> Vec<String> {
             vec![DEFAULT_NTP_POOL.to_string()]
         });
 
-    let mut resolved: Vec<std::net::IpAddr> = Vec::new();
-    for name in names {
-        match std::net::ToSocketAddrs::to_socket_addrs(&(name.as_str(), 123u16)) {
-            Ok(addrs) => resolved.extend(addrs.map(|a| a.ip())),
-            Err(e) => warn!(server = %name, error = %e, "failed to resolve host NTP server"),
-        }
-    }
-    let addrs = pick_ntp_addresses(resolved);
+    let addrs = pick_ntp_addresses(resolve_within(NTP_LOOKUP_LIMIT, names, |name| {
+        let addrs = std::net::ToSocketAddrs::to_socket_addrs(&(name, 123u16))?;
+        Ok(addrs.map(|a| a.ip()).collect())
+    }));
     if addrs.is_empty() {
         warn!("no host NTP servers resolved; guest clock will rely on host-time sync only");
     }
     addrs
+}
+
+/// The addresses of `names`, in their order, that `resolve` has within `limit` for all of
+/// them. The system resolver cannot be interrupted, so each name is resolved on a thread of
+/// its own, and one still at it when the time is up is left behind to end by itself.
+fn resolve_within(
+    limit: std::time::Duration,
+    names: Vec<String>,
+    resolve: impl Fn(&str) -> std::io::Result<Vec<std::net::IpAddr>> + Clone + Send + 'static,
+) -> Vec<std::net::IpAddr> {
+    let deadline = std::time::Instant::now() + limit;
+    let lookups: Vec<_> = names
+        .into_iter()
+        .map(|name| {
+            let (done, answer) = std::sync::mpsc::channel();
+            let (resolve, asked) = (resolve.clone(), name.clone());
+            let started = std::thread::Builder::new()
+                .name("fcvm-ntp-lookup".to_string())
+                .spawn(move || {
+                    // The launch stops listening at its deadline.
+                    let _ = done.send(resolve(&asked));
+                });
+            (name, started.map(|_| answer))
+        })
+        .collect();
+    let mut resolved = Vec::new();
+    for (name, answer) in lookups {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let addrs = answer.and_then(|answer| {
+            answer
+                .recv_timeout(left)
+                .map_err(|_| std::io::Error::other(format!("no answer within {limit:?}")))?
+        });
+        match addrs {
+            Ok(addrs) => resolved.extend(addrs),
+            Err(e) => warn!(server = %name, error = %e, "failed to resolve host NTP server"),
+        }
+    }
+    resolved
 }
 
 /// The proxies a guest is given, at boot and at every restore: [`guest_proxies`] and the
@@ -3103,6 +3144,28 @@ driftfile /var/lib/chrony/drift
             ["2001:db8::1", "2001:db8::2", "2001:db8::3", "2001:db8::4"]
         );
         assert!(pick_ntp_addresses(ips(&["fe80::1", "127.0.0.1"])).is_empty());
+    }
+
+    /// A resolver that never answers must not hold up the launch. The first call returns
+    /// only because of its limit: nothing ever answers `silent`.
+    #[test]
+    fn a_name_without_an_answer_is_left_out_at_the_limit() {
+        let (_never, silent) = std::sync::mpsc::channel::<()>();
+        let silent = std::sync::Arc::new(std::sync::Mutex::new(silent));
+        let resolve = move |name: &str| {
+            if name == "silent" {
+                let _ = silent.lock().unwrap().recv();
+            }
+            Ok(vec![name.parse().unwrap()])
+        };
+        let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let limit = std::time::Duration::from_millis(1);
+        assert!(resolve_within(limit, names(&["silent"]), resolve.clone()).is_empty());
+        let long = std::time::Duration::from_secs(60);
+        assert_eq!(
+            resolve_within(long, names(&["10.0.0.2", "fd00::1"]), resolve),
+            ["10.0.0.2", "fd00::1"].map(|ip| ip.parse::<std::net::IpAddr>().unwrap())
+        );
     }
 
     /// A guest with no NTP source silently drifts, so the plan must never be empty
