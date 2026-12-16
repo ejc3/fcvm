@@ -229,25 +229,42 @@ async fn supervise_starts(
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         if ready {
-            let keys = scene_rx
+            let mut pending_keys = scene_rx
                 .borrow_and_update()
                 .as_ref()
                 .map(|s| s.admit_keys.clone());
-            if let Some(keys) = keys {
-                if let Err(e) = http
-                    .post(format!("{base}/admit-keys"))
-                    .bearer_auth(&token)
-                    .json(&keys)
-                    .send()
-                    .await
-                    .and_then(|r| r.error_for_status())
-                {
-                    tracing::warn!(error = %e, "admit keys not posted to starts-demo");
-                }
-            }
-            on_ready();
-            reported_ready = true;
+            let mut initial_keys_delivered = false;
+            let mut retry_after: Option<tokio::time::Instant> = None;
             loop {
+                if retry_after.is_none() {
+                    if let Some(keys) = pending_keys.clone() {
+                        match http
+                            .post(format!("{base}/admit-keys"))
+                            .bearer_auth(&token)
+                            .json(&keys)
+                            .send()
+                            .await
+                            .and_then(|r| r.error_for_status())
+                        {
+                            Ok(_) => {
+                                pending_keys = None;
+                                initial_keys_delivered = true;
+                                if !reported_ready {
+                                    on_ready();
+                                    reported_ready = true;
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    error = %e,
+                                    "admit keys not posted to starts-demo; retrying"
+                                );
+                                retry_after =
+                                    Some(tokio::time::Instant::now() + Duration::from_millis(250));
+                            }
+                        }
+                    }
+                }
                 tokio::select! {
                     status = child.wait() => {
                         tracing::warn!(?status, "starts-demo exited");
@@ -261,24 +278,25 @@ async fn supervise_starts(
                             }
                             return;
                         }
-                        let keys = scene_rx
+                        if let Some(keys) = scene_rx
                             .borrow_and_update()
                             .as_ref()
-                            .map(|s| s.admit_keys.clone());
-                        if let Some(keys) = keys {
-                            if let Err(e) = http
-                                .post(format!("{base}/admit-keys"))
-                                .bearer_auth(&token)
-                                .json(&keys)
-                                .send()
-                                .await
-                                .and_then(|r| r.error_for_status())
-                            {
-                                tracing::warn!(error = %e, "admit keys not posted to starts-demo");
-                            }
+                            .map(|s| s.admit_keys.clone())
+                        {
+                            pending_keys = Some(keys);
+                            retry_after = None;
                         }
                     }
+                    _ = async {
+                        match retry_after {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        retry_after = None;
+                    }
                 }
+                let _ = initial_keys_delivered;
             }
             if reported_ready {
                 on_stopped();
@@ -1566,6 +1584,98 @@ http.server.HTTPServer((host, int(port)), H).serve_forever()
         assert!(
             posted.contains("01020304"),
             "expected admit_keys posted, got {posted:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn supervise_starts_retries_failed_admit_key_post_before_reporting_ready() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (_held, listen_addr) = crate::test_ports::reserved_port();
+        let dir = tempfile::tempdir().unwrap();
+        let count_file = dir.path().join("post-count.txt");
+        let script = dir.path().join("flaky-starts.py");
+        // Fails the first POST /admit-keys with HTTP 500, then succeeds on attempt 2 (and any
+        // later scene update).
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/usr/bin/env python3
+import http.server, os, sys
+listen = sys.argv[sys.argv.index("--listen") + 1]
+host, port = listen.rsplit(":", 1)
+expected = "Bearer " + os.environ["FCVM_STARTS_ADMIT_TOKEN"]
+posts = 0
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
+    def do_POST(self):
+        global posts
+        n = int(self.headers.get("Content-Length", "0"))
+        _ = self.rfile.read(n)
+        if self.headers.get("Authorization") != expected:
+            self.send_response(403); self.end_headers(); return
+        posts += 1
+        with open({count_file:?}, "w") as f: f.write(str(posts))
+        if posts == 1:
+            self.send_response(500); self.end_headers(); return
+        self.send_response(200); self.end_headers()
+http.server.HTTPServer((host, int(port)), H).serve_forever()
+"#,
+                count_file = count_file.to_string_lossy()
+            ),
+        )
+        .unwrap();
+
+        let scene = fleet_core::protocol::SharedScene {
+            epoch_unix_ms: 0,
+            image_aspect: 16.0 / 9.0,
+            camera: vec![],
+            time_of_day: 0.5,
+            words: vec![],
+            lights: vec![],
+            admit_keys: vec!["aabbccdd".into()],
+            weather: vec![],
+            mirror_keys: vec![],
+        };
+        let (scene_tx, scene_rx) = tokio::sync::watch::channel(Some(scene));
+        let ready_post_count = std::sync::Arc::new(AtomicUsize::new(0));
+        let ready_flag = std::sync::Arc::new(AtomicUsize::new(0));
+        let r_cnt = ready_post_count.clone();
+        let r_flg = ready_flag.clone();
+        let cf_for_cb = count_file.clone();
+
+        let sup = tokio::spawn(super::supervise_starts(
+            vec!["python3".into(), script.to_string_lossy().into_owned()],
+            listen_addr.to_string(),
+            scene_rx,
+            move || {
+                let n = std::fs::read_to_string(&cf_for_cb)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                r_cnt.store(n, Ordering::SeqCst);
+                r_flg.fetch_add(1, Ordering::SeqCst);
+            },
+            || {},
+        ));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while ready_flag.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        sup.abort();
+        drop(scene_tx);
+
+        assert!(
+            ready_flag.load(Ordering::SeqCst) >= 1,
+            "expected on_ready after admit-key retry succeeded"
+        );
+        assert!(
+            ready_post_count.load(Ordering::SeqCst) >= 2,
+            "on_ready fired after failed POST #1 (count={}) instead of retrying until 200",
+            ready_post_count.load(Ordering::SeqCst)
         );
     }
 }

@@ -1630,4 +1630,12 @@ describe("starts binary protocol", () => {
     expect(memoMatch![1]).not.toContain("directToken");
     expect(src).toContain("client.setAdmitToken(");
   });
+
+  it("offers reload when seat_free opens after a locked admission instead of claiming automatic retry", () => {
+    const src = readFileSync(new URL("../../app/_wall/Starts.tsx", import.meta.url), "utf8");
+    expect(src).not.toContain("Retrying automatically as soon as a direct stream seat opens.");
+    expect(src).toContain("seat_free");
+    expect(src).toContain("starts-seat-reload");
+    expect(src).toContain("window.location.reload()");
+  });
 });
