@@ -27,3 +27,6 @@ export * from "./minecraft3d.ts";
 export * from "./minecraft-field.ts";
 export * from "./minecraft-picture.ts";
 export * from "./minecraft-sweep.ts";
+export * from "./starts-proto.ts";
+export * from "./starts-scenes.ts";
+export * from "./starts.ts";

@@ -7,7 +7,7 @@
 import { useSyncExternalStore } from "react";
 import { SITE } from "../../core/index.ts";
 
-export type Mode = "wall" | "phones" | "potato" | "windows" | "minecraft";
+export type Mode = "wall" | "phones" | "potato" | "windows" | "minecraft" | "starts";
 
 /** The address of `mode` with the rest of the current query kept (`?broadcast=1` and the like). */
 export function modeHref(mode: Mode, search: string): string {
@@ -37,6 +37,7 @@ export function ModeSwitch({ current }: { current: Mode }) {
         {item("potato", "Potato")}
         {item("windows", "Windows")}
         {item("minecraft", "Minecraft")}
+        {item("starts", "Starts")}
       </nav>
     </div>
   );

@@ -1,0 +1,454 @@
+// Pure deterministic state & playout engine for `?mode=starts` (Solari split-flap 3-mode demo).
+// Every rule lives here with zero host APIs, zero randomness, and zero wall-clock calls.
+
+import {
+  BOARD_COLS,
+  BOARD_ROWS,
+  BOARD_TILES,
+  fnv64Init,
+  fnv64UpdateBytes,
+  REC_FLAG_BEAT_ARMED,
+  REC_FLAG_DISK_VERIFIED,
+  REC_FLAG_FAILED,
+  REC_FLAG_REMEMBER_GET_OK,
+  REC_FLAG_VERIFIED_MAC,
+  recordTimingsUs,
+  VM_RECORD_LEN,
+  writeVmRecord,
+  type LineageSummary,
+  type SecondSummary,
+  type StartsSubMode,
+  type StreamFrame,
+  type VmRecord,
+} from "./starts-proto.ts";
+import { FLAP_PALETTE, SHOW_SCENES } from "./starts-scenes.ts";
+
+/** Fixed playout delay (ms) so every tile flips at its exact measured timestamp `t_pong + D`. */
+export const DEFAULT_PLAYOUT_DELAY_MS = 300;
+/** Mechanical split-flap leaf flip duration (ms). */
+export const FLAP_ANIM_MS = 135;
+/** How many recent verified VMs we retain for the rolling phase waterfall strip. */
+export const WATERFALL_CAP = 32;
+
+export interface TileFlapState {
+  /** Currently revealed color & glyph (strictly from verified PONG / GET). */
+  r: number;
+  g: number;
+  b: number;
+  glyph: number;
+  /** Previous face shown on the upper/folding flap during the 135 ms mechanical flip. */
+  prevR: number;
+  prevG: number;
+  prevB: number;
+  prevGlyph: number;
+  /** Coordinator clock ms when the mechanical flip began (`t_pong`). */
+  flipAtMs: number;
+  /** Coordinator clock ms when teardown completes (`t_gone`). */
+  goneAtMs: number;
+  /** True once this tile has ever received a verified VM receipt. */
+  hasReceipt: boolean;
+  /** True while Mode 2 lineage is restoring (empty outline until GET verifies state). */
+  outlineOnly: boolean;
+  /** Latest full VM receipt for tap-to-inspect. */
+  lastReceipt: InspectedVmReceipt | null;
+}
+
+export interface InspectedVmReceipt {
+  tile: number;
+  col: number;
+  row: number;
+  vmSeq: number;
+  gen: number;
+  hostIdx: number;
+  r: number;
+  g: number;
+  b: number;
+  glyph: string;
+  verifiedMac: boolean;
+  rememberGetOk: boolean;
+  diskVerified: boolean;
+  beatArmed: boolean;
+  failed: boolean;
+  macTagHex: string;
+  nonceLoHex: string;
+  tStartUs: number;
+  tPongUs: number;
+  tGoneUs: number;
+  readyUs: number;
+  armWaitUs: number;
+  pongRttUs: number;
+  startToPongUs: number;
+  teardownUs: number;
+  totalUs: number;
+}
+
+export interface PendingEvent {
+  revealAtMs: number;
+  receipt: InspectedVmReceipt;
+  rawFlags: number;
+}
+
+export interface StartsEngineState {
+  mode: StartsSubMode;
+  sceneId: number;
+  ramDiskMode: boolean;
+  audioSyncActive: boolean;
+  playoutDelayMs: number;
+  /** Last frame sequence number received from the binary stream. */
+  lastSeq: number;
+  gapCount: number;
+  droppedRecords: number;
+  /** Latest coordinator monotonic time seen (ms), used as reference when synced clock advances. */
+  latestCoordMs: number;
+  /** Total verified starts observed in this session (incremented strictly at reveal time). */
+  totalVerified: number;
+  totalFailed: number;
+  /** Most recent 1 Hz server summary. */
+  lastSummary: SecondSummary | null;
+  /** Rolling 60-second history of verified starts/sec from SecondSummary frames. */
+  rateHistory: number[];
+  /** Number of 1 Hz digests verified identically against the local FNV-64 accumulator. */
+  digestsMatched: number;
+  digestsMismatched: number;
+  /** Rolling per-second FNV-64 accumulators (handles ticks straddling a second boundary). */
+  accumBySec: Map<number, { digest: bigint; count: number }>;
+  /** All 1,000 Solari split-flap tiles. */
+  tiles: TileFlapState[];
+  /** Active Mode 2 stateful lineages keyed by tile index. */
+  lineages: Map<number, LineageSummary>;
+  /** Events waiting for their exact playout timestamp `t_pong + D`. */
+  pending: PendingEvent[];
+  /** Rolling recent verified VMs for the 4-phase waterfall strip. */
+  waterfall: InspectedVmReceipt[];
+  /** Currently inspected tile index (null if drawer closed). */
+  selectedTile: number | null;
+  /** Total flips triggered in the last `advancePlayout` call (drives mechanical clack SFX). */
+  flipsInLastStep: number;
+}
+
+function emptyTile(): TileFlapState {
+  return {
+    r: 22,
+    g: 24,
+    b: 28,
+    glyph: 32,
+    prevR: 22,
+    prevG: 24,
+    prevB: 28,
+    prevGlyph: 32,
+    flipAtMs: -1e9,
+    goneAtMs: -1e9,
+    hasReceipt: false,
+    outlineOnly: false,
+    lastReceipt: null,
+  };
+}
+
+export function createStartsState(): StartsEngineState {
+  const tiles: TileFlapState[] = new Array(BOARD_TILES);
+  for (let i = 0; i < BOARD_TILES; i++) {
+    tiles[i] = emptyTile();
+  }
+  return {
+    mode: "ping",
+    sceneId: 0,
+    ramDiskMode: false,
+    audioSyncActive: false,
+    playoutDelayMs: DEFAULT_PLAYOUT_DELAY_MS,
+    lastSeq: 0,
+    gapCount: 0,
+    droppedRecords: 0,
+    latestCoordMs: 0,
+    totalVerified: 0,
+    totalFailed: 0,
+    lastSummary: null,
+    rateHistory: [],
+    digestsMatched: 0,
+    digestsMismatched: 0,
+    accumBySec: new Map(),
+    tiles,
+    lineages: new Map(),
+    pending: [],
+    waterfall: [],
+    selectedTile: null,
+    flipsInLastStep: 0,
+  };
+}
+
+const SCRATCH_REC = new Uint8Array(VM_RECORD_LEN);
+const SCRATCH_VIEW = new DataView(SCRATCH_REC.buffer);
+
+function toReceipt(baseUs: number, rec: VmRecord): InspectedVmReceipt {
+  const t = recordTimingsUs(rec);
+  const tStartUs = baseUs + rec.tStartDu;
+  const tPongUs = tStartUs + t.startToPongUs;
+  const tGoneUs = tPongUs + t.teardownUs;
+  const col = rec.tile % BOARD_COLS;
+  const row = Math.floor(rec.tile / BOARD_COLS);
+  const glyph = rec.glyph >= 32 && rec.glyph <= 126 ? String.fromCharCode(rec.glyph) : " ";
+  return {
+    tile: rec.tile,
+    col,
+    row,
+    vmSeq: rec.vmSeq,
+    gen: rec.gen,
+    hostIdx: rec.hostIdx,
+    r: rec.r,
+    g: rec.g,
+    b: rec.b,
+    glyph,
+    verifiedMac: (rec.flags & REC_FLAG_VERIFIED_MAC) !== 0,
+    rememberGetOk: (rec.flags & REC_FLAG_REMEMBER_GET_OK) !== 0,
+    diskVerified: (rec.flags & REC_FLAG_DISK_VERIFIED) !== 0,
+    beatArmed: (rec.flags & REC_FLAG_BEAT_ARMED) !== 0,
+    failed: (rec.flags & REC_FLAG_FAILED) !== 0,
+    macTagHex: (rec.macTag >>> 0).toString(16).padStart(8, "0"),
+    nonceLoHex: (rec.nonceLo >>> 0).toString(16).padStart(8, "0"),
+    tStartUs,
+    tPongUs,
+    tGoneUs,
+    readyUs: t.readyUs,
+    armWaitUs: t.armWaitUs,
+    pongRttUs: t.pongRttUs,
+    startToPongUs: t.startToPongUs,
+    teardownUs: t.teardownUs,
+    totalUs: t.totalUs,
+  };
+}
+
+/** Ingest one decoded binary stream frame into `state` (mutates in place for zero-GC 60 fps). */
+export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame): void {
+  const frameCoordMs = frame.baseUs / 1000;
+  if (frameCoordMs > state.latestCoordMs) {
+    state.latestCoordMs = frameCoordMs;
+  }
+  state.mode = frame.mode;
+  state.audioSyncActive = (frame.flags & (1 << 1)) !== 0;
+  state.ramDiskMode = (frame.flags & (1 << 2)) !== 0;
+
+  if (state.lastSeq > 0 && frame.seq > state.lastSeq + 1 && frame.kind !== "gap") {
+    state.gapCount += 1;
+  }
+  if (frame.seq > state.lastSeq) {
+    state.lastSeq = frame.seq;
+  }
+
+  if (frame.kind === "gap") {
+    state.gapCount += 1;
+    state.droppedRecords += frame.droppedRecords;
+    return;
+  }
+
+  if (frame.kind === "keyframe") {
+    state.sceneId = frame.sceneId;
+    const n = Math.min(BOARD_TILES, frame.cols * frame.rows);
+    for (let i = 0; i < n; i++) {
+      const o = i * 4;
+      const tile = state.tiles[i]!;
+      tile.r = frame.board[o]!;
+      tile.g = frame.board[o + 1]!;
+      tile.b = frame.board[o + 2]!;
+      tile.glyph = frame.board[o + 3]!;
+      tile.prevR = tile.r;
+      tile.prevG = tile.g;
+      tile.prevB = tile.b;
+      tile.prevGlyph = tile.glyph;
+      tile.outlineOnly = false;
+    }
+    state.lineages.clear();
+    for (const l of frame.lineages) {
+      state.lineages.set(l.tile, l);
+      const tile = state.tiles[l.tile];
+      if (tile) {
+        tile.outlineOnly = l.phase === 1 && (l.flags & 1) === 0;
+        if (!tile.outlineOnly) {
+          tile.r = l.r;
+          tile.g = l.g;
+          tile.b = l.b;
+        }
+      }
+    }
+    return;
+  }
+
+  if (frame.kind === "summary") {
+    const isFirstPartialSec = state.lastSummary === null;
+    const s = frame.summary;
+    state.lastSummary = s;
+    state.sceneId = s.sceneId;
+    state.rateHistory.push(s.verifiedCount);
+    if (state.rateHistory.length > 60) {
+      state.rateHistory.shift();
+    }
+    const acc = state.accumBySec.get(s.secUnix);
+    if (acc && acc.count > 0) {
+      if (acc.digest === s.digestFnv64 && acc.count === s.verifiedCount) {
+        state.digestsMatched += 1;
+      } else if (!isFirstPartialSec) {
+        state.digestsMismatched += 1;
+      }
+      state.accumBySec.delete(s.secUnix);
+    }
+    for (const k of state.accumBySec.keys()) {
+      if (k < s.secUnix - 3) state.accumBySec.delete(k);
+    }
+    return;
+  }
+
+  // TICK frame: queue verified events for exact playout at `t_pong + D` and update FNV-64 digest.
+  for (let i = 0; i < frame.records.length; i++) {
+    const rec = frame.records[i]!;
+    if (rec.tile >= BOARD_TILES) continue;
+    const receipt = toReceipt(frame.baseUs, rec);
+    const sec = Math.floor(receipt.tPongUs / 1_000_000);
+    if (receipt.verifiedMac && !receipt.failed) {
+      let acc = state.accumBySec.get(sec);
+      if (!acc) {
+        acc = { digest: fnv64Init(), count: 0 };
+        state.accumBySec.set(sec, acc);
+      }
+      writeVmRecord(SCRATCH_VIEW, 0, rec);
+      acc.digest = fnv64UpdateBytes(acc.digest, SCRATCH_REC, 0, VM_RECORD_LEN);
+      acc.count += 1;
+    }
+    state.pending.push({
+      revealAtMs: receipt.tPongUs / 1000 + state.playoutDelayMs,
+      receipt,
+      rawFlags: rec.flags,
+    });
+  }
+  // Keep pending bounded if a tab was backgrounded for a long time.
+  if (state.pending.length > 6000) {
+    state.pending.splice(0, state.pending.length - 6000);
+  }
+}
+
+/**
+ * Release all queued events whose exact playout time `t_pong + D <= playoutCoordMs`.
+ * Returns the number of tiles flipped during this step.
+ */
+export function advancePlayout(state: StartsEngineState, playoutCoordMs: number): number {
+  let flips = 0;
+  let writeIdx = 0;
+  for (let i = 0; i < state.pending.length; i++) {
+    const ev = state.pending[i]!;
+    if (ev.revealAtMs > playoutCoordMs) {
+      state.pending[writeIdx++] = ev;
+      continue;
+    }
+    const r = ev.receipt;
+    if (r.failed || !r.verifiedMac) {
+      state.totalFailed += 1;
+      continue;
+    }
+    state.totalVerified += 1;
+    const tile = state.tiles[r.tile]!;
+    tile.prevR = tile.r;
+    tile.prevG = tile.g;
+    tile.prevB = tile.b;
+    tile.prevGlyph = tile.glyph;
+    tile.r = r.r;
+    tile.g = r.g;
+    tile.b = r.b;
+    tile.glyph = r.glyph.charCodeAt(0) || 32;
+    tile.flipAtMs = ev.revealAtMs;
+    tile.goneAtMs = ev.revealAtMs + r.teardownUs / 1000;
+    tile.hasReceipt = true;
+    tile.outlineOnly = state.mode === "remember" && !r.rememberGetOk;
+    tile.lastReceipt = r;
+
+    state.waterfall.push(r);
+    if (state.waterfall.length > WATERFALL_CAP) {
+      state.waterfall.shift();
+    }
+    flips += 1;
+  }
+  state.pending.length = writeIdx;
+  state.flipsInLastStep = flips;
+  return flips;
+}
+
+export interface StartsHudSnapshot {
+  mode: StartsSubMode;
+  sceneId: number;
+  sceneLabel: string;
+  ramDiskMode: boolean;
+  audioSyncActive: boolean;
+  playoutDelayMs: number;
+  verifiedPerSec: number;
+  totalVerified: number;
+  totalFailed: number;
+  p50StartToPongMs: number | null;
+  p99StartToPongMs: number | null;
+  p50PongRttUs: number | null;
+  beatErrP50Us: number | null;
+  beatErrP99Us: number | null;
+  activeHosts: number;
+  gapCount: number;
+  droppedRecords: number;
+  digestsMatched: number;
+  digestsMismatched: number;
+  rateHistory: readonly number[];
+  waterfall: readonly InspectedVmReceipt[];
+  selectedReceipt: InspectedVmReceipt | null;
+  selectedLineage: LineageSummary | null;
+  lastSummarySec: number | null;
+  palette: typeof FLAP_PALETTE;
+  scenes: typeof SHOW_SCENES;
+}
+
+export function buildHudSnapshot(state: StartsEngineState): StartsHudSnapshot {
+  const s = state.lastSummary;
+  const scene = SHOW_SCENES.find((sc) => sc.id === state.sceneId) ?? SHOW_SCENES[0]!;
+  const selectedReceipt =
+    state.selectedTile !== null ? (state.tiles[state.selectedTile]?.lastReceipt ?? null) : null;
+  const selectedLineage =
+    state.selectedTile !== null ? (state.lineages.get(state.selectedTile) ?? null) : null;
+  return {
+    mode: state.mode,
+    sceneId: state.sceneId,
+    sceneLabel: scene.label,
+    ramDiskMode: state.ramDiskMode,
+    audioSyncActive: state.audioSyncActive,
+    playoutDelayMs: state.playoutDelayMs,
+    verifiedPerSec: s ? s.verifiedCount : 0,
+    totalVerified: state.totalVerified,
+    totalFailed: state.totalFailed,
+    p50StartToPongMs: s ? s.p50StartToPongUs / 1000 : null,
+    p99StartToPongMs: s ? s.p99StartToPongUs / 1000 : null,
+    p50PongRttUs: s ? s.p50PongRttUs : null,
+    beatErrP50Us: s ? s.beatErrP50Us : null,
+    beatErrP99Us: s ? s.beatErrP99Us : null,
+    activeHosts: s ? s.activeHosts : 0,
+    gapCount: state.gapCount,
+    droppedRecords: state.droppedRecords,
+    digestsMatched: state.digestsMatched,
+    digestsMismatched: state.digestsMismatched,
+    rateHistory: state.rateHistory.slice(),
+    waterfall: state.waterfall.slice(),
+    selectedReceipt,
+    selectedLineage,
+    lastSummarySec: s ? s.secUnix : null,
+    palette: FLAP_PALETTE,
+    scenes: SHOW_SCENES,
+  };
+}
+
+/** Board grid dimensions adjusted for mobile portrait (25x40) vs desktop landscape (40x25). */
+export function boardDimensions(portrait: boolean): { cols: number; rows: number } {
+  return portrait ? { cols: BOARD_ROWS, rows: BOARD_COLS } : { cols: BOARD_COLS, rows: BOARD_ROWS };
+}
+
+/** Convert a logical tile index (0..999) into visual `(col, row)` for landscape or portrait. */
+export function tileToVisualCell(tile: number, portrait: boolean): { col: number; row: number } {
+  const lx = tile % BOARD_COLS;
+  const ly = Math.floor(tile / BOARD_COLS);
+  if (!portrait) return { col: lx, row: ly };
+  return { col: ly, row: lx };
+}
+
+/** Convert a visual `(col, row)` back into logical tile index (0..999). */
+export function visualCellToTile(col: number, row: number, portrait: boolean): number {
+  if (!portrait) return row * BOARD_COLS + col;
+  return col * BOARD_COLS + row;
+}

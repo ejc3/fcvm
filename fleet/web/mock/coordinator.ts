@@ -21,6 +21,7 @@ import { MockPhones, type MockPhonesOptions } from "./phones.ts";
 import { MockPotato, type MockPotatoOptions } from "./potato.ts";
 import { MockWindows, type MockWindowsOptions } from "./windows.ts";
 import { MockMinecraft, type MockMinecraftOptions } from "./minecraft.ts";
+import { MockStarts } from "./starts.ts";
 
 export interface CoordinatorOptions {
   port: number;
@@ -289,6 +290,7 @@ export class MockCoordinator {
   private timers = new Set<NodeJS.Timeout>();
   private server: http.Server;
   private wss: WebSocketServer;
+  private starts = new MockStarts(Number(process.env["FLEET_MOCK_STARTS_RATE"] ?? 1000) || 1000);
   private camera: CameraKey[] = [{ t: 0, x: 0, y: 0, zoom: 1 }];
   private timeOfDay = 0.42;
   private words: { text: string; t: number; pos: { x: number; y: number }; text_style: string }[] = [];
@@ -420,6 +422,10 @@ export class MockCoordinator {
       // resets its pending connects: unheard, that reset ends the whole mock.
       socket.on("error", () => {});
       const url = new URL(req.url ?? "/", "http://mock");
+      if (url.pathname === "/starts/v1") {
+        this.wss.handleUpgrade(req, socket, head, (ws) => this.starts.connect(ws));
+        return;
+      }
       if (url.pathname !== "/live") {
         socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
         return;
@@ -443,6 +449,7 @@ export class MockCoordinator {
       this.server.listen(this.opts.port, () => {
         this.tickTimer = setInterval(() => this.tick(), 250);
         this.gpuTimer = setInterval(() => this.gpuTick(), 2000);
+        this.starts.start();
         resolve();
       });
     });
@@ -1672,6 +1679,12 @@ export class MockCoordinator {
       this.media(req, res, url.pathname.slice("/media/".length));
       return;
     }
+    if (req.method === "GET" && url.pathname === "/starts/audit") {
+      const sec = Number(url.searchParams.get("sec") ?? "0");
+      const body = this.starts.auditNdjson(Number.isFinite(sec) ? sec : 0);
+      res.writeHead(200, { "content-type": "application/x-ndjson", "access-control-allow-origin": "*", "cache-control": "no-store" }).end(body);
+      return;
+    }
     if (req.method === "GET" && url.pathname === "/poster.jpg") {
       // The real coordinator holds its poster in memory and answers 404 until it has one
       // (after a restart, before any scene was captured).
@@ -1927,6 +1940,7 @@ export class MockCoordinator {
     this.potato?.close();
     this.windows?.close();
     await this.minecraft?.close();
+    this.starts.stop();
     for (const c of this.clients) c.ws.terminate();
     this.wss.close();
     await new Promise<void>((r) => this.server.close(() => r()));

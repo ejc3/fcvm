@@ -10,7 +10,7 @@
 // forwarded and the page connects to FLEET_COORD_URL directly, as before.
 
 /** The coordinator's paths the page uses. Nothing else is forwarded, /agent above all. */
-export const PROXIED_PATHS: readonly string[] = ["/live", "/poster.jpg"];
+export const PROXIED_PATHS: readonly string[] = ["/live", "/poster.jpg", "/starts/v1", "/starts/audit"];
 
 export interface LiveProxy {
   /** The coordinator's origin, e.g. https://fleet-api-stage.fcvm.dev. */

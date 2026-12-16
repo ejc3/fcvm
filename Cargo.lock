@@ -851,6 +851,7 @@ dependencies = [
  "failpoint",
  "fleet-core",
  "fleet-potato",
+ "fleet-starts",
  "fuse-pipe",
  "futures-util",
  "glob",
@@ -932,6 +933,16 @@ dependencies = [
  "serde_json",
  "sha2",
  "socket2",
+]
+
+[[package]]
+name = "fleet-starts"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]

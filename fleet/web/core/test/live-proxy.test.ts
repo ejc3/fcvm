@@ -16,6 +16,8 @@ describe("liveProxy", () => {
   it("forwards the page's coordinator paths and nothing else", () => {
     expect(isProxiedPath("/live")).toBe(true);
     expect(isProxiedPath("/poster.jpg")).toBe(true);
+    expect(isProxiedPath("/starts/v1")).toBe(true);
+    expect(isProxiedPath("/starts/audit")).toBe(true);
     for (const p of ["/agent", "/healthz", "/", "/live/", "/livex", "/media/wall-reel.mp4"]) expect(isProxiedPath(p)).toBe(false);
   });
 });

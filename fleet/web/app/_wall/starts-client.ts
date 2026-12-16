@@ -1,0 +1,203 @@
+// Binary WebSocket client + RTT-filtered clock synchronizer for `?mode=starts` (`/starts/v1`).
+// Keeps React out of the 20 Hz / 1,000 starts/s data path: binary frames update the mutable
+// StartsEngineState directly, while HUD snapshots notify React at ~10 Hz (or on user click).
+
+import {
+  advancePlayout,
+  buildHudSnapshot,
+  createStartsState,
+  decodeStreamFrame,
+  ingestStreamFrame,
+  type StartsEngineState,
+  type StartsHudSnapshot,
+  type StartsSubMode,
+} from "../../core/index.ts";
+
+/** Derive the `/starts/v1` WebSocket URL from the coordinator's `/live` URL. */
+export function startsSocketUrl(coordUrl: string): string {
+  return coordUrl.replace(/\/live(?:\?.*)?$/i, "/starts/v1");
+}
+
+/** Derive the `/starts/audit` HTTP URL from the coordinator's `/live` URL. */
+export function startsAuditUrl(coordUrl: string, secUnix: number): string {
+  return coordUrl
+    .replace(/^wss:/i, "https:")
+    .replace(/^ws:/i, "http:")
+    .replace(/\/live(?:\?.*)?$/i, `/starts/audit?sec=${Math.max(0, Math.floor(secUnix))}`);
+}
+
+export class StartsClient {
+  readonly state: StartsEngineState = createStartsState();
+  readonly url: string;
+  readonly auditBaseCoordUrl: string;
+
+  private ws: WebSocket | null = null;
+  private stopped = false;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private syncTimer: ReturnType<typeof setInterval> | null = null;
+  private syncId = 1;
+
+  /** Estimated `coordMs - performance.now()` offset from minimum-RTT sync probes. */
+  private clockOffsetMs: number | null = null;
+  private bestRttMs = Number.POSITIVE_INFINITY;
+  rttMs: number | null = null;
+  connected = false;
+  framesReceived = 0;
+
+  private hudListeners = new Set<() => void>();
+  private hudCache: StartsHudSnapshot;
+
+  constructor(coordUrl: string, directUrl: string | null) {
+    const primary = directUrl ?? coordUrl;
+    this.auditBaseCoordUrl = primary;
+    this.url = startsSocketUrl(primary);
+    this.hudCache = buildHudSnapshot(this.state);
+  }
+
+  start(): void {
+    this.stopped = false;
+    this.connect();
+  }
+
+  stop(): void {
+    this.stopped = true;
+    if (this.reconnectTimer !== null) clearTimeout(this.reconnectTimer);
+    if (this.syncTimer !== null) clearInterval(this.syncTimer);
+    this.reconnectTimer = null;
+    this.syncTimer = null;
+    if (this.ws) {
+      try {
+        this.ws.close();
+      } catch {
+        // ignore
+      }
+      this.ws = null;
+    }
+    this.connected = false;
+  }
+
+  subscribeHud = (cb: () => void): (() => void) => {
+    this.hudListeners.add(cb);
+    return () => this.hudListeners.delete(cb);
+  };
+
+  getHud = (): StartsHudSnapshot => this.hudCache;
+
+  emitHud(): void {
+    this.hudCache = buildHudSnapshot(this.state);
+    for (const cb of this.hudListeners) cb();
+  }
+
+  /** Current coordinator monotonic clock in ms using RTT-filtered sync offset. */
+  playoutCoordNowMs(): number {
+    if (this.clockOffsetMs !== null) {
+      return performance.now() + this.clockOffsetMs;
+    }
+    return this.state.latestCoordMs + this.state.playoutDelayMs;
+  }
+
+  /** Advance exact-timestamp playout buffer for the current animation frame. */
+  stepFrame(): number {
+    return advancePlayout(this.state, this.playoutCoordNowMs());
+  }
+
+  selectTile(tile: number | null): void {
+    this.state.selectedTile = tile;
+    this.emitHud();
+  }
+
+  sendMode(mode: StartsSubMode): void {
+    this.sendJson({ type: "mode", mode });
+  }
+
+  sendScene(sceneId: number): void {
+    this.sendJson({ type: "scene", scene_id: sceneId });
+  }
+
+  sendRamDisk(enabled: boolean): void {
+    this.sendJson({ type: "ram_disk", enabled });
+  }
+
+  sendAudioSync(enabled: boolean): void {
+    this.sendJson({ type: "audio_sync", enabled });
+  }
+
+  sendInjectColor(r: number, g: number, b: number, tile?: number, glyph = 32): void {
+    this.sendJson({ type: "inject_color", r, g, b, glyph, ...(tile !== undefined ? { tile } : {}) });
+  }
+
+  private sendJson(obj: Record<string, unknown>): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(obj));
+    }
+  }
+
+  private sendSync(): void {
+    this.sendJson({ type: "sync", id: this.syncId++, t_client_ms: performance.now() });
+  }
+
+  private connect(): void {
+    if (this.stopped) return;
+    const ws = new WebSocket(this.url);
+    ws.binaryType = "arraybuffer";
+    this.ws = ws;
+
+    ws.addEventListener("open", () => {
+      if (this.ws !== ws) return;
+      this.connected = true;
+      this.bestRttMs = Number.POSITIVE_INFINITY;
+      this.sendSync();
+      this.syncTimer = setInterval(() => this.sendSync(), 2000);
+      this.emitHud();
+    });
+
+    ws.addEventListener("message", (ev) => {
+      if (this.ws !== ws) return;
+      if (ev.data instanceof ArrayBuffer) {
+        const frame = decodeStreamFrame(new Uint8Array(ev.data));
+        if (!frame) return;
+        this.framesReceived += 1;
+        ingestStreamFrame(this.state, frame);
+        if (frame.kind === "summary" || frame.kind === "keyframe" || frame.kind === "gap") {
+          this.emitHud();
+        }
+        return;
+      }
+      if (typeof ev.data === "string") {
+        try {
+          const msg = JSON.parse(ev.data) as Record<string, unknown>;
+          if (msg["type"] === "sync_reply") {
+            const tSend = Number(msg["t_client_ms"]);
+            const tCoord = Number(msg["t_coord_ms"]);
+            const tRecv = performance.now();
+            const rtt = Math.max(0, tRecv - tSend);
+            const offset = tCoord - (tSend + rtt * 0.5);
+            this.rttMs = rtt;
+            if (this.clockOffsetMs === null || rtt <= this.bestRttMs * 1.15) {
+              this.bestRttMs = Math.min(this.bestRttMs, rtt);
+              this.clockOffsetMs =
+                this.clockOffsetMs === null ? offset : this.clockOffsetMs * 0.7 + offset * 0.3;
+            }
+          }
+        } catch {
+          // ignore malformed text frame
+        }
+      }
+    });
+
+    ws.addEventListener("close", () => {
+      if (this.ws !== ws) return;
+      this.connected = false;
+      if (this.syncTimer !== null) clearInterval(this.syncTimer);
+      this.syncTimer = null;
+      this.emitHud();
+      if (!this.stopped) {
+        this.reconnectTimer = setTimeout(() => this.connect(), 1000);
+      }
+    });
+
+    ws.addEventListener("error", () => {
+      // close handler triggers reconnect
+    });
+  }
+}

@@ -1,7 +1,7 @@
 [workspace]
-members = [".", "fuse-pipe", "fc-agent", "exec-proto", "fc-mock", "failpoint", "fleet/core", "fleet/potato", "bench/start-rate/pieces"]
+members = [".", "fuse-pipe", "fc-agent", "exec-proto", "fc-mock", "failpoint", "fleet/core", "fleet/potato", "fleet/starts", "bench/start-rate/pieces"]
 # Build all members by default (not just the root package)
-default-members = [".", "fuse-pipe", "fc-agent", "exec-proto", "fc-mock", "failpoint", "fleet/core", "fleet/potato", "bench/start-rate/pieces"]
+default-members = [".", "fuse-pipe", "fc-agent", "exec-proto", "fc-mock", "failpoint", "fleet/core", "fleet/potato", "fleet/starts", "bench/start-rate/pieces"]
 # Exclude sync-test (used only for Makefile sync verification)
 exclude = ["sync-test"]
 # Resolver v2 makes --no-default-features work across all workspace members
@@ -71,6 +71,7 @@ fuse-pipe = { path = "fuse-pipe", default-features = false }
 exec-proto = { path = "exec-proto" }
 fleet-core = { path = "fleet/core" }
 fleet-potato = { path = "fleet/potato" }
+fleet-starts = { path = "fleet/starts" }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

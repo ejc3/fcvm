@@ -232,6 +232,44 @@ pub enum FleetCommand {
     /// Wait for a pages-mode module to go, then remove everything it made
     #[command(hide = true)]
     RendersReap(FleetRendersReapArgs),
+    /// Run the `?mode=starts` Solari split-flap demo server (serves /starts/v1 and /starts/audit)
+    StartsDemo(Box<FleetStartsDemoArgs>),
+}
+
+#[derive(Args, Debug)]
+pub struct FleetStartsDemoArgs {
+    /// Address to serve `/starts/v1` (WebSocket), `/starts/audit` (NDJSON) and `/healthz` on
+    #[arg(long, default_value = "0.0.0.0:8090")]
+    pub listen: String,
+
+    /// Target verified starts per second in Ping mode
+    #[arg(long, default_value_t = 1000)]
+    pub rate: u32,
+
+    /// Base snapshot tag containing `starts-guest` listening on vsock port 5000.
+    /// Omit with `--sim-unix-sock` to run against a host `starts-guest` Unix socket in tests.
+    #[arg(long)]
+    pub snapshot: Option<String>,
+
+    /// Comma-separated FCVM_DATA_DIR btrfs stores to shard clones across
+    #[arg(long, value_delimiter = ',')]
+    pub stores: Vec<std::path::PathBuf>,
+
+    /// Dedicated FCVM_DATA_DIR store for Mode 2 stateful snapshot-restore lineages
+    #[arg(long)]
+    pub remember_store: Option<std::path::PathBuf>,
+
+    /// Max concurrent in-flight clones per store (admission control)
+    #[arg(long, default_value_t = 128)]
+    pub max_inflight_per_store: usize,
+
+    /// Per-VM lease deadline in ms enforced by the host worker
+    #[arg(long, default_value_t = 5000)]
+    pub lease_ms: u64,
+
+    /// Optional Unix socket of a host `starts-guest` process for non-KVM end-to-end tests
+    #[arg(long, hide = true)]
+    pub sim_unix_sock: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
