@@ -3,6 +3,8 @@ pub mod args;
 // Re-export all CLI types for convenience
 pub use args::*;
 
+use std::io::Write;
+
 /// The log filter when RUST_LOG is unset. Warnings only, except for the fleet agent's own
 /// modules at info: a fleet host's agent runs under systemd
 /// (fleet/ami/host/fcvm-fleet-agent.service, which sets no RUST_LOG), and its info lines (a
@@ -30,18 +32,34 @@ pub fn default_log_filter(cmd: &Commands) -> &'static str {
 /// keep the default: they serve many peers or run parallel work.
 pub const VM_COMMAND_WORKERS: usize = 2;
 
-/// The worker count for `cmd`'s runtime, or `None` for tokio's default. `FCVM_RUNTIME_WORKERS`
-/// overrides it for any command (a positive integer; anything else is ignored), for measuring.
-pub fn runtime_workers(cmd: &Commands) -> Option<usize> {
-    runtime_workers_with(cmd, std::env::var("FCVM_RUNTIME_WORKERS").ok().as_deref())
-}
+/// Worker threads for `snapshot create` and the source guard it starts, which work on one VM
+/// too. A create does file work between its awaits, so a second worker keeps its timers and
+/// the VM's API connection going. Its copies and merges run on the blocking pool.
+pub const SNAPSHOT_CREATE_WORKERS: usize = 2;
 
-fn runtime_workers_with(cmd: &Commands, env: Option<&str>) -> Option<usize> {
+/// The most worker threads any other command gets, however many CPUs the host shows: `podman
+/// run` and `podman prepare`, `vm run`, the fleet's agent and coordinator, setup. Their workers
+/// wait on sockets and child processes; file work, a volume server's included, runs on the
+/// blocking pool.
+///
+/// Without a cap each such process has a thread per CPU. A container that shows 174 CPUs and
+/// allows 2,048 processes ran out of them with 16 VMs taking turns on it.
+pub const MAX_WORKERS: usize = 16;
+
+/// The most worker threads for `snapshot serve`. Its workers copy the pages its clones fault
+/// on, so more of them serve more clones at the same moment. One serve has all the clones of
+/// a snapshot, so a host runs few of them.
+pub const MAX_SERVE_WORKERS: usize = 64;
+
+/// The worker count for `cmd`'s runtime on a host that shows `cpus` CPUs. `env` is
+/// `FCVM_RUNTIME_WORKERS`, which overrides it for any command (a positive integer; anything else
+/// is ignored), for measuring.
+fn runtime_workers(cmd: &Commands, env: Option<&str>, cpus: usize) -> usize {
     if let Some(n) = env
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|n| *n > 0)
     {
-        return Some(n);
+        return n;
     }
     match cmd {
         Commands::Snapshot(SnapshotArgs {
@@ -52,9 +70,54 @@ fn runtime_workers_with(cmd: &Commands, env: Option<&str>) -> Option<usize> {
         | Commands::Paths(_)
         | Commands::Snapshots(_)
         | Commands::Balloon(_)
-        | Commands::Netpool(_) => Some(VM_COMMAND_WORKERS),
-        _ => None,
+        | Commands::Netpool(_) => VM_COMMAND_WORKERS,
+        Commands::Snapshot(SnapshotArgs {
+            cmd: SnapshotCommands::Create(_) | SnapshotCommands::SourceGuard(_),
+        }) => SNAPSHOT_CREATE_WORKERS,
+        Commands::Snapshot(SnapshotArgs {
+            cmd: SnapshotCommands::Serve(_),
+        }) => cpus.min(MAX_SERVE_WORKERS),
+        _ => cpus.min(MAX_WORKERS),
     }
+}
+
+/// Build the Tokio runtime sized for `cmd`.
+///
+/// The process exits with an error when the system refuses it a worker thread. Tokio panics
+/// there, and the unwind then waits for ever: it drops the pool that holds the workers already
+/// started, which joins them, and nothing has told them to stop. A `snapshot create` that hung
+/// so held its caller for as long as the caller waited.
+pub fn build_runtime(cmd: &Commands) -> std::io::Result<tokio::runtime::Runtime> {
+    let env = std::env::var("FCVM_RUNTIME_WORKERS").ok();
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|panic| {
+        // `writeln!`, not `eprintln!`: that one panics when stderr's reader is gone.
+        let _ = writeln!(
+            std::io::stderr(),
+            "Error: fcvm could not start its worker threads: {panic}"
+        );
+        std::process::exit(1);
+    }));
+    let runtime = build_runtime_with(cmd, env.as_deref(), cpus);
+    std::panic::set_hook(before);
+    runtime
+}
+
+fn build_runtime_with(
+    cmd: &Commands,
+    env: Option<&str>,
+    cpus: usize,
+) -> std::io::Result<tokio::runtime::Runtime> {
+    let mut builder = match runtime_workers(cmd, env, cpus) {
+        1 => tokio::runtime::Builder::new_current_thread(),
+        n => {
+            let mut b = tokio::runtime::Builder::new_multi_thread();
+            b.worker_threads(n);
+            b
+        }
+    };
+    builder.enable_all().build()
 }
 
 #[cfg(test)]
@@ -62,9 +125,10 @@ mod runtime_workers_tests {
     use super::*;
     use clap::Parser;
 
-    fn workers(args: &[&str], env: Option<&str>) -> Option<usize> {
+    /// The workers of a command on a host that shows 192 CPUs.
+    fn workers(args: &[&str], env: Option<&str>) -> usize {
         let cli = Cli::try_parse_from(args).expect("parses");
-        runtime_workers_with(&cli.cmd, env)
+        runtime_workers(&cli.cmd, env, 192)
     }
 
     /// A clone's process, and the short queries run beside it, get a runtime of
@@ -72,46 +136,53 @@ mod runtime_workers_tests {
     #[test]
     fn a_clone_gets_a_small_runtime() {
         let run = ["fcvm", "snapshot", "run", "--pid", "1", "--name", "c"];
-        assert_eq!(workers(&run, None), Some(VM_COMMAND_WORKERS));
-        assert_eq!(
-            workers(&["fcvm", "ls", "--json"], None),
-            Some(VM_COMMAND_WORKERS)
-        );
+        assert_eq!(workers(&run, None), VM_COMMAND_WORKERS);
+        assert_eq!(workers(&["fcvm", "ls", "--json"], None), VM_COMMAND_WORKERS);
         assert_eq!(
             workers(&["fcvm", "exec", "--pid", "1", "--", "true"], None),
-            Some(VM_COMMAND_WORKERS)
+            VM_COMMAND_WORKERS
         );
     }
 
-    /// The memory server serves every clone's faults, so it keeps one worker per CPU.
+    /// No command has a worker per CPU on a large host: a host runs a `podman run` per VM, and a
+    /// container that shows every CPU may allow few processes.
     #[test]
-    fn the_memory_server_keeps_the_default() {
-        assert_eq!(workers(&["fcvm", "snapshot", "serve", "tag"], None), None);
+    fn no_command_takes_a_worker_per_cpu_of_a_large_host() {
+        let create = ["fcvm", "snapshot", "create", "--pid", "1", "--tag", "t"];
+        assert_eq!(workers(&create, None), SNAPSHOT_CREATE_WORKERS);
+        assert_eq!(
+            workers(&["fcvm", "snapshot", "serve", "tag"], None),
+            MAX_SERVE_WORKERS
+        );
+        let run = ["fcvm", "podman", "run", "--name", "n", "nginx:alpine"];
+        for args in [&run[..], &["fcvm", "setup"], &["fcvm", "snapshot", "ls"]] {
+            assert_eq!(workers(args, None), MAX_WORKERS, "{args:?}");
+        }
+        let cli = Cli::try_parse_from(run).expect("parses");
+        let rt = build_runtime_with(&cli.cmd, None, 192).expect("build the runtime");
+        assert_eq!(rt.metrics().num_workers(), MAX_WORKERS);
+        assert_eq!(runtime_workers(&cli.cmd, None, 4), 4, "a small host's CPUs");
     }
 
     #[test]
     fn the_environment_overrides_any_command() {
-        assert_eq!(
-            workers(&["fcvm", "snapshot", "serve", "tag"], Some("8")),
-            Some(8)
-        );
+        assert_eq!(workers(&["fcvm", "snapshot", "serve", "tag"], Some("8")), 8);
         let run = ["fcvm", "snapshot", "run", "--pid", "1", "--name", "c"];
-        assert_eq!(workers(&run, Some("0")), Some(VM_COMMAND_WORKERS));
-        assert_eq!(workers(&run, Some("many")), Some(VM_COMMAND_WORKERS));
+        assert_eq!(workers(&run, Some("0")), VM_COMMAND_WORKERS);
+        assert_eq!(workers(&run, Some("many")), VM_COMMAND_WORKERS);
     }
 
-    /// main builds its runtime from runtime_workers, after parsing the command line.
+    /// main builds its runtime from build_runtime, after parsing the command line.
     #[test]
     fn main_sizes_its_runtime_from_the_command() {
         let main = include_str!("../main.rs");
         let parse = main
             .find("let cli = cli::Cli::parse();")
             .expect("main parses first");
-        let sized = main
-            .find("fcvm::cli::runtime_workers(&cli.cmd)")
-            .expect("main asks runtime_workers");
-        let built = main.find(".build()?").expect("main builds the runtime");
-        assert!(parse < sized && sized < built);
+        let built = main
+            .find("fcvm::cli::build_runtime(&cli.cmd)")
+            .expect("main builds runtime via build_runtime");
+        assert!(parse < built);
     }
 }
 

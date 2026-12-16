@@ -429,3 +429,75 @@ fn the_exec_helpers_refuse_a_command_that_is_itself_a_shell_dash_c() {
         "ping -6 -c 1 fd00::2"
     );
 }
+
+/// A command the system refuses a worker thread exits with an error. Tokio panics there, and
+/// the process then waited for ever for the workers it had started, so `fcvm snapshot create`
+/// never came back to its caller.
+///
+/// RLIMIT_NPROC is counted per user namespace from Linux 5.14, so in a new one the limit counts
+/// this command's threads alone. The kernel exempts the host's root user from it, so a root test
+/// run becomes `nobody` first, and starts the binary it opened as root.
+#[test]
+fn a_command_that_cannot_start_its_threads_exits() {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let fcvm = std::fs::File::open(common::find_fcvm_binary().expect("fcvm binary not found"))
+        .expect("open the fcvm binary");
+    let fd = fcvm.as_raw_fd();
+    let mut cmd = Command::new(format!("/proc/self/fd/{fd}"));
+    cmd.args(["snapshot", "create", "--pid", "1", "--tag", "t"])
+        .env("FCVM_RUNTIME_WORKERS", "8")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let refused = |r: libc::c_int| match r {
+        -1 => Err(std::io::Error::last_os_error()),
+        _ => Ok(()),
+    };
+    // Safe: system calls only, between fork and exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::geteuid() == 0 {
+                refused(libc::setgid(65534))?;
+                refused(libc::setuid(65534))?;
+            }
+            refused(libc::unshare(libc::CLONE_NEWUSER))?;
+            let limit = libc::rlimit {
+                rlim_cur: 4,
+                rlim_max: 4,
+            };
+            refused(libc::setrlimit(libc::RLIMIT_NPROC, &limit))?;
+            refused(libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL))
+        });
+    }
+    let mut child = cmd.spawn().expect("start fcvm");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait for fcvm") {
+            break Some(status);
+        }
+        if std::time::Instant::now() > deadline {
+            child.kill().expect("kill fcvm");
+            child.wait().expect("reap fcvm");
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(
+        stderr.contains("spawn worker thread"),
+        "the limit was not reached: {stderr}"
+    );
+    let status = status.unwrap_or_else(|| panic!("fcvm still ran after 20 s: {stderr}"));
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("Error: fcvm could not start its worker threads"),
+        "{stderr}"
+    );
+}
