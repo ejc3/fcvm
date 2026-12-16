@@ -246,17 +246,16 @@ pub(crate) fn write_contiguously(path: &Path) -> std::io::Result<Option<(u32, u3
 /// of the base disk shared) without touching the large contiguous Layer 2 extents.
 pub(crate) const SNAPSHOT_DISK_DEFRAG_THRESH: u32 = 4 * 1024 * 1024;
 
-/// Rewrite only small extents (< `SNAPSHOT_DISK_DEFRAG_THRESH`) of a snapshot disk file so
-/// clones can take the commit-free `FICLONE` path without unsharing large contiguous base
-/// extents. Returns `Ok(None)` when the filesystem refuses defrag or cannot report extents.
-pub(crate) fn defrag_snapshot_disk(path: &Path) -> std::io::Result<Option<(u32, u32)>> {
+/// Rewrite only small extents (< `SNAPSHOT_DISK_DEFRAG_THRESH`) of an already-opened
+/// snapshot disk file so clones can take the commit-free `FICLONE` path without unsharing
+/// large contiguous base extents. Returns `Ok(None)` when the filesystem refuses defrag or
+/// cannot report extents; real I/O errors (including `sync_all()`) are returned as `Err`.
+pub(crate) fn defrag_snapshot_disk_file(
+    file: &std::fs::File,
+) -> std::io::Result<Option<(u32, u32)>> {
     use std::os::fd::AsRawFd;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)?;
     file.sync_all()?;
-    let Ok(before) = extent_count(&file) else {
+    let Ok(before) = extent_count(file) else {
         return Ok(None);
     };
     let args = BtrfsIoctlDefragRangeArgs {
@@ -274,7 +273,7 @@ pub(crate) fn defrag_snapshot_disk(path: &Path) -> std::io::Result<Option<(u32, 
         return Ok(None);
     }
     file.sync_all()?;
-    Ok(extent_count(&file).ok().map(|after| (before, after)))
+    Ok(extent_count(file).ok().map(|after| (before, after)))
 }
 
 /// Number of read-only reflinked replicas of `disk.raw` created in
@@ -282,32 +281,169 @@ pub(crate) fn defrag_snapshot_disk(path: &Path) -> std::io::Result<Option<(u32, 
 /// independent source inodes (`lock_two_nondirectories` -> `src->i_rwsem`).
 pub const SNAPSHOT_DISK_SHARDS_COUNT: usize = 8;
 
-/// Create `SNAPSHOT_DISK_SHARDS_COUNT` reflinked read-only replicas of `disk_dir/disk.raw`
-/// inside `snap_dir/disk-shards/`. Zero extra data blocks on btrfs; ignored on filesystems
-/// without reflink support.
-pub(crate) fn create_snapshot_disk_shards(snap_dir: &Path) {
-    let src = crate::storage::snapshot::snapshot_disk_dir(snap_dir)
-        .join(crate::storage::snapshot::SNAPSHOT_DISK_FILE);
-    if !src.is_file() {
-        return;
+/// Open a directory as a pinned `O_DIRECTORY` descriptor so `*at` operations cannot cross
+/// into a replacement directory created later at the same pathname.
+pub(crate) fn open_dir_fd(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(path)
+}
+
+fn openat_file(
+    dir_fd: &std::fs::File,
+    name: &std::ffi::CStr,
+    flags: libc::c_int,
+    mode: libc::mode_t,
+) -> std::io::Result<std::fs::File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    // SAFETY: `dir_fd` is an open directory descriptor and `name` is a NUL-terminated CStr.
+    let fd = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            mode,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
     }
-    let shards_dir = snap_dir.join(crate::storage::snapshot::SNAPSHOT_DISK_SHARDS_SUBDIR);
-    if crate::paths::ensure_dir(&shards_dir).is_err() {
-        return;
-    }
-    for i in 0..SNAPSHOT_DISK_SHARDS_COUNT {
-        let dst = shards_dir.join(format!("{i}.raw"));
-        if dst.exists() {
-            continue;
+    // SAFETY: `fd` is a newly opened descriptor owned by the returned `File`.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+/// Remove any pre-existing `disk-shards/` directory and its regular entries strictly under
+/// the pinned `snap_dir_fd`.
+fn remove_disk_shards_at(snap_dir_fd: &std::fs::File) {
+    use std::os::fd::AsRawFd;
+    let shards_name = std::ffi::CString::new(crate::storage::snapshot::SNAPSHOT_DISK_SHARDS_SUBDIR)
+        .expect("static subdir name has no interior NUL");
+    if let Ok(shards_fd) = openat_file(
+        snap_dir_fd,
+        &shards_name,
+        libc::O_RDONLY | libc::O_DIRECTORY,
+        0,
+    ) {
+        // SAFETY: dup + fdopendir takes ownership of the dup'd descriptor; closedir releases it.
+        let dup_fd = unsafe { libc::fcntl(shards_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        if dup_fd >= 0 {
+            let dirp = unsafe { libc::fdopendir(dup_fd) };
+            if dirp.is_null() {
+                unsafe { libc::close(dup_fd) };
+            } else {
+                loop {
+                    let ent = unsafe { libc::readdir(dirp) };
+                    if ent.is_null() {
+                        break;
+                    }
+                    // SAFETY: `d_name` is NUL-terminated inside `dirent`.
+                    let cname = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+                    let bytes = cname.to_bytes();
+                    if bytes == b"." || bytes == b".." {
+                        continue;
+                    }
+                    unsafe {
+                        let rc = libc::unlinkat(shards_fd.as_raw_fd(), cname.as_ptr(), 0);
+                        if rc != 0 {
+                            let _ = libc::unlinkat(
+                                shards_fd.as_raw_fd(),
+                                cname.as_ptr(),
+                                libc::AT_REMOVEDIR,
+                            );
+                        }
+                    }
+                }
+                unsafe { libc::closedir(dirp) };
+            }
         }
-        if let Err(error) = reflink_file(&src, &dst) {
+    }
+    // SAFETY: `snap_dir_fd` is an open directory descriptor and `shards_name` is NUL-terminated.
+    unsafe {
+        let _ = libc::unlinkat(
+            snap_dir_fd.as_raw_fd(),
+            shards_name.as_ptr(),
+            libc::AT_REMOVEDIR,
+        );
+    }
+}
+
+/// Create `SNAPSHOT_DISK_SHARDS_COUNT` reflinked read-only replicas of `disk/disk.raw`
+/// strictly inside the pinned directory descriptor `snap_dir_fd` (`disk-shards/0.raw..7.raw`).
+///
+/// Using `openat`/`mkdirat`/`unlinkat` on `snap_dir_fd` ensures:
+/// 1. Any pre-existing or archived `disk-shards/` entries are always removed and rebuilt from
+///    `disk/disk.raw` (never skipped via `exists()`).
+/// 2. A canceled create's background worker pinned to an unlinked staging inode can never
+///    write into or delete `disk-shards/` inside a replacement staging directory created at
+///    the same path by a subsequent generation.
+pub(crate) fn create_snapshot_disk_shards_at(snap_dir_fd: &std::fs::File) {
+    use std::os::fd::AsRawFd;
+    remove_disk_shards_at(snap_dir_fd);
+
+    let disk_dir_name = std::ffi::CString::new(crate::storage::snapshot::SNAPSHOT_DISK_SUBDIR)
+        .expect("static subdir name");
+    let disk_file_name = std::ffi::CString::new(crate::storage::snapshot::SNAPSHOT_DISK_FILE)
+        .expect("static file name");
+    let shards_name = std::ffi::CString::new(crate::storage::snapshot::SNAPSHOT_DISK_SHARDS_SUBDIR)
+        .expect("static subdir name");
+
+    let Ok(disk_dir_fd) = openat_file(
+        snap_dir_fd,
+        &disk_dir_name,
+        libc::O_RDONLY | libc::O_DIRECTORY,
+        0,
+    ) else {
+        return;
+    };
+    let Ok(src) = openat_file(&disk_dir_fd, &disk_file_name, libc::O_RDONLY, 0) else {
+        return;
+    };
+    if !src.metadata().is_ok_and(|m| m.is_file()) {
+        return;
+    }
+
+    // SAFETY: `snap_dir_fd` is open and `shards_name` is NUL-terminated.
+    let rc = unsafe { libc::mkdirat(snap_dir_fd.as_raw_fd(), shards_name.as_ptr(), 0o755) };
+    if rc != 0 {
+        return;
+    }
+    let Ok(shards_fd) = openat_file(
+        snap_dir_fd,
+        &shards_name,
+        libc::O_RDONLY | libc::O_DIRECTORY,
+        0,
+    ) else {
+        remove_disk_shards_at(snap_dir_fd);
+        return;
+    };
+
+    for i in 0..SNAPSHOT_DISK_SHARDS_COUNT {
+        let shard_name = std::ffi::CString::new(format!("{i}.raw")).expect("valid shard name");
+        let dst = match openat_file(
+            &shards_fd,
+            &shard_name,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+            0o644,
+        ) {
+            Ok(f) => f,
+            Err(_) => {
+                remove_disk_shards_at(snap_dir_fd);
+                return;
+            }
+        };
+        // SAFETY: both descriptors are open regular files.
+        let clone_rc = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, src.as_raw_fd()) };
+        if clone_rc != 0 {
+            let error = std::io::Error::last_os_error();
             debug!(
-                src = %src.display(),
-                dst = %dst.display(),
+                shard = i,
                 %error,
                 "could not create snapshot disk shard; clones will use disk.raw directly"
             );
-            let _ = std::fs::remove_dir_all(&shards_dir);
+            drop(dst);
+            remove_disk_shards_at(snap_dir_fd);
             return;
         }
     }
@@ -339,12 +475,24 @@ fn reflink_source_for_clone(base_rootfs: &Path, vm_id: &str) -> PathBuf {
 
 /// Compact small CoW extents in a newly published snapshot's `disk/` directory when the total
 /// extent count sits in `(CLONE_REFLINK_MAX_EXTENTS, REFLINK_MAX_EXTENTS]` and the clone
-/// reflink path is enabled, materialize `disk-shards/` when the resulting extent count fits
-/// `<= CLONE_REFLINK_MAX_EXTENTS`, and return the exact extent count (or `None` if the count
-/// exceeds the scan limit or cannot be read, so a capped lower bound is never persisted as an
-/// exact count). Skips defrag when `commit_free` (`--memory-dir`) is set or when
-/// `FCVM_REFLINK_MAX_EXTENTS=0` / `FCVM_CLONE_REFLINK_MAX_EXTENTS=0`.
-pub(crate) fn prepare_snapshot_disk_extents(snap_dir: &Path, commit_free: bool) -> Option<u64> {
+/// reflink path is enabled, materialize `disk-shards/` inside the pinned `snap_dir_fd` when the
+/// resulting extent count fits `<= CLONE_REFLINK_MAX_EXTENTS`, and return the exact extent
+/// count (or `Ok(None)` if the count exceeds the scan limit or cannot be read, so a capped
+/// lower bound is never persisted as an exact count).
+///
+/// Real I/O errors during compaction (such as `sync_all()` failing) are returned as `Err` so
+/// publication fails loudly instead of publishing an unsynced disk; unsupported defrag on
+/// non-btrfs filesystems returns `Ok(None)` from `defrag_snapshot_disk` and is not an error.
+pub(crate) fn prepare_snapshot_disk_extents_pinned(
+    snap_dir_fd: &std::fs::File,
+    snap_dir: &Path,
+    commit_free: bool,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<Option<u64>> {
+    use std::sync::atomic::Ordering;
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(None);
+    }
     let disk_dir = crate::storage::snapshot::snapshot_disk_dir(snap_dir);
     let clone_limit = clone_reflink_max_extents(
         std::env::var(CLONE_REFLINK_MAX_EXTENTS_ENV).ok().as_deref(),
@@ -354,52 +502,108 @@ pub(crate) fn prepare_snapshot_disk_extents(snap_dir: &Path, commit_free: bool) 
     let scan_limit = reflink_limit
         .max(clone_limit)
         .max(CLONE_REFLINK_MAX_EXTENTS);
-    let before = exact_dir_extents_within(&disk_dir, scan_limit)?;
+    let Some(before) = exact_dir_extents_within(&disk_dir, scan_limit) else {
+        return Ok(None);
+    };
     let result =
         if commit_free || clone_limit == 0 || before <= clone_limit || before > reflink_limit {
             before
         } else {
-            if let Ok(entries) = std::fs::read_dir(&disk_dir) {
-                for entry in entries.flatten() {
-                    if !entry.file_type().is_ok_and(|k| k.is_file()) {
-                        continue;
-                    }
-                    let path = entry.path();
-                    match defrag_snapshot_disk(&path) {
-                        Ok(Some((b, a))) => {
-                            info!(
-                                disk = %path.display(),
-                                extents_before = b,
-                                extents_after = a,
-                                "compacted small extents in snapshot disk"
-                            );
+            let disk_dir_name =
+                std::ffi::CString::new(crate::storage::snapshot::SNAPSHOT_DISK_SUBDIR)
+                    .expect("static subdir name");
+            if let Ok(disk_dir_fd) = openat_file(
+                snap_dir_fd,
+                &disk_dir_name,
+                libc::O_RDONLY | libc::O_DIRECTORY,
+                0,
+            ) {
+                use std::os::fd::AsRawFd;
+                let dup_fd =
+                    unsafe { libc::fcntl(disk_dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+                if dup_fd >= 0 {
+                    let dirp = unsafe { libc::fdopendir(dup_fd) };
+                    if dirp.is_null() {
+                        unsafe { libc::close(dup_fd) };
+                    } else {
+                        let mut names = Vec::new();
+                        loop {
+                            let ent = unsafe { libc::readdir(dirp) };
+                            if ent.is_null() {
+                                break;
+                            }
+                            let cname = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+                            let bytes = cname.to_bytes();
+                            if bytes == b"." || bytes == b".." {
+                                continue;
+                            }
+                            names.push(cname.to_owned());
                         }
-                        Ok(None) => {}
-                        Err(error) => {
-                            debug!(
-                                disk = %path.display(),
-                                %error,
-                                "could not compact snapshot disk extents; keeping as-is"
-                            );
+                        unsafe { libc::closedir(dirp) };
+                        for cname in names {
+                            if cancelled.load(Ordering::Acquire) {
+                                return Ok(None);
+                            }
+                            let ro = match openat_file(&disk_dir_fd, &cname, libc::O_RDONLY, 0) {
+                                Ok(f) => f,
+                                Err(_) => continue,
+                            };
+                            if !ro.metadata().is_ok_and(|m| m.is_file()) {
+                                continue;
+                            }
+                            drop(ro);
+                            let rw = openat_file(&disk_dir_fd, &cname, libc::O_RDWR, 0)?;
+                            if let Some((b, a)) = defrag_snapshot_disk_file(&rw)? {
+                                info!(
+                                    disk = %cname.to_string_lossy(),
+                                    extents_before = b,
+                                    extents_after = a,
+                                    "compacted small extents in snapshot disk"
+                                );
+                            }
                         }
                     }
                 }
             }
-            exact_dir_extents_within(&disk_dir, scan_limit)?
+            if cancelled.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            let Some(after) = exact_dir_extents_within(&disk_dir, scan_limit) else {
+                return Ok(None);
+            };
+            after
         };
-    if !commit_free && clone_limit > 0 && result <= clone_limit {
-        create_snapshot_disk_shards(snap_dir);
+    if !cancelled.load(Ordering::Acquire)
+        && !commit_free
+        && clone_limit > 0
+        && result <= clone_limit
+    {
+        create_snapshot_disk_shards_at(snap_dir_fd);
     }
-    Some(result)
+    Ok(Some(result))
 }
 
-/// Count an imported snapshot's disk extents on this host (returning `None` when the scan
-/// exceeds the scan limit or fails, never a capped sentinel) and build `disk-shards/` when
-/// the archived config carried `disk_extents` and the exact count fits the clone reflink limit.
+#[cfg(test)]
+pub(crate) fn prepare_snapshot_disk_extents(
+    snap_dir: &Path,
+    commit_free: bool,
+) -> std::io::Result<Option<u64>> {
+    let dir_fd = open_dir_fd(snap_dir)?;
+    let cancelled = std::sync::atomic::AtomicBool::new(false);
+    prepare_snapshot_disk_extents_pinned(&dir_fd, snap_dir, commit_free, &cancelled)
+}
+
+/// Discard any pre-existing `disk-shards/` in an imported staging directory, count its disk
+/// extents on this host (returning `None` when the scan exceeds the scan limit or fails,
+/// never a capped sentinel), and build fresh `disk-shards/` from `disk/disk.raw` when the
+/// archived config carried `disk_extents` and the exact count fits the clone reflink limit.
 pub(crate) fn refresh_imported_snapshot_disk_extents(
     snap_dir: &Path,
     had_disk_extents: bool,
 ) -> Option<u64> {
+    let snap_dir_fd = open_dir_fd(snap_dir).ok()?;
+    remove_disk_shards_at(&snap_dir_fd);
+
     let disk_dir = crate::storage::snapshot::snapshot_disk_dir(snap_dir);
     let clone_limit = clone_reflink_max_extents(
         std::env::var(CLONE_REFLINK_MAX_EXTENTS_ENV).ok().as_deref(),
@@ -411,7 +615,7 @@ pub(crate) fn refresh_imported_snapshot_disk_extents(
         .max(CLONE_REFLINK_MAX_EXTENTS);
     let extents = exact_dir_extents_within(&disk_dir, scan_limit)?;
     if had_disk_extents && clone_limit > 0 && extents <= clone_limit {
-        create_snapshot_disk_shards(snap_dir);
+        create_snapshot_disk_shards_at(&snap_dir_fd);
     }
     Some(extents)
 }
@@ -2524,7 +2728,9 @@ mod snapshot_dir_tests {
             "control: expected > {} extents before compaction, got {before}",
             CLONE_REFLINK_MAX_EXTENTS
         );
-        let after = prepare_snapshot_disk_extents(dir.path(), false).unwrap();
+        let after = prepare_snapshot_disk_extents(dir.path(), false)
+            .unwrap()
+            .unwrap();
         assert!(
             after <= CLONE_REFLINK_MAX_EXTENTS,
             "expected <= {} extents after compaction, got {after}",
@@ -2538,15 +2744,125 @@ mod snapshot_dir_tests {
             let shard = shards_dir.join(format!("{i}.raw"));
             assert!(shard.is_file(), "missing disk shard {}", shard.display());
         }
-        // Verify untouched upper half stayed shared with layer2.raw.
+        // Remove shards_dir before checking base sharing: FIEMAP_EXTENT_SHARED counts any
+        // shared reference, so keeping the 8 reflink shards would mask a full-disk rewrite.
+        std::fs::remove_dir_all(&shards_dir).unwrap();
         let unshared = crate::storage::extents::unshared_bytes_up_to(
             &std::fs::File::open(&snap).unwrap(),
             32 << 20,
         )
         .unwrap();
         assert!(
-            unshared < 24 << 20,
-            "compaction unshared too much of the base disk: {unshared} bytes"
+            unshared > 0 && unshared < 24 << 20,
+            "expected partial compaction keeping base shared (0 < unshared < 24 MiB), got {unshared} bytes"
+        );
+    }
+
+    /// Pre-existing (e.g. archived) `disk-shards/` must be discarded on import refresh
+    /// whether or not reflinking is enabled, and any rebuilt shards must come from `disk.raw`.
+    #[test]
+    fn import_refresh_discards_preexisting_disk_shards_before_rebuilding() {
+        let dir = btrfs_tempdir();
+        let disk_dir = dir.path().join("disk");
+        std::fs::create_dir(&disk_dir).unwrap();
+        let real_bytes = vec![0x42u8; 65_536];
+        std::fs::write(disk_dir.join("disk.raw"), &real_bytes).unwrap();
+        let shards_dir = dir
+            .path()
+            .join(crate::storage::snapshot::SNAPSHOT_DISK_SHARDS_SUBDIR);
+        std::fs::create_dir(&shards_dir).unwrap();
+        std::fs::write(shards_dir.join("0.raw"), b"BOGUS_SHARD").unwrap();
+
+        // Even when the archived config did not carry `disk_extents`, stale shards are removed.
+        let _ = refresh_imported_snapshot_disk_extents(dir.path(), false);
+        assert!(
+            !shards_dir.exists(),
+            "pre-existing disk-shards must be discarded when import does not rebuild them"
+        );
+
+        // When import does rebuild shards, a pre-existing shard file must be replaced, not kept.
+        std::fs::create_dir(&shards_dir).unwrap();
+        std::fs::write(shards_dir.join("0.raw"), b"BOGUS_SHARD").unwrap();
+        let _ = refresh_imported_snapshot_disk_extents(dir.path(), true);
+        assert_eq!(
+            std::fs::read(shards_dir.join("0.raw")).unwrap(),
+            real_bytes,
+            "rebuilt shard must hold disk.raw bytes, not pre-existing shard bytes"
+        );
+    }
+
+    /// A stale blocking worker pinned to an earlier staging directory inode cannot create or
+    /// delete `disk-shards/` inside a replacement staging directory created at the same path.
+    #[test]
+    fn a_replaced_staging_dir_cannot_receive_shards_from_a_stale_worker() {
+        let parent = btrfs_tempdir();
+        let staging = parent.path().join("tag.creating");
+        let old_staging = parent.path().join("tag.creating.old");
+
+        // Generation A staging directory.
+        std::fs::create_dir(&staging).unwrap();
+        std::fs::create_dir(staging.join("disk")).unwrap();
+        std::fs::write(staging.join("disk/disk.raw"), vec![0xAAu8; 65_536]).unwrap();
+        let gen_a_fd = open_dir_fd(&staging).unwrap();
+
+        // Generation A is canceled; Generation B clears and recreates `tag.creating`.
+        std::fs::rename(&staging, &old_staging).unwrap();
+        std::fs::create_dir(&staging).unwrap();
+        std::fs::create_dir(staging.join("disk")).unwrap();
+        let gen_b_bytes = vec![0xBBu8; 65_536];
+        std::fs::write(staging.join("disk/disk.raw"), &gen_b_bytes).unwrap();
+
+        // Generation A's stale worker finishes shard creation on its pinned fd.
+        create_snapshot_disk_shards_at(&gen_a_fd);
+
+        // Generation B's directory must remain completely untouched by A's worker.
+        assert!(
+            !staging
+                .join(crate::storage::snapshot::SNAPSHOT_DISK_SHARDS_SUBDIR)
+                .exists(),
+            "stale worker wrote shards into replacement staging directory"
+        );
+
+        // Generation B creates its own shards and gets strictly its own disk bytes.
+        let gen_b_fd = open_dir_fd(&staging).unwrap();
+        create_snapshot_disk_shards_at(&gen_b_fd);
+        assert_eq!(
+            std::fs::read(
+                staging
+                    .join(crate::storage::snapshot::SNAPSHOT_DISK_SHARDS_SUBDIR)
+                    .join("0.raw")
+            )
+            .unwrap(),
+            gen_b_bytes
+        );
+    }
+
+    /// A real I/O error during snapshot disk compaction (such as a failed open/sync) must
+    /// surface as `Err` to the publish step instead of silently succeeding.
+    #[test]
+    fn prepare_snapshot_disk_extents_propagates_compaction_io_errors() {
+        use std::os::unix::fs::{FileExt, PermissionsExt};
+        let dir = btrfs_tempdir();
+        let disk_dir = dir.path().join("disk");
+        std::fs::create_dir(&disk_dir).unwrap();
+        let disk = disk_dir.join("disk.raw");
+
+        let f = std::fs::File::create(&disk).unwrap();
+        for i in 0..(CLONE_REFLINK_MAX_EXTENTS + 40) {
+            f.write_all_at(&[0x33; 4096], i * 8192).unwrap();
+        }
+        f.sync_all().unwrap();
+        drop(f);
+
+        // Make disk.raw read-only so compaction fails with an I/O error (PermissionDenied).
+        std::fs::set_permissions(&disk, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let res = prepare_snapshot_disk_extents(dir.path(), false);
+        // Restore writable bit before TempDir cleanup.
+        let _ = std::fs::set_permissions(&disk, std::fs::Permissions::from_mode(0o644));
+
+        assert!(
+            res.is_err(),
+            "compaction I/O error must fail prepare_snapshot_disk_extents, got {res:?}"
         );
     }
 
@@ -2573,7 +2889,7 @@ mod snapshot_dir_tests {
         f.sync_all().unwrap();
         drop(f);
 
-        let recorded_mid = prepare_snapshot_disk_extents(dir.path(), true);
+        let recorded_mid = prepare_snapshot_disk_extents(dir.path(), true).unwrap();
         assert_eq!(
             recorded_mid,
             Some(count_mid),
@@ -2597,7 +2913,7 @@ mod snapshot_dir_tests {
         f.sync_all().unwrap();
         drop(f);
 
-        let recorded_over = prepare_snapshot_disk_extents(dir.path(), true);
+        let recorded_over = prepare_snapshot_disk_extents(dir.path(), true).unwrap();
         assert_eq!(
             recorded_over, None,
             "a disk exceeding the scan cap must record None, not a capped sentinel"
@@ -2821,7 +3137,9 @@ mod snapshot_dir_tests {
         subvolume(&base_dir).await;
         let base = base_dir.join("disk.raw");
         file_of_extents(&base, 21);
-        let recorded = prepare_snapshot_disk_extents(&snap_dir, false).unwrap();
+        let recorded = prepare_snapshot_disk_extents(&snap_dir, false)
+            .unwrap()
+            .unwrap();
         assert!(recorded <= CLONE_REFLINK_MAX_EXTENTS);
 
         let vm_dir = root.path().join("vm").join("disks");

@@ -6956,12 +6956,28 @@ async fn publish_snapshot_dir(
         let mut config_to_write = snapshot_config.clone();
         if config_to_write.disk_extents.is_none() {
             let snap_dir = temp_snapshot_dir.to_path_buf();
+            let snap_dir_fd = crate::storage::disk::open_dir_fd(&snap_dir)
+                .with_context(|| format!("opening staging snapshot dir {}", snap_dir.display()))?;
             let commit_free = memory_file.is_some();
+            struct CancelOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for CancelOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+            let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let _cancel_guard = CancelOnDrop(std::sync::Arc::clone(&cancelled));
             config_to_write.disk_extents = tokio::task::spawn_blocking(move || {
-                crate::storage::disk::prepare_snapshot_disk_extents(&snap_dir, commit_free)
+                crate::storage::disk::prepare_snapshot_disk_extents_pinned(
+                    &snap_dir_fd,
+                    &snap_dir,
+                    commit_free,
+                    &cancelled,
+                )
             })
             .await
-            .context("disk extent preparation task panicked")?;
+            .context("disk extent preparation task panicked")?
+            .context("preparing snapshot disk extents")?;
         }
         let config_json = serde_json::to_string_pretty(&config_to_write)
             .context("serializing snapshot config")?;
