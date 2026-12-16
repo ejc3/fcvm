@@ -1,7 +1,8 @@
 //! `fcvm snapshot import`: install the snapshot that an archive from `snapshot export`
 //! carries (`storage::snapshot_archive`), read from stdin, from a file, or from a server on a
 //! Unix socket (`storage::archive_socket`). From a pipe the files are read one after another;
-//! from the other two, up to [`COPIES_AT_ONCE`] at the same time.
+//! from the other two, up to [`COPIES_AT_ONCE`] at the same time. An archive that is already
+//! unpacked in a directory (`storage::unpacked_archive`) is installed by moving its files.
 //!
 //! The archive holds the snapshot's directory, and the import installs it under the tag it
 //! was exported from. It also holds the image disk the snapshot attaches and the pmem
@@ -154,6 +155,7 @@ use crate::hypervisor::Backend;
 use crate::paths;
 use crate::setup::StoreTemp;
 use crate::storage::disk::{clear_staging, create_dir_or_subvolume, remove_snapshot_dir};
+use crate::storage::inode_flags::is_nodatacow;
 use crate::storage::pmem_store::{PmemStore, StagedEntry};
 use crate::storage::snapshot::{
     check_extra_disk_names, check_generation_files, parse_snapshot_config, snapshot_disk_dir,
@@ -163,6 +165,7 @@ use crate::storage::snapshot_archive::{
     ArchiveEntry, ArchiveManifest, ArchiveReader, ContentSha256, EntryData, EntryName,
     ExternalRole, ManifestExternal, ManifestMemory, OpenAt, StoppedByAnother, CHUNK,
 };
+use crate::storage::unpacked_archive::{UnpackedArchive, UnpackedData};
 use crate::storage::{validate_new_snapshot_name, SnapshotConfig, SnapshotKind};
 
 /// The buffer between the input and the archive reader, for the headers, the maps and the
@@ -188,6 +191,15 @@ pub(crate) enum ArchiveInput<R> {
     InOrder(R),
     /// An archive that can be opened at any offset: large files are read at the same time.
     OpenAt(OpenAt<R>),
+    /// A directory that holds the archive's files unpacked, each whole and under its name in
+    /// the archive: they are moved, not copied, and their bytes are not read.
+    Unpacked(PathBuf),
+}
+
+/// The files of a checked archive that are still to be installed.
+enum ArchiveFiles<R: Read> {
+    Packed(Box<ArchiveReader<BufReader<R>>>),
+    Unpacked(Box<UnpackedArchive>),
 }
 
 /// The file at a byte offset, with a position of its own.
@@ -275,6 +287,7 @@ pub async fn cmd_snapshot_import(args: SnapshotImportArgs) -> Result<()> {
     let host = ImportHost::configured();
     let started = Instant::now();
     let input: ArchiveInput<Box<dyn Read + Send>> = match (&args.input, args.input_socket) {
+        _ if args.input_dir.is_some() => ArchiveInput::Unpacked(args.input_dir.unwrap_or_default()),
         (Some(path), _) => {
             let file =
                 File::open(path).with_context(|| format!("opening --input {}", path.display()))?;
@@ -380,8 +393,8 @@ pub(crate) async fn import_snapshot<R>(
 where
     R: Read + Send + 'static,
 {
-    let (reader, archive) = check_archive(host, input).await?;
-    install(host, reader, archive).await
+    let (files, archive) = check_archive(host, input).await?;
+    install(host, files, archive).await
 }
 
 /// Everything that can refuse the archive before anything is written ([`read_and_check`]):
@@ -390,7 +403,7 @@ where
 async fn check_archive<R>(
     host: &ImportHost,
     input: ArchiveInput<R>,
-) -> Result<(ArchiveReader<BufReader<R>>, CheckedArchive)>
+) -> Result<(ArchiveFiles<R>, CheckedArchive)>
 where
     R: Read + Send + 'static,
 {
@@ -404,7 +417,7 @@ where
 /// the archive has verified.
 async fn install<R>(
     host: &ImportHost,
-    reader: ArchiveReader<BufReader<R>>,
+    files: ArchiveFiles<R>,
     archive: CheckedArchive,
 ) -> Result<Imported>
 where
@@ -433,7 +446,7 @@ where
         host,
         &dir,
         &staging,
-        reader,
+        files,
         archive,
         generation_lock.clone(),
     )
@@ -469,7 +482,7 @@ async fn stage_and_publish<R>(
     host: &ImportHost,
     dir: &Path,
     staging: &Path,
-    reader: ArchiveReader<BufReader<R>>,
+    files: ArchiveFiles<R>,
     archive: CheckedArchive,
     generation_lock: Arc<File>,
 ) -> Result<Imported>
@@ -498,7 +511,7 @@ where
         tokio::task::spawn_blocking(move || {
             // Held until the last file is written, or the write has failed.
             let _generation_lock = generation_lock;
-            stage_files(reader, &staging, &archive, &host)
+            stage_files(files, &staging, &archive, &host)
         })
         .await
         .context("the task that stages the snapshot panicked")??
@@ -599,10 +612,34 @@ struct ExternalPlan {
 fn read_and_check<R: Read + 'static>(
     host: &ImportHost,
     input: ArchiveInput<R>,
-) -> Result<(ArchiveReader<BufReader<R>>, CheckedArchive)> {
+) -> Result<(ArchiveFiles<R>, CheckedArchive)> {
     let buffered = |input| BufReader::with_capacity(INPUT_BUFFER, input);
     // Another archive version is refused here, by its manifest.
     let mut reader = match input {
+        ArchiveInput::Unpacked(dir) => {
+            let mut files = UnpackedArchive::open(&dir)?;
+            let config_json = files.take_first(CONFIG_FILE, MAX_CONFIG_BYTES)?;
+            let config_entry = ArchiveEntry {
+                name: EntryName::Snapshot(PathBuf::from(CONFIG_FILE)),
+                len: config_json.len() as u64,
+                data_len: config_json.len() as u64,
+            };
+            let manifest = files.manifest().clone();
+            check_manifest(host, &manifest)?;
+            ensure_tag_is_free(&host.snapshots_dir.join(&manifest.tag), &manifest.tag)?;
+            let config = check_config(host, &manifest, &config_json)?;
+            let externals = plan_externals(host, &manifest, &config)?;
+            return Ok((
+                ArchiveFiles::Unpacked(Box::new(files)),
+                CheckedArchive {
+                    manifest,
+                    config,
+                    config_json,
+                    config_entry,
+                    externals,
+                },
+            ));
+        }
         ArchiveInput::InOrder(input) => ArchiveReader::new(buffered(input))?,
         ArchiveInput::OpenAt(open_at) => {
             ArchiveReader::with_open_at(Arc::new(move |offset| open_at(offset).map(buffered)))?
@@ -617,7 +654,7 @@ fn read_and_check<R: Read + 'static>(
     let config = check_config(host, &manifest, &config_json)?;
     let externals = plan_externals(host, &manifest, &config)?;
     Ok((
-        reader,
+        ArchiveFiles::Packed(Box::new(reader)),
         CheckedArchive {
             manifest,
             config,
@@ -1009,6 +1046,29 @@ enum StagedExternal<'a> {
     Pmem(StagedEntry<'a>),
 }
 
+fn ensure_external_len(entry: &ArchiveEntry, plan: &ExternalPlan) -> Result<()> {
+    let described = &plan.described;
+    ensure!(
+        entry.len == described.len,
+        "the archive carries {} bytes for the {} {} and its manifest says {}",
+        entry.len,
+        described.role,
+        described.path.display(),
+        described.len
+    );
+    Ok(())
+}
+
+/// Create the image cache where this host has none yet.
+fn ensure_image_cache(cache: &Path) -> Result<()> {
+    if !cache.exists() {
+        crate::paths::ensure_dir(cache)
+            .with_context(|| format!("creating the image cache {}", cache.display()))?;
+        crate::setup::give_store_entry_to_invoker(cache);
+    }
+    Ok(())
+}
+
 /// Write the external file `entry`, which is `plan`'s, into a temporary of the store it
 /// belongs to, or read past it when this host has the file.
 fn stage_external<'a>(
@@ -1018,15 +1078,9 @@ fn stage_external<'a>(
     owners: &Path,
     store: Option<&'a PmemStore>,
 ) -> Result<Option<StagedExternal<'a>>> {
+    ensure_external_len(entry, plan)?;
     let described = &plan.described;
     let (role, path) = (described.role, &described.path);
-    ensure!(
-        entry.len == described.len,
-        "the archive carries {} bytes for the {role} {} and its manifest says {}",
-        entry.len,
-        path.display(),
-        described.len
-    );
     if !plan.install {
         // Not written: this host has the file. The reader still reads and verifies the
         // archived copy, on the way to the next entry.
@@ -1035,10 +1089,8 @@ fn stage_external<'a>(
     match role {
         ExternalRole::ImageDisk => {
             // A host that never ran a local image has no image cache yet.
-            if let Some(cache) = path.parent().filter(|cache| !cache.exists()) {
-                crate::paths::ensure_dir(cache)
-                    .with_context(|| format!("creating the image cache {}", cache.display()))?;
-                crate::setup::give_store_entry_to_invoker(cache);
+            if let Some(cache) = path.parent() {
+                ensure_image_cache(cache)?;
             }
             // Recorded before the file exists, so a killed import leaves it to the next
             // import or VM launch.
@@ -1269,30 +1321,33 @@ fn pmem_identities(host: &ImportHost, config: &SnapshotConfig) -> Result<Vec<(St
         .collect())
 }
 
-/// Write every file left in the archive: the snapshot's into `staging`, and the external
-/// ones this host lacks into temporaries of their stores. The working-set sidecar is held
-/// in memory. Read the archive to its verified end, check that the directory holds every
-/// file a restore opens, publish the external files, write the imported `config.json`,
-/// write the working set under the staged snapshot's key, and sync the directory.
-/// Runs on a blocking thread of the runtime.
-fn stage_files<R: Read + Send>(
+/// What the staging directory and the external stores' temporaries were filled with.
+struct Filled<'a> {
+    files: Vec<ArchiveEntry>,
+    /// Dropped with their temporaries if anything fails before they are published.
+    externals: Vec<StagedExternal<'a>>,
+    archived_set: ArchivedSet,
+}
+
+/// The working set's name in an archive: beside the memory image.
+fn sidecar_name() -> PathBuf {
+    crate::uffd::WorkingSetStore::path_for(
+        Path::new(SNAPSHOT_MEMORY_FILE),
+        &crate::uffd::WorkingSetKey::UNKEYED,
+    )
+}
+
+/// Write every file of the archive that `reader` reads, up to [`COPIES_AT_ONCE`] at once.
+/// They are verified when this returns.
+fn copy_files<'a, R: Read + Send>(
     mut reader: ArchiveReader<R>,
     staging: &Path,
-    archive: &CheckedArchive,
-    host: &ImportHost,
-) -> Result<Staged> {
+    archive: &'a CheckedArchive,
+    owners: &'a Path,
+    store: Option<&'a PmemStore>,
+) -> Result<Filled<'a>> {
     let memory = Path::new(SNAPSHOT_MEMORY_FILE);
-    let sidecar =
-        crate::uffd::WorkingSetStore::path_for(memory, &crate::uffd::WorkingSetKey::UNKEYED);
-    let owners = crate::reclaim::owner_dir_in(&host.data_dir)?;
-    // Opened, and so created where this host has none, only for an entry to install.
-    let store = archive
-        .externals
-        .iter()
-        .any(|plan| plan.install && plan.described.role == ExternalRole::Pmem)
-        .then(|| PmemStore::open(&host.data_dir))
-        .transpose()
-        .context("opening the pmem image store")?;
+    let sidecar = sidecar_name();
     let runtime = tokio::runtime::Handle::current();
     let room = Arc::new(tokio::sync::Semaphore::new(COPIES_AT_ONCE));
     // What is held of the archive's working set until the archive has verified.
@@ -1314,8 +1369,8 @@ fn stage_files<R: Read + Send>(
                         Copy::External {
                             entry: entry.clone(),
                             plan,
-                            owners: &owners,
-                            store: store.as_ref(),
+                            owners,
+                            store,
                         }
                     }
                     EntryName::Snapshot(relative) if *relative == sidecar => {
@@ -1327,7 +1382,7 @@ fn stage_files<R: Read + Send>(
                             |file| matches!(&file.name, EntryName::Snapshot(name) if name == memory),
                         );
                         archived_set = read_working_set_entry(
-                            &mut reader,
+                            || read_entry_bytes(&mut reader, &entry),
                             &entry,
                             &archive.manifest,
                             image.map(|image| image.len),
@@ -1390,8 +1445,198 @@ fn stage_files<R: Read + Send>(
         failures.sort_by_key(|error| error.is::<StoppedByAnother>());
         failures.into_iter().next().map_or(Ok(()), Err)
     })?;
+    Ok(Filled {
+        files,
+        externals: staged_externals,
+        archived_set,
+    })
+}
 
-    // The reader has verified the trailer: every file above is the one the export wrote.
+/// Move every file of an unpacked archive to its place. Nothing is read but the working set:
+/// whoever unpacked the archive answers for the bytes.
+fn move_files<'a>(
+    unpacked: UnpackedArchive,
+    staging: &Path,
+    archive: &'a CheckedArchive,
+    owners: &Path,
+    store: Option<&'a PmemStore>,
+) -> Result<Filled<'a>> {
+    let sidecar = sidecar_name();
+    let mut filled = Filled {
+        files: vec![archive.config_entry.clone()],
+        externals: Vec::new(),
+        archived_set: ArchivedSet::NotCarried,
+    };
+    for (entry, path) in unpacked.files() {
+        match &entry.name {
+            EntryName::External(index) => {
+                let plan = archive
+                    .externals
+                    .get(*index)
+                    .with_context(|| format!("the archive's manifest lists no external/{index}"))?;
+                filled
+                    .externals
+                    .extend(move_external(&path, entry, plan, owners, store)?);
+            }
+            EntryName::Snapshot(relative) if *relative == sidecar => {
+                let image = filled.files.iter().find(|file| {
+                    matches!(&file.name, EntryName::Snapshot(name) if name == Path::new(SNAPSHOT_MEMORY_FILE))
+                });
+                filled.archived_set = read_working_set_entry(
+                    || std::fs::read(&path).with_context(|| format!("reading {}", path.display())),
+                    entry,
+                    &archive.manifest,
+                    image.map(|image| image.len),
+                )?;
+            }
+            EntryName::Snapshot(relative) => {
+                let place = staging.join(relative);
+                if let Some(parent) = place.parent() {
+                    crate::paths::ensure_dir(parent)
+                        .with_context(|| format!("creating {}", parent.display()))?;
+                }
+                if relative == Path::new(SNAPSHOT_MEMORY_FILE) {
+                    move_memory_file(&path, &place, &archive.manifest.tag)?;
+                } else {
+                    move_file(&path, &place)?;
+                }
+                filled.files.push(entry.clone());
+            }
+        }
+    }
+    Ok(filled)
+}
+
+/// Rename `from` to `to`, which must not exist. A snapshot is a subvolume where the store
+/// makes one, and a rename does not cross into it, so there the file is reflinked and its old
+/// name removed.
+fn move_file(from: &Path, to: &Path) -> Result<()> {
+    let context = || {
+        format!(
+            "moving {} to {} (an unpacked archive has to be on the snapshot store's filesystem)",
+            from.display(),
+            to.display()
+        )
+    };
+    ensure!(
+        std::fs::symlink_metadata(to).is_err(),
+        "{} already exists",
+        to.display()
+    );
+    match std::fs::rename(from, to) {
+        Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
+            crate::storage::disk::reflink_file(from, to).and_then(|()| std::fs::remove_file(from))
+        }
+        renamed => renamed,
+    }
+    .with_context(context)
+}
+
+/// Move an unpacked memory image, which has to be nodatacow where the store has the flag, as
+/// the one an archive is read into is ([`create_memory_file_nodatacow`]). btrfs takes the flag
+/// only on an empty file, so an image unpacked without it is copied into a file that has it.
+fn move_memory_file(from: &Path, to: &Path, tag: &str) -> Result<()> {
+    let open = |path: &Path| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .with_context(|| format!("opening {}", path.display()))
+    };
+    create_memory_file_nodatacow(to, tag)?;
+    let (source, target) = (open(from)?, open(to)?);
+    if is_nodatacow(&source) || !is_nodatacow(&target) {
+        std::fs::remove_file(to).with_context(|| format!("removing {}", to.display()))?;
+        return move_file(from, to);
+    }
+    info!(
+        path = %from.display(),
+        "the unpacked memory image is copy-on-write, so btrfs may have compressed it; copying \
+         it (unpack it into a directory with chattr +C and it is moved)"
+    );
+    let len = source.metadata()?.len();
+    target.set_len(len)?;
+    let mut buffer = vec![0; CHUNK];
+    crate::uffd::try_for_each_data_run(&source, len, |start, end| {
+        let mut at = start;
+        while at < end {
+            let piece = &mut buffer[..CHUNK.min((end - at) as usize)];
+            source.read_exact_at(piece, at)?;
+            target.write_all_at(piece, at)?;
+            at += piece.len() as u64;
+        }
+        Ok(())
+    })
+    .with_context(|| format!("copying {} to {}", from.display(), to.display()))?;
+    std::fs::remove_file(from).with_context(|| format!("removing {}", from.display()))
+}
+
+/// [`stage_external`] for a file that is already unpacked at `path`.
+fn move_external<'a>(
+    path: &Path,
+    entry: &ArchiveEntry,
+    plan: &ExternalPlan,
+    owners: &Path,
+    store: Option<&'a PmemStore>,
+) -> Result<Option<StagedExternal<'a>>> {
+    let mut data = UnpackedData::open(path)?;
+    if !plan.install || plan.described.role == ExternalRole::Pmem {
+        // The store of pmem images takes its entries by content, so one is copied.
+        return stage_external(&mut data, entry, plan, owners, store);
+    }
+    ensure_external_len(entry, plan)?;
+    let dest = &plan.described.path;
+    if let Some(cache) = dest.parent() {
+        ensure_image_cache(cache)?;
+    }
+    let temp = StoreTemp::new_in(owners, dest)?;
+    move_file(path, temp.path())?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(temp.path())
+        .with_context(|| format!("opening {}", temp.path().display()))?;
+    Ok(Some(StagedExternal::ImageDisk { temp, file }))
+}
+
+/// Write every file left in the archive: the snapshot's into `staging`, and the external
+/// ones this host lacks into temporaries of their stores. The working-set sidecar is held
+/// in memory. Read the archive to its verified end, or move its unpacked files. Then check
+/// that the directory holds every file a restore opens, publish the external files, write the
+/// imported `config.json`, write the working set under the staged snapshot's key, and sync
+/// the directory.
+/// Runs on a blocking thread of the runtime.
+fn stage_files<R: Read + Send>(
+    from: ArchiveFiles<R>,
+    staging: &Path,
+    archive: &CheckedArchive,
+    host: &ImportHost,
+) -> Result<Staged> {
+    let owners = crate::reclaim::owner_dir_in(&host.data_dir)?;
+    // Opened, and so created where this host has none, only for an entry to install.
+    let store = archive
+        .externals
+        .iter()
+        .any(|plan| plan.install && plan.described.role == ExternalRole::Pmem)
+        .then(|| PmemStore::open(&host.data_dir))
+        .transpose()
+        .context("opening the pmem image store")?;
+    let runtime = tokio::runtime::Handle::current();
+    let Filled {
+        files,
+        externals: staged_externals,
+        archived_set,
+    } = match from {
+        ArchiveFiles::Packed(reader) => {
+            copy_files(*reader, staging, archive, &owners, store.as_ref())?
+        }
+        ArchiveFiles::Unpacked(unpacked) => {
+            move_files(*unpacked, staging, archive, &owners, store.as_ref())?
+        }
+    };
+
+    // The reader has verified the trailer, or whoever unpacked the archive has: every file
+    // above is the one the export wrote.
     // An archive can verify and still lack a file: the trailer says the files are the ones
     // the export wrote, not that they are all a restore opens.
     runtime.block_on(check_generation_files(
@@ -1507,8 +1752,8 @@ fn another_image_length(manifest_len: u64, staged_len: u64) -> String {
 /// the entry is no longer than a working set of that length can be (`max_recorded_len`). So
 /// the bytes held are bounded by the length of the image that is installed, not by a
 /// length the manifest claims. The image may still be on its way into its file.
-fn read_working_set_entry<R: Read>(
-    reader: &mut ArchiveReader<R>,
+fn read_working_set_entry(
+    read: impl FnOnce() -> Result<Vec<u8>>,
     entry: &ArchiveEntry,
     manifest: &ArchiveManifest,
     image_len: Option<u64>,
@@ -1548,7 +1793,7 @@ fn read_working_set_entry<R: Read>(
         ));
     }
     Ok(ArchivedSet::Held {
-        bytes: read_entry_bytes(reader, entry)?,
+        bytes: read()?,
         memory: memory.clone(),
     })
 }
@@ -4378,7 +4623,14 @@ mod tests {
             }
         };
         let staging = staged_for_working_set(&fake, MEMORY_LEN);
-        match read_working_set_entry(&mut reader, &entry, &manifest, Some(MEMORY_LEN)).unwrap() {
+        match read_working_set_entry(
+            || read_entry_bytes(&mut reader, &entry),
+            &entry,
+            &manifest,
+            Some(MEMORY_LEN),
+        )
+        .unwrap()
+        {
             ArchivedSet::NotHeld(why) => {
                 assert_eq!(why, another_image_length(CLAIMED, MEMORY_LEN))
             }
@@ -4655,6 +4907,124 @@ mod tests {
         );
     }
 
+    /// An archive unpacked into a directory installs what the archive itself does, and leaves
+    /// none of the snapshot's files behind.
+    #[tokio::test]
+    async fn an_unpacked_archive_is_installed_by_moving_its_files() {
+        let (fake, externals) = fake_snapshot_with_externals();
+        let before = image_of(&fake.dir());
+        let archive = export_of(&fake).await;
+        std::fs::remove_dir_all(fake.dir()).unwrap();
+        remove_externals(&fake, &externals);
+        let unpacked = fake.root.path().join("unpacked");
+        crate::storage::unpacked_archive::unpack(&archive, &unpacked);
+        let inode = |path: &Path| std::fs::metadata(path).unwrap().ino();
+        let image = inode(&unpacked.join("external/0"));
+
+        let input = ArchiveInput::<std::io::Empty>::Unpacked(unpacked.clone());
+        let imported = super::import_snapshot(&host_of(&fake), input)
+            .await
+            .unwrap();
+
+        assert_eq!(imported.tag, TAG);
+        assert!(imported.externals.iter().all(|external| external.installed));
+        assert_eq!(
+            inode(&imported.externals[0].path),
+            image,
+            "the image disk is the unpacked file, not a copy"
+        );
+        for name in [
+            "snapshot/memory.bin",
+            "snapshot/disk/disk.raw",
+            "external/0",
+        ] {
+            assert!(!unpacked.join(name).exists(), "{name} was left behind");
+        }
+        for file in image_of(&fake.dir()) {
+            if file.name == Path::new(CONFIG_FILE) {
+                continue;
+            }
+            let exported = before.iter().find(|exported| exported.name == file.name);
+            assert!(
+                exported.is_some_and(|exported| exported.bytes == file.bytes),
+                "{} is not what was exported",
+                file.name.display()
+            );
+        }
+        SnapshotManager::new(fake.host.snapshots_dir.clone())
+            .load_snapshot(TAG)
+            .await
+            .unwrap();
+        assert_eq!(staging_records(&fake), Vec::<String>::new());
+    }
+
+    /// The installed memory image is nodatacow, so btrfs stores it uncompressed: one unpacked
+    /// into such a file is moved, and one that is not is copied into one that is.
+    #[tokio::test]
+    async fn an_unpacked_memory_image_is_installed_nodatacow() {
+        for prepared in [true, false] {
+            let (fake, archive) = exported().await;
+            let unpacked = fake.root.path().join("unpacked");
+            crate::storage::unpacked_archive::unpack(&archive, &unpacked);
+            let memory = unpacked.join("snapshot/memory.bin");
+            let bytes = std::fs::read(&memory).unwrap();
+            if prepared {
+                std::fs::remove_file(&memory).unwrap();
+                create_memory_file_nodatacow(&memory, TAG).unwrap();
+                std::fs::write(&memory, &bytes).unwrap();
+            }
+            let before = File::open(&memory).unwrap();
+            assert_eq!(
+                is_nodatacow(&before),
+                prepared,
+                "control: the unpacked file"
+            );
+
+            let input = ArchiveInput::<std::io::Empty>::Unpacked(unpacked);
+            super::import_snapshot(&host_of(&fake), input)
+                .await
+                .unwrap();
+
+            let installed = File::open(fake.dir().join("memory.bin")).unwrap();
+            assert!(is_nodatacow(&installed), "prepared: {prepared}");
+            assert_eq!(std::fs::read(fake.dir().join("memory.bin")).unwrap(), bytes);
+            assert!(!memory.exists(), "the unpacked image was left behind");
+        }
+    }
+
+    /// A file of another length than the trailer gives, or a link in its place, is refused
+    /// before anything is moved.
+    #[tokio::test]
+    async fn an_unpacked_archive_with_another_file_in_it_is_refused() {
+        for damage in ["cut", "link"] {
+            let (fake, archive) = exported().await;
+            let unpacked = fake.root.path().join("unpacked");
+            crate::storage::unpacked_archive::unpack(&archive, &unpacked);
+            let disk = unpacked.join("snapshot/disk/disk.raw");
+            if damage == "cut" {
+                let file = File::options().write(true).open(&disk).unwrap();
+                file.set_len(PAGE).unwrap();
+            } else {
+                std::fs::rename(&disk, unpacked.join("elsewhere")).unwrap();
+                std::os::unix::fs::symlink(unpacked.join("elsewhere"), &disk).unwrap();
+            }
+            let before = tree(fake.root.path());
+            let input = ArchiveInput::<std::io::Empty>::Unpacked(unpacked.clone());
+            let error = super::import_snapshot(&host_of(&fake), input)
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("snapshot/disk/disk.raw"),
+                "{damage}: {error:#}"
+            );
+            assert_eq!(
+                tree(fake.root.path()),
+                before,
+                "{damage}: something was moved"
+            );
+        }
+    }
+
     /// Once the archive has verified, the staged files are checked, the external files are
     /// published and the config is written with what they are on this host, the working
     /// set is written under the key that config gives it, and the directory is synced and
@@ -4667,7 +5037,7 @@ mod tests {
             "stage_files",
             body_of(source, "fn stage_files<R: Read + Send>("),
             &[
-                "reader.next_entry()",
+                "copy_files(",
                 "check_generation_files(",
                 "\"snapshot.import.externals_staged\"",
                 "publish_externals(",

@@ -889,10 +889,22 @@ pub fn reflink_file(src: &Path, dst: &Path) -> std::io::Result<()> {
         .create_new(true)
         .mode(mode)
         .open(dst)?;
-    // SAFETY: both descriptors are open for the duration of the call.
-    let rc = unsafe { libc::ioctl(target.as_raw_fd(), FICLONE as _, source.as_raw_fd()) };
-    if rc != 0 {
-        let error = std::io::Error::last_os_error();
+    let clone = || {
+        // SAFETY: both descriptors are open for the duration of the call.
+        match unsafe { libc::ioctl(target.as_raw_fd(), FICLONE as _, source.as_raw_fd()) } {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    };
+    let cloned = clone().or_else(|error| {
+        // btrfs refuses a clone between files whose nodatacow flags differ.
+        if crate::storage::inode_flags::match_nodatacow(&source, &target) {
+            clone()
+        } else {
+            Err(error)
+        }
+    });
+    if let Err(error) = cloned {
         drop(target);
         let _ = std::fs::remove_file(dst);
         return Err(error);

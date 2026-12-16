@@ -118,8 +118,8 @@ const ZERO_BLOCK: [u8; BLOCK] = [0; BLOCK];
 /// The largest size eleven octal digits hold, the most a ustar size field carries.
 const USTAR_MAX_SIZE: u64 = 0o77_777_777_777;
 
-const MANIFEST_NAME: &str = "manifest.json";
-const TRAILER_NAME: &str = "trailer.json";
+pub(super) const MANIFEST_NAME: &str = "manifest.json";
+pub(super) const TRAILER_NAME: &str = "trailer.json";
 const SNAPSHOT_PREFIX: &str = "snapshot/";
 const EXTERNAL_PREFIX: &str = "external/";
 
@@ -250,9 +250,9 @@ pub struct EntryRecord {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Trailer {
-    archive_version: u32,
-    entries: Vec<EntryRecord>,
+pub(super) struct Trailer {
+    pub(super) archive_version: u32,
+    pub(super) entries: Vec<EntryRecord>,
 }
 
 /// Which file an entry is.
@@ -516,7 +516,7 @@ fn padding(len: u64) -> usize {
 /// Which file a sparse entry named `name` is, or why the name is refused. A name is
 /// relative, has no empty, `.` or `..` component, and is under `snapshot/` or `external/`,
 /// so joining it to a staging directory never leaves that directory.
-fn parse_entry_name(name: &str) -> Result<EntryName> {
+pub(super) fn parse_entry_name(name: &str) -> Result<EntryName> {
     ensure!(!name.is_empty(), "archive entry has an empty name");
     ensure!(
         name.len() <= MAX_NAME_BYTES,
@@ -1753,7 +1753,7 @@ fn check_trailer(seen: &[EntryRecord], listed: &[EntryRecord]) -> Result<()> {
 
 /// `manifest.json`, refused by its version before anything else about it is read: another
 /// version may not have this version's fields.
-fn parse_manifest(json: &[u8]) -> Result<ArchiveManifest> {
+pub(super) fn parse_manifest(json: &[u8]) -> Result<ArchiveManifest> {
     #[derive(Deserialize)]
     struct Version {
         archive_version: u32,
