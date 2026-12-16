@@ -1576,4 +1576,58 @@ describe("starts binary protocol", () => {
     // WakeCard must also be rendered when fleetSleep is active alongside a published endpoint.
     expect(src).toContain("starts-sleep-bar");
   });
+
+  it("updates admission tokens in place via setAdmitToken without rebuilding the live client", async () => {
+    const received: string[] = [];
+    const sockets: NodeWebSocket[] = [];
+    const server: Server = createServer((_req, res) => res.writeHead(404).end());
+    const wss = new WebSocketServer({ noServer: true });
+    server.on("upgrade", (req, socket, head) => {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        sockets.push(ws);
+        ws.on("message", (data) => {
+          received.push(typeof data === "string" ? data : Buffer.from(data as Buffer).toString("utf8"));
+        });
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address() as AddressInfo;
+    const prevWs = globalThis.WebSocket;
+    globalThis.WebSocket = NodeWebSocket as unknown as typeof WebSocket;
+    const client = new StartsClient(`ws://127.0.0.1:${addr.port}/starts/v1`, null, 1000, "tok-v1");
+    try {
+      client.start();
+      const waitFor = async (pred: () => boolean) => {
+        const deadline = Date.now() + 2500;
+        while (!pred() && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+      };
+      await waitFor(() => received.length >= 1);
+      expect(JSON.parse(received[0]!)).toEqual({ admit: "tok-v1" });
+      client.state.totalVerified = 42;
+      // Rotate admission token while connected: socket stays open and counters stay intact.
+      client.setAdmitToken("tok-v2");
+      expect(client.connected).toBe(true);
+      expect(client.state.totalVerified).toBe(42);
+      // Force a reconnect; the next handshake must present the rotated token.
+      const prevCount = received.length;
+      sockets[0]!.close();
+      await waitFor(() => received.length > prevCount && received.slice(prevCount).some((m) => m.includes("tok-v2")));
+      const afterReconnect = received.slice(prevCount).map((m) => JSON.parse(m) as Record<string, unknown>);
+      expect(afterReconnect[0]).toEqual({ admit: "tok-v2" });
+    } finally {
+      client.stop();
+      for (const s of sockets) s.terminate();
+      globalThis.WebSocket = prevWs;
+      wss.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+
+    const src = readFileSync(new URL("../../app/_wall/Starts.tsx", import.meta.url), "utf8");
+    const memoMatch = src.match(/new StartsClient\([\s\S]*?\),\s*\[([^\]]*)\]/);
+    expect(memoMatch).not.toBeNull();
+    expect(memoMatch![1]).not.toContain("directToken");
+    expect(src).toContain("client.setAdmitToken(");
+  });
 });

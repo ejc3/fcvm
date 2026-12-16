@@ -62,7 +62,7 @@ export function startsAuditUrl(coordUrl: string, secUnix: number): string {
 export class StartsClient {
   readonly state: StartsEngineState = createStartsState();
   private readonly candidates: readonly string[];
-  private readonly admitToken: string | null;
+  private admitToken: string | null;
   private tryState: LiveTry = FIRST_LIVE_TRY;
   private readonly openDeadlineMs: number;
   url: string;
@@ -106,6 +106,11 @@ export class StartsClient {
     }
     this.openDeadlineMs = openDeadlineMs;
     this.hudCache = buildHudSnapshot(this.state);
+  }
+
+  /** Update the direct admission token used on subsequent connections without closing the live socket. */
+  setAdmitToken(token: string | null): void {
+    this.admitToken = token;
   }
 
   start(): void {

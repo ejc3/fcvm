@@ -170,16 +170,24 @@ export function Starts({
     return { primaryStreamUrl: fleetStarts.v4_url, fallbackStreamUrl: null };
   }, [startsUrl, startsDirectUrl, admissionBlocked, fleetStarts?.url, fleetStarts?.v4_url, fleetFamily]);
 
+  const effectiveAdmitToken = startsUrl === null ? directToken : null;
+  const admitTokenRef = useRef<string | null>(effectiveAdmitToken);
+  admitTokenRef.current = effectiveAdmitToken;
+
   const client = useMemo(
     () =>
       new StartsClient(
         fallbackStreamUrl ?? primaryStreamUrl,
         primaryStreamUrl,
         undefined,
-        startsUrl === null ? directToken : null,
+        admitTokenRef.current,
       ),
-    [fallbackStreamUrl, primaryStreamUrl, startsUrl, directToken],
+    [fallbackStreamUrl, primaryStreamUrl],
   );
+
+  useEffect(() => {
+    client.setAdmitToken(effectiveAdmitToken);
+  }, [client, effectiveAdmitToken]);
   const hud = useSyncExternalStore(client.subscribeHud, client.getHud, client.getHud);
   const reducedMotion = useMedia("(prefers-reduced-motion: reduce)");
 
