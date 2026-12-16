@@ -1181,6 +1181,17 @@ impl std::fmt::Display for Ipv6Prefix {
 /// Returns the address it removed from eth0, if it found one.
 pub async fn reconfigure_ipv6(new_ipv6: &str) -> Option<Ipv6Addr> {
     let retired = reconfigure_ipv6_over(eth0_route_channel, new_ipv6).await;
+    // Announced only once eth0 answers a solicitation for the address: see
+    // `announce_ipv6`.
+    let address = new_ipv6.to_owned();
+    let joined = off_the_runtime("the solicited-node join", move || {
+        await_solicited_node_group("eth0", &address, SOLICITED_NODE_JOIN_LIMIT);
+        Ok(())
+    })
+    .await;
+    if let Err(error) = joined {
+        eprintln!("[fc-agent] WARNING: waiting for the solicited-node join: {error:#}");
+    }
     announce_ipv6("eth0", new_ipv6);
     retired
 }
@@ -1253,6 +1264,16 @@ fn icmpv6_checksum(source: Ipv6Addr, destination: Ipv6Addr, message: &[u8]) -> u
 /// with no client before the ACK it took 1 to 4 ms. An unsolicited
 /// advertisement updates an INCOMPLETE entry and sends its queue at once
 /// (`ndisc_recv_na`); with no entry it changes nothing.
+///
+/// So it is sent only after eth0 has joined the address's solicited-node group
+/// (`await_solicited_node_group`, in `reconfigure_ipv6`). A host whose entry did
+/// not exist when the advertisement arrived creates one on its next packet and
+/// solicits the address on that group, and the guest drops that solicitation
+/// until the join. Measured on potato burst wakes at 4 concurrent restores
+/// (#2631): in each of 24 wakes that took 1.06 to 1.12 s, the advertisement
+/// arrived 50.6 to 52.2 ms after `snapshot run` started, the host's first
+/// solicitation 0.02 to 1.3 ms later went unanswered, and its retransmit a
+/// second later was answered.
 pub fn announce_ipv6(interface: &str, address: &str) {
     let Ok(address) = address.parse::<Ipv6Addr>() else {
         eprintln!("[fc-agent] WARNING: {address:?} is not an IPv6 address; not announcing it");
@@ -1271,6 +1292,71 @@ pub fn announce_ipv6(interface: &str, address: &str) {
                 "[fc-agent] WARNING: announcing IPv6 {address} on {interface} failed: {error}"
             )
         }
+    }
+}
+
+/// The solicited-node multicast group of `address` (RFC 4291 2.7.1):
+/// ff02::1:ff00:0/104 with the address's low 24 bits.
+fn solicited_node_group(address: Ipv6Addr) -> Ipv6Addr {
+    let low = address.octets();
+    let mut group = [0u8; 16];
+    group[0] = 0xff;
+    group[1] = 0x02;
+    group[11] = 0x01;
+    group[12] = 0xff;
+    group[13..16].copy_from_slice(&low[13..16]);
+    Ipv6Addr::from(group)
+}
+
+/// Whether `/proc/net/igmp6` text lists `group` on `interface`. Each line is
+/// the interface index, its name, the group as 32 hex digits, then counters.
+fn igmp6_lists(igmp6: &str, interface: &str, group: Ipv6Addr) -> bool {
+    igmp6.lines().any(|line| {
+        let mut fields = line.split_whitespace().skip(1);
+        fields.next() == Some(interface)
+            && fields
+                .next()
+                .and_then(|hex| u128::from_str_radix(hex, 16).ok())
+                .is_some_and(|bits| Ipv6Addr::from(bits) == group)
+    })
+}
+
+/// The longest a restore waits for eth0 to join a new address's solicited-node
+/// group before it announces the address anyway.
+const SOLICITED_NODE_JOIN_LIMIT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Wait until `interface` has joined the solicited-node group of `address`, at
+/// most `limit`. Blocks: run it off the runtime.
+///
+/// An address added with RTM_NEWADDR is on the interface when the request
+/// returns, but the kernel joins its solicited-node group later, in
+/// `addrconf_dad_work`, a work item the add queues (`addrconf_dad_begin`,
+/// Linux 7.3). Until then the guest drops a Neighbor Solicitation for the
+/// address, which is sent to that group.
+fn await_solicited_node_group(interface: &str, address: &str, limit: std::time::Duration) {
+    let Ok(address) = address.parse::<Ipv6Addr>() else {
+        return;
+    };
+    let group = solicited_node_group(address);
+    let started = std::time::Instant::now();
+    loop {
+        let listed = std::fs::read_to_string("/proc/net/igmp6")
+            .is_ok_and(|igmp6| igmp6_lists(&igmp6, interface, group));
+        if listed {
+            eprintln!(
+                "[fc-agent] {interface} joined {group} for {address} after {:.3} ms",
+                started.elapsed().as_secs_f64() * 1000.0
+            );
+            return;
+        }
+        if started.elapsed() >= limit {
+            eprintln!(
+                "[fc-agent] WARNING: {interface} has not joined {group} for {address} after \
+                 {limit:?}; announcing it anyway"
+            );
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_micros(200));
     }
 }
 
@@ -2481,6 +2567,57 @@ mod ipv6_announce_tests {
             !body.contains("open_raw_socket"),
             "send_ethernet_frame opens a socket per send:\n{body}"
         );
+    }
+
+    /// The unsolicited advertisement goes out only once eth0 has joined the new
+    /// address's solicited-node group (#2631). The kernel joins that group in
+    /// `addrconf_dad_work`, a work item queued by the RTM_NEWADDR, so for a moment
+    /// after the add the guest drops a Neighbor Solicitation for its own address.
+    /// A host whose entry for the address did not exist when the advertisement
+    /// arrived ignores it, creates the entry on its next packet and sends a
+    /// solicitation; one landing in that moment went unanswered and the next went
+    /// out a second later. Source-pinned: the window is a workqueue interleaving no
+    /// runtime test can hold open.
+    #[test]
+    fn the_new_ipv6_is_announced_only_after_eth0_joins_its_solicited_node_group() {
+        let source = include_str!("network.rs");
+        let start = source
+            .find("pub async fn reconfigure_ipv6(")
+            .expect("reconfigure_ipv6 is in network.rs");
+        let end = start + source[start..].find("\n}\n").expect("its body ends");
+        let body = &source[start..end];
+        let at = |needle: &str| {
+            body.find(needle)
+                .unwrap_or_else(|| panic!("{needle} is not in reconfigure_ipv6:\n{body}"))
+        };
+        assert!(
+            at("await_solicited_node_group(") < at("announce_ipv6("),
+            "reconfigure_ipv6 announces the address before eth0 answers solicitations for it:\n{body}"
+        );
+    }
+
+    #[test]
+    fn the_solicited_node_group_carries_the_low_24_bits() {
+        let address: Ipv6Addr = "2001:db8::12:1005".parse().unwrap();
+        assert_eq!(
+            solicited_node_group(address),
+            "ff02::1:ff12:1005".parse::<Ipv6Addr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn igmp6_lists_a_group_only_on_its_own_interface() {
+        let igmp6 = "\
+1    lo              ff020000000000000000000000000001     1 0000000C 0
+2    eth0            ff0200000000000000000001ff001005     1 00000004 0
+2    eth0            ff020000000000000000000000000001     1 0000000C 0
+3    eth1            ff0200000000000000000001ff001006     1 00000004 0
+";
+        let group = |s: &str| s.parse::<Ipv6Addr>().unwrap();
+        assert!(igmp6_lists(igmp6, "eth0", group("ff02::1:ff00:1005")));
+        assert!(!igmp6_lists(igmp6, "eth0", group("ff02::1:ff00:1006")));
+        assert!(!igmp6_lists(igmp6, "eth1", group("ff02::1:ff00:1005")));
+        assert!(!igmp6_lists("", "eth0", group("ff02::1:ff00:1005")));
     }
 
     #[test]
