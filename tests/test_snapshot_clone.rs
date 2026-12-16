@@ -10026,6 +10026,68 @@ async fn a_snapshot_into_the_tag_its_clone_was_restored_from_keeps_the_tags_writ
     outcome
 }
 
+/// `snapshot create --no-probe` of a cold-booted source returns without restoring the snapshot:
+/// it has no write set, and its first clone records one.
+#[tokio::test]
+async fn a_create_with_no_probe_leaves_the_recording_to_the_first_clone() -> Result<()> {
+    let (baseline_name, clone_name, snapshot_name, _) = common::unique_names("wsnoprobe");
+    let (mut baseline, baseline_pid) = common::spawn_fcvm_with_logs(
+        &[
+            "podman",
+            "run",
+            "--name",
+            &baseline_name,
+            "--network",
+            "rootless",
+            "--no-snapshot",
+            common::TEST_IMAGE,
+        ],
+        &baseline_name,
+    )
+    .await?;
+    let created = async {
+        common::poll_health_by_pid(baseline_pid, 120).await?;
+        snapshot_create_said(baseline_pid, &snapshot_name, &["--no-probe"]).await
+    }
+    .await;
+    common::kill_process(baseline_pid).await;
+    let _ = baseline.wait().await;
+
+    let mut clones = Vec::new();
+    let outcome = async {
+        let (status, said) = created?;
+        anyhow::ensure!(status.success(), "snapshot create failed: {said}");
+        let (sidecar, provisional) = write_set_paths(&snapshot_name)?;
+        anyhow::ensure!(
+            !said.contains("recorded a provisional write set") && !provisional.exists(),
+            "the create restored the snapshot to record its sets: {said}"
+        );
+        anyhow::ensure!(!sidecar.exists(), "the snapshot has a write set already");
+        let (child, pid) = common::spawn_fcvm_with_logs(
+            &[
+                "snapshot",
+                "run",
+                "--snapshot",
+                &snapshot_name,
+                "--name",
+                &clone_name,
+            ],
+            &clone_name,
+        )
+        .await?;
+        clones.push((child, pid));
+        common::poll_health_by_pid(pid, 120).await?;
+        await_file(&sidecar, "the snapshot's first clone").await
+    }
+    .await;
+    for (mut child, pid) in clones {
+        common::kill_process(pid).await;
+        let _ = child.wait().await;
+    }
+    let _ = common::delete_snapshot(&snapshot_name).await;
+    outcome
+}
+
 /// `snapshot create` of a cold-booted source, which has no parent set to inherit, returns with
 /// a provisional write set and a UFFD working set, both recorded by one probe clone of its own,
 /// with no flag asked. The probe restores through a memory server that records the working set

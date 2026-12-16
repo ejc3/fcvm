@@ -1111,7 +1111,8 @@ const WRITE_SET_PROBE_GUARD: Duration = Duration::from_secs(300);
 /// returns: only for a Firecracker memory image that got no set from its parent. Never for a
 /// TTY snapshot (its restores make no output handshake, and a clone records only after
 /// one), hugepage memory (its restores page in through UFFD and take no write set, which covers GPU
-/// snapshots), a GPU-warm snapshot, or a create whose GPU recovery failed.
+/// snapshots), a GPU-warm snapshot, or a create whose GPU recovery failed. `--no-probe`
+/// (`no_probe`) turns it off.
 /// A snapshot whose parent had a set inherits it instead ([`give_parent_write_set`]), at no
 /// cost to the create. The podman snapshot cache's creates (`commands::podman::snapshot`)
 /// never record one: the probe costs the create a restore, which on the cache's miss path is
@@ -1123,8 +1124,15 @@ fn create_records_write_set(
     tty: bool,
     gpu_warm: bool,
     gpu_recovery_failed: bool,
+    no_probe: bool,
 ) -> bool {
-    memory_published && !inherited && !hugepages && !tty && !gpu_warm && !gpu_recovery_failed
+    memory_published
+        && !inherited
+        && !hugepages
+        && !tty
+        && !gpu_warm
+        && !gpu_recovery_failed
+        && !no_probe
 }
 
 /// `snapshot create`'s write-set probe: `snapshot run --snapshot <tag> --write-set-probe` of
@@ -2439,6 +2447,7 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
         snapshot_config.metadata.tty,
         args.gpu_warm,
         gpu_recovery_failure.is_some(),
+        args.no_probe,
     ) {
         record_write_set_by_probe(
             &snapshot_name,
@@ -8304,22 +8313,22 @@ mod tests {
     #[test]
     fn the_create_records_a_write_set_only_without_a_parent_set() {
         assert!(create_records_write_set(
-            true, false, false, false, false, false
+            true, false, false, false, false, false, false
         ));
         assert!(!create_records_write_set(
-            true, true, false, false, false, false
+            true, true, false, false, false, false, false
         ));
         assert!(!create_records_write_set(
-            false, false, false, false, false, false
+            false, false, false, false, false, false, false
         ));
         assert!(!create_records_write_set(
-            true, false, true, false, false, false
+            true, false, true, false, false, false, false
         ));
         assert!(!create_records_write_set(
-            true, false, false, false, true, false
+            true, false, false, false, true, false, false
         ));
         assert!(!create_records_write_set(
-            true, false, false, false, false, true
+            true, false, false, false, false, true, false
         ));
     }
 
@@ -8395,7 +8404,7 @@ mod tests {
             let child = target(&tag);
             assert_eq!(inherited, parent_has_a_set);
             assert_eq!(
-                create_records_write_set(true, inherited, false, false, false, false),
+                create_records_write_set(true, inherited, false, false, false, false, false),
                 !parent_has_a_set,
                 "parent_has_a_set={parent_has_a_set}"
             );
@@ -8439,8 +8448,17 @@ mod tests {
     #[test]
     fn the_create_runs_no_write_set_probe_for_a_tty_snapshot() {
         assert!(!create_records_write_set(
-            true, false, false, true, false, false
+            true, false, false, true, false, false, false
         ));
+    }
+
+    /// `--no-probe`: the create of a snapshot that would get a probe runs none.
+    #[test]
+    fn the_create_runs_no_write_set_probe_when_told_not_to() {
+        let probes =
+            |no_probe| create_records_write_set(true, false, false, false, false, false, no_probe);
+        assert!(probes(false));
+        assert!(!probes(true));
     }
 
     /// The probe keeps the source's confinement and publishes no host port: the source still
@@ -10477,6 +10495,7 @@ mod tests {
             tag: Some("wtest".to_string()),
             disk_only: false,
             inherit_working_set: false,
+            no_probe: false,
             gpu_warm: false,
             stop: false,
             expect_vm_id: None,
