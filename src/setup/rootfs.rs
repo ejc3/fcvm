@@ -1783,10 +1783,11 @@ pub async fn ensure_rootfs(allow_create: bool, rootfs_type: Option<&str>) -> Res
             .context("rewriting the Layer 2 rootfs")
             .and_then(|done| done.context("syncing the Layer 2 rootfs"));
             match rewrite {
-                Ok(Some((before, after))) => {
+                Ok(Some(rewrite)) => {
                     info!(
-                        extents_before = before,
-                        extents_after = after,
+                        extents_before = rewrite.before,
+                        extents_after = rewrite.after,
+                        uncompressed = rewrite.uncompressed,
                         "rewrote the Layer 2 rootfs in few extents"
                     );
                     temp_rootfs.publish(&rootfs_path, "rootfs").await

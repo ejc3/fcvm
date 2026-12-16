@@ -164,6 +164,9 @@ const BTRFS_IOC_DEFRAG_RANGE: libc::c_ulong = ioc_write(
 
 /// `BTRFS_DEFRAG_RANGE_START_IO`: write the rewritten range out before the ioctl returns.
 const BTRFS_DEFRAG_RANGE_START_IO: u64 = 2;
+/// `BTRFS_DEFRAG_RANGE_NOCOMPRESS` (Linux 6.17): write the rewritten range uncompressed,
+/// whatever the mount options say. A kernel from 6.8 to 6.16 refuses it with EOPNOTSUPP.
+const BTRFS_DEFRAG_RANGE_NOCOMPRESS: u64 = 8;
 
 /// The extents of `file`, as `FS_IOC_FIEMAP` counts them after a sync.
 pub(crate) fn extent_count(file: &std::fs::File) -> std::io::Result<u32> {
@@ -196,6 +199,20 @@ pub(crate) fn extent_count(file: &std::fs::File) -> std::io::Result<u32> {
     Ok(map.mapped_extents)
 }
 
+/// What [`write_contiguously`] did: the file's extents before and after, and whether the
+/// kernel wrote it uncompressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Rewrite {
+    pub before: u32,
+    pub after: u32,
+    /// False when the kernel refused `BTRFS_DEFRAG_RANGE_NOCOMPRESS` (before Linux 6.17) and
+    /// the rewrite followed the mount options: on a store mounted with `compress-force`, or
+    /// `compress` for data that compresses, btrfs then keeps the data in compressed extents
+    /// of at most 128 KiB. A kernel before 6.8 ignores the flag it does not know, and reads
+    /// as true here.
+    pub uncompressed: bool,
+}
+
 /// Rewrite the file at `path` in as few extents as btrfs makes (one
 /// `BTRFS_IOC_DEFRAG_RANGE` over the whole file, every extent under 256 MiB rewritten),
 /// and sync it. Its bytes and holes are unchanged. Returns its extents before and after,
@@ -205,12 +222,18 @@ pub(crate) fn extent_count(file: &std::fs::File) -> std::io::Result<u32> {
 /// The file is synced first: defragmentation rewrites the extents a file has, and data
 /// still in the page cache has none yet.
 ///
+/// The rewrite asks for no compression (`BTRFS_DEFRAG_RANGE_NOCOMPRESS`), since btrfs caps
+/// a compressed extent at 128 KiB: on a store mounted with `compress-force=zstd:3`, 8 MiB
+/// of data rewritten with the mount's compression was left in 64 extents, and rewritten
+/// uncompressed in 1 (#2605). The image then takes its uncompressed size on the store. A
+/// kernel that refuses the flag gets the rewrite without it ([`Rewrite::uncompressed`]).
+///
 /// For a base image every clone reflinks (Layer 2): a reflink costs one item per extent of
 /// the source, and the setup VM's writes leave the image in thousands of them. The Layer 2
 /// image of #2524 had 1676 extents, and a potato snapshot's disk cloned from it 2746; with
 /// the image rewritten, a clone's reflink at 8 restores at once went from 28 to 9 ms at the
 /// median, and a wake from 162.9 to 129.6 ms (#2546). Fails on a store that is not btrfs.
-pub(crate) fn write_contiguously(path: &Path) -> std::io::Result<Option<(u32, u32)>> {
+pub(crate) fn write_contiguously(path: &Path) -> std::io::Result<Option<Rewrite>> {
     use std::os::fd::AsRawFd;
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -220,16 +243,32 @@ pub(crate) fn write_contiguously(path: &Path) -> std::io::Result<Option<(u32, u3
     let Ok(before) = extent_count(&file) else {
         return Ok(None);
     };
-    let args = BtrfsIoctlDefragRangeArgs {
-        start: 0,
-        len: u64::MAX,
-        flags: BTRFS_DEFRAG_RANGE_START_IO,
-        extent_thresh: 256 * 1024 * 1024,
-        compress_type: 0,
-        unused: [0; 4],
+    // 0, or the negated errno of the refusal.
+    let defrag = |flags: u64| {
+        let args = BtrfsIoctlDefragRangeArgs {
+            start: 0,
+            len: u64::MAX,
+            flags,
+            extent_thresh: 256 * 1024 * 1024,
+            compress_type: 0,
+            unused: [0; 4],
+        };
+        // SAFETY: `args` is a valid btrfs_ioctl_defrag_range_args that outlives the call.
+        let rc = unsafe { libc::ioctl(file.as_raw_fd(), BTRFS_IOC_DEFRAG_RANGE as _, &args) };
+        if rc == 0 {
+            0
+        } else {
+            -std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO)
+        }
     };
-    // SAFETY: `args` is a valid btrfs_ioctl_defrag_range_args that outlives the call.
-    let rc = unsafe { libc::ioctl(file.as_raw_fd(), BTRFS_IOC_DEFRAG_RANGE as _, &args) };
+    let mut uncompressed = true;
+    let mut rc = defrag(BTRFS_DEFRAG_RANGE_START_IO | BTRFS_DEFRAG_RANGE_NOCOMPRESS);
+    if rc == -libc::EOPNOTSUPP {
+        uncompressed = false;
+        rc = defrag(BTRFS_DEFRAG_RANGE_START_IO);
+    }
     if rc != 0 {
         // A rewrite that stopped part way (EIO, ENOSPC) can leave pages it dirtied:
         // they are written out, or the error fails the caller.
@@ -237,7 +276,11 @@ pub(crate) fn write_contiguously(path: &Path) -> std::io::Result<Option<(u32, u3
         return Ok(None);
     }
     file.sync_all()?;
-    Ok(extent_count(&file).ok().map(|after| (before, after)))
+    Ok(extent_count(&file).ok().map(|after| Rewrite {
+        before,
+        after,
+        uncompressed,
+    }))
 }
 
 /// Maximum extent size rewritten when compacting a newly published snapshot's disk
@@ -2637,18 +2680,16 @@ mod snapshot_dir_tests {
         );
     }
 
-    /// A file written in scattered small writes, as the setup VM writes Layer 2, is left in
-    /// a few extents with its bytes and holes unchanged.
-    #[test]
-    fn a_fragmented_image_is_rewritten_in_few_extents() {
+    /// A file written in scattered small writes, as the setup VM writes Layer 2, in `dir`,
+    /// rewritten by [`write_contiguously`]. Asserts its bytes and holes are unchanged.
+    fn rewrite_a_fragmented_image(dir: &Path) -> Rewrite {
         use std::os::unix::fs::FileExt;
-        let dir = btrfs_tempdir();
-        let path = dir.path().join("layer2.raw");
+        let path = dir.join("layer2.raw");
         let file = std::fs::File::create(&path).unwrap();
         // 8 MiB of data after a 1 MiB hole, then every other 4 KiB block rewritten with a
-        // sync between, so each rewrite is an extent of its own.
-        // Incompressible, so a store mounted with compress-force keeps it in extents of
-        // more than 128 KiB.
+        // sync between, so each rewrite is an extent of its own. The rewritten blocks
+        // compress, so a store that compresses keeps the data in extents of 128 KiB unless
+        // the rewrite asks for none.
         let mut expect = vec![0u8; 9 << 20];
         let mut state = 0x9E37_79B9_7F4A_7C15u64;
         for byte in expect[1 << 20..].iter_mut() {
@@ -2669,21 +2710,92 @@ mod snapshot_dir_tests {
         let before = extent_count(&file).unwrap();
         assert!(before >= 256, "control: the file has only {before} extents");
 
-        let counted = write_contiguously(&path)
+        let rewrite = write_contiguously(&path)
             .unwrap()
             .expect("btrfs rewrites the file");
 
-        let after = extent_count(&file).unwrap();
-        assert_eq!(counted, (before, after));
-        assert!(
-            after <= 4,
-            "{after} extents after the rewrite, {before} before"
-        );
+        assert_eq!(rewrite.before, before);
+        assert_eq!(rewrite.after, extent_count(&file).unwrap());
         assert_eq!(std::fs::read(&path).unwrap(), expect);
         // SAFETY: lseek on a descriptor this test owns.
         let data =
             unsafe { libc::lseek(std::os::fd::AsRawFd::as_raw_fd(&file), 0, libc::SEEK_DATA) };
         assert_eq!(data, 1 << 20, "the leading hole was filled");
+        rewrite
+    }
+
+    /// A fragmented file on the store is left in a few extents.
+    #[test]
+    fn a_fragmented_image_is_rewritten_in_few_extents() {
+        let dir = btrfs_tempdir();
+        let rewrite = rewrite_a_fragmented_image(dir.path());
+        assert!(
+            rewrite.after <= 4,
+            "{rewrite:?}: {} extents after the rewrite, {} before{}",
+            rewrite.after,
+            rewrite.before,
+            if rewrite.uncompressed {
+                ""
+            } else {
+                ". This kernel refused BTRFS_DEFRAG_RANGE_NOCOMPRESS, so the rewrite \
+                 followed the store's mount options, and btrfs keeps compressed data in \
+                 extents of at most 128 KiB: on a store mounted with compress-force this \
+                 test needs Linux 6.17 or later"
+            }
+        );
+    }
+
+    /// The same on a store mounted with `compress-force=zstd:3`, where a rewrite that
+    /// follows the mount options leaves the 8 MiB in 64 extents of 128 KiB (#2605). It
+    /// needs Linux 6.17 or later, as the hosts that run the root lanes have.
+    #[cfg(feature = "privileged-tests")]
+    #[test]
+    fn a_fragmented_image_on_a_store_that_forces_compression_is_rewritten_in_few_extents() {
+        let run = |program: &str, args: &[&std::ffi::OsStr]| {
+            let out = std::process::Command::new(program)
+                .args(args)
+                .output()
+                .unwrap_or_else(|e| panic!("running {program}: {e}"));
+            assert!(
+                out.status.success(),
+                "{program} {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        };
+        struct Unmount(PathBuf);
+        impl Drop for Unmount {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("umount").arg(&self.0).status();
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("store.img");
+        let mount = dir.path().join("mnt");
+        std::fs::create_dir(&mount).unwrap();
+        std::fs::File::create(&image)
+            .unwrap()
+            .set_len(256 << 20)
+            .unwrap();
+        run(
+            "mkfs.btrfs",
+            &["-q".as_ref(), "-f".as_ref(), image.as_os_str()],
+        );
+        run(
+            "mount",
+            &[
+                "-o".as_ref(),
+                "loop,compress-force=zstd:3".as_ref(),
+                image.as_os_str(),
+                mount.as_os_str(),
+            ],
+        );
+        let _unmount = Unmount(mount.clone());
+        let rewrite = rewrite_a_fragmented_image(&mount);
+        assert!(
+            rewrite.uncompressed && rewrite.after <= 4,
+            "{rewrite:?}: a store that forces compression keeps the rewritten image in \
+             compressed extents of at most 128 KiB"
+        );
     }
 
     /// Targeted snapshot disk compaction merges scattered small CoW writes down under

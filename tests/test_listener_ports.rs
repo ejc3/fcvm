@@ -70,6 +70,23 @@ fn only_the_program_it_is_for_can_bind_a_reserved_port() {
     assert!((1024..low).contains(&port), "{port} is not in 1024..{low}");
 }
 
+/// A host whose kernel assigns from 32768 to 65535 (CentOS Stream 10's
+/// `ip_local_port_range`) has fewer ports below the range than in it, and still gets a
+/// port for `::1` below the range, a different one for each holder (#2605).
+#[test]
+fn a_range_wider_than_the_ports_below_it_still_has_ipv6_loopback_ports() {
+    let range = "32768\t65535\n";
+    let (_held, port) = test_ports::reserved_ipv6_loopback_port_for(range);
+    let (_held_too, another) = test_ports::reserved_ipv6_loopback_port_for(range);
+    for port in [port, another] {
+        assert!(
+            (1024..32768).contains(&port),
+            "{port} is not in 1024..32768"
+        );
+    }
+    assert_ne!(port, another, "two holders have the same port");
+}
+
 /// Source with every run of whitespace reduced to one space and none before a `.`, so a
 /// method chain reads the same however rustfmt broke it.
 fn flattened(source: &str) -> String {
