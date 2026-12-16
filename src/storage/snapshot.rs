@@ -109,6 +109,11 @@ impl std::fmt::Display for SnapshotKind {
 /// kernel flushes nothing but the disks (reflinks, so already clean) to take it.
 pub const SNAPSHOT_DISK_SUBDIR: &str = "disk";
 
+/// Host-local directory beside `disk/` holding read-only reflinked replicas of `disk.raw`
+/// (`0.raw`..`7.raw`) so concurrent `FICLONE` clones do not serialize on a single source
+/// inode's `i_rwsem` (`lock_two_nondirectories`). Skipped by `snapshot export`.
+pub const SNAPSHOT_DISK_SHARDS_SUBDIR: &str = "disk-shards";
+
 /// The memory file's name in a snapshot's directory.
 pub const SNAPSHOT_MEMORY_FILE: &str = "memory.bin";
 

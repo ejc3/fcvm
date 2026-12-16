@@ -1411,6 +1411,11 @@ fn stage_files<R: Read + Send>(
         &snapshot_disk_dir(staging),
         crate::storage::disk::CLONE_REFLINK_MAX_EXTENTS,
     );
+    if archive.config.disk_extents.is_some()
+        && matches!(disk_extents, Some(n) if n <= crate::storage::disk::CLONE_REFLINK_MAX_EXTENTS)
+    {
+        crate::storage::disk::create_snapshot_disk_shards(staging);
+    }
     let config_path = staging.join(CONFIG_FILE);
     let config_json = imported_config_json(&archive.config_json, &pmem_identities, disk_extents)?;
     std::fs::OpenOptions::new()

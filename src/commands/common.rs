@@ -6955,10 +6955,10 @@ async fn publish_snapshot_dir(
         }
         let mut config_to_write = snapshot_config.clone();
         if config_to_write.disk_extents.is_none() {
-            let disk_dir = crate::storage::snapshot::snapshot_disk_dir(temp_snapshot_dir);
+            let snap_dir = temp_snapshot_dir.to_path_buf();
             let commit_free = memory_file.is_some();
             config_to_write.disk_extents = tokio::task::spawn_blocking(move || {
-                crate::storage::disk::prepare_snapshot_disk_extents(&disk_dir, commit_free)
+                crate::storage::disk::prepare_snapshot_disk_extents(&snap_dir, commit_free)
             })
             .await
             .context("disk extent preparation task panicked")?;

@@ -938,6 +938,8 @@ fn snapshot_files(dir: &Path, memory_by_config: bool) -> Result<Vec<PathBuf>> {
             if is_lock_or_temporary(&entry.file_name())
                 || is_write_set(&entry.file_name())
                 || is_keyed_working_set(&entry.file_name())
+                || relative
+                    == Path::new(crate::storage::snapshot::SNAPSHOT_DISK_SHARDS_SUBDIR)
             {
                 continue;
             }
