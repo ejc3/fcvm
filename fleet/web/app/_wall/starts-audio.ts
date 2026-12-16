@@ -4,6 +4,12 @@
 // - Optional holiday instrumental loop (`/audio/starts-holiday.mp3`) synced to the Show mode
 //   with Bluetooth A/V offset slider (`-300..+300 ms`).
 
+export function computeMusicOffsetSec(nowMs: number, btOffsetMs: number, durationSec: number): number {
+  if (!(durationSec > 0)) return 0;
+  const raw = ((nowMs + btOffsetMs) / 1000) % durationSec;
+  return raw < 0 ? raw + durationSec : raw;
+}
+
 export class StartsAudioEngine {
   private ctx: AudioContext | null = null;
   private clackBuf: AudioBuffer | null = null;
@@ -13,6 +19,7 @@ export class StartsAudioEngine {
   private masterGain: GainNode | null = null;
   private loading = false;
   private lastClackAtMs = 0;
+  private appliedBtOffsetMs = 0;
 
   enabled = false;
   musicPlaying = false;
@@ -72,7 +79,11 @@ export class StartsAudioEngine {
   }
 
   startMusic(): void {
-    if (!this.enabled || !this.ctx || !this.masterGain || !this.musicBuf || this.musicPlaying) return;
+    if (!this.enabled || !this.ctx || !this.masterGain || !this.musicBuf) return;
+    if (this.musicPlaying) {
+      if (this.appliedBtOffsetMs === this.btOffsetMs) return;
+      this.stopMusic();
+    }
     const src = this.ctx.createBufferSource();
     src.buffer = this.musicBuf;
     src.loop = true;
@@ -80,11 +91,12 @@ export class StartsAudioEngine {
     gain.gain.value = 0.38;
     src.connect(gain);
     gain.connect(this.masterGain);
-    const offsetSec = Math.max(0, ((performance.now() + this.btOffsetMs) / 1000) % this.musicBuf.duration);
+    const offsetSec = computeMusicOffsetSec(performance.now(), this.btOffsetMs, this.musicBuf.duration);
     src.start(0, offsetSec);
     this.musicSource = src;
     this.musicGain = gain;
     this.musicPlaying = true;
+    this.appliedBtOffsetMs = this.btOffsetMs;
   }
 
   stopMusic(): void {

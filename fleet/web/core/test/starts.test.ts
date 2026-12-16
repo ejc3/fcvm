@@ -2,6 +2,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import { describe, expect, it } from "vitest";
 import { WebSocketServer } from "ws";
+import { StartsAudioEngine } from "../../app/_wall/starts-audio.ts";
 import { StartsClient } from "../../app/_wall/starts-client.ts";
 import {
   BOARD_COLS,
@@ -1019,5 +1020,59 @@ describe("starts binary protocol", () => {
     advancePlayout(state, 11_000);
     expect(state.totalVerified).toBe(6005);
     expect(state.totalFailed).toBe(3);
+  });
+
+  it("reschedules playing music source when btOffsetMs changes", () => {
+    const starts: Array<{ when: number; offset: number; stopped: boolean }> = [];
+    const fakeCtx = {
+      state: "running",
+      currentTime: 0,
+      destination: {},
+      createGain: () => ({ gain: { value: 0 }, connect: () => {}, disconnect: () => {} }),
+      createBufferSource: () => {
+        const rec = { when: -1, offset: -1, stopped: false };
+        starts.push(rec);
+        return {
+          buffer: null,
+          loop: false,
+          connect: () => {},
+          disconnect: () => {},
+          start: (when = 0, offset = 0) => {
+            rec.when = when;
+            rec.offset = offset;
+          },
+          stop: () => {
+            rec.stopped = true;
+          },
+        };
+      },
+    };
+    const engine = new StartsAudioEngine();
+    const internal = engine as unknown as {
+      ctx: unknown;
+      masterGain: unknown;
+      musicBuf: { duration: number };
+    };
+    engine.enabled = true;
+    internal.ctx = fakeCtx;
+    internal.masterGain = { connect: () => {}, disconnect: () => {} };
+    internal.musicBuf = { duration: 10 };
+
+    engine.btOffsetMs = 0;
+    engine.startMusic();
+    expect(starts.length).toBe(1);
+
+    // Same btOffsetMs must not restart playback needlessly.
+    engine.startMusic();
+    expect(starts.length).toBe(1);
+
+    // Adjusting btOffsetMs while playing must stop the old source and reschedule with the new offset.
+    engine.btOffsetMs = 250;
+    engine.startMusic();
+    expect(starts.length).toBe(2);
+    expect(starts[0]!.stopped).toBe(true);
+    const deltaSec = (starts[1]!.offset - starts[0]!.offset + 10) % 10;
+    expect(deltaSec).toBeGreaterThanOrEqual(0.2);
+    expect(deltaSec).toBeLessThan(0.5);
   });
 });

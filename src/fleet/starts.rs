@@ -536,9 +536,45 @@ struct WorkerConfig {
     remember_store: PathBuf,
     remember_sem: Arc<Semaphore>,
     remember_memory_dir: Option<PathBuf>,
+    /// Long-lived reclaim owner for run-owned Remember checkpoints. Its exclusive flock is held
+    /// for the process lifetime and released by the kernel on SIGKILL/exit so the next sweep
+    /// removes every retained final-generation checkpoint (including linked tmpfs memory files).
+    remember_owner_id: String,
+    remember_owner: Option<crate::reclaim::Owner>,
     sim_unix_sock: Option<PathBuf>,
     lease_ms: u64,
     guest_key: [u8; 32],
+}
+
+impl WorkerConfig {
+    /// Record a run-owned Remember checkpoint BEFORE `fcvm snapshot create` makes it so a crash or
+    /// SIGKILL leaves the checkpoint (and its linked `--remember-memory-dir` file) reclaimable.
+    fn record_remember_checkpoint(&self, tag: &str) -> Result<PathBuf> {
+        let snap_dir = self.remember_store.join("snapshots").join(tag);
+        if let Some(owner) = &self.remember_owner {
+            let lock = crate::commands::common::snapshot_sibling(&snap_dir, "lock");
+            owner.record(crate::reclaim::Resource::SnapshotStaging {
+                path: snap_dir.clone(),
+                lock,
+            })?;
+        }
+        Ok(snap_dir)
+    }
+
+    /// Remove a run-owned Remember checkpoint (and any linked external memory file) and drop its
+    /// reclaim entry once the directory is gone.
+    async fn retire_remember_checkpoint(&self, tag: &str) {
+        let snap_dir = self.remember_store.join("snapshots").join(tag);
+        let removed = crate::storage::disk::remove_snapshot_dir(&snap_dir).await;
+        if removed.is_ok() && !snap_dir.exists() {
+            let _ = crate::reclaim::forget(&self.remember_owner_id, |r| {
+                matches!(
+                    r,
+                    crate::reclaim::Resource::SnapshotStaging { path, .. } if path == &snap_dir
+                )
+            });
+        }
+    }
 }
 
 /// Try to acquire one store admission permit in round-robin order without blocking or spawning
@@ -1854,74 +1890,84 @@ async fn execute_remember_step(
     };
     let guard = engine.begin_teardown(record_pong_sec(t_start_us, &rec));
 
-    // 2. Snapshot the mutated VM into the distinct `next_tag` within the remaining `lease_ms`
-    // budget, keeping a child handle so timeout kills and reaps the snapshot helper before
-    // returning or releasing the lineage mutex.
+    // 2. Record `next_tag` for owner-death reclamation BEFORE spawning `fcvm snapshot create`,
+    // then snapshot the mutated VM within the remaining `lease_ms` budget.
     let snap_remaining = lease_deadline.saturating_duration_since(Instant::now());
     let mut snap_ok = false;
     if !snap_remaining.is_zero() {
-        let await_secs = snap_remaining.as_secs().max(1).to_string();
-        let mut snap_cmd = Command::new(&cfg.fcvm_bin);
-        snap_cmd
-            .args([
-                "snapshot",
-                "create",
-                "--pid",
-                &child_pid.to_string(),
-                "--tag",
-                &next_tag,
-                "--stop",
-                "--await-restore",
-                &await_secs,
-            ])
-            .env("FCVM_DATA_DIR", &cfg.remember_store)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        if let Some(mem_dir) = &cfg.remember_memory_dir {
-            snap_cmd.arg("--memory-dir").arg(mem_dir);
-        }
-        arm_pdeathsig(&mut snap_cmd, libc::SIGTERM);
+        if let Err(e) = cfg.record_remember_checkpoint(&next_tag) {
+            warn!(
+                lin_idx,
+                %e,
+                tag = %next_tag,
+                "remember: failed to record checkpoint for owner-death reclamation"
+            );
+        } else {
+            let await_secs = snap_remaining.as_secs().max(1).to_string();
+            let mut snap_cmd = Command::new(&cfg.fcvm_bin);
+            snap_cmd
+                .args([
+                    "snapshot",
+                    "create",
+                    "--pid",
+                    &child_pid.to_string(),
+                    "--tag",
+                    &next_tag,
+                    "--stop",
+                    "--await-restore",
+                    &await_secs,
+                ])
+                .env("FCVM_DATA_DIR", &cfg.remember_store)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+            if let Some(mem_dir) = &cfg.remember_memory_dir {
+                snap_cmd.arg("--memory-dir").arg(mem_dir);
+            }
+            arm_pdeathsig(&mut snap_cmd, libc::SIGTERM);
 
-        match snap_cmd.spawn() {
-            Ok(mut snap_child) => {
-                let mut stderr_pipe = snap_child.stderr.take();
-                let stderr_reader = tokio::spawn(async move {
-                    let mut buf = Vec::new();
-                    if let Some(ref mut s) = stderr_pipe {
-                        let _ = s.read_to_end(&mut buf).await;
-                    }
-                    buf
-                });
-                match wait_child_with_timeout(&mut snap_child, snap_remaining).await {
-                    Ok(Some(status)) if status.success() && Instant::now() <= lease_deadline => {
-                        snap_ok = true;
-                    }
-                    Ok(Some(status)) => {
-                        let stderr_bytes = stderr_reader.await.unwrap_or_default();
-                        warn!(
-                            lin_idx,
-                            %status,
-                            stderr = %String::from_utf8_lossy(&stderr_bytes).trim(),
-                            "remember: fcvm snapshot create --stop failed"
-                        );
-                    }
-                    Ok(None) => {
-                        stderr_reader.abort();
-                        warn!(
-                            lin_idx,
-                            "remember: fcvm snapshot create timed out within lease"
-                        );
-                    }
-                    Err(e) => {
-                        stderr_reader.abort();
-                        warn!(lin_idx, %e, "remember: error waiting on fcvm snapshot create");
+            match snap_cmd.spawn() {
+                Ok(mut snap_child) => {
+                    let mut stderr_pipe = snap_child.stderr.take();
+                    let stderr_reader = tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        if let Some(ref mut s) = stderr_pipe {
+                            let _ = s.read_to_end(&mut buf).await;
+                        }
+                        buf
+                    });
+                    match wait_child_with_timeout(&mut snap_child, snap_remaining).await {
+                        Ok(Some(status))
+                            if status.success() && Instant::now() <= lease_deadline =>
+                        {
+                            snap_ok = true;
+                        }
+                        Ok(Some(status)) => {
+                            let stderr_bytes = stderr_reader.await.unwrap_or_default();
+                            warn!(
+                                lin_idx,
+                                %status,
+                                stderr = %String::from_utf8_lossy(&stderr_bytes).trim(),
+                                "remember: fcvm snapshot create --stop failed"
+                            );
+                        }
+                        Ok(None) => {
+                            stderr_reader.abort();
+                            warn!(
+                                lin_idx,
+                                "remember: fcvm snapshot create timed out within lease"
+                            );
+                        }
+                        Err(e) => {
+                            stderr_reader.abort();
+                            warn!(lin_idx, %e, "remember: error waiting on fcvm snapshot create");
+                        }
                     }
                 }
-            }
-            Err(e) => {
-                warn!(lin_idx, %e, "remember: failed to spawn fcvm snapshot create");
+                Err(e) => {
+                    warn!(lin_idx, %e, "remember: failed to spawn fcvm snapshot create");
+                }
             }
         }
     }
@@ -1931,8 +1977,7 @@ async fn execute_remember_step(
         // Best-effort cleanup of any partially published `next_tag` owned by this run, keeping
         // `lin.snapshot_tag` intact for retry.
         if is_owned_remember_tag(&lin.base_tag, &cfg.run_id, &next_tag) {
-            let partial_dir = cfg.remember_store.join("snapshots").join(&next_tag);
-            let _ = crate::storage::disk::remove_snapshot_dir(&partial_dir).await;
+            cfg.retire_remember_checkpoint(&next_tag).await;
         }
         return CompletedVm::failed(
             t_start_us,
@@ -1956,12 +2001,12 @@ async fn execute_remember_step(
     rec.d_gone_us = snap_us;
 
     // Commit the new checkpoint tag, consume the queued color, and retire the previous
-    // generation's checkpoint owned by this run (never the shared base snapshot).
+    // generation's checkpoint owned by this run (never the shared base snapshot). The newly
+    // committed `next_tag` remains registered on `cfg.remember_owner` for owner-death reclaim.
     color_lease.commit();
     let prev_tag = std::mem::replace(&mut lin.snapshot_tag, next_tag);
     if is_owned_remember_tag(&lin.base_tag, &cfg.run_id, &prev_tag) {
-        let old_dir = cfg.remember_store.join("snapshots").join(&prev_tag);
-        let _ = crate::storage::disk::remove_snapshot_dir(&old_dir).await;
+        cfg.retire_remember_checkpoint(&prev_tag).await;
     }
 
     lin.prev_pid = lin.last_pid;
@@ -2216,10 +2261,25 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
     let remember_store = args
         .remember_store
         .unwrap_or_else(|| stores.last().unwrap().0.clone());
+    let remember_store = if remember_store.is_absolute() {
+        remember_store
+    } else {
+        std::env::current_dir()
+            .context("resolve current directory for remember store")?
+            .join(remember_store)
+    };
+    let remember_owner_dir = crate::reclaim::owner_dir_in(&remember_store)
+        .with_context(|| format!("open reclaim owner dir in {}", remember_store.display()))?;
+    // Reclaim any Remember checkpoints (and their external tmpfs memory files) abandoned by a
+    // previously stopped or SIGKILLed starts-demo process before starting a new run.
+    let _ = crate::reclaim::reclaim_abandoned_in(&remember_owner_dir).await;
     let remember_sem = Arc::new(Semaphore::new(args.max_inflight_per_store.clamp(1, 12)));
     let fcvm_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("fcvm"));
     let engine = SharedEngine::new(stores.len().max(1) as u16);
     let run_id = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
+    let remember_owner_id = format!("starts-demo-{run_id}");
+    let remember_owner = crate::reclaim::Owner::begin_in(&remember_owner_dir, &remember_owner_id)
+        .with_context(|| format!("begin reclaim owner {remember_owner_id}"))?;
     let cfg = Arc::new(WorkerConfig {
         fcvm_bin,
         run_id,
@@ -2228,6 +2288,8 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
         remember_store,
         remember_sem,
         remember_memory_dir: args.remember_memory_dir,
+        remember_owner_id,
+        remember_owner: Some(remember_owner),
         sim_unix_sock: args.sim_unix_sock,
         lease_ms: args.lease_ms,
         guest_key: DEFAULT_GUEST_KEY,
@@ -2259,14 +2321,20 @@ mod tests {
         max_inflight: usize,
         lease_ms: u64,
     ) -> Arc<WorkerConfig> {
+        let run_id = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
+        let owner_id = format!("starts-demo-{run_id}");
+        let owner_dir = crate::reclaim::owner_dir_in(dir).unwrap();
+        let owner = crate::reclaim::Owner::begin_in(&owner_dir, &owner_id).unwrap();
         Arc::new(WorkerConfig {
             fcvm_bin: PathBuf::from("fcvm"),
-            run_id: "testrun0".to_string(),
+            run_id,
             snapshot: None,
             stores: vec![(dir.to_path_buf(), Arc::new(Semaphore::new(max_inflight)))],
             remember_store: dir.to_path_buf(),
             remember_sem: Arc::new(Semaphore::new(4)),
             remember_memory_dir: None,
+            remember_owner_id: owner_id,
+            remember_owner: Some(owner),
             sim_unix_sock: sim_sock,
             lease_ms,
             guest_key: DEFAULT_GUEST_KEY,
@@ -3183,6 +3251,8 @@ mod tests {
             remember_store: dir.path().to_path_buf(),
             remember_sem: Arc::new(Semaphore::new(4)),
             remember_memory_dir: None,
+            remember_owner_id: "starts-demo-testrun0".to_string(),
+            remember_owner: None,
             sim_unix_sock: None,
             lease_ms: 500,
             guest_key: DEFAULT_GUEST_KEY,
@@ -3231,5 +3301,84 @@ mod tests {
         engine.queue_remember_color(tile, 0, (77, 88, 99));
         engine.restore_remember_color_if_empty(0, (11, 22, 33));
         assert_eq!(engine.take_remember_color(0), Some((77, 88, 99)));
+    }
+
+    #[tokio::test]
+    async fn remember_checkpoints_are_reclaimed_after_owner_death_including_linked_memory() {
+        let store = tempfile::tempdir().unwrap();
+        let mem_dir = tempfile::tempdir().unwrap();
+        let snaps_dir = store.path().join("snapshots");
+        let base_dir = snaps_dir.join("starts-base");
+        std::fs::create_dir_all(&base_dir).unwrap();
+
+        let owner_dir = crate::reclaim::owner_dir_in(store.path()).unwrap();
+        let cfg = test_cfg(store.path(), None, 4, 2000);
+
+        let make_checkpoint = |tag: &str, mem_name: &str| -> (PathBuf, PathBuf) {
+            let dir = snaps_dir.join(tag);
+            std::fs::create_dir_all(&dir).unwrap();
+            let ext_mem = mem_dir.path().join(mem_name);
+            std::fs::write(&ext_mem, b"fake-memory-pages").unwrap();
+            std::os::unix::fs::symlink(
+                &ext_mem,
+                dir.join(crate::storage::snapshot::SNAPSHOT_MEMORY_FILE),
+            )
+            .unwrap();
+            (dir, ext_mem)
+        };
+
+        // Record generation 1 before creating it, then verify a reclaim sweep while the owner
+        // is alive leaves live checkpoints untouched.
+        let g1_tag = remember_gen_tag("starts-base", &cfg.run_id, 0, 1);
+        cfg.record_remember_checkpoint(&g1_tag).unwrap();
+        let (g1_dir, g1_mem) = make_checkpoint(
+            &g1_tag,
+            &format!("{}g1.bin", crate::storage::disk::LINKED_MEMORY_PREFIX),
+        );
+        let live_sweep = crate::reclaim::reclaim_abandoned_in(&owner_dir).await;
+        assert_eq!(live_sweep.owners, 0);
+        assert!(g1_dir.exists());
+        assert!(g1_mem.exists());
+
+        // Advance to generation 2 and retire generation 1; generation 2 stays registered on the
+        // owner for owner-death reclamation.
+        let g2_tag = remember_gen_tag("starts-base", &cfg.run_id, 0, 2);
+        cfg.record_remember_checkpoint(&g2_tag).unwrap();
+        let (g2_dir, g2_mem) = make_checkpoint(
+            &g2_tag,
+            &format!("{}g2.bin", crate::storage::disk::LINKED_MEMORY_PREFIX),
+        );
+        cfg.retire_remember_checkpoint(&g1_tag).await;
+        assert!(
+            !g1_dir.exists(),
+            "retired generation 1 snapshot must be gone"
+        );
+        assert!(
+            !g1_mem.exists(),
+            "retired generation 1 linked memory must be gone"
+        );
+        assert!(g2_dir.exists());
+        assert!(g2_mem.exists());
+
+        // Drop `cfg` without completing its owner (same kernel effect as SIGKILL releasing the
+        // owner's flock while leaving the JSON record on disk).
+        drop(cfg);
+
+        // Next reclaim sweep must remove the retained final-generation checkpoint AND its
+        // external linked memory file, while leaving the shared base snapshot intact.
+        let after_death = crate::reclaim::reclaim_abandoned_in(&owner_dir).await;
+        assert_eq!(after_death.owners, 1);
+        assert!(
+            !g2_dir.exists(),
+            "final-generation Remember snapshot must be reclaimed after owner death"
+        );
+        assert!(
+            !g2_mem.exists(),
+            "linked external tmpfs memory file must be reclaimed after owner death"
+        );
+        assert!(
+            base_dir.exists(),
+            "shared base snapshot must never be touched by owner-death reclaim"
+        );
     }
 }
