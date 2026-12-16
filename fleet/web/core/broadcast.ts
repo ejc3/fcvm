@@ -232,7 +232,7 @@ export function broadcastToggle(s: ClientState): BroadcastToggle | null {
       disabled: true,
       note: a.seat_free
         ? `${a.reason ?? "Direct streams are full."} A direct seat is free now: reload the page to take it.`
-        : a.reason ?? "Direct streams are full, so you are watching the broadcast.",
+        : `${a.reason ?? "Direct streams are full."} You are watching the broadcast.`,
     };
   }
   const on = s.ui.mode === "broadcast";

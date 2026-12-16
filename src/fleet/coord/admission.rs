@@ -409,11 +409,12 @@ pub enum Playback {
     Open(String),
 }
 
-/// What a late viewer is told beside its disabled toggle.
-pub const LATE_REASON: &str = "Direct streams are full, so you are watching the broadcast.";
-/// What a viewer whose client already holds its direct seats is told.
-pub const CLIENT_FULL_REASON: &str =
-    "Your network already has 2 direct streams open, so this page watches the broadcast.";
+/// What a late viewer is told. It names no broadcast: one connection admits every mode, the
+/// Phones, Windows and Minecraft pages have none, and the coordinator may run without one, so
+/// each page says what it shows instead.
+pub const LATE_REASON: &str = "Direct streams are full.";
+/// What a viewer whose client already holds its direct seats is told (see [`LATE_REASON`]).
+pub const CLIENT_FULL_REASON: &str = "Your network already has 2 direct streams open.";
 /// What a connection that has not passed Turnstile is told.
 pub const UNVERIFIED_REASON: &str = "One check first, then the direct streams.";
 
@@ -736,6 +737,23 @@ mod tests {
             }
         );
         assert!(CLIENT_FULL_REASON.contains(&SEATS_PER_CLIENT.to_string()));
+    }
+
+    /// The reasons reach the pages of modes that have no broadcast, so none may promise one:
+    /// "so this page watches the broadcast" sat over the dark phones and desktops.
+    #[test]
+    fn no_admission_reason_promises_a_broadcast() {
+        for reason in [
+            LATE_REASON,
+            CLIENT_FULL_REASON,
+            UNVERIFIED_REASON,
+            crate::fleet::coord::live::LATE_CLAIM,
+        ] {
+            assert!(
+                !reason.to_lowercase().contains("broadcast"),
+                "{reason:?} names the broadcast"
+            );
+        }
     }
 
     /// A client at its share is told so even when every seat is held, and is never offered a

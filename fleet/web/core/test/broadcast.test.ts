@@ -46,7 +46,7 @@ function admission(over: Partial<Admission> = {}): Admission {
 const LATE: Partial<Admission> = {
   seat: null,
   locked: true,
-  reason: "Direct streams are full, so you are watching the broadcast.",
+  reason: "Direct streams are full.",
   direct: null,
 };
 
@@ -147,7 +147,8 @@ describe("who watches the broadcast", () => {
   it("shows the switch locked on, with its reason, to a late viewer", () => {
     const t = broadcastToggle(withSnapshots(admission(LATE), [fleet()]))!;
     expect(t).toMatchObject({ on: true, disabled: true });
-    expect(t.note).toContain("Direct streams are full");
+    // The coordinator's reason names no broadcast (modes without one share it): the wall says what it shows.
+    expect(t.note).toBe("Direct streams are full. You are watching the broadcast.");
     const free = broadcastToggle(withSnapshots(admission({ ...LATE, seat_free: true }), [fleet()]))!;
     expect(free.note).toContain("reload the page");
     const seated = broadcastToggle(withSnapshots(admission(), [fleet()]))!;

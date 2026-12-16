@@ -130,7 +130,7 @@ const INTENT_ARG_KEYS: Record<string, readonly string[]> = {
 /** Why a claim_gpu without the page's token is refused (src/fleet/coord/live.rs CLAIM_TOKEN_REFUSAL). */
 const CLAIM_TOKEN_REFUSAL = "claim_gpu needs args.token: 32 to 128 letters, digits, - or _, made by the page";
 /** Why a late viewer's claim_gpu, resume_claim or claim_phone is refused (src/fleet/coord/live.rs LATE_CLAIM). */
-const LATE_CLAIM = "direct streams are full, so this page watches the broadcast";
+const LATE_CLAIM = "this page has no direct seat, and direct streams are full";
 
 export const NUDGE_TARGETS: { id: string; label: string; x: number; y: number; zoom: number }[] = [
   { id: "planet", label: "the ringed planet", x: 0.35, y: -0.05, zoom: 1.6 },
@@ -691,7 +691,7 @@ export class MockCoordinator {
       type: "admission",
       seat: unseated ? null : `mock-seat-${c.viewer}`,
       locked: unseated,
-      reason: !c.verified ? "One check first, then the direct streams." : c.late ? "Direct streams are full, so you are watching the broadcast." : null,
+      reason: !c.verified ? "One check first, then the direct streams." : c.late ? "Direct streams are full." : null,
       direct: unseated ? null : { value: `v1.${Math.floor(expires / 1000)}.${c.viewer}.mock`, expires_at: expires },
       broadcast: this.broadcast ? { value: this.playbackUrl(this.broadcast.url), expires_at: expires } : null,
       seat_free: false,
