@@ -11,6 +11,7 @@ import {
   REC_FLAG_DISK_VERIFIED,
   REC_FLAG_FAILED,
   REC_FLAG_REMEMBER_GET_OK,
+  REC_FLAG_STALE_BOARD,
   REC_FLAG_VERIFIED_MAC,
   recordTimingsUs,
   VM_RECORD_LEN,
@@ -350,6 +351,11 @@ export function advancePlayout(state: StartsEngineState, playoutCoordMs: number)
       continue;
     }
     state.totalVerified += 1;
+    // Superseded scene/mode completions stay in totalVerified and FNV-64 audit digest,
+    // without painting stale colors over the newer scene's board.
+    if ((ev.rawFlags & REC_FLAG_STALE_BOARD) !== 0) {
+      continue;
+    }
     const tile = state.tiles[r.tile]!;
     tile.prevR = tile.r;
     tile.prevG = tile.g;

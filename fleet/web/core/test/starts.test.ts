@@ -1,4 +1,8 @@
+import { createServer, type Server } from "node:http";
+import type { AddressInfo, Socket } from "node:net";
 import { describe, expect, it } from "vitest";
+import { WebSocketServer } from "ws";
+import { StartsClient } from "../../app/_wall/starts-client.ts";
 import {
   BOARD_COLS,
   BOARD_ROWS,
@@ -9,6 +13,7 @@ import {
   fnv64UpdateBytes,
   REC_FLAG_FAILED,
   REC_FLAG_REMEMBER_GET_OK,
+  REC_FLAG_STALE_BOARD,
   REC_FLAG_VERIFIED_MAC,
   VM_RECORD_LEN,
   writeVmRecord,
@@ -38,10 +43,10 @@ function sampleRec(overrides: Partial<VmRecord> = {}): VmRecord {
     vmSeq: 987_654,
     gen: 12,
     tStartDu: -35_000,
-    dReady10us: 3_600,
-    dPing10us: 15,
+    dReadyUs: 36_000,
+    dPingUs: 150,
     dPongUs: 210,
-    dGone10us: 3_400,
+    dGoneUs: 34_000,
     macTag: 0xdeadbeef,
     nonceLo: 0xcafebabe,
     ...overrides,
@@ -131,8 +136,8 @@ describe("starts binary protocol", () => {
     const rec = sampleRec({
       tile: 7,
       tStartDu: 0,
-      dReady10us: 3500, // 35 ms
-      dPing10us: 0,
+      dReadyUs: 35_000, // 35 ms
+      dPingUs: 0,
       dPongUs: 250, // 0.25 ms -> t_pong = base + 35.25 ms
     });
     const baseUs = 10_000_000; // 10,000 ms
@@ -255,7 +260,7 @@ describe("starts binary protocol", () => {
       flags: 0,
       seq: 2,
       baseUs: 100_420_000,
-      records: [sampleRec({ tStartDu: -490_000, dReady10us: 3000, dPongUs: 200 })],
+      records: [sampleRec({ tStartDu: -490_000, dReadyUs: 30_000, dPongUs: 200 })],
     });
     ingestStreamFrame(state, {
       kind: "summary",
@@ -284,7 +289,7 @@ describe("starts binary protocol", () => {
       flags: 0,
       seq: 4,
       baseUs: 100_500_000,
-      records: [sampleRec({ tStartDu: -40_000, dReady10us: 3000, dPongUs: 200 })],
+      records: [sampleRec({ tStartDu: -40_000, dReadyUs: 30_000, dPongUs: 200 })],
     });
     ingestStreamFrame(state, {
       kind: "summary",
@@ -315,7 +320,7 @@ describe("starts binary protocol", () => {
       flags: 0,
       seq: 6,
       baseUs: 101_500_000,
-      records: [sampleRec({ tStartDu: -40_000, dReady10us: 3000, dPongUs: 200 })],
+      records: [sampleRec({ tStartDu: -40_000, dReadyUs: 30_000, dPongUs: 200 })],
     });
     ingestStreamFrame(state, {
       kind: "summary",
@@ -338,5 +343,118 @@ describe("starts binary protocol", () => {
       },
     });
     expect(state.digestsMismatched).toBe(1);
+  });
+
+  it("preserves measured durations above 655 ms and 65.5 ms without saturation", () => {
+    const rec = sampleRec({
+      dReadyUs: 1_250_000, // 1.25 s
+      dPingUs: 900_000,
+      dPongUs: 120_456, // 120.456 ms
+      dGoneUs: 2_300_000, // 2.3 s
+    });
+    const frame: StreamFrame = {
+      kind: "tick",
+      mode: "ping",
+      flags: 0,
+      seq: 1,
+      baseUs: 20_000_000,
+      records: [rec],
+    };
+    const decoded = decodeStreamFrame(encodeStreamFrame(frame));
+    expect(decoded).toEqual(frame);
+  });
+
+  it("skips board pixel writes for stale-board-rev completions while counting verified receipts", () => {
+    const state = createStartsState();
+    const baseUs = 5_000_000;
+    // Current scene paints tile 15 green.
+    state.tiles[15]!.r = 46;
+    state.tiles[15]!.g = 196;
+    state.tiles[15]!.b = 134;
+    // Superseded scene completion arrives with red + REC_FLAG_STALE_BOARD.
+    ingestStreamFrame(state, {
+      kind: "tick",
+      mode: "show",
+      flags: 0,
+      seq: 1,
+      baseUs,
+      records: [
+        sampleRec({
+          tile: 15,
+          r: 235,
+          g: 75,
+          b: 65,
+          flags: REC_FLAG_VERIFIED_MAC | REC_FLAG_STALE_BOARD,
+        }),
+      ],
+    });
+    advancePlayout(state, 6_000);
+    expect(state.totalVerified).toBe(1);
+    expect(state.tiles[15]!.r).toBe(46);
+    expect(state.tiles[15]!.g).toBe(196);
+    expect(state.tiles[15]!.b).toBe(134);
+  });
+
+  it("falls back from a refused or stalled direct socket to the same-origin proxy URL", async () => {
+    const makeStandIn = async (mode: "ok" | "refuse" | "hang") => {
+      const sockets = new Set<Socket>();
+      const server: Server = createServer((_req, res) => res.writeHead(404).end());
+      server.on("connection", (s) => {
+        sockets.add(s);
+        s.on("close", () => sockets.delete(s));
+      });
+      const wss = new WebSocketServer({ noServer: true });
+      server.on("upgrade", (req, socket, head) => {
+        if (mode === "refuse") {
+          socket.end("HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n");
+          return;
+        }
+        if (mode === "hang") return;
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          ws.send(
+            encodeStreamFrame({
+              kind: "keyframe",
+              mode: "ping",
+              flags: 0,
+              seq: 1,
+              baseUs: 1_000_000,
+              cols: BOARD_COLS,
+              rows: BOARD_ROWS,
+              sceneId: 0,
+              board: new Uint8Array(BOARD_TILES * 4),
+              lineages: [],
+            }),
+          );
+        });
+      });
+      await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+      const port = (server.address() as AddressInfo).port;
+      return {
+        coordUrl: `ws://127.0.0.1:${port}/live`,
+        close: async () => {
+          for (const s of sockets) s.destroy();
+          await new Promise<void>((r) => server.close(() => r()));
+        },
+      };
+    };
+
+    for (const directMode of ["refuse", "hang"] as const) {
+      const direct = await makeStandIn(directMode);
+      const proxy = await makeStandIn("ok");
+      const client = new StartsClient(proxy.coordUrl, direct.coordUrl, 200);
+      client.start();
+      try {
+        const deadline = Date.now() + 3000;
+        while (!client.connected && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        expect(client.connected).toBe(true);
+        expect(client.auditBaseCoordUrl).toBe(proxy.coordUrl);
+      } finally {
+        client.stop();
+        await direct.close();
+        await proxy.close();
+      }
+    }
   });
 });

@@ -316,10 +316,10 @@ export class MockStarts {
       vmSeq: seq,
       gen,
       tStartDu: offsetUs - readyUs - armWaitUs - pongUs,
-      dReady10us: Math.round(readyUs / 10),
-      dPing10us: Math.round(armWaitUs / 10),
+      dReadyUs: readyUs,
+      dPingUs: armWaitUs,
       dPongUs: pongUs,
-      dGone10us: Math.round(goneUs / 10),
+      dGoneUs: goneUs,
       macTag,
       nonceLo,
     };
@@ -443,7 +443,7 @@ export class MockStarts {
     const scratch = new Uint8Array(VM_RECORD_LEN);
     const scratchView = new DataView(scratch.buffer);
     for (const r of records) {
-      const tPongSec = Math.floor((baseUs + r.tStartDu + r.dReady10us * 10 + r.dPing10us * 10 + r.dPongUs) / 1_000_000);
+      const tPongSec = Math.floor((baseUs + r.tStartDu + r.dReadyUs + r.dPingUs + r.dPongUs) / 1_000_000);
       if (tPongSec > this.curSec) {
         pendingSummaries.push(this.takeSecondSummary(this.curSec));
         this.curSec = tPongSec;
@@ -451,7 +451,7 @@ export class MockStarts {
       writeVmRecord(scratchView, 0, r);
       this.secDigest = fnv64UpdateBytes(this.secDigest, scratch, 0, VM_RECORD_LEN);
       this.secVerified += 1;
-      this.secLatencies.push(r.dReady10us * 10 + r.dPongUs);
+      this.secLatencies.push(r.dReadyUs + r.dPongUs);
       this.secPongRtts.push(r.dPongUs);
       if ((r.flags & REC_FLAG_BEAT_ARMED) !== 0) {
         this.secBeatErrs.push(((r.vmSeq * 197) % 1400) - 450);

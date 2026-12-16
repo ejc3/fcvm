@@ -87,5 +87,17 @@ test("starts mode renders 1,000/s verified split-flap stream across Ping, Rememb
   await page.getByTestId("starts-scene-paint").click();
   await page.mouse.click(box!.x + box!.width * 0.5, box!.y + box!.height * 0.5);
 
+  // Verify Starts provides its own vertical scroll container on shorter desktop viewports (1280x720).
+  await page.setViewportSize({ width: 1280, height: 720 });
+  const scrollMetrics = await page.getByTestId("starts-page").evaluate((el) => {
+    const cs = getComputedStyle(el);
+    el.scrollTop = el.scrollHeight;
+    return { overflowY: cs.overflowY, scrollTop: el.scrollTop, scrollable: el.scrollHeight > el.clientHeight };
+  });
+  expect(scrollMetrics.overflowY).toBe("auto");
+  if (scrollMetrics.scrollable) {
+    expect(scrollMetrics.scrollTop).toBeGreaterThan(0);
+  }
+
   expect(errors).toEqual([]);
 });

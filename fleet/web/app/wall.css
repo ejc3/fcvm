@@ -101,14 +101,18 @@ h1, h2, h3, p { margin: 0; }
   .play svg { display: block; }
   .play .word { display: none; }
 }
-@media (max-width: 1020px) {
+@media (max-width: 1040px) {
+  .mode-link { padding: 0 7px; }
+  .mode-link[aria-current="page"]::after { left: 7px; right: 7px; }
+}
+@media (max-width: 940px) {
   .hud-top .site, .hud-top a.icon-btn { display: none; }
   .hud-top .status { margin-right: 0; }
 }
 /* The dot stands for Live before the row meets the views. */
 @media (max-width: 840px) { .hud-top .live { font-size: 0; gap: 0; } }
-@media (max-width: 860px) { .hud-top { gap: 0; padding-left: 12px; padding-right: 12px; } .top-bar { gap: 0 10px; padding-left: 12px; padding-right: 12px; } .mode-link { padding: 0 7px; font-size: 14px; } .mode-link[aria-current="page"]::after { left: 7px; right: 7px; } }
-@media (max-width: 750px) { .mode-link { padding: 0 5px; font-size: 13px; } .mode-link[aria-current="page"]::after { left: 5px; right: 5px; } }
+@media (max-width: 860px) { .hud-top { gap: 0; padding-left: 12px; padding-right: 12px; } .top-bar { gap: 0 10px; padding-left: 12px; padding-right: 12px; } .mode-link { padding: 0 6px; font-size: 14px; } .mode-link[aria-current="page"]::after { left: 6px; right: 6px; } }
+@media (max-width: 750px) { .mode-link { padding: 0 5px; font-size: 14px; } .mode-link[aria-current="page"]::after { left: 5px; right: 5px; } }
 /* On a phone the views take a line of their own under the name and the controls. */
 @media (max-width: 700px) {
   .top-bar { height: auto; flex-wrap: wrap; padding: 4px 8px 0 12px; }
@@ -118,7 +122,7 @@ h1, h2, h3, p { margin: 0; }
   .phone .views .site { display: none; }
   .phone > .views { margin: 0 8px; }
 }
-@media (max-width: 460px) { .mode-link { padding: 0 5px; font-size: 13px; } .mode-link[aria-current="page"]::after { left: 5px; right: 5px; } }
+@media (max-width: 460px) { .mode-link { padding: 0 4px; font-size: 14px; letter-spacing: -0.01em; } .mode-link[aria-current="page"]::after { left: 4px; right: 4px; } }
 /* At rest both rows fade out, scrims and all, leaving the picture. The transition is on the idle
    state alone, so they are back at once. Opacity only: a screen reader and the Tab key still reach them. */
 .wall.idle .hud-top, .wall.idle .hud-bottom { opacity: 0; transition: opacity 500ms ease-out; }

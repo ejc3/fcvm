@@ -4,10 +4,14 @@
 
 import {
   advancePlayout,
+  afterLiveFailure,
   buildHudSnapshot,
   createStartsState,
   decodeStreamFrame,
+  FIRST_LIVE_TRY,
   ingestStreamFrame,
+  LIVE_OPEN_DEADLINE_MS,
+  type LiveTry,
   type StartsEngineState,
   type StartsHudSnapshot,
   type StartsSubMode,
@@ -28,12 +32,16 @@ export function startsAuditUrl(coordUrl: string, secUnix: number): string {
 
 export class StartsClient {
   readonly state: StartsEngineState = createStartsState();
-  readonly url: string;
-  readonly auditBaseCoordUrl: string;
+  private readonly candidates: readonly string[];
+  private tryState: LiveTry = FIRST_LIVE_TRY;
+  private readonly openDeadlineMs: number;
+  url: string;
+  auditBaseCoordUrl: string;
 
   private ws: WebSocket | null = null;
   private stopped = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private openTimer: ReturnType<typeof setTimeout> | null = null;
   private syncTimer: ReturnType<typeof setInterval> | null = null;
   private syncId = 1;
 
@@ -47,8 +55,10 @@ export class StartsClient {
   private hudListeners = new Set<() => void>();
   private hudCache: StartsHudSnapshot;
 
-  constructor(coordUrl: string, directUrl: string | null) {
-    const primary = directUrl ?? coordUrl;
+  constructor(coordUrl: string, directUrl: string | null, openDeadlineMs = LIVE_OPEN_DEADLINE_MS) {
+    this.candidates = directUrl && directUrl !== coordUrl ? [directUrl, coordUrl] : [coordUrl];
+    this.openDeadlineMs = openDeadlineMs;
+    const primary = this.candidates[0]!;
     this.auditBaseCoordUrl = primary;
     this.url = startsSocketUrl(primary);
     this.hudCache = buildHudSnapshot(this.state);
@@ -62,8 +72,10 @@ export class StartsClient {
   stop(): void {
     this.stopped = true;
     if (this.reconnectTimer !== null) clearTimeout(this.reconnectTimer);
+    if (this.openTimer !== null) clearTimeout(this.openTimer);
     if (this.syncTimer !== null) clearInterval(this.syncTimer);
     this.reconnectTimer = null;
+    this.openTimer = null;
     this.syncTimer = null;
     if (this.ws) {
       try {
@@ -138,13 +150,58 @@ export class StartsClient {
 
   private connect(): void {
     if (this.stopped) return;
+    const activeCoord = this.candidates[this.tryState.index] ?? this.candidates[0]!;
+    this.auditBaseCoordUrl = activeCoord;
+    this.url = startsSocketUrl(activeCoord);
     const ws = new WebSocket(this.url);
     ws.binaryType = "arraybuffer";
     this.ws = ws;
+    let settled = false;
+
+    const failAndAdvance = () => {
+      if (settled || this.ws !== ws) return;
+      settled = true;
+      if (this.openTimer !== null) {
+        clearTimeout(this.openTimer);
+        this.openTimer = null;
+      }
+      if (this.syncTimer !== null) {
+        clearInterval(this.syncTimer);
+        this.syncTimer = null;
+      }
+      this.connected = false;
+      this.ws = null;
+      this.emitHud();
+      if (this.stopped) return;
+      const step = afterLiveFailure(this.tryState, this.candidates.length);
+      this.tryState = step.next;
+      if (step.now) {
+        this.connect();
+      } else {
+        this.reconnectTimer = setTimeout(() => this.connect(), 1000);
+      }
+    };
+
+    if (this.candidates.length > 1) {
+      this.openTimer = setTimeout(() => {
+        if (this.ws !== ws || this.connected) return;
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+        failAndAdvance();
+      }, this.openDeadlineMs);
+    }
 
     ws.addEventListener("open", () => {
       if (this.ws !== ws) return;
+      if (this.openTimer !== null) {
+        clearTimeout(this.openTimer);
+        this.openTimer = null;
+      }
       this.connected = true;
+      this.tryState = { index: this.tryState.index, failedInRow: 0 };
       this.bestRttMs = Number.POSITIVE_INFINITY;
       this.sendSync();
       this.syncTimer = setInterval(() => this.sendSync(), 2000);
@@ -186,18 +243,12 @@ export class StartsClient {
     });
 
     ws.addEventListener("close", () => {
-      if (this.ws !== ws) return;
-      this.connected = false;
-      if (this.syncTimer !== null) clearInterval(this.syncTimer);
-      this.syncTimer = null;
-      this.emitHud();
-      if (!this.stopped) {
-        this.reconnectTimer = setTimeout(() => this.connect(), 1000);
-      }
+      failAndAdvance();
     });
 
     ws.addEventListener("error", () => {
-      // close handler triggers reconnect
+      // close handler triggers fallback/reconnect; invoke failAndAdvance in case close does not fire
+      if (!this.connected) failAndAdvance();
     });
   }
 }

@@ -1,14 +1,14 @@
 //! Compact 20 Hz binary stream codec shared between the coordinator and browser UI.
 //!
 //! Layout is little-endian throughout so the browser decodes straight from `DataView` with
-//! zero JSON parsing at 1,000 starts/s (~36 KB/s full detail).
+//! zero JSON parsing at 1,000 starts/s (~44 KB/s full detail).
 
 use serde::{Deserialize, Serialize};
 
 pub const STREAM_MAGIC: [u8; 4] = *b"FSTR";
 pub const STREAM_VERSION: u8 = 1;
 pub const STREAM_HEADER_LEN: usize = 24;
-pub const VM_RECORD_LEN: usize = 36;
+pub const VM_RECORD_LEN: usize = 44;
 pub const LINEAGE_SUMMARY_LEN: usize = 32;
 
 pub const BOARD_COLS: u16 = 40;
@@ -44,6 +44,9 @@ pub const REC_FLAG_REMEMBER_GET_OK: u8 = 1 << 1;
 pub const REC_FLAG_DISK_VERIFIED: u8 = 1 << 2;
 pub const REC_FLAG_BEAT_ARMED: u8 = 1 << 3;
 pub const REC_FLAG_FAILED: u8 = 1 << 4;
+/// Verified VM completed after a mode or scene transition superseded its target; keep in audit
+/// and 1 Hz digest, do not overwrite the newer scene's tile on the board.
+pub const REC_FLAG_STALE_BOARD: u8 = 1 << 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmRecord {
@@ -58,14 +61,14 @@ pub struct VmRecord {
     pub gen: u32,
     /// Start timestamp relative to frame `base_us` in microseconds.
     pub t_start_du: i32,
-    /// `start -> ready` in 10 us ticks (0..655.35 ms).
-    pub d_ready_10us: u16,
-    /// `ready -> ping_sent` in 10 us ticks (includes beat arm hold when armed).
-    pub d_ping_10us: u16,
-    /// `ping_sent -> pong_verified` in 1 us ticks (0..65.535 ms).
-    pub d_pong_us: u16,
-    /// `pong_verified -> teardown_gone` in 10 us ticks (0..655.35 ms).
-    pub d_gone_10us: u16,
+    /// `start -> ready` in microseconds.
+    pub d_ready_us: u32,
+    /// `ready -> ping_sent` in microseconds (includes beat arm hold when armed).
+    pub d_ping_us: u32,
+    /// `ping_sent -> pong_verified` in microseconds.
+    pub d_pong_us: u32,
+    /// `pong_verified -> teardown_gone` in microseconds.
+    pub d_gone_us: u32,
     pub mac_tag: u32,
     pub nonce_lo: u32,
 }
@@ -82,10 +85,10 @@ impl VmRecord {
         out.extend_from_slice(&self.vm_seq.to_le_bytes());
         out.extend_from_slice(&self.gen.to_le_bytes());
         out.extend_from_slice(&self.t_start_du.to_le_bytes());
-        out.extend_from_slice(&self.d_ready_10us.to_le_bytes());
-        out.extend_from_slice(&self.d_ping_10us.to_le_bytes());
+        out.extend_from_slice(&self.d_ready_us.to_le_bytes());
+        out.extend_from_slice(&self.d_ping_us.to_le_bytes());
         out.extend_from_slice(&self.d_pong_us.to_le_bytes());
-        out.extend_from_slice(&self.d_gone_10us.to_le_bytes());
+        out.extend_from_slice(&self.d_gone_us.to_le_bytes());
         out.extend_from_slice(&self.mac_tag.to_le_bytes());
         out.extend_from_slice(&self.nonce_lo.to_le_bytes());
     }
@@ -105,12 +108,12 @@ impl VmRecord {
             vm_seq: u32::from_le_bytes(buf[8..12].try_into().unwrap()),
             gen: u32::from_le_bytes(buf[12..16].try_into().unwrap()),
             t_start_du: i32::from_le_bytes(buf[16..20].try_into().unwrap()),
-            d_ready_10us: u16::from_le_bytes(buf[20..22].try_into().unwrap()),
-            d_ping_10us: u16::from_le_bytes(buf[22..24].try_into().unwrap()),
-            d_pong_us: u16::from_le_bytes(buf[24..26].try_into().unwrap()),
-            d_gone_10us: u16::from_le_bytes(buf[26..28].try_into().unwrap()),
-            mac_tag: u32::from_le_bytes(buf[28..32].try_into().unwrap()),
-            nonce_lo: u32::from_le_bytes(buf[32..36].try_into().unwrap()),
+            d_ready_us: u32::from_le_bytes(buf[20..24].try_into().unwrap()),
+            d_ping_us: u32::from_le_bytes(buf[24..28].try_into().unwrap()),
+            d_pong_us: u32::from_le_bytes(buf[28..32].try_into().unwrap()),
+            d_gone_us: u32::from_le_bytes(buf[32..36].try_into().unwrap()),
+            mac_tag: u32::from_le_bytes(buf[36..40].try_into().unwrap()),
+            nonce_lo: u32::from_le_bytes(buf[40..44].try_into().unwrap()),
         })
     }
 }
@@ -429,10 +432,10 @@ mod tests {
             vm_seq: 987_654,
             gen: 12,
             t_start_du: -35_000,
-            d_ready_10us: 3_600,
-            d_ping_10us: 15,
-            d_pong_us: 210,
-            d_gone_10us: 3_400,
+            d_ready_us: 1_250_000,
+            d_ping_us: 150,
+            d_pong_us: 120_210,
+            d_gone_us: 840_000,
             mac_tag: 0xDEAD_BEEF,
             nonce_lo: 0xCAFE_BABE,
         };

@@ -1,12 +1,13 @@
 /* Solari split-flap starts demo (`?mode=starts`) */
 
 .starts-page {
-  min-height: 100dvh;
+  height: 100dvh;
   display: flex;
   flex-direction: column;
   background: #0b0d11;
   color: #ebedf2;
   font-family: "IBM Plex Sans", system-ui, -apple-system, sans-serif;
+  overflow-y: auto;
   overflow-x: clip;
 }
 

@@ -4,7 +4,7 @@
 export const STREAM_MAGIC = 0x52545346; // "FSTR" little-endian
 export const STREAM_VERSION = 1;
 export const STREAM_HEADER_LEN = 24;
-export const VM_RECORD_LEN = 36;
+export const VM_RECORD_LEN = 44;
 export const LINEAGE_SUMMARY_LEN = 32;
 
 export const BOARD_COLS = 40;
@@ -36,6 +36,7 @@ export const REC_FLAG_REMEMBER_GET_OK = 1 << 1;
 export const REC_FLAG_DISK_VERIFIED = 1 << 2;
 export const REC_FLAG_BEAT_ARMED = 1 << 3;
 export const REC_FLAG_FAILED = 1 << 4;
+export const REC_FLAG_STALE_BOARD = 1 << 5;
 
 export interface VmRecord {
   tile: number;
@@ -49,14 +50,14 @@ export interface VmRecord {
   gen: number;
   /** Start timestamp relative to frame base_us, in microseconds. */
   tStartDu: number;
-  /** start -> ready in 10 us ticks. */
-  dReady10us: number;
-  /** ready -> ping_sent in 10 us ticks (includes beat-arm hold). */
-  dPing10us: number;
-  /** ping_sent -> pong_verified in 1 us ticks. */
+  /** start -> ready in microseconds. */
+  dReadyUs: number;
+  /** ready -> ping_sent in microseconds (includes beat-arm hold). */
+  dPingUs: number;
+  /** ping_sent -> pong_verified in microseconds. */
   dPongUs: number;
-  /** pong_verified -> teardown_gone in 10 us ticks. */
-  dGone10us: number;
+  /** pong_verified -> teardown_gone in microseconds. */
+  dGoneUs: number;
   macTag: number;
   nonceLo: number;
 }
@@ -158,12 +159,12 @@ export function writeVmRecord(view: DataView, off: number, r: VmRecord): void {
   view.setUint32(off + 8, r.vmSeq >>> 0, true);
   view.setUint32(off + 12, r.gen >>> 0, true);
   view.setInt32(off + 16, r.tStartDu | 0, true);
-  view.setUint16(off + 20, Math.min(0xffff, Math.max(0, r.dReady10us)), true);
-  view.setUint16(off + 22, Math.min(0xffff, Math.max(0, r.dPing10us)), true);
-  view.setUint16(off + 24, Math.min(0xffff, Math.max(0, r.dPongUs)), true);
-  view.setUint16(off + 26, Math.min(0xffff, Math.max(0, r.dGone10us)), true);
-  view.setUint32(off + 28, r.macTag >>> 0, true);
-  view.setUint32(off + 32, r.nonceLo >>> 0, true);
+  view.setUint32(off + 20, Math.min(0xffffffff, Math.max(0, Math.round(r.dReadyUs))) >>> 0, true);
+  view.setUint32(off + 24, Math.min(0xffffffff, Math.max(0, Math.round(r.dPingUs))) >>> 0, true);
+  view.setUint32(off + 28, Math.min(0xffffffff, Math.max(0, Math.round(r.dPongUs))) >>> 0, true);
+  view.setUint32(off + 32, Math.min(0xffffffff, Math.max(0, Math.round(r.dGoneUs))) >>> 0, true);
+  view.setUint32(off + 36, r.macTag >>> 0, true);
+  view.setUint32(off + 40, r.nonceLo >>> 0, true);
 }
 
 export function readVmRecord(view: DataView, off: number): VmRecord {
@@ -178,12 +179,12 @@ export function readVmRecord(view: DataView, off: number): VmRecord {
     vmSeq: view.getUint32(off + 8, true),
     gen: view.getUint32(off + 12, true),
     tStartDu: view.getInt32(off + 16, true),
-    dReady10us: view.getUint16(off + 20, true),
-    dPing10us: view.getUint16(off + 22, true),
-    dPongUs: view.getUint16(off + 24, true),
-    dGone10us: view.getUint16(off + 26, true),
-    macTag: view.getUint32(off + 28, true),
-    nonceLo: view.getUint32(off + 32, true),
+    dReadyUs: view.getUint32(off + 20, true),
+    dPingUs: view.getUint32(off + 24, true),
+    dPongUs: view.getUint32(off + 28, true),
+    dGoneUs: view.getUint32(off + 32, true),
+    macTag: view.getUint32(off + 36, true),
+    nonceLo: view.getUint32(off + 40, true),
   };
 }
 
@@ -388,11 +389,11 @@ export function recordTimingsUs(rec: VmRecord): {
   teardownUs: number;
   totalUs: number;
 } {
-  const readyUs = rec.dReady10us * 10;
-  const armWaitUs = rec.dPing10us * 10;
+  const readyUs = rec.dReadyUs;
+  const armWaitUs = rec.dPingUs;
   const pongRttUs = rec.dPongUs;
   const startToPongUs = readyUs + armWaitUs + pongRttUs;
-  const teardownUs = rec.dGone10us * 10;
+  const teardownUs = rec.dGoneUs;
   return {
     readyUs,
     armWaitUs,
