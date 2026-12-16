@@ -1596,7 +1596,7 @@ pub(crate) mod tests {
         let shards_dir = fake
             .dir()
             .join(crate::storage::snapshot::SNAPSHOT_DISK_SHARDS_SUBDIR);
-        std::fs::create_dir_all(&shards_dir).unwrap();
+        std::fs::create_dir(&shards_dir).unwrap();
         std::fs::write(shards_dir.join("0.raw"), pattern(8, 400)).unwrap();
 
         let (archive, _) = export_snapshot(&fake.host, TAG, Vec::new()).await.unwrap();

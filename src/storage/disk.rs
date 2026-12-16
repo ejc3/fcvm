@@ -292,7 +292,7 @@ pub(crate) fn create_snapshot_disk_shards(snap_dir: &Path) {
         return;
     }
     let shards_dir = snap_dir.join(crate::storage::snapshot::SNAPSHOT_DISK_SHARDS_SUBDIR);
-    if std::fs::create_dir_all(&shards_dir).is_err() {
+    if crate::paths::ensure_dir(&shards_dir).is_err() {
         return;
     }
     for i in 0..SNAPSHOT_DISK_SHARDS_COUNT {
