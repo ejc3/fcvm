@@ -164,37 +164,36 @@ struct TcpAnswer {
 /// Total wall-clock budget for the post-failure forensic dump.
 const FORENSICS_BUDGET_SECS: u64 = 4;
 
-/// Describe a probe that got no answer, so the reason is never blank.
+/// What one connect to the guest says. `attempt` is `None` when it ran out of `waited`.
 ///
-/// `timeout` kills the probing bash mid-connect, so a silent guest leaves
-/// stderr EMPTY — indistinguishable from "the prober itself printed nothing",
-/// a different failure. Exit 124 means no SYN-ACK and no RST were OBSERVED
-/// before the deadline, and that is all it means: a dropped SYN, a guest
-/// firewall DROP, and a lost reply are equally consistent with it, so this
-/// must not claim the guest never received the packet.
-fn describe_silent_probe(code: Option<i32>, stderr: &str) -> String {
-    let code = code
-        .map(|c| c.to_string())
-        .unwrap_or_else(|| "signal".to_string());
-    let meaning = if code == "124" {
-        "timeout: no SYN-ACK or RST observed before the deadline"
-    } else {
-        "probe error"
+/// A connection or a refusal (the guest's kernel sent an RST: it is alive, and nothing is
+/// bound on the port yet) is an answer. Everything else is silence with its reason, which is
+/// never blank. Running out of time means that no SYN-ACK and no RST were OBSERVED, and that
+/// is all it means: a dropped SYN, a guest firewall DROP and a lost reply are equally
+/// consistent with it, so this must not claim the guest never received the packet.
+fn tcp_answer(attempt: Option<Result<()>>, waited: std::time::Duration) -> TcpAnswer {
+    let refused = |error: &anyhow::Error| {
+        error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::ConnectionRefused)
     };
-    if stderr.is_empty() {
-        format!("exit={code} ({meaning}), prober said nothing")
-    } else {
-        format!("exit={code} ({meaning}): {stderr}")
+    let detail = match attempt {
+        Some(Ok(())) => String::new(),
+        Some(Err(error)) if refused(&error) => String::new(),
+        Some(Err(error)) => format!("the connect failed: {error:#}"),
+        None => format!("no SYN-ACK or RST observed in {waited:?}"),
+    };
+    TcpAnswer {
+        answered: detail.is_empty(),
+        detail,
     }
 }
 
 /// Run a bounded probe command, killing its whole process GROUP on expiry.
 ///
-/// `kill_on_drop` reaps only the immediate child. The probe is
-/// `nsenter -> env -> timeout -> bash`, so dropping the future kills the
-/// leader and leaves `bash` with nobody to deliver the KILL that `timeout -k`
-/// promised. Each expiry could then strand a process holding a reference to
-/// the VM's network namespace, once per retry.
+/// `kill_on_drop` reaps only the immediate child, so a command that forks would
+/// leave its own children behind. Each expiry could then strand a process holding
+/// a reference to the VM's network namespace, once per retry.
 ///
 /// The child leads its own process group (`process_group(0)`, so pgid == pid),
 /// which makes the whole subtree addressable with one `killpg`.
@@ -367,17 +366,15 @@ async fn run_probe_until(
     }
 }
 
-/// Production [`GuestProbe`]: runs the probes inside the VM's network namespace
-/// via the holder PID.
-struct NsenterGuestProbe {
+/// Production [`GuestProbe`]: probes from inside the VM's network namespace. The connect is
+/// fcvm's own, on a socket the namespace holder makes there ([`super::netns_agent`]), so it
+/// starts no process.
+struct NamespaceGuestProbe {
+    agent: std::sync::Arc<super::netns_agent::Client>,
     nsenter_prefix: Vec<String>,
 }
 
-impl NsenterGuestProbe {
-    fn new(nsenter_prefix: Vec<String>) -> Self {
-        Self { nsenter_prefix }
-    }
-
+impl NamespaceGuestProbe {
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(&self.nsenter_prefix[0]);
         command
@@ -388,55 +385,21 @@ impl NsenterGuestProbe {
     }
 }
 
-impl GuestProbe for NsenterGuestProbe {
+impl GuestProbe for NamespaceGuestProbe {
     async fn answers_tcp(&mut self, port: u16, budget: std::time::Duration) -> Result<TcpAnswer> {
-        // `bash -c 'exec 3<>/dev/tcp/…'` is a plain connect(2) with bash's
-        // error reporting, run single-threaded through nsenter — which matters:
-        // joining the holder's USER namespace (required to enter its net
-        // namespace without root) is impossible from this multithreaded
-        // process, so the probe must be a subprocess. `timeout` bounds the
-        // no-answer case; refused comes back in one RTT.
-        let probe_timeout = budget.as_secs_f64().clamp(0.05, 0.5);
-        let script = format!("exec 3<>/dev/tcp/{GUEST_IP}/{port}");
-        let mut command = self.command(&[
-            "env",
-            "LC_ALL=C",
-            "timeout",
-            // SIGKILL shortly after the TERM. `kill_on_drop` reaps only the
-            // direct child, so an abandoned attempt's `bash` is reachable only
-            // through this timeout; if TERM alone did not land, one process per
-            // retry would sit in the namespace holding a socket.
-            "-k",
-            "0.1",
-            &format!("{probe_timeout:.2}"),
-            "bash",
-            "-c",
-            &script,
-        ]);
-        command.stdout(Stdio::null()).stderr(Stdio::piped());
-        let output = run_probe_bounded(command, budget, "the TCP probe").await?;
-
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        // Exit 0: connected (SYN-ACK). "Connection refused": the guest's kernel
-        // sent an RST — it is alive, nothing is bound on the port yet, and that
-        // is still an answer. Exit 124 is `timeout` reporting silence; anything
-        // else (no route, probe misconfiguration) is treated as silence and
-        // retried, with the detail carried into the deadline error.
-        let answered = output.status.success() || stderr.contains("Connection refused");
-        // Always name the exit status. `timeout` kills bash mid-connect, so a
-        // silent guest leaves stderr EMPTY — and an empty detail then reads
-        // identically to "the probe itself produced nothing", which is a
-        // different failure. Distinguishing them is the whole diagnosis: exit
-        // 124 with no RST means packets are not reaching the guest's TCP stack
-        // (an L3/L4 path problem), whereas an RST would have counted as an
-        // answer and passed. Observed 2026-08-15 as `detail=` with no way to
-        // tell the two apart.
-        let detail = if answered {
-            String::new()
-        } else {
-            describe_silent_probe(output.status.code(), &stderr)
-        };
-        Ok(TcpAnswer { answered, detail })
+        let wait = budget.clamp(
+            std::time::Duration::from_millis(50),
+            std::time::Duration::from_millis(500),
+        );
+        let guest: std::net::IpAddr = GUEST_IP.parse().expect("GUEST_IP is an IP address");
+        let attempt = tokio::time::timeout(wait, async {
+            let socket = self.agent.tcp_socket(&guest).await?;
+            socket.connect((guest, port).into()).await?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .ok();
+        Ok(tcp_answer(attempt, wait))
     }
 
     async fn neighbor(&mut self, budget: std::time::Duration) -> Result<String> {
@@ -2828,7 +2791,13 @@ impl NetworkManager for PastaNetwork {
         };
 
         let deadline = tokio::time::Instant::now() + GUEST_ANSWER_DEADLINE;
-        let mut probe = NsenterGuestProbe::new(self.build_nsenter_prefix(holder_pid));
+        let agent = super::netns_agent::client(holder_pid).with_context(|| {
+            format!("this process holds no channel to the namespace holder (PID {holder_pid})")
+        })?;
+        let mut probe = NamespaceGuestProbe {
+            agent,
+            nsenter_prefix: self.build_nsenter_prefix(holder_pid),
+        };
 
         if let Err(error) = wait_for_guest_to_answer(&mut probe, probe_port, deadline).await {
             // The namespace is about to be torn down, taking every piece of
@@ -3413,70 +3382,61 @@ mod tests {
         );
     }
 
-    /// End to end: the readiness ERROR must carry the probe's exit status.
+    /// End to end: the readiness ERROR must say why the probe got no answer.
     ///
-    /// The pure describer tests above cannot see whether answers_tcp actually
-    /// uses it, and the failure a reader gets is the error string, not the
-    /// TcpAnswer. This drives the real readiness loop with a guest that is
-    /// silent behind a resolved neighbour — the captured shape — and requires
-    /// the exit status to survive into the message. Before this change the
-    /// same path produced "probe: (silence)".
+    /// The tests of `tcp_answer` cannot see whether the readiness loop carries its detail,
+    /// and the failure a reader gets is the error string. This drives the real loop with a
+    /// guest that is silent behind a resolved neighbour, the shape once captured as
+    /// "probe: (silence)".
     #[tokio::test(start_paused = true)]
-    async fn the_readiness_error_carries_the_probe_exit_status() {
+    async fn the_readiness_error_says_why_the_probe_got_no_answer() {
         let mut guest = ScriptedGuest::silent_behind_resolved_neighbor();
         let error = wait_for_guest_to_answer(&mut guest, PROBE_PORT, paused_deadline())
             .await
             .expect_err("a silent guest must fail readiness");
         let text = format!("{error:#}");
-        assert!(text.contains("exit=124"), "{text}");
-        assert!(text.contains("no SYN-ACK or RST"), "{text}");
-        assert!(
-            !text.contains("(silence)"),
-            "the blank detail is gone: {text}"
-        );
+        assert!(text.contains("no SYN-ACK or RST observed"), "{text}");
+        assert!(!text.contains("(silence)"), "the detail is blank: {text}");
     }
 
-    /// A silent probe must name its exit status, because `timeout` kills the
-    /// probing bash mid-connect and stderr comes back EMPTY.
-    ///
-    /// RED before this change: the detail was the raw stderr, so a guest that
-    /// never answered and a prober that printed nothing both produced `""`,
-    /// and the readiness error said `probe: (silence)` either way. That is the
-    /// distinction the whole diagnosis turns on.
+    const WAITED: std::time::Duration = std::time::Duration::from_millis(500);
+
+    fn connect_error(errno: i32) -> Option<Result<()>> {
+        Some(Err(std::io::Error::from_raw_os_error(errno).into()))
+    }
+
     #[test]
-    fn a_silent_probe_reports_its_exit_status_not_an_empty_string() {
-        let detail = describe_silent_probe(Some(124), "");
-        assert!(detail.contains("exit=124"), "{detail}");
-        assert!(detail.contains("no SYN-ACK or RST"), "{detail}");
-        assert!(!detail.is_empty());
+    fn a_connection_and_a_refusal_are_answers() {
+        assert!(tcp_answer(Some(Ok(())), WAITED).answered);
+        assert!(tcp_answer(connect_error(libc::ECONNREFUSED), WAITED).answered);
     }
 
-    /// Exit 124 says only what was OBSERVED. A dropped SYN, a guest firewall
-    /// DROP and a lost reply are all consistent with it, so the wording must
-    /// not assert the guest never received the packet (review finding).
+    /// A dropped SYN, a guest firewall DROP and a lost reply are all consistent with running
+    /// out of time, so the wording must not say where the packet was lost.
     #[test]
     fn the_timeout_wording_claims_only_what_was_observed() {
-        let detail = describe_silent_probe(Some(124), "");
+        let answer = tcp_answer(None, WAITED);
+        assert!(!answer.answered);
+        assert_eq!(answer.detail, "no SYN-ACK or RST observed in 500ms");
+    }
+
+    /// A connect that failed for another reason is not the guest's silence, and says so.
+    #[test]
+    fn another_failure_is_no_answer_and_names_itself() {
+        let answer = tcp_answer(connect_error(libc::EHOSTUNREACH), WAITED);
+        assert!(!answer.answered);
         assert!(
-            !detail.contains("never replied") && !detail.contains("never received"),
-            "must not infer where the packet was lost: {detail}"
+            answer.detail.contains("No route to host"),
+            "{}",
+            answer.detail
         );
-    }
-
-    /// A prober that failed for its own reasons is not the guest's silence.
-    #[test]
-    fn a_prober_error_is_distinguishable_from_guest_silence() {
-        let detail = describe_silent_probe(Some(127), "bash: line 1: nsenter: not found");
-        assert!(detail.contains("exit=127"), "{detail}");
-        assert!(detail.contains("probe error"), "{detail}");
-        assert!(detail.contains("nsenter: not found"), "{detail}");
-    }
-
-    /// A probe killed by a signal has no exit code; it still must not be blank.
-    #[test]
-    fn a_signalled_probe_still_reports_something() {
-        let detail = describe_silent_probe(None, "");
-        assert!(detail.contains("signal"), "{detail}");
+        let answer = tcp_answer(Some(Err(anyhow::anyhow!("the agent is gone"))), WAITED);
+        assert!(!answer.answered);
+        assert!(
+            answer.detail.contains("the agent is gone"),
+            "{}",
+            answer.detail
+        );
     }
 
     use crate::test_child::{spawn_sleep, Pinned, TestChild};
@@ -4159,23 +4119,20 @@ mod tests {
         async fn answers_tcp(
             &mut self,
             _port: u16,
-            _budget: std::time::Duration,
+            budget: std::time::Duration,
         ) -> Result<TcpAnswer> {
             self.probes += 1;
             if let Some(answered) = self.answers.pop_front() {
                 self.last_answer = answered;
             }
             Ok(TcpAnswer {
-                // The captured failure logged nothing on stderr: the probe simply
-                // timed out waiting for an answer, it did not fail to run. The
-                // real prober turns that empty stderr into an exit-status
-                // description, so the scripted one uses the same function
-                // rather than a hand-written string that could drift from it.
+                // The captured failure ran out of time. The scripted probe describes it
+                // with the real one's function, so the two cannot drift apart.
                 answered: self.last_answer,
                 detail: if self.last_answer {
                     String::new()
                 } else {
-                    describe_silent_probe(Some(124), "")
+                    tcp_answer(None, budget).detail
                 },
             })
         }
