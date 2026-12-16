@@ -15,6 +15,14 @@ pub fn path_of(image: &str) -> Option<PathBuf> {
     image.strip_prefix(PREFIX).map(PathBuf::from)
 }
 
+/// What names the image in the file at `path`. A name is text, so the path has to be.
+pub fn name_of(path: &Path) -> Result<String> {
+    let text = path
+        .to_str()
+        .with_context(|| format!("{} is not UTF-8", path.display()))?;
+    Ok(format!("{PREFIX}{text}"))
+}
+
 /// What a run needs to know of the image in an archive.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ArchivedImage {
@@ -98,6 +106,16 @@ pub(crate) mod tests {
     pub(crate) fn tagged(path: &Path, tag: &str) {
         let manifest = format!(r#"[{{"Config":"config.json","RepoTags":["{tag}"]}}]"#);
         write(path, &manifest, r#"{"config":{"Labels":{"a":"b"}}}"#);
+    }
+
+    /// A name that lost bytes of its path would name another file.
+    #[test]
+    fn a_path_is_named_as_it_is_or_not_at_all() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = Path::new("/cache/a.tar");
+        assert_eq!(path_of(&name_of(path).unwrap()).unwrap(), path);
+        let odd = Path::new(std::ffi::OsStr::from_bytes(b"/cache/\xff.tar"));
+        assert!(name_of(odd).is_err());
     }
 
     #[test]

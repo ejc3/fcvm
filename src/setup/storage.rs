@@ -116,16 +116,18 @@ fn reflink_probe(dir: &Path) -> std::io::Result<()> {
 /// a clone that works proves it is btrfs there.
 ///
 /// An overlay is accepted on the same proof. Without it the caller goes on, because a root
-/// container can still mount btrfs over the directory.
+/// container can still mount btrfs over the directory. So it does when the image `loopback` is
+/// there: that store is only not mounted, and the overlay is what shows in its place.
 fn judge_store_fs(
     fs: StoreFs,
     dir: &Path,
+    loopback: &Path,
     probe: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> Result<bool> {
     match fs {
         StoreFs::Btrfs => Ok(true),
         StoreFs::Other => Ok(false),
-        StoreFs::Overlay => Ok(probe(dir).is_ok()),
+        StoreFs::Overlay => Ok(!loopback.exists() && probe(dir).is_ok()),
         StoreFs::Fuse => match probe(dir) {
             Ok(()) => Ok(true),
             Err(err) => anyhow::bail!(
@@ -142,8 +144,8 @@ fn judge_store_fs(
 }
 
 /// [`judge_store_fs`] for a real directory.
-fn store_dir_usable(path: &Path) -> Result<bool> {
-    judge_store_fs(store_fs(path), path, reflink_probe)
+fn store_dir_usable(path: &Path, loopback: &Path) -> Result<bool> {
+    judge_store_fs(store_fs(path), path, loopback, reflink_probe)
 }
 
 /// Get storage paths and btrfs size from config
@@ -205,7 +207,7 @@ fn ensure_storage_with(
     let (mount_point, loopback_image, btrfs_size) = get_storage_paths(config_path)?;
 
     // Already btrfs? Just ensure directories exist (no root needed)
-    if store_dir_usable(&mount_point)? {
+    if store_dir_usable(&mount_point, &loopback_image)? {
         for dir in REQUIRED_DIRS {
             let path = mount_point.join(dir);
             crate::paths::ensure_dir(&path).with_context(|| {
@@ -224,7 +226,7 @@ fn ensure_storage_with(
     // causes podman namespace divergence (podman's pause process gets its own mount
     // namespace, and file operations in the host namespace become invisible to podman).
     if let Some(parent) = mount_point.parent() {
-        if parent.exists() && store_dir_usable(parent)? {
+        if parent.exists() && store_dir_usable(parent, &loopback_image)? {
             info!(
                 "Parent {} is already btrfs, creating {} directly (no loopback needed)",
                 parent.display(),
@@ -376,13 +378,18 @@ mod store_fs_tests {
         panic!("only a FUSE mount is probed");
     }
 
+    /// [`judge_store_fs`] where no loopback image was ever made.
+    fn judge(fs: StoreFs, probe: impl FnOnce(&Path) -> io::Result<()>) -> Result<bool> {
+        judge_store_fs(fs, Path::new("/m"), Path::new("/nonexistent/m.img"), probe)
+    }
+
     /// A nested guest sees the host store as a FUSE mount. Setup refused it
     /// ("mounted but not btrfs"), so nested setup needed a `stat` wrapper that
     /// reported btrfs. A FUSE mount on which reflinks work is the host's btrfs
     /// and is the store.
     #[test]
     fn a_fuse_mount_that_clones_files_is_the_store() {
-        let usable = judge_store_fs(StoreFs::Fuse, Path::new("/m"), |_| Ok(())).unwrap();
+        let usable = judge(StoreFs::Fuse, |_| Ok(())).unwrap();
         assert!(usable);
     }
 
@@ -391,7 +398,7 @@ mod store_fs_tests {
     /// says how to set up a nested shared store.
     #[test]
     fn a_fuse_mount_that_cannot_clone_files_names_how_to_share_a_store() {
-        let err = judge_store_fs(StoreFs::Fuse, Path::new("/m"), |_| {
+        let err = judge(StoreFs::Fuse, |_| {
             Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
         })
         .unwrap_err()
@@ -403,8 +410,8 @@ mod store_fs_tests {
 
     #[test]
     fn btrfs_is_the_store_and_other_filesystems_are_not_probed() {
-        assert!(judge_store_fs(StoreFs::Btrfs, Path::new("/m"), no_probe).unwrap());
-        assert!(!judge_store_fs(StoreFs::Other, Path::new("/m"), no_probe).unwrap());
+        assert!(judge(StoreFs::Btrfs, no_probe).unwrap());
+        assert!(!judge(StoreFs::Other, no_probe).unwrap());
     }
 
     /// A container on a host with a btrfs or xfs disk keeps the store in its own files, with
@@ -412,9 +419,19 @@ mod store_fs_tests {
     #[test]
     fn an_overlay_holds_the_store_when_files_clone_on_it() {
         let overlay = store_fs_of(nix::sys::statfs::OVERLAYFS_SUPER_MAGIC);
-        assert!(judge_store_fs(overlay, Path::new("/m"), |_| Ok(())).unwrap());
+        assert!(judge(overlay, |_| Ok(())).unwrap());
         let refuse = |_: &Path| Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP));
-        assert!(!judge_store_fs(overlay, Path::new("/m"), refuse).unwrap());
+        assert!(!judge(overlay, refuse).unwrap());
+    }
+
+    /// A store in a loopback image that is not mounted is mounted again. The overlay under its
+    /// mount point is not taken for a new, empty store.
+    #[test]
+    fn an_overlay_does_not_stand_in_for_an_unmounted_store() {
+        let overlay = store_fs_of(nix::sys::statfs::OVERLAYFS_SUPER_MAGIC);
+        let image = tempfile::NamedTempFile::new().unwrap();
+        let unused = |_: &Path| Ok(());
+        assert!(!judge_store_fs(overlay, Path::new("/m"), image.path(), unused).unwrap());
     }
 
     /// The probe leaves nothing behind, success or failure. tmpfs and ext4
