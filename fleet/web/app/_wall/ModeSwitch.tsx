@@ -20,7 +20,7 @@ export function modeHref(mode: Mode, search: string): string {
 
 const noSubscribe = () => () => {};
 
-export function ModeSwitch({ current }: { current: Mode }) {
+export function ModeSwitch({ current, showStarts = true }: { current: Mode; showStarts?: boolean }) {
   // The server renders the plain addresses; the client then adds the rest of its query.
   const search = useSyncExternalStore(noSubscribe, () => window.location.search, () => "");
   const item = (mode: Mode, label: string) => (
@@ -37,7 +37,7 @@ export function ModeSwitch({ current }: { current: Mode }) {
         {item("potato", "Potato")}
         {item("windows", "Windows")}
         {item("minecraft", "Minecraft")}
-        {item("starts", "Starts")}
+        {showStarts && item("starts", "Starts")}
       </nav>
     </div>
   );

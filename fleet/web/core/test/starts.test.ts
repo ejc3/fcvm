@@ -683,4 +683,341 @@ describe("starts binary protocol", () => {
     expect([state.tiles[55]!.r, state.tiles[55]!.g, state.tiles[55]!.b]).toEqual([46, 196, 134]);
     expect(state.tiles[55]!.lastReceipt?.vmSeq).toBe(20);
   });
+
+  it("re-hydrates the board after reconnect even when mode and scene are unchanged", async () => {
+    let connCount = 0;
+    const sockets = new Set<Socket>();
+    const server: Server = createServer((_req, res) => res.writeHead(404).end());
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.on("close", () => sockets.delete(s));
+    });
+    const wss = new WebSocketServer({ noServer: true });
+    server.on("upgrade", (req, socket, head) => {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        connCount += 1;
+        const board = new Uint8Array(BOARD_TILES * 4);
+        if (connCount === 1) {
+          board[5 * 4] = 10;
+          board[5 * 4 + 1] = 20;
+          board[5 * 4 + 2] = 30;
+          ws.send(
+            encodeStreamFrame({
+              kind: "keyframe",
+              mode: "show",
+              flags: 0,
+              seq: 1,
+              baseUs: 5_000_000,
+              cols: BOARD_COLS,
+              rows: BOARD_ROWS,
+              sceneId: 1,
+              board,
+              lineages: [],
+            }),
+          );
+          setTimeout(() => ws.close(), 40);
+        } else {
+          board[5 * 4] = 46;
+          board[5 * 4 + 1] = 196;
+          board[5 * 4 + 2] = 134;
+          ws.send(
+            encodeStreamFrame({
+              kind: "keyframe",
+              mode: "show",
+              flags: 0,
+              seq: 10,
+              baseUs: 8_000_000,
+              cols: BOARD_COLS,
+              rows: BOARD_ROWS,
+              sceneId: 1,
+              board,
+              lineages: [],
+            }),
+          );
+        }
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as AddressInfo).port;
+    const client = new StartsClient(`ws://127.0.0.1:${port}/starts/v1`, null, 200);
+    client.start();
+    try {
+      const deadline = Date.now() + 4000;
+      while ((connCount < 2 || client.framesReceived < 2) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(connCount).toBeGreaterThanOrEqual(2);
+      expect(client.framesReceived).toBeGreaterThanOrEqual(2);
+      expect([
+        client.state.tiles[5]!.r,
+        client.state.tiles[5]!.g,
+        client.state.tiles[5]!.b,
+      ]).toEqual([46, 196, 134]);
+    } finally {
+      client.stop();
+      for (const s of sockets) s.destroy();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it("applies transition keyframe even if a Tick carrying the new mode arrived first", () => {
+    const state = createStartsState();
+    ingestStreamFrame(state, {
+      kind: "keyframe",
+      mode: "ping",
+      flags: 0,
+      seq: 1,
+      baseUs: 5_000_000,
+      cols: BOARD_COLS,
+      rows: BOARD_ROWS,
+      sceneId: 0,
+      board: new Uint8Array(BOARD_TILES * 4),
+      lineages: [],
+    });
+    // Buffer a Ping receipt for tile 20 (red) due at 5300 ms.
+    ingestStreamFrame(state, {
+      kind: "tick",
+      mode: "ping",
+      flags: 0,
+      seq: 2,
+      baseUs: 5_000_000,
+      records: [sampleRec({ tile: 20, r: 235, g: 75, b: 65, tStartDu: -36_210 })],
+    });
+    // A Tick carrying the new mode ("show") arrives BEFORE the transition keyframe (scene still 0).
+    ingestStreamFrame(state, {
+      kind: "tick",
+      mode: "show",
+      flags: 0,
+      seq: 3,
+      baseUs: 5_040_000,
+      records: [],
+    });
+    // Now the Show transition keyframe arrives with green tile 20 and sceneId 0.
+    const nextBoard = new Uint8Array(BOARD_TILES * 4);
+    nextBoard[20 * 4] = 46;
+    nextBoard[20 * 4 + 1] = 196;
+    nextBoard[20 * 4 + 2] = 134;
+    nextBoard[20 * 4 + 3] = 32;
+    ingestStreamFrame(state, {
+      kind: "keyframe",
+      mode: "show",
+      flags: 0,
+      seq: 4,
+      baseUs: 5_050_000,
+      cols: BOARD_COLS,
+      rows: BOARD_ROWS,
+      sceneId: 0,
+      board: nextBoard,
+      lineages: [],
+    });
+    expect([state.tiles[20]!.r, state.tiles[20]!.g, state.tiles[20]!.b]).toEqual([46, 196, 134]);
+    advancePlayout(state, 5_600);
+    expect(state.totalVerified).toBe(1);
+    expect([state.tiles[20]!.r, state.tiles[20]!.g, state.tiles[20]!.b]).toEqual([46, 196, 134]);
+  });
+
+  it("defers Remember phase-2 color reveal until receipt playout even when keyframe arrives before Tick", () => {
+    const state = createStartsState();
+    const remBoard0 = new Uint8Array(BOARD_TILES * 4);
+    remBoard0[30 * 4] = 10;
+    remBoard0[30 * 4 + 1] = 20;
+    remBoard0[30 * 4 + 2] = 30;
+    ingestStreamFrame(state, {
+      kind: "keyframe",
+      mode: "remember",
+      flags: 0,
+      seq: 1,
+      baseUs: 6_000_000,
+      cols: BOARD_COLS,
+      rows: BOARD_ROWS,
+      sceneId: 0,
+      board: remBoard0,
+      lineages: [],
+    });
+    // Routine phase-2 keyframe arrives BEFORE its Tick (pending queue is empty).
+    ingestStreamFrame(state, {
+      kind: "keyframe",
+      mode: "remember",
+      flags: 0,
+      seq: 2,
+      baseUs: 6_020_000,
+      cols: BOARD_COLS,
+      rows: BOARD_ROWS,
+      sceneId: 0,
+      board: remBoard0,
+      lineages: [
+        {
+          tile: 30,
+          r: 250,
+          g: 215,
+          b: 68,
+          phase: 2,
+          flags: 1,
+          gen: 2,
+          lastPid: 200,
+          prevPid: 100,
+          snapshotUs: 100_000,
+          chainPrefixHex: "0102030405060708",
+        },
+      ],
+    });
+    expect([state.tiles[30]!.r, state.tiles[30]!.g, state.tiles[30]!.b]).toEqual([10, 20, 30]);
+    expect(state.lineages.get(30)?.gen).toBe(2);
+
+    // Now the Tick arrives and reveals gold only at t_pong + D.
+    ingestStreamFrame(state, {
+      kind: "tick",
+      mode: "remember",
+      flags: 0,
+      seq: 3,
+      baseUs: 6_020_000,
+      records: [
+        sampleRec({
+          tile: 30,
+          r: 250,
+          g: 215,
+          b: 68,
+          gen: 2,
+          flags: REC_FLAG_VERIFIED_MAC | REC_FLAG_REMEMBER_GET_OK,
+          tStartDu: -36_210,
+        }),
+      ],
+    });
+    advancePlayout(state, 6_100);
+    expect([state.tiles[30]!.r, state.tiles[30]!.g, state.tiles[30]!.b]).toEqual([10, 20, 30]);
+    advancePlayout(state, 6_400);
+    expect([state.tiles[30]!.r, state.tiles[30]!.g, state.tiles[30]!.b]).toEqual([250, 215, 68]);
+  });
+
+  it("preserves phase-1 outline for a newer Remember restore while counting an older pending receipt", () => {
+    const state = createStartsState();
+    ingestStreamFrame(state, {
+      kind: "keyframe",
+      mode: "remember",
+      flags: 0,
+      seq: 1,
+      baseUs: 6_000_000,
+      cols: BOARD_COLS,
+      rows: BOARD_ROWS,
+      sceneId: 0,
+      board: new Uint8Array(BOARD_TILES * 4),
+      lineages: [],
+    });
+    // Gen 1 completed and its receipt is buffered in `pending` until 6300 ms.
+    ingestStreamFrame(state, {
+      kind: "tick",
+      mode: "remember",
+      flags: 0,
+      seq: 2,
+      baseUs: 6_000_000,
+      records: [
+        sampleRec({
+          tile: 30,
+          r: 235,
+          g: 75,
+          b: 65,
+          gen: 1,
+          vmSeq: 10,
+          flags: REC_FLAG_VERIFIED_MAC | REC_FLAG_REMEMBER_GET_OK,
+          tStartDu: -36_210,
+        }),
+      ],
+    });
+    // Before 6300 ms, gen 2 starts restoring from committed gen=1 (phase 1 outline).
+    ingestStreamFrame(state, {
+      kind: "keyframe",
+      mode: "remember",
+      flags: 0,
+      seq: 3,
+      baseUs: 6_050_000,
+      cols: BOARD_COLS,
+      rows: BOARD_ROWS,
+      sceneId: 0,
+      board: new Uint8Array(BOARD_TILES * 4),
+      lineages: [
+        {
+          tile: 30,
+          r: 235,
+          g: 75,
+          b: 65,
+          phase: 1,
+          flags: 0,
+          gen: 1,
+          lastPid: 100,
+          prevPid: 0,
+          snapshotUs: 0,
+          chainPrefixHex: "0102030405060708",
+        },
+      ],
+    });
+    // Phase-1 outline must be active immediately even though gen 1 receipt is pending.
+    expect(state.tiles[30]!.outlineOnly).toBe(true);
+
+    // Gen 1 receipt becomes due at 6300 ms: it must be counted, yet NOT clear gen 2's outline.
+    advancePlayout(state, 6_350);
+    expect(state.totalVerified).toBe(1);
+    expect(state.tiles[30]!.outlineOnly).toBe(true);
+
+    // Gen 2 completes and becomes due: outline clears and gen 2 color renders.
+    ingestStreamFrame(state, {
+      kind: "tick",
+      mode: "remember",
+      flags: 0,
+      seq: 4,
+      baseUs: 6_200_000,
+      records: [
+        sampleRec({
+          tile: 30,
+          r: 46,
+          g: 196,
+          b: 134,
+          gen: 2,
+          vmSeq: 20,
+          flags: REC_FLAG_VERIFIED_MAC | REC_FLAG_REMEMBER_GET_OK,
+          tStartDu: -36_210,
+        }),
+      ],
+    });
+    advancePlayout(state, 6_600);
+    expect(state.totalVerified).toBe(2);
+    expect(state.tiles[30]!.outlineOnly).toBe(false);
+    expect([state.tiles[30]!.r, state.tiles[30]!.g, state.tiles[30]!.b]).toEqual([46, 196, 134]);
+  });
+
+  it("preserves verified and failed receipt totals when pending playout queue overflows", () => {
+    const state = createStartsState();
+    const records: VmRecord[] = [];
+    for (let i = 0; i < 6005; i++) {
+      records.push(
+        sampleRec({
+          tile: i % BOARD_TILES,
+          vmSeq: i + 1,
+          flags: REC_FLAG_VERIFIED_MAC,
+          tStartDu: -36_210,
+        }),
+      );
+    }
+    for (let i = 0; i < 3; i++) {
+      records.push(
+        sampleRec({
+          tile: i,
+          vmSeq: 7000 + i,
+          flags: REC_FLAG_FAILED,
+          tStartDu: -36_210,
+        }),
+      );
+    }
+    ingestStreamFrame(state, {
+      kind: "tick",
+      mode: "ping",
+      flags: 0,
+      seq: 1,
+      baseUs: 10_000_000,
+      records,
+    });
+    expect(state.pending.length).toBeLessThanOrEqual(6000);
+    advancePlayout(state, 11_000);
+    expect(state.totalVerified).toBe(6005);
+    expect(state.totalFailed).toBe(3);
+  });
 });

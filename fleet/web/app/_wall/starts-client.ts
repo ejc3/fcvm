@@ -11,23 +11,27 @@ import {
   FIRST_LIVE_TRY,
   ingestStreamFrame,
   LIVE_OPEN_DEADLINE_MS,
+  markStartsReconnect,
   type LiveTry,
   type StartsEngineState,
   type StartsHudSnapshot,
   type StartsSubMode,
 } from "../../core/index.ts";
 
-/** Derive the `/starts/v1` WebSocket URL from the coordinator's `/live` URL. */
+/** Derive the `/starts/v1` WebSocket URL from either a `/starts/v1` or `/live` URL. */
 export function startsSocketUrl(coordUrl: string): string {
+  if (/\/starts\/v1(?:\?.*)?$/i.test(coordUrl)) return coordUrl.replace(/\?.*$/, "");
   return coordUrl.replace(/\/live(?:\?.*)?$/i, "/starts/v1");
 }
 
-/** Derive the `/starts/audit` HTTP URL from the coordinator's `/live` URL. */
+/** Derive the `/starts/audit` HTTP URL from either a `/starts/v1` or `/live` URL. */
 export function startsAuditUrl(coordUrl: string, secUnix: number): string {
-  return coordUrl
-    .replace(/^wss:/i, "https:")
-    .replace(/^ws:/i, "http:")
-    .replace(/\/live(?:\?.*)?$/i, `/starts/audit?sec=${Math.max(0, Math.floor(secUnix))}`);
+  const httpBase = coordUrl.replace(/^wss:/i, "https:").replace(/^ws:/i, "http:");
+  const query = `/starts/audit?sec=${Math.max(0, Math.floor(secUnix))}`;
+  if (/\/starts\/v1(?:\?.*)?$/i.test(httpBase)) {
+    return httpBase.replace(/\/starts\/v1(?:\?.*)?$/i, query);
+  }
+  return httpBase.replace(/\/live(?:\?.*)?$/i, query);
 }
 
 export class StartsClient {
@@ -51,6 +55,7 @@ export class StartsClient {
   rttMs: number | null = null;
   connected = false;
   framesReceived = 0;
+  private hasConnectedOnce = false;
 
   private hudListeners = new Set<() => void>();
   private hudCache: StartsHudSnapshot;
@@ -201,6 +206,10 @@ export class StartsClient {
         this.openTimer = null;
       }
       this.connected = true;
+      if (this.hasConnectedOnce) {
+        markStartsReconnect(this.state);
+      }
+      this.hasConnectedOnce = true;
       this.tryState = { index: this.tryState.index, failedInRow: 0 };
       this.bestRttMs = Number.POSITIVE_INFINITY;
       this.sendSync();

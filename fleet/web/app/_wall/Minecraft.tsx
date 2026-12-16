@@ -286,7 +286,7 @@ function Sheet({
   );
 }
 
-export function Minecraft({ coordUrl, directUrl }: { coordUrl: string; directUrl: string | null }) {
+export function Minecraft({ coordUrl, directUrl, showStarts = true }: { coordUrl: string; directUrl: string | null; showStarts?: boolean }) {
   // No frame streams: each tile is drawn from its own view socket.
   // This page shows Minecraft mode: it asks for the servers' status rows with its visibility.
   const client = useMemo(() => new WallClient(coordUrl, (st) => st.minecraft?.tiles ?? [], directUrl, true), [coordUrl, directUrl]);
@@ -771,7 +771,7 @@ export function Minecraft({ coordUrl, directUrl }: { coordUrl: string; directUrl
     <>
       <main className="win-page mc-page" data-testid="minecraft">
         <header className="top-bar">
-          <ModeSwitch current="minecraft" />
+          <ModeSwitch current="minecraft" showStarts={showStarts} />
           <div className="actions">
             <button type="button" className="btn quiet" disabled={view.resetAll.disabled || resetAllPending} onClick={() => void client.act("minecraft_reset", { all: true })} data-testid="mc-reset-all">
               {view.resetAll.label}

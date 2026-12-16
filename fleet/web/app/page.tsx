@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import { headers } from "next/headers";
 import { NO_FLEET } from "../core/index.ts";
-import { pageDirectLiveUrl, pageLiveUrl } from "../core/live-proxy.ts";
+import { pageDirectLiveUrl, pageDirectStartsUrl, pageLiveUrl, pageStartsUrl, startsProxy } from "../core/live-proxy.ts";
 import { Phones } from "./_wall/Phones.tsx";
 import { Potato } from "./_wall/Potato.tsx";
 import { Windows } from "./_wall/Windows.tsx";
@@ -26,8 +26,20 @@ export async function generateMetadata({ searchParams }: { searchParams: Promise
 
 export default async function Page({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }) {
   const h = await headers();
-  const coordUrl = pageLiveUrl(process.env, h.get("host"), h.get("x-forwarded-proto"));
+  const host = h.get("host");
+  const proto = h.get("x-forwarded-proto");
+  const coordUrl = pageLiveUrl(process.env, host, proto);
   const directUrl = coordUrl === process.env.FLEET_COORD_URL ? null : pageDirectLiveUrl(process.env);
+  const startsUrl = pageStartsUrl(process.env, host, proto);
+  const startsDirectUrl = startsProxy(process.env) !== null && host ? pageDirectStartsUrl(process.env) : null;
+  const showStarts = startsUrl !== "";
+  const { mode } = await searchParams;
+  if (mode === "starts") {
+    if (startsUrl === "") {
+      return <p style={{ padding: 24 }}>Starts demo backend is not configured (set FLEET_STARTS_URL).</p>;
+    }
+    return <Starts coordUrl={startsUrl} directUrl={startsDirectUrl} showStarts />;
+  }
   if (coordUrl === "") {
     return <p style={{ padding: 24 }}>{NO_FLEET}</p>;
   }
@@ -36,11 +48,9 @@ export default async function Page({ searchParams }: { searchParams: Promise<Rec
   // `?mode=phones` shows the phones, `?mode=potato` the potato game, `?mode=windows` the
   // Windows sandboxes and `?mode=minecraft` the Minecraft servers instead of the wall; anything
   // else is the wall.
-  const { mode } = await searchParams;
-  if (mode === "phones") return <Phones coordUrl={coordUrl} directUrl={directUrl} mediaUrl={mediaUrl} />;
-  if (mode === "potato") return <Potato coordUrl={coordUrl} directUrl={directUrl} />;
-  if (mode === "windows") return <Windows coordUrl={coordUrl} directUrl={directUrl} />;
-  if (mode === "minecraft") return <Minecraft coordUrl={coordUrl} directUrl={directUrl} />;
-  if (mode === "starts") return <Starts coordUrl={coordUrl} directUrl={directUrl} />;
-  return <Wall coordUrl={coordUrl} directUrl={directUrl} mediaUrl={mediaUrl} />;
+  if (mode === "phones") return <Phones coordUrl={coordUrl} directUrl={directUrl} mediaUrl={mediaUrl} showStarts={showStarts} />;
+  if (mode === "potato") return <Potato coordUrl={coordUrl} directUrl={directUrl} showStarts={showStarts} />;
+  if (mode === "windows") return <Windows coordUrl={coordUrl} directUrl={directUrl} showStarts={showStarts} />;
+  if (mode === "minecraft") return <Minecraft coordUrl={coordUrl} directUrl={directUrl} showStarts={showStarts} />;
+  return <Wall coordUrl={coordUrl} directUrl={directUrl} mediaUrl={mediaUrl} showStarts={showStarts} />;
 }

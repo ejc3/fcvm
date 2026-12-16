@@ -50,6 +50,8 @@ export interface TileFlapState {
   hasReceipt: boolean;
   /** True while Mode 2 lineage is restoring (empty outline until GET verifies state). */
   outlineOnly: boolean;
+  /** Committed generation whose phase-1 restore activated `outlineOnly` (cleared only by a receipt with `gen > outlineGen`). */
+  outlineGen: number | null;
   /** Latest full VM receipt for tap-to-inspect. */
   lastReceipt: InspectedVmReceipt | null;
 }
@@ -115,6 +117,11 @@ export interface StartsEngineState {
   accumBySec: Map<number, { digest: bigint; count: number }>;
   /** Coordinator unix second when the client first connected (pre-connect/connect seconds are partial). */
   connectedCoordSec: number | null;
+  /** True until the current WebSocket connection hydrates from its first keyframe. */
+  needsHydration: boolean;
+  /** Mode and scene of the last keyframe applied to `tiles`, independent of Tick/Summary metadata. */
+  appliedBoardMode: StartsSubMode | null;
+  appliedBoardSceneId: number | null;
   /** All 1,000 Solari split-flap tiles. */
   tiles: TileFlapState[];
   /** Active Mode 2 stateful lineages keyed by tile index. */
@@ -143,6 +150,7 @@ function emptyTile(): TileFlapState {
     goneAtMs: -1e9,
     hasReceipt: false,
     outlineOnly: false,
+    outlineGen: null,
     lastReceipt: null,
   };
 }
@@ -170,6 +178,9 @@ export function createStartsState(): StartsEngineState {
     digestsMismatched: 0,
     accumBySec: new Map(),
     connectedCoordSec: null,
+    needsHydration: true,
+    appliedBoardMode: null,
+    appliedBoardSceneId: null,
     tiles,
     lineages: new Map(),
     pending: [],
@@ -220,11 +231,14 @@ function toReceipt(baseUs: number, rec: VmRecord): InspectedVmReceipt {
   };
 }
 
+/** Mark the engine as reconnecting so the next keyframe re-hydrates `tiles` and resets partial-second digest suppression. */
+export function markStartsReconnect(state: StartsEngineState): void {
+  state.needsHydration = true;
+  state.connectedCoordSec = null;
+}
+
 /** Ingest one decoded binary stream frame into `state` (mutates in place for zero-GC 60 fps). */
 export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame): void {
-  const prevMode = state.mode;
-  const prevSceneId = state.sceneId;
-  const isInitialHydration = state.connectedCoordSec === null;
   const frameCoordMs = frame.baseUs / 1000;
   if (frameCoordMs > state.latestCoordMs) {
     state.latestCoordMs = frameCoordMs;
@@ -251,9 +265,14 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
       state.connectedCoordSec = Math.floor(frame.baseUs / 1_000_000);
     }
     const boardTransition =
-      isInitialHydration || prevMode !== frame.mode || prevSceneId !== frame.sceneId;
+      state.needsHydration ||
+      state.appliedBoardMode !== frame.mode ||
+      state.appliedBoardSceneId !== frame.sceneId;
     state.sceneId = frame.sceneId;
     if (boardTransition) {
+      state.needsHydration = false;
+      state.appliedBoardMode = frame.mode;
+      state.appliedBoardSceneId = frame.sceneId;
       // Mark buffered events from the superseded mode/scene as stale for board painting while
       // keeping them in `state.pending` so receipt accounting remains exact.
       for (let i = 0; i < state.pending.length; i++) {
@@ -273,6 +292,7 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
         tile.prevGlyph = tile.glyph;
         tile.flipAtMs = -1e9;
         tile.outlineOnly = false;
+        tile.outlineGen = null;
       }
       state.lineages.clear();
       for (const l of frame.lineages) {
@@ -280,8 +300,10 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
         if (frame.mode !== "remember") continue;
         const tile = state.tiles[l.tile];
         if (tile) {
-          tile.outlineOnly = l.phase === 1 && (l.flags & 1) === 0;
-          if (!tile.outlineOnly) {
+          const isRestoring = l.phase === 1 && (l.flags & 1) === 0;
+          tile.outlineOnly = isRestoring;
+          tile.outlineGen = isRestoring ? l.gen : null;
+          if (!isRestoring) {
             tile.r = l.r;
             tile.g = l.g;
             tile.b = l.b;
@@ -289,28 +311,17 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
         }
       }
     } else {
-      // Routine keyframe within the same mode/scene (e.g., Remember lineage metadata): do not
-      // jump tile colors ahead of buffered events waiting for their `t_pong + D` reveal time,
-      // and never apply Remember lineage visuals outside Remember mode.
-      const pendingTiles = new Set<number>();
-      for (let i = 0; i < state.pending.length; i++) {
-        const ev = state.pending[i]!;
-        if ((ev.rawFlags & REC_FLAG_STALE_BOARD) === 0) {
-          pendingTiles.add(ev.receipt.tile);
-        }
-      }
+      // Routine keyframe within the same mode/scene: update lineage metadata and apply phase-1
+      // restoring outlines immediately, but never reveal phase-2 colors early ahead of the
+      // receipt's `t_pong + D` playout reveal.
       state.lineages.clear();
       for (const l of frame.lineages) {
         state.lineages.set(l.tile, l);
         if (frame.mode !== "remember") continue;
         const tile = state.tiles[l.tile];
-        if (tile && !pendingTiles.has(l.tile)) {
-          tile.outlineOnly = l.phase === 1 && (l.flags & 1) === 0;
-          if (!tile.outlineOnly) {
-            tile.r = l.r;
-            tile.g = l.g;
-            tile.b = l.b;
-          }
+        if (tile && l.phase === 1 && (l.flags & 1) === 0) {
+          tile.outlineOnly = true;
+          tile.outlineGen = l.gen;
         }
       }
     }
@@ -365,9 +376,17 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
       rawFlags: rec.flags,
     });
   }
-  // Keep pending bounded if a tab was backgrounded for a long time.
+  // Keep pending animation work bounded if a tab was backgrounded, without dropping receipt counts.
   if (state.pending.length > 6000) {
-    state.pending.splice(0, state.pending.length - 6000);
+    const evicted = state.pending.splice(0, state.pending.length - 6000);
+    for (let i = 0; i < evicted.length; i++) {
+      const r = evicted[i]!.receipt;
+      if (r.failed || !r.verifiedMac) {
+        state.totalFailed += 1;
+      } else {
+        state.totalVerified += 1;
+      }
+    }
   }
 }
 
@@ -426,7 +445,18 @@ export function advancePlayout(state: StartsEngineState, playoutCoordMs: number)
     tile.flipAtMs = ev.revealAtMs;
     tile.goneAtMs = ev.revealAtMs + r.teardownUs / 1000;
     tile.hasReceipt = true;
-    tile.outlineOnly = state.mode === "remember" && !r.rememberGetOk;
+    if (state.mode === "remember") {
+      if (!r.rememberGetOk) {
+        tile.outlineOnly = true;
+        tile.outlineGen = r.gen;
+      } else if (tile.outlineGen === null || r.gen > tile.outlineGen) {
+        tile.outlineOnly = false;
+        tile.outlineGen = null;
+      }
+    } else {
+      tile.outlineOnly = false;
+      tile.outlineGen = null;
+    }
     tile.lastReceipt = r;
 
     state.waterfall.push(r);

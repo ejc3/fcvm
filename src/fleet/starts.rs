@@ -41,7 +41,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -148,10 +148,17 @@ async fn wait_child_with_timeout(
     }
 }
 
-/// Distinct generation-specific Remember snapshot tag so a failed or timed-out snapshot never
-/// overwrites the previous generation's checkpoint needed for retry.
-fn remember_gen_tag(base_tag: &str, lin_idx: usize, gen: u32) -> String {
-    format!("{base_tag}-lin-{lin_idx:02}-g{gen}")
+/// Distinct generation- and run-specific Remember snapshot tag so neither a failed snapshot nor
+/// another concurrent `starts-demo` sharing the same store and base can overwrite or delete an
+/// active lineage checkpoint.
+fn remember_gen_tag(base_tag: &str, run_id: &str, lin_idx: usize, gen: u32) -> String {
+    format!("{base_tag}-r{run_id}-lin-{lin_idx:02}-g{gen}")
+}
+
+/// True only for generated Remember checkpoint tags owned by this coordinator run (never the
+/// shared base tag or another coordinator's checkpoint).
+fn is_owned_remember_tag(base_tag: &str, run_id: &str, tag: &str) -> bool {
+    tag != base_tag && tag.starts_with(&format!("{base_tag}-r{run_id}-"))
 }
 
 /// Open Firecracker's host vsock UDS, send `CONNECT <port>\n`, and verify `OK `.
@@ -320,18 +327,26 @@ impl CompletedVm {
     }
 }
 
+/// Mode, scene, revision, board pixels, per-tile PONG ordering, lineages, and keyframe dirty flag
+/// serialized under one mutex so transitions, receipt classification, board writes, and keyframe
+/// snapshots cannot race.
+struct BoardState {
+    mode: StartsMode,
+    scene_id: u16,
+    rev: u64,
+    keyframe_dirty: bool,
+    board: Vec<u8>,
+    tile_order: Vec<(u64, u32)>,
+    lineages: Vec<LineageSummary>,
+}
+
 struct SharedEngine {
-    mode: AtomicU8,
-    scene_id: AtomicU16,
-    board_rev: AtomicU64,
+    board_state: Mutex<BoardState>,
     ram_disk: AtomicBool,
     audio_sync: AtomicBool,
-    keyframe_dirty: AtomicBool,
     seq: AtomicU64,
     vm_seq: AtomicU32,
     nonce_seq: AtomicU64,
-    board: Mutex<Vec<u8>>,
-    lineages: Mutex<Vec<LineageSummary>>,
     audit_by_sec: Mutex<BTreeMap<u64, Vec<VmRecord>>>,
     injected_tiles: Mutex<VecDeque<TileTarget>>,
     /// Per-lineage pending viewer colors stored outside each lineage's async mutex so clicks
@@ -353,17 +368,20 @@ impl SharedEngine {
             board[i * 4 + 3] = b' ';
         }
         Arc::new(Self {
-            mode: AtomicU8::new(StartsMode::Ping as u8),
-            scene_id: AtomicU16::new(0),
-            board_rev: AtomicU64::new(1),
+            board_state: Mutex::new(BoardState {
+                mode: StartsMode::Ping,
+                scene_id: 0,
+                rev: 1,
+                keyframe_dirty: false,
+                board,
+                tile_order: vec![(0, 0); BOARD_TILES],
+                lineages: Vec::new(),
+            }),
             ram_disk: AtomicBool::new(true),
             audio_sync: AtomicBool::new(false),
-            keyframe_dirty: AtomicBool::new(false),
             seq: AtomicU64::new(1),
             vm_seq: AtomicU32::new(1),
             nonce_seq: AtomicU64::new(0x517c_c1b7_2722_0a95),
-            board: Mutex::new(board),
-            lineages: Mutex::new(Vec::new()),
             audit_by_sec: Mutex::new(BTreeMap::new()),
             injected_tiles: Mutex::new(VecDeque::new()),
             remember_injected: Mutex::new(vec![None; REMEMBER_COUNT]),
@@ -374,15 +392,47 @@ impl SharedEngine {
     }
 
     fn mark_keyframe_dirty(&self) {
-        self.keyframe_dirty.store(true, Ordering::Release);
+        self.board_state.lock().unwrap().keyframe_dirty = true;
     }
 
-    fn advance_board_rev(&self) -> u64 {
-        self.board_rev.fetch_add(1, Ordering::AcqRel) + 1
+    /// Switch mode and advance `board_rev` only when `mode` actually changes.
+    fn set_mode(&self, mode: StartsMode) -> bool {
+        let mut st = self.board_state.lock().unwrap();
+        if st.mode == mode {
+            return false;
+        }
+        st.mode = mode;
+        st.rev += 1;
+        st.tile_order.fill((0, 0));
+        st.keyframe_dirty = true;
+        true
     }
 
+    /// Switch scene and advance `board_rev` only when `scene_id` actually changes.
+    fn set_scene(&self, scene_id: u16) -> bool {
+        let mut st = self.board_state.lock().unwrap();
+        if st.scene_id == scene_id {
+            return false;
+        }
+        st.scene_id = scene_id;
+        st.rev += 1;
+        st.tile_order.fill((0, 0));
+        st.keyframe_dirty = true;
+        true
+    }
+
+    #[cfg(test)]
     fn current_board_rev(&self) -> u64 {
-        self.board_rev.load(Ordering::Acquire)
+        self.board_state.lock().unwrap().rev
+    }
+
+    fn mode_scene_rev(&self) -> (StartsMode, u16, u64) {
+        let st = self.board_state.lock().unwrap();
+        (st.mode, st.scene_id, st.rev)
+    }
+
+    fn board_copy(&self) -> Vec<u8> {
+        self.board_state.lock().unwrap().board.clone()
     }
 
     fn queue_remember_color(&self, tile: u16, fallback_idx: usize, rgb: (u8, u8, u8)) {
@@ -396,6 +446,16 @@ impl SharedEngine {
     fn take_remember_color(&self, idx: usize) -> Option<(u8, u8, u8)> {
         let mut slots = self.remember_injected.lock().unwrap();
         slots.get_mut(idx).and_then(Option::take)
+    }
+
+    /// Requeue a viewer color after a failed Remember attempt only if no newer click replaced it.
+    fn restore_remember_color_if_empty(&self, idx: usize, rgb: (u8, u8, u8)) {
+        let mut slots = self.remember_injected.lock().unwrap();
+        if let Some(slot) = slots.get_mut(idx) {
+            if slot.is_none() {
+                *slot = Some(rgb);
+            }
+        }
     }
 
     fn begin_teardown(self: &Arc<Self>, pong_sec: u64) -> TeardownGuard {
@@ -413,19 +473,17 @@ impl SharedEngine {
     }
 
     fn upsert_lineage_and_broadcast(&self, summary: LineageSummary) {
-        {
-            let mut ls = self.lineages.lock().unwrap();
-            if let Some(slot) = ls.iter_mut().find(|l| l.tile == summary.tile) {
-                *slot = summary;
-            } else {
-                ls.push(summary);
-            }
+        let mut st = self.board_state.lock().unwrap();
+        if let Some(slot) = st.lineages.iter_mut().find(|l| l.tile == summary.tile) {
+            *slot = summary;
+        } else {
+            st.lineages.push(summary);
         }
-        self.mark_keyframe_dirty();
+        st.keyframe_dirty = true;
     }
 
     fn current_mode(&self) -> StartsMode {
-        StartsMode::from_u8(self.mode.load(Ordering::Relaxed)).unwrap_or(StartsMode::Ping)
+        self.board_state.lock().unwrap().mode
     }
 
     fn stream_flags(&self) -> u8 {
@@ -449,17 +507,19 @@ impl SharedEngine {
     }
 
     fn encode_keyframe_with_seq(&self, seq: u64, base_us: u64) -> Arc<Vec<u8>> {
-        let board = self.board.lock().unwrap().clone();
-        let lineages = self.lineages.lock().unwrap().clone();
+        let (mode, scene_id, board, lineages) = {
+            let st = self.board_state.lock().unwrap();
+            (st.mode, st.scene_id, st.board.clone(), st.lineages.clone())
+        };
         let frame = StreamFrame {
-            mode: self.current_mode(),
+            mode,
             flags: self.stream_flags(),
             seq,
             base_us,
             payload: StreamPayload::Keyframe {
                 cols: BOARD_COLS,
                 rows: BOARD_ROWS,
-                scene_id: self.scene_id.load(Ordering::Relaxed),
+                scene_id,
                 board,
                 lineages,
             },
@@ -470,6 +530,7 @@ impl SharedEngine {
 
 struct WorkerConfig {
     fcvm_bin: PathBuf,
+    run_id: String,
     snapshot: Option<String>,
     stores: Vec<(PathBuf, Arc<Semaphore>)>,
     remember_store: PathBuf,
@@ -876,13 +937,18 @@ async fn run_aggregator(engine: Arc<SharedEngine>, mut rx: mpsc::Receiver<Comple
         let base_us = unix_us_now();
         let wall_sec = base_us / 1_000_000;
         let open_fail_sec = wall_sec.max(last_emitted_sec + 1);
-        let cur_board_rev = engine.current_board_rev();
 
         let mut batch: Vec<VmRecord> = Vec::new();
         let mut rx_drained = true;
-        {
-            let mut board = engine.board.lock().unwrap();
+        // Serialize board_rev read, receipt classification, server-board PONG ordering, and
+        // keyframe snapshotting under a single `board_state` lock so a mode/scene transition
+        // can never publish superseded pixels in its transition keyframe.
+        let (mode, scene_id, keyframe_snapshot) = {
+            let mut st = engine.board_state.lock().unwrap();
             let mut audit = engine.audit_by_sec.lock().unwrap();
+            let cur_board_rev = st.rev;
+            let mode = st.mode;
+            let scene_id = st.scene_id;
             while let Ok(done) = rx.try_recv() {
                 let mut rec = done.rec;
                 rec.t_start_du = (done.t_start_us as i64 - base_us as i64)
@@ -916,11 +982,16 @@ async fn run_aggregator(engine: Arc<SharedEngine>, mut rx: mpsc::Receiver<Comple
                         }
                     }
                     if done.board_rev == cur_board_rev && (rec.tile as usize) < BOARD_TILES {
-                        let o = (rec.tile as usize) * 4;
-                        board[o] = rec.r;
-                        board[o + 1] = rec.g;
-                        board[o + 2] = rec.b;
-                        board[o + 3] = rec.glyph;
+                        let tile_idx = rec.tile as usize;
+                        let order = (t_pong_us, rec.vm_seq);
+                        if order >= st.tile_order[tile_idx] {
+                            st.tile_order[tile_idx] = order;
+                            let o = tile_idx * 4;
+                            st.board[o] = rec.r;
+                            st.board[o + 1] = rec.g;
+                            st.board[o + 2] = rec.b;
+                            st.board[o + 3] = rec.glyph;
+                        }
                     }
                     let audit_bucket = audit.entry(rec_sec).or_default();
                     audit_bucket.push(rec);
@@ -944,7 +1015,13 @@ async fn run_aggregator(engine: Arc<SharedEngine>, mut rx: mpsc::Receiver<Comple
                     break;
                 }
             }
-        }
+            let kf = if std::mem::take(&mut st.keyframe_dirty) {
+                Some((st.board.clone(), st.lineages.clone()))
+            } else {
+                None
+            };
+            (mode, scene_id, kf)
+        };
 
         let mut pending_summaries: Vec<SecondSummary> = Vec::new();
         if rx_drained {
@@ -953,7 +1030,6 @@ async fn run_aggregator(engine: Arc<SharedEngine>, mut rx: mpsc::Receiver<Comple
                 .checked_div(1_000_000)
                 .unwrap_or(0)
                 .saturating_sub(1);
-            let scene_id = engine.scene_id.load(Ordering::Relaxed);
             let next_start = last_emitted_sec + 1;
             for sec in next_start..=close_up_to {
                 if engine.has_active_teardown_at_or_before(sec) {
@@ -965,13 +1041,22 @@ async fn run_aggregator(engine: Arc<SharedEngine>, mut rx: mpsc::Receiver<Comple
             }
         }
 
-        let mode = engine.current_mode();
         let flags = engine.stream_flags();
-        if engine.keyframe_dirty.swap(false, Ordering::AcqRel) {
-            let seq = engine.seq.fetch_add(1, Ordering::Relaxed);
-            let _ = engine
-                .tx
-                .send(engine.encode_keyframe_with_seq(seq, base_us));
+        if let Some((board, lineages)) = keyframe_snapshot {
+            let frame = StreamFrame {
+                mode,
+                flags,
+                seq: engine.seq.fetch_add(1, Ordering::Relaxed),
+                base_us,
+                payload: StreamPayload::Keyframe {
+                    cols: BOARD_COLS,
+                    rows: BOARD_ROWS,
+                    scene_id,
+                    board,
+                    lineages,
+                },
+            };
+            let _ = engine.tx.send(Arc::new(frame.encode()));
         }
         if !batch.is_empty() {
             let frame = StreamFrame {
@@ -996,6 +1081,71 @@ async fn run_aggregator(engine: Arc<SharedEngine>, mut rx: mpsc::Receiver<Comple
     }
 }
 
+/// Per-session Show delta tracker so returning to Show (including Paint `scene_id == 4`) after
+/// visiting another mode discards stale queued deltas and recomputes fresh deltas against the
+/// current board.
+struct ShowSessionState {
+    last_show_rev: u64,
+    last_scene_id: u16,
+    show_step: u32,
+    last_advance: Instant,
+    pending: VecDeque<TileTarget>,
+}
+
+impl ShowSessionState {
+    fn new() -> Self {
+        Self {
+            last_show_rev: 0,
+            last_scene_id: u16::MAX,
+            show_step: 0,
+            last_advance: Instant::now(),
+            pending: VecDeque::new(),
+        }
+    }
+
+    fn refresh(&mut self, board_rev: u64, scene_id: u16, cur_board: &[u8], min_pending: usize) {
+        if board_rev != self.last_show_rev || scene_id != self.last_scene_id {
+            self.last_show_rev = board_rev;
+            self.last_scene_id = scene_id;
+            self.show_step = 0;
+            self.pending.clear();
+            let target_buf = render_scene_frame(scene_id, 0);
+            for d in diff_board_frames(cur_board, &target_buf) {
+                if self.pending.len() >= SHOW_PENDING_CAP {
+                    break;
+                }
+                self.pending.push_back(TileTarget {
+                    tile: d.tile,
+                    r: d.r,
+                    g: d.g,
+                    b: d.b,
+                    glyph: d.glyph,
+                });
+            }
+            self.last_advance = Instant::now();
+        } else if scene_id != 4
+            && self.pending.len() < min_pending
+            && self.last_advance.elapsed() >= Duration::from_millis(200)
+        {
+            self.show_step = self.show_step.wrapping_add(1);
+            self.last_advance = Instant::now();
+            let target_buf = render_scene_frame(scene_id, self.show_step);
+            for d in diff_board_frames(cur_board, &target_buf) {
+                if self.pending.len() >= SHOW_PENDING_CAP {
+                    break;
+                }
+                self.pending.push_back(TileTarget {
+                    tile: d.tile,
+                    r: d.r,
+                    g: d.g,
+                    b: d.b,
+                    glyph: d.glyph,
+                });
+            }
+        }
+    }
+}
+
 /// Paced launcher dispatching `rate` starts/s across all configured stores in Ping and Show
 /// modes (acquiring admission credits BEFORE spawning tasks), and driving serialized stateful
 /// `RESTORE -> GET -> SET -> SNAPSHOT --stop` lineages in Remember mode.
@@ -1011,10 +1161,7 @@ async fn run_launcher(
     let mut sweep_tile: u16 = 0;
     let mut store_rr: usize = 0;
     let mut frac_accum: u32 = 0;
-    let mut show_step: u32 = 0;
-    let mut last_scene_id: u16 = u16::MAX;
-    let mut last_show_advance = Instant::now();
-    let mut show_pending: VecDeque<TileTarget> = VecDeque::new();
+    let mut show_state = ShowSessionState::new();
     let base_snap = cfg
         .snapshot
         .clone()
@@ -1035,15 +1182,16 @@ async fn run_launcher(
                 chain: CHAIN_ZERO,
                 last_pid: 0,
                 prev_pid: 0,
-                sim_guest: None,
+                sim_checkpoint: None,
+                #[cfg(test)]
+                sim_drop_next_set_reply: false,
             }))
         })
         .collect();
 
     loop {
         tick.tick().await;
-        let mode = engine.current_mode();
-        let board_rev = engine.current_board_rev();
+        let (mode, scene_id, board_rev) = engine.mode_scene_rev();
         let count = tick_dispatch_count(rate, &mut frac_accum);
 
         match mode {
@@ -1090,67 +1238,28 @@ async fn run_launcher(
                 }
             }
             StartsMode::Show => {
-                let scene_id = engine.scene_id.load(Ordering::Relaxed);
                 let armed =
                     engine.audio_sync.load(Ordering::Relaxed) && (scene_id == 1 || scene_id == 3);
-                if scene_id != last_scene_id {
-                    last_scene_id = scene_id;
-                    show_step = 0;
-                    show_pending.clear();
-                    let cur = engine.board.lock().unwrap().clone();
-                    let target_buf = render_scene_frame(scene_id, 0);
-                    for d in diff_board_frames(&cur, &target_buf) {
-                        if show_pending.len() >= SHOW_PENDING_CAP {
-                            break;
-                        }
-                        show_pending.push_back(TileTarget {
-                            tile: d.tile,
-                            r: d.r,
-                            g: d.g,
-                            b: d.b,
-                            glyph: d.glyph,
-                        });
-                    }
-                    last_show_advance = Instant::now();
-                } else if scene_id != 4
-                    && show_pending.len() < count as usize
-                    && last_show_advance.elapsed() >= Duration::from_millis(200)
-                {
-                    show_step = show_step.wrapping_add(1);
-                    last_show_advance = Instant::now();
-                    let cur = engine.board.lock().unwrap().clone();
-                    let target_buf = render_scene_frame(scene_id, show_step);
-                    for d in diff_board_frames(&cur, &target_buf) {
-                        if show_pending.len() >= SHOW_PENDING_CAP {
-                            break;
-                        }
-                        show_pending.push_back(TileTarget {
-                            tile: d.tile,
-                            r: d.r,
-                            g: d.g,
-                            b: d.b,
-                            glyph: d.glyph,
-                        });
-                    }
-                }
+                let cur = engine.board_copy();
+                show_state.refresh(board_rev, scene_id, &cur, count as usize);
                 {
                     let mut q = engine.injected_tiles.lock().unwrap();
                     while let Some(t) = q.pop_front() {
-                        if show_pending.len() >= SHOW_PENDING_CAP {
-                            show_pending.pop_front();
+                        if show_state.pending.len() >= SHOW_PENDING_CAP {
+                            show_state.pending.pop_front();
                         }
-                        show_pending.push_back(t);
+                        show_state.pending.push_back(t);
                     }
                 }
-                let dispatch = show_pending.len().min(count as usize);
+                let dispatch = show_state.pending.len().min(count as usize);
                 for _ in 0..dispatch {
-                    // Acquire credit BEFORE popping from `show_pending` so overloaded ticks leave
-                    // remaining scene deltas queued instead of spawning waiting tasks.
+                    // Acquire credit BEFORE popping from `show_state.pending` so overloaded ticks
+                    // leave remaining scene deltas queued instead of spawning waiting tasks.
                     let Some((store_slot, permit)) = try_acquire_store_permit(&cfg, &mut store_rr)
                     else {
                         break;
                     };
-                    let Some(target) = show_pending.pop_front() else {
+                    let Some(target) = show_state.pending.pop_front() else {
                         drop(permit);
                         break;
                     };
@@ -1222,36 +1331,57 @@ async fn run_launcher(
     }
 }
 
-/// Independent per-lineage simulated Unix guest server (used only when `--sim-unix-sock` is set)
-/// so each of the 36 Remember lineages verifies `GET` before `SET` against its own RAM and disk
-/// state with zero cross-lineage interference.
+/// Committed RAM + optional disk state for a simulated Remember lineage so each attempt stages
+/// `GET`/`SET` against a disposable copy and commits only after the `SET` reply passes validation.
+#[derive(Clone)]
+struct SimRememberCheckpoint {
+    state: GuestState,
+    disk_bytes: Option<Vec<u8>>,
+}
+
+/// Disposable per-attempt simulated Unix guest server (used only when `--sim-unix-sock` is set).
+/// Dropping it without committing discards staged RAM and disk mutations so generation `N`
+/// remains retryable after any missing, late, or invalid `SET` reply.
 struct SimRememberGuest {
     _dir: tempfile::TempDir,
     sock_path: PathBuf,
+    state_file: PathBuf,
+    state: Arc<Mutex<GuestState>>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl SimRememberGuest {
-    fn start(key: [u8; 32], pid: u32) -> Result<Self> {
+    fn from_checkpoint(cp: &SimRememberCheckpoint, drop_set_reply: bool) -> Result<Self> {
         let dir = tempfile::tempdir()?;
         let sock_path = dir.path().join("lin.sock");
         let state_file = dir.path().join("color");
+        if let Some(bytes) = &cp.disk_bytes {
+            std::fs::write(&state_file, bytes)?;
+        }
         let listener = UnixListener::bind(&sock_path)?;
-        let state = Arc::new(Mutex::new(GuestState::new(key, pid)));
+        let state = Arc::new(Mutex::new(cp.state.clone()));
+        let task_state = Arc::clone(&state);
+        let task_sf = state_file.clone();
         let task = tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
-                let st = Arc::clone(&state);
-                let sf = state_file.clone();
+                let st = Arc::clone(&task_state);
+                let sf = task_sf.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; GUEST_FRAME_LEN];
                     while stream.read_exact(&mut buf).await.is_ok() {
                         let Ok(req) = GuestReq::decode(&buf) else {
                             break;
                         };
+                        let is_set = req.op == fleet_starts::OP_SET;
                         let reply = st.lock().unwrap().handle(req, 100, Some(&sf));
+                        if drop_set_reply && is_set {
+                            // Simulate an unacknowledged SET: guest mutated its staged state
+                            // before the reply was lost/timed out.
+                            break;
+                        }
                         if stream.write_all(&reply.encode()).await.is_err() {
                             break;
                         }
@@ -1262,14 +1392,45 @@ impl SimRememberGuest {
         Ok(Self {
             _dir: dir,
             sock_path,
+            state_file,
+            state,
             task,
         })
+    }
+
+    fn snapshot(&self) -> SimRememberCheckpoint {
+        let state = self.state.lock().unwrap().clone();
+        let disk_bytes = std::fs::read(&self.state_file).ok();
+        SimRememberCheckpoint { state, disk_bytes }
     }
 }
 
 impl Drop for SimRememberGuest {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+/// RAII reservation of a viewer-injected Remember color: consumes the color only when `commit()`
+/// is called; otherwise restores it if no newer click replaced the slot.
+struct RememberColorLease {
+    engine: Arc<SharedEngine>,
+    lin_idx: usize,
+    color: Option<(u8, u8, u8)>,
+}
+
+impl RememberColorLease {
+    fn commit(&mut self) {
+        self.color = None;
+    }
+}
+
+impl Drop for RememberColorLease {
+    fn drop(&mut self) {
+        if let Some(rgb) = self.color.take() {
+            self.engine
+                .restore_remember_color_if_empty(self.lin_idx, rgb);
+        }
     }
 }
 
@@ -1286,7 +1447,9 @@ struct RememberLineage {
     chain: [u8; 32],
     last_pid: u32,
     prev_pid: u32,
-    sim_guest: Option<SimRememberGuest>,
+    sim_checkpoint: Option<SimRememberCheckpoint>,
+    #[cfg(test)]
+    sim_drop_next_set_reply: bool,
 }
 
 /// Execute one serialized stateful `RESTORE -> GET(verify old state) -> SET(new color) ->
@@ -1309,9 +1472,14 @@ async fn execute_remember_step(
     let tile = lin.tile;
     let lin_idx = lin.idx;
     let next_gen = lin.gen + 1;
-    let (next_r, next_g, next_b) = engine
-        .take_remember_color(lin_idx)
-        .unwrap_or_else(|| PALETTE[(next_gen as usize + lin_idx) % PALETTE.len()]);
+    let taken_color = engine.take_remember_color(lin_idx);
+    let mut color_lease = RememberColorLease {
+        engine: Arc::clone(engine),
+        lin_idx,
+        color: taken_color,
+    };
+    let (next_r, next_g, next_b) =
+        taken_color.unwrap_or_else(|| PALETTE[(next_gen as usize + lin_idx) % PALETTE.len()]);
     let next_glyph = b'0' + (next_gen % 10) as u8;
     let next_color_rgb =
         ((u32::from(next_r)) << 16) | ((u32::from(next_g)) << 8) | u32::from(next_b);
@@ -1344,22 +1512,27 @@ async fn execute_remember_step(
     let prev_color_rgb = ((u32::from(lin.r)) << 16) | ((u32::from(lin.g)) << 8) | u32::from(lin.b);
     let prev_chain_prefix: [u8; 8] = lin.chain[..8].try_into().unwrap();
 
-    // Non-KVM simulated Unix path: independent per-lineage guest state, verifying GET BEFORE SET
-    // and then verifying SET's reply before committing the new generation.
+    // Non-KVM simulated Unix path: stage each attempt against a disposable copy of the committed
+    // RAM + disk checkpoint, committing only after SET's reply passes all checks within lease.
     if cfg.sim_unix_sock.is_some() {
-        if lin.sim_guest.is_none() {
-            match SimRememberGuest::start(cfg.guest_key, 20_000 + lin_idx as u32) {
-                Ok(g) => lin.sim_guest = Some(g),
-                Err(_) => {
-                    return CompletedVm::failed(
-                        t_start_us,
-                        board_rev,
-                        failed_record(target, vm_seq, 0, nonce_get),
-                    );
-                }
-            }
-        }
-        let sock_path = lin.sim_guest.as_ref().unwrap().sock_path.clone();
+        #[cfg(test)]
+        let drop_set_reply = std::mem::take(&mut lin.sim_drop_next_set_reply);
+        #[cfg(not(test))]
+        let drop_set_reply = false;
+        let committed = lin
+            .sim_checkpoint
+            .get_or_insert_with(|| SimRememberCheckpoint {
+                state: GuestState::new(cfg.guest_key, 20_000 + lin_idx as u32),
+                disk_bytes: None,
+            });
+        let Ok(staged) = SimRememberGuest::from_checkpoint(committed, drop_set_reply) else {
+            return CompletedVm::failed(
+                t_start_us,
+                board_rev,
+                failed_record(target, vm_seq, 0, nonce_get),
+            );
+        };
+        let sock_path = staged.sock_path.clone();
         let t_ping = Instant::now();
         let remaining = lease_deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -1430,6 +1603,10 @@ async fn execute_remember_step(
                 failed_record(target, vm_seq, 0, nonce_set),
             );
         }
+
+        // Commit the verified staged checkpoint and consume the queued color.
+        lin.sim_checkpoint = Some(staged.snapshot());
+        color_lease.commit();
 
         let disk_ok = (check_disk && (gr.flags & REPLY_FLAG_DISK_VERIFIED) != 0)
             || (!check_disk && persist_disk && (sr.flags & REPLY_FLAG_DISK_PERSISTED) != 0);
@@ -1503,7 +1680,7 @@ async fn execute_remember_step(
     };
     let vsock_sock = vsock_tmp.path().join("vsock.sock");
     let vm_name = format!("starts-lin-{lin_idx:02}-g{next_gen}-{vm_seq}");
-    let next_tag = remember_gen_tag(&lin.base_tag, lin_idx, next_gen);
+    let next_tag = remember_gen_tag(&lin.base_tag, &cfg.run_id, lin_idx, next_gen);
 
     let mut run_cmd = Command::new(&cfg.fcvm_bin);
     run_cmd
@@ -1751,10 +1928,12 @@ async fn execute_remember_step(
 
     if !snap_ok {
         terminate_and_reap(&mut child, HELPER_REAP_GRACE).await;
-        // Best-effort cleanup of any partially published `next_tag`, keeping `lin.snapshot_tag`
-        // intact for retry.
-        let partial_dir = cfg.remember_store.join("snapshots").join(&next_tag);
-        let _ = crate::storage::disk::remove_snapshot_dir(&partial_dir).await;
+        // Best-effort cleanup of any partially published `next_tag` owned by this run, keeping
+        // `lin.snapshot_tag` intact for retry.
+        if is_owned_remember_tag(&lin.base_tag, &cfg.run_id, &next_tag) {
+            let partial_dir = cfg.remember_store.join("snapshots").join(&next_tag);
+            let _ = crate::storage::disk::remove_snapshot_dir(&partial_dir).await;
+        }
         return CompletedVm::failed(
             t_start_us,
             board_rev,
@@ -1776,10 +1955,11 @@ async fn execute_remember_step(
         .min(u32::MAX as u128) as u32;
     rec.d_gone_us = snap_us;
 
-    // Commit the new checkpoint tag and retire the previous generation's checkpoint (never the
-    // shared base snapshot).
+    // Commit the new checkpoint tag, consume the queued color, and retire the previous
+    // generation's checkpoint owned by this run (never the shared base snapshot).
+    color_lease.commit();
     let prev_tag = std::mem::replace(&mut lin.snapshot_tag, next_tag);
-    if prev_tag != lin.base_tag {
+    if is_owned_remember_tag(&lin.base_tag, &cfg.run_id, &prev_tag) {
         let old_dir = cfg.remember_store.join("snapshots").join(&prev_tag);
         let _ = crate::storage::disk::remove_snapshot_dir(&old_dir).await;
     }
@@ -1943,17 +2123,13 @@ async fn serve_ws(socket: WebSocket, engine: Arc<SharedEngine>) {
                         _ => None,
                     };
                     if let Some(mode) = parsed {
-                        engine.mode.store(mode as u8, Ordering::Relaxed);
-                        engine.advance_board_rev();
-                        engine.mark_keyframe_dirty();
+                        engine.set_mode(mode);
                     }
                 }
             }
             Some("scene") => {
                 if let Some(id) = val.get("scene_id").and_then(|v| v.as_u64()) {
-                    engine.scene_id.store(id as u16, Ordering::Relaxed);
-                    engine.advance_board_rev();
-                    engine.mark_keyframe_dirty();
+                    engine.set_scene(id as u16);
                 }
             }
             Some("ram_disk") => {
@@ -2043,8 +2219,10 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
     let remember_sem = Arc::new(Semaphore::new(args.max_inflight_per_store.clamp(1, 12)));
     let fcvm_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("fcvm"));
     let engine = SharedEngine::new(stores.len().max(1) as u16);
+    let run_id = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
     let cfg = Arc::new(WorkerConfig {
         fcvm_bin,
+        run_id,
         snapshot: args.snapshot,
         stores,
         remember_store,
@@ -2083,6 +2261,7 @@ mod tests {
     ) -> Arc<WorkerConfig> {
         Arc::new(WorkerConfig {
             fcvm_bin: PathBuf::from("fcvm"),
+            run_id: "testrun0".to_string(),
             snapshot: None,
             stores: vec![(dir.to_path_buf(), Arc::new(Semaphore::new(max_inflight)))],
             remember_store: dir.to_path_buf(),
@@ -2506,13 +2685,18 @@ mod tests {
     }
 
     #[test]
-    fn remember_next_snapshot_tag_is_distinct_per_generation_and_preserves_base() {
+    fn remember_next_snapshot_tag_is_distinct_per_generation_and_run_and_preserves_base() {
         let base = "starts-base";
-        let g1 = remember_gen_tag(base, 4, 1);
-        let g2 = remember_gen_tag(base, 4, 2);
-        assert_ne!(g1, base);
-        assert_ne!(g2, base);
-        assert_ne!(g1, g2);
+        let g1_a = remember_gen_tag(base, "aaaa1111", 4, 1);
+        let g2_a = remember_gen_tag(base, "aaaa1111", 4, 2);
+        let g1_b = remember_gen_tag(base, "bbbb2222", 4, 1);
+        assert_ne!(g1_a, base);
+        assert_ne!(g2_a, base);
+        assert_ne!(g1_a, g2_a);
+        assert_ne!(g1_a, g1_b);
+        assert!(is_owned_remember_tag(base, "aaaa1111", &g1_a));
+        assert!(!is_owned_remember_tag(base, "aaaa1111", base));
+        assert!(!is_owned_remember_tag(base, "aaaa1111", &g1_b));
     }
 
     #[tokio::test]
@@ -2534,7 +2718,8 @@ mod tests {
             chain: CHAIN_ZERO,
             last_pid: 0,
             prev_pid: 0,
-            sim_guest: None,
+            sim_checkpoint: None,
+            sim_drop_next_set_reply: false,
         }));
         let lin1 = Arc::new(tokio::sync::Mutex::new(RememberLineage {
             idx: 1,
@@ -2549,7 +2734,8 @@ mod tests {
             chain: CHAIN_ZERO,
             last_pid: 0,
             prev_pid: 0,
-            sim_guest: None,
+            sim_checkpoint: None,
+            sim_drop_next_set_reply: false,
         }));
 
         for expected_gen in 1..=3u32 {
@@ -2597,15 +2783,15 @@ mod tests {
         let mut sub = engine.tx.subscribe();
 
         let old_rev = engine.current_board_rev();
-        // Paint tile 5 green in the current board, then advance board_rev (scene switch).
+        // Paint tile 5 green in the current board, then switch scene (advancing board_rev).
         {
-            let mut b = engine.board.lock().unwrap();
-            b[5 * 4] = 46;
-            b[5 * 4 + 1] = 196;
-            b[5 * 4 + 2] = 134;
-            b[5 * 4 + 3] = b'G';
+            let mut st = engine.board_state.lock().unwrap();
+            st.board[5 * 4] = 46;
+            st.board[5 * 4 + 1] = 196;
+            st.board[5 * 4 + 2] = 134;
+            st.board[5 * 4 + 3] = b'G';
         }
-        engine.advance_board_rev();
+        assert!(engine.set_scene(1));
 
         let now_us = unix_us_now();
         let stale = CompletedVm {
@@ -2634,20 +2820,40 @@ mod tests {
         };
         rec_tx.send(stale).await.unwrap();
 
-        let raw = tokio::time::timeout(Duration::from_secs(2), sub.recv())
-            .await
-            .expect("tick timeout")
-            .unwrap();
-        let frame = StreamFrame::decode(&raw).unwrap();
-        match frame.payload {
-            StreamPayload::Tick(recs) => {
-                assert_eq!(recs.len(), 1);
-                assert_ne!(recs[0].flags & REC_FLAG_STALE_BOARD, 0);
+        let mut saw_keyframe_green = false;
+        let mut saw_stale_tick = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && (!saw_keyframe_green || !saw_stale_tick) {
+            let raw = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+                .await
+                .expect("frame timeout")
+                .unwrap();
+            let frame = StreamFrame::decode(&raw).unwrap();
+            match frame.payload {
+                StreamPayload::Keyframe { board, .. } => {
+                    assert_eq!(
+                        (
+                            board[5 * 4],
+                            board[5 * 4 + 1],
+                            board[5 * 4 + 2],
+                            board[5 * 4 + 3]
+                        ),
+                        (46, 196, 134, b'G'),
+                        "transition keyframe must never contain superseded receipt pixels"
+                    );
+                    saw_keyframe_green = true;
+                }
+                StreamPayload::Tick(recs) => {
+                    assert_eq!(recs.len(), 1);
+                    assert_ne!(recs[0].flags & REC_FLAG_STALE_BOARD, 0);
+                    saw_stale_tick = true;
+                }
+                _ => {}
             }
-            other => panic!("expected Tick, got {other:?}"),
         }
+        assert!(saw_keyframe_green && saw_stale_tick);
         // Server board tile 5 must still hold the newer scene's green pixel, not stale red.
-        let b = engine.board.lock().unwrap();
+        let b = engine.board_copy();
         assert_eq!(
             (b[5 * 4], b[5 * 4 + 1], b[5 * 4 + 2], b[5 * 4 + 3]),
             (46, 196, 134, b'G')
@@ -2728,13 +2934,302 @@ mod tests {
             .beat_err_us
             .expect("armed cycle must measure beat error");
 
-        // Verify SecBucket reports the measured beat error rather than hardcoding 0.
+        // Verify SecBucket reports the exact single measured beat error rather than masking it
+        // with extra synthetic samples.
         let mut bucket = SecBucket::new();
         bucket.beat_errs.push(measured_err);
-        bucket.beat_errs.push(420);
-        bucket.beat_errs.push(-1500);
         let summary = bucket.into_summary(1_700_000_000, 1, 1);
-        assert_ne!(summary.beat_err_p99_us, 0);
+        assert_eq!(summary.beat_err_p50_us, measured_err);
+        assert_eq!(summary.beat_err_p99_us, measured_err);
         server_task.abort();
+    }
+
+    #[test]
+    fn sec_bucket_reports_exact_single_beat_error_and_magnitude_percentiles() {
+        let mut single = SecBucket::new();
+        single.beat_errs.push(-735);
+        let s1 = single.into_summary(1_700_000_000, 1, 1);
+        assert_eq!(s1.beat_err_p50_us, -735);
+        assert_eq!(s1.beat_err_p99_us, -735);
+
+        let mut multi = SecBucket::new();
+        multi.beat_errs.push(420);
+        multi.beat_errs.push(-1500);
+        multi.beat_errs.push(100);
+        let s2 = multi.into_summary(1_700_000_001, 1, 1);
+        assert_eq!(s2.beat_err_p50_us, 420);
+        assert_eq!(s2.beat_err_p99_us, -1500);
+    }
+
+    #[test]
+    fn repeated_mode_and_scene_selections_keep_board_rev_unchanged() {
+        let engine = SharedEngine::new(1);
+        let rev0 = engine.current_board_rev();
+        assert!(!engine.set_mode(StartsMode::Ping));
+        assert!(!engine.set_scene(0));
+        assert_eq!(engine.current_board_rev(), rev0);
+
+        assert!(engine.set_mode(StartsMode::Show));
+        let rev1 = engine.current_board_rev();
+        assert_eq!(rev1, rev0 + 1);
+        assert!(!engine.set_mode(StartsMode::Show));
+        assert_eq!(engine.current_board_rev(), rev1);
+
+        assert!(engine.set_scene(4));
+        let rev2 = engine.current_board_rev();
+        assert_eq!(rev2, rev1 + 1);
+        assert!(!engine.set_scene(4));
+        assert_eq!(engine.current_board_rev(), rev2);
+    }
+
+    #[test]
+    fn show_session_rebuilds_paint_deltas_after_leaving_and_returning() {
+        let mut show = ShowSessionState::new();
+        let paint_base = render_scene_frame(4, 0);
+        // Enter Paint (scene 4, rev 2) on a board already matching Paint -> no pending deltas.
+        show.refresh(2, 4, &paint_base, 20);
+        assert!(show.pending.is_empty());
+
+        // Switch to Ping (rev 3) which mutates tile 10, then return to Show/Paint (rev 4).
+        let mut mutated = paint_base.clone();
+        mutated[10 * 4] = 235;
+        mutated[10 * 4 + 1] = 75;
+        mutated[10 * 4 + 2] = 65;
+        show.refresh(4, 4, &mutated, 20);
+        assert!(
+            show.pending.iter().any(|t| t.tile == 10),
+            "returning to Show/Paint with a new board_rev must rebuild deltas for tiles changed by Ping"
+        );
+    }
+
+    #[tokio::test]
+    async fn sim_remember_remains_retryable_after_unacknowledged_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SharedEngine::new(1);
+        let cfg = test_cfg(dir.path(), Some(dir.path().join("unused.sock")), 4, 2000);
+        let tile = remember_tile_index(0);
+        let lin = Arc::new(tokio::sync::Mutex::new(RememberLineage {
+            idx: 0,
+            tile,
+            snapshot_tag: "base".into(),
+            base_tag: "base".into(),
+            gen: 0,
+            r: 0,
+            g: 0,
+            b: 0,
+            disk_persisted: false,
+            chain: CHAIN_ZERO,
+            last_pid: 0,
+            prev_pid: 0,
+            sim_checkpoint: None,
+            sim_drop_next_set_reply: false,
+        }));
+
+        // Gen 1 commits normally (with disk persistence).
+        let p1 = cfg.remember_sem.clone().try_acquire_owned().unwrap();
+        let d1 = execute_remember_step(
+            &engine,
+            &cfg,
+            p1,
+            lin.clone().lock_owned().await,
+            1,
+            1,
+            engine.next_nonce(),
+            engine.next_nonce(),
+            true,
+        )
+        .await;
+        assert_ne!(d1.rec.flags & REC_FLAG_VERIFIED_MAC, 0);
+        assert_eq!(lin.lock().await.gen, 1);
+
+        // Gen 2 attempt: queue a custom viewer color, let guest process SET, then drop SET reply.
+        engine.queue_remember_color(tile, 0, (99, 88, 77));
+        lin.lock().await.sim_drop_next_set_reply = true;
+        let p2 = cfg.remember_sem.clone().try_acquire_owned().unwrap();
+        let d2 = execute_remember_step(
+            &engine,
+            &cfg,
+            p2,
+            lin.clone().lock_owned().await,
+            1,
+            2,
+            engine.next_nonce(),
+            engine.next_nonce(),
+            true,
+        )
+        .await;
+        assert_ne!(d2.rec.flags & REC_FLAG_FAILED, 0);
+        assert_eq!(lin.lock().await.gen, 1);
+
+        // Retry gen 2: committed state must still be at gen 1 and the queued color must still
+        // be present so the retry succeeds with (99, 88, 77) and verified disk continuity.
+        let p3 = cfg.remember_sem.clone().try_acquire_owned().unwrap();
+        let d3 = execute_remember_step(
+            &engine,
+            &cfg,
+            p3,
+            lin.clone().lock_owned().await,
+            1,
+            3,
+            engine.next_nonce(),
+            engine.next_nonce(),
+            true,
+        )
+        .await;
+        assert_ne!(d3.rec.flags & REC_FLAG_VERIFIED_MAC, 0);
+        assert_ne!(d3.rec.flags & REC_FLAG_REMEMBER_GET_OK, 0);
+        assert_ne!(d3.rec.flags & REC_FLAG_DISK_VERIFIED, 0);
+        assert_eq!(d3.rec.gen, 2);
+        assert_eq!((d3.rec.r, d3.rec.g, d3.rec.b), (99, 88, 77));
+        assert_eq!(lin.lock().await.gen, 2);
+    }
+
+    #[tokio::test]
+    async fn server_board_preserves_latest_pong_ordering_over_late_teardown() {
+        let engine = SharedEngine::new(1);
+        let (rec_tx, rec_rx) = mpsc::channel(16);
+        let agg = tokio::spawn(run_aggregator(Arc::clone(&engine), rec_rx));
+        let mut sub = engine.tx.subscribe();
+
+        let rev = engine.current_board_rev();
+        let now_us = unix_us_now();
+        // Newer PONG (green, vm_seq=20, t_pong = now - 50ms) arrives FIRST.
+        let newer = CompletedVm {
+            t_start_us: now_us.saturating_sub(51_000),
+            board_rev: rev,
+            beat_err_us: None,
+            rec: VmRecord {
+                tile: 5,
+                r: 46,
+                g: 196,
+                b: 134,
+                glyph: b'G',
+                host_idx: 0,
+                flags: REC_FLAG_VERIFIED_MAC,
+                vm_seq: 20,
+                gen: 1,
+                t_start_du: 0,
+                d_ready_us: 900,
+                d_ping_us: 0,
+                d_pong_us: 100,
+                d_gone_us: 500,
+                mac_tag: 0x1111,
+                nonce_lo: 0x2222,
+            },
+            _teardown_guard: None,
+        };
+        // Older PONG (red, vm_seq=10, t_pong = now - 90ms) arrives SECOND after slow teardown.
+        let older = CompletedVm {
+            t_start_us: now_us.saturating_sub(91_000),
+            board_rev: rev,
+            beat_err_us: None,
+            rec: VmRecord {
+                tile: 5,
+                r: 235,
+                g: 75,
+                b: 65,
+                glyph: b'R',
+                host_idx: 0,
+                flags: REC_FLAG_VERIFIED_MAC,
+                vm_seq: 10,
+                gen: 1,
+                t_start_du: 0,
+                d_ready_us: 900,
+                d_ping_us: 0,
+                d_pong_us: 100,
+                d_gone_us: 45_000,
+                mac_tag: 0x3333,
+                nonce_lo: 0x4444,
+            },
+            _teardown_guard: None,
+        };
+        rec_tx.send(newer).await.unwrap();
+        rec_tx.send(older).await.unwrap();
+
+        let _ = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+            .await
+            .expect("tick timeout")
+            .unwrap();
+
+        let b = engine.board_copy();
+        assert_eq!(
+            (b[5 * 4], b[5 * 4 + 1], b[5 * 4 + 2], b[5 * 4 + 3]),
+            (46, 196, 134, b'G'),
+            "older PONG with slower teardown must not overwrite newer tile color on server board"
+        );
+        let audit_count: usize = engine
+            .audit_by_sec
+            .lock()
+            .unwrap()
+            .values()
+            .map(Vec::len)
+            .sum();
+        assert_eq!(
+            audit_count, 2,
+            "both verified receipts must remain in audit"
+        );
+        agg.abort();
+    }
+
+    #[tokio::test]
+    async fn remember_injected_color_is_preserved_when_step_fails_before_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SharedEngine::new(1);
+        let cfg = Arc::new(WorkerConfig {
+            fcvm_bin: PathBuf::from("/nonexistent/fcvm-starts-red-test"),
+            run_id: "testrun0".to_string(),
+            snapshot: None,
+            stores: vec![(dir.path().to_path_buf(), Arc::new(Semaphore::new(4)))],
+            remember_store: dir.path().to_path_buf(),
+            remember_sem: Arc::new(Semaphore::new(4)),
+            remember_memory_dir: None,
+            sim_unix_sock: None,
+            lease_ms: 500,
+            guest_key: DEFAULT_GUEST_KEY,
+        });
+
+        let tile = remember_tile_index(0);
+        engine.queue_remember_color(tile, 0, (11, 22, 33));
+        let lin = Arc::new(tokio::sync::Mutex::new(RememberLineage {
+            idx: 0,
+            tile,
+            snapshot_tag: "base".into(),
+            base_tag: "base".into(),
+            gen: 0,
+            r: 0,
+            g: 0,
+            b: 0,
+            disk_persisted: false,
+            chain: CHAIN_ZERO,
+            last_pid: 0,
+            prev_pid: 0,
+            sim_checkpoint: None,
+            sim_drop_next_set_reply: false,
+        }));
+        let permit = cfg.remember_sem.clone().try_acquire_owned().unwrap();
+        let done = execute_remember_step(
+            &engine,
+            &cfg,
+            permit,
+            lin.clone().lock_owned().await,
+            1,
+            1,
+            engine.next_nonce(),
+            engine.next_nonce(),
+            true,
+        )
+        .await;
+        assert_ne!(done.rec.flags & REC_FLAG_FAILED, 0);
+        assert_eq!(
+            engine.take_remember_color(0),
+            Some((11, 22, 33)),
+            "queued Remember color must survive a failed restore attempt"
+        );
+
+        // If a newer click replaced the queued color before the failed attempt rolled back,
+        // restoring must NOT overwrite the newer click.
+        engine.queue_remember_color(tile, 0, (77, 88, 99));
+        engine.restore_remember_color_if_empty(0, (11, 22, 33));
+        assert_eq!(engine.take_remember_color(0), Some((77, 88, 99)));
     }
 }

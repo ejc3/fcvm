@@ -10,7 +10,10 @@
 // forwarded and the page connects to FLEET_COORD_URL directly, as before.
 
 /** The coordinator's paths the page uses. Nothing else is forwarded, /agent above all. */
-export const PROXIED_PATHS: readonly string[] = ["/live", "/poster.jpg", "/starts/v1", "/starts/audit"];
+export const PROXIED_PATHS: readonly string[] = ["/live", "/poster.jpg"];
+
+/** Paths served by the dedicated Starts demo backend (`fcvm fleet starts-demo`). */
+export const STARTS_PROXIED_PATHS: readonly string[] = ["/starts/v1", "/starts/audit"];
 
 export interface LiveProxy {
   /** The coordinator's origin, e.g. https://fleet-api-stage.fcvm.dev. */
@@ -19,13 +22,34 @@ export interface LiveProxy {
   clientSecret: string;
 }
 
-/** The Worker's bindings, or process.env: only these three strings are read. */
+/** The Worker's bindings, or process.env. */
 export interface ProxyEnv {
   [binding: string]: unknown;
   FLEET_COORD_URL?: string;
   FLEET_ACCESS_CLIENT_ID?: string;
   FLEET_ACCESS_CLIENT_SECRET?: string;
   FLEET_DIRECT_COORD_URL?: string;
+  FLEET_STARTS_URL?: string;
+  FLEET_DIRECT_STARTS_URL?: string;
+}
+
+function isLoopbackHost(hostPort: string): boolean {
+  const host = hostPort.startsWith("[")
+    ? hostPort.slice(1, hostPort.indexOf("]")).toLowerCase()
+    : hostPort.split(":")[0]!.toLowerCase();
+  return host === "127.0.0.1" || host === "localhost" || host === "::1";
+}
+
+function rawStartsUrl(env: ProxyEnv): string {
+  const explicit = typeof env.FLEET_STARTS_URL === "string" ? env.FLEET_STARTS_URL.trim() : "";
+  if (explicit !== "") return explicit;
+  // Local dev and Playwright mock servers serve `/starts/v1` on the loopback coordinator port.
+  // Remote deployments run `fleet coord` without `/starts/v1`, so Starts stays disabled unless
+  // `FLEET_STARTS_URL` is configured explicitly.
+  const coord = typeof env.FLEET_COORD_URL === "string" ? env.FLEET_COORD_URL.trim() : "";
+  const m = /^(wss?):\/\/([^/?#]+)/i.exec(coord);
+  if (!m || !isLoopbackHost(m[2]!)) return "";
+  return coord.replace(/\/live(?:\?.*)?$/i, "/starts/v1");
 }
 
 /** The forwarding the Worker does, or null when it has no service token or no coordinator. */
@@ -38,9 +62,24 @@ export function liveProxy(env: ProxyEnv): LiveProxy | null {
   return { upstream: `${m[1]!.toLowerCase() === "wss" ? "https" : "http"}://${m[2]}`, clientId: id, clientSecret: secret };
 }
 
-/** Whether a request path is one the Worker forwards. */
+/** The forwarding the Worker does for `/starts/v1` and `/starts/audit`, or null when unconfigured. */
+export function startsProxy(env: ProxyEnv): LiveProxy | null {
+  const id = env.FLEET_ACCESS_CLIENT_ID?.trim() ?? "";
+  const secret = env.FLEET_ACCESS_CLIENT_SECRET?.trim() ?? "";
+  if (id === "" || secret === "") return null;
+  const m = /^(wss?):\/\/([^/?#]+)/i.exec(rawStartsUrl(env));
+  if (!m) return null;
+  return { upstream: `${m[1]!.toLowerCase() === "wss" ? "https" : "http"}://${m[2]}`, clientId: id, clientSecret: secret };
+}
+
+/** Whether a request path is one the Worker forwards to the fleet coordinator. */
 export function isProxiedPath(pathname: string): boolean {
   return PROXIED_PATHS.includes(pathname);
+}
+
+/** Whether a request path is one the Worker forwards to the Starts demo backend. */
+export function isStartsProxiedPath(pathname: string): boolean {
+  return STARTS_PROXIED_PATHS.includes(pathname);
 }
 
 /**
@@ -99,4 +138,26 @@ export function pageLiveUrl(env: ProxyEnv, host: string | null, proto: string | 
   const direct = typeof env.FLEET_COORD_URL === "string" ? env.FLEET_COORD_URL : "";
   if (liveProxy(env) === null || host === null || host === "") return direct;
   return `${proto === "http" ? "ws" : "wss"}://${host}/live`;
+}
+
+/**
+ * The `/starts/v1` direct URL tried before the page's own origin when the Worker forwards
+ * Starts traffic.
+ */
+export function pageDirectStartsUrl(env: ProxyEnv): string | null {
+  const direct = typeof env.FLEET_DIRECT_STARTS_URL === "string" ? env.FLEET_DIRECT_STARTS_URL.trim() : "";
+  if (startsProxy(env) === null || !/^wss?:\/\/[^/?#]+\/starts\/v1$/i.test(direct)) return null;
+  return direct;
+}
+
+/**
+ * The `/starts/v1` URL the Starts view connects to: its own origin when the Worker forwards
+ * to the Starts backend, else `FLEET_STARTS_URL` (or a loopback `FLEET_COORD_URL` fallback).
+ * Returns `""` when no Starts backend is configured.
+ */
+export function pageStartsUrl(env: ProxyEnv, host: string | null, proto: string | null): string {
+  const raw = rawStartsUrl(env);
+  if (raw === "") return "";
+  if (startsProxy(env) === null || host === null || host === "") return raw;
+  return `${proto === "http" ? "ws" : "wss"}://${host}/starts/v1`;
 }

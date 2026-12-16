@@ -36,7 +36,7 @@ function fmtUs(v: number | null): string {
   return v === null ? "—" : v >= 1000 ? `${(v / 1000).toFixed(2)} ms` : `${Math.round(v)} us`;
 }
 
-export function Starts({ coordUrl, directUrl }: { coordUrl: string; directUrl: string | null }) {
+export function Starts({ coordUrl, directUrl, showStarts = true }: { coordUrl: string; directUrl: string | null; showStarts?: boolean }) {
   const client = useMemo(() => new StartsClient(coordUrl, directUrl), [coordUrl, directUrl]);
   const hud = useSyncExternalStore(client.subscribeHud, client.getHud, client.getHud);
   const portrait = useMedia("(max-width: 640px) and (orientation: portrait)");
@@ -187,7 +187,7 @@ export function Starts({ coordUrl, directUrl }: { coordUrl: string; directUrl: s
   return (
     <div className="starts-page" data-testid="starts-page">
       <header className="top-bar starts-topbar">
-        <ModeSwitch current="starts" />
+        <ModeSwitch current="starts" showStarts={showStarts} />
         <div className="actions starts-header-controls">
           <div className="starts-seg" role="group" aria-label="Starts demo mode" data-testid="starts-submodes">
             <button

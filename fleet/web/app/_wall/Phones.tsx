@@ -217,7 +217,7 @@ function PanelView({
   );
 }
 
-export function Phones({ coordUrl, directUrl }: { coordUrl: string; directUrl: string | null; mediaUrl: string }) {
+export function Phones({ coordUrl, directUrl, showStarts = true }: { coordUrl: string; directUrl: string | null; mediaUrl: string; showStarts?: boolean }) {
   const client = useMemo(() => new WallClient(coordUrl, (st) => st.phones?.tiles ?? [], directUrl, false, PHONES_LINK), [coordUrl, directUrl]);
   const state = useSyncExternalStore(client.subscribe, client.getState, client.getState);
   const [now, setNow] = useState(0);
@@ -613,7 +613,7 @@ export function Phones({ coordUrl, directUrl }: { coordUrl: string; directUrl: s
       <canvas ref={canvasRef} className={`frames${painted ? " painted" : ""}`} aria-hidden="true" />
       <main className="phones-page" data-testid="phones" data-progress={view.layout?.eased.toFixed(3) ?? ""}>
         <header className="top-bar">
-          <ModeSwitch current="phones" />
+          <ModeSwitch current="phones" showStarts={showStarts} />
           <div className="actions">
             {!panelOpen ? (
               <button
