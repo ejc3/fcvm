@@ -2036,6 +2036,18 @@ pub struct SnapshotCreateArgs {
     #[arg(long, conflicts_with = "disk_only")]
     pub inherit_working_set: bool,
 
+    /// Do not restore the new snapshot once to record its page sets.
+    ///
+    /// Without this, a create whose parent has no write set restores the snapshot it has just
+    /// published, waits for that clone to be healthy and stops it. That gives the snapshot a
+    /// provisional write set, which only File-backend clones read, and adds the pages the
+    /// clone faulted in to the restore working set. For a guest with tens of GiB in memory it
+    /// takes minutes. Give this when the snapshot is exported (an archive carries no write
+    /// set) or when its restores go through a memory server. The first clone that can record
+    /// a set then records it.
+    #[arg(long, conflicts_with = "disk_only")]
+    pub no_probe: bool,
+
     /// Snapshot a VM that has GPUs attached, with its CUDA processes' GPU memory in the
     /// snapshot (a "warm GPU snapshot").
     ///
