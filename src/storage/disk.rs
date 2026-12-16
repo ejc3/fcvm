@@ -314,25 +314,28 @@ fn openat_file(
     Ok(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
-/// Remove any pre-existing `disk-shards/` directory and its regular entries strictly under
-/// the pinned `snap_dir_fd`.
-fn remove_disk_shards_at(snap_dir_fd: &std::fs::File) {
+/// Recursively remove `name` (file, symlink, or directory tree) strictly under the pinned
+/// directory descriptor `dir_fd`, without resolving any pathname outside `dir_fd`.
+fn remove_tree_at(dir_fd: &std::fs::File, name: &std::ffi::CStr) {
     use std::os::fd::AsRawFd;
-    let shards_name = std::ffi::CString::new(crate::storage::snapshot::SNAPSHOT_DISK_SHARDS_SUBDIR)
-        .expect("static subdir name has no interior NUL");
-    if let Ok(shards_fd) = openat_file(
-        snap_dir_fd,
-        &shards_name,
-        libc::O_RDONLY | libc::O_DIRECTORY,
-        0,
-    ) {
+    // Fast path: unlink non-directory entries (regular files, symlinks, etc.) in one call.
+    // SAFETY: `dir_fd` is an open directory descriptor and `name` is NUL-terminated.
+    if unsafe { libc::unlinkat(dir_fd.as_raw_fd(), name.as_ptr(), 0) } == 0 {
+        return;
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() != Some(libc::EISDIR) && err.raw_os_error() != Some(libc::EPERM) {
+        return;
+    }
+    if let Ok(child_fd) = openat_file(dir_fd, name, libc::O_RDONLY | libc::O_DIRECTORY, 0) {
         // SAFETY: dup + fdopendir takes ownership of the dup'd descriptor; closedir releases it.
-        let dup_fd = unsafe { libc::fcntl(shards_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        let dup_fd = unsafe { libc::fcntl(child_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
         if dup_fd >= 0 {
             let dirp = unsafe { libc::fdopendir(dup_fd) };
             if dirp.is_null() {
                 unsafe { libc::close(dup_fd) };
             } else {
+                let mut entries = Vec::new();
                 loop {
                     let ent = unsafe { libc::readdir(dirp) };
                     if ent.is_null() {
@@ -344,29 +347,27 @@ fn remove_disk_shards_at(snap_dir_fd: &std::fs::File) {
                     if bytes == b"." || bytes == b".." {
                         continue;
                     }
-                    unsafe {
-                        let rc = libc::unlinkat(shards_fd.as_raw_fd(), cname.as_ptr(), 0);
-                        if rc != 0 {
-                            let _ = libc::unlinkat(
-                                shards_fd.as_raw_fd(),
-                                cname.as_ptr(),
-                                libc::AT_REMOVEDIR,
-                            );
-                        }
-                    }
+                    entries.push(cname.to_owned());
                 }
                 unsafe { libc::closedir(dirp) };
+                for entry in entries {
+                    remove_tree_at(&child_fd, &entry);
+                }
             }
         }
     }
-    // SAFETY: `snap_dir_fd` is an open directory descriptor and `shards_name` is NUL-terminated.
+    // SAFETY: `dir_fd` is an open directory descriptor and `name` is NUL-terminated.
     unsafe {
-        let _ = libc::unlinkat(
-            snap_dir_fd.as_raw_fd(),
-            shards_name.as_ptr(),
-            libc::AT_REMOVEDIR,
-        );
+        let _ = libc::unlinkat(dir_fd.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR);
     }
+}
+
+/// Remove any pre-existing `disk-shards` entry (file, symlink, or directory tree) strictly
+/// under the pinned `snap_dir_fd`.
+fn remove_disk_shards_at(snap_dir_fd: &std::fs::File) {
+    let shards_name = std::ffi::CString::new(crate::storage::snapshot::SNAPSHOT_DISK_SHARDS_SUBDIR)
+        .expect("static subdir name has no interior NUL");
+    remove_tree_at(snap_dir_fd, &shards_name);
 }
 
 /// Create `SNAPSHOT_DISK_SHARDS_COUNT` reflinked read-only replicas of `disk/disk.raw`
@@ -2784,10 +2785,23 @@ mod snapshot_dir_tests {
         std::fs::create_dir(&shards_dir).unwrap();
         std::fs::write(shards_dir.join("0.raw"), b"BOGUS_SHARD").unwrap();
         let _ = refresh_imported_snapshot_disk_extents(dir.path(), true);
-        assert_eq!(
-            std::fs::read(shards_dir.join("0.raw")).unwrap(),
-            real_bytes,
-            "rebuilt shard must hold disk.raw bytes, not pre-existing shard bytes"
+        // A regular file named `disk-shards` or a nested directory tree must also be discarded.
+        std::fs::remove_dir_all(&shards_dir).unwrap();
+        std::fs::write(&shards_dir, b"NOT_A_DIR").unwrap();
+        let _ = refresh_imported_snapshot_disk_extents(dir.path(), true);
+        assert!(
+            shards_dir.is_dir(),
+            "regular file at disk-shards must be replaced by rebuilt shard directory"
+        );
+        assert_eq!(std::fs::read(shards_dir.join("0.raw")).unwrap(), real_bytes);
+
+        let nested = shards_dir.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("stale.raw"), b"NESTED").unwrap();
+        let _ = refresh_imported_snapshot_disk_extents(dir.path(), false);
+        assert!(
+            !shards_dir.exists(),
+            "nested disk-shards directory tree must be completely removed"
         );
     }
 
@@ -2837,14 +2851,19 @@ mod snapshot_dir_tests {
         );
     }
 
-    /// A real I/O error during snapshot disk compaction (such as a failed open/sync) must
-    /// surface as `Err` to the publish step instead of silently succeeding.
-    #[test]
-    fn prepare_snapshot_disk_extents_propagates_compaction_io_errors() {
-        use std::os::unix::fs::{FileExt, PermissionsExt};
+    /// A real I/O error during snapshot disk compaction (such as `EROFS` on a read-only
+    /// subvolume, which fails even as root under `CAP_DAC_OVERRIDE`) must surface as `Err` to
+    /// the publish step instead of silently succeeding.
+    #[tokio::test]
+    async fn prepare_snapshot_disk_extents_propagates_compaction_io_errors() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::FileExt;
+        const BTRFS_IOC_SUBVOL_SETFLAGS: libc::c_ulong = 0x4008_941A;
+        const BTRFS_SUBVOL_RDONLY: u64 = 1 << 1;
+
         let dir = btrfs_tempdir();
         let disk_dir = dir.path().join("disk");
-        std::fs::create_dir(&disk_dir).unwrap();
+        subvolume(&disk_dir).await;
         let disk = disk_dir.join("disk.raw");
 
         let f = std::fs::File::create(&disk).unwrap();
@@ -2854,15 +2873,43 @@ mod snapshot_dir_tests {
         f.sync_all().unwrap();
         drop(f);
 
-        // Make disk.raw read-only so compaction fails with an I/O error (PermissionDenied).
-        std::fs::set_permissions(&disk, std::fs::Permissions::from_mode(0o444)).unwrap();
-        let res = prepare_snapshot_disk_extents(dir.path(), false);
-        // Restore writable bit before TempDir cleanup.
-        let _ = std::fs::set_permissions(&disk, std::fs::Permissions::from_mode(0o644));
+        // Mark the disk subvolume read-only so `openat(O_RDWR)` fails with EROFS even as root.
+        let subvol_fd = open_dir_fd(&disk_dir).unwrap();
+        let ro_flag: u64 = BTRFS_SUBVOL_RDONLY;
+        // SAFETY: `subvol_fd` is an open btrfs subvolume fd and `ro_flag` is a valid u64.
+        let rc = unsafe {
+            libc::ioctl(
+                subvol_fd.as_raw_fd(),
+                BTRFS_IOC_SUBVOL_SETFLAGS as _,
+                &ro_flag,
+            )
+        };
+        assert_eq!(
+            rc,
+            0,
+            "failed to set BTRFS_SUBVOL_RDONLY: {}",
+            std::io::Error::last_os_error()
+        );
 
-        assert!(
-            res.is_err(),
-            "compaction I/O error must fail prepare_snapshot_disk_extents, got {res:?}"
+        let res = prepare_snapshot_disk_extents(dir.path(), false);
+
+        // Clear read-only flag and delete subvolume before TempDir drops.
+        let rw_flag: u64 = 0;
+        unsafe {
+            let _ = libc::ioctl(
+                subvol_fd.as_raw_fd(),
+                BTRFS_IOC_SUBVOL_SETFLAGS as _,
+                &rw_flag,
+            );
+        }
+        drop(subvol_fd);
+        let _ = remove_snapshot_dir(&disk_dir).await;
+
+        let err = res.expect_err("compaction EROFS must fail prepare_snapshot_disk_extents");
+        assert_eq!(
+            err.raw_os_error(),
+            Some(libc::EROFS),
+            "expected EROFS from read-only subvolume, got {err:?}"
         );
     }
 
