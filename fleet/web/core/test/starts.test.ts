@@ -1075,4 +1075,99 @@ describe("starts binary protocol", () => {
     expect(deltaSec).toBeGreaterThanOrEqual(0.2);
     expect(deltaSec).toBeLessThan(0.5);
   });
+
+  it("anchors music playback offset to the synchronized coordinator clock minus playout delay", () => {
+    const starts: Array<{ offset: number }> = [];
+    const fakeCtx = {
+      state: "running",
+      currentTime: 0,
+      destination: {},
+      createGain: () => ({ gain: { value: 0 }, connect: () => {}, disconnect: () => {} }),
+      createBufferSource: () => {
+        const rec = { offset: -1 };
+        starts.push(rec);
+        return {
+          buffer: null,
+          loop: false,
+          connect: () => {},
+          disconnect: () => {},
+          start: (_when = 0, offset = 0) => {
+            rec.offset = offset;
+          },
+          stop: () => {},
+        };
+      },
+    };
+    const coordNowMs = 1_700_000_002_500;
+    const playoutDelayMs = 300;
+    // Two viewers with the same synchronized coordinator clock must compute the exact same phase.
+    const engine = new StartsAudioEngine(() => coordNowMs - playoutDelayMs);
+    const internal = engine as unknown as {
+      ctx: unknown;
+      masterGain: unknown;
+      musicBuf: { duration: number };
+    };
+    engine.enabled = true;
+    engine.btOffsetMs = 150;
+    internal.ctx = fakeCtx;
+    internal.masterGain = { connect: () => {}, disconnect: () => {} };
+    internal.musicBuf = { duration: 10 };
+
+    engine.startMusic();
+    expect(starts.length).toBe(1);
+    // (1_700_000_002_500 - 300 + 150) / 1000 % 10 === 2.35 s
+    expect(starts[0]!.offset).toBeCloseTo(2.35, 3);
+  });
+
+  it("rechecks latest music request after deferred audio asset download completes", async () => {
+    let startsCount = 0;
+    const fakeCtx = {
+      state: "running",
+      currentTime: 0,
+      destination: {},
+      resume: async () => {},
+      suspend: async () => {},
+      decodeAudioData: async () => ({ duration: 10 }),
+      createGain: () => ({ gain: { value: 0 }, connect: () => {}, disconnect: () => {} }),
+      createBufferSource: () => ({
+        buffer: null,
+        loop: false,
+        connect: () => {},
+        disconnect: () => {},
+        start: () => {
+          startsCount += 1;
+        },
+        stop: () => {},
+      }),
+    };
+    const resolvers: Array<() => void> = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (() =>
+      new Promise((resolve) => {
+        resolvers.push(() =>
+          resolve({
+            ok: true,
+            arrayBuffer: async () => new ArrayBuffer(8),
+          } as Response),
+        );
+      })) as typeof fetch;
+
+    try {
+      const engine = new StartsAudioEngine();
+      const internal = engine as unknown as { ctx: unknown; masterGain: unknown };
+      internal.ctx = fakeCtx;
+      internal.masterGain = { connect: () => {}, disconnect: () => {} };
+
+      const first = engine.setEnabled(true, true);
+      // User disables Music Sync while the initial asset download is still pending.
+      const second = engine.setEnabled(true, false);
+      while (resolvers.length > 0) resolvers.shift()!();
+      await Promise.all([first, second]);
+
+      expect(engine.musicPlaying).toBe(false);
+      expect(startsCount).toBe(0);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

@@ -59,7 +59,7 @@ export function Starts({ coordUrl, directUrl, showStarts = true }: { coordUrl: s
 
   useEffect(() => {
     client.start();
-    const audio = new StartsAudioEngine();
+    const audio = new StartsAudioEngine(() => client.playoutCoordNowMs() - client.state.playoutDelayMs);
     audioRef.current = audio;
 
     if (new URLSearchParams(window.location.search).get("debug") === "1") {

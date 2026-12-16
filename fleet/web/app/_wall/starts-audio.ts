@@ -17,22 +17,34 @@ export class StartsAudioEngine {
   private musicSource: AudioBufferSourceNode | null = null;
   private musicGain: GainNode | null = null;
   private masterGain: GainNode | null = null;
-  private loading = false;
+  private loadPromise: Promise<void> | null = null;
   private lastClackAtMs = 0;
   private appliedBtOffsetMs = 0;
+  private wantMusic = false;
+  private requestSeq = 0;
+  private readonly musicClockMs: () => number;
 
   enabled = false;
   musicPlaying = false;
   btOffsetMs = 0;
 
+  constructor(musicClockMs: () => number = () => performance.now()) {
+    this.musicClockMs = musicClockMs;
+  }
+
   async setEnabled(on: boolean, wantMusic: boolean): Promise<void> {
+    const seq = ++this.requestSeq;
     this.enabled = on;
+    this.wantMusic = on && wantMusic;
     if (!on) {
       this.stopMusic();
       if (this.ctx && this.ctx.state === "running") {
         await this.ctx.suspend().catch(() => {});
       }
       return;
+    }
+    if (!this.wantMusic) {
+      this.stopMusic();
     }
     if (!this.ctx) {
       const AC = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
@@ -46,7 +58,8 @@ export class StartsAudioEngine {
       await this.ctx.resume().catch(() => {});
     }
     await this.ensureAssets();
-    if (wantMusic) {
+    if (seq !== this.requestSeq) return;
+    if (this.enabled && this.wantMusic) {
       this.startMusic();
     } else {
       this.stopMusic();
@@ -54,28 +67,35 @@ export class StartsAudioEngine {
   }
 
   private async ensureAssets(): Promise<void> {
-    if (!this.ctx || this.loading || (this.clackBuf && this.musicBuf)) return;
-    this.loading = true;
-    try {
-      const loadBuf = async (url: string): Promise<AudioBuffer | null> => {
-        try {
-          const res = await fetch(url);
-          if (!res.ok) return null;
-          const ab = await res.arrayBuffer();
-          return await this.ctx!.decodeAudioData(ab);
-        } catch {
-          return null;
-        }
-      };
-      const [clack, music] = await Promise.all([
-        this.clackBuf ? Promise.resolve(this.clackBuf) : loadBuf("/audio/solari-clack.mp3"),
-        this.musicBuf ? Promise.resolve(this.musicBuf) : loadBuf("/audio/starts-holiday.mp3"),
-      ]);
-      if (clack) this.clackBuf = clack;
-      if (music) this.musicBuf = music;
-    } finally {
-      this.loading = false;
+    if (!this.ctx || (this.clackBuf && this.musicBuf)) return;
+    if (this.loadPromise) {
+      await this.loadPromise;
+      return;
     }
+    const ctx = this.ctx;
+    const loadBuf = async (url: string): Promise<AudioBuffer | null> => {
+      try {
+        const res = await fetch(url);
+        if (!res.ok) return null;
+        const ab = await res.arrayBuffer();
+        return await ctx.decodeAudioData(ab);
+      } catch {
+        return null;
+      }
+    };
+    this.loadPromise = (async () => {
+      try {
+        const [clack, music] = await Promise.all([
+          this.clackBuf ? Promise.resolve(this.clackBuf) : loadBuf("/audio/solari-clack.mp3"),
+          this.musicBuf ? Promise.resolve(this.musicBuf) : loadBuf("/audio/starts-holiday.mp3"),
+        ]);
+        if (clack) this.clackBuf = clack;
+        if (music) this.musicBuf = music;
+      } finally {
+        this.loadPromise = null;
+      }
+    })();
+    await this.loadPromise;
   }
 
   startMusic(): void {
@@ -91,7 +111,7 @@ export class StartsAudioEngine {
     gain.gain.value = 0.38;
     src.connect(gain);
     gain.connect(this.masterGain);
-    const offsetSec = computeMusicOffsetSec(performance.now(), this.btOffsetMs, this.musicBuf.duration);
+    const offsetSec = computeMusicOffsetSec(this.musicClockMs(), this.btOffsetMs, this.musicBuf.duration);
     src.start(0, offsetSec);
     this.musicSource = src;
     this.musicGain = gain;
@@ -153,6 +173,9 @@ export class StartsAudioEngine {
   }
 
   destroy(): void {
+    this.requestSeq += 1;
+    this.enabled = false;
+    this.wantMusic = false;
     this.stopMusic();
     if (this.ctx) {
       void this.ctx.close().catch(() => {});
