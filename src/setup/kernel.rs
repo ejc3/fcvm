@@ -5482,9 +5482,27 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
         );
     }
 
+    /// Fails the test at once, naming what to install, on a host without `dpkg-deb`: the
+    /// tests of stored packages build them with it, and [`check_stored_package`] reads them
+    /// with it. A CentOS Stream 10 host has none (#2605).
+    fn require_dpkg_deb() {
+        let found = std::process::Command::new("dpkg-deb")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        assert!(
+            found.as_ref().is_ok_and(|status| status.success()),
+            "this test runs dpkg-deb, which this host does not have ({found:?}): install \
+             the dpkg package (apt-get install dpkg on Debian and Ubuntu, dnf install dpkg \
+             on Fedora, or from EPEL on CentOS Stream and RHEL)"
+        );
+    }
+
     /// A small package built by `dpkg-deb --build`, its one file of `payload` random bytes
     /// (so its compressed payload is as long as the payload). It needs no root.
     fn build_test_deb(dir: &Path, name: &str, payload: usize) -> PathBuf {
+        require_dpkg_deb();
         let root = dir.join(format!("{name}-root"));
         std::fs::create_dir_all(root.join("DEBIAN")).unwrap();
         std::fs::create_dir_all(root.join("usr/share/fcvm-test")).unwrap();
@@ -5736,6 +5754,7 @@ mkdir -p \"$BUILD_DIR/linux-x\"\n\
     /// the install fall back to a build. It needs no root: the check fails before `dpkg -i`.
     #[tokio::test]
     async fn a_stored_file_that_is_not_an_archive_is_reported_as_unreadable() {
+        require_dpkg_deb();
         let t = test_store();
         let deb = t.root.join("built.deb");
         std::fs::write(&deb, b"not a deb").unwrap();

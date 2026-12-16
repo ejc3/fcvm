@@ -1469,6 +1469,13 @@ grep -Eq '^[[:space:]]*user_allow_other[[:space:]]*$' /etc/fuse.conf || echo use
 #    fail in under 2 s with "No such file or directory". strace is
 #    tests/test_start_dir_reads.rs's: it reads a start's directory listings from
 #    strace's log, and its tests fail without it.
+#    Two unit-test needs come with Ubuntu and not with every distribution
+#    (#2605): dpkg-deb, which src/setup/kernel.rs's stored-package tests run
+#    (Fedora and EPEL package: dpkg), and gcc's AddressSanitizer and
+#    UndefinedBehaviorSanitizer runtimes, which tests/test_kernel_patch_
+#    invariants.rs links its C harnesses with (build-essential pulls them in
+#    through libgcc-N-dev; Fedora, CentOS Stream and RHEL: libasan libubsan).
+#    Each of those tests fails at once naming the package when it is missing.
 sudo apt-get install -y build-essential git jq qemu-utils busybox-static \
     pkg-config libssl-dev clang make podman skopeo uidmap slirp4netns fuse3 passt \
     btrfs-progs bc bison flex libelf-dev libseccomp-dev \

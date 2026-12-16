@@ -2132,16 +2132,10 @@ impl SanitizedHarness {
     /// implicit declarations as errors, and `flags`.
     fn build(source: &Path, flags: &[&str], what: &str) -> Self {
         let binary = source.with_extension("");
-        let compiled = Command::new("cc")
-            .args(["-std=gnu11", "-O1", "-Werror=implicit-function-declaration"])
-            .args(["-fsanitize=address,undefined", "-fno-sanitize-recover=all"])
-            .arg("-no-pie")
-            .args(flags)
-            .arg("-o")
-            .arg(&binary)
-            .arg(source)
-            .output()
-            .expect("run cc");
+        let compiled = Self::cc(source, &binary, flags);
+        if !compiled.status.success() {
+            Self::require_runtimes();
+        }
         assert!(
             compiled.status.success(),
             "{what} failed to compile:\n{}",
@@ -2151,6 +2145,38 @@ impl SanitizedHarness {
             binary,
             what: what.to_owned(),
         }
+    }
+
+    fn cc(source: &Path, binary: &Path, flags: &[&str]) -> std::process::Output {
+        Command::new("cc")
+            .args(["-std=gnu11", "-O1", "-Werror=implicit-function-declaration"])
+            .args(["-fsanitize=address,undefined", "-fno-sanitize-recover=all"])
+            .arg("-no-pie")
+            .args(flags)
+            .arg("-o")
+            .arg(binary)
+            .arg(source)
+            .output()
+            .expect("run cc")
+    }
+
+    /// Fails, naming what to install, when `cc` cannot link an empty program the way it
+    /// builds a harness. Distributions ship the sanitizer runtimes apart from the
+    /// compiler: a CentOS Stream 10 host without them failed every harness with
+    /// "/usr/bin/ld: cannot find /usr/lib64/libasan.so.8.0.0" (#2605).
+    fn require_runtimes() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("empty.c");
+        fs::write(&source, "int main(void) { return 0; }\n").unwrap();
+        let linked = Self::cc(&source, &dir.path().join("empty"), &[]);
+        assert!(
+            linked.status.success(),
+            "cc cannot link an empty program with AddressSanitizer and \
+             UndefinedBehaviorSanitizer, which every harness here is built with: install \
+             their runtimes (dnf install libasan libubsan on Fedora, CentOS Stream and RHEL; \
+             on Debian and Ubuntu gcc's libgcc-N-dev pulls them in). cc said:\n{}",
+            String::from_utf8_lossy(&linked.stderr)
+        );
     }
 
     fn run(&self, args: &[&str]) -> std::process::Output {
@@ -2167,7 +2193,7 @@ impl SanitizedHarness {
 /// Two harnesses here were built as PIE executables and run with randomization on, and
 /// failed Container-x64 on main (runs 43337645689 and 43437338165) with
 /// "AddressSanitizer:DEADLYSIGNAL", while the two run under `setarch -R` passed in the
-/// same jobs. Any `-fsanitize` outside `SanitizedHarness::build`, in this file or another
+/// same jobs. Any `-fsanitize` outside `SanitizedHarness::cc`, in this file or another
 /// test, is a harness built without `-no-pie`.
 #[test]
 fn every_sanitizer_harness_is_built_by_sanitized_harness() {
@@ -2192,7 +2218,7 @@ fn every_sanitizer_harness_is_built_by_sanitized_harness() {
     let this = file!().rsplit('/').next().unwrap();
     assert!(
         sites.len() == 1 && sites[0].contains(this),
-        "sanitizer flags must appear only in SanitizedHarness::build, so every harness is \
+        "sanitizer flags must appear only in SanitizedHarness::cc, so every harness is \
          linked with -no-pie; found them at:\n{}",
         sites.join("\n")
     );
