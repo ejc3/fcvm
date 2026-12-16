@@ -159,6 +159,10 @@ impl Hypervisor for FirecrackerBackend {
         runtime_boot_args: &str,
         track_dirty: bool,
     ) -> Result<()> {
+        // Every drive of the VM gets the count: the root drive below, and those added after it.
+        self.drive_queue = self
+            .drive_queue
+            .with_count(config.drive_queues.unwrap_or(1))?;
         let client = self.vm.client()?;
         config
             .apply(

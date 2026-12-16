@@ -161,6 +161,12 @@ pub struct FirecrackerConfig {
     /// --balloon are unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub balloon: Option<BalloonDevice>,
+    /// Queues of each drive, from --drive-queues, when the run asks for more than one. The guest
+    /// sizes its block layer by them at boot and the saved device state holds them, so a restore
+    /// cannot change the number. None (one queue, the default) is skip-serialized so existing
+    /// keys are unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drive_queues: Option<u16>,
     /// Whether fc-agent straces the container (fc_agent_strace=1 on the kernel
     /// cmdline, from --strace-agent). Guest-visible boot behavior baked into
     /// snapshots, so part of the cache key. false is skip-serialized so
@@ -285,6 +291,7 @@ impl Default for FirecrackerConfig {
             guest_failpoint: None,
             dns_server: None,
             balloon: None,
+            drive_queues: None,
             agent_strace: false,
             extra_boot_args: None,
             image_disk_identity: None,
@@ -966,6 +973,25 @@ mod tests {
             balloon(true),
             Some(serde_json::json!({"free_page_reporting": true}))
         );
+    }
+
+    /// A restored drive has the queues it was booted with, so a run that asks for another number
+    /// must not be served by that snapshot. One queue is what every key before the option meant,
+    /// and leaves it as it was.
+    #[test]
+    fn the_key_names_the_drive_queues_when_there_are_several() {
+        let config = |drive_queues| {
+            let mut config = test_config();
+            config.drive_queues = drive_queues;
+            config
+        };
+        assert_ne!(config(None).snapshot_key(), config(Some(8)).snapshot_key());
+        assert_ne!(
+            config(Some(4)).snapshot_key(),
+            config(Some(8)).snapshot_key()
+        );
+        let json = serde_json::to_value(config(None)).unwrap();
+        assert_eq!(json.get("drive_queues"), None);
     }
 
     /// A pmem device is recorded in the snapshot, so --pmem is part of the key, and

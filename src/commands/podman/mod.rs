@@ -1037,6 +1037,23 @@ fn validate_free_page_reporting(args: &RunArgs) -> Result<()> {
     Ok(())
 }
 
+/// Refuse a `--drive-queues` that the VM could not have: more queues than vCPUs, which
+/// Firecracker refuses only once the VM is half configured, and more than one on Cloud
+/// Hypervisor. Checked before the snapshot cache is looked up, as the balloon is.
+fn validate_drive_queues(args: &RunArgs) -> Result<()> {
+    anyhow::ensure!(
+        args.drive_queues == 1 || args.drive_queues <= u16::from(args.cpu),
+        "--drive-queues {} is more than --cpu {}: a guest uses at most one queue per vCPU",
+        args.drive_queues,
+        args.cpu
+    );
+    anyhow::ensure!(
+        args.drive_queues == 1 || args.hypervisor == crate::cli::args::Hypervisor::Firecracker,
+        "--drive-queues is not supported with --hypervisor cloud-hypervisor"
+    );
+    Ok(())
+}
+
 /// Refuse `--nfs` without bridged networking. The share is exported to the guest's IP.
 /// A rootless guest reaches the host through pasta, so the host's nfsd sees the mount
 /// come from pasta's host-side address and refuses it ("access denied by server"); a
@@ -1760,6 +1777,7 @@ async fn prepare_vm_for_lifecycle(
     }
     validate_balloon_target(args.balloon, args.mem_mib())?;
     validate_free_page_reporting(&args)?;
+    validate_drive_queues(&args)?;
     validate_nfs_network(&args)?;
     // Refuse a bad --pmem before the snapshot cache is looked up, so a cache hit
     // and a cold boot refuse it the same way.
@@ -2392,6 +2410,7 @@ async fn prepare_vm_for_lifecycle(
     vm_state.config.hugepages = args.hugepages;
     vm_state.config.balloon_mib = args.balloon;
     vm_state.config.balloon_free_page_reporting = args.free_page_reporting;
+    vm_state.config.drive_queues = args.several_drive_queues();
     vm_state.config.portable_volumes = args.portable_volumes;
     vm_state.config.port_mappings = port_mappings.clone();
     vm_state.config.published_guest_ports = Some(crate::network::GuestPort::of(&port_mappings));
@@ -4862,6 +4881,7 @@ mod tests {
             publish_limit_per_source: None,
             balloon: None,
             free_page_reporting: false,
+            drive_queues: 1,
             network: NetworkMode::Rootless,
             rootless_stack: crate::cli::RootlessStack::Pasta,
             hypervisor: crate::cli::args::Hypervisor::Firecracker,
@@ -5961,6 +5981,38 @@ mod tests {
             switch_checked < looked_up,
             "prepare_vm_for_lifecycle looks the snapshot cache up before it checks --free-page-reporting"
         );
+        let queues_checked = prepare
+            .find("validate_drive_queues(&args)?;")
+            .expect("--drive-queues is never checked");
+        assert!(
+            queues_checked < looked_up,
+            "prepare_vm_for_lifecycle looks the snapshot cache up before it checks --drive-queues"
+        );
+    }
+
+    /// `--drive-queues` is refused by name where the VM could not have the queues: more than
+    /// its vCPUs, and more than one on Cloud Hypervisor. One queue is every VM's default.
+    #[test]
+    fn more_drive_queues_than_vcpus_are_refused() {
+        let with = |drive_queues, cpu| {
+            let mut args = test_args();
+            args.drive_queues = drive_queues;
+            args.cpu = cpu;
+            args
+        };
+        validate_drive_queues(&with(8, 8)).expect("a queue for each vCPU");
+        validate_drive_queues(&with(1, 1)).expect("the default");
+        let error = validate_drive_queues(&with(8, 4)).unwrap_err().to_string();
+        assert!(
+            error.contains("--drive-queues 8") && error.contains("--cpu 4"),
+            "{error}"
+        );
+        let mut args = with(8, 8);
+        args.hypervisor = crate::cli::args::Hypervisor::CloudHypervisor;
+        let error = validate_drive_queues(&args).unwrap_err().to_string();
+        assert!(error.contains("cloud-hypervisor"), "{error}");
+        args.drive_queues = 1;
+        validate_drive_queues(&args).expect("one queue on Cloud Hypervisor");
     }
 
     /// A rootless or routed `--nfs` run is refused before it boots, by name (#1009: they

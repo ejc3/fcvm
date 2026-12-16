@@ -611,6 +611,7 @@ pub(super) fn build_firecracker_config(
                 target_mib,
                 free_page_reporting: args.free_page_reporting,
             }),
+        drive_queues: args.several_drive_queues(),
         agent_strace: args.strace_agent,
         extra_boot_args,
         image_disk_identity,

@@ -3688,6 +3688,18 @@ still load):
   first cold boot of a VM with the switch checks that the guest brought the
   device up and fails the run if it did not
   (`test_free_page_reporting_run_fails_when_the_guest_leaves_the_balloon_inactive`).
+- **Drive queues** (`--drive-queues N`, default 1): Firecracker serves a drive's
+  queue on one thread, one request at a time, so with one queue a guest's
+  parallel reads wait for each other. With N, each drive has N queues and N
+  host threads (`fc_q0_rootfs` and so on), and the guest spreads its vCPUs over
+  them. A read that the guest serves from its own page cache gains nothing.
+  N may not exceed the vCPUs, and Firecracker is the only backend with it; both are checked before
+  the snapshot cache is looked up. The guest finds the queues at boot and the
+  saved device state holds them, so N is in the snapshot key (left out when it
+  is 1, which keeps older keys) and a restore cannot change it. It is recorded
+  as `drive_queues` in the VM's state and in snapshot metadata, and a clone
+  that boots from the disk gets the source's number, or its own vCPU count if
+  that is lower (`test_drive_queues_follow_the_vm_through_its_snapshots`).
   The check reads the balloon's statistics first. A balloon that holds
   memory was inflated by the guest's driver, and a device whose guest has
   sent its memory counters has served its statistics queue. Either shows an
