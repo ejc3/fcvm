@@ -50,7 +50,8 @@
 .win-caption.compact .take { min-height: 22px; padding: 0 6px; font-size: 11px; margin-left: 0; }
 
 .win-banner, .win-empty, .win-notice { position: fixed; z-index: 4; left: 50%; transform: translateX(-50%); width: max-content; max-width: min(560px, 92vw); padding: 10px 14px; border-radius: 10px; background: var(--panel); border: 1px solid var(--line); font-size: 15px; }
-.win-banner { top: 76px; }
+/* In the page's flow under the top bar, so the stage is laid out below it. */
+.win-banner { position: static; transform: none; align-self: center; flex: none; margin: 0 16px 8px; }
 .win-empty { top: 40%; font-size: 17px; }
 .win-sleep { position: fixed; z-index: 4; left: 50%; bottom: 72px; transform: translateX(-50%); width: max-content; max-width: 92vw; }
 /* Above the panel (z-index 5), which on a narrow screen covers the bottom. */

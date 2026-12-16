@@ -779,6 +779,12 @@ export function Minecraft({ coordUrl, directUrl }: { coordUrl: string; directUrl
             {h?.join ? <Join join={h.join} /> : null}
           </div>
         </header>
+        {/* in the page's flow, under the top bar: on a phone the top bar wraps, and a fixed card covered the mode tabs */}
+        {view.banner ? (
+          <p className="win-banner" role="status" data-testid="mc-banner">
+            {view.banner}
+          </p>
+        ) : null}
         {h && !fieldView ? (
           <div className="win-top">
             <p className="facts" data-testid="mc-stats">
@@ -800,11 +806,6 @@ export function Minecraft({ coordUrl, directUrl }: { coordUrl: string; directUrl
           </PageCaption>
         </footer>
       </main>
-      {view.banner ? (
-        <p className="win-banner" role="status" data-testid="mc-banner">
-          {view.banner}
-        </p>
-      ) : null}
       {view.sleep ? (
         <div className="win-sleep">
           <WakeCard sleep={view.sleep} onWake={() => void client.act("wake")} />

@@ -629,20 +629,26 @@ export function Phones({ coordUrl, directUrl }: { coordUrl: string; directUrl: s
             ) : null}
           </div>
         </header>
+        {/* in the page's flow, under the top bar: on a phone the top bar wraps, and a fixed card covered the mode tabs */}
+        {view.banner ? (
+          <p className="phones-banner" role="status" data-testid="phones-banner">
+            {view.banner}
+          </p>
+        ) : null}
         <div ref={stageRef} className="phones-stage" data-testid="phones-stage" />
         <footer className="page-foot">
           <PageCaption title={view.title} landing={view.landing} />
         </footer>
       </main>
-      {view.banner ? (
-        <p className="phones-banner" role="status" data-testid="phones-banner">
-          {view.banner}
-        </p>
-      ) : null}
       {view.sleep ? (
         <div className="phones-sleep">
           <WakeCard sleep={view.sleep} onWake={() => void client.act("wake")} />
         </div>
+      ) : null}
+      {view.dark ? (
+        <p className="phones-empty" role="status" data-testid="phones-dark">
+          {view.dark}
+        </p>
       ) : null}
       {view.empty ? (
         <p className="phones-empty" role="status" data-testid="phones-empty">

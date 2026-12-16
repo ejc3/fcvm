@@ -846,6 +846,8 @@ export interface PhonesView {
   taps: TapView | null;
   /** Asleep or waking, with the Wake button while asleep (the wall's card). */
   sleep: SleepView | null;
+  /** Over the stage of a page with no direct seat: the phones have no broadcast, so their screens stay dark. */
+  dark: string | null;
 }
 
 export const BLANK_PLAN = (s: ClientState, dpr: number): DrawPlan => ({
@@ -867,6 +869,9 @@ export const BLANK_PLAN = (s: ClientState, dpr: number): DrawPlan => ({
   gen: 0,
   atT: 0,
 });
+
+/** Over the stage of a page with no direct seat: no stream comes, and the phones have no broadcast. */
+export const UNSEATED_PHONES = "No direct seat for this page: the phones' screens stay dark until one is free.";
 
 /**
  * The banner of a viewer who came when every direct seat was held. The wall shows such a viewer
@@ -906,6 +911,7 @@ export function phonesView(inp: PhonesInput): PhonesView {
       ...common,
       empty: s.accepted === null ? (s.connection === "closed" ? "Cannot reach the fleet yet. Trying again." : "Connecting to the fleet.") : noneListedText(s.accepted, NO_PHONES, "phones"),
       banner,
+      dark: null,
       zoom,
       layout: null,
       cards: [],
@@ -1023,6 +1029,7 @@ export function phonesView(inp: PhonesInput): PhonesView {
     ...common,
     empty: null,
     banner,
+    dark: inp.canDecode && s.admission?.locked === true && phones.tiles.some((t) => t.phase === "running") ? UNSEATED_PHONES : null,
     zoom,
     layout,
     cards,
