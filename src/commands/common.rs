@@ -2094,7 +2094,7 @@ pub(crate) fn firecracker_drive_queue(bin: &Path) -> crate::firecracker::api::Dr
         }
     };
     if takes {
-        crate::firecracker::api::DriveQueue::Worker
+        crate::firecracker::api::DriveQueue::Workers(1)
     } else {
         crate::firecracker::api::DriveQueue::VmmThread
     }
@@ -6141,6 +6141,7 @@ pub fn build_snapshot_config(
             cloud_hypervisor_version: snapshot_cloud_hypervisor_version(vm_state, firecracker_pid)?,
             balloon_mib: vm_state.config.balloon_mib,
             balloon_free_page_reporting: vm_state.config.balloon_free_page_reporting,
+            drive_queues: vm_state.config.drive_queues,
             // Read from the guest by `create_snapshot_core`, just before the pause.
             page_reporting_order: None,
             parked_gpus: 0,

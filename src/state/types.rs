@@ -383,6 +383,10 @@ pub struct VmConfig {
     /// guest accepted. False for a VM with no balloon device.
     #[serde(default)]
     pub balloon_free_page_reporting: bool,
+    /// Queues of each drive when the VM was booted with more than one (--drive-queues). A
+    /// snapshot of the VM records it for the cold boots made from that snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive_queues: Option<u16>,
     /// Host PCI addresses (SSSS:BB:DD.F) passed through to this VM (--gpu). They
     /// were attached when the VM was restored; a VM with them can not be snapshotted.
     #[serde(default)]
@@ -550,6 +554,7 @@ impl VmState {
                 firecracker_bin: None,
                 balloon_mib: None,
                 balloon_free_page_reporting: false,
+                drive_queues: None,
                 gpus: Vec::new(),
                 container_start_version: Some(
                     crate::storage::snapshot::SNAPSHOT_CONTAINER_START_VERSION,

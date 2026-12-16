@@ -337,11 +337,26 @@ pub struct MachineConfig {
 /// 0.15 s) with the queue on a worker thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriveQueue {
-    /// On a worker thread of the drive's own (`num_queues: 1`; Firecracker names the thread
-    /// `fc_q0_<drive id>`). Only a build whose version says `block-queues` takes the field.
-    Worker,
+    /// Each of this many queues on a worker thread of the drive's own (`num_queues`; Firecracker
+    /// names queue N's thread `fc_qN_<drive id>`). Only a build whose version says
+    /// `block-queues` takes the field.
+    Workers(u16),
     /// On the VMM thread: what a build that does not take the field does.
     VmmThread,
+}
+
+impl DriveQueue {
+    /// The same place with `count` queues, for a VM launched with `--drive-queues`. An error for
+    /// a build that takes no queue count, which would serve one queue without a word.
+    pub fn with_count(self, count: u16) -> Result<Self> {
+        match self {
+            Self::Workers(_) => Ok(Self::Workers(count)),
+            Self::VmmThread if count == 1 => Ok(self),
+            Self::VmmThread => anyhow::bail!(
+                "--drive-queues {count} needs a Firecracker whose --version says block-queues"
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -379,7 +394,7 @@ impl Drive {
             partuuid: None,
             rate_limiter: None,
             num_queues: match queue {
-                DriveQueue::Worker => Some(1),
+                DriveQueue::Workers(count) => Some(count),
                 DriveQueue::VmmThread => None,
             },
         }
@@ -715,7 +730,7 @@ mod tests {
             .unwrap()
         };
         assert_eq!(
-            drive(DriveQueue::Worker),
+            drive(DriveQueue::Workers(1)),
             serde_json::json!({
                 "drive_id": "rootfs",
                 "path_on_host": "/data/rootfs.raw",
@@ -733,5 +748,22 @@ mod tests {
                 "is_read_only": false,
             })
         );
+        assert_eq!(drive(DriveQueue::Workers(8))["num_queues"], 8);
+    }
+
+    /// A build that takes no queue count would serve one queue and say nothing, so asking it
+    /// for several is an error. One queue is what it has.
+    #[test]
+    fn several_queues_are_refused_for_a_build_that_takes_no_count() {
+        assert_eq!(
+            DriveQueue::Workers(1).with_count(8).unwrap(),
+            DriveQueue::Workers(8)
+        );
+        assert_eq!(
+            DriveQueue::VmmThread.with_count(1).unwrap(),
+            DriveQueue::VmmThread
+        );
+        let error = DriveQueue::VmmThread.with_count(8).unwrap_err().to_string();
+        assert!(error.contains("block-queues"), "{error}");
     }
 }
