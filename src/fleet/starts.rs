@@ -39,7 +39,7 @@ use fleet_starts::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -67,6 +67,7 @@ const PALETTE: [(u8, u8, u8); 8] = [
 const EPHEMERAL_REAP_GRACE: Duration = Duration::from_millis(500);
 const HELPER_REAP_GRACE: Duration = Duration::from_secs(2);
 const SHOW_PENDING_CAP: usize = BOARD_TILES * 2;
+const MAX_PAINT_RETRIES: u8 = 3;
 /// Musical beat grid period for Beat Arm mode (120 BPM = 500 ms per beat, matching starts-audio).
 const BEAT_PERIOD_US: u64 = 500_000;
 
@@ -148,17 +149,37 @@ async fn wait_child_with_timeout(
     }
 }
 
-/// Distinct generation- and run-specific Remember snapshot tag so neither a failed snapshot nor
-/// another concurrent `starts-demo` sharing the same store and base can overwrite or delete an
-/// active lineage checkpoint.
+/// Bounded run-owned Remember tag prefix so generated checkpoint tags stay well within the
+/// 128-byte snapshot name limit even for a 128-byte base tag, while isolating distinct bases
+/// and concurrent coordinator runs.
+fn remember_tag_prefix(base_tag: &str, run_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    if base_tag.len() <= 48 {
+        format!("{base_tag}-r{run_id}-")
+    } else {
+        let digest = Sha256::digest(base_tag.as_bytes());
+        let h = format!(
+            "{:02x}{:02x}{:02x}{:02x}",
+            digest[0], digest[1], digest[2], digest[3]
+        );
+        let head: String = base_tag.chars().take(32).collect();
+        format!("{head}-{h}-r{run_id}-")
+    }
+}
+
+/// Two alternating Remember checkpoint slots (`s0`/`s1`) per `(run_id, lin_idx)` so every new
+/// generation writes to the inactive slot (leaving the active checkpoint intact on failure)
+/// while bounding sibling `.lock` files per run to `2 * REMEMBER_COUNT`.
 fn remember_gen_tag(base_tag: &str, run_id: &str, lin_idx: usize, gen: u32) -> String {
-    format!("{base_tag}-r{run_id}-lin-{lin_idx:02}-g{gen}")
+    let prefix = remember_tag_prefix(base_tag, run_id);
+    let slot = gen % 2;
+    format!("{prefix}lin-{lin_idx:02}-s{slot}")
 }
 
 /// True only for generated Remember checkpoint tags owned by this coordinator run (never the
 /// shared base tag or another coordinator's checkpoint).
 fn is_owned_remember_tag(base_tag: &str, run_id: &str, tag: &str) -> bool {
-    tag != base_tag && tag.starts_with(&format!("{base_tag}-r{run_id}-"))
+    tag != base_tag && tag.starts_with(&remember_tag_prefix(base_tag, run_id))
 }
 
 /// Open Firecracker's host vsock UDS, send `CONNECT <port>\n`, and verify `OK `.
@@ -340,6 +361,14 @@ struct BoardState {
     lineages: Vec<LineageSummary>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PaintOutcome {
+    board_rev: u64,
+    tile: u16,
+    rgb_glyph: (u8, u8, u8, u8),
+    ok: bool,
+}
+
 struct SharedEngine {
     board_state: Mutex<BoardState>,
     ram_disk: AtomicBool,
@@ -349,6 +378,9 @@ struct SharedEngine {
     nonce_seq: AtomicU64,
     audit_by_sec: Mutex<BTreeMap<u64, Vec<VmRecord>>>,
     injected_tiles: Mutex<VecDeque<TileTarget>>,
+    /// Completed Paint tile outcomes fed back to `ShowSessionState` so failed Paint tiles can be
+    /// retried up to `MAX_PAINT_RETRIES`.
+    paint_outcomes: Mutex<VecDeque<PaintOutcome>>,
     /// Per-lineage pending viewer colors stored outside each lineage's async mutex so clicks
     /// arriving while a lineage is mid-restore or mid-snapshot are retained instead of dropped.
     remember_injected: Mutex<Vec<Option<(u8, u8, u8)>>>,
@@ -384,6 +416,7 @@ impl SharedEngine {
             nonce_seq: AtomicU64::new(0x517c_c1b7_2722_0a95),
             audit_by_sec: Mutex::new(BTreeMap::new()),
             injected_tiles: Mutex::new(VecDeque::new()),
+            paint_outcomes: Mutex::new(VecDeque::new()),
             remember_injected: Mutex::new(vec![None; REMEMBER_COUNT]),
             active_teardowns: Mutex::new(BTreeMap::new()),
             tx,
@@ -525,6 +558,50 @@ impl SharedEngine {
             },
         };
         Arc::new(frame.encode())
+    }
+
+    /// Atomically subscribe to the broadcast channel and snapshot the current board under
+    /// `board_state`, serialized with `run_aggregator`'s broadcast sends so a new socket never
+    /// receives an older keyframe after its initial hydration snapshot.
+    fn subscribe_with_keyframe(
+        &self,
+        base_us: u64,
+    ) -> (broadcast::Receiver<Arc<Vec<u8>>>, Arc<Vec<u8>>) {
+        let st = self.board_state.lock().unwrap();
+        let rx = self.tx.subscribe();
+        let frame = StreamFrame {
+            mode: st.mode,
+            flags: self.stream_flags(),
+            seq: 0,
+            base_us,
+            payload: StreamPayload::Keyframe {
+                cols: BOARD_COLS,
+                rows: BOARD_ROWS,
+                scene_id: st.scene_id,
+                board: st.board.clone(),
+                lineages: st.lineages.clone(),
+            },
+        };
+        (rx, Arc::new(frame.encode()))
+    }
+
+    fn record_paint_outcome(
+        &self,
+        board_rev: u64,
+        tile: u16,
+        rgb_glyph: (u8, u8, u8, u8),
+        ok: bool,
+    ) {
+        let mut q = self.paint_outcomes.lock().unwrap();
+        if q.len() >= SHOW_PENDING_CAP {
+            q.pop_front();
+        }
+        q.push_back(PaintOutcome {
+            board_rev,
+            tile,
+            rgb_glyph,
+            ok,
+        });
     }
 }
 
@@ -976,10 +1053,12 @@ async fn run_aggregator(engine: Arc<SharedEngine>, mut rx: mpsc::Receiver<Comple
 
         let mut batch: Vec<VmRecord> = Vec::new();
         let mut rx_drained = true;
-        // Serialize board_rev read, receipt classification, server-board PONG ordering, and
-        // keyframe snapshotting under a single `board_state` lock so a mode/scene transition
-        // can never publish superseded pixels in its transition keyframe.
-        let (mode, scene_id, keyframe_snapshot) = {
+        // Serialize board_rev read, receipt classification, server-board PONG ordering, keyframe
+        // snapshotting, AND in-memory broadcast enqueue under `board_state` so:
+        // 1. A transition can never publish superseded pixels in its transition keyframe.
+        // 2. Receipts losing per-tile PONG ordering get REC_FLAG_STALE_BOARD before digest/audit/Tick.
+        // 3. `subscribe_with_keyframe()` is strictly ordered with every broadcast Keyframe/Tick.
+        let (mode, scene_id) = {
             let mut st = engine.board_state.lock().unwrap();
             let mut audit = engine.audit_by_sec.lock().unwrap();
             let cur_board_rev = st.rev;
@@ -993,15 +1072,30 @@ async fn run_aggregator(engine: Arc<SharedEngine>, mut rx: mpsc::Receiver<Comple
                 let verified_ok =
                     (rec.flags & REC_FLAG_VERIFIED_MAC) != 0 && (rec.flags & REC_FLAG_FAILED) == 0;
                 if verified_ok {
-                    if done.board_rev != cur_board_rev {
-                        rec.flags |= REC_FLAG_STALE_BOARD;
-                    }
                     let start_to_pong_us = u64::from(rec.d_ready_us)
                         + u64::from(rec.d_ping_us)
                         + u64::from(rec.d_pong_us);
                     let t_pong_us =
                         (base_us as i64 + i64::from(rec.t_start_du) + start_to_pong_us as i64)
                             .max(0) as u64;
+                    if done.board_rev != cur_board_rev {
+                        rec.flags |= REC_FLAG_STALE_BOARD;
+                    } else if (rec.tile as usize) < BOARD_TILES {
+                        let tile_idx = rec.tile as usize;
+                        let order = (t_pong_us, rec.vm_seq);
+                        if order >= st.tile_order[tile_idx] {
+                            st.tile_order[tile_idx] = order;
+                            let o = tile_idx * 4;
+                            st.board[o] = rec.r;
+                            st.board[o + 1] = rec.g;
+                            st.board[o + 2] = rec.b;
+                            st.board[o + 3] = rec.glyph;
+                        } else {
+                            // Keep older receipt in digest/audit/Tick, marked non-painting so
+                            // newly hydrated or reconnecting viewers never paint it over newer state.
+                            rec.flags |= REC_FLAG_STALE_BOARD;
+                        }
+                    }
                     let rec_sec = t_pong_us / 1_000_000;
                     // Only insert into still-open buckets; TeardownGuard guarantees verified
                     // records arrive before their bucket closes.
@@ -1015,18 +1109,6 @@ async fn run_aggregator(engine: Arc<SharedEngine>, mut rx: mpsc::Receiver<Comple
                         bucket.pong_rtts.push(rec.d_pong_us);
                         if let Some(err) = done.beat_err_us {
                             bucket.beat_errs.push(err);
-                        }
-                    }
-                    if done.board_rev == cur_board_rev && (rec.tile as usize) < BOARD_TILES {
-                        let tile_idx = rec.tile as usize;
-                        let order = (t_pong_us, rec.vm_seq);
-                        if order >= st.tile_order[tile_idx] {
-                            st.tile_order[tile_idx] = order;
-                            let o = tile_idx * 4;
-                            st.board[o] = rec.r;
-                            st.board[o + 1] = rec.g;
-                            st.board[o + 2] = rec.b;
-                            st.board[o + 3] = rec.glyph;
                         }
                     }
                     let audit_bucket = audit.entry(rec_sec).or_default();
@@ -1051,12 +1133,35 @@ async fn run_aggregator(engine: Arc<SharedEngine>, mut rx: mpsc::Receiver<Comple
                     break;
                 }
             }
-            let kf = if std::mem::take(&mut st.keyframe_dirty) {
-                Some((st.board.clone(), st.lineages.clone()))
-            } else {
-                None
-            };
-            (mode, scene_id, kf)
+            drop(audit);
+            let flags = engine.stream_flags();
+            if std::mem::take(&mut st.keyframe_dirty) {
+                let frame = StreamFrame {
+                    mode,
+                    flags,
+                    seq: engine.seq.fetch_add(1, Ordering::Relaxed),
+                    base_us,
+                    payload: StreamPayload::Keyframe {
+                        cols: BOARD_COLS,
+                        rows: BOARD_ROWS,
+                        scene_id,
+                        board: st.board.clone(),
+                        lineages: st.lineages.clone(),
+                    },
+                };
+                let _ = engine.tx.send(Arc::new(frame.encode()));
+            }
+            if !batch.is_empty() {
+                let frame = StreamFrame {
+                    mode,
+                    flags,
+                    seq: engine.seq.fetch_add(1, Ordering::Relaxed),
+                    base_us,
+                    payload: StreamPayload::Tick(batch),
+                };
+                let _ = engine.tx.send(Arc::new(frame.encode()));
+            }
+            (mode, scene_id)
         };
 
         let mut pending_summaries: Vec<SecondSummary> = Vec::new();
@@ -1078,32 +1183,6 @@ async fn run_aggregator(engine: Arc<SharedEngine>, mut rx: mpsc::Receiver<Comple
         }
 
         let flags = engine.stream_flags();
-        if let Some((board, lineages)) = keyframe_snapshot {
-            let frame = StreamFrame {
-                mode,
-                flags,
-                seq: engine.seq.fetch_add(1, Ordering::Relaxed),
-                base_us,
-                payload: StreamPayload::Keyframe {
-                    cols: BOARD_COLS,
-                    rows: BOARD_ROWS,
-                    scene_id,
-                    board,
-                    lineages,
-                },
-            };
-            let _ = engine.tx.send(Arc::new(frame.encode()));
-        }
-        if !batch.is_empty() {
-            let frame = StreamFrame {
-                mode,
-                flags,
-                seq: engine.seq.fetch_add(1, Ordering::Relaxed),
-                base_us,
-                payload: StreamPayload::Tick(batch),
-            };
-            let _ = engine.tx.send(Arc::new(frame.encode()));
-        }
         for summary in pending_summaries {
             let frame = StreamFrame {
                 mode,
@@ -1119,13 +1198,15 @@ async fn run_aggregator(engine: Arc<SharedEngine>, mut rx: mpsc::Receiver<Comple
 
 /// Per-session Show delta tracker so returning to Show (including Paint `scene_id == 4`) after
 /// visiting another mode discards stale queued deltas and recomputes fresh deltas against the
-/// current board.
+/// current board, and unmet Paint deltas remain retryable (bounded to `MAX_PAINT_RETRIES`).
 struct ShowSessionState {
     last_show_rev: u64,
     last_scene_id: u16,
     show_step: u32,
     last_advance: Instant,
     pending: VecDeque<TileTarget>,
+    paint_desired: HashMap<u16, (TileTarget, u8)>,
+    paint_in_flight: HashSet<u16>,
 }
 
 impl ShowSessionState {
@@ -1136,7 +1217,75 @@ impl ShowSessionState {
             show_step: 0,
             last_advance: Instant::now(),
             pending: VecDeque::new(),
+            paint_desired: HashMap::new(),
+            paint_in_flight: HashSet::new(),
         }
+    }
+
+    fn enqueue_paint(&mut self, target: TileTarget) {
+        self.paint_desired.insert(target.tile, (target, 0));
+        if !self.paint_in_flight.contains(&target.tile)
+            && !self.pending.iter().any(|p| p.tile == target.tile)
+        {
+            if self.pending.len() >= SHOW_PENDING_CAP {
+                self.pending.pop_front();
+            }
+            self.pending.push_back(target);
+        }
+    }
+
+    fn record_paint_outcome(
+        &mut self,
+        board_rev: u64,
+        tile: u16,
+        rgb_glyph: (u8, u8, u8, u8),
+        ok: bool,
+    ) {
+        if board_rev != self.last_show_rev || self.last_scene_id != 4 {
+            return;
+        }
+        self.paint_in_flight.remove(&tile);
+        let Some((desired, retries)) = self.paint_desired.get_mut(&tile).copied() else {
+            return;
+        };
+        let desired_key = (desired.r, desired.g, desired.b, desired.glyph);
+        if ok {
+            if desired_key == rgb_glyph {
+                self.paint_desired.remove(&tile);
+            } else if !self.pending.iter().any(|p| p.tile == tile) {
+                self.pending.push_back(desired);
+            }
+        } else {
+            let next_retries = retries.saturating_add(1);
+            if next_retries < MAX_PAINT_RETRIES {
+                self.paint_desired.insert(tile, (desired, next_retries));
+                if !self.pending.iter().any(|p| p.tile == tile) {
+                    if self.pending.len() >= SHOW_PENDING_CAP {
+                        self.pending.pop_front();
+                    }
+                    self.pending.push_back(desired);
+                }
+            } else {
+                self.paint_desired.remove(&tile);
+            }
+        }
+    }
+
+    fn pop_next(&mut self, is_paint: bool) -> Option<TileTarget> {
+        while let Some(target) = self.pending.pop_front() {
+            if !is_paint {
+                return Some(target);
+            }
+            if self.paint_in_flight.contains(&target.tile) {
+                continue;
+            }
+            let Some(&(latest, _)) = self.paint_desired.get(&target.tile) else {
+                continue;
+            };
+            self.paint_in_flight.insert(latest.tile);
+            return Some(latest);
+        }
+        None
     }
 
     fn refresh(&mut self, board_rev: u64, scene_id: u16, cur_board: &[u8], min_pending: usize) {
@@ -1145,18 +1294,25 @@ impl ShowSessionState {
             self.last_scene_id = scene_id;
             self.show_step = 0;
             self.pending.clear();
+            self.paint_desired.clear();
+            self.paint_in_flight.clear();
             let target_buf = render_scene_frame(scene_id, 0);
             for d in diff_board_frames(cur_board, &target_buf) {
                 if self.pending.len() >= SHOW_PENDING_CAP {
                     break;
                 }
-                self.pending.push_back(TileTarget {
+                let target = TileTarget {
                     tile: d.tile,
                     r: d.r,
                     g: d.g,
                     b: d.b,
                     glyph: d.glyph,
-                });
+                };
+                if scene_id == 4 {
+                    self.enqueue_paint(target);
+                } else {
+                    self.pending.push_back(target);
+                }
             }
             self.last_advance = Instant::now();
         } else if scene_id != 4
@@ -1274,17 +1430,28 @@ async fn run_launcher(
                 }
             }
             StartsMode::Show => {
+                let is_paint = scene_id == 4;
                 let armed =
                     engine.audio_sync.load(Ordering::Relaxed) && (scene_id == 1 || scene_id == 3);
                 let cur = engine.board_copy();
                 show_state.refresh(board_rev, scene_id, &cur, count as usize);
                 {
+                    let mut outcomes = engine.paint_outcomes.lock().unwrap();
+                    while let Some(o) = outcomes.pop_front() {
+                        show_state.record_paint_outcome(o.board_rev, o.tile, o.rgb_glyph, o.ok);
+                    }
+                }
+                {
                     let mut q = engine.injected_tiles.lock().unwrap();
                     while let Some(t) = q.pop_front() {
-                        if show_state.pending.len() >= SHOW_PENDING_CAP {
-                            show_state.pending.pop_front();
+                        if is_paint {
+                            show_state.enqueue_paint(t);
+                        } else {
+                            if show_state.pending.len() >= SHOW_PENDING_CAP {
+                                show_state.pending.pop_front();
+                            }
+                            show_state.pending.push_back(t);
                         }
-                        show_state.pending.push_back(t);
                     }
                 }
                 let dispatch = show_state.pending.len().min(count as usize);
@@ -1295,7 +1462,7 @@ async fn run_launcher(
                     else {
                         break;
                     };
-                    let Some(target) = show_state.pending.pop_front() else {
+                    let Some(target) = show_state.pop_next(is_paint) else {
                         drop(permit);
                         break;
                     };
@@ -1310,6 +1477,16 @@ async fn run_launcher(
                             nonce, armed,
                         )
                         .await;
+                        if is_paint {
+                            let ok = (done.rec.flags & REC_FLAG_VERIFIED_MAC) != 0
+                                && (done.rec.flags & REC_FLAG_FAILED) == 0;
+                            engine_c.record_paint_outcome(
+                                board_rev,
+                                target.tile,
+                                (target.r, target.g, target.b, target.glyph),
+                                ok,
+                            );
+                        }
                         let _ = tx_c.send(done).await;
                     });
                 }
@@ -1434,10 +1611,19 @@ impl SimRememberGuest {
         })
     }
 
-    fn snapshot(&self) -> SimRememberCheckpoint {
+    fn snapshot(&self, persist_disk: bool) -> Result<SimRememberCheckpoint> {
         let state = self.state.lock().unwrap().clone();
-        let disk_bytes = std::fs::read(&self.state_file).ok();
-        SimRememberCheckpoint { state, disk_bytes }
+        let disk_bytes = if persist_disk {
+            Some(std::fs::read(&self.state_file).with_context(|| {
+                format!(
+                    "capture simulated Remember disk {}",
+                    self.state_file.display()
+                )
+            })?)
+        } else {
+            None
+        };
+        Ok(SimRememberCheckpoint { state, disk_bytes })
     }
 }
 
@@ -1640,8 +1826,16 @@ async fn execute_remember_step(
             );
         }
 
-        // Commit the verified staged checkpoint and consume the queued color.
-        lin.sim_checkpoint = Some(staged.snapshot());
+        // Capture the verified staged checkpoint (requiring disk bytes when persistence was
+        // requested) BEFORE committing RAM state or consuming the queued color.
+        let Ok(captured) = staged.snapshot(persist_disk) else {
+            return CompletedVm::failed(
+                t_start_us,
+                board_rev,
+                failed_record(target, vm_seq, 0, nonce_set),
+            );
+        };
+        lin.sim_checkpoint = Some(captured);
         color_lease.commit();
 
         let disk_ok = (check_disk && (gr.flags & REPLY_FLAG_DISK_VERIFIED) != 0)
@@ -2085,11 +2279,10 @@ async fn ws_handler(ws: WebSocketUpgrade, State(engine): State<Arc<SharedEngine>
 
 async fn serve_ws(socket: WebSocket, engine: Arc<SharedEngine>) {
     let (mut sink, mut stream) = socket.split();
-    let mut rx = engine.tx.subscribe();
 
-    // Immediate keyframe on connect (seq=0) so client hydrates cleanly without consuming
-    // a broadcast sequence number or racing run_aggregator.
-    let kf = engine.encode_keyframe_with_seq(0, unix_us_now());
+    // Atomically subscribe and snapshot the current board under `board_state` (released BEFORE
+    // the async WebSocket send) so an earlier broadcast keyframe cannot arrive after hydration.
+    let (mut rx, kf) = engine.subscribe_with_keyframe(unix_us_now());
     if sink
         .send(Message::Binary((*kf).clone().into()))
         .await
@@ -2099,6 +2292,7 @@ async fn serve_ws(socket: WebSocket, engine: Arc<SharedEngine>) {
     }
 
     let (direct_tx, mut direct_rx) = mpsc::channel::<Message>(64);
+    let writer_engine = Arc::clone(&engine);
     let writer = tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -2115,11 +2309,12 @@ async fn serve_ws(socket: WebSocket, engine: Arc<SharedEngine>) {
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            let now_us = unix_us_now();
                             let gap = StreamFrame {
-                                mode: StartsMode::Ping,
-                                flags: 0,
+                                mode: writer_engine.current_mode(),
+                                flags: writer_engine.stream_flags(),
                                 seq: 0,
-                                base_us: unix_us_now(),
+                                base_us: now_us,
                                 payload: StreamPayload::Gap {
                                     from_seq: 0,
                                     to_seq: skipped,
@@ -2127,6 +2322,12 @@ async fn serve_ws(socket: WebSocket, engine: Arc<SharedEngine>) {
                                 },
                             };
                             if sink.send(Message::Binary(gap.encode().into())).await.is_err() {
+                                break;
+                            }
+                            // Follow Gap with an authoritative resync keyframe so missed Remember
+                            // completion ticks do not leave stale phase-1 outlines on screen.
+                            let resync = writer_engine.encode_keyframe_with_seq(0, now_us);
+                            if sink.send(Message::Binary((*resync).clone().into())).await.is_err() {
                                 break;
                             }
                         }
@@ -2402,18 +2603,22 @@ mod tests {
             rec_tx.send(done).await.unwrap();
         }
 
-        let raw = tokio::time::timeout(Duration::from_secs(2), sub.recv())
-            .await
-            .expect("timed out waiting for FSTR tick")
-            .unwrap();
-        let frame = StreamFrame::decode(&raw).unwrap();
-        match frame.payload {
-            StreamPayload::Tick(recs) => {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_tick = false;
+        while Instant::now() < deadline {
+            let raw = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+                .await
+                .expect("timed out waiting for FSTR tick")
+                .unwrap();
+            let frame = StreamFrame::decode(&raw).unwrap();
+            if let StreamPayload::Tick(recs) = frame.payload {
                 assert!(!recs.is_empty());
                 assert!(recs.iter().all(|r| (r.flags & REC_FLAG_VERIFIED_MAC) != 0));
+                saw_tick = true;
+                break;
             }
-            other => panic!("expected Tick frame, got {other:?}"),
         }
+        assert!(saw_tick, "expected Tick frame within 2 s");
 
         agg.abort();
         server_task.abort();
@@ -2757,14 +2962,35 @@ mod tests {
         let base = "starts-base";
         let g1_a = remember_gen_tag(base, "aaaa1111", 4, 1);
         let g2_a = remember_gen_tag(base, "aaaa1111", 4, 2);
+        let g3_a = remember_gen_tag(base, "aaaa1111", 4, 3);
+        let g4_a = remember_gen_tag(base, "aaaa1111", 4, 4);
         let g1_b = remember_gen_tag(base, "bbbb2222", 4, 1);
         assert_ne!(g1_a, base);
         assert_ne!(g2_a, base);
         assert_ne!(g1_a, g2_a);
+        assert_eq!(g3_a, g1_a, "generations alternate across two bounded slots");
+        assert_eq!(g4_a, g2_a, "generations alternate across two bounded slots");
         assert_ne!(g1_a, g1_b);
         assert!(is_owned_remember_tag(base, "aaaa1111", &g1_a));
         assert!(!is_owned_remember_tag(base, "aaaa1111", base));
         assert!(!is_owned_remember_tag(base, "aaaa1111", &g1_b));
+
+        // Even a 128-byte base tag stays strictly within the 128-byte snapshot name limit
+        // and distinct long bases with the same prefix do not collide.
+        let long_a = format!("{}-a", "x".repeat(126));
+        let long_b = format!("{}-b", "x".repeat(126));
+        assert_eq!(long_a.len(), 128);
+        let tag_a = remember_gen_tag(&long_a, "aaaa1111", 35, 1);
+        let tag_b = remember_gen_tag(&long_b, "aaaa1111", 35, 1);
+        assert!(
+            tag_a.len() <= 128,
+            "generated tag {} exceeds 128 bytes ({})",
+            tag_a,
+            tag_a.len()
+        );
+        assert_ne!(tag_a, tag_b);
+        assert!(is_owned_remember_tag(&long_a, "aaaa1111", &tag_a));
+        assert!(!is_owned_remember_tag(&long_b, "aaaa1111", &tag_a));
     }
 
     #[tokio::test]
@@ -2963,6 +3189,9 @@ mod tests {
             if let Ok((mut stream, _)) = listener.accept().await {
                 let mut buf = [0u8; GUEST_FRAME_LEN];
                 if stream.read_exact(&mut buf).await.is_ok() {
+                    // Introduce a known 25 ms guest response delay AFTER PING fires at the beat
+                    // boundary so the real beat error is independently known to be >= 20,000 us.
+                    tokio::time::sleep(Duration::from_millis(25)).await;
                     let req = GuestReq::decode(&buf).unwrap();
                     let reply = state.lock().unwrap().handle(req, 100, None);
                     let _ = stream.write_all(&reply.encode()).await;
@@ -2972,6 +3201,17 @@ mod tests {
 
         let engine = SharedEngine::new(1);
         let cfg = test_cfg(dir.path(), Some(sock), 4, 2000);
+        // Start with at least 150 ms before the next 500 ms beat boundary so our independent
+        // expected beat target matches the boundary selected by `execute_real_vm_cycle`.
+        let t_before_us = loop {
+            let now = unix_us_now();
+            if now % BEAT_PERIOD_US < BEAT_PERIOD_US - 150_000 {
+                break now;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let expected_beat_target = next_beat_target_us(t_before_us, BEAT_PERIOD_US);
+
         let mut rr = 0usize;
         let (slot, permit) = try_acquire_store_permit(&cfg, &mut rr).unwrap();
         let done = execute_real_vm_cycle(
@@ -2998,17 +3238,31 @@ mod tests {
             done.rec.d_ping_us > 0,
             "armed cycle must hold until beat boundary"
         );
+        let t_pong_us = done.t_start_us
+            + u64::from(done.rec.d_ready_us)
+            + u64::from(done.rec.d_ping_us)
+            + u64::from(done.rec.d_pong_us);
+        let independent_expected_err = (t_pong_us as i64 - expected_beat_target as i64)
+            .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        assert!(
+            independent_expected_err >= 20_000,
+            "25 ms post-beat guest delay must produce a nonzero beat error >= 20,000 us, got {independent_expected_err}"
+        );
         let measured_err = done
             .beat_err_us
             .expect("armed cycle must measure beat error");
+        assert_eq!(
+            measured_err, independent_expected_err,
+            "worker beat_err_us must match independent (t_pong_us - beat_target_us)"
+        );
 
-        // Verify SecBucket reports the exact single measured beat error rather than masking it
-        // with extra synthetic samples.
+        // Verify SecBucket reports the exact independent expected beat error rather than masking
+        // it with synthetic samples or trusting an unchecked worker value.
         let mut bucket = SecBucket::new();
         bucket.beat_errs.push(measured_err);
         let summary = bucket.into_summary(1_700_000_000, 1, 1);
-        assert_eq!(summary.beat_err_p50_us, measured_err);
-        assert_eq!(summary.beat_err_p99_us, measured_err);
+        assert_eq!(summary.beat_err_p50_us, independent_expected_err);
+        assert_eq!(summary.beat_err_p99_us, independent_expected_err);
         server_task.abort();
     }
 
@@ -3214,10 +3468,29 @@ mod tests {
         rec_tx.send(newer).await.unwrap();
         rec_tx.send(older).await.unwrap();
 
-        let _ = tokio::time::timeout(Duration::from_secs(2), sub.recv())
-            .await
-            .expect("tick timeout")
-            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_tick = false;
+        while Instant::now() < deadline {
+            let raw = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+                .await
+                .expect("tick timeout")
+                .unwrap();
+            let frame = StreamFrame::decode(&raw).unwrap();
+            if let StreamPayload::Tick(recs) = frame.payload {
+                assert_eq!(recs.len(), 2);
+                let green = recs.iter().find(|r| r.vm_seq == 20).unwrap();
+                let red = recs.iter().find(|r| r.vm_seq == 10).unwrap();
+                assert_eq!(green.flags & REC_FLAG_STALE_BOARD, 0);
+                assert_ne!(
+                    red.flags & REC_FLAG_STALE_BOARD,
+                    0,
+                    "losing older receipt must be marked REC_FLAG_STALE_BOARD before Tick/audit/digest"
+                );
+                saw_tick = true;
+                break;
+            }
+        }
+        assert!(saw_tick, "expected Tick frame with both receipts");
 
         let b = engine.board_copy();
         assert_eq!(
@@ -3236,6 +3509,89 @@ mod tests {
             audit_count, 2,
             "both verified receipts must remain in audit"
         );
+        agg.abort();
+    }
+
+    #[test]
+    fn show_session_retries_failed_paint_deltas_with_bound_and_never_relaunches_succeeded() {
+        let mut show = ShowSessionState::new();
+        let paint_base = render_scene_frame(4, 0);
+        show.refresh(2, 4, &paint_base, 20);
+        let target = TileTarget {
+            tile: 15,
+            r: 235,
+            g: 75,
+            b: 65,
+            glyph: b' ',
+        };
+        show.enqueue_paint(target);
+
+        // Attempt 1 fails -> tile re-enqueues for retry.
+        let t1 = show.pop_next(true).expect("initial paint target");
+        assert_eq!(t1.tile, 15);
+        assert!(
+            show.pop_next(true).is_none(),
+            "in-flight tile must not duplicate"
+        );
+        show.record_paint_outcome(2, 15, (t1.r, t1.g, t1.b, t1.glyph), false);
+        let t2 = show.pop_next(true).expect("failed paint tile must retry");
+        assert_eq!(t2.tile, 15);
+
+        // Attempt 2 succeeds -> tile is removed and never relaunched.
+        show.record_paint_outcome(2, 15, (t2.r, t2.g, t2.b, t2.glyph), true);
+        assert!(show.pop_next(true).is_none());
+
+        // Sustained failures on tile 16 stop after MAX_PAINT_RETRIES.
+        let t_fail = TileTarget {
+            tile: 16,
+            r: 42,
+            g: 168,
+            b: 224,
+            glyph: b' ',
+        };
+        show.enqueue_paint(t_fail);
+        for _ in 0..MAX_PAINT_RETRIES {
+            let t = show.pop_next(true).expect("retry within bound");
+            show.record_paint_outcome(2, 16, (t.r, t.g, t.b, t.glyph), false);
+        }
+        assert!(
+            show.pop_next(true).is_none(),
+            "paint retries must be strictly bounded"
+        );
+    }
+
+    #[tokio::test]
+    async fn sim_remember_snapshot_fails_when_persisted_disk_file_is_unreadable() {
+        let cp = SimRememberCheckpoint {
+            state: GuestState::new(DEFAULT_GUEST_KEY, 9999),
+            disk_bytes: None,
+        };
+        let staged = SimRememberGuest::from_checkpoint(&cp, false).unwrap();
+        // Without persistence requested, missing state_file is valid.
+        let ok_cp = staged.snapshot(false).unwrap();
+        assert!(ok_cp.disk_bytes.is_none());
+        // With persistence requested, missing/unreadable state_file must fail rather than
+        // silently committing None.
+        assert!(staged.snapshot(true).is_err());
+    }
+
+    #[tokio::test]
+    async fn subscribe_with_keyframe_orders_hydration_with_broadcast_publication() {
+        let engine = SharedEngine::new(1);
+        engine.mark_keyframe_dirty();
+        let (_rec_tx, rec_rx) = mpsc::channel(4);
+        let agg = tokio::spawn(run_aggregator(Arc::clone(&engine), rec_rx));
+        // Let the dirty Ping keyframe publish, then switch to Show and subscribe atomically.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(engine.set_mode(StartsMode::Show));
+        let (mut rx, kf_bytes) = engine.subscribe_with_keyframe(unix_us_now());
+        let kf = StreamFrame::decode(&kf_bytes).unwrap();
+        assert_eq!(kf.mode, StartsMode::Show);
+        // Any subsequent broadcast received by `rx` must be Show, never an older Ping keyframe.
+        if let Ok(Ok(raw)) = tokio::time::timeout(Duration::from_millis(120), rx.recv()).await {
+            let next = StreamFrame::decode(&raw).unwrap();
+            assert_eq!(next.mode, StartsMode::Show);
+        }
         agg.abort();
     }
 

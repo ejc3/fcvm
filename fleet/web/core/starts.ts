@@ -44,6 +44,9 @@ export interface TileFlapState {
   prevGlyph: number;
   /** Coordinator clock ms when the mechanical flip began (`t_pong`). */
   flipAtMs: number;
+  /** Latest receipt-ordering watermark (`revealAtMs`, `vmSeq`), kept across same-mode reconnects. */
+  watermarkMs: number;
+  watermarkSeq: number;
   /** Coordinator clock ms when teardown completes (`t_gone`). */
   goneAtMs: number;
   /** True once this tile has ever received a verified VM receipt. */
@@ -119,6 +122,8 @@ export interface StartsEngineState {
   connectedCoordSec: number | null;
   /** True until the current WebSocket connection hydrates from its first keyframe. */
   needsHydration: boolean;
+  /** True right after reconnect until the first broadcast frame rebases sequence tracking if the coordinator restarted. */
+  expectRebaseSeq: boolean;
   /** Mode and scene of the last keyframe applied to `tiles`, independent of Tick/Summary metadata. */
   appliedBoardMode: StartsSubMode | null;
   appliedBoardSceneId: number | null;
@@ -147,6 +152,8 @@ function emptyTile(): TileFlapState {
     prevB: 28,
     prevGlyph: 32,
     flipAtMs: -1e9,
+    watermarkMs: -1e9,
+    watermarkSeq: 0,
     goneAtMs: -1e9,
     hasReceipt: false,
     outlineOnly: false,
@@ -179,6 +186,7 @@ export function createStartsState(): StartsEngineState {
     accumBySec: new Map(),
     connectedCoordSec: null,
     needsHydration: true,
+    expectRebaseSeq: false,
     appliedBoardMode: null,
     appliedBoardSceneId: null,
     tiles,
@@ -231,9 +239,10 @@ function toReceipt(baseUs: number, rec: VmRecord): InspectedVmReceipt {
   };
 }
 
-/** Mark the engine as reconnecting so the next keyframe re-hydrates `tiles` and resets partial-second digest suppression. */
+/** Mark the engine as reconnecting so the next keyframe re-hydrates `tiles` and rebases sequence tracking on coordinator restart. */
 export function markStartsReconnect(state: StartsEngineState): void {
   state.needsHydration = true;
+  state.expectRebaseSeq = true;
   state.connectedCoordSec = null;
 }
 
@@ -247,27 +256,37 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
   state.audioSyncActive = (frame.flags & (1 << 1)) !== 0;
   state.ramDiskMode = (frame.flags & (1 << 2)) !== 0;
 
-  if (state.lastSeq > 0 && frame.seq > state.lastSeq + 1 && frame.kind !== "gap") {
-    state.gapCount += 1;
-  }
-  if (frame.seq > state.lastSeq) {
-    state.lastSeq = frame.seq;
-  }
-
   if (frame.kind === "gap") {
     state.gapCount += 1;
     state.droppedRecords += frame.droppedRecords;
+    state.needsHydration = true;
     return;
+  }
+
+  if (frame.seq > 0) {
+    if (state.expectRebaseSeq) {
+      state.expectRebaseSeq = false;
+      if (state.lastSeq > 0 && frame.seq > state.lastSeq + 1) {
+        state.gapCount += 1;
+      }
+      state.lastSeq = frame.seq;
+    } else {
+      if (state.lastSeq > 0 && frame.seq > state.lastSeq + 1) {
+        state.gapCount += 1;
+      }
+      if (frame.seq > state.lastSeq) {
+        state.lastSeq = frame.seq;
+      }
+    }
   }
 
   if (frame.kind === "keyframe") {
     if (state.connectedCoordSec === null && frame.baseUs > 0) {
       state.connectedCoordSec = Math.floor(frame.baseUs / 1_000_000);
     }
-    const boardTransition =
-      state.needsHydration ||
-      state.appliedBoardMode !== frame.mode ||
-      state.appliedBoardSceneId !== frame.sceneId;
+    const boardIdentityChanged =
+      state.appliedBoardMode !== frame.mode || state.appliedBoardSceneId !== frame.sceneId;
+    const boardTransition = state.needsHydration || boardIdentityChanged;
     state.sceneId = frame.sceneId;
     if (boardTransition) {
       state.needsHydration = false;
@@ -291,6 +310,10 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
         tile.prevB = tile.b;
         tile.prevGlyph = tile.glyph;
         tile.flipAtMs = -1e9;
+        if (boardIdentityChanged) {
+          tile.watermarkMs = -1e9;
+          tile.watermarkSeq = 0;
+        }
         tile.outlineOnly = false;
         tile.outlineGen = null;
       }
@@ -373,7 +396,10 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
     state.pending.push({
       revealAtMs: receipt.tPongUs / 1000 + state.playoutDelayMs,
       receipt,
-      rawFlags: rec.flags,
+      rawFlags:
+        state.appliedBoardMode !== null && frame.mode !== state.appliedBoardMode
+          ? rec.flags | REC_FLAG_STALE_BOARD
+          : rec.flags,
     });
   }
   // Keep pending animation work bounded if a tab was backgrounded, without dropping receipt counts.
@@ -429,8 +455,8 @@ export function advancePlayout(state: StartsEngineState, playoutCoordMs: number)
     }
     const tile = state.tiles[r.tile]!;
     if (
-      ev.revealAtMs < tile.flipAtMs ||
-      (ev.revealAtMs === tile.flipAtMs && tile.lastReceipt && r.vmSeq < tile.lastReceipt.vmSeq)
+      ev.revealAtMs < tile.watermarkMs ||
+      (ev.revealAtMs === tile.watermarkMs && r.vmSeq < tile.watermarkSeq)
     ) {
       continue;
     }
@@ -443,6 +469,8 @@ export function advancePlayout(state: StartsEngineState, playoutCoordMs: number)
     tile.b = r.b;
     tile.glyph = r.glyph.charCodeAt(0) || 32;
     tile.flipAtMs = ev.revealAtMs;
+    tile.watermarkMs = ev.revealAtMs;
+    tile.watermarkSeq = r.vmSeq;
     tile.goneAtMs = ev.revealAtMs + r.teardownUs / 1000;
     tile.hasReceipt = true;
     if (state.mode === "remember") {

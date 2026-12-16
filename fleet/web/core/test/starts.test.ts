@@ -3,7 +3,7 @@ import type { AddressInfo, Socket } from "node:net";
 import { describe, expect, it } from "vitest";
 import { WebSocketServer } from "ws";
 import { StartsAudioEngine } from "../../app/_wall/starts-audio.ts";
-import { StartsClient } from "../../app/_wall/starts-client.ts";
+import { startsAuditUrl, StartsClient, startsSocketUrl } from "../../app/_wall/starts-client.ts";
 import {
   BOARD_COLS,
   BOARD_ROWS,
@@ -28,6 +28,7 @@ import {
   createStartsState,
   DEFAULT_PLAYOUT_DELAY_MS,
   ingestStreamFrame,
+  markStartsReconnect,
   tileToVisualCell,
   visualCellToTile,
 } from "../starts.ts";
@@ -1169,5 +1170,227 @@ describe("starts binary protocol", () => {
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  it("derives Starts socket and audit URLs from pathname, ignoring query parameters", () => {
+    expect(startsSocketUrl("wss://example.test/live?next=/starts/v1")).toBe("wss://example.test/starts/v1");
+    expect(startsAuditUrl("wss://example.test/live?next=/starts/v1", 42)).toBe("https://example.test/starts/audit?sec=42");
+    expect(startsSocketUrl("wss://example.test/starts/v1?foo=bar")).toBe("wss://example.test/starts/v1");
+    expect(startsAuditUrl("wss://example.test/starts/v1?foo=bar", 42)).toBe("https://example.test/starts/audit?sec=42");
+  });
+
+  it("rebases sequence tracking when a replacement coordinator restarts from seq 1", () => {
+    const state = createStartsState();
+    ingestStreamFrame(state, {
+      kind: "tick",
+      mode: "ping",
+      flags: 0,
+      seq: 10_000,
+      baseUs: 10_000_000,
+      records: [],
+    });
+    expect(state.lastSeq).toBe(10_000);
+
+    // Reconnect to a restarted coordinator whose broadcasts begin at seq 1.
+    markStartsReconnect(state);
+    ingestStreamFrame(state, {
+      kind: "keyframe",
+      mode: "ping",
+      flags: 0,
+      seq: 0,
+      baseUs: 11_000_000,
+      cols: BOARD_COLS,
+      rows: BOARD_ROWS,
+      sceneId: 0,
+      board: new Uint8Array(BOARD_TILES * 4),
+      lineages: [],
+    });
+    ingestStreamFrame(state, {
+      kind: "tick",
+      mode: "ping",
+      flags: 0,
+      seq: 1,
+      baseUs: 11_050_000,
+      records: [],
+    });
+    expect(state.lastSeq).toBe(1);
+    const gapsBefore = state.gapCount;
+    // Now an implicit gap (1 -> 3) on the new coordinator MUST be detected.
+    ingestStreamFrame(state, {
+      kind: "tick",
+      mode: "ping",
+      flags: 0,
+      seq: 3,
+      baseUs: 11_100_000,
+      records: [],
+    });
+    expect(state.gapCount).toBe(gapsBefore + 1);
+  });
+
+  it("preserves tile receipt watermark across same-mode reconnect so older receipts cannot roll back color", () => {
+    const state = createStartsState();
+    const baseUs = 10_000_000;
+    ingestStreamFrame(state, {
+      kind: "keyframe",
+      mode: "show",
+      flags: 0,
+      seq: 1,
+      baseUs,
+      cols: BOARD_COLS,
+      rows: BOARD_ROWS,
+      sceneId: 4,
+      board: new Uint8Array(BOARD_TILES * 4),
+      lineages: [],
+    });
+    // Newer green receipt (tPong = 10_050_000, vmSeq = 20) plays out.
+    ingestStreamFrame(state, {
+      kind: "tick",
+      mode: "show",
+      flags: 0,
+      seq: 2,
+      baseUs,
+      records: [sampleRec({ tile: 5, r: 46, g: 196, b: 134, vmSeq: 20, tStartDu: 50_000 - 36_210 })],
+    });
+    advancePlayout(state, 10_400);
+    expect([state.tiles[5]!.r, state.tiles[5]!.g, state.tiles[5]!.b]).toEqual([46, 196, 134]);
+
+    // Same-mode/same-scene reconnect keyframe restores green.
+    markStartsReconnect(state);
+    const greenBoard = new Uint8Array(BOARD_TILES * 4);
+    greenBoard[5 * 4] = 46;
+    greenBoard[5 * 4 + 1] = 196;
+    greenBoard[5 * 4 + 2] = 134;
+    greenBoard[5 * 4 + 3] = 32;
+    ingestStreamFrame(state, {
+      kind: "keyframe",
+      mode: "show",
+      flags: 0,
+      seq: 0,
+      baseUs: baseUs + 60_000,
+      cols: BOARD_COLS,
+      rows: BOARD_ROWS,
+      sceneId: 4,
+      board: greenBoard,
+      lineages: [],
+    });
+    // Older red receipt (tPong = 10_010_000, vmSeq = 10) arrives without STALE_BOARD.
+    ingestStreamFrame(state, {
+      kind: "tick",
+      mode: "show",
+      flags: 0,
+      seq: 3,
+      baseUs: baseUs + 100_000,
+      records: [sampleRec({ tile: 5, r: 235, g: 75, b: 65, vmSeq: 10, tStartDu: -90_000 - 36_210 })],
+    });
+    advancePlayout(state, 10_500);
+    expect(state.totalVerified).toBe(2);
+    expect([state.tiles[5]!.r, state.tiles[5]!.g, state.tiles[5]!.b]).toEqual([46, 196, 134]);
+  });
+
+  it("marks late Ping Tick receipts stale when appliedBoardMode is already Show", () => {
+    const state = createStartsState();
+    const showBoard = new Uint8Array(BOARD_TILES * 4);
+    showBoard[8 * 4] = 46;
+    showBoard[8 * 4 + 1] = 196;
+    showBoard[8 * 4 + 2] = 134;
+    ingestStreamFrame(state, {
+      kind: "keyframe",
+      mode: "show",
+      flags: 0,
+      seq: 0,
+      baseUs: 5_000_000,
+      cols: BOARD_COLS,
+      rows: BOARD_ROWS,
+      sceneId: 1,
+      board: showBoard,
+      lineages: [],
+    });
+    // Late Ping Tick arrives after the Show hello without REC_FLAG_STALE_BOARD.
+    ingestStreamFrame(state, {
+      kind: "tick",
+      mode: "ping",
+      flags: 0,
+      seq: 1,
+      baseUs: 5_010_000,
+      records: [sampleRec({ tile: 8, r: 235, g: 75, b: 65, tStartDu: -36_210 })],
+    });
+    advancePlayout(state, 5_600);
+    expect(state.totalVerified).toBe(1);
+    expect([state.tiles[8]!.r, state.tiles[8]!.g, state.tiles[8]!.b]).toEqual([46, 196, 134]);
+  });
+
+  it("re-hydrates Remember outlines from the resync keyframe sent after a Gap", () => {
+    const state = createStartsState();
+    ingestStreamFrame(state, {
+      kind: "keyframe",
+      mode: "remember",
+      flags: 0,
+      seq: 1,
+      baseUs: 6_000_000,
+      cols: BOARD_COLS,
+      rows: BOARD_ROWS,
+      sceneId: 0,
+      board: new Uint8Array(BOARD_TILES * 4),
+      lineages: [
+        {
+          tile: 30,
+          r: 10,
+          g: 20,
+          b: 30,
+          phase: 1,
+          flags: 0,
+          gen: 1,
+          lastPid: 100,
+          prevPid: 0,
+          snapshotUs: 0,
+          chainPrefixHex: "0102030405060708",
+        },
+      ],
+    });
+    expect(state.tiles[30]!.outlineOnly).toBe(true);
+
+    // Client misses the Tick for gen 2 and receives a Gap followed by an authoritative resync keyframe.
+    ingestStreamFrame(state, {
+      kind: "gap",
+      mode: "remember",
+      flags: 0,
+      seq: 0,
+      baseUs: 6_500_000,
+      fromSeq: 1,
+      toSeq: 10,
+      droppedRecords: 50,
+    });
+    const resyncBoard = new Uint8Array(BOARD_TILES * 4);
+    resyncBoard[30 * 4] = 250;
+    resyncBoard[30 * 4 + 1] = 215;
+    resyncBoard[30 * 4 + 2] = 68;
+    ingestStreamFrame(state, {
+      kind: "keyframe",
+      mode: "remember",
+      flags: 0,
+      seq: 0,
+      baseUs: 6_500_000,
+      cols: BOARD_COLS,
+      rows: BOARD_ROWS,
+      sceneId: 0,
+      board: resyncBoard,
+      lineages: [
+        {
+          tile: 30,
+          r: 250,
+          g: 215,
+          b: 68,
+          phase: 2,
+          flags: 1,
+          gen: 2,
+          lastPid: 200,
+          prevPid: 100,
+          snapshotUs: 100_000,
+          chainPrefixHex: "1122334455667788",
+        },
+      ],
+    });
+    expect(state.tiles[30]!.outlineOnly).toBe(false);
+    expect([state.tiles[30]!.r, state.tiles[30]!.g, state.tiles[30]!.b]).toEqual([250, 215, 68]);
   });
 });

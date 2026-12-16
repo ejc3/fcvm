@@ -18,20 +18,41 @@ import {
   type StartsSubMode,
 } from "../../core/index.ts";
 
-/** Derive the `/starts/v1` WebSocket URL from either a `/starts/v1` or `/live` URL. */
+/** Derive the `/starts/v1` WebSocket URL from either a `/starts/v1` or `/live` URL pathname. */
 export function startsSocketUrl(coordUrl: string): string {
-  if (/\/starts\/v1(?:\?.*)?$/i.test(coordUrl)) return coordUrl.replace(/\?.*$/, "");
-  return coordUrl.replace(/\/live(?:\?.*)?$/i, "/starts/v1");
+  try {
+    const u = new URL(coordUrl);
+    if (/\/starts\/v1$/i.test(u.pathname) || /\/live$/i.test(u.pathname)) {
+      u.pathname = u.pathname.replace(/\/(?:starts\/v1|live)$/i, "/starts/v1");
+    }
+    u.search = "";
+    u.hash = "";
+    return u.toString();
+  } catch {
+    const pathOnly = coordUrl.split(/[?#]/, 1)[0] ?? coordUrl;
+    return pathOnly.replace(/\/(?:starts\/v1|live)$/i, "/starts/v1");
+  }
 }
 
-/** Derive the `/starts/audit` HTTP URL from either a `/starts/v1` or `/live` URL. */
+/** Derive the `/starts/audit` HTTP URL from either a `/starts/v1` or `/live` URL pathname. */
 export function startsAuditUrl(coordUrl: string, secUnix: number): string {
-  const httpBase = coordUrl.replace(/^wss:/i, "https:").replace(/^ws:/i, "http:");
-  const query = `/starts/audit?sec=${Math.max(0, Math.floor(secUnix))}`;
-  if (/\/starts\/v1(?:\?.*)?$/i.test(httpBase)) {
-    return httpBase.replace(/\/starts\/v1(?:\?.*)?$/i, query);
+  const sec = Math.max(0, Math.floor(secUnix));
+  try {
+    const u = new URL(coordUrl);
+    if (u.protocol === "wss:") u.protocol = "https:";
+    else if (u.protocol === "ws:") u.protocol = "http:";
+    if (/\/starts\/v1$/i.test(u.pathname) || /\/live$/i.test(u.pathname)) {
+      u.pathname = u.pathname.replace(/\/(?:starts\/v1|live)$/i, "/starts/audit");
+    }
+    u.search = `?sec=${sec}`;
+    u.hash = "";
+    return u.toString();
+  } catch {
+    const pathOnly = (coordUrl.split(/[?#]/, 1)[0] ?? coordUrl)
+      .replace(/^wss:/i, "https:")
+      .replace(/^ws:/i, "http:");
+    return `${pathOnly.replace(/\/(?:starts\/v1|live)$/i, "/starts/audit")}?sec=${sec}`;
   }
-  return httpBase.replace(/\/live(?:\?.*)?$/i, query);
 }
 
 export class StartsClient {
