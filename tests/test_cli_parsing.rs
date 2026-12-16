@@ -430,15 +430,17 @@ fn the_exec_helpers_refuse_a_command_that_is_itself_a_shell_dash_c() {
     );
 }
 
-/// A command the system refuses a worker thread exits with an error. Tokio panics there, and
-/// the process then waited for ever for the workers it had started, so `fcvm snapshot create`
-/// never came back to its caller.
+/// Runs fcvm with `args` and `envs` in a new user namespace with RLIMIT_NPROC `nproc`, and
+/// returns its exit status, `None` if it still ran after 20 s, and its stderr.
 ///
 /// RLIMIT_NPROC is counted per user namespace from Linux 5.14, so in a new one the limit counts
 /// this command's threads alone. The kernel exempts the host's root user from it, so a root test
 /// run becomes `nobody` first, and starts the binary it opened as root.
-#[test]
-fn a_command_that_cannot_start_its_threads_exits() {
+fn run_with_nproc(
+    args: &[&str],
+    envs: &[(&str, &str)],
+    nproc: libc::rlim_t,
+) -> (Option<std::process::ExitStatus>, String) {
     use std::io::Read;
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
@@ -446,8 +448,8 @@ fn a_command_that_cannot_start_its_threads_exits() {
         .expect("open the fcvm binary");
     let fd = fcvm.as_raw_fd();
     let mut cmd = Command::new(format!("/proc/self/fd/{fd}"));
-    cmd.args(["snapshot", "create", "--pid", "1", "--tag", "t"])
-        .env("FCVM_RUNTIME_WORKERS", "8")
+    cmd.args(args)
+        .envs(envs.iter().copied())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
     let refused = |r: libc::c_int| match r {
@@ -463,8 +465,8 @@ fn a_command_that_cannot_start_its_threads_exits() {
             }
             refused(libc::unshare(libc::CLONE_NEWUSER))?;
             let limit = libc::rlimit {
-                rlim_cur: 4,
-                rlim_max: 4,
+                rlim_cur: nproc,
+                rlim_max: nproc,
             };
             refused(libc::setrlimit(libc::RLIMIT_NPROC, &limit))?;
             refused(libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL))
@@ -490,9 +492,71 @@ fn a_command_that_cannot_start_its_threads_exits() {
         .unwrap()
         .read_to_string(&mut stderr)
         .unwrap();
+    (status, stderr)
+}
+
+/// A command the system refuses a worker thread exits with an error. Tokio panics there, and
+/// the process then waited for ever for the workers it had started, so `fcvm snapshot create`
+/// never came back to its caller.
+#[test]
+fn a_command_that_cannot_start_its_threads_exits() {
+    let (status, stderr) = run_with_nproc(
+        &["snapshot", "create", "--pid", "1", "--tag", "t"],
+        &[("FCVM_RUNTIME_WORKERS", "8")],
+        4,
+    );
     assert!(
         stderr.contains("spawn worker thread"),
         "the limit was not reached: {stderr}"
+    );
+    let status = status.unwrap_or_else(|| panic!("fcvm still ran after 20 s: {stderr}"));
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("Error: fcvm could not start its worker threads"),
+        "{stderr}"
+    );
+}
+
+/// A blocking-pool thread the system refuses after the runtime is up ends the command the
+/// same way as a refused worker: one error and exit 1. Tokio panics on it, and the command
+/// exited 101, which its caller cannot tell from a crash (#2627). With one worker the
+/// runtime starts no thread, so under a limit of one the first thread fcvm asks for is a
+/// blocking-pool thread: `snapshot import` first collects what killed commands left, on one.
+#[test]
+fn a_command_refused_a_blocking_pool_thread_exits() {
+    use std::os::unix::fs::PermissionsExt;
+    // A root run starts fcvm as nobody: the data directory is open to it, and so is a copy of
+    // the config this run would read.
+    let dir = tempfile::tempdir().expect("make a directory");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))
+        .expect("open the directory");
+    // fcvm reads `$FCVM_CONFIG_DIR/fcvm/rootfs-config.toml`.
+    let config_dir = dir.path().join("config");
+    std::fs::create_dir_all(config_dir.join("fcvm")).expect("make the config directory");
+    std::fs::copy(
+        fcvm::setup::rootfs::find_config_file(None).expect("find the config"),
+        config_dir.join("fcvm").join("rootfs-config.toml"),
+    )
+    .expect("copy the config");
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir(&data_dir).expect("make the data directory");
+    std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o777))
+        .expect("open the data directory");
+    let (status, stderr) = run_with_nproc(
+        &["snapshot", "import", "--input", "/dev/null"],
+        &[
+            ("FCVM_RUNTIME_WORKERS", "1"),
+            (
+                "FCVM_CONFIG_DIR",
+                config_dir.to_str().expect("a UTF-8 path"),
+            ),
+            ("FCVM_DATA_DIR", data_dir.to_str().expect("a UTF-8 path")),
+        ],
+        1,
+    );
+    assert!(
+        stderr.contains("OS can't spawn worker thread"),
+        "no blocking-pool thread was refused: {stderr}"
     );
     let status = status.unwrap_or_else(|| panic!("fcvm still ran after 20 s: {stderr}"));
     assert_eq!(status.code(), Some(1), "{stderr}");
