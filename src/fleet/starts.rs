@@ -3799,7 +3799,7 @@ mod tests {
             }
         });
 
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/starts/v1"))
+        let (mut ws, _) = crate::tls_provider::ws_connect(format!("ws://{addr}/starts/v1"))
             .await
             .unwrap();
 
