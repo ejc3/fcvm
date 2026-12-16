@@ -1,19 +1,24 @@
-// Instanced WebGL2 Solari split-flap board renderer (1,000 cards in 1 draw call) with
-// automatic Canvas2D fallback. Draws realistic folding flaps with center split seam,
-// metallic hinge pins, crisp monospace glyph atlas, and empty-outline Remember proof state.
+// Instanced WebGL2 Solari split-flap board renderer (1,000 cards in 1 draw call, or 6x6 macro cards
+// in Remember mode) with automatic Canvas2D fallback. Draws folding flaps with a hairline center
+// seam, luminance-scaled hinge pins, Retina IBM Plex Mono 700 glyph atlas, and WCAG contrast ink.
 
 import {
+  BOARD_COLS,
+  BOARD_ROWS,
   BOARD_TILES,
-  boardDimensions,
   FLAP_ANIM_MS,
-  tileToVisualCell,
-  visualCellToTile,
+  pickContrastInk,
+  REMEMBER_COLS,
+  REMEMBER_COUNT,
+  REMEMBER_ROWS,
+  rememberTileIndex,
   type StartsEngineState,
+  type StartsSubMode,
 } from "../../core/index.ts";
 
 const ATLAS_COLS = 16;
 const ATLAS_ROWS = 6; // 96 glyphs: ASCII 32..127
-const CELL_PX = 48;
+const CELL_PX = 96;
 
 function buildGlyphAtlasCanvas(): HTMLCanvasElement {
   const c = document.createElement("canvas");
@@ -24,11 +29,11 @@ function buildGlyphAtlasCanvas(): HTMLCanvasElement {
   ctx.fillStyle = "#ffffff";
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.font = `700 ${Math.round(CELL_PX * 0.68)}px "IBM Plex Mono", ui-monospace, Menlo, monospace`;
+  ctx.font = `700 ${Math.round(CELL_PX * 0.66)}px "IBM Plex Mono", ui-monospace, Menlo, monospace`;
   for (let code = 32; code < 127; code++) {
     const idx = code - 32;
     const cx = (idx % ATLAS_COLS) * CELL_PX + CELL_PX * 0.5;
-    const cy = Math.floor(idx / ATLAS_COLS) * CELL_PX + CELL_PX * 0.54;
+    const cy = Math.floor(idx / ATLAS_COLS) * CELL_PX + CELL_PX * 0.505;
     ctx.fillText(String.fromCharCode(code), cx, cy);
   }
   return c;
@@ -37,7 +42,6 @@ function buildGlyphAtlasCanvas(): HTMLCanvasElement {
 const VERT_SRC = `#version 300 es
 precision highp float;
 
-// Unit quad vertices (0..1)
 const vec2 QUAD[6] = vec2[6](
   vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0),
   vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 1.0)
@@ -46,10 +50,9 @@ const vec2 QUAD[6] = vec2[6](
 uniform vec2 u_grid;   // (cols, rows)
 uniform float u_pad;   // normalized cell inset
 
-// Per-instance attributes (4 floats each)
 layout(location = 0) in vec4 a_cur;   // r, g, b (0..1), glyphIdx (0..95)
 layout(location = 1) in vec4 a_prev;  // r, g, b (0..1), prevGlyphIdx (0..95)
-layout(location = 2) in vec4 a_meta;  // flipT (0..1), glow (0..1), flags (outline/selected), visualColRow packed
+layout(location = 2) in vec4 a_meta;  // flipT (0..1), glow (0..1), flags, visualColRow packed
 
 out vec2 v_uv;
 out vec4 v_cur;
@@ -76,6 +79,7 @@ const FRAG_SRC = `#version 300 es
 precision highp float;
 
 uniform sampler2D u_atlas;
+uniform float u_cellAspect;
 
 in vec2 v_uv;
 in vec4 v_cur;
@@ -86,15 +90,27 @@ out vec4 o_color;
 
 float sampleGlyph(float glyphIdx, vec2 uv) {
   if (glyphIdx < 0.5) return 0.0;
+  float aspect = max(1.0, u_cellAspect);
+  vec2 guv = vec2((uv.x - 0.5) * aspect + 0.5, uv.y);
+  if (guv.x < 0.02 || guv.x > 0.98 || guv.y < 0.02 || guv.y > 0.98) return 0.0;
   float col = mod(glyphIdx, 16.0);
   float row = floor(glyphIdx / 16.0);
-  vec2 atlasUv = (vec2(col, row) + clamp(uv, 0.04, 0.96)) / vec2(16.0, 6.0);
+  vec2 atlasUv = (vec2(col, row) + clamp(guv, 0.04, 0.96)) / vec2(16.0, 6.0);
   return texture(u_atlas, atlasUv).a;
 }
 
+vec3 srgbToLinear(vec3 c) {
+  vec3 lo = c / 12.92;
+  vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
+  return mix(lo, hi, step(0.04045, c));
+}
+
+float relLuminance(vec3 c) {
+  return dot(srgbToLinear(clamp(c, 0.0, 1.0)), vec3(0.2126, 0.7152, 0.0722));
+}
+
 vec3 contrastInk(vec3 bg) {
-  float lum = dot(bg, vec3(0.299, 0.587, 0.114));
-  return lum > 0.55 ? vec3(0.06, 0.07, 0.09) : vec3(0.96, 0.96, 0.93);
+  return relLuminance(bg) > 0.1791 ? vec3(0.05, 0.06, 0.08) : vec3(0.95, 0.96, 0.94);
 }
 
 void main() {
@@ -104,7 +120,6 @@ void main() {
   int flags = int(v_meta.z + 0.5);
   bool outlineOnly = (flags & 1) != 0;
   bool selected = (flags & 2) != 0;
-  bool dimmed = (flags & 4) != 0;
 
   // Rounded corner mask for authentic Solari card silhouette
   vec2 d = abs(uv - 0.5) - vec2(0.42, 0.40);
@@ -113,16 +128,20 @@ void main() {
 
   // Outline-only state for Remember mode while restoring before GET succeeds
   if (outlineOnly) {
-    bool border = dist > 0.015;
-    vec3 col = border ? mix(vec3(0.96, 0.65, 0.14), vec3(0.42, 0.46, 0.56), 0.25) : vec3(0.07, 0.08, 0.10);
-    if (selected && border) col = vec3(1.0, 0.85, 0.30);
+    bool outerBorder = dist > 0.025;
+    bool innerGap = dist > 0.008 && dist <= 0.025;
+    float seamDist = abs(uv.y - 0.5);
+    vec3 col = vec3(0.065, 0.078, 0.098);
+    if (seamDist < 0.011) col = vec3(0.03, 0.035, 0.045);
+    if (innerGap && selected) col = vec3(0.02, 0.03, 0.04);
+    if (outerBorder) {
+      col = selected ? vec3(0.486, 0.769, 1.0) : vec3(0.96, 0.65, 0.14);
+    }
     o_color = vec4(col, 1.0);
     return;
   }
 
-  // Split-flap mechanical fold math:
-  // Top half (uv.y < 0.5): new face behind; for flipT < 0.5, old top flap folds down toward center.
-  // Bottom half (uv.y >= 0.5): old face behind; for flipT >= 0.5, new bottom flap unfolds down.
+  // Split-flap mechanical fold math
   vec3 faceRgb = v_cur.rgb;
   float faceGlyph = v_cur.w;
   vec2 glyphUv = uv;
@@ -137,10 +156,9 @@ void main() {
           faceRgb = v_prev.rgb;
           faceGlyph = v_prev.w;
           glyphUv = vec2(uv.x, (uv.y - foldTop) / foldH);
-          shade = 0.52 + 0.48 * foldH;
+          shade = 0.56 + 0.44 * foldH;
         } else {
-          // Slight cast shadow onto newly revealed top half
-          shade = 0.86 + 0.14 * (1.0 - foldH);
+          shade = 0.88 + 0.12 * (1.0 - foldH);
         }
       }
     } else {
@@ -155,44 +173,50 @@ void main() {
           faceRgb = v_cur.rgb;
           faceGlyph = v_cur.w;
           glyphUv = vec2(uv.x, 0.5 + (uv.y - 0.5) / foldH);
-          shade = 0.68 + 0.42 * foldH; // brief specular flash as leaf lands
+          shade = 0.72 + 0.36 * foldH;
         } else {
           faceRgb = v_prev.rgb;
           faceGlyph = v_prev.w;
-          shade = 0.72;
+          shade = 0.74;
         }
       }
     }
   }
 
-  if (dimmed) {
-    faceRgb *= 0.14;
+  float cardLum = relLuminance(faceRgb);
+
+  // Subtle vertical plastic-leaf shading + crisp lower-leaf top bevel highlight
+  float leafGrad = uv.y < 0.5 ? (1.04 - uv.y * 0.14) : (0.95 + (uv.y - 0.5) * 0.08);
+  vec3 col = faceRgb * shade * leafGrad;
+  if (uv.y > 0.511 && uv.y < 0.528 && cardLum > 0.04) {
+    col += vec3(0.03);
   }
 
-  // Subtle vertical gradient across upper/lower plastic flap
-  float leafGrad = uv.y < 0.5 ? (1.05 - uv.y * 0.16) : (0.94 + (uv.y - 0.5) * 0.10);
-  vec3 col = faceRgb * shade * leafGrad;
-
-  // Glyph overlay
+  // Glyph overlay with WCAG linearized contrast ink
   float gAlpha = sampleGlyph(faceGlyph, glyphUv);
   vec3 ink = contrastInk(faceRgb);
-  col = mix(col, ink * (dimmed ? 0.45 : 1.0), gAlpha * 0.92);
+  col = mix(col, ink, gAlpha * 0.94);
 
-  // Brief verification rim highlight on fresh PONG
-  if (glow > 0.02 && dist > 0.03) {
-    col = mix(col, vec3(1.0, 0.96, 0.82), glow * 0.45);
+  // Brief verification rim highlight on fresh PONG (suppressed on dark background cards)
+  if (glow > 0.02 && cardLum > 0.06 && dist > 0.035) {
+    col = mix(col, vec3(0.76, 0.90, 1.0), glow * 0.34);
   }
 
-  // Horizontal center split seam + metallic hinge pins
+  // Hairline horizontal center split seam + luminance-scaled hinge pins
   float seamDist = abs(uv.y - 0.5);
-  if (seamDist < 0.028) {
-    bool isPin = (uv.x > 0.05 && uv.x < 0.13) || (uv.x > 0.87 && uv.x < 0.95);
-    col = isPin ? vec3(0.45, 0.48, 0.54) : vec3(0.04, 0.05, 0.06);
+  if (seamDist < 0.011) {
+    bool isPin = (uv.x > 0.06 && uv.x < 0.12) || (uv.x > 0.88 && uv.x < 0.94);
+    vec3 pinCol = mix(vec3(0.06, 0.07, 0.09), vec3(0.36, 0.40, 0.46), smoothstep(0.05, 0.38, cardLum));
+    col = isPin ? pinCol : vec3(0.025, 0.03, 0.04);
   }
 
-  // Selected card focus ring
-  if (selected && dist > 0.022) {
-    col = vec3(1.0, 0.82, 0.25);
+  // Double-contrast selection focus ring (visible on both dark charcoal and bright yellow/white cards)
+  if (selected) {
+    if (dist > 0.026) {
+      col = vec3(0.486, 0.769, 1.0); // --fcvm #7cc4ff
+    } else if (dist > 0.004) {
+      col = vec3(0.02, 0.03, 0.04);
+    }
   }
 
   o_color = vec4(col, 1.0);
@@ -224,11 +248,12 @@ export class SplitFlapBoardRenderer {
   private uGrid: WebGLUniformLocation | null = null;
   private uPad: WebGLUniformLocation | null = null;
   private uAtlas: WebGLUniformLocation | null = null;
+  private uCellAspect: WebGLUniformLocation | null = null;
 
   private readonly curData = new Float32Array(BOARD_TILES * 4);
   private readonly prevData = new Float32Array(BOARD_TILES * 4);
   private readonly metaData = new Float32Array(BOARD_TILES * 4);
-  private portrait = false;
+  private destroyed = false;
   readonly backend: "webgl2" | "canvas2d";
 
   constructor(canvas: HTMLCanvasElement, force2d = false) {
@@ -253,6 +278,14 @@ export class SplitFlapBoardRenderer {
     }
   }
 
+  private uploadGlyphAtlas(): void {
+    const gl = this.gl;
+    if (!gl || !this.atlasTex || this.destroyed) return;
+    const atlasCanvas = buildGlyphAtlasCanvas();
+    gl.bindTexture(gl.TEXTURE_2D, this.atlasTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlasCanvas);
+  }
+
   private initGl(gl: WebGL2RenderingContext): void {
     const vs = compileShader(gl, gl.VERTEX_SHADER, VERT_SRC);
     const fs = compileShader(gl, gl.FRAGMENT_SHADER, FRAG_SRC);
@@ -269,6 +302,7 @@ export class SplitFlapBoardRenderer {
     this.uGrid = gl.getUniformLocation(prog, "u_grid");
     this.uPad = gl.getUniformLocation(prog, "u_pad");
     this.uAtlas = gl.getUniformLocation(prog, "u_atlas");
+    this.uCellAspect = gl.getUniformLocation(prog, "u_cellAspect");
 
     this.vao = gl.createVertexArray();
     gl.bindVertexArray(this.vao);
@@ -287,19 +321,24 @@ export class SplitFlapBoardRenderer {
     this.metaBuf = makeInstBuf(2, this.metaData);
     gl.bindVertexArray(null);
 
-    const atlasCanvas = buildGlyphAtlasCanvas();
     const tex = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlasCanvas);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     this.atlasTex = tex;
+    this.uploadGlyphAtlas();
+
+    // Re-bake the glyph atlas once local IBM Plex Mono 700 finishes loading.
+    if (typeof document !== "undefined" && document.fonts?.ready) {
+      void document.fonts.ready.then(() => {
+        this.uploadGlyphAtlas();
+      });
+    }
   }
 
-  resize(widthCss: number, heightCss: number, dpr: number, portrait: boolean): void {
-    this.portrait = portrait;
+  resize(widthCss: number, heightCss: number, dpr: number): void {
     const w = Math.max(1, Math.round(widthCss * dpr));
     const h = Math.max(1, Math.round(heightCss * dpr));
     if (this.canvas.width !== w || this.canvas.height !== h) {
@@ -308,35 +347,42 @@ export class SplitFlapBoardRenderer {
     }
   }
 
-  tileAt(clientX: number, clientY: number): number | null {
+  /** Map pointer coordinates to the logical tile index (`0..999`), accounting for 6x6 Remember layout. */
+  tileAt(clientX: number, clientY: number, mode: StartsSubMode = "ping"): number | null {
     const rect = this.canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
     const nx = (clientX - rect.left) / rect.width;
     const ny = (clientY - rect.top) / rect.height;
     if (nx < 0 || nx >= 1 || ny < 0 || ny >= 1) return null;
-    const { cols, rows } = boardDimensions(this.portrait);
-    const col = Math.min(cols - 1, Math.max(0, Math.floor(nx * cols)));
-    const row = Math.min(rows - 1, Math.max(0, Math.floor(ny * rows)));
-    return visualCellToTile(col, row, this.portrait);
+    if (mode === "remember") {
+      const col = Math.min(REMEMBER_COLS - 1, Math.max(0, Math.floor(nx * REMEMBER_COLS)));
+      const row = Math.min(REMEMBER_ROWS - 1, Math.max(0, Math.floor(ny * REMEMBER_ROWS)));
+      return rememberTileIndex(row * REMEMBER_COLS + col);
+    }
+    const col = Math.min(BOARD_COLS - 1, Math.max(0, Math.floor(nx * BOARD_COLS)));
+    const row = Math.min(BOARD_ROWS - 1, Math.max(0, Math.floor(ny * BOARD_ROWS)));
+    return row * BOARD_COLS + col;
   }
 
   render(state: StartsEngineState, playoutCoordMs: number, reducedMotion: boolean): void {
-    const { cols, rows } = boardDimensions(this.portrait);
     const rememberMode = state.mode === "remember";
+    const cols = rememberMode ? REMEMBER_COLS : BOARD_COLS;
+    const rows = rememberMode ? REMEMBER_ROWS : BOARD_ROWS;
+    const count = rememberMode ? REMEMBER_COUNT : BOARD_TILES;
 
     if (this.gl && this.program && this.vao) {
-      for (let i = 0; i < BOARD_TILES; i++) {
-        const t = state.tiles[i]!;
-        const o = i * 4;
-        const vis = tileToVisualCell(i, this.portrait);
+      for (let idx = 0; idx < count; idx++) {
+        const tileIdx = rememberMode ? rememberTileIndex(idx) : idx;
+        const visCol = rememberMode ? idx % REMEMBER_COLS : idx % BOARD_COLS;
+        const visRow = rememberMode ? Math.floor(idx / REMEMBER_COLS) : Math.floor(idx / BOARD_COLS);
+        const t = state.tiles[tileIdx]!;
+        const o = idx * 4;
         const ageMs = playoutCoordMs - t.flipAtMs;
         const flipT = reducedMotion || ageMs < 0 ? 1.0 : Math.min(1.0, ageMs / FLAP_ANIM_MS);
-        const glow = ageMs >= 0 && ageMs < 240 ? 1.0 - ageMs / 240 : 0.0;
-        const dimmed = rememberMode && !state.lineages.has(i);
+        const glow = ageMs >= 0 && ageMs < 220 ? 1.0 - ageMs / 220 : 0.0;
         let flags = 0;
         if (t.outlineOnly) flags |= 1;
-        if (state.selectedTile === i) flags |= 2;
-        if (dimmed) flags |= 4;
+        if (state.selectedTile === tileIdx) flags |= 2;
 
         this.curData[o] = t.r / 255;
         this.curData[o + 1] = t.g / 255;
@@ -351,84 +397,121 @@ export class SplitFlapBoardRenderer {
         this.metaData[o] = flipT;
         this.metaData[o + 1] = glow;
         this.metaData[o + 2] = flags;
-        this.metaData[o + 3] = vis.col * 64 + vis.row;
+        this.metaData[o + 3] = visCol * 64 + visRow;
       }
 
       const gl = this.gl;
       gl.viewport(0, 0, this.canvas.width, this.canvas.height);
-      gl.clearColor(0.055, 0.062, 0.075, 1.0);
+      gl.clearColor(0.032, 0.038, 0.048, 1.0);
       gl.clear(gl.COLOR_BUFFER_BIT);
       gl.useProgram(this.program);
       gl.uniform2f(this.uGrid, cols, rows);
-      gl.uniform1f(this.uPad, 0.075);
+      gl.uniform1f(this.uPad, rememberMode ? 0.048 : 0.065);
+      const cellAspect = (this.canvas.width / cols) / Math.max(1, this.canvas.height / rows);
+      gl.uniform1f(this.uCellAspect, cellAspect);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.atlasTex);
       gl.uniform1i(this.uAtlas, 0);
 
+      const uploadLen = count * 4;
       gl.bindBuffer(gl.ARRAY_BUFFER, this.curBuf);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.curData);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.curData.subarray(0, uploadLen));
       gl.bindBuffer(gl.ARRAY_BUFFER, this.prevBuf);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.prevData);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.prevData.subarray(0, uploadLen));
       gl.bindBuffer(gl.ARRAY_BUFFER, this.metaBuf);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.metaData);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.metaData.subarray(0, uploadLen));
 
       gl.bindVertexArray(this.vao);
-      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, BOARD_TILES);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, count);
       gl.bindVertexArray(null);
       return;
     }
 
-    // Canvas2D fallback (always crisp on software / headless browsers)
+    // Canvas2D fallback (crisp on software / headless browsers, with lightweight flip fold)
     const ctx = this.ctx2d;
     if (!ctx) return;
     const cw = this.canvas.width;
     const ch = this.canvas.height;
-    ctx.fillStyle = "#0e1013";
+    ctx.fillStyle = "#080a0d";
     ctx.fillRect(0, 0, cw, ch);
     const cellW = cw / cols;
     const cellH = ch / rows;
-    const padX = Math.max(1, cellW * 0.08);
-    const padY = Math.max(1, cellH * 0.08);
+    const padX = Math.max(1, cellW * (rememberMode ? 0.05 : 0.07));
+    const padY = Math.max(1, cellH * (rememberMode ? 0.05 : 0.07));
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.font = `700 ${Math.max(8, Math.floor(Math.min(cellW, cellH) * 0.62))}px "IBM Plex Mono", monospace`;
+    ctx.font = `700 ${Math.max(8, Math.floor(Math.min(cellW, cellH) * 0.62))}px "IBM Plex Mono", ui-monospace, monospace`;
 
-    for (let i = 0; i < BOARD_TILES; i++) {
-      const t = state.tiles[i]!;
-      const vis = tileToVisualCell(i, this.portrait);
-      const x = vis.col * cellW + padX;
-      const y = vis.row * cellH + padY;
+    for (let idx = 0; idx < count; idx++) {
+      const tileIdx = rememberMode ? rememberTileIndex(idx) : idx;
+      const visCol = rememberMode ? idx % REMEMBER_COLS : idx % BOARD_COLS;
+      const visRow = rememberMode ? Math.floor(idx / REMEMBER_COLS) : Math.floor(idx / BOARD_COLS);
+      const t = state.tiles[tileIdx]!;
+      const x = visCol * cellW + padX;
+      const y = visRow * cellH + padY;
       const w = Math.max(1, cellW - padX * 2);
       const h = Math.max(1, cellH - padY * 2);
-      const dimmed = rememberMode && !state.lineages.has(i);
+      const selected = state.selectedTile === tileIdx;
+
       if (t.outlineOnly) {
-        ctx.fillStyle = "#12151a";
+        ctx.fillStyle = "#10141a";
         ctx.fillRect(x, y, w, h);
-        ctx.strokeStyle = state.selectedTile === i ? "#ffd84d" : "#f5a623";
-        ctx.lineWidth = Math.max(1, w * 0.08);
-        ctx.strokeRect(x, y, w, h);
+        ctx.strokeStyle = selected ? "#7cc4ff" : "#f5a524";
+        ctx.lineWidth = Math.max(1.5, Math.min(3, w * 0.06));
+        ctx.strokeRect(x + 1, y + 1, Math.max(1, w - 2), Math.max(1, h - 2));
         continue;
       }
-      const mult = dimmed ? 0.14 : 1;
-      ctx.fillStyle = `rgb(${Math.round(t.r * mult)}, ${Math.round(t.g * mult)}, ${Math.round(t.b * mult)})`;
-      ctx.fillRect(x, y, w, h);
-      if (t.glyph > 32 && t.glyph < 127) {
-        const lum = 0.299 * t.r + 0.587 * t.g + 0.114 * t.b;
-        ctx.fillStyle = lum > 140 ? "#101216" : "#f5f5ef";
-        ctx.fillText(String.fromCharCode(t.glyph), x + w * 0.5, y + h * 0.54);
+
+      const ageMs = playoutCoordMs - t.flipAtMs;
+      const flipT = reducedMotion || ageMs < 0 ? 1.0 : Math.min(1.0, ageMs / FLAP_ANIM_MS);
+      const midY = y + h * 0.5;
+      const topR = flipT < 0.5 ? t.prevR : t.r;
+      const topG = flipT < 0.5 ? t.prevG : t.g;
+      const topB = flipT < 0.5 ? t.prevB : t.b;
+      const botR = flipT < 0.5 ? t.prevR : t.r;
+      const botG = flipT < 0.5 ? t.prevG : t.g;
+      const botB = flipT < 0.5 ? t.prevB : t.b;
+
+      // Upper half shows new face behind fold; lower half shows previous until fold crosses 0.5
+      ctx.fillStyle = `rgb(${t.r}, ${t.g}, ${t.b})`;
+      ctx.fillRect(x, y, w, h * 0.5);
+      ctx.fillStyle = `rgb(${botR}, ${botG}, ${botB})`;
+      ctx.fillRect(x, midY, w, h * 0.5);
+
+      if (flipT < 1.0) {
+        if (flipT < 0.5) {
+          const foldH = Math.max(1, Math.cos(flipT * Math.PI) * h * 0.5);
+          ctx.fillStyle = `rgb(${Math.round(topR * 0.8)}, ${Math.round(topG * 0.8)}, ${Math.round(topB * 0.8)})`;
+          ctx.fillRect(x, midY - foldH, w, foldH);
+        } else {
+          const foldH = Math.max(1, Math.cos((1 - flipT) * Math.PI) * h * 0.5);
+          ctx.fillStyle = `rgb(${t.r}, ${t.g}, ${t.b})`;
+          ctx.fillRect(x, midY, w, foldH);
+        }
       }
-      // Split seam
-      ctx.fillStyle = "rgba(8, 10, 12, 0.8)";
-      ctx.fillRect(x, y + h * 0.48, w, Math.max(1, h * 0.05));
-      if (state.selectedTile === i) {
-        ctx.strokeStyle = "#ffd84d";
+
+      if (t.glyph > 32 && t.glyph < 127) {
+        ctx.fillStyle = pickContrastInk(t.r, t.g, t.b);
+        ctx.fillText(String.fromCharCode(t.glyph), x + w * 0.5, y + h * 0.51);
+      }
+
+      // Hairline split seam
+      ctx.fillStyle = "rgba(6, 8, 12, 0.82)";
+      ctx.fillRect(x, midY - 0.5, w, Math.max(1, h * 0.024));
+
+      if (selected) {
+        ctx.strokeStyle = "#06080c";
+        ctx.lineWidth = 4;
+        ctx.strokeRect(x + 1, y + 1, Math.max(1, w - 2), Math.max(1, h - 2));
+        ctx.strokeStyle = "#7cc4ff";
         ctx.lineWidth = 2;
-        ctx.strokeRect(x, y, w, h);
+        ctx.strokeRect(x + 1, y + 1, Math.max(1, w - 2), Math.max(1, h - 2));
       }
     }
   }
 
   destroy(): void {
+    this.destroyed = true;
     const gl = this.gl;
     if (!gl) return;
     if (this.atlasTex) gl.deleteTexture(this.atlasTex);

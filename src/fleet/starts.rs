@@ -32,6 +32,7 @@ use fleet_starts::stream::{
     Digest64, LineageSummary, SecondSummary, StartsMode, StreamFrame, StreamPayload, VmRecord,
     BOARD_COLS, BOARD_ROWS, BOARD_TILES, REC_FLAG_BEAT_ARMED, REC_FLAG_DISK_VERIFIED,
     REC_FLAG_FAILED, REC_FLAG_REMEMBER_GET_OK, REC_FLAG_STALE_BOARD, REC_FLAG_VERIFIED_MAC,
+    STREAM_FLAG_AUDIO_SYNC, STREAM_FLAG_RAM_DISK, STREAM_FLAG_SIMULATED,
 };
 use fleet_starts::{
     chain_step, GuestReply, GuestReq, GuestState, CHAIN_ZERO, DEFAULT_GUEST_KEY, GUEST_FRAME_LEN,
@@ -60,6 +61,16 @@ const PALETTE: [(u8, u8, u8); 8] = [
     (108, 118, 242),
     (218, 92, 196),
     (242, 242, 238),
+];
+
+/// Restrained mechanical Solari sweep palette for Ping mode aligned with fcvm.dev (`--fcvm` blue + graphite).
+const PING_PALETTE: [(u8, u8, u8); 6] = [
+    (24, 28, 36),
+    (34, 42, 54),
+    (42, 68, 102),
+    (60, 118, 176),
+    (124, 196, 255),
+    (232, 234, 237),
 ];
 
 /// Bounded reaping grace applied AFTER a VM completes or hits its `lease_ms` deadline.
@@ -387,10 +398,16 @@ struct SharedEngine {
     active_teardowns: Mutex<BTreeMap<u64, usize>>,
     tx: broadcast::Sender<Arc<Vec<u8>>>,
     active_hosts: u16,
+    simulated: bool,
 }
 
 impl SharedEngine {
+    #[cfg(test)]
     fn new(active_hosts: u16) -> Arc<Self> {
+        Self::new_with_simulated(active_hosts, false)
+    }
+
+    fn new_with_simulated(active_hosts: u16, simulated: bool) -> Arc<Self> {
         let (tx, _) = broadcast::channel(512);
         let mut board = vec![0u8; BOARD_TILES * 4];
         for i in 0..BOARD_TILES {
@@ -421,6 +438,7 @@ impl SharedEngine {
             active_teardowns: Mutex::new(BTreeMap::new()),
             tx,
             active_hosts,
+            simulated,
         })
     }
 
@@ -437,6 +455,26 @@ impl SharedEngine {
         st.mode = mode;
         st.rev += 1;
         st.tile_order.fill((0, 0));
+        if mode == StartsMode::Remember {
+            for i in 0..BOARD_TILES {
+                let o = i * 4;
+                st.board[o] = 22;
+                st.board[o + 1] = 24;
+                st.board[o + 2] = 28;
+                st.board[o + 3] = b' ';
+            }
+            let lineages = st.lineages.clone();
+            for l in lineages {
+                let idx = usize::from(l.tile);
+                if idx < BOARD_TILES {
+                    let o = idx * 4;
+                    st.board[o] = l.r;
+                    st.board[o + 1] = l.g;
+                    st.board[o + 2] = l.b;
+                    st.board[o + 3] = b'0' + (l.gen % 10) as u8;
+                }
+            }
+        }
         st.keyframe_dirty = true;
         true
     }
@@ -522,10 +560,13 @@ impl SharedEngine {
     fn stream_flags(&self) -> u8 {
         let mut f = 0u8;
         if self.audio_sync.load(Ordering::Relaxed) {
-            f |= 1 << 1;
+            f |= STREAM_FLAG_AUDIO_SYNC;
         }
         if self.ram_disk.load(Ordering::Relaxed) {
-            f |= 1 << 2;
+            f |= STREAM_FLAG_RAM_DISK;
+        }
+        if self.simulated {
+            f |= STREAM_FLAG_SIMULATED;
         }
         f
     }
@@ -1381,6 +1422,8 @@ async fn run_launcher(
         })
         .collect();
 
+    let mut tile_counts = vec![0u16; BOARD_TILES];
+
     loop {
         tick.tick().await;
         let (mode, scene_id, board_rev) = engine.mode_scene_rev();
@@ -1402,11 +1445,13 @@ async fn run_launcher(
                         sweep_tile = (sweep_tile + 1) % (BOARD_TILES as u16);
                         let col = tile % BOARD_COLS;
                         let row = tile / BOARD_COLS;
-                        let (r, g, b) = PALETTE[((vm_seq as usize / 125)
-                            + (col as usize / 8)
-                            + (row as usize % 2))
-                            % PALETTE.len()];
-                        let glyph = b'0' + (vm_seq % 10) as u8;
+                        let wave =
+                            ((vm_seq as usize / 200) + (col as usize / 6) + (row as usize / 5))
+                                % PING_PALETTE.len();
+                        let (r, g, b) = PING_PALETTE[wave];
+                        let tc = &mut tile_counts[usize::from(tile)];
+                        *tc = (*tc + 1) % 10;
+                        let glyph = b'0' + (*tc as u8);
                         TileTarget {
                             tile,
                             r,
@@ -2476,7 +2521,8 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
     let _ = crate::reclaim::reclaim_abandoned_in(&remember_owner_dir).await;
     let remember_sem = Arc::new(Semaphore::new(args.max_inflight_per_store.clamp(1, 12)));
     let fcvm_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("fcvm"));
-    let engine = SharedEngine::new(stores.len().max(1) as u16);
+    let engine =
+        SharedEngine::new_with_simulated(stores.len().max(1) as u16, args.sim_unix_sock.is_some());
     let run_id = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
     let remember_owner_id = format!("starts-demo-{run_id}");
     let remember_owner = crate::reclaim::Owner::begin_in(&remember_owner_dir, &remember_owner_id)
@@ -3736,5 +3782,26 @@ mod tests {
             base_dir.exists(),
             "shared base snapshot must never be touched by owner-death reclaim"
         );
+    }
+
+    #[test]
+    fn simulated_stream_flag_and_remember_board_clear() {
+        let live = SharedEngine::new(1);
+        assert_eq!(live.stream_flags() & STREAM_FLAG_SIMULATED, 0);
+
+        let sim = SharedEngine::new_with_simulated(1, true);
+        assert_ne!(sim.stream_flags() & STREAM_FLAG_SIMULATED, 0);
+
+        // Dirty tile 5 (non-lineage) in Ping mode, then switch to Remember and verify it clears.
+        {
+            let mut st = sim.board_state.lock().unwrap();
+            st.board[5 * 4] = 245;
+            st.board[5 * 4 + 1] = 165;
+            st.board[5 * 4 + 2] = 36;
+            st.board[5 * 4 + 3] = b'9';
+        }
+        assert!(sim.set_mode(StartsMode::Remember));
+        let board = sim.board_copy();
+        assert_eq!(&board[5 * 4..5 * 4 + 4], &[22, 24, 28, b' ']);
     }
 }

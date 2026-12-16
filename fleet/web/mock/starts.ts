@@ -16,6 +16,9 @@ import {
   REC_FLAG_DISK_VERIFIED,
   REC_FLAG_REMEMBER_GET_OK,
   REC_FLAG_VERIFIED_MAC,
+  STREAM_FLAG_AUDIO_SYNC,
+  STREAM_FLAG_RAM_DISK,
+  STREAM_FLAG_SIMULATED,
   VM_RECORD_LEN,
   writeVmRecord,
   type LineageSummary,
@@ -56,6 +59,15 @@ function sha256Step(prevHex: string, gen: number, r: number, g: number, b: numbe
     .slice(0, 16);
 }
 
+const PING_PALETTE: readonly [number, number, number][] = [
+  [24, 28, 36],
+  [34, 42, 54],
+  [42, 68, 102],
+  [60, 118, 176],
+  [124, 196, 255],
+  [232, 234, 237],
+];
+
 export class MockStarts {
   private readonly clients = new Set<WebSocket>();
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -71,6 +83,7 @@ export class MockStarts {
   private lastSceneAdvanceMs = 0;
   private pendingDeltas: TileDelta[] = [];
   private board = new Uint8Array(BOARD_TILES * 4);
+  private readonly tileCounts = new Uint16Array(BOARD_TILES);
 
   // 1 Hz second-summary accumulator
   private curSec = 0;
@@ -117,7 +130,7 @@ export class MockStarts {
         snapshotUs: 165_000 + (i % 7) * 14_000,
         chainHex: sha256Step("0000000000000000", 1, c.r, c.g, c.b, i + 1),
         phase: 2,
-        nextStepAtMs: nowMs + (i * 35) % 400,
+        nextStepAtMs: nowMs + 450 + ((i * 67) % 900),
       });
     }
   }
@@ -166,10 +179,20 @@ export class MockStarts {
   }
 
   private streamFlags(): number {
-    let f = 0;
-    if (this.audioSyncActive) f |= 1 << 1;
-    if (this.ramDiskMode) f |= 1 << 2;
+    let f = STREAM_FLAG_SIMULATED;
+    if (this.audioSyncActive) f |= STREAM_FLAG_AUDIO_SYNC;
+    if (this.ramDiskMode) f |= STREAM_FLAG_RAM_DISK;
     return f;
+  }
+
+  private clearBoardToCharcoal(): void {
+    for (let i = 0; i < BOARD_TILES; i++) {
+      const o = i * 4;
+      this.board[o] = 22;
+      this.board[o + 1] = 24;
+      this.board[o + 2] = 28;
+      this.board[o + 3] = 32;
+    }
   }
 
   private buildKeyframe(baseUs: number): Uint8Array {
@@ -232,7 +255,16 @@ export class MockStarts {
       if (m === "ping" || m === "remember" || m === "show") {
         this.mode = m;
         this.pendingDeltas = [];
-        if (m === "show") {
+        if (m === "remember") {
+          this.clearBoardToCharcoal();
+          for (const l of this.lineages) {
+            const o = l.tile * 4;
+            this.board[o] = l.r;
+            this.board[o + 1] = l.g;
+            this.board[o + 2] = l.b;
+            this.board[o + 3] = 48 + (l.gen % 10);
+          }
+        } else if (m === "show") {
           this.sceneStep = 0;
           const next = renderSceneFrame(this.sceneId, 0);
           this.pendingDeltas = diffBoardFrames(this.board, next);
@@ -339,14 +371,22 @@ export class MockStarts {
         this.sweepTile = (this.sweepTile + 1) % BOARD_TILES;
         const col = tile % BOARD_COLS;
         const row = Math.floor(tile / BOARD_COLS);
-        const pal = FLAP_PALETTE[(Math.floor((this.vmSeq + row) / 125) + Math.floor(col / 8)) % FLAP_PALETTE.length]!;
-        const glyph = 48 + ((this.vmSeq + tile) % 10); // crisp Solari digits '0'..'9'
+        const wave = (Math.floor(this.vmSeq / 200) + Math.floor(col / 6) + Math.floor(row / 5)) % PING_PALETTE.length;
+        const baseColor = PING_PALETTE[wave]!;
+        this.tileCounts[tile] = (this.tileCounts[tile]! + 1) % 10;
+        const glyph = 48 + this.tileCounts[tile]!; // full 0..9 Solari digit cycle per card
         const offsetUs = Math.round((i / perTick) * 50_000);
+        // Check tail profile deterministically so p99 tail cards accent in Solari amber
+        const jitter = (this.vmSeq * 2654435761) >>> 0;
+        const isTail = (jitter % 100) >= 96;
+        const r = isTail ? 245 : baseColor[0];
+        const g = isTail ? 165 : baseColor[1];
+        const b = isTail ? 36 : baseColor[2];
         const rec = this.makeRecord(
           tile,
-          pal.r,
-          pal.g,
-          pal.b,
+          r,
+          g,
+          b,
           glyph,
           1,
           REC_FLAG_VERIFIED_MAC,
@@ -355,19 +395,20 @@ export class MockStarts {
         );
         records.push(rec);
         const o = tile * 4;
-        this.board[o] = pal.r;
-        this.board[o + 1] = pal.g;
-        this.board[o + 2] = pal.b;
+        this.board[o] = r;
+        this.board[o + 1] = g;
+        this.board[o + 2] = b;
         this.board[o + 3] = glyph;
       }
     } else if (this.mode === "remember") {
-      // 36 stateful snapshot-restore lineages advancing ~2-3 generations/s each.
+      // 36 stateful snapshot-restore lineages advancing ~1 generation/s each so ~80% of cards
+      // show verified solid faces + generation digits while ~20% are visibly mid-restore.
       for (const l of this.lineages) {
         if (nowMs < l.nextStepAtMs) continue;
         if (l.phase === 2) {
           // Enter restoring phase (empty outline until GET verifies old color & SHA-256 chain)
           l.phase = 1;
-          l.nextStepAtMs = nowMs + 110;
+          l.nextStepAtMs = nowMs + 220;
           emitKeyframe = true;
           records.push(
             this.makeRecord(l.tile, l.r, l.g, l.b, 32, l.gen, REC_FLAG_VERIFIED_MAC, 0, false),
@@ -390,7 +431,7 @@ export class MockStarts {
           l.snapshotUs = 155_000 + ((l.gen * 13_337) % 85_000);
           l.chainHex = sha256Step(l.chainHex, l.gen, l.r, l.g, l.b, l.lastPid);
           l.phase = 2;
-          l.nextStepAtMs = nowMs + 280 + ((l.idx * 23) % 180);
+          l.nextStepAtMs = nowMs + 1400 + ((l.idx * 71) % 900);
           emitKeyframe = true;
           const glyph = 48 + (l.gen % 10);
           const flags =

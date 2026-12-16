@@ -62,6 +62,7 @@ fn hash32(n: u32) -> u32 {
 struct DepartureRow {
     trk: &'static str,
     dest: &'static str,
+    dep: &'static str,
     status: &'static str,
     rgb: (u8, u8, u8),
 }
@@ -69,51 +70,59 @@ struct DepartureRow {
 const DEPARTURE_ROWS: [DepartureRow; 8] = [
     DepartureRow {
         trk: "01",
-        dest: "MILANO CENTRALE",
+        dest: "MILANO CENTRALE   ",
+        dep: "08:15",
         status: "ON TIME ",
         rgb: (46, 196, 134),
     },
     DepartureRow {
         trk: "02",
-        dest: "ZURICH HB      ",
+        dest: "ZURICH HB         ",
+        dep: "08:22",
         status: "BOARDING",
         rgb: (245, 166, 35),
     },
     DepartureRow {
         trk: "03",
-        dest: "PARIS GARE LYON",
-        status: "37MS P50",
-        rgb: (42, 168, 224),
+        dest: "PARIS GARE DE LYON",
+        dep: "08:30",
+        status: "VERIFIED",
+        rgb: (124, 196, 255),
     },
     DepartureRow {
         trk: "04",
-        dest: "TOKYO SHINJUKU ",
-        status: "1000 VM/S",
+        dest: "TOKYO SHINJUKU    ",
+        dep: "08:45",
+        status: "EXPRESS ",
         rgb: (250, 215, 68),
     },
     DepartureRow {
         trk: "05",
-        dest: "LONDON ST PANCR",
-        status: "VERIFIED",
+        dest: "LONDON ST PANCRAS ",
+        dep: "09:00",
+        status: "ON TIME ",
         rgb: (46, 196, 134),
     },
     DepartureRow {
         trk: "06",
-        dest: "NEW YORK GRAND ",
-        status: "EXPRESS ",
-        rgb: (235, 75, 65),
+        dest: "NEW YORK GRAND CTL",
+        dep: "09:12",
+        status: "BOARDING",
+        rgb: (245, 166, 35),
     },
     DepartureRow {
         trk: "07",
-        dest: "VIENNA HAUPTBHF",
+        dest: "VIENNA HBF        ",
+        dep: "09:25",
         status: "PONG OK ",
-        rgb: (42, 168, 224),
+        rgb: (124, 196, 255),
     },
     DepartureRow {
         trk: "08",
-        dest: "SEATTLE KING ST",
-        status: "NONCE OK",
-        rgb: (218, 92, 196),
+        dest: "SEATTLE KING ST   ",
+        dep: "09:40",
+        status: "VERIFIED",
+        rgb: (46, 196, 134),
     },
 ];
 
@@ -128,50 +137,55 @@ pub fn render_scene_frame(scene_id: u16, step: u32) -> Vec<u8> {
     let mut buf = vec![0u8; BOARD_TILES * 4];
     match scene_id {
         0 => {
-            fill_board(&mut buf, 22, 24, 28, b' ');
+            // Solari Train Departures board (dark physical split-flap cards, aligned columns)
+            fill_board(&mut buf, 18, 20, 25, b' ');
             for x in 0..i32::from(BOARD_COLS) {
-                set_cell(&mut buf, x, 1, 34, 38, 46, b' ');
-                set_cell(&mut buf, x, 2, 245, 166, 35, b' ');
+                set_cell(&mut buf, x, 1, 28, 33, 42, b' ');
+                set_cell(&mut buf, x, 2, 24, 28, 36, b' ');
+                set_cell(&mut buf, x, 3, 38, 44, 56, b' ');
             }
             write_text(
                 &mut buf,
-                2,
                 1,
-                "FCVM GRAND CENTRAL  MICROVM DEPARTURES",
-                248,
-                232,
-                185,
+                1,
+                "FCVM GRAND CENTRAL    MICROVM BOARD   ",
+                36,
+                44,
+                58,
             );
             write_text(
                 &mut buf,
+                1,
                 2,
-                2,
-                "TRK  DESTINATION       STATUS   VM/SEC",
-                20,
-                22,
-                26,
+                "TRK DESTINATION        DEP   STATUS   ",
+                245,
+                166,
+                35,
             );
             let scroll = ((step / 6) as usize) % DEPARTURE_ROWS.len();
             for i in 0..6 {
                 let y = 5 + (i as i32) * 3;
                 let row = &DEPARTURE_ROWS[(i + scroll) % DEPARTURE_ROWS.len()];
                 let (cr, cg, cb) = row.rgb;
-                let blink = (step as usize + i).is_multiple_of(4);
-                write_text(&mut buf, 2, y, row.trk, 250, 215, 68);
-                write_text(&mut buf, 7, y, row.dest, 238, 238, 232);
+                let pulse = (step as usize + i).is_multiple_of(4) && row.status == "BOARDING";
+                // Dark flap backplate across row
+                for x in 1..39 {
+                    set_cell(&mut buf, x, y, 26, 30, 38, b' ');
+                }
+                write_text(&mut buf, 1, y, row.trk, 245, 166, 35);
+                write_text(&mut buf, 5, y, row.dest, 34, 39, 48);
+                write_text(&mut buf, 24, y, row.dep, 42, 48, 60);
                 write_text(
                     &mut buf,
-                    25,
+                    30,
                     y,
                     row.status,
-                    if blink { 255 } else { cr },
-                    if blink { 255 } else { cg },
-                    if blink { 255 } else { cb },
+                    if pulse { 250 } else { cr },
+                    if pulse { 215 } else { cg },
+                    if pulse { 68 } else { cb },
                 );
-                let rate = format!("{:>4}", 996 + ((step as usize * 7 + i * 3) % 9));
-                write_text(&mut buf, 34, y, &rate, 46, 196, 134);
             }
-            let ticker = "   1000 MICROVMS PER SECOND * EACH FLAP IS A REAL PING-VERIFIED FIRECRACKER VM * ZERO COMMITS/S   ";
+            let ticker = "   EVERY FLAP FLIP IS ONE FIRECRACKER MICROVM * PING VERIFIED BEFORE REVEAL * TAP ANY CARD TO INSPECT   ";
             let doubled = format!("{ticker}{ticker}");
             let off = (step as usize) % ticker.len();
             write_text(
@@ -179,67 +193,91 @@ pub fn render_scene_frame(scene_id: u16, step: u32) -> Vec<u8> {
                 0,
                 23,
                 &doubled[off..off + usize::from(BOARD_COLS)],
-                245,
-                166,
-                35,
+                34,
+                42,
+                56,
             );
         }
         1 => {
-            // Christmas Tree + Twinkling Ornaments + Falling Snow
-            fill_board(&mut buf, 11, 18, 34, b' ');
+            // Christmas Tree: tiered evergreen + gold star + ornaments + twilight snowbank
+            fill_board(&mut buf, 10, 16, 30, b' ');
+            // Twilight snowbank (soft moonlit blue-white, not harsh neon)
             for y in 22..i32::from(BOARD_ROWS) {
-                let shade = if y == 22 { 225 } else { 196 };
+                let (sr, sg, sb) = if y == 22 {
+                    (182, 200, 224)
+                } else if y == 23 {
+                    (156, 176, 204)
+                } else {
+                    (132, 152, 182)
+                };
                 for x in 0..i32::from(BOARD_COLS) {
-                    set_cell(&mut buf, x, y, shade, shade + 6, 245, b' ');
+                    set_cell(&mut buf, x, y, sr, sg, sb, b' ');
                 }
             }
-            let star = if step.is_multiple_of(2) { 255 } else { 235 };
-            set_cell(&mut buf, 19, 2, star, 224, 70, b'*');
-            set_cell(&mut buf, 20, 2, star, 224, 70, b'*');
-            set_cell(&mut buf, 19, 1, 255, 245, 160, b'+');
-            set_cell(&mut buf, 20, 1, 255, 245, 160, b'+');
+            // Star topper
+            let star = if step.is_multiple_of(2) { 255 } else { 232 };
+            set_cell(&mut buf, 19, 1, star, 232, 118, b'*');
+            set_cell(&mut buf, 20, 1, star, 232, 118, b'*');
+            set_cell(&mut buf, 19, 2, 250, 215, 68, b'+');
+            set_cell(&mut buf, 20, 2, 250, 215, 68, b'+');
+            // 3-tier sculpted evergreen silhouette (rows 3..18)
             for row in 0..16i32 {
                 let y = 3 + row;
-                let half_w = 1 + (row * 10) / 15;
+                let half_w = if row < 5 {
+                    1 + row
+                } else if row < 10 {
+                    3 + (row - 5) * 6 / 5
+                } else {
+                    5 + (row - 10) * 6 / 5
+                };
                 for dx in -half_w..=half_w {
                     let x = 19 + dx;
                     let is_edge = dx.abs() == half_w;
                     let g = if is_edge {
-                        148
+                        136
                     } else {
-                        (112 + ((row * 3 + dx.abs() * 7) % 36)) as u8
+                        (94 + ((row * 5 + dx.abs() * 7) % 34)) as u8
                     };
-                    set_cell(&mut buf, x, y, 22, g, 58, b' ');
+                    set_cell(&mut buf, x, y, 18, g, 52, b' ');
                 }
             }
+            // Tree trunk
             for y in 19..22 {
-                set_cell(&mut buf, 18, y, 128, 76, 42, b' ');
-                set_cell(&mut buf, 19, y, 148, 88, 48, b' ');
-                set_cell(&mut buf, 20, y, 148, 88, 48, b' ');
-                set_cell(&mut buf, 21, y, 128, 76, 42, b' ');
+                set_cell(&mut buf, 18, y, 116, 68, 38, b' ');
+                set_cell(&mut buf, 19, y, 138, 82, 46, b' ');
+                set_cell(&mut buf, 20, y, 138, 82, 46, b' ');
+                set_cell(&mut buf, 21, y, 116, 68, 38, b' ');
             }
-            for x in 13..=16 {
-                set_cell(&mut buf, x, 20, 224, 58, 62, b' ');
-                set_cell(&mut buf, x, 21, 224, 58, 62, b' ');
+            // Gift boxes under the tree
+            for x in 12..=15 {
+                set_cell(&mut buf, x, 20, 218, 62, 64, b' ');
+                set_cell(&mut buf, x, 21, 218, 62, 64, b' ');
             }
-            set_cell(&mut buf, 14, 20, 250, 215, 68, b' ');
-            set_cell(&mut buf, 14, 21, 250, 215, 68, b' ');
-            for x in 23..=26 {
-                set_cell(&mut buf, x, 20, 46, 150, 224, b' ');
-                set_cell(&mut buf, x, 21, 46, 150, 224, b' ');
+            set_cell(&mut buf, 13, 20, 250, 215, 68, b' ');
+            set_cell(&mut buf, 13, 21, 250, 215, 68, b' ');
+            for x in 24..=27 {
+                set_cell(&mut buf, x, 20, 56, 138, 212, b' ');
+                set_cell(&mut buf, x, 21, 56, 138, 212, b' ');
             }
             set_cell(&mut buf, 25, 20, 250, 215, 68, b' ');
             set_cell(&mut buf, 25, 21, 250, 215, 68, b' ');
 
+            // Twinkling ornaments across all three tiers
             let cols = [
-                (245, 62, 62),
-                (255, 216, 70),
-                (64, 214, 255),
-                (240, 96, 214),
+                (235, 75, 65),
+                (250, 215, 68),
+                (124, 196, 255),
+                (232, 112, 198),
             ];
-            for i in 0..24u32 {
+            for i in 0..22u32 {
                 let row = 2 + ((i * 5) % 13) as i32;
-                let half_w = ((row * 9) / 15).max(1);
+                let half_w = if row < 5 {
+                    (row).max(1)
+                } else if row < 10 {
+                    2 + (row - 5) * 5 / 5
+                } else {
+                    4 + (row - 10) * 5 / 5
+                };
                 let dx = (hash32(i * 31 + 7) % (half_w as u32 * 2 + 1)) as i32 - half_w;
                 let x = 19 + dx;
                 let y = 3 + row;
@@ -248,105 +286,136 @@ pub fn render_scene_frame(scene_id: u16, step: u32) -> Vec<u8> {
                     set_cell(&mut buf, x, y, r, g, b, b'O');
                 }
             }
-            for f in 0..38u32 {
+            // Falling snowflakes outside the tree silhouette
+            for f in 0..34u32 {
                 let h = hash32(f * 97 + 13);
                 let drift = ((step / 2) as i32) * ((f % 3) as i32 - 1);
                 let x = (h as i32 + drift).rem_euclid(i32::from(BOARD_COLS));
                 let y = (((h >> 8) + step) % 22) as i32;
                 let off = ((y as usize) * (BOARD_COLS as usize) + (x as usize)) * 4;
-                if buf[off + 1] < 80 {
-                    set_cell(&mut buf, x, y, 226, 238, 255, b'*');
+                if buf[off + 1] < 72 {
+                    set_cell(&mut buf, x, y, 206, 224, 248, b'*');
                 }
             }
-            write_text(&mut buf, 2, 23, "HOLIDAY VM SHOW", 235, 75, 65);
-            write_text(&mut buf, 24, 23, "FCVM 1000 VM/S", 30, 128, 72);
+            write_text(&mut buf, 10, 23, "HOLIDAY MICROVM SHOW", 24, 34, 52);
         }
         2 => {
-            // Firecracker flame & sparks
-            fill_board(&mut buf, 16, 14, 18, b' ');
+            // Firecracker: sculpted tapering teardrop flame + rising embers
+            fill_board(&mut buf, 14, 13, 18, b' ');
             let cx = 19.5f32;
-            let cy = 13.0f32;
-            for y in 0..i32::from(BOARD_ROWS) {
+            let base_y = 19.5f32;
+            let tip_y = 2.0f32;
+            for y in 2..21i32 {
+                let t = ((base_y - y as f32) / (base_y - tip_y)).clamp(0.0, 1.0);
+                let sway = (step as f32 * 0.72 + t * 4.2).sin() * (2.2 * t * t);
+                let bulb = (t.powf(0.7) * std::f32::consts::PI).sin();
+                let envelope = (1.0 - t).powf(0.95) * (0.28 + 1.12 * bulb);
+                let half_w = 8.4 * envelope;
                 for x in 0..i32::from(BOARD_COLS) {
-                    let dx = (x as f32 - cx) * 0.72;
-                    let dy = y as f32 - cy;
-                    let r = dx.hypot(dy);
-                    let wave = (step as f32 * 0.65 + y as f32 * 0.45 - dx.abs() * 0.4).sin() * 1.1;
-                    let flame_r = 8.2 - (cy - y as f32) * 0.35 + wave;
-                    if y < 21 && y > 2 && r < flame_r && dy < 7.2 {
-                        let core = r / flame_r.max(1.0);
-                        if core < 0.36 {
-                            set_cell(&mut buf, x, y, 255, 246, 175, b' ');
-                        } else if core < 0.68 {
-                            set_cell(&mut buf, x, y, 255, 152, 36, b' ');
+                    let dx = (x as f32 - (cx + sway)).abs();
+                    if dx <= half_w && half_w > 0.25 {
+                        let norm = dx / half_w.max(0.25);
+                        let heat = (1.0 - norm * norm) * (1.0 - t * 0.52);
+                        if heat > 0.56 && t < 0.58 {
+                            set_cell(&mut buf, x, y, 255, 244, 178, b' ');
+                        } else if heat > 0.28 {
+                            set_cell(&mut buf, x, y, 248, 152, 34, b' ');
                         } else {
-                            set_cell(&mut buf, x, y, 224, 56, 34, b' ');
+                            set_cell(&mut buf, x, y, 214, 54, 34, b' ');
                         }
                     }
                 }
             }
-            for s in 0..22u32 {
+            // Rising sparks strictly outside the hottest flame core
+            for s in 0..18u32 {
                 let h = hash32(s * 53 + 19);
-                let sx = 8 + (h % 24) as i32;
-                let sy = (20 - ((step + (h >> 6)) % 19) as i32).rem_euclid(20);
-                let bright = (step + s).is_multiple_of(2);
-                set_cell(
-                    &mut buf,
-                    sx,
-                    sy,
-                    255,
-                    if bright { 228 } else { 164 },
-                    if bright { 120 } else { 48 },
-                    b'+',
-                );
+                let sx = 7 + (h % 26) as i32;
+                let sy = (19 - ((step + (h >> 6)) % 18) as i32).rem_euclid(19);
+                let off = ((sy as usize) * (BOARD_COLS as usize) + (sx as usize)) * 4;
+                if buf[off] < 120 {
+                    let bright = (step + s).is_multiple_of(2);
+                    set_cell(
+                        &mut buf,
+                        sx,
+                        sy,
+                        255,
+                        if bright { 224 } else { 158 },
+                        if bright { 112 } else { 44 },
+                        if bright { b'+' } else { b'.' },
+                    );
+                }
             }
-            write_text(&mut buf, 11, 22, "FIRECRACKER + FCVM", 255, 214, 102);
+            write_text(&mut buf, 10, 23, "FIRECRACKER MICROVMS", 36, 26, 22);
         }
         3 => {
-            // Fireworks
-            fill_board(&mut buf, 10, 12, 24, b' ');
+            // Fireworks: choreographed launch trail -> burst ring -> drooping fading embers
+            fill_board(&mut buf, 9, 11, 22, b' ');
+            // Subtle dark horizon silhouette
+            for x in 0..i32::from(BOARD_COLS) {
+                let h = (hash32(x as u32 * 17 + 3) % 3) as i32;
+                for y in (24 - h)..25 {
+                    set_cell(&mut buf, x, y, 16, 19, 28, b' ');
+                }
+            }
             let bursts: [Burst; 5] = [
                 Burst {
                     x: 10.0,
-                    y: 8.0,
+                    y: 7.0,
                     phase: 0,
-                    rgb: (245, 76, 86),
+                    rgb: (245, 82, 86),
                 },
                 Burst {
                     x: 29.0,
-                    y: 7.0,
+                    y: 6.0,
                     phase: 4,
-                    rgb: (62, 198, 255),
+                    rgb: (124, 196, 255),
                 },
                 Burst {
                     x: 20.0,
-                    y: 12.0,
+                    y: 10.0,
                     phase: 8,
-                    rgb: (255, 214, 64),
+                    rgb: (250, 215, 68),
                 },
                 Burst {
-                    x: 14.0,
-                    y: 16.0,
-                    phase: 11,
-                    rgb: (68, 224, 148),
+                    x: 13.0,
+                    y: 13.0,
+                    phase: 12,
+                    rgb: (64, 214, 152),
                 },
                 Burst {
                     x: 28.0,
-                    y: 15.0,
-                    phase: 14,
-                    rgb: (228, 108, 245),
+                    y: 13.0,
+                    phase: 15,
+                    rgb: (224, 118, 242),
                 },
             ];
             for b in bursts {
                 let (cr, cg, cb) = b.rgb;
-                let age = (step + b.phase) % 16;
-                if age < 11 {
-                    let rad = 1.0 + (age as f32) * 0.9;
-                    let fade = (1.0 - (age as f32) / 12.0).max(0.25);
-                    for k in 0..16 {
-                        let ang = (k as f32 / 16.0) * std::f32::consts::TAU + (age as f32) * 0.05;
-                        let px = (b.x + ang.cos() * rad * 1.25).round() as i32;
-                        let py = (b.y + ang.sin() * rad * 0.85).round() as i32;
+                let age = (step + b.phase) % 18;
+                if age < 4 {
+                    // Launch streak ascending from horizon toward burst apex
+                    let frac = (age as f32 + 1.0) / 4.0;
+                    let ry = (22.0 - (22.0 - b.y) * frac).round() as i32;
+                    set_cell(&mut buf, b.x as i32, ry, 255, 236, 170, b'|');
+                    set_cell(&mut buf, b.x as i32, ry + 1, 148, 112, 64, b'.');
+                } else if age < 15 {
+                    let b_age = age - 4; // 0..10
+                    let rad = 1.2 + (b_age as f32) * 0.85;
+                    let droop = (b_age as f32) * (b_age as f32) * 0.045;
+                    let fade = (1.0 - (b_age as f32) / 11.5).max(0.22);
+                    let rays = if b_age < 6 { 14 } else { 12 };
+                    for k in 0..rays {
+                        let ang = (k as f32 / rays as f32) * std::f32::consts::TAU
+                            + (b_age as f32) * 0.04;
+                        let px = (b.x + ang.cos() * rad * 1.28).round() as i32;
+                        let py = (b.y + ang.sin() * rad * 0.82 + droop).round() as i32;
+                        let glyph = if b_age < 3 {
+                            b'*'
+                        } else if b_age < 7 {
+                            b'+'
+                        } else {
+                            b'.'
+                        };
                         set_cell(
                             &mut buf,
                             px,
@@ -354,18 +423,18 @@ pub fn render_scene_frame(scene_id: u16, step: u32) -> Vec<u8> {
                             (f32::from(cr) * fade).round() as u8,
                             (f32::from(cg) * fade).round() as u8,
                             (f32::from(cb) * fade).round() as u8,
-                            if age < 4 { b'*' } else { b'.' },
+                            glyph,
                         );
                     }
-                    if age < 3 {
-                        set_cell(&mut buf, b.x as i32, b.y as i32, 255, 255, 230, b'*');
+                    if b_age < 2 {
+                        set_cell(&mut buf, b.x as i32, b.y as i32, 255, 252, 224, b'*');
                     }
                 }
             }
         }
         _ => {
-            fill_board(&mut buf, 24, 26, 31, b' ');
-            write_text(&mut buf, 7, 11, "CLICK OR DRAG TO FLIP VMs", 110, 118, 134);
+            // Scene 4: Paint (clean charcoal board; prompt lives outside canvas)
+            fill_board(&mut buf, 22, 25, 31, b' ');
         }
     }
     buf

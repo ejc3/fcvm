@@ -12,6 +12,10 @@ import {
   ingestStreamFrame,
   LIVE_OPEN_DEADLINE_MS,
   markStartsReconnect,
+  pinSpecificReceipt,
+  pinTileSelection,
+  setFollowSelectedTile,
+  type InspectedVmReceipt,
   type LiveTry,
   type StartsEngineState,
   type StartsHudSnapshot,
@@ -112,6 +116,7 @@ export class StartsClient {
       this.ws = null;
     }
     this.connected = false;
+    this.state.connected = false;
   }
 
   subscribeHud = (cb: () => void): (() => void) => {
@@ -140,7 +145,17 @@ export class StartsClient {
   }
 
   selectTile(tile: number | null): void {
-    this.state.selectedTile = tile;
+    pinTileSelection(this.state, tile);
+    this.emitHud();
+  }
+
+  selectReceipt(receipt: InspectedVmReceipt): void {
+    pinSpecificReceipt(this.state, receipt);
+    this.emitHud();
+  }
+
+  setFollowSelectedTile(follow: boolean): void {
+    setFollowSelectedTile(this.state, follow);
     this.emitHud();
   }
 
@@ -196,6 +211,7 @@ export class StartsClient {
         this.syncTimer = null;
       }
       this.connected = false;
+      this.state.connected = false;
       this.ws = null;
       this.emitHud();
       if (this.stopped) return;
@@ -227,6 +243,7 @@ export class StartsClient {
         this.openTimer = null;
       }
       this.connected = true;
+      this.state.connected = true;
       if (this.hasConnectedOnce) {
         markStartsReconnect(this.state);
       }

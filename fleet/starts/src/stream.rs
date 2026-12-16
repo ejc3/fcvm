@@ -48,6 +48,12 @@ pub const REC_FLAG_FAILED: u8 = 1 << 4;
 /// and 1 Hz digest, do not overwrite the newer scene's tile on the board.
 pub const REC_FLAG_STALE_BOARD: u8 = 1 << 5;
 
+/// Stream header flags (byte 7 of `StreamFrame`).
+pub const STREAM_FLAG_AUDIO_SYNC: u8 = 1 << 1;
+pub const STREAM_FLAG_RAM_DISK: u8 = 1 << 2;
+/// Set when the feed is driven by a synthetic/simulated backend rather than live Firecracker KVM VMs.
+pub const STREAM_FLAG_SIMULATED: u8 = 1 << 3;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmRecord {
     pub tile: u16,

@@ -38,6 +38,10 @@ export const REC_FLAG_BEAT_ARMED = 1 << 3;
 export const REC_FLAG_FAILED = 1 << 4;
 export const REC_FLAG_STALE_BOARD = 1 << 5;
 
+export const STREAM_FLAG_AUDIO_SYNC = 1 << 1;
+export const STREAM_FLAG_RAM_DISK = 1 << 2;
+export const STREAM_FLAG_SIMULATED = 1 << 3;
+
 export interface VmRecord {
   tile: number;
   r: number;

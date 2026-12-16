@@ -11,9 +11,11 @@ test("starts mode renders 1,000/s verified split-flap stream across Ping, Rememb
   const shots = process.env.FLEET_STARTS_SHOTS;
   if (shots) mkdirSync(shots, { recursive: true });
 
+  await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto("/?mode=starts&debug=1");
   await expect(page.getByTestId("starts-page")).toBeVisible();
   await expect(page.getByTestId("starts-board")).toBeVisible();
+  await expect(page.getByTestId("starts-provenance")).toContainText("Simulated feed");
 
   // Wait for binary stream + playout delay + 1 Hz FNV-64 summary to verify live 1,000/s stream.
   await expect
@@ -38,18 +40,31 @@ test("starts mode renders 1,000/s verified split-flap stream across Ping, Rememb
     )
     .toBe(true);
 
+  // Full board must fit completely above the fold on 1440x900.
+  const boxBefore = await page.getByTestId("starts-board").boundingBox();
+  expect(boxBefore).not.toBeNull();
+  expect(boxBefore!.y + boxBefore!.height).toBeLessThanOrEqual(860);
+
   if (shots) await page.screenshot({ path: `${shots}/starts-ping.png` });
 
-  // Tap a card near the middle of the Solari board and verify the VM Receipt Inspector opens.
-  const box = await page.getByTestId("starts-board").boundingBox();
-  expect(box).not.toBeNull();
-  await page.mouse.click(box!.x + box!.width * 0.25, box!.y + box!.height * 0.25);
+  // Tap a card near the middle of the Solari board and verify the pinned VM Receipt Inspector opens
+  // with ZERO board layout jump and stays immutable while live flips continue.
+  await page.mouse.click(boxBefore!.x + boxBefore!.width * 0.25, boxBefore!.y + boxBefore!.height * 0.25);
   await expect(page.getByTestId("starts-inspector")).toBeVisible();
   await expect(page.getByTestId("starts-inspector")).toContainText("PONG MAC VERIFIED");
+  const boxAfter = await page.getByTestId("starts-board").boundingBox();
+  expect(Math.abs(boxAfter!.width - boxBefore!.width)).toBeLessThanOrEqual(1);
+  expect(Math.abs(boxAfter!.height - boxBefore!.height)).toBeLessThanOrEqual(1);
+
+  const pinnedTitle = await page.locator(".starts-inspector-title").textContent();
+  await page.waitForTimeout(1100);
+  const pinnedTitleLater = await page.locator(".starts-inspector-title").textContent();
+  expect(pinnedTitleLater).toBe(pinnedTitle);
+
   if (shots) await page.screenshot({ path: `${shots}/starts-inspector.png` });
 
   // Verify the /starts/audit NDJSON link returns real verified records.
-  const auditHref = await page.locator('a:has-text("Audit NDJSON")').getAttribute("href");
+  const auditHref = await page.locator('a:has-text("Audit NDJSON")').first().getAttribute("href");
   expect(auditHref).toBeTruthy();
   const auditRes = await page.request.get(auditHref!);
   expect(auditRes.status()).toBe(200);
@@ -59,11 +74,17 @@ test("starts mode renders 1,000/s verified split-flap stream across Ping, Rememb
   await page.getByTestId("starts-inspector-close").click();
   await expect(page.getByTestId("starts-inspector")).toHaveCount(0);
 
-  // Mode 2: Remember (stateful SHA-256 restore -> GET -> SET -> snapshot loop).
+  // Mode 2: Remember (6x6 stateful SHA-256 restore -> GET -> SET -> snapshot loop).
   await page.getByTestId("starts-mode-remember").click();
   await expect(page.getByTestId("starts-ram-disk")).toBeVisible();
   await page.getByTestId("starts-color-0").click();
   await page.waitForTimeout(700);
+  // Tapping a Remember card opens read-only inspector with explicit inject action.
+  const remBox = await page.getByTestId("starts-board").boundingBox();
+  await page.mouse.click(remBox!.x + remBox!.width * 0.25, remBox!.y + remBox!.height * 0.25);
+  await expect(page.getByTestId("starts-inspector")).toBeVisible();
+  await expect(page.getByTestId("starts-inspector-inject")).toBeVisible();
+  await page.getByTestId("starts-inspector-close").click();
   if (shots) await page.screenshot({ path: `${shots}/starts-remember.png` });
 
   // Mode 3: Show (delta-driven Solari split-flap images & animations).
@@ -83,12 +104,19 @@ test("starts mode renders 1,000/s verified split-flap stream across Ping, Rememb
   await page.waitForTimeout(1200);
   if (shots) await page.screenshot({ path: `${shots}/starts-show-firecracker.png` });
 
-  // Paint scene: click a tile and verify no errors.
+  // Paint scene: click a tile and verify touch-action switches to none in Paint mode.
   await page.getByTestId("starts-scene-paint").click();
-  await page.mouse.click(box!.x + box!.width * 0.5, box!.y + box!.height * 0.5);
+  await expect(page.getByTestId("starts-paint-clear")).toBeVisible();
+  const paintTouch = await page.getByTestId("starts-board").evaluate((el) => getComputedStyle(el).touchAction);
+  expect(paintTouch).toBe("none");
+  const paintBox = await page.getByTestId("starts-board").boundingBox();
+  await page.mouse.click(paintBox!.x + paintBox!.width * 0.5, paintBox!.y + paintBox!.height * 0.5);
 
-  // Verify Starts provides its own vertical scroll container on shorter desktop viewports (1280x720).
+  // Verify Starts fits cleanly above the fold on 1280x720 and preserves its scroll container.
+  await page.getByTestId("starts-mode-ping").click();
   await page.setViewportSize({ width: 1280, height: 720 });
+  const box720 = await page.getByTestId("starts-board").boundingBox();
+  expect(box720!.y + box720!.height).toBeLessThanOrEqual(700);
   const scrollMetrics = await page.getByTestId("starts-page").evaluate((el) => {
     const cs = getComputedStyle(el);
     el.scrollTop = el.scrollHeight;
@@ -98,6 +126,34 @@ test("starts mode renders 1,000/s verified split-flap stream across Ping, Rememb
   if (scrollMetrics.scrollable) {
     expect(scrollMetrics.scrollTop).toBeGreaterThan(0);
   }
+
+  // Mobile portrait (390x844): board stays upright (width > height), touch-action permits pan-y,
+  // and all 5 Show scene buttons fit inside 390px without clipping or sideways page scroll.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByTestId("starts-mode-show").click();
+  await page.getByTestId("starts-scene-christmas").click();
+  const mobileReport = await page.evaluate(() => {
+    const board = document.querySelector('[data-testid="starts-board"]') as HTMLElement;
+    const br = board.getBoundingClientRect();
+    const touchAction = getComputedStyle(board).touchAction;
+    const sceneButtons = Array.from(document.querySelectorAll('[data-testid="starts-scenes"] button'));
+    const clipped = sceneButtons
+      .map((b) => ({ text: b.textContent?.trim(), r: b.getBoundingClientRect() }))
+      .filter(({ r }) => r.left < -0.5 || r.right > window.innerWidth + 0.5);
+    return {
+      width: br.width,
+      height: br.height,
+      touchAction,
+      sceneCount: sceneButtons.length,
+      clippedCount: clipped.length,
+      scrollOverflow: document.documentElement.scrollWidth > window.innerWidth,
+    };
+  });
+  expect(mobileReport.width).toBeGreaterThan(mobileReport.height);
+  expect(mobileReport.touchAction).toContain("pan-y");
+  expect(mobileReport.sceneCount).toBe(5);
+  expect(mobileReport.clippedCount).toBe(0);
+  expect(mobileReport.scrollOverflow).toBe(false);
 
   expect(errors).toEqual([]);
 });

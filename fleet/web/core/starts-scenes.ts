@@ -119,108 +119,124 @@ function hash32(n: number): number {
   return (x ^ (x >>> 16)) >>> 0;
 }
 
-const DEPARTURE_ROWS: readonly { track: string; dest: string; status: string; color: [number, number, number] }[] = [
-  { track: "01", dest: "MILANO CENTRALE", status: "ON TIME ", color: [46, 196, 134] },
-  { track: "02", dest: "ZURICH HB      ", status: "BOARDING", color: [245, 166, 35] },
-  { track: "03", dest: "PARIS GARE LYON", status: "37MS P50", color: [42, 168, 224] },
-  { track: "04", dest: "TOKYO SHINJUKU ", status: "1000 VM/S", color: [250, 215, 68] },
-  { track: "05", dest: "LONDON ST PANCR", status: "VERIFIED", color: [46, 196, 134] },
-  { track: "06", dest: "NEW YORK GRAND ", status: "EXPRESS ", color: [235, 75, 65] },
-  { track: "07", dest: "VIENNA HAUPTBHF", status: "PONG OK ", color: [42, 168, 224] },
-  { track: "08", dest: "SEATTLE KING ST", status: "NONCE OK", color: [218, 92, 196] },
+const DEPARTURE_ROWS: readonly {
+  track: string;
+  dest: string;
+  dep: string;
+  status: string;
+  color: [number, number, number];
+}[] = [
+  { track: "01", dest: "MILANO CENTRALE   ", dep: "08:15", status: "ON TIME ", color: [46, 196, 134] },
+  { track: "02", dest: "ZURICH HB         ", dep: "08:22", status: "BOARDING", color: [245, 166, 35] },
+  { track: "03", dest: "PARIS GARE DE LYON", dep: "08:30", status: "VERIFIED", color: [124, 196, 255] },
+  { track: "04", dest: "TOKYO SHINJUKU    ", dep: "08:45", status: "EXPRESS ", color: [250, 215, 68] },
+  { track: "05", dest: "LONDON ST PANCRAS ", dep: "09:00", status: "ON TIME ", color: [46, 196, 134] },
+  { track: "06", dest: "NEW YORK GRAND CTL", dep: "09:12", status: "BOARDING", color: [245, 166, 35] },
+  { track: "07", dest: "VIENNA HBF        ", dep: "09:25", status: "PONG OK ", color: [124, 196, 255] },
+  { track: "08", dest: "SEATTLE KING ST   ", dep: "09:40", status: "VERIFIED", color: [46, 196, 134] },
 ];
 
 /** Render deterministic frame `step` of scene `sceneId` into a fresh `40 * 25 * 4` buffer. */
 export function renderSceneFrame(sceneId: number, step: number): Uint8Array {
   const buf = new Uint8Array(BOARD_TILES * 4);
   if (sceneId === 0) {
-    // Solari Train Departures board
-    fillBoard(buf, 22, 24, 28, 32);
-    // Header banner
+    // Solari Train Departures board (dark physical split-flap cards, aligned columns)
+    fillBoard(buf, 18, 20, 25, 32);
     for (let x = 0; x < BOARD_COLS; x++) {
-      setCell(buf, x, 1, 34, 38, 46, 32);
-      setCell(buf, x, 2, 245, 166, 35, 32);
+      setCell(buf, x, 1, 28, 33, 42, 32);
+      setCell(buf, x, 2, 24, 28, 36, 32);
+      setCell(buf, x, 3, 38, 44, 56, 32);
     }
-    writeText(buf, 2, 1, "FCVM GRAND CENTRAL  MICROVM DEPARTURES", 248, 232, 185);
-    writeText(buf, 2, 2, "TRK  DESTINATION       STATUS   VM/SEC", 20, 22, 26);
+    writeText(buf, 1, 1, "FCVM GRAND CENTRAL    MICROVM BOARD   ", 36, 44, 58);
+    writeText(buf, 1, 2, "TRK DESTINATION        DEP   STATUS   ", 245, 166, 35);
 
     const scroll = Math.floor(step / 6) % DEPARTURE_ROWS.length;
     for (let i = 0; i < 6; i++) {
       const y = 5 + i * 3;
       const row = DEPARTURE_ROWS[(i + scroll) % DEPARTURE_ROWS.length]!;
-      const blink = ((step + i) % 4) === 0;
+      const pulse = ((step + i) % 4) === 0 && row.status === "BOARDING";
       const [cr, cg, cb] = row.color;
-      writeText(buf, 2, y, row.track, 250, 215, 68);
-      writeText(buf, 7, y, row.dest, 238, 238, 232);
-      writeText(buf, 25, y, row.status, blink ? 255 : cr, blink ? 255 : cg, blink ? 255 : cb);
-      const rate = String(996 + ((step * 7 + i * 3) % 9)).padStart(4, " ");
-      writeText(buf, 34, y, rate, 46, 196, 134);
+      for (let x = 1; x < 39; x++) {
+        setCell(buf, x, y, 26, 30, 38, 32);
+      }
+      writeText(buf, 1, y, row.track, 245, 166, 35);
+      writeText(buf, 5, y, row.dest, 34, 39, 48);
+      writeText(buf, 24, y, row.dep, 42, 48, 60);
+      writeText(buf, 30, y, row.status, pulse ? 250 : cr, pulse ? 215 : cg, pulse ? 68 : cb);
     }
-    // Animated bottom ticker
-    const ticker = "   1000 MICROVMS PER SECOND * EACH FLAP IS A REAL PING-VERIFIED FIRECRACKER VM * ZERO COMMITS/S   ";
+    const ticker = "   EVERY FLAP FLIP IS ONE FIRECRACKER MICROVM * PING VERIFIED BEFORE REVEAL * TAP ANY CARD TO INSPECT   ";
     const tOff = step % ticker.length;
     const doubled = ticker + ticker;
-    writeText(buf, 0, 23, doubled.slice(tOff, tOff + BOARD_COLS), 245, 166, 35);
+    writeText(buf, 0, 23, doubled.slice(tOff, tOff + BOARD_COLS), 34, 42, 56);
     return buf;
   }
 
   if (sceneId === 1) {
-    // Christmas Tree + Twinkling Ornaments + Falling Snow (delta ~100-140 tiles/frame)
-    fillBoard(buf, 11, 18, 34, 32);
-    // Snowy ground
+    // Christmas Tree: tiered evergreen + gold star + ornaments + twilight snowbank
+    fillBoard(buf, 10, 16, 30, 32);
     for (let y = 22; y < BOARD_ROWS; y++) {
+      const [sr, sg, sb] =
+        y === 22 ? [182, 200, 224] : y === 23 ? [156, 176, 204] : [132, 152, 182];
       for (let x = 0; x < BOARD_COLS; x++) {
-        const shade = y === 22 ? 225 : 196;
-        setCell(buf, x, y, shade, shade + 6, 245, 32);
+        setCell(buf, x, y, sr, sg, sb, 32);
       }
     }
-    // Star topper
-    const starGlow = (step % 2) === 0 ? 255 : 235;
-    setCell(buf, 19, 2, starGlow, 224, 70, 42); // '*'
-    setCell(buf, 20, 2, starGlow, 224, 70, 42);
-    setCell(buf, 19, 1, 255, 245, 160, 43);
-    setCell(buf, 20, 1, 255, 245, 160, 43);
-    // Tree foliage
+    const starGlow = (step % 2) === 0 ? 255 : 232;
+    setCell(buf, 19, 1, starGlow, 232, 118, 42); // '*'
+    setCell(buf, 20, 1, starGlow, 232, 118, 42);
+    setCell(buf, 19, 2, 250, 215, 68, 43); // '+'
+    setCell(buf, 20, 2, 250, 215, 68, 43);
+    // 3-tier sculpted evergreen silhouette (rows 3..18)
     for (let row = 0; row < 16; row++) {
       const y = 3 + row;
-      const halfW = 1 + Math.floor((row * 10) / 15);
+      const halfW =
+        row < 5
+          ? 1 + row
+          : row < 10
+            ? 3 + Math.floor(((row - 5) * 6) / 5)
+            : 5 + Math.floor(((row - 10) * 6) / 5);
       for (let dx = -halfW; dx <= halfW; dx++) {
         const x = 19 + dx;
         const isEdge = Math.abs(dx) === halfW;
-        const g = isEdge ? 148 : 112 + ((row * 3 + Math.abs(dx) * 7) % 36);
-        setCell(buf, x, y, 22, g, 58, 32);
+        const g = isEdge ? 136 : 94 + ((row * 5 + Math.abs(dx) * 7) % 34);
+        setCell(buf, x, y, 18, g, 52, 32);
       }
     }
     // Tree trunk
     for (let y = 19; y < 22; y++) {
-      setCell(buf, 18, y, 128, 76, 42, 32);
-      setCell(buf, 19, y, 148, 88, 48, 32);
-      setCell(buf, 20, y, 148, 88, 48, 32);
-      setCell(buf, 21, y, 128, 76, 42, 32);
+      setCell(buf, 18, y, 116, 68, 38, 32);
+      setCell(buf, 19, y, 138, 82, 46, 32);
+      setCell(buf, 20, y, 138, 82, 46, 32);
+      setCell(buf, 21, y, 116, 68, 38, 32);
     }
     // Gift boxes under the tree
-    for (let x = 13; x <= 16; x++) {
-      setCell(buf, x, 20, 224, 58, 62, 32);
-      setCell(buf, x, 21, 224, 58, 62, 32);
+    for (let x = 12; x <= 15; x++) {
+      setCell(buf, x, 20, 218, 62, 64, 32);
+      setCell(buf, x, 21, 218, 62, 64, 32);
     }
-    setCell(buf, 14, 20, 250, 215, 68, 32);
-    setCell(buf, 14, 21, 250, 215, 68, 32);
-    for (let x = 23; x <= 26; x++) {
-      setCell(buf, x, 20, 46, 150, 224, 32);
-      setCell(buf, x, 21, 46, 150, 224, 32);
+    setCell(buf, 13, 20, 250, 215, 68, 32);
+    setCell(buf, 13, 21, 250, 215, 68, 32);
+    for (let x = 24; x <= 27; x++) {
+      setCell(buf, x, 20, 56, 138, 212, 32);
+      setCell(buf, x, 21, 56, 138, 212, 32);
     }
     setCell(buf, 25, 20, 250, 215, 68, 32);
     setCell(buf, 25, 21, 250, 215, 68, 32);
-    // Twinkling ornaments across the tree
+    // Twinkling ornaments across all three tiers
     const ornamentCols: readonly [number, number, number][] = [
-      [245, 62, 62],
-      [255, 216, 70],
-      [64, 214, 255],
-      [240, 96, 214],
+      [235, 75, 65],
+      [250, 215, 68],
+      [124, 196, 255],
+      [232, 112, 198],
     ];
-    for (let i = 0; i < 24; i++) {
+    for (let i = 0; i < 22; i++) {
       const row = 2 + ((i * 5) % 13);
-      const halfW = Math.max(1, Math.floor((row * 9) / 15));
+      const halfW =
+        row < 5
+          ? Math.max(1, row)
+          : row < 10
+            ? 2 + Math.floor(((row - 5) * 5) / 5)
+            : 4 + Math.floor(((row - 10) * 5) / 5);
       const dx = (hash32(i * 31 + 7) % (halfW * 2 + 1)) - halfW;
       const x = 19 + dx;
       const y = 3 + row;
@@ -230,78 +246,96 @@ export function renderSceneFrame(sceneId: number, step: number): Uint8Array {
         setCell(buf, x, y, r, g, b, 79); // 'O'
       }
     }
-    // Falling snowflakes (strictly outside tree silhouette)
-    for (let f = 0; f < 38; f++) {
+    // Falling snowflakes outside the tree silhouette
+    for (let f = 0; f < 34; f++) {
       const h = hash32(f * 97 + 13);
       const x = (h + Math.floor(step / 2) * ((f % 3) - 1) + BOARD_COLS * 4) % BOARD_COLS;
       const y = ((h >>> 8) + step) % 22;
       const off = (y * BOARD_COLS + x) * 4;
-      if (buf[off + 1]! < 80) {
-        setCell(buf, x, y, 226, 238, 255, 42);
+      if (buf[off + 1]! < 72) {
+        setCell(buf, x, y, 206, 224, 248, 42);
       }
     }
-    writeText(buf, 2, 23, "HOLIDAY VM SHOW", 235, 75, 65);
-    writeText(buf, 24, 23, "FCVM 1000 VM/S", 30, 128, 72);
+    writeText(buf, 10, 23, "HOLIDAY MICROVM SHOW", 24, 34, 52);
     return buf;
   }
 
   if (sceneId === 2) {
-    // Firecracker flame & sparks
-    fillBoard(buf, 16, 14, 18, 32);
+    // Firecracker: sculpted tapering teardrop flame + rising embers
+    fillBoard(buf, 14, 13, 18, 32);
     const cx = 19.5;
-    const cy = 13.0;
-    for (let y = 0; y < BOARD_ROWS; y++) {
+    const baseY = 19.5;
+    const tipY = 2.0;
+    for (let y = 2; y < 21; y++) {
+      const t = Math.max(0, Math.min(1, (baseY - y) / (baseY - tipY)));
+      const sway = Math.sin(step * 0.72 + t * 4.2) * (2.2 * t * t);
+      const bulb = Math.sin(Math.pow(t, 0.7) * Math.PI);
+      const envelope = Math.pow(1 - t, 0.95) * (0.28 + 1.12 * bulb);
+      const halfW = 8.4 * envelope;
       for (let x = 0; x < BOARD_COLS; x++) {
-        const dx = (x - cx) * 0.72;
-        const dy = y - cy;
-        const r = Math.hypot(dx, dy);
-        const wave = Math.sin(step * 0.65 + y * 0.45 - Math.abs(dx) * 0.4) * 1.1;
-        // Flame teardrop shape
-        const flameR = 8.2 - (cy - y) * 0.35 + wave;
-        if (y < 21 && y > 2 && r < flameR && dy < 7.2) {
-          const core = r / Math.max(1, flameR);
-          if (core < 0.36) {
-            setCell(buf, x, y, 255, 246, 175, 32);
-          } else if (core < 0.68) {
-            setCell(buf, x, y, 255, 152, 36, 32);
+        const dx = Math.abs(x - (cx + sway));
+        if (dx <= halfW && halfW > 0.25) {
+          const norm = dx / Math.max(0.25, halfW);
+          const heat = (1 - norm * norm) * (1 - t * 0.52);
+          if (heat > 0.56 && t < 0.58) {
+            setCell(buf, x, y, 255, 244, 178, 32);
+          } else if (heat > 0.28) {
+            setCell(buf, x, y, 248, 152, 34, 32);
           } else {
-            setCell(buf, x, y, 224, 56, 34, 32);
+            setCell(buf, x, y, 214, 54, 34, 32);
           }
         }
       }
     }
-    // Flying sparks
-    for (let s = 0; s < 22; s++) {
+    for (let s = 0; s < 18; s++) {
       const h = hash32(s * 53 + 19);
-      const sx = 8 + (h % 24);
-      const sy = (20 - ((step + (h >>> 6)) % 19) + 20) % 20;
-      const bright = ((step + s) % 2) === 0;
-      setCell(buf, sx, sy, 255, bright ? 228 : 164, bright ? 120 : 48, 43);
+      const sx = 7 + (h % 26);
+      const sy = (19 - ((step + (h >>> 6)) % 18) + 19) % 19;
+      const off = (sy * BOARD_COLS + sx) * 4;
+      if (buf[off]! < 120) {
+        const bright = ((step + s) % 2) === 0;
+        setCell(buf, sx, sy, 255, bright ? 224 : 158, bright ? 112 : 44, bright ? 43 : 46);
+      }
     }
-    writeText(buf, 11, 22, "FIRECRACKER + FCVM", 255, 214, 102);
+    writeText(buf, 10, 23, "FIRECRACKER MICROVMS", 36, 26, 22);
     return buf;
   }
 
   if (sceneId === 3) {
-    // Fireworks bursts across night sky
-    fillBoard(buf, 10, 12, 24, 32);
+    // Fireworks: choreographed launch trail -> burst ring -> drooping fading embers
+    fillBoard(buf, 9, 11, 22, 32);
+    for (let x = 0; x < BOARD_COLS; x++) {
+      const h = hash32(x * 17 + 3) % 3;
+      for (let y = 24 - h; y < 25; y++) {
+        setCell(buf, x, y, 16, 19, 28, 32);
+      }
+    }
     const bursts: readonly { x: number; y: number; phase: number; color: [number, number, number] }[] = [
-      { x: 10, y: 8, phase: 0, color: [245, 76, 86] },
-      { x: 29, y: 7, phase: 4, color: [62, 198, 255] },
-      { x: 20, y: 12, phase: 8, color: [255, 214, 64] },
-      { x: 14, y: 16, phase: 11, color: [68, 224, 148] },
-      { x: 28, y: 15, phase: 14, color: [228, 108, 245] },
+      { x: 10, y: 7, phase: 0, color: [245, 82, 86] },
+      { x: 29, y: 6, phase: 4, color: [124, 196, 255] },
+      { x: 20, y: 10, phase: 8, color: [250, 215, 68] },
+      { x: 13, y: 13, phase: 12, color: [64, 214, 152] },
+      { x: 28, y: 13, phase: 15, color: [224, 118, 242] },
     ];
     for (const b of bursts) {
-      const age = (step + b.phase) % 16;
-      if (age < 11) {
-        const rad = 1 + age * 0.9;
-        const fade = Math.max(0.25, 1 - age / 12);
+      const age = (step + b.phase) % 18;
+      if (age < 4) {
+        const frac = (age + 1) / 4;
+        const ry = Math.round(22 - (22 - b.y) * frac);
+        setCell(buf, b.x, ry, 255, 236, 170, 124); // '|'
+        setCell(buf, b.x, ry + 1, 148, 112, 64, 46); // '.'
+      } else if (age < 15) {
+        const bAge = age - 4;
+        const rad = 1.2 + bAge * 0.85;
+        const droop = bAge * bAge * 0.045;
+        const fade = Math.max(0.22, 1 - bAge / 11.5);
+        const rays = bAge < 6 ? 14 : 12;
         const [cr, cg, cb] = b.color;
-        for (let k = 0; k < 16; k++) {
-          const ang = (k / 16) * Math.PI * 2 + (age * 0.05);
-          const px = Math.round(b.x + Math.cos(ang) * rad * 1.25);
-          const py = Math.round(b.y + Math.sin(ang) * rad * 0.85);
+        for (let k = 0; k < rays; k++) {
+          const ang = (k / rays) * Math.PI * 2 + bAge * 0.04;
+          const px = Math.round(b.x + Math.cos(ang) * rad * 1.28);
+          const py = Math.round(b.y + Math.sin(ang) * rad * 0.82 + droop);
+          const glyph = bAge < 3 ? 42 : bAge < 7 ? 43 : 46;
           setCell(
             buf,
             px,
@@ -309,20 +343,19 @@ export function renderSceneFrame(sceneId: number, step: number): Uint8Array {
             Math.round(cr * fade),
             Math.round(cg * fade),
             Math.round(cb * fade),
-            age < 4 ? 42 : 46,
+            glyph,
           );
         }
-        if (age < 3) {
-          setCell(buf, b.x, b.y, 255, 255, 230, 42);
+        if (bAge < 2) {
+          setCell(buf, b.x, b.y, 255, 252, 224, 42);
         }
       }
     }
     return buf;
   }
 
-  // Scene 4: Paint (clean dark charcoal board)
-  fillBoard(buf, 24, 26, 31, 32);
-  writeText(buf, 7, 11, "CLICK OR DRAG TO FLIP VMs", 110, 118, 134);
+  // Scene 4: Paint (clean charcoal board; prompt lives outside canvas)
+  fillBoard(buf, 22, 25, 31, 32);
   return buf;
 }
 

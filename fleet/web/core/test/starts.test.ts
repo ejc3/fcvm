@@ -16,19 +16,25 @@ import {
   REC_FLAG_REMEMBER_GET_OK,
   REC_FLAG_STALE_BOARD,
   REC_FLAG_VERIFIED_MAC,
+  STREAM_FLAG_SIMULATED,
   VM_RECORD_LEN,
   writeVmRecord,
   type StreamFrame,
   type VmRecord,
 } from "../starts-proto.ts";
-import { diffBoardFrames, renderSceneFrame, SHOW_SCENES } from "../starts-scenes.ts";
+import { diffBoardFrames, FLAP_PALETTE, renderSceneFrame, SHOW_SCENES } from "../starts-scenes.ts";
 import {
   advancePlayout,
   buildHudSnapshot,
+  contrastRatioRgb,
   createStartsState,
   DEFAULT_PLAYOUT_DELAY_MS,
   ingestStreamFrame,
   markStartsReconnect,
+  pickContrastInk,
+  pinSpecificReceipt,
+  pinTileSelection,
+  setFollowSelectedTile,
   tileToVisualCell,
   visualCellToTile,
 } from "../starts.ts";
@@ -1392,5 +1398,77 @@ describe("starts binary protocol", () => {
     });
     expect(state.tiles[30]!.outlineOnly).toBe(false);
     expect([state.tiles[30]!.r, state.tiles[30]!.g, state.tiles[30]!.b]).toEqual([250, 215, 68]);
+  });
+
+  it("tracks STREAM_FLAG_SIMULATED provenance and pins inspected receipts immutably until follow is enabled", () => {
+    const state = createStartsState();
+    const baseUs = 20_000_000;
+    ingestStreamFrame(state, {
+      kind: "tick",
+      mode: "ping",
+      flags: STREAM_FLAG_SIMULATED,
+      seq: 1,
+      baseUs,
+      records: [sampleRec({ tile: 42, vmSeq: 1001, tStartDu: -36_210 })],
+    });
+    advancePlayout(state, 20_400);
+    expect(buildHudSnapshot(state).simulated).toBe(true);
+
+    // Pin tile 42 at vmSeq 1001.
+    pinTileSelection(state, 42);
+    expect(buildHudSnapshot(state).selectedReceipt?.vmSeq).toBe(1001);
+
+    // A newer VM flips the same tile 42 (vmSeq 1002); pinned receipt must stay immutable at 1001.
+    ingestStreamFrame(state, {
+      kind: "tick",
+      mode: "ping",
+      flags: STREAM_FLAG_SIMULATED,
+      seq: 2,
+      baseUs: baseUs + 100_000,
+      records: [sampleRec({ tile: 42, vmSeq: 1002, tStartDu: -36_210 })],
+    });
+    advancePlayout(state, 20_600);
+    expect(state.tiles[42]!.lastReceipt?.vmSeq).toBe(1002);
+    expect(buildHudSnapshot(state).selectedReceipt?.vmSeq).toBe(1001);
+
+    // Opting into Follow switches the inspector to live updates on tile 42.
+    setFollowSelectedTile(state, true);
+    expect(buildHudSnapshot(state).selectedReceipt?.vmSeq).toBe(1002);
+
+    // Pinning a specific historical receipt restores exact pinned inspection.
+    const oldRec = { ...state.tiles[42]!.lastReceipt!, vmSeq: 777 };
+    pinSpecificReceipt(state, oldRec);
+    expect(buildHudSnapshot(state).selectedReceipt?.vmSeq).toBe(777);
+    expect(buildHudSnapshot(state).followSelectedTile).toBe(false);
+  });
+
+  it("picks WCAG AA (>= 4.5:1) glyph ink for every Solari palette color and keeps scenes free of fabricated rates", () => {
+    for (const c of FLAP_PALETTE) {
+      const ink = pickContrastInk(c.r, c.g, c.b);
+      const inkRgb: readonly [number, number, number] = ink === "#0d0f14" ? [13, 15, 20] : [242, 245, 240];
+      const ratio = contrastRatioRgb([c.r, c.g, c.b], inkRgb);
+      expect(ratio, `${c.name} (${c.hex}) with ${ink}`).toBeGreaterThanOrEqual(4.5);
+    }
+
+    const extractText = (buf: Uint8Array) => {
+      let s = "";
+      for (let i = 0; i < BOARD_TILES; i++) {
+        s += String.fromCharCode(buf[i * 4 + 3]!);
+      }
+      return s;
+    };
+    const depText = extractText(renderSceneFrame(0, 0));
+    expect(depText).not.toContain("VM/SEC");
+    expect(depText).not.toContain("1000 VM/S");
+    expect(depText).not.toContain("37MS P50");
+    expect(depText).toContain("MILANO CENTRALE");
+    expect(depText).toContain("LONDON ST PANCRAS");
+
+    const xmasText = extractText(renderSceneFrame(1, 0));
+    expect(xmasText).not.toContain("1000 VM/S");
+
+    // Paint scene starts as a clean dark board with no text stamped inside the canvas.
+    const paintText = extractText(renderSceneFrame(4, 0)).trim();
+    expect(paintText).toBe("");
   });
 });

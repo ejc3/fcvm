@@ -14,6 +14,9 @@ import {
   REC_FLAG_STALE_BOARD,
   REC_FLAG_VERIFIED_MAC,
   recordTimingsUs,
+  STREAM_FLAG_AUDIO_SYNC,
+  STREAM_FLAG_RAM_DISK,
+  STREAM_FLAG_SIMULATED,
   VM_RECORD_LEN,
   writeVmRecord,
   type LineageSummary,
@@ -99,6 +102,8 @@ export interface StartsEngineState {
   sceneId: number;
   ramDiskMode: boolean;
   audioSyncActive: boolean;
+  simulated: boolean;
+  connected: boolean;
   playoutDelayMs: number;
   /** Last frame sequence number received from the binary stream. */
   lastSeq: number;
@@ -137,6 +142,12 @@ export interface StartsEngineState {
   waterfall: InspectedVmReceipt[];
   /** Currently inspected tile index (null if drawer closed). */
   selectedTile: number | null;
+  /** Immutable receipt snapshot pinned on inspection so live flips do not mutate under the reader. */
+  pinnedReceipt: InspectedVmReceipt | null;
+  /** Immutable lineage snapshot pinned alongside `pinnedReceipt`. */
+  pinnedLineage: LineageSummary | null;
+  /** When true, inspector tracks the latest receipt on `selectedTile` instead of staying pinned. */
+  followSelectedTile: boolean;
   /** Total flips triggered in the last `advancePlayout` call (drives mechanical clack SFX). */
   flipsInLastStep: number;
 }
@@ -172,6 +183,8 @@ export function createStartsState(): StartsEngineState {
     sceneId: 0,
     ramDiskMode: false,
     audioSyncActive: false,
+    simulated: false,
+    connected: false,
     playoutDelayMs: DEFAULT_PLAYOUT_DELAY_MS,
     lastSeq: 0,
     gapCount: 0,
@@ -194,6 +207,9 @@ export function createStartsState(): StartsEngineState {
     pending: [],
     waterfall: [],
     selectedTile: null,
+    pinnedReceipt: null,
+    pinnedLineage: null,
+    followSelectedTile: false,
     flipsInLastStep: 0,
   };
 }
@@ -253,8 +269,9 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
     state.latestCoordMs = frameCoordMs;
   }
   state.mode = frame.mode;
-  state.audioSyncActive = (frame.flags & (1 << 1)) !== 0;
-  state.ramDiskMode = (frame.flags & (1 << 2)) !== 0;
+  state.audioSyncActive = (frame.flags & STREAM_FLAG_AUDIO_SYNC) !== 0;
+  state.ramDiskMode = (frame.flags & STREAM_FLAG_RAM_DISK) !== 0;
+  state.simulated = (frame.flags & STREAM_FLAG_SIMULATED) !== 0;
 
   if (frame.kind === "gap") {
     state.gapCount += 1;
@@ -503,6 +520,8 @@ export interface StartsHudSnapshot {
   sceneLabel: string;
   ramDiskMode: boolean;
   audioSyncActive: boolean;
+  simulated: boolean;
+  connected: boolean;
   playoutDelayMs: number;
   verifiedPerSec: number;
   totalVerified: number;
@@ -519,35 +538,111 @@ export interface StartsHudSnapshot {
   digestsMismatched: number;
   rateHistory: readonly number[];
   waterfall: readonly InspectedVmReceipt[];
+  selectedTile: number | null;
   selectedReceipt: InspectedVmReceipt | null;
   selectedLineage: LineageSummary | null;
+  followSelectedTile: boolean;
   lastSummarySec: number | null;
   palette: typeof FLAP_PALETTE;
   scenes: typeof SHOW_SCENES;
 }
 
+/** Pin the currently displayed receipt & lineage for `tile` so live flips do not mutate under the reader. */
+export function pinTileSelection(state: StartsEngineState, tile: number | null): void {
+  if (tile === null || tile < 0 || tile >= BOARD_TILES) {
+    state.selectedTile = null;
+    state.pinnedReceipt = null;
+    state.pinnedLineage = null;
+    state.followSelectedTile = false;
+    return;
+  }
+  state.selectedTile = tile;
+  state.followSelectedTile = false;
+  const rec = state.tiles[tile]?.lastReceipt ?? null;
+  const lin = state.lineages.get(tile) ?? null;
+  state.pinnedReceipt = rec ? { ...rec } : null;
+  state.pinnedLineage = lin ? { ...lin } : null;
+}
+
+/** Pin a specific historical receipt (e.g. from the rolling waterfall strip). */
+export function pinSpecificReceipt(state: StartsEngineState, receipt: InspectedVmReceipt): void {
+  state.selectedTile = receipt.tile;
+  state.followSelectedTile = false;
+  state.pinnedReceipt = { ...receipt };
+  const lin = state.lineages.get(receipt.tile) ?? null;
+  state.pinnedLineage = lin ? { ...lin } : null;
+}
+
+/** Toggle whether the inspector stays pinned to the clicked receipt or follows live updates on that tile. */
+export function setFollowSelectedTile(state: StartsEngineState, follow: boolean): void {
+  state.followSelectedTile = follow;
+  if (!follow && state.selectedTile !== null) {
+    const rec = state.tiles[state.selectedTile]?.lastReceipt ?? null;
+    const lin = state.lineages.get(state.selectedTile) ?? null;
+    if (rec) state.pinnedReceipt = { ...rec };
+    state.pinnedLineage = lin ? { ...lin } : null;
+  }
+}
+
+/** WCAG 2.1 linearized sRGB relative luminance (0..1). */
+export function srgbRelativeLuminance(r: number, g: number, b: number): number {
+  const lin = (c: number) => {
+    const s = Math.max(0, Math.min(255, c)) / 255;
+    return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+}
+
+/** WCAG contrast ratio between two RGB colors (>= 1.0). */
+export function contrastRatioRgb(
+  a: readonly [number, number, number],
+  b: readonly [number, number, number],
+): number {
+  const la = srgbRelativeLuminance(a[0], a[1], a[2]);
+  const lb = srgbRelativeLuminance(b[0], b[1], b[2]);
+  const hi = Math.max(la, lb);
+  const lo = Math.min(la, lb);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+/** Pick dark or light Solari glyph ink maximizing WCAG contrast (threshold 0.1791). */
+export function pickContrastInk(r: number, g: number, b: number): "#0d0f14" | "#f2f5f0" {
+  return srgbRelativeLuminance(r, g, b) > 0.1791 ? "#0d0f14" : "#f2f5f0";
+}
+
 export function buildHudSnapshot(state: StartsEngineState): StartsHudSnapshot {
   const s = state.lastSummary;
   const scene = SHOW_SCENES.find((sc) => sc.id === state.sceneId) ?? SHOW_SCENES[0]!;
+  const tile = state.selectedTile;
   const selectedReceipt =
-    state.selectedTile !== null ? (state.tiles[state.selectedTile]?.lastReceipt ?? null) : null;
+    tile === null
+      ? null
+      : state.followSelectedTile
+        ? (state.tiles[tile]?.lastReceipt ?? state.pinnedReceipt)
+        : (state.pinnedReceipt ?? state.tiles[tile]?.lastReceipt ?? null);
   const selectedLineage =
-    state.selectedTile !== null ? (state.lineages.get(state.selectedTile) ?? null) : null;
+    tile === null
+      ? null
+      : state.followSelectedTile || state.pinnedLineage === null
+        ? (state.lineages.get(tile) ?? null)
+        : state.pinnedLineage;
   return {
     mode: state.mode,
     sceneId: state.sceneId,
     sceneLabel: scene.label,
     ramDiskMode: state.ramDiskMode,
     audioSyncActive: state.audioSyncActive,
+    simulated: state.simulated,
+    connected: state.connected,
     playoutDelayMs: state.playoutDelayMs,
     verifiedPerSec: s ? s.verifiedCount : 0,
     totalVerified: state.totalVerified,
     totalFailed: state.totalFailed,
-    p50StartToPongMs: s ? s.p50StartToPongUs / 1000 : null,
-    p99StartToPongMs: s ? s.p99StartToPongUs / 1000 : null,
-    p50PongRttUs: s ? s.p50PongRttUs : null,
-    beatErrP50Us: s ? s.beatErrP50Us : null,
-    beatErrP99Us: s ? s.beatErrP99Us : null,
+    p50StartToPongMs: s && s.verifiedCount > 0 ? s.p50StartToPongUs / 1000 : null,
+    p99StartToPongMs: s && s.verifiedCount > 0 ? s.p99StartToPongUs / 1000 : null,
+    p50PongRttUs: s && s.verifiedCount > 0 ? s.p50PongRttUs : null,
+    beatErrP50Us: s && s.verifiedCount > 0 ? s.beatErrP50Us : null,
+    beatErrP99Us: s && s.verifiedCount > 0 ? s.beatErrP99Us : null,
     activeHosts: s ? s.activeHosts : 0,
     gapCount: state.gapCount,
     droppedRecords: state.droppedRecords,
@@ -555,8 +650,10 @@ export function buildHudSnapshot(state: StartsEngineState): StartsHudSnapshot {
     digestsMismatched: state.digestsMismatched,
     rateHistory: state.rateHistory.slice(),
     waterfall: state.waterfall.slice(),
+    selectedTile: tile,
     selectedReceipt,
     selectedLineage,
+    followSelectedTile: state.followSelectedTile,
     lastSummarySec: s ? s.secUnix : null,
     palette: FLAP_PALETTE,
     scenes: SHOW_SCENES,
