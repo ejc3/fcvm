@@ -1488,10 +1488,8 @@ mod tests {
     async fn supervise_starts_pushes_admit_keys_and_retracts_on_exit() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        // Pick an ephemeral port, then release it for our fake child HTTP server.
-        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = probe.local_addr().unwrap().port();
-        drop(probe);
+        // Reserve a dedicated loopback address+port that no other parallel test can steal.
+        let (_held, listen_addr) = crate::test_ports::reserved_port();
 
         let dir = tempfile::tempdir().unwrap();
         let keys_file = dir.path().join("admit-keys.txt");
@@ -1542,7 +1540,7 @@ http.server.HTTPServer((host, int(port)), H).serve_forever()
 
         let sup = tokio::spawn(super::supervise_starts(
             vec!["python3".into(), script.to_string_lossy().into_owned()],
-            format!("127.0.0.1:{port}"),
+            listen_addr.to_string(),
             scene_rx,
             move || {
                 r_c.fetch_add(1, Ordering::SeqCst);
