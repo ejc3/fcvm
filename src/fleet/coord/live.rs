@@ -546,7 +546,7 @@ pub const SEAT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// `claim_minecraft` is refused: a private GPU is a direct stream too (a resumed one as much
 /// as a new one), a borrowed phone or sandbox is shown from its direct stream, and a borrowed
 /// server is driven over its tile's view socket, which needs a direct token.
-pub const LATE_CLAIM: &str = "direct streams are full, so this page watches the broadcast";
+pub const LATE_CLAIM: &str = "this page has no direct seat, and direct streams are full";
 
 /// The intents a late viewer is refused with [`LATE_CLAIM`].
 pub const LATE_REFUSED: [&str; 5] = [

@@ -238,6 +238,12 @@ export function Windows({ coordUrl, directUrl, showStarts = true }: { coordUrl: 
             </button>
           </div>
         </header>
+        {/* in the page's flow, under the top bar: on a phone the top bar wraps, and a fixed card covered the mode tabs */}
+        {view.banner ? (
+          <p className="win-banner" role="status" data-testid="win-banner">
+            {view.banner}
+          </p>
+        ) : null}
         <div className="win-top">
           {h ? (
             <p className="facts" data-testid="win-stats">
@@ -276,11 +282,6 @@ export function Windows({ coordUrl, directUrl, showStarts = true }: { coordUrl: 
           </PageCaption>
         </footer>
       </main>
-      {view.banner ? (
-        <p className="win-banner" role="status" data-testid="win-banner">
-          {view.banner}
-        </p>
-      ) : null}
       {view.sleep ? (
         <div className="win-sleep">
           <WakeCard sleep={view.sleep} onWake={() => void client.act("wake")} />

@@ -231,7 +231,7 @@ function actionLabel(name: string): string {
 
 /** A running sandbox's stream that is not showing its desktop: why, as the tile says it. */
 export interface TileLink {
-  state: "connecting" | "unreachable" | "retrying";
+  state: "connecting" | "unreachable" | "retrying" | "unseated";
   text: string;
   /** When it tries again; null when the text says it all. */
   detail: string | null;
@@ -240,6 +240,9 @@ export interface TileLink {
 }
 
 const FAMILY_NAME: Record<Family, string> = { v6: "IPv6", v4: "IPv4" };
+
+/** A running tile on a page with no direct seat: no stream comes, and the desktops have no broadcast. */
+export const UNSEATED_LINK: TileLink = { state: "unseated", text: "No direct seat for this page: this desktop stays dark until one is free.", detail: null, retry: false };
 
 /**
  * What a running sandbox's tile says while its desktop is not drawn (null once it is), in the
@@ -430,7 +433,8 @@ export function windowsView(inp: WindowsInput): WindowsView {
   const streams = inp.canDecode && s.admission?.locked !== true;
   const cards: WindowCard[] = w.tiles.map((t) => {
     const p = placed.get(t.id);
-    const link = streams ? tileLink(t, s.net.family, s.frames?.tiles[`d:${t.id}`], inp.now) : null;
+    // A viewer with no seat gets no stream and there is no broadcast of the desktops: each running tile says so.
+    const link = streams ? tileLink(t, s.net.family, s.frames?.tiles[`d:${t.id}`], inp.now) : s.admission?.locked === true && t.phase === "running" ? UNSEATED_LINK : null;
     const slot = sandboxName(t);
     const running = t.phase === "running";
     const restoring = isRestoring(t);

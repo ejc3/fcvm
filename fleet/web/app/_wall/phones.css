@@ -33,7 +33,8 @@
 .phone-label span { padding: 2px 9px; border-radius: 6px; background: var(--plate); font: 500 14px var(--mono); color: var(--text); white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 
 .phones-banner, .phones-empty, .phones-notice { position: fixed; z-index: 4; left: 50%; transform: translateX(-50%); width: max-content; max-width: min(560px, 92vw); padding: 10px 14px; border-radius: 10px; background: var(--panel); border: 1px solid var(--line); font-size: 15px; }
-.phones-banner { top: 76px; }
+/* In the page's flow under the top bar, so the stage is laid out below it. */
+.phones-banner { position: static; transform: none; align-self: center; flex: none; margin: 0 16px 8px; }
 .phones-empty { top: 40%; font-size: 17px; }
 /* Asleep or waking: the wall's card, over the bottom of the stage. */
 .phones-sleep { position: fixed; z-index: 4; left: 50%; bottom: 72px; transform: translateX(-50%); width: max-content; max-width: 92vw; }

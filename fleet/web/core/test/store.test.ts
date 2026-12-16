@@ -445,7 +445,7 @@ describe("admission", () => {
         type: "admission",
         seat: null,
         locked: true,
-        reason: "Direct streams are full, so you are watching the broadcast.",
+        reason: "Direct streams are full.",
         direct: null,
         broadcast: { value: "https://playback.example/c.m3u8?token=x", expires_at: 2 },
         seat_free: false,
@@ -456,7 +456,7 @@ describe("admission", () => {
     expect(s.admission).toEqual({
       seat: null,
       locked: true,
-      reason: "Direct streams are full, so you are watching the broadcast.",
+      reason: "Direct streams are full.",
       direct: null,
       broadcast: { value: "https://playback.example/c.m3u8?token=x", expires_at: 2 },
       seat_free: false,
