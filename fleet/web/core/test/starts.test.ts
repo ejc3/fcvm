@@ -457,4 +457,126 @@ describe("starts binary protocol", () => {
       }
     }
   });
+
+  it("reconciles buffered pending events on mode or scene keyframe without overwriting newer pixels", () => {
+    const state = createStartsState();
+    // Hydrate initial Ping board.
+    ingestStreamFrame(state, {
+      kind: "keyframe",
+      mode: "ping",
+      flags: 0,
+      seq: 1,
+      baseUs: 5_000_000,
+      cols: BOARD_COLS,
+      rows: BOARD_ROWS,
+      sceneId: 0,
+      board: new Uint8Array(BOARD_TILES * 4),
+      lineages: [],
+    });
+    // Buffer a Ping receipt for tile 20 (red) scheduled for reveal at 5300 ms.
+    ingestStreamFrame(state, {
+      kind: "tick",
+      mode: "ping",
+      flags: 0,
+      seq: 2,
+      baseUs: 5_000_000,
+      records: [sampleRec({ tile: 20, r: 235, g: 75, b: 65, tStartDu: -36_210 })],
+    });
+    // Before reveal, mode switches to Show (scene 1) with a green board keyframe.
+    const nextBoard = new Uint8Array(BOARD_TILES * 4);
+    nextBoard[20 * 4] = 46;
+    nextBoard[20 * 4 + 1] = 196;
+    nextBoard[20 * 4 + 2] = 134;
+    nextBoard[20 * 4 + 3] = 32;
+    ingestStreamFrame(state, {
+      kind: "keyframe",
+      mode: "show",
+      flags: 0,
+      seq: 3,
+      baseUs: 5_050_000,
+      cols: BOARD_COLS,
+      rows: BOARD_ROWS,
+      sceneId: 1,
+      board: nextBoard,
+      lineages: [],
+    });
+    // Advance playout past the old Ping receipt's reveal time.
+    advancePlayout(state, 5_600);
+    // Accounting still counts the verified receipt, but the Show tile stays green.
+    expect(state.totalVerified).toBe(1);
+    expect([state.tiles[20]!.r, state.tiles[20]!.g, state.tiles[20]!.b]).toEqual([46, 196, 134]);
+
+    // Routine Remember keyframe must not jump tile colors ahead of buffered reveal timestamps.
+    const remBoard0 = new Uint8Array(BOARD_TILES * 4);
+    remBoard0[30 * 4] = 10;
+    remBoard0[30 * 4 + 1] = 20;
+    remBoard0[30 * 4 + 2] = 30;
+    ingestStreamFrame(state, {
+      kind: "keyframe",
+      mode: "remember",
+      flags: 0,
+      seq: 4,
+      baseUs: 6_000_000,
+      cols: BOARD_COLS,
+      rows: BOARD_ROWS,
+      sceneId: 1,
+      board: remBoard0,
+      lineages: [],
+    });
+    // Buffer a Remember completion for tile 30 (gold) due at 6300 ms.
+    ingestStreamFrame(state, {
+      kind: "tick",
+      mode: "remember",
+      flags: 0,
+      seq: 5,
+      baseUs: 6_000_000,
+      records: [
+        sampleRec({
+          tile: 30,
+          r: 250,
+          g: 215,
+          b: 68,
+          flags: REC_FLAG_VERIFIED_MAC | REC_FLAG_REMEMBER_GET_OK,
+          tStartDu: -36_210,
+        }),
+      ],
+    });
+    // Routine Remember keyframe (same mode & scene) arrives at 6050 ms carrying the new gold color.
+    const remBoard1 = new Uint8Array(BOARD_TILES * 4);
+    remBoard1[30 * 4] = 250;
+    remBoard1[30 * 4 + 1] = 215;
+    remBoard1[30 * 4 + 2] = 68;
+    ingestStreamFrame(state, {
+      kind: "keyframe",
+      mode: "remember",
+      flags: 0,
+      seq: 6,
+      baseUs: 6_050_000,
+      cols: BOARD_COLS,
+      rows: BOARD_ROWS,
+      sceneId: 1,
+      board: remBoard1,
+      lineages: [
+        {
+          tile: 30,
+          r: 250,
+          g: 215,
+          b: 68,
+          phase: 2,
+          flags: 1,
+          gen: 2,
+          lastPid: 200,
+          prevPid: 100,
+          snapshotUs: 100_000,
+          chainPrefixHex: "0102030405060708",
+        },
+      ],
+    });
+    // At 6100 ms (before 6300 ms playout reveal), tile 30 must still hold its prior color (10,20,30).
+    advancePlayout(state, 6_100);
+    expect([state.tiles[30]!.r, state.tiles[30]!.g, state.tiles[30]!.b]).toEqual([10, 20, 30]);
+    // At 6400 ms (after playout reveal), tile 30 flips to gold (250,215,68).
+    advancePlayout(state, 6_400);
+    expect([state.tiles[30]!.r, state.tiles[30]!.g, state.tiles[30]!.b]).toEqual([250, 215, 68]);
+  });
 });

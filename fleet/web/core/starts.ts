@@ -222,6 +222,9 @@ function toReceipt(baseUs: number, rec: VmRecord): InspectedVmReceipt {
 
 /** Ingest one decoded binary stream frame into `state` (mutates in place for zero-GC 60 fps). */
 export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame): void {
+  const prevMode = state.mode;
+  const prevSceneId = state.sceneId;
+  const isInitialHydration = state.connectedCoordSec === null;
   const frameCoordMs = frame.baseUs / 1000;
   if (frameCoordMs > state.latestCoordMs) {
     state.latestCoordMs = frameCoordMs;
@@ -247,31 +250,63 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
     if (state.connectedCoordSec === null && frame.baseUs > 0) {
       state.connectedCoordSec = Math.floor(frame.baseUs / 1_000_000);
     }
+    const boardTransition =
+      isInitialHydration || prevMode !== frame.mode || prevSceneId !== frame.sceneId;
     state.sceneId = frame.sceneId;
-    const n = Math.min(BOARD_TILES, frame.cols * frame.rows);
-    for (let i = 0; i < n; i++) {
-      const o = i * 4;
-      const tile = state.tiles[i]!;
-      tile.r = frame.board[o]!;
-      tile.g = frame.board[o + 1]!;
-      tile.b = frame.board[o + 2]!;
-      tile.glyph = frame.board[o + 3]!;
-      tile.prevR = tile.r;
-      tile.prevG = tile.g;
-      tile.prevB = tile.b;
-      tile.prevGlyph = tile.glyph;
-      tile.outlineOnly = false;
-    }
-    state.lineages.clear();
-    for (const l of frame.lineages) {
-      state.lineages.set(l.tile, l);
-      const tile = state.tiles[l.tile];
-      if (tile) {
-        tile.outlineOnly = l.phase === 1 && (l.flags & 1) === 0;
-        if (!tile.outlineOnly) {
-          tile.r = l.r;
-          tile.g = l.g;
-          tile.b = l.b;
+    if (boardTransition) {
+      // Mark buffered events from the superseded mode/scene as stale for board painting while
+      // keeping them in `state.pending` so receipt accounting remains exact.
+      for (let i = 0; i < state.pending.length; i++) {
+        state.pending[i]!.rawFlags |= REC_FLAG_STALE_BOARD;
+      }
+      const n = Math.min(BOARD_TILES, frame.cols * frame.rows);
+      for (let i = 0; i < n; i++) {
+        const o = i * 4;
+        const tile = state.tiles[i]!;
+        tile.r = frame.board[o]!;
+        tile.g = frame.board[o + 1]!;
+        tile.b = frame.board[o + 2]!;
+        tile.glyph = frame.board[o + 3]!;
+        tile.prevR = tile.r;
+        tile.prevG = tile.g;
+        tile.prevB = tile.b;
+        tile.prevGlyph = tile.glyph;
+        tile.outlineOnly = false;
+      }
+      state.lineages.clear();
+      for (const l of frame.lineages) {
+        state.lineages.set(l.tile, l);
+        const tile = state.tiles[l.tile];
+        if (tile) {
+          tile.outlineOnly = l.phase === 1 && (l.flags & 1) === 0;
+          if (!tile.outlineOnly) {
+            tile.r = l.r;
+            tile.g = l.g;
+            tile.b = l.b;
+          }
+        }
+      }
+    } else {
+      // Routine keyframe within the same mode/scene (e.g., Remember lineage metadata): do not
+      // jump tile colors ahead of buffered events waiting for their `t_pong + D` reveal time.
+      const pendingTiles = new Set<number>();
+      for (let i = 0; i < state.pending.length; i++) {
+        const ev = state.pending[i]!;
+        if ((ev.rawFlags & REC_FLAG_STALE_BOARD) === 0) {
+          pendingTiles.add(ev.receipt.tile);
+        }
+      }
+      state.lineages.clear();
+      for (const l of frame.lineages) {
+        state.lineages.set(l.tile, l);
+        const tile = state.tiles[l.tile];
+        if (tile && !pendingTiles.has(l.tile)) {
+          tile.outlineOnly = l.phase === 1 && (l.flags & 1) === 0;
+          if (!tile.outlineOnly) {
+            tile.r = l.r;
+            tile.g = l.g;
+            tile.b = l.b;
+          }
         }
       }
     }

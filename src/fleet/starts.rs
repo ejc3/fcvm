@@ -67,6 +67,22 @@ const PALETTE: [(u8, u8, u8); 8] = [
 const EPHEMERAL_REAP_GRACE: Duration = Duration::from_millis(500);
 const HELPER_REAP_GRACE: Duration = Duration::from_secs(2);
 const SHOW_PENDING_CAP: usize = BOARD_TILES * 2;
+/// Musical beat grid period for Beat Arm mode (120 BPM = 500 ms per beat, matching starts-audio).
+const BEAT_PERIOD_US: u64 = 500_000;
+
+/// Compute how many VMs to dispatch on one 50 ms (20 Hz) launcher tick. Allows zero-launch ticks
+/// when `rate < 20` so low rates such as `--rate 1` honor the configured load.
+fn tick_dispatch_count(rate: u32, frac_accum: &mut u32) -> u32 {
+    *frac_accum += rate;
+    let count = *frac_accum / 20;
+    *frac_accum %= 20;
+    count
+}
+
+/// Next beat-grid timestamp strictly after `now_us` for `period_us` beat spacing.
+fn next_beat_target_us(now_us: u64, period_us: u64) -> u64 {
+    ((now_us / period_us) + 1) * period_us
+}
 
 fn unix_us_now() -> u64 {
     SystemTime::now()
@@ -175,24 +191,49 @@ async fn vsock_exchange(
     GuestReply::decode(&reply_buf).map_err(|e| anyhow::anyhow!(e))
 }
 
-/// Connect to Firecracker's host vsock UDS, send `CONNECT <port>\n`, verify `OK `, and
-/// exchange one 64-byte [`GuestReq`] / [`GuestReply`], returning `(reply, t_ping, t_pong)`
-/// where `t_ping` is recorded immediately before writing the 64-byte request frame.
-pub async fn vsock_guest_rpc_timed(
+/// Connect to Firecracker's host vsock UDS, send `CONNECT <port>\n`, verify `OK `, optionally
+/// hold the warm connection until a scheduled beat target (when `beat_period_us` is `Some`),
+/// and exchange one 64-byte [`GuestReq`] / [`GuestReply`].
+/// Returns `(reply, t_ready, t_ping, t_pong, beat_target_us)`.
+async fn vsock_guest_rpc_beat_timed(
     vsock_path: &Path,
     port: u32,
     req: GuestReq,
-    timeout: Duration,
-) -> Result<(GuestReply, Instant, Instant)> {
-    tokio::time::timeout(timeout, async {
-        let (mut reader, mut write_half) = vsock_connect(vsock_path, port).await?;
-        let t_ping = Instant::now();
-        let reply = vsock_exchange(&mut reader, &mut write_half, req).await?;
-        let t_pong = Instant::now();
-        Ok((reply, t_ping, t_pong))
-    })
+    connect_timeout: Duration,
+    lease_deadline: Instant,
+    beat_period_us: Option<u64>,
+) -> Result<(GuestReply, Instant, Instant, Instant, Option<u64>)> {
+    let (mut reader, mut write_half) =
+        tokio::time::timeout(connect_timeout, vsock_connect(vsock_path, port))
+            .await
+            .context("vsock CONNECT timed out")??;
+    let t_ready = Instant::now();
+
+    let mut beat_target = None;
+    if let Some(period_us) = beat_period_us {
+        let now_us = unix_us_now();
+        let target_us = next_beat_target_us(now_us, period_us);
+        let wait = Duration::from_micros(target_us.saturating_sub(now_us));
+        let remaining = lease_deadline.saturating_duration_since(Instant::now());
+        if wait < remaining {
+            tokio::time::sleep(wait).await;
+            beat_target = Some(target_us);
+        }
+    }
+
+    let remaining = lease_deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        bail!("lease expired before PING");
+    }
+    let t_ping = Instant::now();
+    let reply = tokio::time::timeout(
+        remaining.min(Duration::from_millis(250)),
+        vsock_exchange(&mut reader, &mut write_half, req),
+    )
     .await
-    .context("vsock guest RPC timed out")?
+    .context("vsock PING exchange timed out")??;
+    let t_pong = Instant::now();
+    Ok((reply, t_ready, t_ping, t_pong, beat_target))
 }
 
 /// Connect to Firecracker's host vsock UDS, send `CONNECT <port>\n`, verify `OK `, and
@@ -203,7 +244,9 @@ pub async fn vsock_guest_rpc(
     req: GuestReq,
     timeout: Duration,
 ) -> Result<GuestReply> {
-    let (reply, _, _) = vsock_guest_rpc_timed(vsock_path, port, req, timeout).await?;
+    let deadline = Instant::now() + timeout;
+    let (reply, _, _, _, _) =
+        vsock_guest_rpc_beat_timed(vsock_path, port, req, timeout, deadline, None).await?;
     Ok(reply)
 }
 
@@ -260,8 +303,21 @@ impl Drop for TeardownGuard {
 struct CompletedVm {
     t_start_us: u64,
     board_rev: u64,
+    beat_err_us: Option<i32>,
     rec: VmRecord,
     _teardown_guard: Option<TeardownGuard>,
+}
+
+impl CompletedVm {
+    fn failed(t_start_us: u64, board_rev: u64, rec: VmRecord) -> Self {
+        Self {
+            t_start_us,
+            board_rev,
+            beat_err_us: None,
+            rec,
+            _teardown_guard: None,
+        }
+    }
 }
 
 struct SharedEngine {
@@ -477,25 +533,34 @@ async fn execute_real_vm_cycle(
     // Non-KVM direct Unix socket path for deterministic local/CI end-to-end tests.
     if let Some(sim_sock) = &cfg.sim_unix_sock {
         let t_ready = Instant::now();
+        let mut beat_target: Option<u64> = None;
+        if armed {
+            let now_us = unix_us_now();
+            let target_us = next_beat_target_us(now_us, BEAT_PERIOD_US);
+            let wait = Duration::from_micros(target_us.saturating_sub(now_us));
+            let remaining = lease_deadline.saturating_duration_since(Instant::now());
+            if wait < remaining {
+                tokio::time::sleep(wait).await;
+                beat_target = Some(target_us);
+            }
+        }
         let t_ping = Instant::now();
         let remaining = lease_deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return CompletedVm {
+            return CompletedVm::failed(
                 t_start_us,
                 board_rev,
-                rec: failed_record(target, vm_seq, host_idx, nonce),
-                _teardown_guard: None,
-            };
+                failed_record(target, vm_seq, host_idx, nonce),
+            );
         }
         let res = unix_guest_rpc(sim_sock, req, remaining).await;
         let t_pong = Instant::now();
         if t_pong > lease_deadline {
-            return CompletedVm {
+            return CompletedVm::failed(
                 t_start_us,
                 board_rev,
-                rec: failed_record(target, vm_seq, host_idx, nonce),
-                _teardown_guard: None,
-            };
+                failed_record(target, vm_seq, host_idx, nonce),
+            );
         }
         return match res {
             Ok(reply) if reply.op == REPLY_PONG && reply.verify_mac(&cfg.guest_key, nonce) => {
@@ -508,6 +573,12 @@ async fn execute_real_vm_cycle(
                     .duration_since(t_ping)
                     .as_micros()
                     .min(u32::MAX as u128) as u32;
+                let beat_armed_ok = beat_target.is_some();
+                let t_pong_us =
+                    t_start_us + u64::from(ready_us) + u64::from(ping_wait_us) + u64::from(pong_us);
+                let beat_err_us = beat_target.map(|bt| {
+                    (t_pong_us as i64 - bt as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32
+                });
                 let rec = VmRecord {
                     tile: target.tile,
                     r: ((reply.color_rgb >> 16) & 0xff) as u8,
@@ -515,7 +586,12 @@ async fn execute_real_vm_cycle(
                     b: (reply.color_rgb & 0xff) as u8,
                     glyph: reply.glyph,
                     host_idx,
-                    flags: REC_FLAG_VERIFIED_MAC | if armed { REC_FLAG_BEAT_ARMED } else { 0 },
+                    flags: REC_FLAG_VERIFIED_MAC
+                        | if beat_armed_ok {
+                            REC_FLAG_BEAT_ARMED
+                        } else {
+                            0
+                        },
                     vm_seq,
                     gen: reply.gen.max(1),
                     t_start_du: 0,
@@ -530,35 +606,33 @@ async fn execute_real_vm_cycle(
                 CompletedVm {
                     t_start_us,
                     board_rev,
+                    beat_err_us,
                     rec,
                     _teardown_guard: Some(guard),
                 }
             }
-            _ => CompletedVm {
+            _ => CompletedVm::failed(
                 t_start_us,
                 board_rev,
-                rec: failed_record(target, vm_seq, host_idx, nonce),
-                _teardown_guard: None,
-            },
+                failed_record(target, vm_seq, host_idx, nonce),
+            ),
         };
     }
 
     let Some(snapshot) = &cfg.snapshot else {
-        return CompletedVm {
+        return CompletedVm::failed(
             t_start_us,
             board_rev,
-            rec: failed_record(target, vm_seq, host_idx, nonce),
-            _teardown_guard: None,
-        };
+            failed_record(target, vm_seq, host_idx, nonce),
+        );
     };
 
     let Ok(vsock_tmp) = tempfile::tempdir() else {
-        return CompletedVm {
+        return CompletedVm::failed(
             t_start_us,
             board_rev,
-            rec: failed_record(target, vm_seq, host_idx, nonce),
-            _teardown_guard: None,
-        };
+            failed_record(target, vm_seq, host_idx, nonce),
+        );
     };
     let vsock_sock = vsock_tmp.path().join("vsock.sock");
     let vm_name = format!("starts-{vm_seq}");
@@ -586,31 +660,41 @@ async fn execute_real_vm_cycle(
         Ok(c) => c,
         Err(e) => {
             debug!(%e, "failed to spawn fcvm snapshot run");
-            return CompletedVm {
+            return CompletedVm::failed(
                 t_start_us,
                 board_rev,
-                rec: failed_record(target, vm_seq, host_idx, nonce),
-                _teardown_guard: None,
-            };
+                failed_record(target, vm_seq, host_idx, nonce),
+            );
         }
     };
 
-    // Wait for vsock.sock to appear and answer CONNECT 5000 + PING -> PONG within lease_deadline.
-    let mut verified_reply: Option<(GuestReply, Instant, Instant)> = None;
+    // Wait for vsock.sock to appear, optionally hold warm until the next musical beat when
+    // `armed`, and exchange PING -> PONG within `lease_deadline`.
+    let beat_period = if armed { Some(BEAT_PERIOD_US) } else { None };
+    let mut verified_reply: Option<(GuestReply, Instant, Instant, Instant, Option<u64>)> = None;
     loop {
         let remaining = lease_deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
         }
         if vsock_sock.exists() {
-            let rpc_budget = remaining.min(Duration::from_millis(250));
-            match vsock_guest_rpc_timed(&vsock_sock, GUEST_VSOCK_PORT, req, rpc_budget).await {
-                Ok((reply, t_ping, t_pong))
+            let connect_budget = remaining.min(Duration::from_millis(250));
+            match vsock_guest_rpc_beat_timed(
+                &vsock_sock,
+                GUEST_VSOCK_PORT,
+                req,
+                connect_budget,
+                lease_deadline,
+                beat_period,
+            )
+            .await
+            {
+                Ok((reply, t_ready, t_ping, t_pong, beat_target))
                     if t_pong <= lease_deadline
                         && reply.op == REPLY_PONG
                         && reply.verify_mac(&cfg.guest_key, nonce) =>
                 {
-                    verified_reply = Some((reply, t_ping, t_pong));
+                    verified_reply = Some((reply, t_ready, t_ping, t_pong, beat_target));
                     break;
                 }
                 Ok(_) => break,
@@ -631,40 +715,56 @@ async fn execute_real_vm_cycle(
     }
 
     // Arm the teardown guard BEFORE reaping using the exact wire-field PONG second.
-    let mut verified_rec_and_guard = verified_reply.map(|(reply, t_ping, t_pong)| {
-        let ready_us = t_ping.duration_since(t0).as_micros().min(u32::MAX as u128) as u32;
-        let pong_us = t_pong
-            .duration_since(t_ping)
-            .as_micros()
-            .min(u32::MAX as u128) as u32;
-        let rec = VmRecord {
-            tile: target.tile,
-            r: ((reply.color_rgb >> 16) & 0xff) as u8,
-            g: ((reply.color_rgb >> 8) & 0xff) as u8,
-            b: (reply.color_rgb & 0xff) as u8,
-            glyph: reply.glyph,
-            host_idx,
-            flags: REC_FLAG_VERIFIED_MAC | if armed { REC_FLAG_BEAT_ARMED } else { 0 },
-            vm_seq,
-            gen: reply.gen.max(1),
-            t_start_du: 0,
-            d_ready_us: ready_us,
-            d_ping_us: 0,
-            d_pong_us: pong_us,
-            d_gone_us: 0,
-            mac_tag: reply.mac_tag(),
-            nonce_lo: nonce as u32,
-        };
-        let guard = engine.begin_teardown(record_pong_sec(t_start_us, &rec));
-        (rec, t_pong, guard)
-    });
+    let mut verified_rec_and_guard =
+        verified_reply.map(|(reply, t_ready, t_ping, t_pong, beat_target)| {
+            let ready_us = t_ready.duration_since(t0).as_micros().min(u32::MAX as u128) as u32;
+            let ping_wait_us = t_ping
+                .duration_since(t_ready)
+                .as_micros()
+                .min(u32::MAX as u128) as u32;
+            let pong_us = t_pong
+                .duration_since(t_ping)
+                .as_micros()
+                .min(u32::MAX as u128) as u32;
+            let beat_armed_ok = beat_target.is_some();
+            let t_pong_us =
+                t_start_us + u64::from(ready_us) + u64::from(ping_wait_us) + u64::from(pong_us);
+            let beat_err_us = beat_target.map(|bt| {
+                (t_pong_us as i64 - bt as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32
+            });
+            let rec = VmRecord {
+                tile: target.tile,
+                r: ((reply.color_rgb >> 16) & 0xff) as u8,
+                g: ((reply.color_rgb >> 8) & 0xff) as u8,
+                b: (reply.color_rgb & 0xff) as u8,
+                glyph: reply.glyph,
+                host_idx,
+                flags: REC_FLAG_VERIFIED_MAC
+                    | if beat_armed_ok {
+                        REC_FLAG_BEAT_ARMED
+                    } else {
+                        0
+                    },
+                vm_seq,
+                gen: reply.gen.max(1),
+                t_start_du: 0,
+                d_ready_us: ready_us,
+                d_ping_us: ping_wait_us,
+                d_pong_us: pong_us,
+                d_gone_us: 0,
+                mac_tag: reply.mac_tag(),
+                nonce_lo: nonce as u32,
+            };
+            let guard = engine.begin_teardown(record_pong_sec(t_start_us, &rec));
+            (rec, beat_err_us, t_pong, guard)
+        });
 
     // Separate bounded reaping grace period (SIGTERM -> SIGKILL).
     terminate_and_reap(&mut child, EPHEMERAL_REAP_GRACE).await;
     let t_gone = Instant::now();
 
     match verified_rec_and_guard.take() {
-        Some((mut rec, t_pong, guard)) => {
+        Some((mut rec, beat_err_us, t_pong, guard)) => {
             rec.d_gone_us = t_gone
                 .duration_since(t_pong)
                 .as_micros()
@@ -672,16 +772,16 @@ async fn execute_real_vm_cycle(
             CompletedVm {
                 t_start_us,
                 board_rev,
+                beat_err_us,
                 rec,
                 _teardown_guard: Some(guard),
             }
         }
-        None => CompletedVm {
+        None => CompletedVm::failed(
             t_start_us,
             board_rev,
-            rec: failed_record(target, vm_seq, host_idx, nonce),
-            _teardown_guard: None,
-        },
+            failed_record(target, vm_seq, host_idx, nonce),
+        ),
     }
 }
 
@@ -712,6 +812,7 @@ struct SecBucket {
     digest: Digest64,
     latencies: Vec<u32>,
     pong_rtts: Vec<u32>,
+    beat_errs: Vec<i32>,
 }
 
 impl SecBucket {
@@ -722,11 +823,12 @@ impl SecBucket {
             digest: Digest64::new(),
             latencies: Vec::with_capacity(256),
             pong_rtts: Vec::with_capacity(256),
+            beat_errs: Vec::new(),
         }
     }
 
     fn into_summary(mut self, sec_unix: u64, active_hosts: u16, scene_id: u16) -> SecondSummary {
-        let pct = |v: &mut Vec<u32>, q: f64| -> u32 {
+        let pct_u32 = |v: &mut Vec<u32>, q: f64| -> u32 {
             if v.is_empty() {
                 return 0;
             }
@@ -734,15 +836,23 @@ impl SecBucket {
             let idx = ((v.len() as f64) * q).floor() as usize;
             v[idx.min(v.len() - 1)]
         };
+        let pct_i32_abs = |v: &mut Vec<i32>, q: f64| -> i32 {
+            if v.is_empty() {
+                return 0;
+            }
+            v.sort_unstable_by_key(|x| x.unsigned_abs());
+            let idx = ((v.len() as f64) * q).floor() as usize;
+            v[idx.min(v.len() - 1)]
+        };
         SecondSummary {
             sec_unix,
             verified_count: self.verified,
             failed_count: self.failed,
-            p50_start_to_pong_us: pct(&mut self.latencies, 0.5),
-            p99_start_to_pong_us: pct(&mut self.latencies, 0.99),
-            p50_pong_rtt_us: pct(&mut self.pong_rtts, 0.5),
-            beat_err_p50_us: 0,
-            beat_err_p99_us: 0,
+            p50_start_to_pong_us: pct_u32(&mut self.latencies, 0.5),
+            p99_start_to_pong_us: pct_u32(&mut self.latencies, 0.99),
+            p50_pong_rtt_us: pct_u32(&mut self.pong_rtts, 0.5),
+            beat_err_p50_us: pct_i32_abs(&mut self.beat_errs, 0.5),
+            beat_err_p99_us: pct_i32_abs(&mut self.beat_errs, 0.99),
             digest_fnv64: self.digest.finish(),
             active_hosts,
             scene_id,
@@ -801,6 +911,9 @@ async fn run_aggregator(engine: Arc<SharedEngine>, mut rx: mpsc::Receiver<Comple
                             .latencies
                             .push(start_to_pong_us.min(u32::MAX as u64) as u32);
                         bucket.pong_rtts.push(rec.d_pong_us);
+                        if let Some(err) = done.beat_err_us {
+                            bucket.beat_errs.push(err);
+                        }
                     }
                     if done.board_rev == cur_board_rev && (rec.tile as usize) < BOARD_TILES {
                         let o = (rec.tile as usize) * 4;
@@ -931,9 +1044,7 @@ async fn run_launcher(
         tick.tick().await;
         let mode = engine.current_mode();
         let board_rev = engine.current_board_rev();
-        frac_accum += rate;
-        let count = (frac_accum / 20).max(1);
-        frac_accum %= 20;
+        let count = tick_dispatch_count(rate, &mut frac_accum);
 
         match mode {
             StartsMode::Ping => {
@@ -1240,12 +1351,11 @@ async fn execute_remember_step(
             match SimRememberGuest::start(cfg.guest_key, 20_000 + lin_idx as u32) {
                 Ok(g) => lin.sim_guest = Some(g),
                 Err(_) => {
-                    return CompletedVm {
+                    return CompletedVm::failed(
                         t_start_us,
                         board_rev,
-                        rec: failed_record(target, vm_seq, 0, nonce_get),
-                        _teardown_guard: None,
-                    };
+                        failed_record(target, vm_seq, 0, nonce_get),
+                    );
                 }
             }
         }
@@ -1253,22 +1363,20 @@ async fn execute_remember_step(
         let t_ping = Instant::now();
         let remaining = lease_deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return CompletedVm {
+            return CompletedVm::failed(
                 t_start_us,
                 board_rev,
-                rec: failed_record(target, vm_seq, 0, nonce_get),
-                _teardown_guard: None,
-            };
+                failed_record(target, vm_seq, 0, nonce_get),
+            );
         }
         let get_res =
             unix_guest_rpc(&sock_path, GuestReq::get(nonce_get, check_disk), remaining).await;
         let Ok(gr) = get_res else {
-            return CompletedVm {
+            return CompletedVm::failed(
                 t_start_us,
                 board_rev,
-                rec: failed_record(target, vm_seq, 0, nonce_get),
-                _teardown_guard: None,
-            };
+                failed_record(target, vm_seq, 0, nonce_get),
+            );
         };
         if Instant::now() > lease_deadline
             || gr.op != REPLY_STATE
@@ -1278,21 +1386,19 @@ async fn execute_remember_step(
             || (lin.gen > 0 && gr.color_rgb != prev_color_rgb)
             || (check_disk && (gr.flags & REPLY_FLAG_DISK_VERIFIED) == 0)
         {
-            return CompletedVm {
+            return CompletedVm::failed(
                 t_start_us,
                 board_rev,
-                rec: failed_record(target, vm_seq, 0, nonce_get),
-                _teardown_guard: None,
-            };
+                failed_record(target, vm_seq, 0, nonce_get),
+            );
         }
         let remaining = lease_deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return CompletedVm {
+            return CompletedVm::failed(
                 t_start_us,
                 board_rev,
-                rec: failed_record(target, vm_seq, 0, nonce_set),
-                _teardown_guard: None,
-            };
+                failed_record(target, vm_seq, 0, nonce_set),
+            );
         }
         let set_req = GuestReq::set(
             nonce_set,
@@ -1305,12 +1411,11 @@ async fn execute_remember_step(
         let set_res = unix_guest_rpc(&sock_path, set_req, remaining).await;
         let t_pong = Instant::now();
         let Ok(sr) = set_res else {
-            return CompletedVm {
+            return CompletedVm::failed(
                 t_start_us,
                 board_rev,
-                rec: failed_record(target, vm_seq, 0, nonce_set),
-                _teardown_guard: None,
-            };
+                failed_record(target, vm_seq, 0, nonce_set),
+            );
         };
         if t_pong > lease_deadline
             || sr.op != REPLY_STATE
@@ -1319,12 +1424,11 @@ async fn execute_remember_step(
             || sr.chain_prefix != expected_next_chain[..8]
             || (persist_disk && (sr.flags & REPLY_FLAG_DISK_PERSISTED) == 0)
         {
-            return CompletedVm {
+            return CompletedVm::failed(
                 t_start_us,
                 board_rev,
-                rec: failed_record(target, vm_seq, 0, nonce_set),
-                _teardown_guard: None,
-            };
+                failed_record(target, vm_seq, 0, nonce_set),
+            );
         }
 
         let disk_ok = (check_disk && (gr.flags & REPLY_FLAG_DISK_VERIFIED) != 0)
@@ -1382,6 +1486,7 @@ async fn execute_remember_step(
         return CompletedVm {
             t_start_us,
             board_rev,
+            beat_err_us: None,
             rec,
             _teardown_guard: Some(guard),
         };
@@ -1390,12 +1495,11 @@ async fn execute_remember_step(
     // Real Firecracker stateful loop: RESTORE(gen N) -> GET(verify old) -> SET(gen N+1) ->
     // SNAPSHOT --stop into a fresh generation-specific tag so failure leaves gen N intact.
     let Ok(vsock_tmp) = tempfile::tempdir() else {
-        return CompletedVm {
+        return CompletedVm::failed(
             t_start_us,
             board_rev,
-            rec: failed_record(target, vm_seq, 0, nonce_get),
-            _teardown_guard: None,
-        };
+            failed_record(target, vm_seq, 0, nonce_get),
+        );
     };
     let vsock_sock = vsock_tmp.path().join("vsock.sock");
     let vm_name = format!("starts-lin-{lin_idx:02}-g{next_gen}-{vm_seq}");
@@ -1424,12 +1528,11 @@ async fn execute_remember_step(
         Ok(c) => c,
         Err(e) => {
             warn!(%e, snapshot = %lin.snapshot_tag, "remember: failed to spawn fcvm snapshot run");
-            return CompletedVm {
+            return CompletedVm::failed(
                 t_start_us,
                 board_rev,
-                rec: failed_record(target, vm_seq, 0, nonce_get),
-                _teardown_guard: None,
-            };
+                failed_record(target, vm_seq, 0, nonce_get),
+            );
         }
     };
     let child_pid = child.id().unwrap_or(0);
@@ -1536,12 +1639,11 @@ async fn execute_remember_step(
 
     let Some((get_reply, set_reply, t_ping, t_set_done)) = rpc_result else {
         terminate_and_reap(&mut child, HELPER_REAP_GRACE).await;
-        return CompletedVm {
+        return CompletedVm::failed(
             t_start_us,
             board_rev,
-            rec: failed_record(target, vm_seq, 0, nonce_get),
-            _teardown_guard: None,
-        };
+            failed_record(target, vm_seq, 0, nonce_get),
+        );
     };
 
     let ready_us = t_ping.duration_since(t0).as_micros().min(u32::MAX as u128) as u32;
@@ -1653,12 +1755,11 @@ async fn execute_remember_step(
         // intact for retry.
         let partial_dir = cfg.remember_store.join("snapshots").join(&next_tag);
         let _ = crate::storage::disk::remove_snapshot_dir(&partial_dir).await;
-        return CompletedVm {
+        return CompletedVm::failed(
             t_start_us,
             board_rev,
-            rec: failed_record(target, vm_seq, 0, nonce_set),
-            _teardown_guard: None,
-        };
+            failed_record(target, vm_seq, 0, nonce_set),
+        );
     }
 
     // Wait for `--stop` to finish stopping the VM (bounded reaping grace).
@@ -1709,6 +1810,7 @@ async fn execute_remember_step(
     CompletedVm {
         t_start_us,
         board_rev,
+        beat_err_us: None,
         rec,
         _teardown_guard: Some(guard),
     }
@@ -2108,6 +2210,7 @@ mod tests {
         let late_rec = CompletedVm {
             t_start_us: target_pong_us - 500,
             board_rev: engine.current_board_rev(),
+            beat_err_us: None,
             rec,
             _teardown_guard: Some(engine.begin_teardown(prev_sec)),
         };
@@ -2260,6 +2363,7 @@ mod tests {
         let done = CompletedVm {
             t_start_us: sec * 1_000_000 + 500_000,
             board_rev: 1,
+            beat_err_us: None,
             rec: failed_record(
                 TileTarget {
                     tile: 1,
@@ -2295,6 +2399,7 @@ mod tests {
         let done = CompletedVm {
             t_start_us: old_start_us,
             board_rev: engine.current_board_rev(),
+            beat_err_us: None,
             rec: failed_record(
                 TileTarget {
                     tile: 2,
@@ -2506,6 +2611,7 @@ mod tests {
         let stale = CompletedVm {
             t_start_us: now_us.saturating_sub(1_000),
             board_rev: old_rev,
+            beat_err_us: None,
             rec: VmRecord {
                 tile: 5,
                 r: 235,
@@ -2547,5 +2653,88 @@ mod tests {
             (46, 196, 134, b'G')
         );
         agg.abort();
+    }
+
+    #[test]
+    fn launcher_pacing_honors_rates_below_20_per_second() {
+        for rate in [1u32, 5, 19, 20, 60] {
+            let mut accum = 0u32;
+            let mut total = 0u32;
+            let mut zero_ticks = 0u32;
+            for _ in 0..20 {
+                let c = tick_dispatch_count(rate, &mut accum);
+                if c == 0 {
+                    zero_ticks += 1;
+                }
+                total += c;
+            }
+            assert_eq!(
+                total, rate,
+                "rate={rate} should dispatch exactly {rate}/s over 20 ticks"
+            );
+            if rate < 20 {
+                assert!(zero_ticks > 0, "rate={rate} must emit zero-launch ticks");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn beat_armed_cycle_holds_until_beat_boundary_and_reports_measured_beat_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("beat.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let state = Arc::new(Mutex::new(GuestState::new(DEFAULT_GUEST_KEY, 9003)));
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; GUEST_FRAME_LEN];
+                if stream.read_exact(&mut buf).await.is_ok() {
+                    let req = GuestReq::decode(&buf).unwrap();
+                    let reply = state.lock().unwrap().handle(req, 100, None);
+                    let _ = stream.write_all(&reply.encode()).await;
+                }
+            }
+        });
+
+        let engine = SharedEngine::new(1);
+        let cfg = test_cfg(dir.path(), Some(sock), 4, 2000);
+        let mut rr = 0usize;
+        let (slot, permit) = try_acquire_store_permit(&cfg, &mut rr).unwrap();
+        let done = execute_real_vm_cycle(
+            &engine,
+            &cfg,
+            slot,
+            permit,
+            engine.current_board_rev(),
+            TileTarget {
+                tile: 12,
+                r: 245,
+                g: 166,
+                b: 35,
+                glyph: b'*',
+            },
+            1,
+            engine.next_nonce(),
+            true,
+        )
+        .await;
+        assert_ne!(done.rec.flags & REC_FLAG_VERIFIED_MAC, 0);
+        assert_ne!(done.rec.flags & REC_FLAG_BEAT_ARMED, 0);
+        assert!(
+            done.rec.d_ping_us > 0,
+            "armed cycle must hold until beat boundary"
+        );
+        let measured_err = done
+            .beat_err_us
+            .expect("armed cycle must measure beat error");
+
+        // Verify SecBucket reports the measured beat error rather than hardcoding 0.
+        let mut bucket = SecBucket::new();
+        bucket.beat_errs.push(measured_err);
+        bucket.beat_errs.push(420);
+        bucket.beat_errs.push(-1500);
+        let summary = bucket.into_summary(1_700_000_000, 1, 1);
+        assert_ne!(summary.beat_err_p99_us, 0);
+        server_task.abort();
     }
 }
