@@ -1590,11 +1590,9 @@ impl Driver {
 
     fn order(&mut self, order: Option<PotatoRound>) {
         self.tell_snapshot = order.as_ref().is_some_and(|o| o.snapshot_steps);
-        if !self.gold_ready {
-            // The steps before this order were told to nobody, or to a coordinator that is
-            // gone.
-            self.report_snapshot();
-        }
+        // A step before this order was told to nobody, or to a coordinator that is gone. So may
+        // the last one be: the gold can be done between two rounds.
+        self.report_snapshot();
         let same =
             matches!((&self.playing, &order), (Some(p), Some(o)) if p.order.round == o.round);
         if same {
@@ -3137,6 +3135,14 @@ mod tests {
             d.done(Done::Gold(Ok(()), Exited::none()));
             let all = [Boot, Save, Retry, Boot, Save, Ready];
             assert_eq!(steps(&mut out), if asks { &all[..] } else { &[] });
+            // The gold done between two rounds: the next order hears of it.
+            d.order(None);
+            d.snapshot_step(Ready);
+            assert_eq!(steps(&mut out), []);
+            let mut order = round(2, vec![0, 1, 2], 400);
+            order.snapshot_steps = asks;
+            d.order(Some(order));
+            assert_eq!(steps(&mut out), if asks { &all[5..] } else { &[] });
         }
     }
 

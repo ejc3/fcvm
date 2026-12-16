@@ -15,6 +15,7 @@ import {
   ladderBarsOf,
   perCpu,
   slotsLayout,
+  makingFits,
   centreClear,
   dropCard,
   dropHeadline,
@@ -560,6 +561,12 @@ describe("where the CPU slots go", () => {
     // the interior of a ring of 16 on 1280x800 is 428 px across, and the arc's label takes about 70 of it on each side
     expect(slotsLayout(geo(800, 610, 16), 8).form).not.toBe("full");
     expect(slotsLayout(geo(1000, 760, 32), 8).chip).toBe(40);
+  });
+
+  it("puts what the host makes in the ring where it covers no tile, and under the ring on a phone", () => {
+    expect(makingFits(geo(880, 710, 16))).toBe(true);
+    expect(makingFits(geo(800, 610, 32))).toBe(true);
+    expect(makingFits(geo(288, 288, 8))).toBe(false);
   });
 
   it("drops the labels, then the centre, as the ring shrinks, and never packs the box where it would cross the arc", () => {
