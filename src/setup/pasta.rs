@@ -1,4 +1,4 @@
-//! Build pasta (passt) from a pinned upstream commit plus six carried patches.
+//! Build pasta (passt) from a pinned upstream commit plus seven carried patches.
 //!
 //! The pin contains the upstream addr_seen fix for issue #661, the fix that
 //! keeps `-a`, `-g` and `-n` on a host without IPv4, and e055de0, which keeps
@@ -10,7 +10,9 @@
 //! socket a reset request answered with a status (`crate::network::pesto`), and
 //! a patch that skips empty `fwd_listen_sync()` / idle `fwd_scan_ports()` timer
 //! ticks so pooled pastas with `-t none -u none -T none -U none` do not spawn
-//! periodic `NS_CALL` child processes.
+//! periodic `NS_CALL` child processes. A seventh, for every rootless VM, keeps
+//! pasta from sending the guest's traffic to the bridge after the bridge sent a
+//! frame of its own.
 //! The series is prepared for upstream, as `git format-patch` wrote it. fcvm builds pasta on demand into the
 //! content-addressed shared assets directory, so rootless networking does not
 //! depend on the host's distro pasta version.

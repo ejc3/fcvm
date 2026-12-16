@@ -5896,7 +5896,7 @@ mod tests {
             let output = Command::new("nsenter")
                 .args(["--preserve-credentials", "-U", "-n", "-t"])
                 .arg(holder_pid.to_string())
-                .args(["--", "ip", "-j", "-d", "link", "show", "dev", name])
+                .args(["--", "ip", "-j", "-d", "-s", "link", "show", "dev", name])
                 .output()
                 .expect("running ip in the holder's namespaces");
             assert!(
@@ -5987,6 +5987,122 @@ mod tests {
                 proto,
                 loopback_client: false,
             }
+        }
+
+        /// The bridge sends frames of its own: ARP requests, IGMP and MLD reports. pasta
+        /// took the source of the latest frame for the guest's MAC address, so after one of
+        /// those it sent the guest's traffic to the bridge, until the guest sent something.
+        /// A guest that waits for a reply sends nothing.
+        ///
+        /// The guest here is a namespace on a port of the bridge. It connects to a listener
+        /// of the host and waits. Then the bridge asks for an address nobody has, and only
+        /// after that does the host send its reply.
+        ///
+        /// RED BEFORE THE FIX: "the guest got \"\" of the host's reply".
+        #[tokio::test]
+        async fn a_frame_of_the_bridge_does_not_take_the_guests_replies() {
+            use std::io::{Read, Write};
+            let (_held, loopback, _) = free_loopback_port();
+            let (running, started) = Running::start(&loopback, vec![]).await;
+            started.expect("starting pasta");
+            let bridge: Vec<String> = ["nsenter", "--preserve-credentials", "-U", "-n", "-t"]
+                .map(String::from)
+                .into_iter()
+                .chain([running.holder_pid.to_string(), "--".into()])
+                .collect();
+            let guest = Holder::start(&bridge);
+            let run = |enter: &[String], script: &str| {
+                let out = Command::new(&enter[0])
+                    .args(&enter[1..])
+                    .args(["sh", "-c", script])
+                    .stdin(Stdio::null())
+                    .output()
+                    .unwrap_or_else(|e| panic!("running {script}: {e}"));
+                let said = String::from_utf8_lossy(&out.stderr).into_owned();
+                assert!(out.status.success(), "{script}: {} {said}", out.status);
+            };
+            // A new namespace starts with the host's ip_forward. With forwarding on, it routes
+            // what is sent to the bridge on to the guest, late, and hides the loss.
+            //
+            // Without IPv6 the guest sends no report of its own, which would show pasta its
+            // MAC address again.
+            run(
+                &bridge,
+                &format!(
+                    "echo 0 > /proc/sys/net/ipv4/ip_forward \
+                     && ip link add port type veth peer name eth0 \
+                     && ip link set eth0 netns {} \
+                     && ip link set port master br0 addrgenmode none up",
+                    guest.pid
+                ),
+            );
+            run(
+                &guest.enter,
+                &format!(
+                    "ip link set eth0 addrgenmode none up && ip addr add {GUEST_IP}/24 dev eth0"
+                ),
+            );
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listening");
+            listener.set_nonblocking(true).expect("nonblocking accept");
+            let port = listener.local_addr().unwrap().port();
+            let mut command = Command::new(&guest.enter[0]);
+            command
+                .args(&guest.enter[1..])
+                .args(["timeout", "5", "bash", "-c"])
+                .arg(format!(
+                    "exec 3<>/dev/tcp/{GUEST_GATEWAY}/{port}; echo ready >&3; head -n 1 <&3"
+                ))
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped());
+            let mut waiting = spawn(&mut command);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut host = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) => assert!(Instant::now() < deadline, "no connection: {e}"),
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            host.set_nonblocking(false).expect("blocking reads");
+            host.set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("a read timeout");
+            let mut ready = [0u8; 6];
+            host.read_exact(&mut ready).expect("the guest's request");
+            assert_eq!(&ready, b"ready\n");
+
+            // The connection attempt is there for the ARP request it makes the bridge send.
+            // pasta has read it long before the attempt times out.
+            let sent = |link: &serde_json::Value| link["stats64"]["tx"]["packets"].as_u64();
+            let before = link_state(running.holder_pid, "br0");
+            run(
+                &bridge,
+                "timeout 0.5 bash -c 'exec 3<>/dev/tcp/10.0.2.77/9' 2> /dev/null; true",
+            );
+            let asked = link_state(running.holder_pid, "br0");
+            assert!(sent(&asked) > sent(&before), "the bridge sent no frame");
+
+            host.write_all(b"reply\n").expect("the host's reply");
+            let mut got = String::new();
+            waiting
+                .stdout
+                .take()
+                .expect("guest stdout")
+                .read_to_string(&mut got)
+                .expect("reading the guest's output");
+            let after = link_state(running.holder_pid, "br0");
+            let guest_mac = link_state(guest.pid, "eth0")["address"].clone();
+            running.stop().await;
+            let received = |link: &serde_json::Value| link["stats64"]["rx"]["packets"].clone();
+            assert_eq!(
+                got,
+                "reply\n",
+                "the guest got {got:?} of the host's reply. The guest is {guest_mac}. The \
+                 bridge is {}, and the frames sent to it went from {} to {}",
+                after["address"],
+                received(&asked),
+                received(&after)
+            );
         }
 
         /// pasta attaches to the TAP the holder made for it, so the device is the same one
