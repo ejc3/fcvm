@@ -2986,9 +2986,18 @@ and oomd killed a session scope holding 138 GB, VM included (#1028).
    remove a scope by pid alone. The name is the scope's owner record
    and the sweep is its reclaim: a `reclaim::Resource` record is per data_dir and per
    user, and a cgroup is per kernel.
+4. **A scope per process needs a kernel that frees a removed memory cgroup** (#2572).
+   Every fcvm process charges pages that outlive it to its scope: its log, the store files
+   it writes, the memory file a VMM writes. Before Linux 7.1 a removed memory cgroup stays
+   allocated, dying, with its per-CPU statistics, until the last of those pages is freed,
+   so every start adds one. fcvm's host kernel (7.3) moves them to the parent when the
+   scope is removed, and frees the cgroup once its writeback is clean and a later removal
+   hands its inodes on. Do not measure start or wake times on an older kernel (a pbox's stock
+   Ubuntu kernel is one): there they rise with the host's dying cgroups.
 
 `test_each_vm_and_memory_server_has_its_own_cgroup` (`tests/test_vm_cgroup.rs`) pins the
-placement, the charge, `--no-swap` and removal.
+placement, the charge, `--no-swap` and removal; `test_removed_scopes_leave_no_dying_memory_cgroup`
+pins rule 4 on the host it runs on.
 
 ### A SWEEP RUNS ONCE AN INTERVAL, AND THERE IS ONE GATE FOR ALL OF THEM
 
