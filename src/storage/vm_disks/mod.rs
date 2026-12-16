@@ -122,7 +122,18 @@ impl VmDiskStore {
     /// Errors: no space, `source` missing, a reflink refused. The disk directory itself is the
     /// caller's to have made (`crate::paths::create_vm_disk_dir`).
     pub async fn take(&self, vm_id: &str, source: &Path) -> anyhow::Result<VmDisk> {
-        self.take_with(vm_id, source, true).await
+        self.take_with(vm_id, source, true, None).await
+    }
+
+    /// Like [`Self::take`], passing the snapshot's precomputed disk extent count (from
+    /// `config.json`) so small-disk reflinks skip clone-time FIEMAP queries.
+    pub async fn take_with_extents(
+        &self,
+        vm_id: &str,
+        source: &Path,
+        known_extents: Option<u64>,
+    ) -> anyhow::Result<VmDisk> {
+        self.take_with(vm_id, source, true, known_extents).await
     }
 
     /// Like [`Self::take`], but executes blocking disk operations inline on the
@@ -132,7 +143,17 @@ impl VmDiskStore {
     /// routed clones) where no other async task runs concurrently with disk
     /// creation.
     pub async fn take_inline(&self, vm_id: &str, source: &Path) -> anyhow::Result<VmDisk> {
-        self.take_with(vm_id, source, false).await
+        self.take_with(vm_id, source, false, None).await
+    }
+
+    /// Like [`Self::take_inline`], passing the snapshot's precomputed disk extent count.
+    pub async fn take_inline_with_extents(
+        &self,
+        vm_id: &str,
+        source: &Path,
+        known_extents: Option<u64>,
+    ) -> anyhow::Result<VmDisk> {
+        self.take_with(vm_id, source, false, known_extents).await
     }
 
     async fn take_with(
@@ -140,6 +161,7 @@ impl VmDiskStore {
         vm_id: &str,
         source: &Path,
         offload_blocking: bool,
+        known_extents: Option<u64>,
     ) -> anyhow::Result<VmDisk> {
         let dir = self.disk_dir(vm_id)?;
         let disks = dir.join(DISKS);
@@ -149,6 +171,7 @@ impl VmDiskStore {
             disks.clone(),
         )
         .with_inline_blocking(!offload_blocking)
+        .with_known_extents(known_extents)
         .create_cow_disk()
         .await?;
         let origin = match made {
