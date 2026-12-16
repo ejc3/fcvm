@@ -271,11 +271,13 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
         tile.prevG = tile.g;
         tile.prevB = tile.b;
         tile.prevGlyph = tile.glyph;
+        tile.flipAtMs = -1e9;
         tile.outlineOnly = false;
       }
       state.lineages.clear();
       for (const l of frame.lineages) {
         state.lineages.set(l.tile, l);
+        if (frame.mode !== "remember") continue;
         const tile = state.tiles[l.tile];
         if (tile) {
           tile.outlineOnly = l.phase === 1 && (l.flags & 1) === 0;
@@ -288,7 +290,8 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
       }
     } else {
       // Routine keyframe within the same mode/scene (e.g., Remember lineage metadata): do not
-      // jump tile colors ahead of buffered events waiting for their `t_pong + D` reveal time.
+      // jump tile colors ahead of buffered events waiting for their `t_pong + D` reveal time,
+      // and never apply Remember lineage visuals outside Remember mode.
       const pendingTiles = new Set<number>();
       for (let i = 0; i < state.pending.length; i++) {
         const ev = state.pending[i]!;
@@ -299,6 +302,7 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
       state.lineages.clear();
       for (const l of frame.lineages) {
         state.lineages.set(l.tile, l);
+        if (frame.mode !== "remember") continue;
         const tile = state.tiles[l.tile];
         if (tile && !pendingTiles.has(l.tile)) {
           tile.outlineOnly = l.phase === 1 && (l.flags & 1) === 0;
@@ -374,12 +378,25 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
 export function advancePlayout(state: StartsEngineState, playoutCoordMs: number): number {
   let flips = 0;
   let writeIdx = 0;
+  const due: PendingEvent[] = [];
   for (let i = 0; i < state.pending.length; i++) {
     const ev = state.pending[i]!;
     if (ev.revealAtMs > playoutCoordMs) {
       state.pending[writeIdx++] = ev;
-      continue;
+    } else {
+      due.push(ev);
     }
+  }
+  state.pending.length = writeIdx;
+
+  // Order eligible reveals chronologically (by reveal timestamp, then vmSeq) so out-of-order
+  // completions caused by slower teardown never roll back a newer reveal on the same tile.
+  if (due.length > 1) {
+    due.sort((a, b) => a.revealAtMs - b.revealAtMs || a.receipt.vmSeq - b.receipt.vmSeq);
+  }
+
+  for (let i = 0; i < due.length; i++) {
+    const ev = due[i]!;
     const r = ev.receipt;
     if (r.failed || !r.verifiedMac) {
       state.totalFailed += 1;
@@ -392,6 +409,12 @@ export function advancePlayout(state: StartsEngineState, playoutCoordMs: number)
       continue;
     }
     const tile = state.tiles[r.tile]!;
+    if (
+      ev.revealAtMs < tile.flipAtMs ||
+      (ev.revealAtMs === tile.flipAtMs && tile.lastReceipt && r.vmSeq < tile.lastReceipt.vmSeq)
+    ) {
+      continue;
+    }
     tile.prevR = tile.r;
     tile.prevG = tile.g;
     tile.prevB = tile.b;
@@ -412,7 +435,6 @@ export function advancePlayout(state: StartsEngineState, playoutCoordMs: number)
     }
     flips += 1;
   }
-  state.pending.length = writeIdx;
   state.flipsInLastStep = flips;
   return flips;
 }

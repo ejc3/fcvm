@@ -579,4 +579,108 @@ describe("starts binary protocol", () => {
     advancePlayout(state, 6_400);
     expect([state.tiles[30]!.r, state.tiles[30]!.g, state.tiles[30]!.b]).toEqual([250, 215, 68]);
   });
+
+  it("applies Remember lineage visuals only in Remember mode", () => {
+    const state = createStartsState();
+    const showBoard = new Uint8Array(BOARD_TILES * 4);
+    showBoard[40 * 4] = 46;
+    showBoard[40 * 4 + 1] = 196;
+    showBoard[40 * 4 + 2] = 134;
+    showBoard[41 * 4] = 42;
+    showBoard[41 * 4 + 1] = 168;
+    showBoard[41 * 4 + 2] = 224;
+    ingestStreamFrame(state, {
+      kind: "keyframe",
+      mode: "show",
+      flags: 0,
+      seq: 1,
+      baseUs: 7_000_000,
+      cols: BOARD_COLS,
+      rows: BOARD_ROWS,
+      sceneId: 1,
+      board: showBoard,
+      lineages: [
+        {
+          tile: 40,
+          r: 235,
+          g: 75,
+          b: 65,
+          phase: 2,
+          flags: 1,
+          gen: 4,
+          lastPid: 400,
+          prevPid: 300,
+          snapshotUs: 100_000,
+          chainPrefixHex: "1122334455667788",
+        },
+        {
+          tile: 41,
+          r: 235,
+          g: 75,
+          b: 65,
+          phase: 1,
+          flags: 0,
+          gen: 4,
+          lastPid: 401,
+          prevPid: 301,
+          snapshotUs: 0,
+          chainPrefixHex: "8877665544332211",
+        },
+      ],
+    });
+    expect([state.tiles[40]!.r, state.tiles[40]!.g, state.tiles[40]!.b]).toEqual([46, 196, 134]);
+    expect(state.tiles[41]!.outlineOnly).toBe(false);
+    expect([state.tiles[41]!.r, state.tiles[41]!.g, state.tiles[41]!.b]).toEqual([42, 168, 224]);
+  });
+
+  it("prevents late out-of-order receipts from rolling back newer reveals on the same tile", () => {
+    const state = createStartsState();
+    const baseUs = 10_000_000;
+    // Deliver newer PONG (green, vmSeq=20, tPong=10_050_000) BEFORE older PONG (red, vmSeq=10, tPong=10_010_000).
+    ingestStreamFrame(state, {
+      kind: "tick",
+      mode: "ping",
+      flags: 0,
+      seq: 1,
+      baseUs,
+      records: [
+        sampleRec({
+          tile: 55,
+          r: 46,
+          g: 196,
+          b: 134,
+          vmSeq: 20,
+          tStartDu: 50_000 - 36_210,
+        }),
+      ],
+    });
+    advancePlayout(state, 10_400);
+    expect(state.totalVerified).toBe(1);
+    expect([state.tiles[55]!.r, state.tiles[55]!.g, state.tiles[55]!.b]).toEqual([46, 196, 134]);
+    expect(state.tiles[55]!.lastReceipt?.vmSeq).toBe(20);
+
+    // Now the older receipt (slow teardown) arrives late and becomes eligible.
+    ingestStreamFrame(state, {
+      kind: "tick",
+      mode: "ping",
+      flags: 0,
+      seq: 2,
+      baseUs: baseUs + 100_000,
+      records: [
+        sampleRec({
+          tile: 55,
+          r: 235,
+          g: 75,
+          b: 65,
+          vmSeq: 10,
+          tStartDu: -90_000 - 36_210, // tPong = 10_010_000 < 10_050_000
+        }),
+      ],
+    });
+    advancePlayout(state, 10_500);
+    // Accounting counts both verified starts, but tile 55 keeps the newer green reveal & vmSeq=20.
+    expect(state.totalVerified).toBe(2);
+    expect([state.tiles[55]!.r, state.tiles[55]!.g, state.tiles[55]!.b]).toEqual([46, 196, 134]);
+    expect(state.tiles[55]!.lastReceipt?.vmSeq).toBe(20);
+  });
 });
