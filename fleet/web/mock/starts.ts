@@ -1,0 +1,577 @@
+// Mock coordinator engine for `?mode=starts` (/starts/v1 binary WebSocket + /starts/audit NDJSON).
+// Runs at 20 Hz emitting exact `FSTR` v1 binary frames: 1,000 verified starts/s in Ping mode,
+// 36 stateful SHA-256 snapshot-restore lineages in Remember mode, and sparse delta-tile
+// split-flap animations in Show mode.
+
+import { createHash } from "node:crypto";
+import type { WebSocket } from "ws";
+import {
+  BOARD_COLS,
+  BOARD_ROWS,
+  BOARD_TILES,
+  encodeStreamFrame,
+  fnv64Init,
+  fnv64UpdateBytes,
+  REC_FLAG_BEAT_ARMED,
+  REC_FLAG_DISK_VERIFIED,
+  REC_FLAG_REMEMBER_GET_OK,
+  REC_FLAG_VERIFIED_MAC,
+  STREAM_FLAG_AUDIO_SYNC,
+  STREAM_FLAG_RAM_DISK,
+  STREAM_FLAG_SIMULATED,
+  VM_RECORD_LEN,
+  writeVmRecord,
+  type LineageSummary,
+  type SecondSummary,
+  type StartsSubMode,
+  type VmRecord,
+} from "../core/starts-proto.ts";
+import {
+  diffBoardFrames,
+  FLAP_PALETTE,
+  REMEMBER_COUNT,
+  rememberTileIndex,
+  renderSceneFrame,
+  SHOW_SCENES,
+  type TileDelta,
+} from "../core/starts-scenes.ts";
+
+interface LineageState {
+  idx: number;
+  tile: number;
+  gen: number;
+  r: number;
+  g: number;
+  b: number;
+  queuedColor: [number, number, number] | null;
+  lastPid: number;
+  prevPid: number;
+  snapshotUs: number;
+  chainHex: string;
+  phase: number; // 1 = restoring (outline), 2 = get_verified
+  nextStepAtMs: number;
+}
+
+function sha256Step(prevHex: string, gen: number, r: number, g: number, b: number, token: number): string {
+  return createHash("sha256")
+    .update(`${prevHex}:${gen}:${r},${g},${b}:${token}`)
+    .digest("hex")
+    .slice(0, 16);
+}
+
+const PING_PALETTE: readonly [number, number, number][] = [
+  [24, 28, 36],
+  [34, 42, 54],
+  [42, 68, 102],
+  [60, 118, 176],
+  [124, 196, 255],
+  [232, 234, 237],
+];
+
+export class MockStarts {
+  private readonly clients = new Set<WebSocket>();
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private mode: StartsSubMode = "ping";
+  private sceneId = 0;
+  private ramDiskMode = true;
+  private audioSyncActive = false;
+
+  private seq = 1;
+  private vmSeq = 1;
+  private sweepTile = 0;
+  private sceneStep = 0;
+  private lastSceneAdvanceMs = 0;
+  private pendingDeltas: TileDelta[] = [];
+  private board = new Uint8Array(BOARD_TILES * 4);
+  private readonly tileCounts = new Uint16Array(BOARD_TILES);
+
+  // 1 Hz second-summary accumulator
+  private curSec = 0;
+  private secVerified = 0;
+  private secFailed = 0;
+  private secDigest = fnv64Init();
+  private secLatencies: number[] = [];
+  private secPongRtts: number[] = [];
+  private secBeatErrs: number[] = [];
+  private readonly auditBySec = new Map<number, VmRecord[]>();
+
+  // Mode 2 stateful lineages (6x6 centered sub-board)
+  private readonly lineages: LineageState[] = [];
+  private nextPid = 12000;
+
+  private readonly startMono = performance.now();
+  private readonly epochBaseMs = Date.now();
+  private readonly targetRate: number;
+
+  constructor(targetRate = 1000) {
+    this.targetRate = Math.max(20, Math.min(2000, targetRate));
+    // Initialize board to dark charcoal Solari background
+    for (let i = 0; i < BOARD_TILES; i++) {
+      const o = i * 4;
+      this.board[o] = 22;
+      this.board[o + 1] = 24;
+      this.board[o + 2] = 28;
+      this.board[o + 3] = 32;
+    }
+    const nowMs = this.coordNowMs();
+    for (let i = 0; i < REMEMBER_COUNT; i++) {
+      const c = FLAP_PALETTE[i % FLAP_PALETTE.length]!;
+      const tile = rememberTileIndex(i);
+      this.lineages.push({
+        idx: i,
+        tile,
+        gen: 1,
+        r: c.r,
+        g: c.g,
+        b: c.b,
+        queuedColor: null,
+        lastPid: this.nextPid++,
+        prevPid: this.nextPid - 100,
+        snapshotUs: 165_000 + (i % 7) * 14_000,
+        chainHex: sha256Step("0000000000000000", 1, c.r, c.g, c.b, i + 1),
+        phase: 2,
+        nextStepAtMs: nowMs + 450 + ((i * 67) % 900),
+      });
+    }
+  }
+
+  private coordNowMs(): number {
+    return this.epochBaseMs + (performance.now() - this.startMono);
+  }
+
+  start(): void {
+    if (this.timer !== null) return;
+    this.curSec = Math.floor(this.coordNowMs() / 1000);
+    this.lastSceneAdvanceMs = this.coordNowMs();
+    this.timer = setInterval(() => this.tick(), 50);
+  }
+
+  stop(): void {
+    if (this.timer !== null) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    for (const ws of this.clients) {
+      try {
+        ws.close();
+      } catch {
+        // ignore
+      }
+    }
+    this.clients.clear();
+  }
+
+  connect(ws: WebSocket): void {
+    this.clients.add(ws);
+    // Send immediate keyframe so UI hydrates board & lineages cleanly.
+    const kf = this.buildKeyframe(Math.round(this.coordNowMs() * 1000));
+    if (ws.readyState === ws.OPEN) {
+      ws.send(kf);
+    }
+    ws.on("message", (raw) => this.onMessage(ws, raw));
+    ws.on("close", () => this.clients.delete(ws));
+    ws.on("error", () => this.clients.delete(ws));
+  }
+
+  auditNdjson(sec: number): string {
+    const list = this.auditBySec.get(sec) ?? [];
+    return list.map((r) => JSON.stringify(r)).join("\n") + (list.length ? "\n" : "");
+  }
+
+  private streamFlags(): number {
+    let f = STREAM_FLAG_SIMULATED;
+    if (this.audioSyncActive) f |= STREAM_FLAG_AUDIO_SYNC;
+    if (this.ramDiskMode) f |= STREAM_FLAG_RAM_DISK;
+    return f;
+  }
+
+  private clearBoardToCharcoal(): void {
+    for (let i = 0; i < BOARD_TILES; i++) {
+      const o = i * 4;
+      this.board[o] = 22;
+      this.board[o + 1] = 24;
+      this.board[o + 2] = 28;
+      this.board[o + 3] = 32;
+    }
+  }
+
+  private buildKeyframe(baseUs: number): Uint8Array {
+    const lineages: LineageSummary[] = this.lineages.map((l) => ({
+      tile: l.tile,
+      r: l.r,
+      g: l.g,
+      b: l.b,
+      phase: l.phase,
+      flags: (l.phase === 2 ? 1 : 0) | (this.ramDiskMode ? 2 : 0),
+      gen: l.gen,
+      lastPid: l.lastPid,
+      prevPid: l.prevPid,
+      snapshotUs: l.snapshotUs,
+      chainPrefixHex: l.chainHex,
+    }));
+    return encodeStreamFrame({
+      kind: "keyframe",
+      mode: this.mode,
+      flags: this.streamFlags(),
+      seq: this.seq++,
+      baseUs,
+      cols: BOARD_COLS,
+      rows: BOARD_ROWS,
+      sceneId: this.sceneId,
+      board: this.board,
+      lineages,
+    });
+  }
+
+  private broadcast(bytes: Uint8Array): void {
+    for (const ws of this.clients) {
+      if (ws.readyState === ws.OPEN && ws.bufferedAmount < 512 * 1024) {
+        ws.send(bytes);
+      }
+    }
+  }
+
+  private onMessage(ws: WebSocket, raw: unknown): void {
+    let msg: Record<string, unknown>;
+    try {
+      const text = typeof raw === "string" ? raw : Buffer.isBuffer(raw) ? raw.toString("utf8") : "";
+      msg = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    const type = msg["type"];
+    if (type === "sync") {
+      const reply = JSON.stringify({
+        type: "sync_reply",
+        id: msg["id"] ?? 0,
+        t_client_ms: msg["t_client_ms"] ?? 0,
+        t_coord_ms: this.coordNowMs(),
+      });
+      if (ws.readyState === ws.OPEN) ws.send(reply);
+      return;
+    }
+    if (type === "mode") {
+      const m = msg["mode"];
+      if (m === "ping" || m === "remember" || m === "show") {
+        this.mode = m;
+        this.pendingDeltas = [];
+        if (m === "remember") {
+          this.clearBoardToCharcoal();
+          for (const l of this.lineages) {
+            const o = l.tile * 4;
+            this.board[o] = l.r;
+            this.board[o + 1] = l.g;
+            this.board[o + 2] = l.b;
+            this.board[o + 3] = 48 + (l.gen % 10);
+          }
+        } else if (m === "show") {
+          this.sceneStep = 0;
+          const next = renderSceneFrame(this.sceneId, 0);
+          this.pendingDeltas = diffBoardFrames(this.board, next);
+          this.lastSceneAdvanceMs = this.coordNowMs();
+        }
+        this.broadcast(this.buildKeyframe(Math.round(this.coordNowMs() * 1000)));
+      }
+      return;
+    }
+    if (type === "scene") {
+      const id = Number(msg["scene_id"]);
+      if (Number.isInteger(id) && id >= 0 && id < SHOW_SCENES.length) {
+        this.sceneId = id;
+        this.sceneStep = 0;
+        const next = renderSceneFrame(this.sceneId, 0);
+        this.pendingDeltas = diffBoardFrames(this.board, next);
+        this.lastSceneAdvanceMs = this.coordNowMs();
+        this.broadcast(this.buildKeyframe(Math.round(this.coordNowMs() * 1000)));
+      }
+      return;
+    }
+    if (type === "ram_disk") {
+      this.ramDiskMode = Boolean(msg["enabled"]);
+      this.broadcast(this.buildKeyframe(Math.round(this.coordNowMs() * 1000)));
+      return;
+    }
+    if (type === "audio_sync") {
+      this.audioSyncActive = Boolean(msg["enabled"]);
+      this.broadcast(this.buildKeyframe(Math.round(this.coordNowMs() * 1000)));
+      return;
+    }
+    if (type === "inject_color") {
+      const r = Math.max(0, Math.min(255, Number(msg["r"]) | 0));
+      const g = Math.max(0, Math.min(255, Number(msg["g"]) | 0));
+      const b = Math.max(0, Math.min(255, Number(msg["b"]) | 0));
+      const glyph = Number(msg["glyph"]) || 32;
+      const tileArg = msg["tile"];
+      if (this.mode === "remember") {
+        const target =
+          typeof tileArg === "number"
+            ? this.lineages.find((l) => l.tile === tileArg) ?? this.lineages[0]!
+            : this.lineages[this.vmSeq % this.lineages.length]!;
+        target.queuedColor = [r, g, b];
+        target.nextStepAtMs = this.coordNowMs();
+      } else if (typeof tileArg === "number" && tileArg >= 0 && tileArg < BOARD_TILES) {
+        this.pendingDeltas.push({ tile: tileArg, r, g, b, glyph });
+      }
+    }
+  }
+
+  private makeRecord(
+    tile: number,
+    r: number,
+    g: number,
+    b: number,
+    glyph: number,
+    gen: number,
+    flags: number,
+    offsetUs: number,
+    armed: boolean,
+  ): VmRecord {
+    const seq = this.vmSeq++;
+    // Realistic c9gd.metal-48xl timing profile (36-39 ms p50, ~51 ms p99, ~220 us vsock RTT).
+    const jitter = (seq * 2654435761) >>> 0;
+    const isTail = (jitter % 100) >= 96;
+    const readyUs = isTail ? 48_000 + (jitter % 6_000) : 34_500 + (jitter % 5_500);
+    const armWaitUs = armed ? 120_000 + (jitter % 45_000) : 120 + (jitter % 180);
+    const pongUs = 160 + (jitter % 190);
+    const goneUs = 33_000 + ((jitter >>> 8) % 6_000);
+    const macTag = ((seq * 0x9e3779b1) ^ (tile * 0x85ebca6b) ^ (r << 16) ^ (g << 8) ^ b) >>> 0;
+    const nonceLo = ((seq * 0xc2b2ae35) ^ 0x517cc1b7) >>> 0;
+
+    return {
+      tile,
+      r,
+      g,
+      b,
+      glyph,
+      hostIdx: seq % 3,
+      flags,
+      vmSeq: seq,
+      gen,
+      tStartDu: offsetUs - readyUs - armWaitUs - pongUs,
+      dReadyUs: readyUs,
+      dPingUs: armWaitUs,
+      dPongUs: pongUs,
+      dGoneUs: goneUs,
+      macTag,
+      nonceLo,
+    };
+  }
+
+  private tick(): void {
+    const nowMs = this.coordNowMs();
+    const baseUs = Math.round(nowMs * 1000);
+    const perTick = Math.max(1, Math.round(this.targetRate / 20));
+    const records: VmRecord[] = [];
+    let emitKeyframe = false;
+
+    if (this.mode === "ping") {
+      // Full-board 1,000 starts/s sweep: 50 verified microVMs every 50 ms tick.
+      for (let i = 0; i < perTick; i++) {
+        const tile = this.sweepTile;
+        this.sweepTile = (this.sweepTile + 1) % BOARD_TILES;
+        const col = tile % BOARD_COLS;
+        const row = Math.floor(tile / BOARD_COLS);
+        const wave = (Math.floor(this.vmSeq / 200) + Math.floor(col / 6) + Math.floor(row / 5)) % PING_PALETTE.length;
+        const baseColor = PING_PALETTE[wave]!;
+        this.tileCounts[tile] = (this.tileCounts[tile]! + 1) % 10;
+        const glyph = 48 + this.tileCounts[tile]!; // full 0..9 Solari digit cycle per card
+        const offsetUs = Math.round((i / perTick) * 50_000);
+        // Check tail profile deterministically so p99 tail cards accent in Solari amber
+        const jitter = (this.vmSeq * 2654435761) >>> 0;
+        const isTail = (jitter % 100) >= 96;
+        const r = isTail ? 245 : baseColor[0];
+        const g = isTail ? 165 : baseColor[1];
+        const b = isTail ? 36 : baseColor[2];
+        const rec = this.makeRecord(
+          tile,
+          r,
+          g,
+          b,
+          glyph,
+          1,
+          REC_FLAG_VERIFIED_MAC,
+          offsetUs,
+          false,
+        );
+        records.push(rec);
+        const o = tile * 4;
+        this.board[o] = r;
+        this.board[o + 1] = g;
+        this.board[o + 2] = b;
+        this.board[o + 3] = glyph;
+      }
+    } else if (this.mode === "remember") {
+      // 36 stateful snapshot-restore lineages advancing ~1 generation/s each so ~80% of cards
+      // show verified solid faces + generation digits while ~20% are visibly mid-restore.
+      for (const l of this.lineages) {
+        if (nowMs < l.nextStepAtMs) continue;
+        if (l.phase === 2) {
+          // Enter restoring phase (empty outline until GET verifies old color & SHA-256 chain)
+          l.phase = 1;
+          l.nextStepAtMs = nowMs + 220;
+          emitKeyframe = true;
+          records.push(
+            this.makeRecord(l.tile, l.r, l.g, l.b, 32, l.gen, REC_FLAG_VERIFIED_MAC, 0, false),
+          );
+        } else {
+          // GET verified! Now mutate -> SET -> SNAPSHOT --stop -> fresh PID next gen.
+          const nextColor =
+            l.queuedColor ??
+            (() => {
+              const p = FLAP_PALETTE[(l.gen + l.idx) % FLAP_PALETTE.length]!;
+              return [p.r, p.g, p.b] as [number, number, number];
+            })();
+          l.queuedColor = null;
+          l.gen += 1;
+          l.r = nextColor[0];
+          l.g = nextColor[1];
+          l.b = nextColor[2];
+          l.prevPid = l.lastPid;
+          l.lastPid = this.nextPid++;
+          l.snapshotUs = 155_000 + ((l.gen * 13_337) % 85_000);
+          l.chainHex = sha256Step(l.chainHex, l.gen, l.r, l.g, l.b, l.lastPid);
+          l.phase = 2;
+          l.nextStepAtMs = nowMs + 1400 + ((l.idx * 71) % 900);
+          emitKeyframe = true;
+          const glyph = 48 + (l.gen % 10);
+          const flags =
+            REC_FLAG_VERIFIED_MAC |
+            REC_FLAG_REMEMBER_GET_OK |
+            (this.ramDiskMode ? REC_FLAG_DISK_VERIFIED : 0);
+          records.push(
+            this.makeRecord(l.tile, l.r, l.g, l.b, glyph, l.gen, flags, 5_000, false),
+          );
+          const o = l.tile * 4;
+          this.board[o] = l.r;
+          this.board[o + 1] = l.g;
+          this.board[o + 2] = l.b;
+          this.board[o + 3] = glyph;
+        }
+      }
+    } else {
+      // Show mode: delta-driven split-flap images & animations.
+      const scene = SHOW_SCENES[this.sceneId] ?? SHOW_SCENES[0]!;
+      if (scene.fps > 0 && this.pendingDeltas.length < perTick) {
+        const frameIntervalMs = 1000 / scene.fps;
+        if (nowMs - this.lastSceneAdvanceMs >= frameIntervalMs) {
+          this.sceneStep += 1;
+          this.lastSceneAdvanceMs = nowMs;
+          const target = renderSceneFrame(this.sceneId, this.sceneStep);
+          const deltas = diffBoardFrames(this.board, target);
+          this.pendingDeltas.push(...deltas);
+        }
+      }
+      const batch = this.pendingDeltas.splice(0, perTick);
+      const armed = this.audioSyncActive && scene.hasMusic;
+      for (let i = 0; i < batch.length; i++) {
+        const d = batch[i]!;
+        const offsetUs = armed ? 25_000 : Math.round((i / Math.max(1, batch.length)) * 45_000);
+        const flags = REC_FLAG_VERIFIED_MAC | (armed ? REC_FLAG_BEAT_ARMED : 0);
+        const rec = this.makeRecord(d.tile, d.r, d.g, d.b, d.glyph, this.sceneStep, flags, offsetUs, armed);
+        records.push(rec);
+        const o = d.tile * 4;
+        this.board[o] = d.r;
+        this.board[o + 1] = d.g;
+        this.board[o + 2] = d.b;
+        this.board[o + 3] = d.glyph;
+      }
+    }
+
+    // Update 1 Hz audit digest + latency percentiles; defer summary broadcasts until AFTER
+    // this tick's records are broadcast so straddling-second records always precede their summary
+    // and frame sequence numbers remain strictly monotonic.
+    const pendingSummaries: SecondSummary[] = [];
+    const scratch = new Uint8Array(VM_RECORD_LEN);
+    const scratchView = new DataView(scratch.buffer);
+    for (const r of records) {
+      const tPongSec = Math.floor((baseUs + r.tStartDu + r.dReadyUs + r.dPingUs + r.dPongUs) / 1_000_000);
+      if (tPongSec > this.curSec) {
+        pendingSummaries.push(this.takeSecondSummary(this.curSec));
+        this.curSec = tPongSec;
+      }
+      writeVmRecord(scratchView, 0, r);
+      this.secDigest = fnv64UpdateBytes(this.secDigest, scratch, 0, VM_RECORD_LEN);
+      this.secVerified += 1;
+      this.secLatencies.push(r.dReadyUs + r.dPongUs);
+      this.secPongRtts.push(r.dPongUs);
+      if ((r.flags & REC_FLAG_BEAT_ARMED) !== 0) {
+        this.secBeatErrs.push(((r.vmSeq * 197) % 1400) - 450);
+      }
+      let bucket = this.auditBySec.get(this.curSec);
+      if (!bucket) {
+        bucket = [];
+        this.auditBySec.set(this.curSec, bucket);
+        if (this.auditBySec.size > 15) {
+          const oldest = Math.min(...this.auditBySec.keys());
+          this.auditBySec.delete(oldest);
+        }
+      }
+      bucket.push(r);
+    }
+
+    // Also flush summary if wall second advanced with 0 records (e.g. Paint mode idle).
+    const wallSec = Math.floor(nowMs / 1000);
+    if (wallSec > this.curSec) {
+      pendingSummaries.push(this.takeSecondSummary(this.curSec));
+      this.curSec = wallSec;
+    }
+
+    if (records.length > 0 && this.clients.size > 0) {
+      const tickBytes = encodeStreamFrame({
+        kind: "tick",
+        mode: this.mode,
+        flags: this.streamFlags(),
+        seq: this.seq++,
+        baseUs,
+        records,
+      });
+      this.broadcast(tickBytes);
+    }
+    if (this.clients.size > 0) {
+      for (const summary of pendingSummaries) {
+        this.broadcast(
+          encodeStreamFrame({
+            kind: "summary",
+            mode: this.mode,
+            flags: this.streamFlags(),
+            seq: this.seq++,
+            baseUs,
+            summary,
+          }),
+        );
+      }
+    }
+    if (emitKeyframe && this.clients.size > 0) {
+      this.broadcast(this.buildKeyframe(baseUs));
+    }
+  }
+
+  private takeSecondSummary(sec: number): SecondSummary {
+    const pct = (arr: number[], q: number): number => {
+      if (arr.length === 0) return 0;
+      const sorted = arr.slice().sort((a, b) => a - b);
+      const idx = Math.min(sorted.length - 1, Math.floor(sorted.length * q));
+      return sorted[idx]!;
+    };
+    const summary: SecondSummary = {
+      secUnix: sec,
+      verifiedCount: this.secVerified,
+      failedCount: this.secFailed,
+      p50StartToPongUs: pct(this.secLatencies, 0.5),
+      p99StartToPongUs: pct(this.secLatencies, 0.99),
+      p50PongRttUs: pct(this.secPongRtts, 0.5),
+      beatErrP50Us: pct(this.secBeatErrs, 0.5),
+      beatErrP99Us: pct(this.secBeatErrs, 0.99),
+      digestFnv64: this.secDigest,
+      activeHosts: 1,
+      sceneId: this.sceneId,
+    };
+    this.secVerified = 0;
+    this.secFailed = 0;
+    this.secDigest = fnv64Init();
+    this.secLatencies = [];
+    this.secPongRtts = [];
+    this.secBeatErrs = [];
+    return summary;
+  }
+}

@@ -65,7 +65,7 @@ function ActionButton({ b, name, onClick }: { b: PotatoButton; name: string; onC
   );
 }
 
-export function Potato({ coordUrl, directUrl }: { coordUrl: string; directUrl: string | null }) {
+export function Potato({ coordUrl, directUrl, showStarts = true }: { coordUrl: string; directUrl: string | null; showStarts?: boolean }) {
   // No frame streams: the game is drawn from the snapshot alone.
   const client = useMemo(() => new WallClient(coordUrl, () => [], directUrl), [coordUrl, directUrl]);
   const state = useSyncExternalStore(client.subscribe, client.getState, client.getState);
@@ -189,7 +189,7 @@ export function Potato({ coordUrl, directUrl }: { coordUrl: string; directUrl: s
   return (
     <main className="potato-page" data-testid="potato" data-landing-root="">
       <header className="top-bar">
-        <ModeSwitch current="potato" />
+        <ModeSwitch current="potato" showStarts={showStarts} />
         <div className="actions" role="group" aria-label="Game">
           <ActionButton b={view.restart} name="restart" onClick={() => void client.act("potato_restart")} />
           <ActionButton b={view.faster} name="faster" onClick={() => void client.act("potato_faster")} />

@@ -96,7 +96,7 @@ function Sheet({ panel, narrow, top, onGiveBack, onAction }: { panel: WindowsPan
   );
 }
 
-export function Windows({ coordUrl, directUrl }: { coordUrl: string; directUrl: string | null }) {
+export function Windows({ coordUrl, directUrl, showStarts = true }: { coordUrl: string; directUrl: string | null; showStarts?: boolean }) {
   const client = useMemo(() => new WallClient(coordUrl, (st) => st.windows?.tiles ?? [], directUrl), [coordUrl, directUrl]);
   const state = useSyncExternalStore(client.subscribe, client.getState, client.getState);
   const [now, setNow] = useState(0);
@@ -231,7 +231,7 @@ export function Windows({ coordUrl, directUrl }: { coordUrl: string; directUrl: 
       <canvas ref={canvasRef} className={`frames${painted ? " painted" : ""}`} aria-hidden="true" />
       <main className="win-page" data-testid="windows">
         <header className="top-bar">
-          <ModeSwitch current="windows" />
+          <ModeSwitch current="windows" showStarts={showStarts} />
           <div className="actions">
             <button type="button" className="btn quiet" disabled={view.resetAll.disabled || resetAllPending} onClick={() => void client.act("windows_reset", { all: true })} data-testid="win-reset-all">
               {view.resetAll.label}

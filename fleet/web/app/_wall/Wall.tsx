@@ -179,7 +179,7 @@ function RestartIcon() {
   );
 }
 
-export function Wall({ coordUrl, directUrl, mediaUrl }: { coordUrl: string; directUrl: string | null; mediaUrl: string }) {
+export function Wall({ coordUrl, directUrl, mediaUrl, showStarts = true }: { coordUrl: string; directUrl: string | null; mediaUrl: string; showStarts?: boolean }) {
   // The poster stays on coordUrl: a fetch from the frame worker to the coordinator's own host
   // carries no Access cookie.
   const client = useMemo(() => new WallClient(coordUrl, undefined, directUrl), [coordUrl, directUrl]);
@@ -931,7 +931,7 @@ export function Wall({ coordUrl, directUrl, mediaUrl }: { coordUrl: string; dire
           {info}
           <Landing landing={view.landing} colour="" sheet="top" />
           {/* The title's line has no room on a phone and the image stays at the top, so the switch sits under the image. */}
-          <ModeSwitch current="wall" />
+          <ModeSwitch current="wall" showStarts={showStarts} />
           <p className="rotate-hint" data-testid="rotate-hint">
             {view.rotateHint}
           </p>
@@ -946,7 +946,7 @@ export function Wall({ coordUrl, directUrl, mediaUrl }: { coordUrl: string; dire
         <main className={`wall${state.ui.returning ? " arrive" : ""}${idle ? " idle" : ""}`} data-version={view.version} style={covered ? { visibility: "hidden" } : undefined}>
           {stage}
           <header className="hud-top" data-hud="">
-            <ModeSwitch current="wall" />
+            <ModeSwitch current="wall" showStarts={showStarts} />
             <div className="actions" data-hud-box="">
               <span className="status">
                 {live}

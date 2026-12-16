@@ -43,6 +43,7 @@ on:
       - 'failpoint/**'
       - 'fleet/core/**'
       - 'fleet/potato/**'
+      - 'fleet/starts/**'
       - 'fleet/lambda/**'
       # The renderer and its build contexts (test-host reads fleet/core/tests and the page's
       # stream heights).
@@ -78,6 +79,7 @@ on:
       - 'failpoint/**'
       - 'fleet/core/**'
       - 'fleet/potato/**'
+      - 'fleet/starts/**'
       - 'fleet/lambda/**'
       - 'fleet/renderer/**'
       - 'fleet/web/core/layout.ts'

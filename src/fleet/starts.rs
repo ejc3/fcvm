@@ -1,0 +1,3886 @@
+//! Live coordinator + host worker engine for the `?mode=starts` Solari split-flap demo.
+//!
+//! Serves:
+//! - `GET /starts/v1` (WebSocket): 20 Hz `FSTR` v1 binary frames (`TICK`, `KEYFRAME`,
+//!   `SECOND_SUMMARY`, `GAP`) plus JSON viewer intents (`sync`, `mode`, `scene`, `ram_disk`,
+//!   `audio_sync`, `inject_color`).
+//! - `GET /starts/audit?sec=<unix_sec>`: raw verified VM receipts for that second as NDJSON.
+//! - `GET /healthz`: plain `"ok"`.
+//!
+//! Every verified start requires:
+//! 1. Launcher acquires an admission credit before spawning a worker task; the worker launches a
+//!    clone VM (`fcvm snapshot run --vsock-dir <dir>`) armed with `PR_SET_PDEATHSIG` and a hard
+//!    `lease_ms` deadline covering startup, guest RPC, and (in Remember mode) snapshot creation.
+//! 2. Coordinator/worker opens Firecracker's host vsock UDS (`CONNECT 5000\n` -> `OK ...`),
+//!    sends a 64-byte `PING` carrying a fresh coordinator `nonce`, and verifies the guest's
+//!    `HMAC-SHA256` `PONG` before the lease expires.
+//! 3. Worker tears down the VM (`SIGTERM`, escalating to `SIGKILL` after a separate reaping grace
+//!    period) and emits a verified `VmRecord` only when verification completed within `lease_ms`.
+
+use crate::cli::FleetStartsDemoArgs;
+use anyhow::{bail, Context, Result};
+use axum::extract::ws::{Message, WebSocket};
+use axum::extract::{Query, State, WebSocketUpgrade};
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::Router;
+use fleet_starts::scenes::{
+    diff_board_frames, remember_tile_index, render_scene_frame, REMEMBER_COUNT,
+};
+use fleet_starts::stream::{
+    Digest64, LineageSummary, SecondSummary, StartsMode, StreamFrame, StreamPayload, VmRecord,
+    BOARD_COLS, BOARD_ROWS, BOARD_TILES, REC_FLAG_BEAT_ARMED, REC_FLAG_DISK_VERIFIED,
+    REC_FLAG_FAILED, REC_FLAG_REMEMBER_GET_OK, REC_FLAG_STALE_BOARD, REC_FLAG_VERIFIED_MAC,
+    STREAM_FLAG_AUDIO_SYNC, STREAM_FLAG_RAM_DISK, STREAM_FLAG_SIMULATED,
+};
+use fleet_starts::{
+    chain_step, GuestReply, GuestReq, GuestState, CHAIN_ZERO, DEFAULT_GUEST_KEY, GUEST_FRAME_LEN,
+    GUEST_VSOCK_PORT, REPLY_FLAG_DISK_PERSISTED, REPLY_FLAG_DISK_VERIFIED, REPLY_PONG, REPLY_STATE,
+};
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::process::{Child, Command};
+use tokio::sync::{broadcast, mpsc, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
+use tracing::{debug, info, warn};
+
+/// Solari color palette matching `fleet/web/core/starts-scenes.ts`.
+const PALETTE: [(u8, u8, u8); 8] = [
+    (235, 75, 65),
+    (245, 166, 35),
+    (250, 215, 68),
+    (46, 196, 134),
+    (42, 168, 224),
+    (108, 118, 242),
+    (218, 92, 196),
+    (242, 242, 238),
+];
+
+/// Restrained mechanical Solari sweep palette for Ping mode aligned with fcvm.dev (`--fcvm` blue + graphite).
+const PING_PALETTE: [(u8, u8, u8); 6] = [
+    (24, 28, 36),
+    (34, 42, 54),
+    (42, 68, 102),
+    (60, 118, 176),
+    (124, 196, 255),
+    (232, 234, 237),
+];
+
+/// Bounded reaping grace applied AFTER a VM completes or hits its `lease_ms` deadline.
+/// Distinct from `lease_ms`: any reply arriving after `lease_ms` is rejected as failed.
+const EPHEMERAL_REAP_GRACE: Duration = Duration::from_millis(500);
+const HELPER_REAP_GRACE: Duration = Duration::from_secs(2);
+const SHOW_PENDING_CAP: usize = BOARD_TILES * 2;
+const MAX_PAINT_RETRIES: u8 = 3;
+/// Musical beat grid period for Beat Arm mode (120 BPM = 500 ms per beat, matching starts-audio).
+const BEAT_PERIOD_US: u64 = 500_000;
+
+/// Compute how many VMs to dispatch on one 50 ms (20 Hz) launcher tick. Allows zero-launch ticks
+/// when `rate < 20` so low rates such as `--rate 1` honor the configured load.
+fn tick_dispatch_count(rate: u32, frac_accum: &mut u32) -> u32 {
+    *frac_accum += rate;
+    let count = *frac_accum / 20;
+    *frac_accum %= 20;
+    count
+}
+
+/// Next beat-grid timestamp strictly after `now_us` for `period_us` beat spacing.
+fn next_beat_target_us(now_us: u64, period_us: u64) -> u64 {
+    ((now_us / period_us) + 1) * period_us
+}
+
+fn unix_us_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0)
+}
+
+fn unix_ms_now() -> f64 {
+    unix_us_now() as f64 / 1000.0
+}
+
+/// Arm kernel parent-death protection (`PR_SET_PDEATHSIG`) on a child `Command` so no spawned
+/// `fcvm snapshot run` or `fcvm snapshot create` child can outlive `starts-demo`.
+#[cfg(target_os = "linux")]
+fn arm_pdeathsig(cmd: &mut Command, sig: libc::c_int) {
+    // SAFETY: `getpid` runs before fork; inside `pre_exec` only async-signal-safe `prctl`,
+    // `getppid`, and `_exit` are invoked.
+    let parent_pid = unsafe { libc::getpid() };
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, sig, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() != parent_pid {
+                libc::_exit(1);
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn arm_pdeathsig(_cmd: &mut Command, _sig: libc::c_int) {}
+
+/// Terminate a child with `SIGTERM` and escalate to `SIGKILL` after `grace`, always awaiting
+/// process exit so no child leaks or remains unreaped.
+async fn terminate_and_reap(child: &mut Child, grace: Duration) {
+    if let Some(pid) = child.id() {
+        // SAFETY: sending SIGTERM to the child process we own.
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+    }
+    if tokio::time::timeout(grace, child.wait()).await.is_err() {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+}
+
+/// Wait for `child` to finish within `budget`; on timeout, terminate and reap it before returning
+/// `Ok(None)` so no helper process outlives the caller or holds resources past the deadline.
+async fn wait_child_with_timeout(
+    child: &mut Child,
+    budget: Duration,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    match tokio::time::timeout(budget, child.wait()).await {
+        Ok(res) => res.map(Some),
+        Err(_) => {
+            terminate_and_reap(child, HELPER_REAP_GRACE).await;
+            Ok(None)
+        }
+    }
+}
+
+/// Bounded run-owned Remember tag prefix so generated checkpoint tags stay well within the
+/// 128-byte snapshot name limit even for a 128-byte base tag, while isolating distinct bases
+/// and concurrent coordinator runs.
+fn remember_tag_prefix(base_tag: &str, run_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    if base_tag.len() <= 48 {
+        format!("{base_tag}-r{run_id}-")
+    } else {
+        let digest = Sha256::digest(base_tag.as_bytes());
+        let h = format!(
+            "{:02x}{:02x}{:02x}{:02x}",
+            digest[0], digest[1], digest[2], digest[3]
+        );
+        let head: String = base_tag.chars().take(32).collect();
+        format!("{head}-{h}-r{run_id}-")
+    }
+}
+
+/// Two alternating Remember checkpoint slots (`s0`/`s1`) per `(run_id, lin_idx)` so every new
+/// generation writes to the inactive slot (leaving the active checkpoint intact on failure)
+/// while bounding sibling `.lock` files per run to `2 * REMEMBER_COUNT`.
+fn remember_gen_tag(base_tag: &str, run_id: &str, lin_idx: usize, gen: u32) -> String {
+    let prefix = remember_tag_prefix(base_tag, run_id);
+    let slot = gen % 2;
+    format!("{prefix}lin-{lin_idx:02}-s{slot}")
+}
+
+/// True only for generated Remember checkpoint tags owned by this coordinator run (never the
+/// shared base tag or another coordinator's checkpoint).
+fn is_owned_remember_tag(base_tag: &str, run_id: &str, tag: &str) -> bool {
+    tag != base_tag && tag.starts_with(&remember_tag_prefix(base_tag, run_id))
+}
+
+/// Open Firecracker's host vsock UDS, send `CONNECT <port>\n`, and verify `OK `.
+async fn vsock_connect(
+    vsock_path: &Path,
+    port: u32,
+) -> Result<(
+    BufReader<tokio::net::unix::OwnedReadHalf>,
+    tokio::net::unix::OwnedWriteHalf,
+)> {
+    let stream = UnixStream::connect(vsock_path)
+        .await
+        .with_context(|| format!("connect vsock {}", vsock_path.display()))?;
+    let (read_half, mut write_half) = stream.into_split();
+    let cmd = format!("CONNECT {port}\n");
+    write_half.write_all(cmd.as_bytes()).await?;
+    write_half.flush().await?;
+
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    reader.read_line(&mut line).await?;
+    if !line.starts_with("OK ") {
+        bail!("unexpected vsock CONNECT reply: {:?}", line.trim());
+    }
+    Ok((reader, write_half))
+}
+
+async fn vsock_exchange(
+    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    write_half: &mut tokio::net::unix::OwnedWriteHalf,
+    req: GuestReq,
+) -> Result<GuestReply> {
+    write_half.write_all(&req.encode()).await?;
+    write_half.flush().await?;
+    let mut reply_buf = [0u8; GUEST_FRAME_LEN];
+    reader.read_exact(&mut reply_buf).await?;
+    GuestReply::decode(&reply_buf).map_err(|e| anyhow::anyhow!(e))
+}
+
+/// Connect to Firecracker's host vsock UDS, send `CONNECT <port>\n`, verify `OK `, optionally
+/// hold the warm connection until a scheduled beat target (when `beat_period_us` is `Some`),
+/// and exchange one 64-byte [`GuestReq`] / [`GuestReply`].
+/// Returns `(reply, t_ready, t_ping, t_pong, beat_target_us)`.
+async fn vsock_guest_rpc_beat_timed(
+    vsock_path: &Path,
+    port: u32,
+    req: GuestReq,
+    connect_timeout: Duration,
+    lease_deadline: Instant,
+    beat_period_us: Option<u64>,
+) -> Result<(GuestReply, Instant, Instant, Instant, Option<u64>)> {
+    let (mut reader, mut write_half) =
+        tokio::time::timeout(connect_timeout, vsock_connect(vsock_path, port))
+            .await
+            .context("vsock CONNECT timed out")??;
+    let t_ready = Instant::now();
+
+    let mut beat_target = None;
+    if let Some(period_us) = beat_period_us {
+        let now_us = unix_us_now();
+        let target_us = next_beat_target_us(now_us, period_us);
+        let wait = Duration::from_micros(target_us.saturating_sub(now_us));
+        let remaining = lease_deadline.saturating_duration_since(Instant::now());
+        if wait < remaining {
+            tokio::time::sleep(wait).await;
+            beat_target = Some(target_us);
+        }
+    }
+
+    let remaining = lease_deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        bail!("lease expired before PING");
+    }
+    let t_ping = Instant::now();
+    let reply = tokio::time::timeout(
+        remaining.min(Duration::from_millis(250)),
+        vsock_exchange(&mut reader, &mut write_half, req),
+    )
+    .await
+    .context("vsock PING exchange timed out")??;
+    let t_pong = Instant::now();
+    Ok((reply, t_ready, t_ping, t_pong, beat_target))
+}
+
+/// Connect to Firecracker's host vsock UDS, send `CONNECT <port>\n`, verify `OK `, and
+/// exchange one 64-byte [`GuestReq`] / [`GuestReply`].
+pub async fn vsock_guest_rpc(
+    vsock_path: &Path,
+    port: u32,
+    req: GuestReq,
+    timeout: Duration,
+) -> Result<GuestReply> {
+    let deadline = Instant::now() + timeout;
+    let (reply, _, _, _, _) =
+        vsock_guest_rpc_beat_timed(vsock_path, port, req, timeout, deadline, None).await?;
+    Ok(reply)
+}
+
+/// Direct Unix-socket 64-byte [`GuestReq`] / [`GuestReply`] exchange (for host non-KVM tests
+/// talking directly to `starts-guest` started with `STARTS_LISTEN=unix:...`).
+pub async fn unix_guest_rpc(
+    sock_path: &Path,
+    req: GuestReq,
+    timeout: Duration,
+) -> Result<GuestReply> {
+    tokio::time::timeout(timeout, async {
+        let mut stream = UnixStream::connect(sock_path)
+            .await
+            .with_context(|| format!("connect guest sock {}", sock_path.display()))?;
+        stream.write_all(&req.encode()).await?;
+        stream.flush().await?;
+        let mut reply_buf = [0u8; GUEST_FRAME_LEN];
+        stream.read_exact(&mut reply_buf).await?;
+        GuestReply::decode(&reply_buf).map_err(|e| anyhow::anyhow!(e))
+    })
+    .await
+    .context("unix guest RPC timed out")?
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TileTarget {
+    tile: u16,
+    r: u8,
+    g: u8,
+    b: u8,
+    glyph: u8,
+}
+
+struct TeardownGuard {
+    engine: Arc<SharedEngine>,
+    sec: u64,
+}
+
+impl Drop for TeardownGuard {
+    fn drop(&mut self) {
+        let mut map = self.engine.active_teardowns.lock().unwrap();
+        if let Some(cnt) = map.get_mut(&self.sec) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                map.remove(&self.sec);
+            }
+        }
+    }
+}
+
+/// Completed VM handed from worker to aggregator. Carries `_teardown_guard` inside the message so
+/// the guard stays armed until `run_aggregator` has accounted for the record into its second
+/// bucket (eliminating any race between channel send and summary closure).
+struct CompletedVm {
+    t_start_us: u64,
+    board_rev: u64,
+    beat_err_us: Option<i32>,
+    rec: VmRecord,
+    _teardown_guard: Option<TeardownGuard>,
+}
+
+impl CompletedVm {
+    fn failed(t_start_us: u64, board_rev: u64, rec: VmRecord) -> Self {
+        Self {
+            t_start_us,
+            board_rev,
+            beat_err_us: None,
+            rec,
+            _teardown_guard: None,
+        }
+    }
+}
+
+/// Mode, scene, revision, board pixels, per-tile PONG ordering, lineages, and keyframe dirty flag
+/// serialized under one mutex so transitions, receipt classification, board writes, and keyframe
+/// snapshots cannot race.
+struct BoardState {
+    mode: StartsMode,
+    scene_id: u16,
+    rev: u64,
+    keyframe_dirty: bool,
+    board: Vec<u8>,
+    tile_order: Vec<(u64, u32)>,
+    lineages: Vec<LineageSummary>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PaintOutcome {
+    board_rev: u64,
+    tile: u16,
+    rgb_glyph: (u8, u8, u8, u8),
+    ok: bool,
+}
+
+struct SharedEngine {
+    board_state: Mutex<BoardState>,
+    ram_disk: AtomicBool,
+    audio_sync: AtomicBool,
+    seq: AtomicU64,
+    vm_seq: AtomicU32,
+    nonce_seq: AtomicU64,
+    audit_by_sec: Mutex<BTreeMap<u64, Vec<VmRecord>>>,
+    injected_tiles: Mutex<VecDeque<TileTarget>>,
+    /// Completed Paint tile outcomes fed back to `ShowSessionState` so failed Paint tiles can be
+    /// retried up to `MAX_PAINT_RETRIES`.
+    paint_outcomes: Mutex<VecDeque<PaintOutcome>>,
+    /// Per-lineage pending viewer colors stored outside each lineage's async mutex so clicks
+    /// arriving while a lineage is mid-restore or mid-snapshot are retained instead of dropped.
+    remember_injected: Mutex<Vec<Option<(u8, u8, u8)>>>,
+    active_teardowns: Mutex<BTreeMap<u64, usize>>,
+    tx: broadcast::Sender<Arc<Vec<u8>>>,
+    active_hosts: u16,
+    simulated: bool,
+}
+
+impl SharedEngine {
+    #[cfg(test)]
+    fn new(active_hosts: u16) -> Arc<Self> {
+        Self::new_with_simulated(active_hosts, false)
+    }
+
+    fn new_with_simulated(active_hosts: u16, simulated: bool) -> Arc<Self> {
+        let (tx, _) = broadcast::channel(512);
+        let mut board = vec![0u8; BOARD_TILES * 4];
+        for i in 0..BOARD_TILES {
+            board[i * 4] = 22;
+            board[i * 4 + 1] = 24;
+            board[i * 4 + 2] = 28;
+            board[i * 4 + 3] = b' ';
+        }
+        Arc::new(Self {
+            board_state: Mutex::new(BoardState {
+                mode: StartsMode::Ping,
+                scene_id: 0,
+                rev: 1,
+                keyframe_dirty: false,
+                board,
+                tile_order: vec![(0, 0); BOARD_TILES],
+                lineages: Vec::new(),
+            }),
+            ram_disk: AtomicBool::new(true),
+            audio_sync: AtomicBool::new(false),
+            seq: AtomicU64::new(1),
+            vm_seq: AtomicU32::new(1),
+            nonce_seq: AtomicU64::new(0x517c_c1b7_2722_0a95),
+            audit_by_sec: Mutex::new(BTreeMap::new()),
+            injected_tiles: Mutex::new(VecDeque::new()),
+            paint_outcomes: Mutex::new(VecDeque::new()),
+            remember_injected: Mutex::new(vec![None; REMEMBER_COUNT]),
+            active_teardowns: Mutex::new(BTreeMap::new()),
+            tx,
+            active_hosts,
+            simulated,
+        })
+    }
+
+    fn mark_keyframe_dirty(&self) {
+        self.board_state.lock().unwrap().keyframe_dirty = true;
+    }
+
+    /// Switch mode and advance `board_rev` only when `mode` actually changes.
+    fn set_mode(&self, mode: StartsMode) -> bool {
+        let mut st = self.board_state.lock().unwrap();
+        if st.mode == mode {
+            return false;
+        }
+        st.mode = mode;
+        st.rev += 1;
+        st.tile_order.fill((0, 0));
+        if mode == StartsMode::Remember {
+            for i in 0..BOARD_TILES {
+                let o = i * 4;
+                st.board[o] = 22;
+                st.board[o + 1] = 24;
+                st.board[o + 2] = 28;
+                st.board[o + 3] = b' ';
+            }
+            let lineages = st.lineages.clone();
+            for l in lineages {
+                let idx = usize::from(l.tile);
+                if idx < BOARD_TILES {
+                    let o = idx * 4;
+                    st.board[o] = l.r;
+                    st.board[o + 1] = l.g;
+                    st.board[o + 2] = l.b;
+                    st.board[o + 3] = b'0' + (l.gen % 10) as u8;
+                }
+            }
+        }
+        st.keyframe_dirty = true;
+        true
+    }
+
+    /// Switch scene and advance `board_rev` only when `scene_id` actually changes.
+    fn set_scene(&self, scene_id: u16) -> bool {
+        let mut st = self.board_state.lock().unwrap();
+        if st.scene_id == scene_id {
+            return false;
+        }
+        st.scene_id = scene_id;
+        st.rev += 1;
+        st.tile_order.fill((0, 0));
+        st.keyframe_dirty = true;
+        true
+    }
+
+    #[cfg(test)]
+    fn current_board_rev(&self) -> u64 {
+        self.board_state.lock().unwrap().rev
+    }
+
+    fn mode_scene_rev(&self) -> (StartsMode, u16, u64) {
+        let st = self.board_state.lock().unwrap();
+        (st.mode, st.scene_id, st.rev)
+    }
+
+    fn board_copy(&self) -> Vec<u8> {
+        self.board_state.lock().unwrap().board.clone()
+    }
+
+    fn queue_remember_color(&self, tile: u16, fallback_idx: usize, rgb: (u8, u8, u8)) {
+        let idx = (0..REMEMBER_COUNT)
+            .find(|&i| remember_tile_index(i) == tile)
+            .unwrap_or(fallback_idx % REMEMBER_COUNT);
+        let mut slots = self.remember_injected.lock().unwrap();
+        slots[idx] = Some(rgb);
+    }
+
+    fn take_remember_color(&self, idx: usize) -> Option<(u8, u8, u8)> {
+        let mut slots = self.remember_injected.lock().unwrap();
+        slots.get_mut(idx).and_then(Option::take)
+    }
+
+    /// Requeue a viewer color after a failed Remember attempt only if no newer click replaced it.
+    fn restore_remember_color_if_empty(&self, idx: usize, rgb: (u8, u8, u8)) {
+        let mut slots = self.remember_injected.lock().unwrap();
+        if let Some(slot) = slots.get_mut(idx) {
+            if slot.is_none() {
+                *slot = Some(rgb);
+            }
+        }
+    }
+
+    fn begin_teardown(self: &Arc<Self>, pong_sec: u64) -> TeardownGuard {
+        let mut map = self.active_teardowns.lock().unwrap();
+        *map.entry(pong_sec).or_insert(0) += 1;
+        TeardownGuard {
+            engine: Arc::clone(self),
+            sec: pong_sec,
+        }
+    }
+
+    fn has_active_teardown_at_or_before(&self, sec: u64) -> bool {
+        let map = self.active_teardowns.lock().unwrap();
+        map.keys().next().is_some_and(|&min_sec| min_sec <= sec)
+    }
+
+    fn upsert_lineage_and_broadcast(&self, summary: LineageSummary) {
+        let mut st = self.board_state.lock().unwrap();
+        if let Some(slot) = st.lineages.iter_mut().find(|l| l.tile == summary.tile) {
+            *slot = summary;
+        } else {
+            st.lineages.push(summary);
+        }
+        st.keyframe_dirty = true;
+    }
+
+    fn current_mode(&self) -> StartsMode {
+        self.board_state.lock().unwrap().mode
+    }
+
+    fn stream_flags(&self) -> u8 {
+        let mut f = 0u8;
+        if self.audio_sync.load(Ordering::Relaxed) {
+            f |= STREAM_FLAG_AUDIO_SYNC;
+        }
+        if self.ram_disk.load(Ordering::Relaxed) {
+            f |= STREAM_FLAG_RAM_DISK;
+        }
+        if self.simulated {
+            f |= STREAM_FLAG_SIMULATED;
+        }
+        f
+    }
+
+    fn next_nonce(&self) -> u64 {
+        let n = self.nonce_seq.fetch_add(1, Ordering::Relaxed);
+        // SplitMix64 mixing so consecutive nonces are visually distinct.
+        let mut z = n.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// Atomically subscribe to the broadcast channel and snapshot the current board under
+    /// `board_state`, serialized with `run_aggregator`'s broadcast sends so a new socket never
+    /// receives an older keyframe after its initial hydration snapshot.
+    fn subscribe_with_keyframe(
+        &self,
+        base_us: u64,
+    ) -> (broadcast::Receiver<Arc<Vec<u8>>>, Arc<Vec<u8>>) {
+        let st = self.board_state.lock().unwrap();
+        let rx = self.tx.subscribe();
+        let frame = StreamFrame {
+            mode: st.mode,
+            flags: self.stream_flags(),
+            seq: 0,
+            base_us,
+            payload: StreamPayload::Keyframe {
+                cols: BOARD_COLS,
+                rows: BOARD_ROWS,
+                scene_id: st.scene_id,
+                board: st.board.clone(),
+                lineages: st.lineages.clone(),
+            },
+        };
+        (rx, Arc::new(frame.encode()))
+    }
+
+    fn record_paint_outcome(
+        &self,
+        board_rev: u64,
+        tile: u16,
+        rgb_glyph: (u8, u8, u8, u8),
+        ok: bool,
+    ) {
+        let mut q = self.paint_outcomes.lock().unwrap();
+        if q.len() >= SHOW_PENDING_CAP {
+            q.pop_front();
+        }
+        q.push_back(PaintOutcome {
+            board_rev,
+            tile,
+            rgb_glyph,
+            ok,
+        });
+    }
+}
+
+struct WorkerConfig {
+    fcvm_bin: PathBuf,
+    run_id: String,
+    snapshot: Option<String>,
+    stores: Vec<(PathBuf, Arc<Semaphore>)>,
+    remember_store: PathBuf,
+    remember_sem: Arc<Semaphore>,
+    remember_memory_dir: Option<PathBuf>,
+    /// Long-lived reclaim owner for run-owned Remember checkpoints. Its exclusive flock is held
+    /// for the process lifetime and released by the kernel on SIGKILL/exit so the next sweep
+    /// removes every retained final-generation checkpoint (including linked tmpfs memory files).
+    remember_owner_id: String,
+    remember_owner: Option<crate::reclaim::Owner>,
+    sim_unix_sock: Option<PathBuf>,
+    lease_ms: u64,
+    guest_key: [u8; 32],
+}
+
+impl WorkerConfig {
+    /// Record a run-owned Remember checkpoint BEFORE `fcvm snapshot create` makes it so a crash or
+    /// SIGKILL leaves the checkpoint (and its linked `--remember-memory-dir` file) reclaimable.
+    fn record_remember_checkpoint(&self, tag: &str) -> Result<PathBuf> {
+        let snap_dir = self.remember_store.join("snapshots").join(tag);
+        if let Some(owner) = &self.remember_owner {
+            let lock = crate::commands::common::snapshot_sibling(&snap_dir, "lock");
+            owner.record(crate::reclaim::Resource::SnapshotStaging {
+                path: snap_dir.clone(),
+                lock,
+            })?;
+        }
+        Ok(snap_dir)
+    }
+
+    /// Remove a run-owned Remember checkpoint (and any linked external memory file) and drop its
+    /// reclaim entry once the directory is gone.
+    async fn retire_remember_checkpoint(&self, tag: &str) {
+        let snap_dir = self.remember_store.join("snapshots").join(tag);
+        let removed = crate::storage::disk::remove_snapshot_dir(&snap_dir).await;
+        if removed.is_ok() && !snap_dir.exists() {
+            let _ = crate::reclaim::forget(&self.remember_owner_id, |r| {
+                matches!(
+                    r,
+                    crate::reclaim::Resource::SnapshotStaging { path, .. } if path == &snap_dir
+                )
+            });
+        }
+    }
+}
+
+/// Try to acquire one store admission permit in round-robin order without blocking or spawning
+/// queued tasks when every store is already at capacity.
+fn try_acquire_store_permit(
+    cfg: &WorkerConfig,
+    store_rr: &mut usize,
+) -> Option<(usize, OwnedSemaphorePermit)> {
+    let n = cfg.stores.len();
+    for _ in 0..n {
+        let slot = *store_rr % n;
+        *store_rr = store_rr.wrapping_add(1);
+        if let Ok(permit) = cfg.stores[slot].1.clone().try_acquire_owned() {
+            return Some((slot, permit));
+        }
+    }
+    None
+}
+
+/// Compute the exact PONG unix second from the exact wire record fields so `TeardownGuard`,
+/// `run_aggregator`, and the browser always agree on the same second bucket.
+fn record_pong_sec(t_start_us: u64, rec: &VmRecord) -> u64 {
+    let start_to_pong_us =
+        u64::from(rec.d_ready_us) + u64::from(rec.d_ping_us) + u64::from(rec.d_pong_us);
+    (t_start_us + start_to_pong_us) / 1_000_000
+}
+
+/// Launch one real clone VM via `fcvm snapshot run` (holding a pre-acquired store permit),
+/// connect to its vsock port 5000, send `PING(nonce)`, verify `PONG(HMAC)` within `lease_ms`,
+/// tear down, and return the measured `CompletedVm` (carrying its `TeardownGuard`).
+#[allow(clippy::too_many_arguments)]
+async fn execute_real_vm_cycle(
+    engine: &Arc<SharedEngine>,
+    cfg: &WorkerConfig,
+    store_slot: usize,
+    _permit: OwnedSemaphorePermit,
+    board_rev: u64,
+    target: TileTarget,
+    vm_seq: u32,
+    nonce: u64,
+    armed: bool,
+) -> CompletedVm {
+    let t0 = Instant::now();
+    let t_start_us = unix_us_now();
+    let lease_deadline = t0 + Duration::from_millis(cfg.lease_ms);
+    let host_idx = store_slot as u8;
+    let (store_dir, _) = &cfg.stores[store_slot];
+
+    let color_rgb =
+        ((u32::from(target.r)) << 16) | ((u32::from(target.g)) << 8) | u32::from(target.b);
+    let req = GuestReq::ping(nonce, u64::from(vm_seq), color_rgb, target.glyph);
+
+    // Non-KVM direct Unix socket path for deterministic local/CI end-to-end tests.
+    if let Some(sim_sock) = &cfg.sim_unix_sock {
+        let t_ready = Instant::now();
+        let mut beat_target: Option<u64> = None;
+        if armed {
+            let now_us = unix_us_now();
+            let target_us = next_beat_target_us(now_us, BEAT_PERIOD_US);
+            let wait = Duration::from_micros(target_us.saturating_sub(now_us));
+            let remaining = lease_deadline.saturating_duration_since(Instant::now());
+            if wait < remaining {
+                tokio::time::sleep(wait).await;
+                beat_target = Some(target_us);
+            }
+        }
+        let t_ping = Instant::now();
+        let remaining = lease_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return CompletedVm::failed(
+                t_start_us,
+                board_rev,
+                failed_record(target, vm_seq, host_idx, nonce),
+            );
+        }
+        let res = unix_guest_rpc(sim_sock, req, remaining).await;
+        let t_pong = Instant::now();
+        if t_pong > lease_deadline {
+            return CompletedVm::failed(
+                t_start_us,
+                board_rev,
+                failed_record(target, vm_seq, host_idx, nonce),
+            );
+        }
+        return match res {
+            Ok(reply) if reply.op == REPLY_PONG && reply.verify_mac(&cfg.guest_key, nonce) => {
+                let ready_us = t_ready.duration_since(t0).as_micros().min(u32::MAX as u128) as u32;
+                let ping_wait_us = t_ping
+                    .duration_since(t_ready)
+                    .as_micros()
+                    .min(u32::MAX as u128) as u32;
+                let pong_us = t_pong
+                    .duration_since(t_ping)
+                    .as_micros()
+                    .min(u32::MAX as u128) as u32;
+                let beat_armed_ok = beat_target.is_some();
+                let t_pong_us =
+                    t_start_us + u64::from(ready_us) + u64::from(ping_wait_us) + u64::from(pong_us);
+                let beat_err_us = beat_target.map(|bt| {
+                    (t_pong_us as i64 - bt as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32
+                });
+                let rec = VmRecord {
+                    tile: target.tile,
+                    r: ((reply.color_rgb >> 16) & 0xff) as u8,
+                    g: ((reply.color_rgb >> 8) & 0xff) as u8,
+                    b: (reply.color_rgb & 0xff) as u8,
+                    glyph: reply.glyph,
+                    host_idx,
+                    flags: REC_FLAG_VERIFIED_MAC
+                        | if beat_armed_ok {
+                            REC_FLAG_BEAT_ARMED
+                        } else {
+                            0
+                        },
+                    vm_seq,
+                    gen: reply.gen.max(1),
+                    t_start_du: 0,
+                    d_ready_us: ready_us,
+                    d_ping_us: ping_wait_us,
+                    d_pong_us: pong_us,
+                    d_gone_us: 10,
+                    mac_tag: reply.mac_tag(),
+                    nonce_lo: nonce as u32,
+                };
+                let guard = engine.begin_teardown(record_pong_sec(t_start_us, &rec));
+                CompletedVm {
+                    t_start_us,
+                    board_rev,
+                    beat_err_us,
+                    rec,
+                    _teardown_guard: Some(guard),
+                }
+            }
+            _ => CompletedVm::failed(
+                t_start_us,
+                board_rev,
+                failed_record(target, vm_seq, host_idx, nonce),
+            ),
+        };
+    }
+
+    let Some(snapshot) = &cfg.snapshot else {
+        return CompletedVm::failed(
+            t_start_us,
+            board_rev,
+            failed_record(target, vm_seq, host_idx, nonce),
+        );
+    };
+
+    let Ok(vsock_tmp) = tempfile::tempdir() else {
+        return CompletedVm::failed(
+            t_start_us,
+            board_rev,
+            failed_record(target, vm_seq, host_idx, nonce),
+        );
+    };
+    let vsock_sock = vsock_tmp.path().join("vsock.sock");
+    let vm_name = format!("starts-{vm_seq}");
+
+    let mut cmd = Command::new(&cfg.fcvm_bin);
+    cmd.args([
+        "snapshot",
+        "run",
+        "--snapshot",
+        snapshot,
+        "--name",
+        &vm_name,
+        "--no-dirty-tracking",
+    ])
+    .arg("--vsock-dir")
+    .arg(vsock_tmp.path())
+    .env("FCVM_DATA_DIR", store_dir)
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null())
+    .kill_on_drop(true);
+    arm_pdeathsig(&mut cmd, libc::SIGTERM);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            debug!(%e, "failed to spawn fcvm snapshot run");
+            return CompletedVm::failed(
+                t_start_us,
+                board_rev,
+                failed_record(target, vm_seq, host_idx, nonce),
+            );
+        }
+    };
+
+    // Wait for vsock.sock to appear, optionally hold warm until the next musical beat when
+    // `armed`, and exchange PING -> PONG within `lease_deadline`.
+    let beat_period = if armed { Some(BEAT_PERIOD_US) } else { None };
+    let mut verified_reply: Option<(GuestReply, Instant, Instant, Instant, Option<u64>)> = None;
+    loop {
+        let remaining = lease_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        if vsock_sock.exists() {
+            let connect_budget = remaining.min(Duration::from_millis(250));
+            match vsock_guest_rpc_beat_timed(
+                &vsock_sock,
+                GUEST_VSOCK_PORT,
+                req,
+                connect_budget,
+                lease_deadline,
+                beat_period,
+            )
+            .await
+            {
+                Ok((reply, t_ready, t_ping, t_pong, beat_target))
+                    if t_pong <= lease_deadline
+                        && reply.op == REPLY_PONG
+                        && reply.verify_mac(&cfg.guest_key, nonce) =>
+                {
+                    verified_reply = Some((reply, t_ready, t_ping, t_pong, beat_target));
+                    break;
+                }
+                Ok(_) => break,
+                Err(_) => {
+                    let sleep_for = lease_deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(2));
+                    if sleep_for.is_zero() {
+                        break;
+                    }
+                    tokio::time::sleep(sleep_for).await;
+                }
+            }
+        } else {
+            let sleep_for = remaining.min(Duration::from_millis(2));
+            tokio::time::sleep(sleep_for).await;
+        }
+    }
+
+    // Arm the teardown guard BEFORE reaping using the exact wire-field PONG second.
+    let mut verified_rec_and_guard =
+        verified_reply.map(|(reply, t_ready, t_ping, t_pong, beat_target)| {
+            let ready_us = t_ready.duration_since(t0).as_micros().min(u32::MAX as u128) as u32;
+            let ping_wait_us = t_ping
+                .duration_since(t_ready)
+                .as_micros()
+                .min(u32::MAX as u128) as u32;
+            let pong_us = t_pong
+                .duration_since(t_ping)
+                .as_micros()
+                .min(u32::MAX as u128) as u32;
+            let beat_armed_ok = beat_target.is_some();
+            let t_pong_us =
+                t_start_us + u64::from(ready_us) + u64::from(ping_wait_us) + u64::from(pong_us);
+            let beat_err_us = beat_target.map(|bt| {
+                (t_pong_us as i64 - bt as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32
+            });
+            let rec = VmRecord {
+                tile: target.tile,
+                r: ((reply.color_rgb >> 16) & 0xff) as u8,
+                g: ((reply.color_rgb >> 8) & 0xff) as u8,
+                b: (reply.color_rgb & 0xff) as u8,
+                glyph: reply.glyph,
+                host_idx,
+                flags: REC_FLAG_VERIFIED_MAC
+                    | if beat_armed_ok {
+                        REC_FLAG_BEAT_ARMED
+                    } else {
+                        0
+                    },
+                vm_seq,
+                gen: reply.gen.max(1),
+                t_start_du: 0,
+                d_ready_us: ready_us,
+                d_ping_us: ping_wait_us,
+                d_pong_us: pong_us,
+                d_gone_us: 0,
+                mac_tag: reply.mac_tag(),
+                nonce_lo: nonce as u32,
+            };
+            let guard = engine.begin_teardown(record_pong_sec(t_start_us, &rec));
+            (rec, beat_err_us, t_pong, guard)
+        });
+
+    // Separate bounded reaping grace period (SIGTERM -> SIGKILL).
+    terminate_and_reap(&mut child, EPHEMERAL_REAP_GRACE).await;
+    let t_gone = Instant::now();
+
+    match verified_rec_and_guard.take() {
+        Some((mut rec, beat_err_us, t_pong, guard)) => {
+            rec.d_gone_us = t_gone
+                .duration_since(t_pong)
+                .as_micros()
+                .min(u32::MAX as u128) as u32;
+            CompletedVm {
+                t_start_us,
+                board_rev,
+                beat_err_us,
+                rec,
+                _teardown_guard: Some(guard),
+            }
+        }
+        None => CompletedVm::failed(
+            t_start_us,
+            board_rev,
+            failed_record(target, vm_seq, host_idx, nonce),
+        ),
+    }
+}
+
+fn failed_record(target: TileTarget, vm_seq: u32, host_idx: u8, nonce: u64) -> VmRecord {
+    VmRecord {
+        tile: target.tile,
+        r: target.r,
+        g: target.g,
+        b: target.b,
+        glyph: target.glyph,
+        host_idx,
+        flags: REC_FLAG_FAILED,
+        vm_seq,
+        gen: 0,
+        t_start_du: 0,
+        d_ready_us: 0,
+        d_ping_us: 0,
+        d_pong_us: 0,
+        d_gone_us: 0,
+        mac_tag: 0,
+        nonce_lo: nonce as u32,
+    }
+}
+
+struct SecBucket {
+    verified: u32,
+    failed: u32,
+    digest: Digest64,
+    latencies: Vec<u32>,
+    pong_rtts: Vec<u32>,
+    beat_errs: Vec<i32>,
+}
+
+impl SecBucket {
+    fn new() -> Self {
+        Self {
+            verified: 0,
+            failed: 0,
+            digest: Digest64::new(),
+            latencies: Vec::with_capacity(256),
+            pong_rtts: Vec::with_capacity(256),
+            beat_errs: Vec::new(),
+        }
+    }
+
+    fn into_summary(mut self, sec_unix: u64, active_hosts: u16, scene_id: u16) -> SecondSummary {
+        let pct_u32 = |v: &mut Vec<u32>, q: f64| -> u32 {
+            if v.is_empty() {
+                return 0;
+            }
+            v.sort_unstable();
+            let idx = ((v.len() as f64) * q).floor() as usize;
+            v[idx.min(v.len() - 1)]
+        };
+        let pct_i32_abs = |v: &mut Vec<i32>, q: f64| -> i32 {
+            if v.is_empty() {
+                return 0;
+            }
+            v.sort_unstable_by_key(|x| x.unsigned_abs());
+            let idx = ((v.len() as f64) * q).floor() as usize;
+            v[idx.min(v.len() - 1)]
+        };
+        SecondSummary {
+            sec_unix,
+            verified_count: self.verified,
+            failed_count: self.failed,
+            p50_start_to_pong_us: pct_u32(&mut self.latencies, 0.5),
+            p99_start_to_pong_us: pct_u32(&mut self.latencies, 0.99),
+            p50_pong_rtt_us: pct_u32(&mut self.pong_rtts, 0.5),
+            beat_err_p50_us: pct_i32_abs(&mut self.beat_errs, 0.5),
+            beat_err_p99_us: pct_i32_abs(&mut self.beat_errs, 0.99),
+            digest_fnv64: self.digest.finish(),
+            active_hosts,
+            scene_id,
+        }
+    }
+}
+
+/// 20 Hz aggregator: drains completed `CompletedVm`s into `FSTR` v1 `TICK` frames, releases each
+/// record's `TeardownGuard` ONLY AFTER accounting for it, and emits strictly-ordered 1 Hz
+/// `SECOND_SUMMARY` frames AFTER every tick carrying records for that second.
+async fn run_aggregator(engine: Arc<SharedEngine>, mut rx: mpsc::Receiver<CompletedVm>) {
+    let mut tick = tokio::time::interval(Duration::from_millis(50));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut buckets: BTreeMap<u64, SecBucket> = BTreeMap::new();
+    let mut last_emitted_sec: u64 = (unix_us_now() / 1_000_000).saturating_sub(2);
+    const SUMMARY_GRACE_US: u64 = 200_000;
+
+    loop {
+        tick.tick().await;
+        let base_us = unix_us_now();
+        let wall_sec = base_us / 1_000_000;
+        let open_fail_sec = wall_sec.max(last_emitted_sec + 1);
+
+        let mut batch: Vec<VmRecord> = Vec::new();
+        let mut rx_drained = true;
+        // Serialize board_rev read, receipt classification, server-board PONG ordering, keyframe
+        // snapshotting, AND in-memory broadcast enqueue under `board_state` so:
+        // 1. A transition can never publish superseded pixels in its transition keyframe.
+        // 2. Receipts losing per-tile PONG ordering get REC_FLAG_STALE_BOARD before digest/audit/Tick.
+        // 3. `subscribe_with_keyframe()` is strictly ordered with every broadcast Keyframe/Tick.
+        let (mode, scene_id) = {
+            let mut st = engine.board_state.lock().unwrap();
+            let mut audit = engine.audit_by_sec.lock().unwrap();
+            let cur_board_rev = st.rev;
+            let mode = st.mode;
+            let scene_id = st.scene_id;
+            while let Ok(done) = rx.try_recv() {
+                let mut rec = done.rec;
+                rec.t_start_du = (done.t_start_us as i64 - base_us as i64)
+                    .clamp(i32::MIN as i64, i32::MAX as i64)
+                    as i32;
+                let verified_ok =
+                    (rec.flags & REC_FLAG_VERIFIED_MAC) != 0 && (rec.flags & REC_FLAG_FAILED) == 0;
+                if verified_ok {
+                    let start_to_pong_us = u64::from(rec.d_ready_us)
+                        + u64::from(rec.d_ping_us)
+                        + u64::from(rec.d_pong_us);
+                    let t_pong_us =
+                        (base_us as i64 + i64::from(rec.t_start_du) + start_to_pong_us as i64)
+                            .max(0) as u64;
+                    if done.board_rev != cur_board_rev {
+                        rec.flags |= REC_FLAG_STALE_BOARD;
+                    } else if (rec.tile as usize) < BOARD_TILES {
+                        let tile_idx = rec.tile as usize;
+                        let order = (t_pong_us, rec.vm_seq);
+                        if order >= st.tile_order[tile_idx] {
+                            st.tile_order[tile_idx] = order;
+                            let o = tile_idx * 4;
+                            st.board[o] = rec.r;
+                            st.board[o + 1] = rec.g;
+                            st.board[o + 2] = rec.b;
+                            st.board[o + 3] = rec.glyph;
+                        } else {
+                            // Keep older receipt in digest/audit/Tick, marked non-painting so
+                            // newly hydrated or reconnecting viewers never paint it over newer state.
+                            rec.flags |= REC_FLAG_STALE_BOARD;
+                        }
+                    }
+                    let rec_sec = t_pong_us / 1_000_000;
+                    // Only insert into still-open buckets; TeardownGuard guarantees verified
+                    // records arrive before their bucket closes.
+                    if rec_sec > last_emitted_sec {
+                        let bucket = buckets.entry(rec_sec).or_insert_with(SecBucket::new);
+                        bucket.verified += 1;
+                        bucket.digest.update_record(&rec);
+                        bucket
+                            .latencies
+                            .push(start_to_pong_us.min(u32::MAX as u64) as u32);
+                        bucket.pong_rtts.push(rec.d_pong_us);
+                        if let Some(err) = done.beat_err_us {
+                            bucket.beat_errs.push(err);
+                        }
+                    }
+                    let audit_bucket = audit.entry(rec_sec).or_default();
+                    audit_bucket.push(rec);
+                    while audit.len() > 15 {
+                        if let Some(oldest) = audit.keys().next().copied() {
+                            audit.remove(&oldest);
+                        }
+                    }
+                } else {
+                    // Bucket delayed failures by completion second (always open) so a timed-out
+                    // start never recreates an already-closed second bucket.
+                    let bucket = buckets.entry(open_fail_sec).or_insert_with(SecBucket::new);
+                    bucket.failed += 1;
+                }
+                batch.push(rec);
+                // Explicitly drop `done` (and its TeardownGuard) ONLY AFTER accounting into
+                // `buckets` above.
+                drop(done);
+                if batch.len() >= 256 {
+                    rx_drained = false;
+                    break;
+                }
+            }
+            drop(audit);
+            let flags = engine.stream_flags();
+            if std::mem::take(&mut st.keyframe_dirty) {
+                let frame = StreamFrame {
+                    mode,
+                    flags,
+                    seq: engine.seq.fetch_add(1, Ordering::Relaxed),
+                    base_us,
+                    payload: StreamPayload::Keyframe {
+                        cols: BOARD_COLS,
+                        rows: BOARD_ROWS,
+                        scene_id,
+                        board: st.board.clone(),
+                        lineages: st.lineages.clone(),
+                    },
+                };
+                let _ = engine.tx.send(Arc::new(frame.encode()));
+            }
+            if !batch.is_empty() {
+                let frame = StreamFrame {
+                    mode,
+                    flags,
+                    seq: engine.seq.fetch_add(1, Ordering::Relaxed),
+                    base_us,
+                    payload: StreamPayload::Tick(batch),
+                };
+                let _ = engine.tx.send(Arc::new(frame.encode()));
+            }
+            (mode, scene_id)
+        };
+
+        let mut pending_summaries: Vec<SecondSummary> = Vec::new();
+        if rx_drained {
+            let close_up_to = base_us
+                .saturating_sub(SUMMARY_GRACE_US)
+                .checked_div(1_000_000)
+                .unwrap_or(0)
+                .saturating_sub(1);
+            let next_start = last_emitted_sec + 1;
+            for sec in next_start..=close_up_to {
+                if engine.has_active_teardown_at_or_before(sec) {
+                    break;
+                }
+                let bucket = buckets.remove(&sec).unwrap_or_else(SecBucket::new);
+                pending_summaries.push(bucket.into_summary(sec, engine.active_hosts, scene_id));
+                last_emitted_sec = sec;
+            }
+        }
+
+        let flags = engine.stream_flags();
+        for summary in pending_summaries {
+            let frame = StreamFrame {
+                mode,
+                flags,
+                seq: engine.seq.fetch_add(1, Ordering::Relaxed),
+                base_us,
+                payload: StreamPayload::SecondSummary(summary),
+            };
+            let _ = engine.tx.send(Arc::new(frame.encode()));
+        }
+    }
+}
+
+/// Per-session Show delta tracker so returning to Show (including Paint `scene_id == 4`) after
+/// visiting another mode discards stale queued deltas and recomputes fresh deltas against the
+/// current board, and unmet Paint deltas remain retryable (bounded to `MAX_PAINT_RETRIES`).
+struct ShowSessionState {
+    last_show_rev: u64,
+    last_scene_id: u16,
+    show_step: u32,
+    last_advance: Instant,
+    pending: VecDeque<TileTarget>,
+    paint_desired: HashMap<u16, (TileTarget, u8)>,
+    paint_in_flight: HashSet<u16>,
+}
+
+impl ShowSessionState {
+    fn new() -> Self {
+        Self {
+            last_show_rev: 0,
+            last_scene_id: u16::MAX,
+            show_step: 0,
+            last_advance: Instant::now(),
+            pending: VecDeque::new(),
+            paint_desired: HashMap::new(),
+            paint_in_flight: HashSet::new(),
+        }
+    }
+
+    fn enqueue_paint(&mut self, target: TileTarget) {
+        self.paint_desired.insert(target.tile, (target, 0));
+        if !self.paint_in_flight.contains(&target.tile)
+            && !self.pending.iter().any(|p| p.tile == target.tile)
+        {
+            if self.pending.len() >= SHOW_PENDING_CAP {
+                self.pending.pop_front();
+            }
+            self.pending.push_back(target);
+        }
+    }
+
+    fn record_paint_outcome(
+        &mut self,
+        board_rev: u64,
+        tile: u16,
+        rgb_glyph: (u8, u8, u8, u8),
+        ok: bool,
+    ) {
+        if board_rev != self.last_show_rev || self.last_scene_id != 4 {
+            return;
+        }
+        self.paint_in_flight.remove(&tile);
+        let Some((desired, retries)) = self.paint_desired.get_mut(&tile).copied() else {
+            return;
+        };
+        let desired_key = (desired.r, desired.g, desired.b, desired.glyph);
+        if ok {
+            if desired_key == rgb_glyph {
+                self.paint_desired.remove(&tile);
+            } else if !self.pending.iter().any(|p| p.tile == tile) {
+                self.pending.push_back(desired);
+            }
+        } else {
+            let next_retries = retries.saturating_add(1);
+            if next_retries < MAX_PAINT_RETRIES {
+                self.paint_desired.insert(tile, (desired, next_retries));
+                if !self.pending.iter().any(|p| p.tile == tile) {
+                    if self.pending.len() >= SHOW_PENDING_CAP {
+                        self.pending.pop_front();
+                    }
+                    self.pending.push_back(desired);
+                }
+            } else {
+                self.paint_desired.remove(&tile);
+            }
+        }
+    }
+
+    fn pop_next(&mut self, is_paint: bool) -> Option<TileTarget> {
+        while let Some(target) = self.pending.pop_front() {
+            if !is_paint {
+                return Some(target);
+            }
+            if self.paint_in_flight.contains(&target.tile) {
+                continue;
+            }
+            let Some(&(latest, _)) = self.paint_desired.get(&target.tile) else {
+                continue;
+            };
+            self.paint_in_flight.insert(latest.tile);
+            return Some(latest);
+        }
+        None
+    }
+
+    fn refresh(&mut self, board_rev: u64, scene_id: u16, cur_board: &[u8], min_pending: usize) {
+        if board_rev != self.last_show_rev || scene_id != self.last_scene_id {
+            self.last_show_rev = board_rev;
+            self.last_scene_id = scene_id;
+            self.show_step = 0;
+            self.pending.clear();
+            self.paint_desired.clear();
+            self.paint_in_flight.clear();
+            let target_buf = render_scene_frame(scene_id, 0);
+            for d in diff_board_frames(cur_board, &target_buf) {
+                if self.pending.len() >= SHOW_PENDING_CAP {
+                    break;
+                }
+                let target = TileTarget {
+                    tile: d.tile,
+                    r: d.r,
+                    g: d.g,
+                    b: d.b,
+                    glyph: d.glyph,
+                };
+                if scene_id == 4 {
+                    self.enqueue_paint(target);
+                } else {
+                    self.pending.push_back(target);
+                }
+            }
+            self.last_advance = Instant::now();
+        } else if scene_id != 4
+            && self.pending.len() < min_pending
+            && self.last_advance.elapsed() >= Duration::from_millis(200)
+        {
+            self.show_step = self.show_step.wrapping_add(1);
+            self.last_advance = Instant::now();
+            let target_buf = render_scene_frame(scene_id, self.show_step);
+            for d in diff_board_frames(cur_board, &target_buf) {
+                if self.pending.len() >= SHOW_PENDING_CAP {
+                    break;
+                }
+                self.pending.push_back(TileTarget {
+                    tile: d.tile,
+                    r: d.r,
+                    g: d.g,
+                    b: d.b,
+                    glyph: d.glyph,
+                });
+            }
+        }
+    }
+}
+
+/// Paced launcher dispatching `rate` starts/s across all configured stores in Ping and Show
+/// modes (acquiring admission credits BEFORE spawning tasks), and driving serialized stateful
+/// `RESTORE -> GET -> SET -> SNAPSHOT --stop` lineages in Remember mode.
+async fn run_launcher(
+    engine: Arc<SharedEngine>,
+    cfg: Arc<WorkerConfig>,
+    rate: u32,
+    tx: mpsc::Sender<CompletedVm>,
+) {
+    let rate = rate.max(1);
+    let mut tick = tokio::time::interval(Duration::from_millis(50));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut sweep_tile: u16 = 0;
+    let mut store_rr: usize = 0;
+    let mut frac_accum: u32 = 0;
+    let mut show_state = ShowSessionState::new();
+    let base_snap = cfg
+        .snapshot
+        .clone()
+        .unwrap_or_else(|| "starts-base".to_string());
+    let remember_lineages: Vec<Arc<tokio::sync::Mutex<RememberLineage>>> = (0..REMEMBER_COUNT)
+        .map(|i| {
+            let (r, g, b) = PALETTE[i % PALETTE.len()];
+            Arc::new(tokio::sync::Mutex::new(RememberLineage {
+                idx: i,
+                tile: remember_tile_index(i),
+                snapshot_tag: base_snap.clone(),
+                base_tag: base_snap.clone(),
+                gen: 0,
+                r,
+                g,
+                b,
+                disk_persisted: false,
+                chain: CHAIN_ZERO,
+                last_pid: 0,
+                prev_pid: 0,
+                sim_checkpoint: None,
+                #[cfg(test)]
+                sim_drop_next_set_reply: false,
+            }))
+        })
+        .collect();
+
+    let mut tile_counts = vec![0u16; BOARD_TILES];
+
+    loop {
+        tick.tick().await;
+        let (mode, scene_id, board_rev) = engine.mode_scene_rev();
+        let count = tick_dispatch_count(rate, &mut frac_accum);
+
+        match mode {
+            StartsMode::Ping => {
+                for _ in 0..count {
+                    // Acquire admission credit BEFORE spawning so overload drops opportunities
+                    // instead of building an unbounded queue of sleeping tasks.
+                    let Some((store_slot, permit)) = try_acquire_store_permit(&cfg, &mut store_rr)
+                    else {
+                        break;
+                    };
+                    let injected = engine.injected_tiles.lock().unwrap().pop_front();
+                    let vm_seq = engine.vm_seq.fetch_add(1, Ordering::Relaxed);
+                    let target = injected.unwrap_or_else(|| {
+                        let tile = sweep_tile;
+                        sweep_tile = (sweep_tile + 1) % (BOARD_TILES as u16);
+                        let col = tile % BOARD_COLS;
+                        let row = tile / BOARD_COLS;
+                        let wave =
+                            ((vm_seq as usize / 200) + (col as usize / 6) + (row as usize / 5))
+                                % PING_PALETTE.len();
+                        let (r, g, b) = PING_PALETTE[wave];
+                        let tc = &mut tile_counts[usize::from(tile)];
+                        *tc = (*tc + 1) % 10;
+                        let glyph = b'0' + (*tc as u8);
+                        TileTarget {
+                            tile,
+                            r,
+                            g,
+                            b,
+                            glyph,
+                        }
+                    });
+                    let nonce = engine.next_nonce();
+                    let cfg_c = Arc::clone(&cfg);
+                    let engine_c = Arc::clone(&engine);
+                    let tx_c = tx.clone();
+                    tokio::spawn(async move {
+                        let done = execute_real_vm_cycle(
+                            &engine_c, &cfg_c, store_slot, permit, board_rev, target, vm_seq,
+                            nonce, false,
+                        )
+                        .await;
+                        let _ = tx_c.send(done).await;
+                    });
+                }
+            }
+            StartsMode::Show => {
+                let is_paint = scene_id == 4;
+                let armed =
+                    engine.audio_sync.load(Ordering::Relaxed) && (scene_id == 1 || scene_id == 3);
+                let cur = engine.board_copy();
+                show_state.refresh(board_rev, scene_id, &cur, count as usize);
+                {
+                    let mut outcomes = engine.paint_outcomes.lock().unwrap();
+                    while let Some(o) = outcomes.pop_front() {
+                        show_state.record_paint_outcome(o.board_rev, o.tile, o.rgb_glyph, o.ok);
+                    }
+                }
+                {
+                    let mut q = engine.injected_tiles.lock().unwrap();
+                    while let Some(t) = q.pop_front() {
+                        if is_paint {
+                            show_state.enqueue_paint(t);
+                        } else {
+                            if show_state.pending.len() >= SHOW_PENDING_CAP {
+                                show_state.pending.pop_front();
+                            }
+                            show_state.pending.push_back(t);
+                        }
+                    }
+                }
+                let dispatch = show_state.pending.len().min(count as usize);
+                for _ in 0..dispatch {
+                    // Acquire credit BEFORE popping from `show_state.pending` so overloaded ticks
+                    // leave remaining scene deltas queued instead of spawning waiting tasks.
+                    let Some((store_slot, permit)) = try_acquire_store_permit(&cfg, &mut store_rr)
+                    else {
+                        break;
+                    };
+                    let Some(target) = show_state.pop_next(is_paint) else {
+                        drop(permit);
+                        break;
+                    };
+                    let vm_seq = engine.vm_seq.fetch_add(1, Ordering::Relaxed);
+                    let nonce = engine.next_nonce();
+                    let cfg_c = Arc::clone(&cfg);
+                    let engine_c = Arc::clone(&engine);
+                    let tx_c = tx.clone();
+                    tokio::spawn(async move {
+                        let done = execute_real_vm_cycle(
+                            &engine_c, &cfg_c, store_slot, permit, board_rev, target, vm_seq,
+                            nonce, armed,
+                        )
+                        .await;
+                        if is_paint {
+                            let ok = (done.rec.flags & REC_FLAG_VERIFIED_MAC) != 0
+                                && (done.rec.flags & REC_FLAG_FAILED) == 0;
+                            engine_c.record_paint_outcome(
+                                board_rev,
+                                target.tile,
+                                (target.r, target.g, target.b, target.glyph),
+                                ok,
+                            );
+                        }
+                        let _ = tx_c.send(done).await;
+                    });
+                }
+            }
+            StartsMode::Remember => {
+                let persist_disk = engine.ram_disk.load(Ordering::Relaxed);
+                // Any viewer color injected via `injected_tiles` before switching into Remember
+                // is routed into `engine.remember_injected` (which is never blocked by an active
+                // lineage's VM cycle mutex).
+                {
+                    let mut q = engine.injected_tiles.lock().unwrap();
+                    while let Some(inj) = q.pop_front() {
+                        engine.queue_remember_color(inj.tile, store_rr, (inj.r, inj.g, inj.b));
+                    }
+                }
+                let mut launched = 0usize;
+                for _ in 0..REMEMBER_COUNT {
+                    if launched >= 2 {
+                        break;
+                    }
+                    let Ok(permit) = cfg.remember_sem.clone().try_acquire_owned() else {
+                        break;
+                    };
+                    let idx = store_rr % REMEMBER_COUNT;
+                    store_rr = store_rr.wrapping_add(1);
+                    let Ok(lin_guard) = remember_lineages[idx].clone().try_lock_owned() else {
+                        drop(permit);
+                        continue;
+                    };
+                    launched += 1;
+                    let vm_seq = engine.vm_seq.fetch_add(1, Ordering::Relaxed);
+                    let nonce_get = engine.next_nonce();
+                    let nonce_set = engine.next_nonce();
+                    let cfg_c = Arc::clone(&cfg);
+                    let tx_c = tx.clone();
+                    let engine_c = Arc::clone(&engine);
+                    tokio::spawn(async move {
+                        let done = execute_remember_step(
+                            &engine_c,
+                            &cfg_c,
+                            permit,
+                            lin_guard,
+                            board_rev,
+                            vm_seq,
+                            nonce_get,
+                            nonce_set,
+                            persist_disk,
+                        )
+                        .await;
+                        let _ = tx_c.send(done).await;
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Committed RAM + optional disk state for a simulated Remember lineage so each attempt stages
+/// `GET`/`SET` against a disposable copy and commits only after the `SET` reply passes validation.
+#[derive(Clone)]
+struct SimRememberCheckpoint {
+    state: GuestState,
+    disk_bytes: Option<Vec<u8>>,
+}
+
+/// Disposable per-attempt simulated Unix guest server (used only when `--sim-unix-sock` is set).
+/// Dropping it without committing discards staged RAM and disk mutations so generation `N`
+/// remains retryable after any missing, late, or invalid `SET` reply.
+struct SimRememberGuest {
+    _dir: tempfile::TempDir,
+    sock_path: PathBuf,
+    state_file: PathBuf,
+    state: Arc<Mutex<GuestState>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl SimRememberGuest {
+    fn from_checkpoint(cp: &SimRememberCheckpoint, drop_set_reply: bool) -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let sock_path = dir.path().join("lin.sock");
+        let state_file = dir.path().join("color");
+        if let Some(bytes) = &cp.disk_bytes {
+            std::fs::write(&state_file, bytes)?;
+        }
+        let listener = UnixListener::bind(&sock_path)?;
+        let state = Arc::new(Mutex::new(cp.state.clone()));
+        let task_state = Arc::clone(&state);
+        let task_sf = state_file.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = Arc::clone(&task_state);
+                let sf = task_sf.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; GUEST_FRAME_LEN];
+                    while stream.read_exact(&mut buf).await.is_ok() {
+                        let Ok(req) = GuestReq::decode(&buf) else {
+                            break;
+                        };
+                        let is_set = req.op == fleet_starts::OP_SET;
+                        let reply = st.lock().unwrap().handle(req, 100, Some(&sf));
+                        if drop_set_reply && is_set {
+                            // Simulate an unacknowledged SET: guest mutated its staged state
+                            // before the reply was lost/timed out.
+                            break;
+                        }
+                        if stream.write_all(&reply.encode()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        Ok(Self {
+            _dir: dir,
+            sock_path,
+            state_file,
+            state,
+            task,
+        })
+    }
+
+    fn snapshot(&self, persist_disk: bool) -> Result<SimRememberCheckpoint> {
+        let state = self.state.lock().unwrap().clone();
+        let disk_bytes = if persist_disk {
+            Some(std::fs::read(&self.state_file).with_context(|| {
+                format!(
+                    "capture simulated Remember disk {}",
+                    self.state_file.display()
+                )
+            })?)
+        } else {
+            None
+        };
+        Ok(SimRememberCheckpoint { state, disk_bytes })
+    }
+}
+
+impl Drop for SimRememberGuest {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// RAII reservation of a viewer-injected Remember color: consumes the color only when `commit()`
+/// is called; otherwise restores it if no newer click replaced the slot.
+struct RememberColorLease {
+    engine: Arc<SharedEngine>,
+    lin_idx: usize,
+    color: Option<(u8, u8, u8)>,
+}
+
+impl RememberColorLease {
+    fn commit(&mut self) {
+        self.color = None;
+    }
+}
+
+impl Drop for RememberColorLease {
+    fn drop(&mut self) {
+        if let Some(rgb) = self.color.take() {
+            self.engine
+                .restore_remember_color_if_empty(self.lin_idx, rgb);
+        }
+    }
+}
+
+struct RememberLineage {
+    idx: usize,
+    tile: u16,
+    snapshot_tag: String,
+    base_tag: String,
+    gen: u32,
+    r: u8,
+    g: u8,
+    b: u8,
+    disk_persisted: bool,
+    chain: [u8; 32],
+    last_pid: u32,
+    prev_pid: u32,
+    sim_checkpoint: Option<SimRememberCheckpoint>,
+    #[cfg(test)]
+    sim_drop_next_set_reply: bool,
+}
+
+/// Execute one serialized stateful `RESTORE -> GET(verify old state) -> SET(new color) ->
+/// SNAPSHOT --stop` generation for a single Remember lineage, enforcing `cfg.lease_ms` end-to-end.
+#[allow(clippy::too_many_arguments)]
+async fn execute_remember_step(
+    engine: &Arc<SharedEngine>,
+    cfg: &WorkerConfig,
+    _permit: OwnedSemaphorePermit,
+    mut lin: OwnedMutexGuard<RememberLineage>,
+    board_rev: u64,
+    vm_seq: u32,
+    nonce_get: u64,
+    nonce_set: u64,
+    persist_disk: bool,
+) -> CompletedVm {
+    let t0 = Instant::now();
+    let t_start_us = unix_us_now();
+    let lease_deadline = t0 + Duration::from_millis(cfg.lease_ms);
+    let tile = lin.tile;
+    let lin_idx = lin.idx;
+    let next_gen = lin.gen + 1;
+    let taken_color = engine.take_remember_color(lin_idx);
+    let mut color_lease = RememberColorLease {
+        engine: Arc::clone(engine),
+        lin_idx,
+        color: taken_color,
+    };
+    let (next_r, next_g, next_b) =
+        taken_color.unwrap_or_else(|| PALETTE[(next_gen as usize + lin_idx) % PALETTE.len()]);
+    let next_glyph = b'0' + (next_gen % 10) as u8;
+    let next_color_rgb =
+        ((u32::from(next_r)) << 16) | ((u32::from(next_g)) << 8) | u32::from(next_b);
+    let expected_next_chain = chain_step(&lin.chain, next_gen, next_color_rgb, u64::from(vm_seq));
+    let target = TileTarget {
+        tile,
+        r: next_r,
+        g: next_g,
+        b: next_b,
+        glyph: next_glyph,
+    };
+
+    // Publish phase=1 (empty outline) BEFORE restoring so viewers see the old VM is gone and
+    // the tile stays empty until GET verifies the restored VM's state.
+    engine.upsert_lineage_and_broadcast(LineageSummary {
+        tile,
+        r: lin.r,
+        g: lin.g,
+        b: lin.b,
+        phase: 1,
+        flags: 0,
+        gen: lin.gen,
+        last_pid: lin.last_pid,
+        prev_pid: lin.prev_pid,
+        snapshot_us: 0,
+        chain_prefix: lin.chain[..8].try_into().unwrap(),
+    });
+
+    let check_disk = lin.gen > 0 && lin.disk_persisted;
+    let prev_color_rgb = ((u32::from(lin.r)) << 16) | ((u32::from(lin.g)) << 8) | u32::from(lin.b);
+    let prev_chain_prefix: [u8; 8] = lin.chain[..8].try_into().unwrap();
+
+    // Non-KVM simulated Unix path: stage each attempt against a disposable copy of the committed
+    // RAM + disk checkpoint, committing only after SET's reply passes all checks within lease.
+    if cfg.sim_unix_sock.is_some() {
+        #[cfg(test)]
+        let drop_set_reply = std::mem::take(&mut lin.sim_drop_next_set_reply);
+        #[cfg(not(test))]
+        let drop_set_reply = false;
+        let committed = lin
+            .sim_checkpoint
+            .get_or_insert_with(|| SimRememberCheckpoint {
+                state: GuestState::new(cfg.guest_key, 20_000 + lin_idx as u32),
+                disk_bytes: None,
+            });
+        let Ok(staged) = SimRememberGuest::from_checkpoint(committed, drop_set_reply) else {
+            return CompletedVm::failed(
+                t_start_us,
+                board_rev,
+                failed_record(target, vm_seq, 0, nonce_get),
+            );
+        };
+        let sock_path = staged.sock_path.clone();
+        let t_ping = Instant::now();
+        let remaining = lease_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return CompletedVm::failed(
+                t_start_us,
+                board_rev,
+                failed_record(target, vm_seq, 0, nonce_get),
+            );
+        }
+        let get_res =
+            unix_guest_rpc(&sock_path, GuestReq::get(nonce_get, check_disk), remaining).await;
+        let Ok(gr) = get_res else {
+            return CompletedVm::failed(
+                t_start_us,
+                board_rev,
+                failed_record(target, vm_seq, 0, nonce_get),
+            );
+        };
+        if Instant::now() > lease_deadline
+            || gr.op != REPLY_STATE
+            || !gr.verify_mac(&cfg.guest_key, nonce_get)
+            || gr.gen != lin.gen
+            || gr.chain_prefix != prev_chain_prefix
+            || (lin.gen > 0 && gr.color_rgb != prev_color_rgb)
+            || (check_disk && (gr.flags & REPLY_FLAG_DISK_VERIFIED) == 0)
+        {
+            return CompletedVm::failed(
+                t_start_us,
+                board_rev,
+                failed_record(target, vm_seq, 0, nonce_get),
+            );
+        }
+        let remaining = lease_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return CompletedVm::failed(
+                t_start_us,
+                board_rev,
+                failed_record(target, vm_seq, 0, nonce_set),
+            );
+        }
+        let set_req = GuestReq::set(
+            nonce_set,
+            lin.gen,
+            next_color_rgb,
+            next_glyph,
+            u64::from(vm_seq),
+            persist_disk,
+        );
+        let set_res = unix_guest_rpc(&sock_path, set_req, remaining).await;
+        let t_pong = Instant::now();
+        let Ok(sr) = set_res else {
+            return CompletedVm::failed(
+                t_start_us,
+                board_rev,
+                failed_record(target, vm_seq, 0, nonce_set),
+            );
+        };
+        if t_pong > lease_deadline
+            || sr.op != REPLY_STATE
+            || !sr.verify_mac(&cfg.guest_key, nonce_set)
+            || sr.gen != next_gen
+            || sr.chain_prefix != expected_next_chain[..8]
+            || (persist_disk && (sr.flags & REPLY_FLAG_DISK_PERSISTED) == 0)
+        {
+            return CompletedVm::failed(
+                t_start_us,
+                board_rev,
+                failed_record(target, vm_seq, 0, nonce_set),
+            );
+        }
+
+        // Capture the verified staged checkpoint (requiring disk bytes when persistence was
+        // requested) BEFORE committing RAM state or consuming the queued color.
+        let Ok(captured) = staged.snapshot(persist_disk) else {
+            return CompletedVm::failed(
+                t_start_us,
+                board_rev,
+                failed_record(target, vm_seq, 0, nonce_set),
+            );
+        };
+        lin.sim_checkpoint = Some(captured);
+        color_lease.commit();
+
+        let disk_ok = (check_disk && (gr.flags & REPLY_FLAG_DISK_VERIFIED) != 0)
+            || (!check_disk && persist_disk && (sr.flags & REPLY_FLAG_DISK_PERSISTED) != 0);
+        lin.prev_pid = lin.last_pid;
+        lin.last_pid = 10_000 + vm_seq;
+        lin.gen = next_gen;
+        lin.r = next_r;
+        lin.g = next_g;
+        lin.b = next_b;
+        lin.chain = expected_next_chain;
+        lin.disk_persisted = persist_disk;
+
+        engine.upsert_lineage_and_broadcast(LineageSummary {
+            tile,
+            r: next_r,
+            g: next_g,
+            b: next_b,
+            phase: 2,
+            flags: 1 | if disk_ok { 2 } else { 0 },
+            gen: next_gen,
+            last_pid: lin.last_pid,
+            prev_pid: lin.prev_pid,
+            snapshot_us: 10,
+            chain_prefix: sr.chain_prefix,
+        });
+        let ready_us = t_ping.duration_since(t0).as_micros().min(u32::MAX as u128) as u32;
+        let pong_us = t_pong
+            .duration_since(t_ping)
+            .as_micros()
+            .min(u32::MAX as u128) as u32;
+        let mut flags = REC_FLAG_VERIFIED_MAC | REC_FLAG_REMEMBER_GET_OK;
+        if disk_ok {
+            flags |= REC_FLAG_DISK_VERIFIED;
+        }
+        let rec = VmRecord {
+            tile,
+            r: next_r,
+            g: next_g,
+            b: next_b,
+            glyph: next_glyph,
+            host_idx: (lin_idx % cfg.stores.len()) as u8,
+            flags,
+            vm_seq,
+            gen: next_gen,
+            t_start_du: 0,
+            d_ready_us: ready_us,
+            d_ping_us: 0,
+            d_pong_us: pong_us,
+            d_gone_us: 10,
+            mac_tag: sr.mac_tag(),
+            nonce_lo: nonce_set as u32,
+        };
+        let guard = engine.begin_teardown(record_pong_sec(t_start_us, &rec));
+        return CompletedVm {
+            t_start_us,
+            board_rev,
+            beat_err_us: None,
+            rec,
+            _teardown_guard: Some(guard),
+        };
+    }
+
+    // Real Firecracker stateful loop: RESTORE(gen N) -> GET(verify old) -> SET(gen N+1) ->
+    // SNAPSHOT --stop into a fresh generation-specific tag so failure leaves gen N intact.
+    let Ok(vsock_tmp) = tempfile::tempdir() else {
+        return CompletedVm::failed(
+            t_start_us,
+            board_rev,
+            failed_record(target, vm_seq, 0, nonce_get),
+        );
+    };
+    let vsock_sock = vsock_tmp.path().join("vsock.sock");
+    let vm_name = format!("starts-lin-{lin_idx:02}-g{next_gen}-{vm_seq}");
+    let next_tag = remember_gen_tag(&lin.base_tag, &cfg.run_id, lin_idx, next_gen);
+
+    let mut run_cmd = Command::new(&cfg.fcvm_bin);
+    run_cmd
+        .args([
+            "snapshot",
+            "run",
+            "--snapshot",
+            &lin.snapshot_tag,
+            "--name",
+            &vm_name,
+        ])
+        .arg("--vsock-dir")
+        .arg(vsock_tmp.path())
+        .env("FCVM_DATA_DIR", &cfg.remember_store)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    arm_pdeathsig(&mut run_cmd, libc::SIGTERM);
+
+    let mut child = match run_cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            warn!(%e, snapshot = %lin.snapshot_tag, "remember: failed to spawn fcvm snapshot run");
+            return CompletedVm::failed(
+                t_start_us,
+                board_rev,
+                failed_record(target, vm_seq, 0, nonce_get),
+            );
+        }
+    };
+    let child_pid = child.id().unwrap_or(0);
+
+    // 1. Poll vsock.sock and execute GET (verify old RAM + optional disk) then SET (advance gen)
+    // within `lease_deadline`.
+    let mut rpc_result: Option<(GuestReply, GuestReply, Instant, Instant)> = None;
+    loop {
+        let remaining = lease_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        if vsock_sock.exists() {
+            let rpc_budget = remaining.min(Duration::from_millis(500));
+            let attempt = tokio::time::timeout(rpc_budget, async {
+                let (mut reader, mut writer) = vsock_connect(&vsock_sock, GUEST_VSOCK_PORT).await?;
+                let t_ping = Instant::now();
+                let get_reply = vsock_exchange(
+                    &mut reader,
+                    &mut writer,
+                    GuestReq::get(nonce_get, check_disk),
+                )
+                .await?;
+                if get_reply.op != REPLY_STATE || !get_reply.verify_mac(&cfg.guest_key, nonce_get) {
+                    bail!("GET failed MAC or op verification");
+                }
+                if get_reply.gen != lin.gen || get_reply.chain_prefix != prev_chain_prefix {
+                    bail!(
+                        "GET state continuity mismatch: got gen={} expected gen={}",
+                        get_reply.gen,
+                        lin.gen
+                    );
+                }
+                if lin.gen > 0 && get_reply.color_rgb != prev_color_rgb {
+                    bail!(
+                        "GET color continuity mismatch: got {:06x} expected {:06x}",
+                        get_reply.color_rgb,
+                        prev_color_rgb
+                    );
+                }
+                if check_disk && (get_reply.flags & REPLY_FLAG_DISK_VERIFIED) == 0 {
+                    bail!("GET disk verification failed on restored lineage");
+                }
+                let set_req = GuestReq::set(
+                    nonce_set,
+                    lin.gen,
+                    next_color_rgb,
+                    next_glyph,
+                    u64::from(vm_seq),
+                    persist_disk,
+                );
+                let set_reply = vsock_exchange(&mut reader, &mut writer, set_req).await?;
+                let t_set_done = Instant::now();
+                if set_reply.op != REPLY_STATE || !set_reply.verify_mac(&cfg.guest_key, nonce_set) {
+                    bail!("SET failed MAC or op verification");
+                }
+                if set_reply.gen != next_gen || set_reply.chain_prefix != expected_next_chain[..8] {
+                    bail!("SET chain/gen mismatch");
+                }
+                if persist_disk && (set_reply.flags & REPLY_FLAG_DISK_PERSISTED) == 0 {
+                    bail!("SET did not confirm disk fsync");
+                }
+                Ok::<(GuestReply, GuestReply, Instant, Instant), anyhow::Error>((
+                    get_reply, set_reply, t_ping, t_set_done,
+                ))
+            })
+            .await;
+
+            match attempt {
+                Ok(Ok((gr, sr, t_ping, t_set_done))) if t_set_done <= lease_deadline => {
+                    rpc_result = Some((gr, sr, t_ping, t_set_done));
+                    break;
+                }
+                Ok(Ok(_)) => break,
+                Ok(Err(e)) => {
+                    let msg = e.to_string();
+                    if msg.contains("continuity mismatch") || msg.contains("verification failed") {
+                        warn!(lin_idx, %msg, "remember state check failed");
+                        break;
+                    }
+                    let sleep_for = lease_deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(5));
+                    if sleep_for.is_zero() {
+                        break;
+                    }
+                    tokio::time::sleep(sleep_for).await;
+                }
+                Err(_) => {
+                    let sleep_for = lease_deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(5));
+                    if sleep_for.is_zero() {
+                        break;
+                    }
+                    tokio::time::sleep(sleep_for).await;
+                }
+            }
+        } else {
+            let sleep_for = remaining.min(Duration::from_millis(2));
+            tokio::time::sleep(sleep_for).await;
+        }
+    }
+
+    let Some((get_reply, set_reply, t_ping, t_set_done)) = rpc_result else {
+        terminate_and_reap(&mut child, HELPER_REAP_GRACE).await;
+        return CompletedVm::failed(
+            t_start_us,
+            board_rev,
+            failed_record(target, vm_seq, 0, nonce_get),
+        );
+    };
+
+    let ready_us = t_ping.duration_since(t0).as_micros().min(u32::MAX as u128) as u32;
+    let pong_us = t_set_done
+        .duration_since(t_ping)
+        .as_micros()
+        .min(u32::MAX as u128) as u32;
+    let disk_ok = (check_disk && (get_reply.flags & REPLY_FLAG_DISK_VERIFIED) != 0)
+        || (!check_disk && persist_disk && (set_reply.flags & REPLY_FLAG_DISK_PERSISTED) != 0);
+    let mut rec_flags = REC_FLAG_VERIFIED_MAC | REC_FLAG_REMEMBER_GET_OK;
+    if disk_ok {
+        rec_flags |= REC_FLAG_DISK_VERIFIED;
+    }
+    let mut rec = VmRecord {
+        tile,
+        r: next_r,
+        g: next_g,
+        b: next_b,
+        glyph: next_glyph,
+        host_idx: cfg.stores.len().saturating_sub(1) as u8,
+        flags: rec_flags,
+        vm_seq,
+        gen: next_gen,
+        t_start_du: 0,
+        d_ready_us: ready_us,
+        d_ping_us: 0,
+        d_pong_us: pong_us,
+        d_gone_us: 0,
+        mac_tag: set_reply.mac_tag(),
+        nonce_lo: nonce_set as u32,
+    };
+    let guard = engine.begin_teardown(record_pong_sec(t_start_us, &rec));
+
+    // 2. Record `next_tag` for owner-death reclamation BEFORE spawning `fcvm snapshot create`,
+    // then snapshot the mutated VM within the remaining `lease_ms` budget.
+    let snap_remaining = lease_deadline.saturating_duration_since(Instant::now());
+    let mut snap_ok = false;
+    if !snap_remaining.is_zero() {
+        if let Err(e) = cfg.record_remember_checkpoint(&next_tag) {
+            warn!(
+                lin_idx,
+                %e,
+                tag = %next_tag,
+                "remember: failed to record checkpoint for owner-death reclamation"
+            );
+        } else {
+            let await_secs = snap_remaining.as_secs().max(1).to_string();
+            let mut snap_cmd = Command::new(&cfg.fcvm_bin);
+            snap_cmd
+                .args([
+                    "snapshot",
+                    "create",
+                    "--pid",
+                    &child_pid.to_string(),
+                    "--tag",
+                    &next_tag,
+                    "--stop",
+                    "--await-restore",
+                    &await_secs,
+                ])
+                .env("FCVM_DATA_DIR", &cfg.remember_store)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+            if let Some(mem_dir) = &cfg.remember_memory_dir {
+                snap_cmd.arg("--memory-dir").arg(mem_dir);
+            }
+            arm_pdeathsig(&mut snap_cmd, libc::SIGTERM);
+
+            match snap_cmd.spawn() {
+                Ok(mut snap_child) => {
+                    let mut stderr_pipe = snap_child.stderr.take();
+                    let stderr_reader = tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        if let Some(ref mut s) = stderr_pipe {
+                            let _ = s.read_to_end(&mut buf).await;
+                        }
+                        buf
+                    });
+                    match wait_child_with_timeout(&mut snap_child, snap_remaining).await {
+                        Ok(Some(status))
+                            if status.success() && Instant::now() <= lease_deadline =>
+                        {
+                            snap_ok = true;
+                        }
+                        Ok(Some(status)) => {
+                            let stderr_bytes = stderr_reader.await.unwrap_or_default();
+                            warn!(
+                                lin_idx,
+                                %status,
+                                stderr = %String::from_utf8_lossy(&stderr_bytes).trim(),
+                                "remember: fcvm snapshot create --stop failed"
+                            );
+                        }
+                        Ok(None) => {
+                            stderr_reader.abort();
+                            warn!(
+                                lin_idx,
+                                "remember: fcvm snapshot create timed out within lease"
+                            );
+                        }
+                        Err(e) => {
+                            stderr_reader.abort();
+                            warn!(lin_idx, %e, "remember: error waiting on fcvm snapshot create");
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!(lin_idx, %e, "remember: failed to spawn fcvm snapshot create");
+                }
+            }
+        }
+    }
+
+    if !snap_ok {
+        terminate_and_reap(&mut child, HELPER_REAP_GRACE).await;
+        // Best-effort cleanup of any partially published `next_tag` owned by this run, keeping
+        // `lin.snapshot_tag` intact for retry.
+        if is_owned_remember_tag(&lin.base_tag, &cfg.run_id, &next_tag) {
+            cfg.retire_remember_checkpoint(&next_tag).await;
+        }
+        return CompletedVm::failed(
+            t_start_us,
+            board_rev,
+            failed_record(target, vm_seq, 0, nonce_set),
+        );
+    }
+
+    // Wait for `--stop` to finish stopping the VM (bounded reaping grace).
+    if tokio::time::timeout(HELPER_REAP_GRACE, child.wait())
+        .await
+        .is_err()
+    {
+        terminate_and_reap(&mut child, HELPER_REAP_GRACE).await;
+    }
+    let t_gone = Instant::now();
+    let snap_us = t_gone
+        .duration_since(t_set_done)
+        .as_micros()
+        .min(u32::MAX as u128) as u32;
+    rec.d_gone_us = snap_us;
+
+    // Commit the new checkpoint tag, consume the queued color, and retire the previous
+    // generation's checkpoint owned by this run (never the shared base snapshot). The newly
+    // committed `next_tag` remains registered on `cfg.remember_owner` for owner-death reclaim.
+    color_lease.commit();
+    let prev_tag = std::mem::replace(&mut lin.snapshot_tag, next_tag);
+    if is_owned_remember_tag(&lin.base_tag, &cfg.run_id, &prev_tag) {
+        cfg.retire_remember_checkpoint(&prev_tag).await;
+    }
+
+    lin.prev_pid = lin.last_pid;
+    lin.last_pid = child_pid;
+    lin.gen = next_gen;
+    lin.r = next_r;
+    lin.g = next_g;
+    lin.b = next_b;
+    lin.chain = expected_next_chain;
+    lin.disk_persisted = persist_disk;
+
+    engine.upsert_lineage_and_broadcast(LineageSummary {
+        tile,
+        r: next_r,
+        g: next_g,
+        b: next_b,
+        phase: 2,
+        flags: 1 | if disk_ok { 2 } else { 0 },
+        gen: next_gen,
+        last_pid: lin.last_pid,
+        prev_pid: lin.prev_pid,
+        snapshot_us: snap_us,
+        chain_prefix: set_reply.chain_prefix,
+    });
+
+    CompletedVm {
+        t_start_us,
+        board_rev,
+        beat_err_us: None,
+        rec,
+        _teardown_guard: Some(guard),
+    }
+}
+
+#[derive(Deserialize)]
+struct AuditQuery {
+    sec: Option<u64>,
+}
+
+async fn audit_handler(
+    Query(q): Query<AuditQuery>,
+    State(engine): State<Arc<SharedEngine>>,
+) -> Response {
+    let body = {
+        let audit = engine.audit_by_sec.lock().unwrap();
+        let sec = q
+            .sec
+            .or_else(|| audit.keys().next_back().copied())
+            .unwrap_or(0);
+        let mut out = String::new();
+        if let Some(recs) = audit.get(&sec) {
+            for r in recs {
+                if let Ok(line) = serde_json::to_string(r) {
+                    out.push_str(&line);
+                    out.push('\n');
+                }
+            }
+        }
+        out
+    };
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/x-ndjson"),
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+async fn ws_handler(ws: WebSocketUpgrade, State(engine): State<Arc<SharedEngine>>) -> Response {
+    ws.on_upgrade(move |socket| serve_ws(socket, engine))
+}
+
+async fn serve_ws(socket: WebSocket, engine: Arc<SharedEngine>) {
+    let (mut sink, mut stream) = socket.split();
+
+    // Atomically subscribe and snapshot the current board under `board_state` (released BEFORE
+    // the async WebSocket send) so an earlier broadcast keyframe cannot arrive after hydration.
+    let (mut rx, kf) = engine.subscribe_with_keyframe(unix_us_now());
+    if sink
+        .send(Message::Binary((*kf).clone().into()))
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    let (direct_tx, mut direct_rx) = mpsc::channel::<Message>(64);
+    let writer_engine = Arc::clone(&engine);
+    let writer = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                Some(msg) = direct_rx.recv() => {
+                    if sink.send(msg).await.is_err() {
+                        break;
+                    }
+                }
+                res = rx.recv() => {
+                    match res {
+                        Ok(bytes) => {
+                            if sink.send(Message::Binary((*bytes).clone().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            let now_us = unix_us_now();
+                            let gap = StreamFrame {
+                                mode: writer_engine.current_mode(),
+                                flags: writer_engine.stream_flags(),
+                                seq: 0,
+                                base_us: now_us,
+                                payload: StreamPayload::Gap {
+                                    from_seq: 0,
+                                    to_seq: skipped,
+                                    dropped_records: (skipped as u32).saturating_mul(50),
+                                },
+                            };
+                            if sink.send(Message::Binary(gap.encode().into())).await.is_err() {
+                                break;
+                            }
+                            // Atomically rebase the broadcast receiver and snapshot current board
+                            // state so lagged viewers jump cleanly past historical backlog frames.
+                            let (new_rx, resync) = writer_engine.subscribe_with_keyframe(now_us);
+                            rx = new_rx;
+                            if sink.send(Message::Binary((*resync).clone().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    });
+
+    while let Some(Ok(msg)) = stream.next().await {
+        let Message::Text(text) = msg else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        match val.get("type").and_then(|v| v.as_str()) {
+            Some("sync") => {
+                let id = val.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                let t_client = val
+                    .get("t_client_ms")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let reply = serde_json::json!({
+                    "type": "sync_reply",
+                    "id": id,
+                    "t_client_ms": t_client,
+                    "t_coord_ms": unix_ms_now(),
+                });
+                let _ = direct_tx.try_send(Message::Text(reply.to_string().into()));
+            }
+            Some("mode") => {
+                if let Some(m) = val.get("mode").and_then(|v| v.as_str()) {
+                    let parsed = match m {
+                        "ping" => Some(StartsMode::Ping),
+                        "remember" => Some(StartsMode::Remember),
+                        "show" => Some(StartsMode::Show),
+                        _ => None,
+                    };
+                    if let Some(mode) = parsed {
+                        engine.set_mode(mode);
+                    }
+                }
+            }
+            Some("scene") => {
+                if let Some(id) = val.get("scene_id").and_then(|v| v.as_u64()) {
+                    engine.set_scene(id as u16);
+                }
+            }
+            Some("ram_disk") => {
+                if let Some(on) = val.get("enabled").and_then(|v| v.as_bool()) {
+                    engine.ram_disk.store(on, Ordering::Relaxed);
+                    engine.mark_keyframe_dirty();
+                }
+            }
+            Some("audio_sync") => {
+                if let Some(on) = val.get("enabled").and_then(|v| v.as_bool()) {
+                    engine.audio_sync.store(on, Ordering::Relaxed);
+                    engine.mark_keyframe_dirty();
+                }
+            }
+            Some("inject_color") => {
+                let tile = val.get("tile").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+                let r = val.get("r").and_then(|v| v.as_u64()).unwrap_or(245) as u8;
+                let g = val.get("g").and_then(|v| v.as_u64()).unwrap_or(166) as u8;
+                let b = val.get("b").and_then(|v| v.as_u64()).unwrap_or(35) as u8;
+                let glyph = val.get("glyph").and_then(|v| v.as_u64()).unwrap_or(32) as u8;
+                if (tile as usize) < BOARD_TILES {
+                    if engine.current_mode() == StartsMode::Remember {
+                        let fallback = engine.vm_seq.load(Ordering::Relaxed) as usize;
+                        engine.queue_remember_color(tile, fallback, (r, g, b));
+                    } else {
+                        let mut q = engine.injected_tiles.lock().unwrap();
+                        if q.len() < 1024 {
+                            q.push_back(TileTarget {
+                                tile,
+                                r,
+                                g,
+                                b,
+                                glyph,
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    writer.abort();
+}
+
+fn build_router(engine: Arc<SharedEngine>) -> Router {
+    Router::new()
+        .route("/starts/v1", get(ws_handler))
+        .route("/starts/audit", get(audit_handler))
+        .route("/healthz", get(|| async { "ok" }))
+        .with_state(engine)
+}
+
+pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
+    if args.snapshot.is_none() && args.sim_unix_sock.is_none() {
+        bail!("--snapshot <tag> (or --sim-unix-sock <path> for tests) is required");
+    }
+    let stores_raw = if args.stores.is_empty() {
+        vec![crate::paths::data_dir()]
+    } else {
+        args.stores.clone()
+    };
+    let stores: Vec<(PathBuf, Arc<Semaphore>)> = stores_raw
+        .into_iter()
+        .map(|p| {
+            (
+                p,
+                Arc::new(Semaphore::new(args.max_inflight_per_store.max(1))),
+            )
+        })
+        .collect();
+
+    if let Some(mem_dir) = &args.remember_memory_dir {
+        crate::paths::ensure_dir(mem_dir)
+            .with_context(|| format!("create --remember-memory-dir {}", mem_dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(mem_dir, std::fs::Permissions::from_mode(0o700))
+                .with_context(|| {
+                    format!("chmod 0700 --remember-memory-dir {}", mem_dir.display())
+                })?;
+        }
+    }
+    let remember_store = args
+        .remember_store
+        .unwrap_or_else(|| stores.last().unwrap().0.clone());
+    let remember_store = if remember_store.is_absolute() {
+        remember_store
+    } else {
+        std::env::current_dir()
+            .context("resolve current directory for remember store")?
+            .join(remember_store)
+    };
+    let remember_owner_dir = crate::reclaim::owner_dir_in(&remember_store)
+        .with_context(|| format!("open reclaim owner dir in {}", remember_store.display()))?;
+    // Reclaim any Remember checkpoints (and their external tmpfs memory files) abandoned by a
+    // previously stopped or SIGKILLed starts-demo process before starting a new run.
+    let _ = crate::reclaim::reclaim_abandoned_in(&remember_owner_dir).await;
+    let remember_sem = Arc::new(Semaphore::new(args.max_inflight_per_store.clamp(1, 12)));
+    let fcvm_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("fcvm"));
+    let engine =
+        SharedEngine::new_with_simulated(stores.len().max(1) as u16, args.sim_unix_sock.is_some());
+    let run_id = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
+    let remember_owner_id = format!("starts-demo-{run_id}");
+    let remember_owner = crate::reclaim::Owner::begin_in(&remember_owner_dir, &remember_owner_id)
+        .with_context(|| format!("begin reclaim owner {remember_owner_id}"))?;
+    let cfg = Arc::new(WorkerConfig {
+        fcvm_bin,
+        run_id,
+        snapshot: args.snapshot,
+        stores,
+        remember_store,
+        remember_sem,
+        remember_memory_dir: args.remember_memory_dir,
+        remember_owner_id,
+        remember_owner: Some(remember_owner),
+        sim_unix_sock: args.sim_unix_sock,
+        lease_ms: args.lease_ms,
+        guest_key: DEFAULT_GUEST_KEY,
+    });
+
+    let (rec_tx, rec_rx) = mpsc::channel(4096);
+    tokio::spawn(run_aggregator(Arc::clone(&engine), rec_rx));
+    tokio::spawn(run_launcher(Arc::clone(&engine), cfg, args.rate, rec_tx));
+
+    let listener = tokio::net::TcpListener::bind(&args.listen)
+        .await
+        .with_context(|| format!("bind {}", args.listen))?;
+    let local = listener.local_addr()?;
+    info!(%local, rate = args.rate, "starts-demo server listening");
+    axum::serve(listener, build_router(engine))
+        .await
+        .context("serving starts-demo")?;
+    warn!("starts-demo exited");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_cfg(
+        dir: &Path,
+        sim_sock: Option<PathBuf>,
+        max_inflight: usize,
+        lease_ms: u64,
+    ) -> Arc<WorkerConfig> {
+        let run_id = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
+        let owner_id = format!("starts-demo-{run_id}");
+        let owner_dir = crate::reclaim::owner_dir_in(dir).unwrap();
+        let owner = crate::reclaim::Owner::begin_in(&owner_dir, &owner_id).unwrap();
+        Arc::new(WorkerConfig {
+            fcvm_bin: PathBuf::from("fcvm"),
+            run_id,
+            snapshot: None,
+            stores: vec![(dir.to_path_buf(), Arc::new(Semaphore::new(max_inflight)))],
+            remember_store: dir.to_path_buf(),
+            remember_sem: Arc::new(Semaphore::new(4)),
+            remember_memory_dir: None,
+            remember_owner_id: owner_id,
+            remember_owner: Some(owner),
+            sim_unix_sock: sim_sock,
+            lease_ms,
+            guest_key: DEFAULT_GUEST_KEY,
+        })
+    }
+
+    #[tokio::test]
+    async fn real_guest_rpc_and_binary_stream_produce_verified_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("guest.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let state = Arc::new(Mutex::new(GuestState::new(DEFAULT_GUEST_KEY, 9001)));
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; GUEST_FRAME_LEN];
+                    while stream.read_exact(&mut buf).await.is_ok() {
+                        let Ok(req) = GuestReq::decode(&buf) else {
+                            break;
+                        };
+                        let reply = st.lock().unwrap().handle(req, 100, None);
+                        if stream.write_all(&reply.encode()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let engine = SharedEngine::new(1);
+        let cfg = test_cfg(dir.path(), Some(sock), 8, 2000);
+
+        let (rec_tx, rec_rx) = mpsc::channel(256);
+        let agg = tokio::spawn(run_aggregator(Arc::clone(&engine), rec_rx));
+        let mut sub = engine.tx.subscribe();
+
+        let mut rr = 0usize;
+        for i in 0..20u16 {
+            let (slot, permit) = try_acquire_store_permit(&cfg, &mut rr).unwrap();
+            let done = execute_real_vm_cycle(
+                &engine,
+                &cfg,
+                slot,
+                permit,
+                engine.current_board_rev(),
+                TileTarget {
+                    tile: i,
+                    r: 245,
+                    g: 166,
+                    b: 35,
+                    glyph: b'A',
+                },
+                u32::from(i) + 1,
+                engine.next_nonce(),
+                false,
+            )
+            .await;
+            assert_ne!(done.rec.flags & REC_FLAG_VERIFIED_MAC, 0);
+            assert_eq!(done.rec.flags & REC_FLAG_FAILED, 0);
+            rec_tx.send(done).await.unwrap();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_tick = false;
+        while Instant::now() < deadline {
+            let raw = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+                .await
+                .expect("timed out waiting for FSTR tick")
+                .unwrap();
+            let frame = StreamFrame::decode(&raw).unwrap();
+            if let StreamPayload::Tick(recs) = frame.payload {
+                assert!(!recs.is_empty());
+                assert!(recs.iter().all(|r| (r.flags & REC_FLAG_VERIFIED_MAC) != 0));
+                saw_tick = true;
+                break;
+            }
+        }
+        assert!(saw_tick, "expected Tick frame within 2 s");
+
+        agg.abort();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn aggregator_buckets_straddling_records_into_their_pong_second() {
+        let engine = SharedEngine::new(1);
+        let (rec_tx, rec_rx) = mpsc::channel(32);
+        let agg = tokio::spawn(run_aggregator(Arc::clone(&engine), rec_rx));
+        let mut sub = engine.tx.subscribe();
+
+        loop {
+            let sub_us = unix_us_now() % 1_000_000;
+            if (75_000..150_000).contains(&sub_us) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let now_us = unix_us_now();
+        let prev_sec = (now_us / 1_000_000) - 1;
+        let target_pong_us = prev_sec * 1_000_000 + 950_000;
+        let rec = VmRecord {
+            tile: 7,
+            r: 235,
+            g: 75,
+            b: 65,
+            glyph: b'7',
+            host_idx: 0,
+            flags: REC_FLAG_VERIFIED_MAC,
+            vm_seq: 42,
+            gen: 1,
+            t_start_du: 0,
+            d_ready_us: 250,
+            d_ping_us: 0,
+            d_pong_us: 250,
+            d_gone_us: 1_000,
+            mac_tag: 0xdead_beef,
+            nonce_lo: 0x1234_5678,
+        };
+        let late_rec = CompletedVm {
+            t_start_us: target_pong_us - 500,
+            board_rev: engine.current_board_rev(),
+            beat_err_us: None,
+            rec,
+            _teardown_guard: Some(engine.begin_teardown(prev_sec)),
+        };
+        rec_tx.send(late_rec).await.unwrap();
+
+        let mut client_buckets: BTreeMap<u64, (Digest64, u32)> = BTreeMap::new();
+        let mut saw_late_rec_in_summary = false;
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < deadline {
+            let Ok(Ok(raw)) = tokio::time::timeout(Duration::from_millis(200), sub.recv()).await
+            else {
+                continue;
+            };
+            let frame = StreamFrame::decode(&raw).unwrap();
+            match frame.payload {
+                StreamPayload::Tick(recs) => {
+                    for r in recs {
+                        let start_to_pong = u64::from(r.d_ready_us)
+                            + u64::from(r.d_ping_us)
+                            + u64::from(r.d_pong_us);
+                        let t_pong_us =
+                            (frame.base_us as i64 + i64::from(r.t_start_du) + start_to_pong as i64)
+                                .max(0) as u64;
+                        let sec = t_pong_us / 1_000_000;
+                        let entry = client_buckets
+                            .entry(sec)
+                            .or_insert_with(|| (Digest64::new(), 0));
+                        entry.0.update_record(&r);
+                        entry.1 += 1;
+                    }
+                }
+                StreamPayload::SecondSummary(s) => {
+                    if let Some((d, cnt)) = client_buckets.get(&s.sec_unix) {
+                        assert_eq!(s.verified_count, *cnt);
+                        assert_eq!(s.digest_fnv64, d.finish());
+                        if s.sec_unix == prev_sec && *cnt == 1 {
+                            saw_late_rec_in_summary = true;
+                        }
+                    } else if s.verified_count > 0 {
+                        panic!(
+                            "summary for sec {} had {} records not seen by client",
+                            s.sec_unix, s.verified_count
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_late_rec_in_summary);
+        agg.abort();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn spawned_children_die_when_parent_exits() {
+        // On Linux PR_SET_PDEATHSIG fires when the spawning OS thread exits. Spawning `sleep 30`
+        // from a short-lived thread with `arm_pdeathsig` must deliver SIGTERM immediately when
+        // that thread returns (without `arm_pdeathsig`, `sleep 30` would remain alive past 1 s).
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = tokio::runtime::Handle::current();
+        std::thread::spawn(move || {
+            let _guard = handle.enter();
+            let mut cmd = Command::new("sleep");
+            cmd.arg("30");
+            arm_pdeathsig(&mut cmd, libc::SIGTERM);
+            let child = cmd.spawn().unwrap();
+            tx.send(child).unwrap();
+        })
+        .join()
+        .unwrap();
+
+        let mut child = rx.recv().unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(2), child.wait())
+            .await
+            .expect("child armed with arm_pdeathsig survived spawning thread exit")
+            .unwrap();
+        assert!(
+            !status.success(),
+            "expected SIGTERM exit from PR_SET_PDEATHSIG, got {status:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn try_acquire_store_permit_skips_when_all_stores_saturated() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_cfg(dir.path(), None, 2, 1000);
+        let mut rr = 0usize;
+        let p1 = try_acquire_store_permit(&cfg, &mut rr);
+        let p2 = try_acquire_store_permit(&cfg, &mut rr);
+        let p3 = try_acquire_store_permit(&cfg, &mut rr);
+        assert!(p1.is_some());
+        assert!(p2.is_some());
+        assert!(
+            p3.is_none(),
+            "expected None when all store credits are held"
+        );
+        drop(p1);
+        assert!(try_acquire_store_permit(&cfg, &mut rr).is_some());
+    }
+
+    #[test]
+    fn vm_record_preserves_durations_above_655ms_and_matches_pong_bucket() {
+        let t_start_us = 1_700_000_000_300_000u64; // sec S + 300 ms
+        let rec = VmRecord {
+            tile: 10,
+            r: 1,
+            g: 2,
+            b: 3,
+            glyph: b'Z',
+            host_idx: 0,
+            flags: REC_FLAG_VERIFIED_MAC,
+            vm_seq: 1,
+            gen: 1,
+            t_start_du: 0,
+            d_ready_us: 1_100_000, // 1.1 s (> 655.35 ms old u16 cap)
+            d_ping_us: 0,
+            d_pong_us: 120_000, // 120 ms (> 65.535 ms old u16 cap)
+            d_gone_us: 900_000,
+            mac_tag: 1,
+            nonce_lo: 2,
+        };
+        let mut bytes = Vec::new();
+        rec.write_to(&mut bytes);
+        let decoded = VmRecord::read_from(&bytes).unwrap();
+        assert_eq!(decoded, rec);
+        // 1_700_000_000.300s + 1.100s + 0.120s = 1_700_000_001.520s -> sec S+1.
+        assert_eq!(record_pong_sec(t_start_us, &decoded), 1_700_000_001);
+    }
+
+    #[tokio::test]
+    async fn injected_remember_color_is_retained_while_lineage_mutex_is_held() {
+        let engine = SharedEngine::new(1);
+        let tile = remember_tile_index(3);
+        let lin_mutex = Arc::new(tokio::sync::Mutex::new(()));
+        let _held = lin_mutex.lock().await;
+
+        // Viewer injects color while lineage 3's mutex is held by an in-flight restore/snapshot.
+        engine.queue_remember_color(tile, 0, (12, 34, 56));
+        drop(_held);
+
+        assert_eq!(engine.take_remember_color(3), Some((12, 34, 56)));
+        assert_eq!(engine.take_remember_color(3), None);
+    }
+
+    #[tokio::test]
+    async fn teardown_guard_in_completed_vm_blocks_close_until_aggregator_accounts_record() {
+        let engine = SharedEngine::new(1);
+        let (tx, mut rx) = mpsc::channel(4);
+        let sec = 1_700_000_050u64;
+        let done = CompletedVm {
+            t_start_us: sec * 1_000_000 + 500_000,
+            board_rev: 1,
+            beat_err_us: None,
+            rec: failed_record(
+                TileTarget {
+                    tile: 1,
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    glyph: b' ',
+                },
+                1,
+                0,
+                1,
+            ),
+            _teardown_guard: Some(engine.begin_teardown(sec)),
+        };
+        tx.send(done).await.unwrap();
+        // Even after send completes, the guard inside CompletedVm keeps `sec` protected.
+        assert!(engine.has_active_teardown_at_or_before(sec));
+        let popped = rx.recv().await.unwrap();
+        assert!(engine.has_active_teardown_at_or_before(sec));
+        drop(popped);
+        assert!(!engine.has_active_teardown_at_or_before(sec));
+    }
+
+    #[tokio::test]
+    async fn aggregator_counts_delayed_failure_in_open_second_without_leaking_closed_bucket() {
+        let engine = SharedEngine::new(1);
+        let (rec_tx, rec_rx) = mpsc::channel(16);
+        let agg = tokio::spawn(run_aggregator(Arc::clone(&engine), rec_rx));
+        let mut sub = engine.tx.subscribe();
+
+        // Send a delayed failure whose start timestamp was 5 seconds in the past (already closed).
+        let old_start_us = unix_us_now().saturating_sub(5_000_000);
+        let done = CompletedVm {
+            t_start_us: old_start_us,
+            board_rev: engine.current_board_rev(),
+            beat_err_us: None,
+            rec: failed_record(
+                TileTarget {
+                    tile: 2,
+                    r: 1,
+                    g: 2,
+                    b: 3,
+                    glyph: b'X',
+                },
+                9,
+                0,
+                99,
+            ),
+            _teardown_guard: None,
+        };
+        rec_tx.send(done).await.unwrap();
+
+        let mut saw_failed_summary = false;
+        let deadline = Instant::now() + Duration::from_millis(2000);
+        while Instant::now() < deadline {
+            if let Ok(Ok(raw)) = tokio::time::timeout(Duration::from_millis(200), sub.recv()).await
+            {
+                if let Ok(StreamFrame {
+                    payload: StreamPayload::SecondSummary(s),
+                    ..
+                }) = StreamFrame::decode(&raw)
+                {
+                    if s.failed_count == 1 {
+                        saw_failed_summary = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_failed_summary,
+            "delayed failure should be counted in an open summary"
+        );
+        agg.abort();
+    }
+
+    #[tokio::test]
+    async fn expired_lease_rejects_late_reply_and_emits_failed_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("slow.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let state = Arc::new(Mutex::new(GuestState::new(DEFAULT_GUEST_KEY, 9002)));
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; GUEST_FRAME_LEN];
+                if stream.read_exact(&mut buf).await.is_ok() {
+                    // Sleep longer than the 50 ms lease before replying.
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    let req = GuestReq::decode(&buf).unwrap();
+                    let reply = state.lock().unwrap().handle(req, 100, None);
+                    let _ = stream.write_all(&reply.encode()).await;
+                }
+            }
+        });
+
+        let engine = SharedEngine::new(1);
+        let cfg = test_cfg(dir.path(), Some(sock), 4, 50);
+        let mut rr = 0usize;
+        let (slot, permit) = try_acquire_store_permit(&cfg, &mut rr).unwrap();
+        let done = execute_real_vm_cycle(
+            &engine,
+            &cfg,
+            slot,
+            permit,
+            engine.current_board_rev(),
+            TileTarget {
+                tile: 4,
+                r: 255,
+                g: 0,
+                b: 0,
+                glyph: b'!',
+            },
+            1,
+            engine.next_nonce(),
+            false,
+        )
+        .await;
+        assert_ne!(done.rec.flags & REC_FLAG_FAILED, 0);
+        assert_eq!(done.rec.flags & REC_FLAG_VERIFIED_MAC, 0);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn reap_child_on_timeout_terminates_and_waits_for_helper() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30").kill_on_drop(true);
+        arm_pdeathsig(&mut cmd, libc::SIGTERM);
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id().unwrap();
+
+        let status = wait_child_with_timeout(&mut child, Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert!(status.is_none(), "expected timeout");
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "helper pid {pid} should be terminated and reaped before returning"
+        );
+    }
+
+    #[test]
+    fn remember_next_snapshot_tag_is_distinct_per_generation_and_run_and_preserves_base() {
+        let base = "starts-base";
+        let g1_a = remember_gen_tag(base, "aaaa1111", 4, 1);
+        let g2_a = remember_gen_tag(base, "aaaa1111", 4, 2);
+        let g3_a = remember_gen_tag(base, "aaaa1111", 4, 3);
+        let g4_a = remember_gen_tag(base, "aaaa1111", 4, 4);
+        let g1_b = remember_gen_tag(base, "bbbb2222", 4, 1);
+        assert_ne!(g1_a, base);
+        assert_ne!(g2_a, base);
+        assert_ne!(g1_a, g2_a);
+        assert_eq!(g3_a, g1_a, "generations alternate across two bounded slots");
+        assert_eq!(g4_a, g2_a, "generations alternate across two bounded slots");
+        assert_ne!(g1_a, g1_b);
+        assert!(is_owned_remember_tag(base, "aaaa1111", &g1_a));
+        assert!(!is_owned_remember_tag(base, "aaaa1111", base));
+        assert!(!is_owned_remember_tag(base, "aaaa1111", &g1_b));
+
+        // Even a 128-byte base tag stays strictly within the 128-byte snapshot name limit
+        // and distinct long bases with the same prefix do not collide.
+        let long_a = format!("{}-a", "x".repeat(126));
+        let long_b = format!("{}-b", "x".repeat(126));
+        assert_eq!(long_a.len(), 128);
+        let tag_a = remember_gen_tag(&long_a, "aaaa1111", 35, 1);
+        let tag_b = remember_gen_tag(&long_b, "aaaa1111", 35, 1);
+        assert!(
+            tag_a.len() <= 128,
+            "generated tag {} exceeds 128 bytes ({})",
+            tag_a,
+            tag_a.len()
+        );
+        assert_ne!(tag_a, tag_b);
+        assert!(is_owned_remember_tag(&long_a, "aaaa1111", &tag_a));
+        assert!(!is_owned_remember_tag(&long_b, "aaaa1111", &tag_a));
+    }
+
+    #[tokio::test]
+    async fn sim_remember_lineages_verify_get_before_set_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SharedEngine::new(1);
+        let cfg = test_cfg(dir.path(), Some(dir.path().join("unused.sock")), 4, 2000);
+
+        let lin0 = Arc::new(tokio::sync::Mutex::new(RememberLineage {
+            idx: 0,
+            tile: remember_tile_index(0),
+            snapshot_tag: "base".into(),
+            base_tag: "base".into(),
+            gen: 0,
+            r: 0,
+            g: 0,
+            b: 0,
+            disk_persisted: false,
+            chain: CHAIN_ZERO,
+            last_pid: 0,
+            prev_pid: 0,
+            sim_checkpoint: None,
+            sim_drop_next_set_reply: false,
+        }));
+        let lin1 = Arc::new(tokio::sync::Mutex::new(RememberLineage {
+            idx: 1,
+            tile: remember_tile_index(1),
+            snapshot_tag: "base".into(),
+            base_tag: "base".into(),
+            gen: 0,
+            r: 0,
+            g: 0,
+            b: 0,
+            disk_persisted: false,
+            chain: CHAIN_ZERO,
+            last_pid: 0,
+            prev_pid: 0,
+            sim_checkpoint: None,
+            sim_drop_next_set_reply: false,
+        }));
+
+        for expected_gen in 1..=3u32 {
+            let p0 = cfg.remember_sem.clone().try_acquire_owned().unwrap();
+            let p1 = cfg.remember_sem.clone().try_acquire_owned().unwrap();
+            let (d0, d1) = tokio::join!(
+                execute_remember_step(
+                    &engine,
+                    &cfg,
+                    p0,
+                    lin0.clone().lock_owned().await,
+                    1,
+                    expected_gen * 10,
+                    engine.next_nonce(),
+                    engine.next_nonce(),
+                    true,
+                ),
+                execute_remember_step(
+                    &engine,
+                    &cfg,
+                    p1,
+                    lin1.clone().lock_owned().await,
+                    1,
+                    expected_gen * 10 + 1,
+                    engine.next_nonce(),
+                    engine.next_nonce(),
+                    true,
+                ),
+            );
+            for d in [d0, d1] {
+                assert_ne!(d.rec.flags & REC_FLAG_VERIFIED_MAC, 0);
+                assert_ne!(d.rec.flags & REC_FLAG_REMEMBER_GET_OK, 0);
+                assert_ne!(d.rec.flags & REC_FLAG_DISK_VERIFIED, 0);
+                assert_eq!(d.rec.gen, expected_gen);
+            }
+        }
+        assert_ne!(lin0.lock().await.chain, lin1.lock().await.chain);
+    }
+
+    #[tokio::test]
+    async fn stale_board_rev_completion_updates_audit_without_overwriting_new_scene() {
+        let engine = SharedEngine::new(1);
+        let (rec_tx, rec_rx) = mpsc::channel(16);
+        let agg = tokio::spawn(run_aggregator(Arc::clone(&engine), rec_rx));
+        let mut sub = engine.tx.subscribe();
+
+        let old_rev = engine.current_board_rev();
+        // Paint tile 5 green in the current board, then switch scene (advancing board_rev).
+        {
+            let mut st = engine.board_state.lock().unwrap();
+            st.board[5 * 4] = 46;
+            st.board[5 * 4 + 1] = 196;
+            st.board[5 * 4 + 2] = 134;
+            st.board[5 * 4 + 3] = b'G';
+        }
+        assert!(engine.set_scene(1));
+
+        let now_us = unix_us_now();
+        let stale = CompletedVm {
+            t_start_us: now_us.saturating_sub(1_000),
+            board_rev: old_rev,
+            beat_err_us: None,
+            rec: VmRecord {
+                tile: 5,
+                r: 235,
+                g: 75,
+                b: 65,
+                glyph: b'R',
+                host_idx: 0,
+                flags: REC_FLAG_VERIFIED_MAC,
+                vm_seq: 77,
+                gen: 1,
+                t_start_du: 0,
+                d_ready_us: 500,
+                d_ping_us: 0,
+                d_pong_us: 100,
+                d_gone_us: 200,
+                mac_tag: 0xabcd,
+                nonce_lo: 0x1234,
+            },
+            _teardown_guard: None,
+        };
+        rec_tx.send(stale).await.unwrap();
+
+        let mut saw_keyframe_green = false;
+        let mut saw_stale_tick = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && (!saw_keyframe_green || !saw_stale_tick) {
+            let raw = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+                .await
+                .expect("frame timeout")
+                .unwrap();
+            let frame = StreamFrame::decode(&raw).unwrap();
+            match frame.payload {
+                StreamPayload::Keyframe { board, .. } => {
+                    assert_eq!(
+                        (
+                            board[5 * 4],
+                            board[5 * 4 + 1],
+                            board[5 * 4 + 2],
+                            board[5 * 4 + 3]
+                        ),
+                        (46, 196, 134, b'G'),
+                        "transition keyframe must never contain superseded receipt pixels"
+                    );
+                    saw_keyframe_green = true;
+                }
+                StreamPayload::Tick(recs) => {
+                    assert_eq!(recs.len(), 1);
+                    assert_ne!(recs[0].flags & REC_FLAG_STALE_BOARD, 0);
+                    saw_stale_tick = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_keyframe_green && saw_stale_tick);
+        // Server board tile 5 must still hold the newer scene's green pixel, not stale red.
+        let b = engine.board_copy();
+        assert_eq!(
+            (b[5 * 4], b[5 * 4 + 1], b[5 * 4 + 2], b[5 * 4 + 3]),
+            (46, 196, 134, b'G')
+        );
+        agg.abort();
+    }
+
+    #[test]
+    fn launcher_pacing_honors_rates_below_20_per_second() {
+        for rate in [1u32, 5, 19, 20, 60] {
+            let mut accum = 0u32;
+            let mut total = 0u32;
+            let mut zero_ticks = 0u32;
+            for _ in 0..20 {
+                let c = tick_dispatch_count(rate, &mut accum);
+                if c == 0 {
+                    zero_ticks += 1;
+                }
+                total += c;
+            }
+            assert_eq!(
+                total, rate,
+                "rate={rate} should dispatch exactly {rate}/s over 20 ticks"
+            );
+            if rate < 20 {
+                assert!(zero_ticks > 0, "rate={rate} must emit zero-launch ticks");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn beat_armed_cycle_holds_until_beat_boundary_and_reports_measured_beat_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("beat.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let state = Arc::new(Mutex::new(GuestState::new(DEFAULT_GUEST_KEY, 9003)));
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; GUEST_FRAME_LEN];
+                if stream.read_exact(&mut buf).await.is_ok() {
+                    // Introduce a known 25 ms guest response delay AFTER PING fires at the beat
+                    // boundary so the real beat error is independently known to be >= 20,000 us.
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    let req = GuestReq::decode(&buf).unwrap();
+                    let reply = state.lock().unwrap().handle(req, 100, None);
+                    let _ = stream.write_all(&reply.encode()).await;
+                }
+            }
+        });
+
+        let engine = SharedEngine::new(1);
+        let cfg = test_cfg(dir.path(), Some(sock), 4, 2000);
+        // Start with at least 150 ms before the next 500 ms beat boundary so our independent
+        // expected beat target matches the boundary selected by `execute_real_vm_cycle`.
+        let t_before_us = loop {
+            let now = unix_us_now();
+            if now % BEAT_PERIOD_US < BEAT_PERIOD_US - 150_000 {
+                break now;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let expected_beat_target = next_beat_target_us(t_before_us, BEAT_PERIOD_US);
+
+        let mut rr = 0usize;
+        let (slot, permit) = try_acquire_store_permit(&cfg, &mut rr).unwrap();
+        let done = execute_real_vm_cycle(
+            &engine,
+            &cfg,
+            slot,
+            permit,
+            engine.current_board_rev(),
+            TileTarget {
+                tile: 12,
+                r: 245,
+                g: 166,
+                b: 35,
+                glyph: b'*',
+            },
+            1,
+            engine.next_nonce(),
+            true,
+        )
+        .await;
+        assert_ne!(done.rec.flags & REC_FLAG_VERIFIED_MAC, 0);
+        assert_ne!(done.rec.flags & REC_FLAG_BEAT_ARMED, 0);
+        assert!(
+            done.rec.d_ping_us > 0,
+            "armed cycle must hold until beat boundary"
+        );
+        let t_pong_us = done.t_start_us
+            + u64::from(done.rec.d_ready_us)
+            + u64::from(done.rec.d_ping_us)
+            + u64::from(done.rec.d_pong_us);
+        let independent_expected_err = (t_pong_us as i64 - expected_beat_target as i64)
+            .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        assert!(
+            independent_expected_err >= 20_000,
+            "25 ms post-beat guest delay must produce a nonzero beat error >= 20,000 us, got {independent_expected_err}"
+        );
+        let measured_err = done
+            .beat_err_us
+            .expect("armed cycle must measure beat error");
+        assert_eq!(
+            measured_err, independent_expected_err,
+            "worker beat_err_us must match independent (t_pong_us - beat_target_us)"
+        );
+
+        // Verify SecBucket reports the exact independent expected beat error rather than masking
+        // it with synthetic samples or trusting an unchecked worker value.
+        let mut bucket = SecBucket::new();
+        bucket.beat_errs.push(measured_err);
+        let summary = bucket.into_summary(1_700_000_000, 1, 1);
+        assert_eq!(summary.beat_err_p50_us, independent_expected_err);
+        assert_eq!(summary.beat_err_p99_us, independent_expected_err);
+        server_task.abort();
+    }
+
+    #[test]
+    fn sec_bucket_reports_exact_single_beat_error_and_magnitude_percentiles() {
+        let mut single = SecBucket::new();
+        single.beat_errs.push(-735);
+        let s1 = single.into_summary(1_700_000_000, 1, 1);
+        assert_eq!(s1.beat_err_p50_us, -735);
+        assert_eq!(s1.beat_err_p99_us, -735);
+
+        let mut multi = SecBucket::new();
+        multi.beat_errs.push(420);
+        multi.beat_errs.push(-1500);
+        multi.beat_errs.push(100);
+        let s2 = multi.into_summary(1_700_000_001, 1, 1);
+        assert_eq!(s2.beat_err_p50_us, 420);
+        assert_eq!(s2.beat_err_p99_us, -1500);
+    }
+
+    #[test]
+    fn repeated_mode_and_scene_selections_keep_board_rev_unchanged() {
+        let engine = SharedEngine::new(1);
+        let rev0 = engine.current_board_rev();
+        assert!(!engine.set_mode(StartsMode::Ping));
+        assert!(!engine.set_scene(0));
+        assert_eq!(engine.current_board_rev(), rev0);
+
+        assert!(engine.set_mode(StartsMode::Show));
+        let rev1 = engine.current_board_rev();
+        assert_eq!(rev1, rev0 + 1);
+        assert!(!engine.set_mode(StartsMode::Show));
+        assert_eq!(engine.current_board_rev(), rev1);
+
+        assert!(engine.set_scene(4));
+        let rev2 = engine.current_board_rev();
+        assert_eq!(rev2, rev1 + 1);
+        assert!(!engine.set_scene(4));
+        assert_eq!(engine.current_board_rev(), rev2);
+    }
+
+    #[test]
+    fn show_session_rebuilds_paint_deltas_after_leaving_and_returning() {
+        let mut show = ShowSessionState::new();
+        let paint_base = render_scene_frame(4, 0);
+        // Enter Paint (scene 4, rev 2) on a board already matching Paint -> no pending deltas.
+        show.refresh(2, 4, &paint_base, 20);
+        assert!(show.pending.is_empty());
+
+        // Switch to Ping (rev 3) which mutates tile 10, then return to Show/Paint (rev 4).
+        let mut mutated = paint_base.clone();
+        mutated[10 * 4] = 235;
+        mutated[10 * 4 + 1] = 75;
+        mutated[10 * 4 + 2] = 65;
+        show.refresh(4, 4, &mutated, 20);
+        assert!(
+            show.pending.iter().any(|t| t.tile == 10),
+            "returning to Show/Paint with a new board_rev must rebuild deltas for tiles changed by Ping"
+        );
+    }
+
+    #[tokio::test]
+    async fn sim_remember_remains_retryable_after_unacknowledged_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SharedEngine::new(1);
+        let cfg = test_cfg(dir.path(), Some(dir.path().join("unused.sock")), 4, 2000);
+        let tile = remember_tile_index(0);
+        let lin = Arc::new(tokio::sync::Mutex::new(RememberLineage {
+            idx: 0,
+            tile,
+            snapshot_tag: "base".into(),
+            base_tag: "base".into(),
+            gen: 0,
+            r: 0,
+            g: 0,
+            b: 0,
+            disk_persisted: false,
+            chain: CHAIN_ZERO,
+            last_pid: 0,
+            prev_pid: 0,
+            sim_checkpoint: None,
+            sim_drop_next_set_reply: false,
+        }));
+
+        // Gen 1 commits normally (with disk persistence).
+        let p1 = cfg.remember_sem.clone().try_acquire_owned().unwrap();
+        let d1 = execute_remember_step(
+            &engine,
+            &cfg,
+            p1,
+            lin.clone().lock_owned().await,
+            1,
+            1,
+            engine.next_nonce(),
+            engine.next_nonce(),
+            true,
+        )
+        .await;
+        assert_ne!(d1.rec.flags & REC_FLAG_VERIFIED_MAC, 0);
+        assert_eq!(lin.lock().await.gen, 1);
+
+        // Gen 2 attempt: queue a custom viewer color, let guest process SET, then drop SET reply.
+        engine.queue_remember_color(tile, 0, (99, 88, 77));
+        lin.lock().await.sim_drop_next_set_reply = true;
+        let p2 = cfg.remember_sem.clone().try_acquire_owned().unwrap();
+        let d2 = execute_remember_step(
+            &engine,
+            &cfg,
+            p2,
+            lin.clone().lock_owned().await,
+            1,
+            2,
+            engine.next_nonce(),
+            engine.next_nonce(),
+            true,
+        )
+        .await;
+        assert_ne!(d2.rec.flags & REC_FLAG_FAILED, 0);
+        assert_eq!(lin.lock().await.gen, 1);
+
+        // Retry gen 2: committed state must still be at gen 1 and the queued color must still
+        // be present so the retry succeeds with (99, 88, 77) and verified disk continuity.
+        let p3 = cfg.remember_sem.clone().try_acquire_owned().unwrap();
+        let d3 = execute_remember_step(
+            &engine,
+            &cfg,
+            p3,
+            lin.clone().lock_owned().await,
+            1,
+            3,
+            engine.next_nonce(),
+            engine.next_nonce(),
+            true,
+        )
+        .await;
+        assert_ne!(d3.rec.flags & REC_FLAG_VERIFIED_MAC, 0);
+        assert_ne!(d3.rec.flags & REC_FLAG_REMEMBER_GET_OK, 0);
+        assert_ne!(d3.rec.flags & REC_FLAG_DISK_VERIFIED, 0);
+        assert_eq!(d3.rec.gen, 2);
+        assert_eq!((d3.rec.r, d3.rec.g, d3.rec.b), (99, 88, 77));
+        assert_eq!(lin.lock().await.gen, 2);
+    }
+
+    #[tokio::test]
+    async fn server_board_preserves_latest_pong_ordering_over_late_teardown() {
+        let engine = SharedEngine::new(1);
+        let (rec_tx, rec_rx) = mpsc::channel(16);
+        let agg = tokio::spawn(run_aggregator(Arc::clone(&engine), rec_rx));
+        let mut sub = engine.tx.subscribe();
+
+        let rev = engine.current_board_rev();
+        let now_us = unix_us_now();
+        // Newer PONG (green, vm_seq=20, t_pong = now - 50ms) arrives FIRST.
+        let newer = CompletedVm {
+            t_start_us: now_us.saturating_sub(51_000),
+            board_rev: rev,
+            beat_err_us: None,
+            rec: VmRecord {
+                tile: 5,
+                r: 46,
+                g: 196,
+                b: 134,
+                glyph: b'G',
+                host_idx: 0,
+                flags: REC_FLAG_VERIFIED_MAC,
+                vm_seq: 20,
+                gen: 1,
+                t_start_du: 0,
+                d_ready_us: 900,
+                d_ping_us: 0,
+                d_pong_us: 100,
+                d_gone_us: 500,
+                mac_tag: 0x1111,
+                nonce_lo: 0x2222,
+            },
+            _teardown_guard: None,
+        };
+        // Older PONG (red, vm_seq=10, t_pong = now - 90ms) arrives SECOND after slow teardown.
+        let older = CompletedVm {
+            t_start_us: now_us.saturating_sub(91_000),
+            board_rev: rev,
+            beat_err_us: None,
+            rec: VmRecord {
+                tile: 5,
+                r: 235,
+                g: 75,
+                b: 65,
+                glyph: b'R',
+                host_idx: 0,
+                flags: REC_FLAG_VERIFIED_MAC,
+                vm_seq: 10,
+                gen: 1,
+                t_start_du: 0,
+                d_ready_us: 900,
+                d_ping_us: 0,
+                d_pong_us: 100,
+                d_gone_us: 45_000,
+                mac_tag: 0x3333,
+                nonce_lo: 0x4444,
+            },
+            _teardown_guard: None,
+        };
+        rec_tx.send(newer).await.unwrap();
+        rec_tx.send(older).await.unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_tick = false;
+        while Instant::now() < deadline {
+            let raw = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+                .await
+                .expect("tick timeout")
+                .unwrap();
+            let frame = StreamFrame::decode(&raw).unwrap();
+            if let StreamPayload::Tick(recs) = frame.payload {
+                assert_eq!(recs.len(), 2);
+                let green = recs.iter().find(|r| r.vm_seq == 20).unwrap();
+                let red = recs.iter().find(|r| r.vm_seq == 10).unwrap();
+                assert_eq!(green.flags & REC_FLAG_STALE_BOARD, 0);
+                assert_ne!(
+                    red.flags & REC_FLAG_STALE_BOARD,
+                    0,
+                    "losing older receipt must be marked REC_FLAG_STALE_BOARD before Tick/audit/digest"
+                );
+                saw_tick = true;
+                break;
+            }
+        }
+        assert!(saw_tick, "expected Tick frame with both receipts");
+
+        let b = engine.board_copy();
+        assert_eq!(
+            (b[5 * 4], b[5 * 4 + 1], b[5 * 4 + 2], b[5 * 4 + 3]),
+            (46, 196, 134, b'G'),
+            "older PONG with slower teardown must not overwrite newer tile color on server board"
+        );
+        let audit_count: usize = engine
+            .audit_by_sec
+            .lock()
+            .unwrap()
+            .values()
+            .map(Vec::len)
+            .sum();
+        assert_eq!(
+            audit_count, 2,
+            "both verified receipts must remain in audit"
+        );
+        agg.abort();
+    }
+
+    #[test]
+    fn show_session_retries_failed_paint_deltas_with_bound_and_never_relaunches_succeeded() {
+        let mut show = ShowSessionState::new();
+        let paint_base = render_scene_frame(4, 0);
+        show.refresh(2, 4, &paint_base, 20);
+        let target = TileTarget {
+            tile: 15,
+            r: 235,
+            g: 75,
+            b: 65,
+            glyph: b' ',
+        };
+        show.enqueue_paint(target);
+
+        // Attempt 1 fails -> tile re-enqueues for retry.
+        let t1 = show.pop_next(true).expect("initial paint target");
+        assert_eq!(t1.tile, 15);
+        assert!(
+            show.pop_next(true).is_none(),
+            "in-flight tile must not duplicate"
+        );
+        show.record_paint_outcome(2, 15, (t1.r, t1.g, t1.b, t1.glyph), false);
+        let t2 = show.pop_next(true).expect("failed paint tile must retry");
+        assert_eq!(t2.tile, 15);
+
+        // Attempt 2 succeeds -> tile is removed and never relaunched.
+        show.record_paint_outcome(2, 15, (t2.r, t2.g, t2.b, t2.glyph), true);
+        assert!(show.pop_next(true).is_none());
+
+        // Sustained failures on tile 16 stop after MAX_PAINT_RETRIES.
+        let t_fail = TileTarget {
+            tile: 16,
+            r: 42,
+            g: 168,
+            b: 224,
+            glyph: b' ',
+        };
+        show.enqueue_paint(t_fail);
+        for _ in 0..MAX_PAINT_RETRIES {
+            let t = show.pop_next(true).expect("retry within bound");
+            show.record_paint_outcome(2, 16, (t.r, t.g, t.b, t.glyph), false);
+        }
+        assert!(
+            show.pop_next(true).is_none(),
+            "paint retries must be strictly bounded"
+        );
+    }
+
+    #[tokio::test]
+    async fn sim_remember_snapshot_fails_when_persisted_disk_file_is_unreadable() {
+        let cp = SimRememberCheckpoint {
+            state: GuestState::new(DEFAULT_GUEST_KEY, 9999),
+            disk_bytes: None,
+        };
+        let staged = SimRememberGuest::from_checkpoint(&cp, false).unwrap();
+        // Without persistence requested, missing state_file is valid.
+        let ok_cp = staged.snapshot(false).unwrap();
+        assert!(ok_cp.disk_bytes.is_none());
+        // With persistence requested, missing/unreadable state_file must fail rather than
+        // silently committing None.
+        assert!(staged.snapshot(true).is_err());
+    }
+
+    #[tokio::test]
+    async fn subscribe_with_keyframe_orders_hydration_with_broadcast_publication() {
+        let engine = SharedEngine::new(1);
+        engine.mark_keyframe_dirty();
+        let (_rec_tx, rec_rx) = mpsc::channel(4);
+        let agg = tokio::spawn(run_aggregator(Arc::clone(&engine), rec_rx));
+        // Let the dirty Ping keyframe publish, then switch to Show and subscribe atomically.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(engine.set_mode(StartsMode::Show));
+        let (mut rx, kf_bytes) = engine.subscribe_with_keyframe(unix_us_now());
+        let kf = StreamFrame::decode(&kf_bytes).unwrap();
+        assert_eq!(kf.mode, StartsMode::Show);
+        // Any subsequent broadcast received by `rx` must be Show, never an older Ping keyframe.
+        if let Ok(Ok(raw)) = tokio::time::timeout(Duration::from_millis(120), rx.recv()).await {
+            let next = StreamFrame::decode(&raw).unwrap();
+            assert_eq!(next.mode, StartsMode::Show);
+        }
+        agg.abort();
+    }
+
+    #[tokio::test]
+    async fn remember_injected_color_is_preserved_when_step_fails_before_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SharedEngine::new(1);
+        let cfg = Arc::new(WorkerConfig {
+            fcvm_bin: PathBuf::from("/nonexistent/fcvm-starts-red-test"),
+            run_id: "testrun0".to_string(),
+            snapshot: None,
+            stores: vec![(dir.path().to_path_buf(), Arc::new(Semaphore::new(4)))],
+            remember_store: dir.path().to_path_buf(),
+            remember_sem: Arc::new(Semaphore::new(4)),
+            remember_memory_dir: None,
+            remember_owner_id: "starts-demo-testrun0".to_string(),
+            remember_owner: None,
+            sim_unix_sock: None,
+            lease_ms: 500,
+            guest_key: DEFAULT_GUEST_KEY,
+        });
+
+        let tile = remember_tile_index(0);
+        engine.queue_remember_color(tile, 0, (11, 22, 33));
+        let lin = Arc::new(tokio::sync::Mutex::new(RememberLineage {
+            idx: 0,
+            tile,
+            snapshot_tag: "base".into(),
+            base_tag: "base".into(),
+            gen: 0,
+            r: 0,
+            g: 0,
+            b: 0,
+            disk_persisted: false,
+            chain: CHAIN_ZERO,
+            last_pid: 0,
+            prev_pid: 0,
+            sim_checkpoint: None,
+            sim_drop_next_set_reply: false,
+        }));
+        let permit = cfg.remember_sem.clone().try_acquire_owned().unwrap();
+        let done = execute_remember_step(
+            &engine,
+            &cfg,
+            permit,
+            lin.clone().lock_owned().await,
+            1,
+            1,
+            engine.next_nonce(),
+            engine.next_nonce(),
+            true,
+        )
+        .await;
+        assert_ne!(done.rec.flags & REC_FLAG_FAILED, 0);
+        assert_eq!(
+            engine.take_remember_color(0),
+            Some((11, 22, 33)),
+            "queued Remember color must survive a failed restore attempt"
+        );
+
+        // If a newer click replaced the queued color before the failed attempt rolled back,
+        // restoring must NOT overwrite the newer click.
+        engine.queue_remember_color(tile, 0, (77, 88, 99));
+        engine.restore_remember_color_if_empty(0, (11, 22, 33));
+        assert_eq!(engine.take_remember_color(0), Some((77, 88, 99)));
+    }
+
+    #[tokio::test]
+    async fn remember_checkpoints_are_reclaimed_after_owner_death_including_linked_memory() {
+        let store = tempfile::tempdir().unwrap();
+        let mem_dir = tempfile::tempdir().unwrap();
+        let snaps_dir = store.path().join("snapshots");
+        let base_dir = snaps_dir.join("starts-base");
+        std::fs::create_dir_all(&base_dir).unwrap();
+
+        let owner_dir = crate::reclaim::owner_dir_in(store.path()).unwrap();
+        let cfg = test_cfg(store.path(), None, 4, 2000);
+
+        let make_checkpoint = |tag: &str, mem_name: &str| -> (PathBuf, PathBuf) {
+            let dir = snaps_dir.join(tag);
+            std::fs::create_dir_all(&dir).unwrap();
+            let ext_mem = mem_dir.path().join(mem_name);
+            std::fs::write(&ext_mem, b"fake-memory-pages").unwrap();
+            std::os::unix::fs::symlink(
+                &ext_mem,
+                dir.join(crate::storage::snapshot::SNAPSHOT_MEMORY_FILE),
+            )
+            .unwrap();
+            (dir, ext_mem)
+        };
+
+        // Record generation 1 before creating it, then verify a reclaim sweep while the owner
+        // is alive leaves live checkpoints untouched.
+        let g1_tag = remember_gen_tag("starts-base", &cfg.run_id, 0, 1);
+        cfg.record_remember_checkpoint(&g1_tag).unwrap();
+        let (g1_dir, g1_mem) = make_checkpoint(
+            &g1_tag,
+            &format!("{}g1.bin", crate::storage::disk::LINKED_MEMORY_PREFIX),
+        );
+        let live_sweep = crate::reclaim::reclaim_abandoned_in(&owner_dir).await;
+        assert_eq!(live_sweep.owners, 0);
+        assert!(g1_dir.exists());
+        assert!(g1_mem.exists());
+
+        // Advance to generation 2 and retire generation 1; generation 2 stays registered on the
+        // owner for owner-death reclamation.
+        let g2_tag = remember_gen_tag("starts-base", &cfg.run_id, 0, 2);
+        cfg.record_remember_checkpoint(&g2_tag).unwrap();
+        let (g2_dir, g2_mem) = make_checkpoint(
+            &g2_tag,
+            &format!("{}g2.bin", crate::storage::disk::LINKED_MEMORY_PREFIX),
+        );
+        cfg.retire_remember_checkpoint(&g1_tag).await;
+        assert!(
+            !g1_dir.exists(),
+            "retired generation 1 snapshot must be gone"
+        );
+        assert!(
+            !g1_mem.exists(),
+            "retired generation 1 linked memory must be gone"
+        );
+        assert!(g2_dir.exists());
+        assert!(g2_mem.exists());
+
+        // Drop `cfg` without completing its owner (same kernel effect as SIGKILL releasing the
+        // owner's flock while leaving the JSON record on disk).
+        drop(cfg);
+
+        // Next reclaim sweep must remove the retained final-generation checkpoint AND its
+        // external linked memory file, while leaving the shared base snapshot intact.
+        let after_death = crate::reclaim::reclaim_abandoned_in(&owner_dir).await;
+        assert_eq!(after_death.owners, 1);
+        assert!(
+            !g2_dir.exists(),
+            "final-generation Remember snapshot must be reclaimed after owner death"
+        );
+        assert!(
+            !g2_mem.exists(),
+            "linked external tmpfs memory file must be reclaimed after owner death"
+        );
+        assert!(
+            base_dir.exists(),
+            "shared base snapshot must never be touched by owner-death reclaim"
+        );
+    }
+
+    #[test]
+    fn simulated_stream_flag_and_remember_board_clear() {
+        let live = SharedEngine::new(1);
+        assert_eq!(live.stream_flags() & STREAM_FLAG_SIMULATED, 0);
+
+        let sim = SharedEngine::new_with_simulated(1, true);
+        assert_ne!(sim.stream_flags() & STREAM_FLAG_SIMULATED, 0);
+
+        // Dirty tile 5 (non-lineage) in Ping mode, then switch to Remember and verify it clears.
+        {
+            let mut st = sim.board_state.lock().unwrap();
+            st.board[5 * 4] = 245;
+            st.board[5 * 4 + 1] = 165;
+            st.board[5 * 4 + 2] = 36;
+            st.board[5 * 4 + 3] = b'9';
+        }
+        assert!(sim.set_mode(StartsMode::Remember));
+        let board = sim.board_copy();
+        assert_eq!(&board[5 * 4..5 * 4 + 4], &[22, 24, 28, b' ']);
+    }
+
+    #[tokio::test]
+    async fn lag_resync_rebases_broadcast_receiver_so_historical_frames_are_not_replayed() {
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+        let engine = SharedEngine::new(1);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            async move {
+                let _ = axum::serve(listener, build_router(engine)).await;
+            }
+        });
+
+        let (mut ws, _) = crate::tls_provider::ws_connect(format!("ws://{addr}/starts/v1"))
+            .await
+            .unwrap();
+
+        // Drain the initial hydration keyframe.
+        let init_msg = ws.next().await.unwrap().unwrap();
+        let WsMsg::Binary(init_bytes) = init_msg else {
+            panic!("expected initial binary keyframe");
+        };
+        let init_frame = StreamFrame::decode(&init_bytes).unwrap();
+        assert!(matches!(init_frame.payload, StreamPayload::Keyframe { .. }));
+
+        // Hold `board_state` out of the writer's way? No: send >512 historical frames synchronously
+        // while `ws` is not reading fast enough, overflowing the 512-slot broadcast ring buffer so
+        // the server writer hits `RecvError::Lagged`.
+        for seq in 1..=700u64 {
+            let f = StreamFrame {
+                mode: StartsMode::Ping,
+                flags: 0,
+                seq,
+                base_us: 1_000_000 + seq * 1000,
+                payload: StreamPayload::Tick(Vec::new()),
+            };
+            let _ = engine.tx.send(Arc::new(f.encode()));
+        }
+
+        // Read frames until we see Gap followed by the authoritative resync Keyframe.
+        let mut saw_gap = false;
+        let mut saw_resync_kf = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !saw_resync_kf {
+            let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let WsMsg::Binary(bytes) = msg else {
+                continue;
+            };
+            let frame = StreamFrame::decode(&bytes).unwrap();
+            match frame.payload {
+                StreamPayload::Gap { .. } => saw_gap = true,
+                StreamPayload::Keyframe { .. } if saw_gap => saw_resync_kf = true,
+                _ => {}
+            }
+        }
+        assert!(
+            saw_gap,
+            "expected Gap frame after overflowing broadcast channel"
+        );
+        assert!(
+            saw_resync_kf,
+            "expected authoritative resync Keyframe after Gap"
+        );
+
+        // Now broadcast a single new post-resync frame (seq = 9001).
+        let fresh = StreamFrame {
+            mode: StartsMode::Ping,
+            flags: 0,
+            seq: 9001,
+            base_us: 5_000_000,
+            payload: StreamPayload::Tick(Vec::new()),
+        };
+        let _ = engine.tx.send(Arc::new(fresh.encode()));
+
+        // The very next frame received after the resync Keyframe MUST be seq 9001, NOT a
+        // historical frame (seq <= 700) drained from an un-rebased broadcast receiver.
+        let next_msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let WsMsg::Binary(next_bytes) = next_msg else {
+            panic!("expected binary frame after resync keyframe");
+        };
+        let next_frame = StreamFrame::decode(&next_bytes).unwrap();
+        assert_eq!(
+            next_frame.seq, 9001,
+            "lag resync must rebase broadcast receiver instead of replaying historical seq {}",
+            next_frame.seq
+        );
+
+        server.abort();
+    }
+}
