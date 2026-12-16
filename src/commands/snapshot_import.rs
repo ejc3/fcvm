@@ -154,6 +154,7 @@ use crate::cli::SnapshotImportArgs;
 use crate::hypervisor::Backend;
 use crate::paths;
 use crate::setup::StoreTemp;
+use crate::storage::arrival;
 use crate::storage::disk::{clear_staging, create_dir_or_subvolume, remove_snapshot_dir};
 use crate::storage::inode_flags::is_nodatacow;
 use crate::storage::pmem_store::{PmemStore, StagedEntry};
@@ -200,6 +201,16 @@ pub(crate) enum ArchiveInput<R> {
 enum ArchiveFiles<R: Read> {
     Packed(Box<ArchiveReader<BufReader<R>>>),
     Unpacked(Box<UnpackedArchive>),
+}
+
+impl<R: Read> ArchiveFiles<R> {
+    /// Whether another process is still filling one of the files.
+    fn has_arriving(&self) -> Result<bool> {
+        match self {
+            Self::Unpacked(unpacked) => unpacked.has_arriving(),
+            Self::Packed(_) => Ok(false),
+        }
+    }
 }
 
 /// The file at a byte offset, with a position of its own.
@@ -492,12 +503,26 @@ where
     // What a create makes: the directory and its disk directory are subvolumes where the
     // store can make them, so the snapshot is deleted and its disks are cloned as a
     // created one's are.
-    create_dir_or_subvolume(staging)
-        .await
-        .context("creating the staging directory")?;
-    create_dir_or_subvolume(&snapshot_disk_dir(staging))
-        .await
-        .context("creating the staged snapshot's disk directory")?;
+    //
+    // A disk that is still arriving is moved here as it is, and a rename does not cross into a
+    // subvolume, so its snapshot gets plain directories.
+    let arriving = files.has_arriving()?;
+    for (dir, what) in [
+        (staging.to_path_buf(), "staging directory"),
+        (
+            snapshot_disk_dir(staging),
+            "staged snapshot's disk directory",
+        ),
+    ] {
+        if arriving {
+            crate::paths::ensure_dir_async(&dir)
+                .await
+                .map_err(Into::into)
+        } else {
+            create_dir_or_subvolume(&dir).await
+        }
+        .with_context(|| format!("creating the {what}"))?;
+    }
 
     let tag = archive.manifest.tag.clone();
     let config = archive.config.clone();
@@ -922,6 +947,8 @@ fn plan_image_disk(host: &ImportHost, described: &ManifestExternal) -> Result<bo
     let disk = &described.path;
     image_of_disk(host, described)?;
     match std::fs::symlink_metadata(disk) {
+        // Whoever fills it may be gone, so the archive's copy takes its place.
+        Ok(_) if arrival::is_incomplete(disk)? => Ok(true),
         Ok(found) => {
             check_present_image_disk(
                 described,
@@ -1223,8 +1250,11 @@ fn settle_image_disk(
     let digest = image_of_disk(host, described)?;
     if let Some((temp, file)) = &staged {
         crate::setup::give_store_fd_to(file, temp.path(), crate::setup::sudo_invoker());
-        file.sync_all()
-            .with_context(|| format!("syncing {}", temp.path().display()))?;
+        // A disk that is still arriving cannot survive a crash whole, synced or not.
+        if !arrival::is_incomplete(temp.path())? {
+            file.sync_all()
+                .with_context(|| format!("syncing {}", temp.path().display()))?;
+        }
     }
     let _lock = crate::commands::podman::lock_image_cache_entries(&host.image_cache_dir, digest)
         .with_context(|| format!("locking the image of the image disk {}", dest.display()))?;
@@ -1250,7 +1280,22 @@ fn settle_image_disk(
         return Ok(false);
     };
 
-    let published = match std::fs::hard_link(temp.path(), dest) {
+    arrival::discard_incomplete(dest)?;
+    let mut arriving = false;
+    let linked = if std::fs::symlink_metadata(dest).is_ok() {
+        Err(std::io::ErrorKind::AlreadyExists.into())
+    } else {
+        if arrival::is_incomplete(temp.path())? {
+            if let Some(sha256) = &described.sha256 {
+                arrival::declare(dest, &format!("sha256:{sha256}"))
+                    .with_context(|| format!("recording the digest of {}", dest.display()))?;
+            }
+            arriving = arrival::move_table(temp.path(), dest, |from, to| std::fs::rename(from, to))
+                .with_context(|| format!("moving the table of the pieces of {}", dest.display()))?;
+        }
+        std::fs::hard_link(temp.path(), dest)
+    };
+    let published = match linked {
         Ok(()) => {
             if let Some(parent) = dest.parent() {
                 File::open(parent)
@@ -1259,7 +1304,7 @@ fn settle_image_disk(
             }
             // The digest of the bytes as they were written is the recorded identity
             // (`stage_external`), so the first restore need not read the disk to learn it.
-            if let Some(sha256) = &described.sha256 {
+            if let Some(sha256) = described.sha256.as_ref().filter(|_| !arriving) {
                 if let Err(error) = crate::utils::remember_image_disk_digest(
                     dest,
                     &file,
@@ -1275,7 +1320,7 @@ fn settle_image_disk(
             }
             true
         }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && !arriving => {
             info!(
                 path = %dest.display(),
                 "the image disk appeared on this host while its archive was imported; it is \
@@ -1523,8 +1568,15 @@ fn move_file(from: &Path, to: &Path) -> Result<()> {
         "{} already exists",
         to.display()
     );
+    let arriving = arrival::is_incomplete(from)?;
+    if arriving {
+        arrival::move_table(from, to, |from, to| std::fs::rename(from, to))
+            .with_context(context)?;
+    }
     match std::fs::rename(from, to) {
-        Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
+        // Whoever fills a file that is still arriving holds it open, so it has to stay the
+        // same file.
+        Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices && !arriving => {
             crate::storage::disk::reflink_file(from, to).and_then(|()| std::fs::remove_file(from))
         }
         renamed => renamed,
@@ -1669,7 +1721,10 @@ fn stage_files<R: Read + Send>(
     // the sidecar with the rest of the directory.
     let working_set = install_working_set(staging, archive, archived_set);
 
-    super::podman::sync_generation(staging).context("syncing the staged snapshot")?;
+    // One whose disk is still arriving cannot survive a crash whole, synced or not.
+    if !arrival::is_incomplete(&snapshot_disk_dir(staging).join(SNAPSHOT_DISK_FILE))? {
+        super::podman::sync_generation(staging).context("syncing the staged snapshot")?;
+    }
     let externals = archive
         .externals
         .iter()
@@ -3792,6 +3847,99 @@ mod tests {
         assert!(!fake.dir().exists() && !staging_of(&fake).exists());
     }
 
+    /// Launches read a Docker archive in the image cache without asking whether it is whole, so an
+    /// import takes none that is still arriving, and no other file that nobody asks about.
+    #[tokio::test]
+    async fn only_the_root_disk_and_a_storage_image_may_arrive() {
+        let (fake, externals) = fake_snapshot_with_externals();
+        let archived = fake.image_cache().join("0123456789abcdef.docker.tar");
+        std::fs::rename(&externals.image_disk, &archived).unwrap();
+        fake.edit_config(|config| {
+            config.metadata.image_disk_path = Some(archived.clone());
+            config.metadata.image_disk_identity = None;
+        });
+        let archive = export_of(&fake).await;
+        std::fs::remove_dir_all(fake.dir()).unwrap();
+        std::fs::remove_file(&archived).unwrap();
+        let unpacked = fake.root.path().join("unpacked");
+        crate::storage::unpacked_archive::unpack(&archive, &unpacked);
+        for name in ["external/0", "snapshot/vmstate.bin", "snapshot/memory.bin"] {
+            let table = arrival::table_of(&unpacked.join(name));
+            std::fs::write(&table, [0; 8]).unwrap();
+            let input = ArchiveInput::<std::io::Empty>::Unpacked(unpacked.clone());
+            let error = super::import_snapshot(&host_of(&fake), input)
+                .await
+                .unwrap_err();
+            let error = format!("{error:#}");
+            assert!(
+                error.contains(name) && error.contains("still arriving"),
+                "{error}"
+            );
+            assert!(!archived.exists() && !fake.dir().exists() && !staging_of(&fake).exists());
+            std::fs::remove_file(&table).unwrap();
+        }
+    }
+
+    /// An image disk that lacks pieces is one this host does not have: whoever filled it may be
+    /// gone, and its missing pieces with it. An import puts its own in its place, whole or
+    /// arriving, also when the incomplete one comes while the import waits for the lock.
+    #[tokio::test]
+    async fn an_incomplete_image_disk_is_replaced() {
+        for (arriving, meanwhile) in [(false, false), (false, true), (true, false), (true, true)] {
+            let what = format!("arriving {arriving}, meanwhile {meanwhile}");
+            let (fake, externals, archive) = exported_with_externals().await;
+            let dest = externals.image_disk.clone();
+            let bytes = std::fs::read(&dest).unwrap();
+            let digest = crate::utils::image_disk_digest(&dest).unwrap();
+            std::fs::remove_file(&dest).unwrap();
+            let unpacked = fake.root.path().join("unpacked");
+            crate::storage::unpacked_archive::unpack(&archive, &unpacked);
+            if arriving {
+                let table = arrival::table_of(&unpacked.join("external/0"));
+                std::fs::write(table, "this import's table").unwrap();
+            }
+            let abandon = || {
+                std::fs::write(&dest, vec![0; bytes.len()]).unwrap();
+                std::fs::write(arrival::table_of(&dest), "the table of another").unwrap();
+                arrival::declare(&dest, "sha256:another").unwrap();
+            };
+            if !meanwhile {
+                abandon();
+            }
+
+            let name = dest.file_name().unwrap().to_str().unwrap();
+            let lock_path = fake
+                .image_cache()
+                .join(format!("{}.lock", name.split('.').next().unwrap()));
+            let other = File::create(&lock_path).unwrap();
+            other.lock().unwrap();
+            let host = host_of(&fake);
+            let import = tokio::spawn(async move {
+                let input = ArchiveInput::<std::io::Empty>::Unpacked(unpacked);
+                super::import_snapshot(&host, input).await
+            });
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while flock_waiters(&lock_path) == 0 {
+                assert!(!import.is_finished() && Instant::now() < deadline, "{what}");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            if meanwhile {
+                abandon();
+            }
+            drop(other);
+
+            let imported = import.await.unwrap().unwrap();
+            assert!(imported.externals[0].installed, "{what}");
+            assert!(std::fs::read(&dest).unwrap() == bytes, "{what}");
+            crate::utils::verify_image_disk_identity(&dest, &digest).unwrap();
+            assert_eq!(
+                std::fs::read(arrival::table_of(&dest)).ok(),
+                arriving.then(|| b"this import's table".to_vec()),
+                "{what}"
+            );
+        }
+    }
+
     /// The staged disk is private until it is linked, and the larger the disk, the longer
     /// its flush. It is synced before the lock of its image is taken, so a launch of the
     /// image never waits behind that flush, and it is linked under the lock.
@@ -4880,8 +5028,9 @@ mod tests {
             "stage_and_publish",
             body_of(source, "async fn stage_and_publish<R>("),
             &[
-                "create_dir_or_subvolume(staging)",
-                "create_dir_or_subvolume(&snapshot_disk_dir(staging))",
+                "(staging.to_path_buf(), ",
+                "snapshot_disk_dir(staging),",
+                "create_dir_or_subvolume(",
                 "stage_files(",
             ],
         );
@@ -4908,9 +5057,16 @@ mod tests {
     }
 
     /// An archive unpacked into a directory installs what the archive itself does, and leaves
-    /// none of the snapshot's files behind.
+    /// none of the snapshot's files behind. A disk that is still arriving is installed as the
+    /// same file with its table, so whoever fills it goes on filling the installed one.
     #[tokio::test]
     async fn an_unpacked_archive_is_installed_by_moving_its_files() {
+        for arriving in [false, true] {
+            install_unpacked(arriving).await;
+        }
+    }
+
+    async fn install_unpacked(arriving: bool) {
         let (fake, externals) = fake_snapshot_with_externals();
         let before = image_of(&fake.dir());
         let archive = export_of(&fake).await;
@@ -4920,6 +5076,12 @@ mod tests {
         crate::storage::unpacked_archive::unpack(&archive, &unpacked);
         let inode = |path: &Path| std::fs::metadata(path).unwrap().ino();
         let image = inode(&unpacked.join("external/0"));
+        let disk = inode(&unpacked.join("snapshot/disk/disk.raw"));
+        if arriving {
+            for name in ["snapshot/disk/disk.raw", "external/0"] {
+                std::fs::write(arrival::table_of(&unpacked.join(name)), [0; 8]).unwrap();
+            }
+        }
 
         let input = ArchiveInput::<std::io::Empty>::Unpacked(unpacked.clone());
         let imported = super::import_snapshot(&host_of(&fake), input)
@@ -4928,11 +5090,25 @@ mod tests {
 
         assert_eq!(imported.tag, TAG);
         assert!(imported.externals.iter().all(|external| external.installed));
+        let installed_disk = fake.dir().join("disk/disk.raw");
+        let installed_image = &imported.externals[0].path;
         assert_eq!(
-            inode(&imported.externals[0].path),
+            inode(installed_image),
             image,
             "the image disk is the unpacked file, not a copy"
         );
+        assert!(
+            !arriving || inode(&installed_disk) == disk,
+            "the root disk was copied while it was arriving"
+        );
+        for path in [&installed_disk, installed_image] {
+            let table = arrival::table_of(path);
+            assert_eq!(table.exists(), arriving, "{}", table.display());
+            // The tables are not among the files compared below.
+            if arriving {
+                std::fs::remove_file(&table).unwrap();
+            }
+        }
         for name in [
             "snapshot/memory.bin",
             "snapshot/disk/disk.raw",
