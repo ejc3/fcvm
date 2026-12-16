@@ -2,6 +2,9 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use tokio::process::Command;
@@ -1007,6 +1010,38 @@ pub fn build_config_path_beside(exe: &Path) -> Option<PathBuf> {
     Some(exe.parent()?.join("build-config").join(CONFIG_FILE))
 }
 
+/// The file `make build` writes for the binary at `exe`, naming the checkout it built from.
+/// The binary holds no such path: with one compiled in, the same source built in two
+/// directories gave two different binaries.
+pub fn build_checkout_path_beside(exe: &Path) -> Option<PathBuf> {
+    Some(exe.parent()?.join("build-config").join("checkout"))
+}
+
+/// Record at `record` the checkout that holds `cwd`, or remove the record when none does.
+pub(super) fn record_checkout(record: &Path, cwd: &Path) -> Result<()> {
+    let Some(checkout) = super::kernel::checkout_above(cwd) else {
+        return match std::fs::remove_file(record) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(e).with_context(|| format!("removing {}", record.display()))
+            }
+            _ => Ok(()),
+        };
+    };
+    let dir = record.parent().context("the record has no directory")?;
+    // Renamed into place: a running fcvm reads the old record or the new one, never half.
+    let mut staged = tempfile::NamedTempFile::new_in(dir)
+        .with_context(|| format!("creating a file in {}", dir.display()))?;
+    staged.write_all(checkout.as_os_str().as_bytes())?;
+    // A temporary file is 0600, and `sudo fcvm` and other users read the config beside it.
+    staged
+        .as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o644))?;
+    staged
+        .persist(record)
+        .with_context(|| format!("writing {}", record.display()))?;
+    Ok(())
+}
+
 pub fn generate_config(force: bool, build_local: bool) -> Result<PathBuf> {
     let user_path = fcvm_config_dir()?.join(CONFIG_FILE);
     if build_local {
@@ -1014,7 +1049,11 @@ pub fn generate_config(force: bool, build_local: bool) -> Result<PathBuf> {
         let path = build_config_path_beside(&exe).context("this binary has no directory")?;
         // A build must never turn a host's required confinement off, and the binary now
         // reads this file instead of the user-wide one.
-        write_config(&path, Some(&user_path), force)
+        let written = write_config(&path, Some(&user_path), force)?;
+        let record = build_checkout_path_beside(&exe).context("this binary has no directory")?;
+        let cwd = std::env::current_dir().context("finding the current directory")?;
+        record_checkout(&record, &cwd)?;
+        Ok(written)
     } else {
         write_config(&user_path, None, force)
     }
@@ -1068,7 +1107,6 @@ fn write_config(config_path: &Path, also_keep_from: Option<&Path>, force: bool) 
 /// 5. System config (/etc/fcvm/rootfs-config.toml)
 /// 6. Next to binary (development)
 ///    6b. Current working directory (for test runners like nextest)
-///    6c. CARGO_MANIFEST_DIR (debug builds only)
 /// 7. ERROR (no embedded fallback)
 pub fn find_config_file(explicit_path: Option<&str>) -> Result<PathBuf> {
     find_config_file_with(explicit_path, std::env::var_os("FCVM_CONFIG_DIR"))
@@ -1199,16 +1237,6 @@ fn find_config_file_for(
         let p = cwd.join(CONFIG_FILE);
         if p.exists() {
             return p.canonicalize().context("canonicalizing config path");
-        }
-    }
-
-    // 5c. Check CARGO_MANIFEST_DIR for development builds (debug only)
-    // In release builds (cargo install), this path would be stale and misleading
-    #[cfg(debug_assertions)]
-    {
-        let manifest_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(CONFIG_FILE);
-        if manifest_path.exists() {
-            return Ok(manifest_path);
         }
     }
 

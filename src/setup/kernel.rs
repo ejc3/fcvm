@@ -1,6 +1,8 @@
 use anyhow::{bail, Context, Result};
 use glob::glob;
 use sha2::{Digest, Sha256};
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
@@ -485,44 +487,44 @@ async fn ensure_custom_kernel(
 // Custom Kernel Helpers
 // ============================================================================
 
-/// Find the repo root by looking for Cargo.toml going up the directory tree.
+/// Whether `dir` is the root of an fcvm checkout.
+fn is_checkout(dir: &Path) -> bool {
+    dir.join("Cargo.toml").exists() && dir.join("rootfs-config.toml").exists()
+}
+
+/// The fcvm checkout that holds `dir`, if any.
+pub(crate) fn checkout_above(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors()
+        .find(|dir| is_checkout(dir))
+        .map(Path::to_path_buf)
+}
+
+/// The fcvm checkout to build from: the one that holds the current directory, or this
+/// binary's own.
 pub(crate) fn find_repo_root() -> Option<PathBuf> {
-    // Try CWD first
-    let mut dir = std::env::current_dir().ok()?;
-    loop {
-        if dir.join("Cargo.toml").exists() && dir.join("rootfs-config.toml").exists() {
-            return Some(dir);
-        }
-        if !dir.pop() {
-            break;
-        }
-    }
+    let cwd = std::env::current_dir().ok()?;
+    find_repo_root_from(&cwd, std::env::current_exe().ok().as_deref())
+}
 
-    // Try the repo path baked in at build time. This keeps locally-built
-    // binaries working when invoked from another directory while target/ is a
-    // symlink outside the repo (then /proc/self/exe resolves outside the repo
-    // and the executable-path fallback below cannot find Cargo.toml).
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if manifest_dir.join("Cargo.toml").exists() && manifest_dir.join("rootfs-config.toml").exists()
-    {
-        return Some(manifest_dir);
+fn find_repo_root_from(cwd: &Path, exe: Option<&Path>) -> Option<PathBuf> {
+    if let Some(root) = checkout_above(cwd) {
+        return Some(root);
     }
-
-    // Try relative to executable
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            // Check a few levels up from target/release/fcvm
-            for ancestor in exe_dir.ancestors().take(5) {
-                if ancestor.join("Cargo.toml").exists()
-                    && ancestor.join("rootfs-config.toml").exists()
-                {
-                    return Some(ancestor.to_path_buf());
-                }
-            }
-        }
+    // The checkout `make build` recorded beside the binary. `target/` can be a symlink out
+    // of the checkout, and then no directory above the executable is the checkout.
+    let exe = exe?;
+    let recorded = super::rootfs::build_checkout_path_beside(exe)
+        .and_then(|record| std::fs::read(record).ok())
+        .map(|path| PathBuf::from(OsString::from_vec(path)));
+    if let Some(root) = recorded.filter(|root| is_checkout(root)) {
+        return Some(root);
     }
-
-    None
+    // A few levels up from target/release/fcvm.
+    exe.parent()?
+        .ancestors()
+        .take(5)
+        .find(|dir| is_checkout(dir))
+        .map(Path::to_path_buf)
 }
 
 /// Compute SHA for custom kernel based on build inputs from profile config.
@@ -4692,6 +4694,47 @@ async fn update_grub_config_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A binary run from outside its checkout finds the checkout `make build` recorded beside
+    /// it, also when `target/` is a symlink out of the checkout. The current directory's
+    /// checkout comes first, and a record of a checkout that is gone names nothing.
+    #[test]
+    fn a_binary_finds_the_checkout_recorded_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = |name: &str| {
+            let root = dir.path().join(name);
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::write(root.join("Cargo.toml"), "").unwrap();
+            std::fs::write(root.join("rootfs-config.toml"), "").unwrap();
+            root
+        };
+        let (built, current) = (checkout("built"), checkout("current"));
+        let elsewhere = dir.path().join("elsewhere");
+        let exe = dir.path().join("targets/release/fcvm");
+        let record = crate::setup::rootfs::build_checkout_path_beside(&exe).unwrap();
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        assert_eq!(find_repo_root_from(&elsewhere, Some(&exe)), None);
+
+        crate::setup::rootfs::record_checkout(&record, &built.join("src")).unwrap();
+        assert_eq!(
+            find_repo_root_from(&elsewhere, Some(&exe)),
+            Some(built.clone())
+        );
+        assert_eq!(
+            find_repo_root_from(&current.join("src"), Some(&exe)),
+            Some(current)
+        );
+
+        std::fs::remove_file(built.join("Cargo.toml")).unwrap();
+        assert_eq!(find_repo_root_from(&elsewhere, Some(&exe)), None);
+
+        crate::setup::rootfs::record_checkout(&record, &elsewhere).unwrap();
+        assert!(
+            !record.exists(),
+            "a build outside a checkout kept an old record"
+        );
+    }
 
     /// A Firecracker of another commit than the confined policy's gets no filter: nothing
     /// is built or written beside it, so a confined launch finds no filter and refuses it.
