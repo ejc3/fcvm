@@ -51,25 +51,9 @@ fn read_u64(path: &Path) -> Result<u64> {
         .with_context(|| format!("parsing {}: {text:?}", path.display()))
 }
 
-/// Every process below `pid`, from `/proc/<pid>/task/*/children`.
+/// Every process below `pid`.
 fn descendants(pid: u32) -> Vec<u32> {
-    let mut found = Vec::new();
-    let mut queue = vec![pid];
-    while let Some(next) = queue.pop() {
-        let Ok(tasks) = std::fs::read_dir(format!("/proc/{next}/task")) else {
-            continue;
-        };
-        for task in tasks.flatten() {
-            let Ok(children) = std::fs::read_to_string(task.path().join("children")) else {
-                continue;
-            };
-            for child in children.split_whitespace().filter_map(|c| c.parse().ok()) {
-                found.push(child);
-                queue.push(child);
-            }
-        }
-    }
-    found
+    common::descendants_of(pid)
 }
 
 fn comm(pid: u32) -> String {

@@ -1106,12 +1106,9 @@ fn test_sigkill_reaps_a_namespace_pools_holders_and_pastas() -> Result<()> {
         std::thread::sleep(Duration::from_millis(50));
     }
     let mut children: Vec<(String, Tracked)> = Vec::new();
-    for task in std::fs::read_dir(format!("/proc/{pool_pid}/task"))?.flatten() {
-        let list = std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
-        for pid in list.split_whitespace().filter_map(|pid| pid.parse().ok()) {
-            if let Some(tracked) = Tracked::capture(pid) {
-                children.push((proc_comm(pid).unwrap_or_default(), tracked));
-            }
+    for pid in common::children_of(pool_pid) {
+        if let Some(tracked) = Tracked::capture(pid) {
+            children.push((proc_comm(pid).unwrap_or_default(), tracked));
         }
     }
     let holders = children
