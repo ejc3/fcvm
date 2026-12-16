@@ -384,6 +384,7 @@
       "fcvm": null
     },
     "starts": {
+      "host": "h1",
       "url": "wss://starts-h1-abcd1234.tiles.example.test/starts/v1",
       "v4_url": "wss://starts-h1-abcd1234-v4.tiles.example.test/starts/v1"
     },

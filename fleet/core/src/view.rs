@@ -516,6 +516,8 @@ pub struct View {
 #[derive(Debug, Clone, Serialize)]
 pub struct StartsView {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub v4_url: Option<String>,
@@ -938,7 +940,11 @@ fn starts_view(state: &State) -> Option<StartsView> {
         }
         let (url, v4_url) = host_starts_urls(state, h);
         if url.is_some() || v4_url.is_some() {
-            return Some(StartsView { url, v4_url });
+            return Some(StartsView {
+                host: Some(h.name.clone()),
+                url,
+                v4_url,
+            });
         }
     }
     None

@@ -1041,7 +1041,9 @@ class ViewerPathFlowTests(unittest.TestCase):
         tile = lambda i, **k: {"id": f"t:{i}", "slot": f"s-{i}", "half": "fcvm", "phase": "running",
                                "frame_url": "wss://x.tiles.fcvm.dev/frames", "frame_url_v4": None, **k}
         state = {"tiles": [tile(1)], "phones": {"tiles": [tile(2)]}, "windows": {"tiles": [tile(3, phase="restoring")]},
-                 "minecraft": {"tiles": [tile(4)]}, "potato": {"capacity": 4, "round": {"seq": 7}}}
+                 "minecraft": {"tiles": [tile(4)]}, "potato": {"capacity": 4, "round": {"seq": 7}},
+                 "starts": {"host": "i-0example0host00a", "url": "wss://starts-h1-abcd1234.fcvm.dev/starts/v1",
+                            "v4_url": "wss://starts-h1-abcd1234-v4.fcvm.dev/starts/v1"}}
         class Live:
             def __init__(self, *a, **k):
                 opened.append(self)
@@ -1108,7 +1110,7 @@ class ViewerPathFlowTests(unittest.TestCase):
     def test_every_mode_is_probed_after_it_settles_and_the_borrow_is_returned(self):
         failed, sent, probed, lines = self.run_flow()
         self.assertEqual(failed, 0, lines)
-        self.assertEqual(sorted(i for _, i, _, t in probed if not t), ["t:1", "t:2", "t:3", "t:4"])
+        self.assertEqual(sorted(i for _, i, _, t in probed if not t), ["starts", "t:1", "t:2", "t:3", "t:4"])
         self.assertEqual([(m, i, a) for m, i, a, t in probed if t], [("minecraft", "t:4", "tok")])
         self.assertEqual(sent, ["claim_minecraft", "release_minecraft"])
         self.assertTrue(any(l.get("mode") == "potato" and l.get("ok") for l in lines))
@@ -1651,8 +1653,70 @@ class AttributionTests(unittest.TestCase):
         # game's host is pinned by 33_potato.json's /view/potato/host checks: its final view is
         # after the host has gone.
         for kind in (("wall", "fcvm"), ("wall", "ec2"), ("wall", "lambda"), ("phones", "fcvm"),
-                     ("windows", "fcvm"), ("minecraft", "fcvm"), ("aggregate", "fcvm")):
+                     ("windows", "fcvm"), ("minecraft", "fcvm"), ("aggregate", "fcvm"), ("starts", "fcvm")):
             self.assertIn(kind, seen)
+
+    def test_starts_mode_is_discovered_and_probed_over_both_families(self):
+        self.assertIn("starts", smoke.MODES)
+        state = {
+            "starts": {
+                "host": "i-0example0host00a",
+                "url": "wss://starts-h1-abcd1234.fcvm.dev/starts/v1",
+                "v4_url": "wss://starts-h1-abcd1234-v4.fcvm.dev/starts/v1",
+            }
+        }
+        tiles = smoke.tiles_of(state, "starts")
+        self.assertIsNotNone(tiles)
+        self.assertEqual(len(tiles), 1)
+        half, tile = tiles[0]
+        self.assertEqual(half, "fcvm")
+        self.assertEqual(smoke.tile_attribution(tile), (["i-0example0host00a"], []))
+        # Both v6 and v4 URLs pass endpoint() validation against fleet/published-ports.json.
+        smoke.endpoint(tile["frame_url"], "starts", "v6", "fcvm")
+        smoke.endpoint(tile["frame_url_v4"], "starts", "v4", "fcvm")
+        # sweep_jobs automatically includes Starts when present even if modes omits it.
+        for family in ("v6", "v4"):
+            jobs, failed = smoke.sweep_jobs(state, ("wall",), family, None, "v-1", [])
+            self.assertTrue(any(j[0] == "starts" for j in jobs), (family, jobs))
+            self.assertEqual([f.mode for f in failed], ["wall"])
+        # Explicitly requesting starts when absent fails the sweep.
+        jobs, failed = smoke.sweep_jobs({}, ("starts",), "v4", None, "v-1", [])
+        self.assertEqual(jobs, [])
+        self.assertEqual([f.mode for f in failed], ["starts"])
+        # prove_starts validates FSTR keyframe + sync_reply + verified tick record, and rejects bad magic.
+        keyframe = (
+            b"FSTR"
+            + bytes([1, 1, 0, 0])
+            + struct.pack("<QQHHHH", 1, 1000, 40, 25, 0, 0)
+            + bytes(40 * 25 * 4)
+        )
+        rec = struct.pack("<HBBBBBBIIiIIIIII", 0, 10, 20, 30, 48, 0, 1, 1, 1, 0, 100, 50, 20, 10, 1, 1)
+        tick = b"FSTR" + bytes([1, 0, 0, 0]) + struct.pack("<QQH", 2, 2000, 1) + rec
+        sent = []
+        class FakeConn:
+            def __init__(self, msgs):
+                self._msgs = list(msgs)
+            def send(self, msg):
+                sent.append(msg)
+            def message(self, _deadline):
+                return self._msgs.pop(0)
+        detail = smoke.prove_starts(
+            FakeConn([
+                (2, keyframe),
+                (1, json.dumps({"type": "sync_reply", "id": 1, "t_client_ms": 0, "t_coord_ms": 2000}).encode()),
+                (2, tick),
+            ]),
+            time.monotonic() + 5,
+            smoke.Probe("starts", "starts", "v4"),
+        )
+        self.assertTrue(detail["verifiedRecords"] >= 1)
+        self.assertTrue(any(m.get("type") == "sync" for m in sent))
+        with self.assertRaises(smoke.InvalidViewerPayload):
+            smoke.prove_starts(
+                FakeConn([(2, b"BAD!" + bytes(32))]),
+                time.monotonic() + 5,
+                smoke.Probe("starts", "starts", "v4"),
+            )
 
     def test_the_summary_line_holds_digests_and_no_line_holds_an_id(self):
         clock, current = [0.0], [{"potato": {"capacity": 96, "host": "i-0example0host00b",

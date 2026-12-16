@@ -734,6 +734,7 @@ export interface Potato {
 
 /** Dual-stack viewer endpoints for Starts mode (`/starts/v1`), when a host serves it. */
 export interface StartsEndpoint {
+  host: string | null;
   url: string | null;
   v4_url: string | null;
 }
@@ -1653,6 +1654,7 @@ function parseState(o: Obj): FleetState {
     minecraft: parseMinecraft(o["minecraft"]),
     starts: isObj(o["starts"])
       ? {
+          host: strOrNull(o["starts"], "host", "starts"),
           url: strOrNull(o["starts"], "url", "starts"),
           v4_url: strOrNull(o["starts"], "v4_url", "starts"),
         }

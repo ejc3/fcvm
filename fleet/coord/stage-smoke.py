@@ -636,7 +636,7 @@ def prove_resolves(tile):
 # ---- The viewer path: every mode, every tile, one address family ---------------------------
 
 # The modes a viewer can open, and where the coordinator's state lists their tiles.
-MODES = ("wall", "phones", "windows", "minecraft", "potato")
+MODES = ("wall", "phones", "windows", "minecraft", "potato", "starts")
 # A picture whose luma spread (brightest less darkest, of 255) is below this is flat. A tile is
 # blank when every picture it sends within PROBE_SECONDS is flat. One flat picture is not enough:
 # the wall's scene fills tiles with one tone for seconds at a time. Measured on staging
@@ -695,6 +695,18 @@ def tiles_of(state, mode):
         return [(t.get("half"), t) for t in state.get("tiles") or []] or None
     if mode == "aggregate":
         return [(a.get("half"), a) for a in state.get("aggregates") or []]
+    if mode == "starts":
+        view = state.get("starts")
+        if not isinstance(view, dict) or not (view.get("url") or view.get("v4_url")):
+            return None
+        return [("fcvm", {
+            "id": "starts",
+            "half": "fcvm",
+            "phase": "running",
+            "host": view.get("host"),
+            "frame_url": view.get("url"),
+            "frame_url_v4": view.get("v4_url"),
+        })]
     view = state.get(mode)
     if not isinstance(view, dict) or not view.get("tiles"):
         return None
@@ -1027,6 +1039,60 @@ def drive_round_trip(connection, deadline, probe):
     raise TimeoutError("the server never acknowledged the driver")
 
 
+def prove_starts(connection, deadline, probe):
+    """A Starts split-flap socket (/starts/v1): its FSTR v1 keyframe, a sync round trip, and at
+    least one verified microVM receipt in a tick frame."""
+    probe.step = "starts keyframe"
+    saw_keyframe = False
+    saw_sync = False
+    verified = 0
+    while time.monotonic() < deadline:
+        opcode, payload = connection.message(deadline)
+        if opcode == 1:
+            try:
+                message = json.loads(payload)
+            except ValueError:
+                raise InvalidViewerPayload("a starts text message is not JSON")
+            if isinstance(message, dict) and message.get("type") == "sync_reply" and message.get("id") == 1:
+                saw_sync = True
+                if saw_keyframe and verified > 0:
+                    return {"verifiedRecords": verified}
+            continue
+        if opcode != 2:
+            continue
+        if len(payload) < 24 or payload[:4] != b"FSTR" or payload[4] != 1:
+            raise InvalidViewerPayload("the starts stream sent an invalid FSTR frame")
+        frame_type = payload[5]
+        if frame_type == 1:  # FRAME_KEYFRAME
+            if len(payload) < 32:
+                raise InvalidViewerPayload("the starts stream sent a truncated keyframe")
+            cols, rows, lcount, _scene = struct.unpack_from("<HHHH", payload, 24)
+            expected = 32 + cols * rows * 4 + lcount * 32
+            if cols == 0 or rows == 0 or len(payload) != expected:
+                raise InvalidViewerPayload("the starts stream keyframe does not match its board size")
+            if not saw_keyframe:
+                saw_keyframe = True
+                connection.send({"type": "sync", "id": 1, "t_client_ms": 0})
+                probe.step = "starts verified tick"
+        elif frame_type == 0:  # FRAME_TICK
+            if len(payload) < 26:
+                raise InvalidViewerPayload("the starts stream sent a truncated tick")
+            count = struct.unpack_from("<H", payload, 24)[0]
+            if len(payload) != 26 + count * 44:
+                raise InvalidViewerPayload("the starts stream tick record length is invalid")
+            for i in range(count):
+                flags = payload[26 + i * 44 + 7]
+                if (flags & 1) and not (flags & 16):
+                    verified += 1
+            if saw_keyframe and saw_sync and verified > 0:
+                return {"verifiedRecords": verified}
+    if not saw_keyframe:
+        raise TimeoutError("the starts stream sent no keyframe in time")
+    if not saw_sync:
+        raise TimeoutError("the starts stream did not answer sync in time")
+    raise TimeoutError("the starts stream sent no verified VM receipt in time")
+
+
 def probe_tile(mode, half, tile, family, admit, viewer, resolvers, takeover=None):
     """Prove one tile over one family; the Probe. `takeover` drives a Minecraft server this
     viewer has borrowed."""
@@ -1038,20 +1104,23 @@ def probe_tile(mode, half, tile, family, admit, viewer, resolvers, takeover=None
             raise AssertionError("the coordinator publishes no URL for this tile in this family")
         endpoint(url, mode, family, half)
         probe.step = "connect"
-        socket_url = url if mode == "minecraft" else url + "?h=180"
+        socket_url = url if mode in ("minecraft", "starts") else url + "?h=180"
         connection = Socket(socket_url, opener=opener(family, resolvers))
         try:
             deadline = time.monotonic() + PROBE_SECONDS
-            if admit is not None:
-                connection.send({"admit": admit})
-            elif mode == "minecraft":
-                connection.send({"viewer": viewer})
-            if mode == "minecraft":
-                probe.detail = prove_view(connection, tile.get("slot"), deadline, probe)
-                if takeover:
-                    probe.detail.update(drive_round_trip(connection, deadline + 20, probe))
+            if mode == "starts":
+                probe.detail = prove_starts(connection, deadline, probe)
             else:
-                probe.detail = prove_stream(connection, deadline, probe)
+                if admit is not None:
+                    connection.send({"admit": admit})
+                elif mode == "minecraft":
+                    connection.send({"viewer": viewer})
+                if mode == "minecraft":
+                    probe.detail = prove_view(connection, tile.get("slot"), deadline, probe)
+                    if takeover:
+                        probe.detail.update(drive_round_trip(connection, deadline + 20, probe))
+                else:
+                    probe.detail = prove_stream(connection, deadline, probe)
         finally:
             connection.close()
         probe.ok = True
@@ -1127,10 +1196,12 @@ def tile_not_running(tile):
 
 
 def sweep_jobs(state, modes, family, admit, viewer, resolvers):
-    """A probe per tile of every mode (and per serving aggregate), and a Probe failed already
-    for each tile the coordinator has no running stream of and each mode it reports nothing of."""
+    """A probe per tile of every mode (and per serving aggregate or Starts service), and a Probe
+    failed already for each tile the coordinator has no running stream of and each mode it reports
+    nothing of."""
     jobs, failed = [], []
-    for mode in modes + ("aggregate",):
+    extra = ("aggregate",) + (("starts",) if "starts" not in modes and tiles_of(state, "starts") else ())
+    for mode in tuple(modes) + extra:
         if mode == "potato":
             continue
         tiles = tiles_of(state, mode)

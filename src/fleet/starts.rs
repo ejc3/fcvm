@@ -2516,8 +2516,35 @@ async fn ensure_base_snapshot(
     let mut child = cmd
         .spawn()
         .with_context(|| format!("spawn fcvm podman run {image} for base snapshot {tag}"))?;
+    // Drain stderr concurrently into a bounded tail buffer so verbose logging (e.g.
+    // RUST_LOG=debug) cannot fill the OS pipe and deadlock the base VM during bootstrap.
+    let mut stderr_pipe = child.stderr.take();
+    let stderr_drainer = tokio::spawn(async move {
+        const MAX_TAIL: usize = 8192;
+        let mut tail: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        if let Some(ref mut s) = stderr_pipe {
+            while let Ok(n) = s.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                if n >= MAX_TAIL {
+                    tail.clear();
+                    tail.extend_from_slice(&chunk[n - MAX_TAIL..n]);
+                } else {
+                    let overflow = (tail.len() + n).saturating_sub(MAX_TAIL);
+                    if overflow > 0 {
+                        tail.drain(..overflow);
+                    }
+                    tail.extend_from_slice(&chunk[..n]);
+                }
+            }
+        }
+        tail
+    });
     let Some(child_pid) = child.id() else {
         terminate_and_reap(&mut child, HELPER_REAP_GRACE).await;
+        stderr_drainer.abort();
         bail!("base VM for {tag} exited immediately");
     };
 
@@ -2526,10 +2553,11 @@ async fn ensure_base_snapshot(
     let mut nonce = 0x57a2_7500_u64;
     while Instant::now() < boot_deadline {
         if let Ok(Some(status)) = child.try_wait() {
-            let mut err_buf = Vec::new();
-            if let Some(mut s) = child.stderr.take() {
-                let _ = s.read_to_end(&mut err_buf).await;
-            }
+            let err_buf = tokio::time::timeout(Duration::from_secs(1), stderr_drainer)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default();
             bail!(
                 "starts base VM exited early ({status}): {}",
                 String::from_utf8_lossy(&err_buf).trim()
@@ -2557,6 +2585,7 @@ async fn ensure_base_snapshot(
 
     if !ready {
         terminate_and_reap(&mut child, HELPER_REAP_GRACE).await;
+        stderr_drainer.abort();
         bail!("starts base VM did not answer vsock PING within 90s");
     }
 
@@ -2584,6 +2613,7 @@ async fn ensure_base_snapshot(
         .context("failed to run fcvm snapshot create for starts base snapshot")?;
     if !out.status.success() {
         terminate_and_reap(&mut child, HELPER_REAP_GRACE).await;
+        stderr_drainer.abort();
         bail!(
             "fcvm snapshot create --tag {tag} failed ({}): {}",
             out.status,
@@ -2596,6 +2626,7 @@ async fn ensure_base_snapshot(
     {
         terminate_and_reap(&mut child, HELPER_REAP_GRACE).await;
     }
+    stderr_drainer.abort();
     info!(store = %store_dir.display(), %tag, "created starts base snapshot");
     Ok(())
 }
@@ -4153,5 +4184,131 @@ mod tests {
 
         launcher.abort();
         guest_task.abort();
+    }
+
+    #[tokio::test]
+    async fn ensure_base_snapshot_drains_large_stderr_without_deadlocking() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let fake_fcvm = dir.path().join("fake-fcvm.sh");
+        let vsock_record = dir.path().join("vsock-dir.txt");
+
+        // Fake `fcvm` binary:
+        // - `podman run`: records `--vsock-dir`, writes 256 KiB to stderr (exceeding Linux's 64 KiB
+        //   pipe buffer so an undrained stderr pipe deadlocks), then touches `stderr-flushed` and
+        //   sleeps until stopped.
+        // - `snapshot create`: writes `<FCVM_DATA_DIR>/snapshots/<tag>/config.json` and exits 0.
+        let script = format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+sub="${{1:-}}"
+shift || true
+if [ "$sub" = "podman" ]; then
+  vdir=""
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "--vsock-dir" ]; then
+      vdir="$2"
+      shift 2
+    else
+      shift
+    fi
+  done
+  printf '%s' "$vdir" > "{vsock_record}"
+  python3 -c 'import sys; sys.stderr.write("x" * 262144); sys.stderr.flush()'
+  touch "$vdir/stderr-flushed"
+  sleep 30
+elif [ "$sub" = "snapshot" ]; then
+  tag=""
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "--tag" ]; then
+      tag="$2"
+      shift 2
+    else
+      shift
+    fi
+  done
+  mkdir -p "$FCVM_DATA_DIR/snapshots/$tag"
+  printf '{{}}' > "$FCVM_DATA_DIR/snapshots/$tag/config.json"
+  exit 0
+fi
+exit 1
+"#,
+            vsock_record = vsock_record.display()
+        );
+        std::fs::write(&fake_fcvm, script).unwrap();
+        std::fs::set_permissions(&fake_fcvm, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Background fake vsock server: only binds `vsock.sock` AFTER the child finishes writing
+        // 256 KiB to stderr and creates `stderr-flushed`.
+        let record_watch = vsock_record.clone();
+        let vsock_helper = tokio::spawn(async move {
+            let vdir = loop {
+                if let Ok(text) = std::fs::read_to_string(&record_watch) {
+                    if !text.is_empty() {
+                        break PathBuf::from(text);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            while !vdir.join("stderr-flushed").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let sock = vdir.join("vsock.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+            let state = Arc::new(Mutex::new(GuestState::new(DEFAULT_GUEST_KEY, 4242)));
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.is_err() {
+                        return;
+                    }
+                    if !line.starts_with("CONNECT ") {
+                        return;
+                    }
+                    let stream = reader.into_inner();
+                    if stream.write_all(b"OK 5000\n").await.is_err() {
+                        return;
+                    }
+                    let mut buf = [0u8; GUEST_FRAME_LEN];
+                    if stream.read_exact(&mut buf).await.is_err() {
+                        return;
+                    }
+                    if let Ok(req) = GuestReq::decode(&buf) {
+                        let reply = st.lock().unwrap().handle(req, 100, None);
+                        let _ = stream.write_all(&reply.encode()).await;
+                    }
+                });
+            }
+        });
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(4),
+            ensure_base_snapshot(
+                &fake_fcvm,
+                &store_dir,
+                "localhost/fcvm-starts:test",
+                "starts-base",
+                "testrun1",
+                &DEFAULT_GUEST_KEY,
+            ),
+        )
+        .await;
+
+        vsock_helper.abort();
+        let inner = res.expect("ensure_base_snapshot deadlocked on child stderr pipe");
+        inner.expect("ensure_base_snapshot should succeed once stderr is drained");
+        assert!(store_dir
+            .join("snapshots")
+            .join("starts-base")
+            .join("config.json")
+            .is_file());
     }
 }
