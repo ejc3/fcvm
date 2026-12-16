@@ -47,6 +47,8 @@ pub struct Agent {
     pub spot_poll: Duration,
     /// Run an aggregator for this host's band.
     pub aggregate: Option<AggregateCfg>,
+    /// Run the Starts split-flap showcase (`fcvm fleet starts-demo`) on this host.
+    pub starts: Option<StartsCfg>,
     /// A file the host's boot writes once its store is mounted; its modification time is
     /// reported in the hello.
     pub store_ready_file: Option<std::path::PathBuf>,
@@ -117,6 +119,112 @@ impl AggregateCfg {
             v4_port: ipv4.as_ref().and(p.map(|p| p.v4_port)),
             ipv4,
         }
+    }
+}
+
+/// The host's Starts split-flap showcase (`fcvm fleet starts-demo`).
+#[derive(Debug, Clone)]
+pub struct StartsCfg {
+    /// Its private listener (`--listen <publish ip>:<port>`): `/healthz` and host-local readers.
+    pub port: u16,
+    /// The command (`fcvm fleet starts-demo ...`; `--listen` and the TLS arguments are added).
+    pub argv: Vec<String>,
+    /// Serving browsers with TLS (same wildcard cert and dual-stack model as the aggregator).
+    pub public: Option<AggregatePublic>,
+}
+
+impl StartsCfg {
+    /// The starts-demo command with its listeners.
+    pub fn command(&self, publish_ip: &str) -> (Vec<String>, String) {
+        let listen = format!("{}:{}", bracket(publish_ip), self.port);
+        let mut argv = self.argv.clone();
+        if let Some(p) = &self.public {
+            argv.push("--tls-file".into());
+            argv.push(p.tls_file.to_string_lossy().into_owned());
+            argv.push("--tls-listen".into());
+            argv.push(format!("{}:{}", bracket(publish_ip), p.v4_port));
+            if let Some(a) = p.ipv6 {
+                argv.push("--tls-listen".into());
+                argv.push(format!("[{a}]:{}", tls::PORT));
+            }
+        }
+        (argv, listen)
+    }
+
+    /// The message that reports it serving.
+    pub fn report(&self, stream_url: String) -> AgentMsg {
+        let p = self.public.as_ref();
+        let ipv4 = p.and_then(|p| p.ipv4.clone());
+        AgentMsg::Starts {
+            stream_url,
+            ipv6: p.and_then(|p| p.ipv6).map(|a| a.to_string()),
+            v4_port: ipv4.as_ref().and(p.map(|p| p.v4_port)),
+            ipv4,
+        }
+    }
+}
+
+/// Keep `argv` (`fcvm fleet starts-demo ...`; `--listen <listen>` is added) running.
+/// `on_ready` runs each time a started child answers `/healthz`.
+async fn supervise_starts(argv: Vec<String>, listen: String, on_ready: impl Fn() + Send + 'static) {
+    let http = crate::tls_provider::client_builder()
+        .no_proxy()
+        .build()
+        .expect("an HTTP client");
+    let base = format!(
+        "http://{}",
+        crate::fleet::aggregate::child::connect_addr(&listen)
+    );
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let started = std::time::Instant::now();
+        let mut cmd = tokio::process::Command::new(&argv[0]);
+        cmd.args(&argv[1..])
+            .args(["--listen", &listen])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit())
+            .kill_on_drop(true);
+        crate::fleet::aggregate::child::arm_pdeathsig(cmd.as_std_mut());
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(cmd = ?argv, error = %e, "cannot start starts-demo");
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+                continue;
+            }
+        };
+        // First boot creates the base snapshot (~5-15 s on NVMe); allow up to 120 s before
+        // giving up on startup, exiting immediately if the child dies early.
+        let mut ready = false;
+        for _ in 0..1200 {
+            if http
+                .get(format!("{base}/healthz"))
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success())
+            {
+                ready = true;
+                break;
+            }
+            if child.try_wait().ok().flatten().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if ready {
+            on_ready();
+            let status = child.wait().await;
+            tracing::warn!(?status, "starts-demo exited");
+        } else {
+            let _ = child.kill().await;
+        }
+        if started.elapsed() >= Duration::from_secs(60) {
+            backoff = Duration::from_secs(1);
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(30));
     }
 }
 
@@ -305,10 +413,11 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
             })?;
             let port = ports::declared().gpu_host_ipv4.sni_port;
             Some(
-                sni::Front::bind(
+                sni::Front::bind_with_starts(
                     (ip, port).into(),
                     port,
                     fleet_core::state::aggregate_id(&host),
+                    fleet_core::state::starts_id(&host),
                 )
                 .await?,
             )
@@ -514,12 +623,58 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
     } else {
         None
     };
+    let starts = if !args.renders {
+        if let Some(image) = args.starts_image.as_ref() {
+            let mut argv = vec![
+                fcvm.to_string_lossy().into_owned(),
+                "fleet".into(),
+                "starts-demo".into(),
+                "--idle-pause".into(),
+                "--image".into(),
+                image.clone(),
+                "--rate".into(),
+                args.starts_rate.to_string(),
+                "--max-inflight-per-store".into(),
+                "32".into(),
+            ];
+            if !args.starts_memory_dir.as_os_str().is_empty() {
+                argv.push("--remember-memory-dir".into());
+                argv.push(args.starts_memory_dir.to_string_lossy().into_owned());
+            }
+            let v4_port = if tls_on {
+                args.tls_publish_base
+                    .and_then(|b| ports::port(b, ports::Mode::Starts, 0).ok())
+            } else {
+                None
+            };
+            let ipv6 = ipv6_prefix
+                .as_ref()
+                .map(addr::Prefix::starts_address)
+                .transpose()?;
+            let public = v4_port.map(|v4_port| AggregatePublic {
+                tls_file: args.tls_dir.join(tls::FILE),
+                v4_port,
+                ipv4: public_ipv4.clone(),
+                ipv6,
+            });
+            Some(StartsCfg {
+                port: args.starts_port,
+                argv,
+                public,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let agent = Agent {
         renders,
         ipv4_front,
         minecraft,
         windows,
         potato,
+        starts,
         host,
         capacity: args.capacity.unwrap_or(gpus.len()),
         gpus,
@@ -588,6 +743,15 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
         .aggregate
         .as_ref()
         .and_then(|a| a.public.as_ref())
+        .and_then(|p| p.ipv6)
+    {
+        addr::add_host_address(a).await?;
+    }
+    // The starts server listens on its own IPv6 address, so the host must hold it first.
+    if let Some(a) = agent
+        .starts
+        .as_ref()
+        .and_then(|s| s.public.as_ref())
         .and_then(|p| p.ipv6)
     {
         addr::add_host_address(a).await?;
@@ -748,6 +912,13 @@ where
             a.public.as_ref().map(|p| p.v4_port),
         ));
     }
+    if let Some(s) = &agent.starts {
+        listeners.push(("the starts demo".into(), s.port));
+        listeners.extend(tls_listener(
+            "the starts demo",
+            s.public.as_ref().map(|p| p.v4_port),
+        ));
+    }
     if agent.ipv4_front.is_some() {
         let port = ports::declared().gpu_host_ipv4.sni_port;
         listeners.push(("the IPv4 front".into(), port));
@@ -878,6 +1049,15 @@ where
             },
         ))
     });
+    let starts_task = agent.starts.clone().map(|s| {
+        let (argv, listen) = s.command(&cfg.publish_ip);
+        let stream_url = format!("ws://{}:{}/starts/v1", bracket(&cfg.frame_host), s.port);
+        let report = s.report(stream_url);
+        let out = out.clone();
+        tokio::spawn(supervise_starts(argv, listen, move || {
+            let _ = out.send(report.clone());
+        }))
+    });
     let mut region: Option<fleet_core::tiling::Rect> = None;
     let mut placed: Vec<AssignSlot> = Vec::new();
     let gpu_locks: HashMap<String, Arc<Mutex<()>>> = all
@@ -1007,6 +1187,9 @@ where
     }
     if let Some(a) = aggregator {
         a.abort();
+    }
+    if let Some(s) = starts_task {
+        s.abort();
     }
     // The ring is told to stop here and waited for below, with the slots, the sandboxes and
     // the servers. Its own wait (SIGTERM, then SIGKILL: `potato::run`) used to run first, and

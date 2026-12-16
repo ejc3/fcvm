@@ -14,11 +14,18 @@ import {
   REMEMBER_COUNT,
   REMEMBER_ROWS,
   rememberTileIndex,
+  serverNow,
   SHOW_SCENES,
+  sleepView,
+  verifyView,
+  type ClientState,
   type StartsHudSnapshot,
   type StartsSubMode,
 } from "../../core/index.ts";
 import { ModeSwitch } from "./ModeSwitch.tsx";
+import { WakeCard } from "./Overlays.tsx";
+import { VerifyCard } from "./Turnstile.tsx";
+import { WallClient } from "./wall-client.ts";
 import { useMedia } from "./hooks.ts";
 import { startsAuditUrl, StartsClient } from "./starts-client.ts";
 import { SplitFlapBoardRenderer } from "./starts-gl.ts";
@@ -91,18 +98,88 @@ function PauseIcon({ paused }: { paused: boolean }) {
   );
 }
 
+const noopSubscribe = () => () => {};
+const nullFleetState = (): ClientState | null => null;
+
 export function Starts({
   coordUrl,
   directUrl,
+  startsUrl = null,
+  startsDirectUrl = null,
   showStarts = true,
 }: {
   coordUrl: string;
   directUrl: string | null;
+  startsUrl?: string | null;
+  startsDirectUrl?: string | null;
   showStarts?: boolean;
 }) {
-  const client = useMemo(() => new StartsClient(coordUrl, directUrl), [coordUrl, directUrl]);
+  // When an explicit `startsUrl` is not supplied (production / staging fleet), connect to the
+  // coordinator's `/live` socket for Turnstile admission, fleet wake/sleep, and the host's
+  // published dual-stack `/starts/v1` endpoints.
+  const fleetClient = useMemo(
+    () => (startsUrl === null && coordUrl !== "" ? new WallClient(coordUrl, () => [], directUrl) : null),
+    [startsUrl, coordUrl, directUrl],
+  );
+  const fleetState = useSyncExternalStore(
+    fleetClient ? fleetClient.subscribe : noopSubscribe,
+    fleetClient ? fleetClient.getState : nullFleetState,
+    fleetClient ? fleetClient.getState : nullFleetState,
+  );
+  const [fleetNow, setFleetNow] = useState(0);
+
+  useEffect(() => {
+    if (!fleetClient) return;
+    fleetClient.start();
+    const sendVis = () => fleetClient.setVisible(document.visibilityState === "visible");
+    sendVis();
+    document.addEventListener("visibilitychange", sendVis);
+    const tick = setInterval(() => setFleetNow(Date.now()), 500);
+    return () => {
+      clearInterval(tick);
+      document.removeEventListener("visibilitychange", sendVis);
+      fleetClient.stop();
+    };
+  }, [fleetClient]);
+
+  const fleetStarts = fleetState?.accepted?.starts ?? null;
+  const fleetFamily = fleetState?.net.family ?? null;
+  const { primaryStreamUrl, fallbackStreamUrl } = useMemo(() => {
+    if (startsUrl !== null) {
+      return {
+        primaryStreamUrl: startsDirectUrl ?? startsUrl,
+        fallbackStreamUrl: startsDirectUrl && startsDirectUrl !== startsUrl ? startsUrl : null,
+      };
+    }
+    if (!fleetStarts) {
+      return { primaryStreamUrl: null, fallbackStreamUrl: null };
+    }
+    if (fleetFamily === "v4" && fleetStarts.v4_url) {
+      return { primaryStreamUrl: fleetStarts.v4_url, fallbackStreamUrl: fleetStarts.url };
+    }
+    if (fleetStarts.url) {
+      return { primaryStreamUrl: fleetStarts.url, fallbackStreamUrl: fleetStarts.v4_url };
+    }
+    return { primaryStreamUrl: fleetStarts.v4_url, fallbackStreamUrl: null };
+  }, [startsUrl, startsDirectUrl, fleetStarts?.url, fleetStarts?.v4_url, fleetFamily]);
+
+  const client = useMemo(
+    () => new StartsClient(fallbackStreamUrl ?? primaryStreamUrl, primaryStreamUrl),
+    [fallbackStreamUrl, primaryStreamUrl],
+  );
   const hud = useSyncExternalStore(client.subscribeHud, client.getHud, client.getHud);
   const reducedMotion = useMedia("(prefers-reduced-motion: reduce)");
+
+  const fleetVerify = fleetState ? verifyView(fleetState) : null;
+  const fleetSleep =
+    fleetState?.accepted
+      ? sleepView(
+          fleetState.accepted,
+          serverNow(fleetState.clock, fleetNow || Date.now()),
+          fleetState.connection === "open",
+          fleetState.pending.some((p) => p.intent.name === "wake"),
+        )
+      : null;
 
   const [soundOn, setSoundOn] = useState(false);
   const [paused, setPaused] = useState(false);
@@ -592,6 +669,24 @@ export function Starts({
                     }
                   }}
                 />
+                {fleetClient !== null && primaryStreamUrl === null ? (
+                  <div className="starts-fleet-overlay" data-testid="starts-fleet-overlay">
+                    {fleetSleep ? (
+                      <WakeCard sleep={fleetSleep} onWake={() => void fleetClient.act("wake")} />
+                    ) : (
+                      <div className="starts-wait-card" role="status">
+                        <span className="starts-wait-title">
+                          {fleetState?.connection !== "open"
+                            ? "Connecting to fleet coordinator…"
+                            : "Starting microVM board on fleet host…"}
+                        </span>
+                        <span className="starts-wait-sub">
+                          The host wakes on demand and publishes a live dual-stack TLS stream once its base snapshot is ready.
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                ) : null}
               </div>
             </section>
 
@@ -907,7 +1002,7 @@ export function Starts({
                         ? `gaps: ${hud.gapCount}, mismatch: ${hud.digestsMismatched}`
                         : "Awaiting 1 Hz audit digest"}
                   </span>
-                  {auditSec !== null ? (
+                  {auditSec !== null && client.auditBaseCoordUrl !== "" ? (
                     <a
                       className="starts-link"
                       href={startsAuditUrl(client.auditBaseCoordUrl, auditSec)}
@@ -923,6 +1018,11 @@ export function Starts({
           </aside>
         </div>
       </main>
+      {fleetClient && fleetVerify?.prompt ? (
+        <div className="verify-pop" role="dialog" aria-label={fleetVerify.title}>
+          <VerifyCard client={fleetClient} verify={fleetVerify} />
+        </div>
+      ) : null}
     </div>
   );
 }

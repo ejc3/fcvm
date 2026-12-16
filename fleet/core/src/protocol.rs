@@ -394,6 +394,19 @@ pub enum AgentMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         v4_port: Option<u16>,
     },
+    /// The host's Starts split-flap demo is serving `/starts/v1` (and `/starts/audit`) at
+    /// `stream_url`, and, when it serves browsers with TLS, at these public addresses: its
+    /// own IPv6 address (port 443) and the host's IPv4 address on `v4_port` (relayed through
+    /// the IPv4 SNI front on 443). The coordinator names them under `starts-<host>-<token>`.
+    Starts {
+        stream_url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ipv6: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ipv4: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        v4_port: Option<u16>,
+    },
     /// A GPU scrub finished (`ok`), or failed with `error`.
     Scrub {
         slot: String,

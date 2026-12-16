@@ -58,6 +58,7 @@ pub enum Mode {
     Windows,
     Minecraft,
     Aggregate,
+    Starts,
 }
 
 static DECLARED: LazyLock<Declared> = LazyLock::new(|| {
@@ -187,7 +188,13 @@ mod tests {
             assert!(r.count > 0, "{:?} declares no port", r.mode);
             next = span(r).end;
         }
-        for m in [Mode::Slot, Mode::Windows, Mode::Minecraft, Mode::Aggregate] {
+        for m in [
+            Mode::Slot,
+            Mode::Windows,
+            Mode::Minecraft,
+            Mode::Aggregate,
+            Mode::Starts,
+        ] {
             assert_eq!(ranges.iter().filter(|r| r.mode == m).count(), 1, "{m:?}");
         }
         // A retired range is no range's, and no other retired range's.
@@ -231,8 +238,9 @@ mod tests {
                 r.mode
             );
         }
-        // IPv4 viewers reach a Minecraft server through the front only (#2119).
+        // IPv4 viewers reach Minecraft and Starts through the front only (#2119).
         assert!(!d.range(Mode::Minecraft).published);
+        assert!(!d.range(Mode::Starts).published);
         for m in [Mode::Slot, Mode::Windows, Mode::Aggregate] {
             assert!(d.range(m).published, "{m:?}");
         }

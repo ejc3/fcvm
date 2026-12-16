@@ -506,6 +506,19 @@ pub struct View {
     /// while no host runs the mode.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub renders: Option<crate::renders::RendersView>,
+    /// Starts mode (`?mode=starts`): the split-flap microVM demo's stream URLs on the fleet
+    /// host. Absent until a host publishes Starts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub starts: Option<StartsView>,
+}
+
+/// Starts mode's published stream endpoints (`wss://.../starts/v1`).
+#[derive(Debug, Clone, Serialize)]
+pub struct StartsView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub v4_url: Option<String>,
 }
 
 impl PhonesView {
@@ -914,7 +927,21 @@ pub fn view(state: &State) -> View {
                 (v.frame_url, v.frame_url_v4) = renders_urls(state, &v.host);
                 v
             }),
+        starts: starts_view(state),
     }
+}
+
+fn starts_view(state: &State) -> Option<StartsView> {
+    for h in state.fleet.hosts.values() {
+        if h.draining {
+            continue;
+        }
+        let (url, v4_url) = host_starts_urls(state, h);
+        if url.is_some() || v4_url.is_some() {
+            return Some(StartsView { url, v4_url });
+        }
+    }
+    None
 }
 
 /// Each phone's place in the phones' image, by phone number, and the image's aspect.
@@ -1672,6 +1699,26 @@ pub fn host_aggregate_urls(state: &State, h: &Host) -> (Option<String>, Option<S
                 h.aggregate_ipv6.as_deref(),
                 h.aggregate_ipv4.as_deref(),
                 h.aggregate_v4_port,
+            ) =>
+        {
+            (p.frame_url.clone(), p.frame_url_v4.clone())
+        }
+        _ => (None, None),
+    }
+}
+
+/// A host's Starts split-flap stream URLs (IPv6, IPv4). With published names, those of the
+/// addresses it reports now, once published; otherwise the URL it reported, with no IPv4 one.
+pub fn host_starts_urls(state: &State, h: &Host) -> (Option<String>, Option<String>) {
+    if !state.config.names_published {
+        return (h.starts_url.clone(), None);
+    }
+    match &h.starts_published {
+        Some(p)
+            if p.names(
+                h.starts_ipv6.as_deref(),
+                h.starts_ipv4.as_deref(),
+                h.starts_v4_port,
             ) =>
         {
             (p.frame_url.clone(), p.frame_url_v4.clone())

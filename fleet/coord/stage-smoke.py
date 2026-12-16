@@ -272,8 +272,8 @@ def published_ports():
 # The range of fleet/published-ports.json each mode's GPU-host IPv4 port is in, and the path of
 # its viewer socket.
 RANGE_OF = {"wall": "slot", "phones": "slot", "windows": "windows", "minecraft": "minecraft",
-            "aggregate": "aggregate"}
-PATH_OF = {"minecraft": "/view"}
+            "aggregate": "aggregate", "starts": "starts"}
+PATH_OF = {"minecraft": "/view", "starts": "/starts/v1"}
 
 
 def declared_ports(mode, family, half="fcvm"):

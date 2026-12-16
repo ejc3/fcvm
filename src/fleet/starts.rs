@@ -1365,6 +1365,7 @@ async fn run_launcher(
     engine: Arc<SharedEngine>,
     cfg: Arc<WorkerConfig>,
     rate: u32,
+    idle_pause: bool,
     tx: mpsc::Sender<CompletedVm>,
 ) {
     let rate = rate.max(1);
@@ -1405,6 +1406,9 @@ async fn run_launcher(
 
     loop {
         tick.tick().await;
+        if idle_pause && engine.tx.receiver_count() == 0 {
+            continue;
+        }
         let (mode, scene_id, board_rev) = engine.mode_scene_rev();
         let count = tick_dispatch_count(rate, &mut frac_accum);
 
@@ -2453,9 +2457,152 @@ fn build_router(engine: Arc<SharedEngine>) -> Router {
         .with_state(engine)
 }
 
+/// Ensure a base snapshot named `tag` exists in `store_dir`, booting one VM from `image`,
+/// verifying `starts-guest` responds with a valid HMAC `PONG` on vsock port 5000, and taking
+/// `fcvm snapshot create --pid <pid> --tag <tag> --stop`. Reuses an existing snapshot when
+/// `<store_dir>/snapshots/<tag>/config.json` is already present.
+async fn ensure_base_snapshot(
+    fcvm_bin: &Path,
+    store_dir: &Path,
+    image: &str,
+    tag: &str,
+    run_id: &str,
+    guest_key: &[u8; 32],
+) -> Result<()> {
+    let manifest = store_dir.join("snapshots").join(tag).join("config.json");
+    if manifest.is_file() {
+        info!(store = %store_dir.display(), %tag, "reusing existing starts base snapshot");
+        return Ok(());
+    }
+    let net_mode = if nix::unistd::geteuid().is_root() {
+        "bridged"
+    } else {
+        "rootless"
+    };
+    let vsock_tmp = tempfile::tempdir().context("create tempdir for base snapshot vsock")?;
+    let vsock_sock = vsock_tmp.path().join("vsock.sock");
+    let vm_name = format!("starts-base-{run_id}");
+    info!(
+        store = %store_dir.display(),
+        %image,
+        %tag,
+        %net_mode,
+        "booting starts base VM to create snapshot"
+    );
+
+    let mut cmd = Command::new(fcvm_bin);
+    cmd.args([
+        "podman",
+        "run",
+        "--name",
+        &vm_name,
+        "--network",
+        net_mode,
+        "--mem",
+        "128",
+        "--cpu",
+        "1",
+    ])
+    .arg("--vsock-dir")
+    .arg(vsock_tmp.path())
+    .arg(image)
+    .env("FCVM_DATA_DIR", store_dir)
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::piped())
+    .kill_on_drop(true);
+    arm_pdeathsig(&mut cmd, libc::SIGTERM);
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("spawn fcvm podman run {image} for base snapshot {tag}"))?;
+    let Some(child_pid) = child.id() else {
+        terminate_and_reap(&mut child, HELPER_REAP_GRACE).await;
+        bail!("base VM for {tag} exited immediately");
+    };
+
+    let boot_deadline = Instant::now() + Duration::from_secs(90);
+    let mut ready = false;
+    let mut nonce = 0x57a2_7500_u64;
+    while Instant::now() < boot_deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            let mut err_buf = Vec::new();
+            if let Some(mut s) = child.stderr.take() {
+                let _ = s.read_to_end(&mut err_buf).await;
+            }
+            bail!(
+                "starts base VM exited early ({status}): {}",
+                String::from_utf8_lossy(&err_buf).trim()
+            );
+        }
+        if vsock_sock.exists() {
+            nonce = nonce.wrapping_add(1);
+            let req = GuestReq::ping(nonce, 0, 0x002a_a8e0, b'0');
+            if let Ok(reply) = vsock_guest_rpc(
+                &vsock_sock,
+                GUEST_VSOCK_PORT,
+                req,
+                Duration::from_millis(500),
+            )
+            .await
+            {
+                if reply.op == REPLY_PONG && reply.verify_mac(guest_key, nonce) {
+                    ready = true;
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    if !ready {
+        terminate_and_reap(&mut child, HELPER_REAP_GRACE).await;
+        bail!("starts base VM did not answer vsock PING within 90s");
+    }
+
+    let mut snap_cmd = Command::new(fcvm_bin);
+    snap_cmd
+        .args([
+            "snapshot",
+            "create",
+            "--pid",
+            &child_pid.to_string(),
+            "--tag",
+            tag,
+            "--stop",
+        ])
+        .env("FCVM_DATA_DIR", store_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    arm_pdeathsig(&mut snap_cmd, libc::SIGTERM);
+
+    let out = tokio::time::timeout(Duration::from_secs(60), snap_cmd.output())
+        .await
+        .context("timed out creating starts base snapshot")?
+        .context("failed to run fcvm snapshot create for starts base snapshot")?;
+    if !out.status.success() {
+        terminate_and_reap(&mut child, HELPER_REAP_GRACE).await;
+        bail!(
+            "fcvm snapshot create --tag {tag} failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    if tokio::time::timeout(HELPER_REAP_GRACE, child.wait())
+        .await
+        .is_err()
+    {
+        terminate_and_reap(&mut child, HELPER_REAP_GRACE).await;
+    }
+    info!(store = %store_dir.display(), %tag, "created starts base snapshot");
+    Ok(())
+}
+
 pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
-    if args.snapshot.is_none() && args.sim_unix_sock.is_none() {
-        bail!("--snapshot <tag> (or --sim-unix-sock <path> for tests) is required");
+    if args.snapshot.is_none() && args.image.is_none() && args.sim_unix_sock.is_none() {
+        bail!("--snapshot <tag>, --image <ref>, or --sim-unix-sock <path> is required");
     }
     let stores_raw = if args.stores.is_empty() {
         vec![crate::paths::data_dir()]
@@ -2504,13 +2651,48 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
     let engine =
         SharedEngine::new_with_simulated(stores.len().max(1) as u16, args.sim_unix_sock.is_some());
     let run_id = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
+
+    let snapshot = if args.sim_unix_sock.is_some() {
+        args.snapshot
+    } else if let Some(image) = &args.image {
+        let tag = args.snapshot.unwrap_or_else(|| "starts-base".to_string());
+        let mut seen = HashSet::new();
+        for (store_dir, _) in &stores {
+            if seen.insert(store_dir.clone()) {
+                ensure_base_snapshot(
+                    &fcvm_bin,
+                    store_dir,
+                    image,
+                    &tag,
+                    &run_id,
+                    &DEFAULT_GUEST_KEY,
+                )
+                .await?;
+            }
+        }
+        if seen.insert(remember_store.clone()) {
+            ensure_base_snapshot(
+                &fcvm_bin,
+                &remember_store,
+                image,
+                &tag,
+                &run_id,
+                &DEFAULT_GUEST_KEY,
+            )
+            .await?;
+        }
+        Some(tag)
+    } else {
+        args.snapshot
+    };
+
     let remember_owner_id = format!("starts-demo-{run_id}");
     let remember_owner = crate::reclaim::Owner::begin_in(&remember_owner_dir, &remember_owner_id)
         .with_context(|| format!("begin reclaim owner {remember_owner_id}"))?;
     let cfg = Arc::new(WorkerConfig {
         fcvm_bin,
         run_id,
-        snapshot: args.snapshot,
+        snapshot,
         stores,
         remember_store,
         remember_sem,
@@ -2522,20 +2704,50 @@ pub async fn run(args: FleetStartsDemoArgs) -> Result<()> {
         guest_key: DEFAULT_GUEST_KEY,
     });
 
+    // Public TLS listeners are bound before the private listener so once `/healthz` answers,
+    // every public address is serving `/starts/v1` and `/starts/audit`.
+    let mut public = tokio::task::JoinSet::new();
+    if !args.tls_listen.is_empty() {
+        let file = args
+            .tls_file
+            .as_deref()
+            .context("--tls-listen needs --tls-file")?;
+        let certs = crate::fleet::aggregate::tls::CertFile::load(file)?;
+        tokio::spawn(certs.clone().watch(crate::fleet::aggregate::tls::RELOAD));
+        for addr in &args.tls_listen {
+            let l = crate::fleet::aggregate::tls::TlsListener::bind(addr, certs.clone()).await?;
+            info!(local = %l.address(), "starts-demo serving TLS");
+            let app = build_router(Arc::clone(&engine));
+            let addr = addr.clone();
+            public.spawn(async move { (addr, axum::serve(l, app).await) });
+        }
+    }
+
     let (rec_tx, rec_rx) = mpsc::channel(4096);
     tokio::spawn(run_aggregator(Arc::clone(&engine), rec_rx));
-    tokio::spawn(run_launcher(Arc::clone(&engine), cfg, args.rate, rec_tx));
+    tokio::spawn(run_launcher(
+        Arc::clone(&engine),
+        cfg,
+        args.rate,
+        args.idle_pause,
+        rec_tx,
+    ));
 
     let listener = tokio::net::TcpListener::bind(&args.listen)
         .await
         .with_context(|| format!("bind {}", args.listen))?;
     let local = listener.local_addr()?;
-    info!(%local, rate = args.rate, "starts-demo server listening");
-    axum::serve(listener, build_router(engine))
-        .await
-        .context("serving starts-demo")?;
+    info!(%local, rate = args.rate, idle_pause = args.idle_pause, "starts-demo server listening");
+    let result = tokio::select! {
+        r = axum::serve(listener, build_router(engine)) => r.map_err(anyhow::Error::from),
+        Some(r) = public.join_next() => match r {
+            Ok((addr, Ok(()))) => Err(anyhow::anyhow!("starts-demo TLS listener on {addr} stopped")),
+            Ok((addr, Err(e))) => Err(anyhow::Error::from(e).context(format!("serving starts-demo TLS on {addr}"))),
+            Err(e) => Err(anyhow::Error::from(e)),
+        },
+    };
     warn!("starts-demo exited");
-    Ok(())
+    result
 }
 
 #[cfg(test)]
@@ -3882,5 +4094,64 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn idle_pause_skips_launches_until_viewer_subscribes() {
+        let dir = tempfile::tempdir().unwrap();
+        let sim_sock = dir.path().join("sim-idle.sock");
+        let listener = UnixListener::bind(&sim_sock).unwrap();
+        let guest_task = tokio::spawn(async move {
+            let state = Arc::new(Mutex::new(GuestState::new(DEFAULT_GUEST_KEY, 9001)));
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; GUEST_FRAME_LEN];
+                    while stream.read_exact(&mut buf).await.is_ok() {
+                        let Ok(req) = GuestReq::decode(&buf) else {
+                            break;
+                        };
+                        let reply = st.lock().unwrap().handle(req, 100, None);
+                        if stream.write_all(&reply.encode()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let cfg = test_cfg(dir.path(), Some(sim_sock), 4, 2_000);
+        let engine = SharedEngine::new_with_simulated(1, true);
+        let initial_vm_seq = engine.vm_seq.load(Ordering::Relaxed);
+        let (rec_tx, mut rec_rx) = mpsc::channel(128);
+
+        let launcher = tokio::spawn(run_launcher(
+            Arc::clone(&engine),
+            cfg,
+            40,
+            true, // idle_pause = true
+            rec_tx,
+        ));
+
+        // With 0 subscribers, launcher must stay completely idle.
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        assert!(
+            rec_rx.try_recv().is_err(),
+            "idle_pause must dispatch 0 VMs when no viewer is subscribed"
+        );
+        assert_eq!(engine.vm_seq.load(Ordering::Relaxed), initial_vm_seq);
+
+        // Once a viewer subscribes, launches start immediately.
+        let _rx = engine.tx.subscribe();
+        let done = tokio::time::timeout(Duration::from_secs(2), rec_rx.recv())
+            .await
+            .expect("expected VM launch after subscriber connected")
+            .expect("rec channel closed");
+        assert_ne!(done.rec.flags & REC_FLAG_VERIFIED_MAC, 0);
+
+        launcher.abort();
+        guest_task.abort();
     }
 }

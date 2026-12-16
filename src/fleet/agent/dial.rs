@@ -85,6 +85,7 @@ impl Replay {
             }
             "slot" => format!("slot/{}", s("id")),
             "aggregate" => "aggregate".into(),
+            "starts" => "starts".into(),
             "draining" => "draining".into(),
             "quarantine" => format!("quarantine/{}", s("sbdf")),
             // The Windows image's age and the gold snapshot's state: only the latest is true.
@@ -492,5 +493,15 @@ mod tests {
         let lines = r.lines();
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[1].contains(r#""gold":"ready""#), "{lines:?}");
+    }
+
+    #[test]
+    fn the_replay_keeps_the_latest_starts_message() {
+        let mut r = Replay::default();
+        r.note(r#"{"type":"hello","host":"h","arch":"x86_64","gpus":[],"capacity":0}"#);
+        r.note(r#"{"type":"starts","stream_url":"ws://127.0.0.1:20310/starts/v1","ipv6":"2001:db8::2000","ipv4":"192.0.2.10","v4_port":443}"#);
+        let lines = r.lines();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].contains(r#""type":"starts""#), "{lines:?}");
     }
 }

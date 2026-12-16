@@ -85,12 +85,19 @@ export class StartsClient {
   private hudListeners = new Set<() => void>();
   private hudCache: StartsHudSnapshot;
 
-  constructor(coordUrl: string, directUrl: string | null, openDeadlineMs = LIVE_OPEN_DEADLINE_MS) {
-    this.candidates = directUrl && directUrl !== coordUrl ? [directUrl, coordUrl] : [coordUrl];
+  constructor(coordUrl: string | null, directUrl: string | null, openDeadlineMs = LIVE_OPEN_DEADLINE_MS) {
+    if (coordUrl === null && directUrl === null) {
+      this.candidates = [];
+      this.auditBaseCoordUrl = "";
+      this.url = "";
+    } else {
+      const a = directUrl ?? coordUrl!;
+      const b = coordUrl && coordUrl !== a ? coordUrl : null;
+      this.candidates = b ? [a, b] : [a];
+      this.auditBaseCoordUrl = a;
+      this.url = startsSocketUrl(a);
+    }
     this.openDeadlineMs = openDeadlineMs;
-    const primary = this.candidates[0]!;
-    this.auditBaseCoordUrl = primary;
-    this.url = startsSocketUrl(primary);
     this.hudCache = buildHudSnapshot(this.state);
   }
 
@@ -190,7 +197,7 @@ export class StartsClient {
   }
 
   private connect(): void {
-    if (this.stopped) return;
+    if (this.stopped || this.candidates.length === 0) return;
     const activeCoord = this.candidates[this.tryState.index] ?? this.candidates[0]!;
     this.auditBaseCoordUrl = activeCoord;
     this.url = startsSocketUrl(activeCoord);

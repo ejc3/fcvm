@@ -732,6 +732,12 @@ export interface Potato {
   confined: boolean | null;
 }
 
+/** Dual-stack viewer endpoints for Starts mode (`/starts/v1`), when a host serves it. */
+export interface StartsEndpoint {
+  url: string | null;
+  v4_url: string | null;
+}
+
 export interface FleetState {
   layout: Layout;
   tiles: Tile[];
@@ -763,6 +769,8 @@ export interface FleetState {
   windows: Windows | null;
   /** Null when the fleet runs no Minecraft servers. */
   minecraft: Minecraft | null;
+  /** Null when no fleet host serves Starts mode. */
+  starts?: StartsEndpoint | null;
 }
 
 export interface SnapshotMsg {
@@ -1643,6 +1651,12 @@ function parseState(o: Obj): FleetState {
     potato: parsePotato(o["potato"]),
     windows: parseWindows(o["windows"]),
     minecraft: parseMinecraft(o["minecraft"]),
+    starts: isObj(o["starts"])
+      ? {
+          url: strOrNull(o["starts"], "url", "starts"),
+          v4_url: strOrNull(o["starts"], "v4_url", "starts"),
+        }
+      : null,
   };
 }
 

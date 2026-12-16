@@ -32,13 +32,21 @@ export default async function Page({ searchParams }: { searchParams: Promise<Rec
   const directUrl = coordUrl === process.env.FLEET_COORD_URL ? null : pageDirectLiveUrl(process.env);
   const startsUrl = pageStartsUrl(process.env, host, proto);
   const startsDirectUrl = startsProxy(process.env) !== null && host ? pageDirectStartsUrl(process.env) : null;
-  const showStarts = startsUrl !== "";
+  const showStarts = coordUrl !== "" || startsUrl !== "";
   const { mode } = await searchParams;
   if (mode === "starts") {
-    if (startsUrl === "") {
-      return <p style={{ padding: 24 }}>Starts demo backend is not configured (set FLEET_STARTS_URL).</p>;
+    if (startsUrl === "" && coordUrl === "") {
+      return <p style={{ padding: 24 }}>{NO_FLEET}</p>;
     }
-    return <Starts coordUrl={startsUrl} directUrl={startsDirectUrl} showStarts />;
+    return (
+      <Starts
+        coordUrl={coordUrl}
+        directUrl={directUrl}
+        startsUrl={startsUrl !== "" ? startsUrl : null}
+        startsDirectUrl={startsDirectUrl}
+        showStarts
+      />
+    );
   }
   if (coordUrl === "") {
     return <p style={{ padding: 24 }}>{NO_FLEET}</p>;
