@@ -947,13 +947,13 @@ export function Minecraft({ coordUrl, directUrl }: { coordUrl: string; directUrl
               ) : null}
               {/* the picture is the canvas: the stream message and its Retry stay outside it, in reach of a screen reader */}
               <canvas
-                role={!c.dark && !c.mine && !c.opened ? "button" : "img"}
-                tabIndex={!c.dark && !c.mine && !c.opened ? 0 : undefined}
-                title={!c.dark && !c.mine && !c.opened ? `Open ${c.slot}` : undefined}
-                aria-describedby={!c.dark && !c.mine && !c.opened ? `mc-desc-${c.slot}` : undefined}
-                onClick={!c.dark && !c.mine && !c.opened ? () => setOpened(c.id) : undefined}
+                role={c.opens ? "button" : "img"}
+                tabIndex={c.opens ? 0 : undefined}
+                title={c.opens ? `Open ${c.slot}` : undefined}
+                aria-describedby={c.opens ? `mc-desc-${c.slot}` : undefined}
+                onClick={c.opens ? () => setOpened(c.id) : undefined}
                 onKeyDown={
-                  !c.dark && !c.mine && !c.opened
+                  c.opens
                     ? (e) => {
                         if (e.key !== "Enter" && e.key !== " ") return;
                         e.preventDefault();
@@ -961,7 +961,7 @@ export function Minecraft({ coordUrl, directUrl }: { coordUrl: string; directUrl
                       }
                     : undefined
                 }
-                aria-label={!c.dark && !c.mine && !c.opened ? `Open ${c.slot}` : c.ariaLabel}
+                aria-label={c.opens ? `Open ${c.slot}` : c.ariaLabel}
                 ref={(el) => {
                   if (el) canvases.current.set(c.id, el);
                   else canvases.current.delete(c.id);

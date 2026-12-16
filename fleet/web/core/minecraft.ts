@@ -897,8 +897,10 @@ export interface MinecraftCard {
   caption: Box | null;
   dark: boolean;
   compact: boolean;
-  /** Whether the tile offers its buttons (a phone's leaves them out while the panel is open). */
+  /** Whether the tile offers its buttons (a phone's leaves them out while the panel is open, and a tile too narrow for them leaves them out). */
   showActions: boolean;
+  /** Whether a click or tap on the tile's picture opens its server: a running tile, and any tile that leaves its buttons out, so a dark one's Reset stays in reach. */
+  opens: boolean;
   /** The tile's view socket and its first message; null: no socket now. `key` changes when a new socket is needed. */
   socket: { url: string; first: string; key: string } | null;
   /** What the tile shows over its canvas while its world is not coming in; null once it is. */
@@ -1356,6 +1358,7 @@ export function minecraftView(inp: MinecraftInput): MinecraftView {
       differ !== null ? `copy of ${t.forked_from}, ${differ} column${differ === 1 ? " differs" : "s differ"}` : null,
       flat ? "flat map" : reduced ? "reduced detail" : null,
     ];
+    const showActions = !(p?.compact === true && panelOpen) && (p === undefined || alone !== null || p.box.w >= MC_ACTIONS_MIN_W);
     return {
       id: t.id,
       slot,
@@ -1370,7 +1373,8 @@ export function minecraftView(inp: MinecraftInput): MinecraftView {
       caption: p?.caption ?? null,
       dark: !running,
       compact: p?.compact ?? false,
-      showActions: !(p?.compact === true && panelOpen) && (p === undefined || alone !== null || p.box.w >= MC_ACTIONS_MIN_W),
+      showActions,
+      opens: !mine(t) && opened?.id !== t.id && (running || !showActions),
       socket,
       stream: stream.text,
       streamFailed: stream.failed,

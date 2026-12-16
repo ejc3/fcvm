@@ -1029,6 +1029,35 @@ test.describe("a fleet of hundreds of servers · 1 host", () => {
     }
   });
 
+  test("a failed server on a tile too narrow for its buttons opens from its tile, and is reset from there", async ({ page }, info) => {
+    // A dark tile's picture did not open its server, so a narrow failed tile had no Reset of its own.
+    const phone = isPhone(info);
+    await page.setViewportSize(phone ? { width: 390, height: 664 } : { width: 720, height: 640 });
+    await openField(page, 512);
+    const f = (await fieldNow(page))!;
+    const k = Array.from({ length: 40 }, (_, j) => j + 17).find((n) => !f.shown.includes(n))!;
+    await admin("/mock/minecraft", { failed: [k] });
+    try {
+      await expect.poll(async () => (await fieldNow(page))!.cells[k - 1]!.phase, { timeout: 10_000 }).toBe("failed");
+      const canvas = (await page.getByTestId("mc-field-canvas").boundingBox())!;
+      const at = { x: canvas.x + ((k - 1) % f.layout!.cols) * f.layout!.cellW + f.layout!.cellW / 2, y: canvas.y + Math.floor((k - 1) / f.layout!.cols) * f.layout!.cellH + f.layout!.cellH / 2 };
+      if (phone) {
+        await page.touchscreen.tap(at.x, at.y);
+        await page.getByTestId("mc-cell-show").tap();
+      } else {
+        await page.mouse.click(at.x, at.y);
+      }
+      const tile = page.getByTestId(`mc-tile-mc-${k}`);
+      await expect(tile).toHaveAttribute("data-phase", "dark");
+      await expect(page.getByTestId(`mc-actions-mc-${k}`)).toHaveCount(0);
+      await page.getByTestId(`mc-canvas-mc-${k}`).click();
+      await page.getByTestId(`mc-reset-mc-${k}`).click();
+      await expect.poll(async () => (await record()).intents.filter((x) => x.name === "minecraft_reset").at(-1)?.args).toEqual({ slot: `mc-${k}` });
+    } finally {
+      await admin("/mock/minecraft", { failed: [] });
+    }
+  });
+
   test("a cell says what its server is, and picking it brings that server into a 3D tile until it is unpinned", async ({ page }, info) => {
     await openField(page, 512);
     const f = (await fieldNow(page))!;
