@@ -17,7 +17,10 @@ use super::addr::Prefix;
 use super::ring_cpus::{Cpus, Holder, RingCgroup};
 use super::vm::Vm;
 use anyhow::{bail, Context, Result};
-use fleet_core::potato::{CpuSlot, PotatoEvent, PotatoKind, PotatoProof, PotatoRound, RingStats};
+use fleet_core::potato::{
+    CpuSlot, PotatoEvent, PotatoKind, PotatoProof, PotatoRound, RingStats, SnapshotReport,
+    SnapshotStep,
+};
 use fleet_core::protocol::AgentMsg;
 use fleet_potato::{Inbound, Report, BALL_PORT};
 use std::collections::{BTreeMap, VecDeque};
@@ -331,6 +334,8 @@ pub(crate) struct Failed {
 /// An operation's end. Every variant that frees a CPU carries an [`Exited`].
 pub(crate) enum Done {
     Gold(Result<()>, Exited),
+    /// The gold's machine is up, and its snapshot is next.
+    GoldUp,
     RetryGold,
     Booted(u32, Result<Ready, Failed>),
     Slept(u32, Result<BTreeMap<String, f64>>, f64, Exited),
@@ -647,6 +652,8 @@ pub async fn run(
         players: (0..cfg.players).map(|_| Player::new()).collect(),
         cpus: Cpus::new(cfg.cpus),
         gold_ready: false,
+        snapshot: (SnapshotStep::Boot, Instant::now()),
+        tell_snapshot: false,
         wakes: VecDeque::new(),
         playing: None,
         late: None,
@@ -1214,6 +1221,7 @@ impl Ops for FcvmOps {
                     while_running(&mut gold, GOLD, until_listening(addr, BOOT_DEADLINE)).await;
                 let created = async {
                     listening?;
+                    let _ = done.send(Done::GoldUp);
                     run_fcvm(
                         &cfg.fcvm,
                         &[
@@ -1500,6 +1508,10 @@ struct Driver {
     /// Which machines hold one of the ring's CPUs. `set` is its only writer for the players.
     cpus: Cpus,
     gold_ready: bool,
+    /// The step of making the gold, and when it started.
+    snapshot: (SnapshotStep, Instant),
+    /// The coordinator wants to hear the steps (the last order said so).
+    tell_snapshot: bool,
     /// The wakes of the last [`WAKE_WINDOW`] (and always the latest): when each ended, and
     /// how long it took, ms.
     wakes: VecDeque<(Instant, f64)>,
@@ -1550,15 +1562,37 @@ impl Driver {
         (0..self.cfg.players).find(|n| self.cfg.net.catcher(*n).ok() == Some(addr))
     }
 
+    /// The gold is at `step` from now on.
+    fn snapshot_step(&mut self, step: SnapshotStep) {
+        self.snapshot = (step, Instant::now());
+        self.report_snapshot();
+    }
+
+    /// Tell the coordinator, and with it the page, how far the gold is, when it asked.
+    fn report_snapshot(&self) {
+        if self.tell_snapshot {
+            let (step, since) = self.snapshot;
+            let for_ms = since.elapsed().as_millis() as u64;
+            let _ = self
+                .out
+                .send(AgentMsg::PotatoSnapshot(SnapshotReport { step, for_ms }));
+        }
+    }
+
     fn make_gold(&mut self) {
         // The gold VM is a machine that is not asleep. It is made before any player exists,
         // so a CPU is free.
         let held = self.cpus.take(Holder::Gold);
         debug_assert!(held, "the gold is made while players hold every CPU");
+        self.snapshot_step(SnapshotStep::Boot);
         self.ops.make_gold(self.done.clone());
     }
 
     fn order(&mut self, order: Option<PotatoRound>) {
+        self.tell_snapshot = order.as_ref().is_some_and(|o| o.snapshot_steps);
+        // A step before this order was told to nobody, or to a coordinator that is gone. So may
+        // the last one be: the gold can be done between two rounds.
+        self.report_snapshot();
         let same =
             matches!((&self.playing, &order), (Some(p), Some(o)) if p.order.round == o.round);
         if same {
@@ -2080,11 +2114,13 @@ impl Driver {
                 match made {
                     Ok(()) => {
                         tracing::info!("potato: the player snapshot is ready");
+                        self.snapshot_step(SnapshotStep::Ready);
                         self.gold_ready = true;
                         self.advance();
                     }
                     Err(e) => {
                         tracing::error!(error = %format!("{e:#}"), "potato: making the player snapshot failed; retrying in 10 s");
+                        self.snapshot_step(SnapshotStep::Retry);
                         let done = self.done.clone();
                         tokio::spawn(async move {
                             tokio::time::sleep(Duration::from_secs(10)).await;
@@ -2093,6 +2129,7 @@ impl Driver {
                     }
                 }
             }
+            Done::GoldUp => self.snapshot_step(SnapshotStep::Save),
             Done::RetryGold => self.make_gold(),
             Done::Booted(n, Ok(ready)) => {
                 self.players[n as usize].vm = ready.vm;
@@ -2343,6 +2380,8 @@ mod tests {
             players: (0..players).map(|_| Player::new()).collect(),
             cpus: Cpus::new(cpus),
             gold_ready: false,
+            snapshot: (SnapshotStep::Boot, Instant::now()),
+            tell_snapshot: false,
             wakes: VecDeque::new(),
             playing: None,
             late: None,
@@ -2361,6 +2400,7 @@ mod tests {
             flight_ms: 100,
             colours: 12,
             pace_ms: None,
+            snapshot_steps: false,
         }
     }
 
@@ -2718,6 +2758,7 @@ mod tests {
                 flight_ms: 100,
                 colours: 12,
                 pace_ms: None,
+                snapshot_steps: false,
             },
             seq: 3,
             caught: true,
@@ -2748,6 +2789,7 @@ mod tests {
                 flight_ms: 100,
                 colours: 12,
                 pace_ms: None,
+                snapshot_steps: false,
             },
             seq: 400,
             caught: true,
@@ -3063,6 +3105,45 @@ mod tests {
         assert_eq!((rec.take(), d.cpus.in_use()), (vec!["gold".to_string()], 1));
         d.done(Done::Gold(Ok(()), Exited::none()));
         assert_eq!(d.cpus.in_use(), 0);
+    }
+
+    /// A coordinator that asks hears the step the snapshot is at, and then each one when it
+    /// starts, a failed try and the next one too. One that does not ask would close the
+    /// connection on the message, so it is sent none.
+    #[tokio::test]
+    async fn each_step_of_the_players_snapshot_is_reported_to_a_coordinator_that_asks() {
+        let steps = |out: &mut mpsc::UnboundedReceiver<AgentMsg>| -> Vec<_> {
+            std::iter::from_fn(|| out.try_recv().ok())
+                .filter_map(|m| match m {
+                    AgentMsg::PotatoSnapshot(report) => Some(report.step),
+                    _ => None,
+                })
+                .collect()
+        };
+        use SnapshotStep::*;
+        for asks in [true, false] {
+            let (mut d, _rec, mut out) = driver_on(5, 3);
+            d.make_gold();
+            assert_eq!(steps(&mut out), [], "nobody asked yet");
+            let mut order = round(1, vec![0, 1, 2], 400);
+            order.snapshot_steps = asks;
+            d.order(Some(order));
+            d.done(Done::GoldUp);
+            d.done(Done::Gold(Err(anyhow::anyhow!("no space")), Exited::none()));
+            d.done(Done::RetryGold);
+            d.done(Done::GoldUp);
+            d.done(Done::Gold(Ok(()), Exited::none()));
+            let all = [Boot, Save, Retry, Boot, Save, Ready];
+            assert_eq!(steps(&mut out), if asks { &all[..] } else { &[] });
+            // The gold done between two rounds: the next order hears of it.
+            d.order(None);
+            d.snapshot_step(Ready);
+            assert_eq!(steps(&mut out), []);
+            let mut order = round(2, vec![0, 1, 2], 400);
+            order.snapshot_steps = asks;
+            d.order(Some(order));
+            assert_eq!(steps(&mut out), if asks { &all[5..] } else { &[] });
+        }
     }
 
     /// New players boot as CPUs allow, those the ball reaches last first: each sleeps once

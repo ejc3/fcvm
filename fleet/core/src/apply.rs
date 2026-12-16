@@ -674,6 +674,9 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
                     let cfg = state.config.potato.clone();
                     state.fleet.potato.event(host, e, at, &cfg);
                 }
+                AgentMsg::PotatoSnapshot(report) => {
+                    state.fleet.potato.snapshot_report(host, report, at);
+                }
                 AgentMsg::Renders(report) => {
                     state.fleet.renders.report(host, report, at);
                 }

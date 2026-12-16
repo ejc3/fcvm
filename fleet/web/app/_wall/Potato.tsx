@@ -5,7 +5,7 @@
 // draws the view model core/potato.ts computes; every word on it comes from there.
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import { placeReadout, potatoColour, potatoView, slotsLayout, type Box, type PotatoButton, type RingTile, type PotatoView } from "../../core/index.ts";
+import { placeReadout, potatoColour, potatoView, slotsLayout, makingFits, type Box, type PotatoButton, type RingTile, type PotatoView } from "../../core/index.ts";
 import { WallClient } from "./wall-client.ts";
 import { VerifyCard } from "./Turnstile.tsx";
 import { ModeSwitch } from "./ModeSwitch.tsx";
@@ -140,6 +140,7 @@ export function Potato({ coordUrl, directUrl }: { coordUrl: string; directUrl: s
   const ring = view.ring;
   // The slots go in the ring's centre, labelled or as small chips, by the room inside the arc and its label; else under the ring.
   const layout = ring && view.cpuSlots ? slotsLayout(ring.geometry, view.cpuSlots.k) : null;
+  const makingInRing = ring !== null && makingFits(ring.geometry);
   const slotsInRing = layout !== null && layout.form !== "below";
   const lastPointer = useRef("mouse");
   // One tab stop for the ring: arrows, Home and End move between the tiles.
@@ -298,6 +299,12 @@ export function Potato({ coordUrl, directUrl }: { coordUrl: string; directUrl: s
                 <CpuSlots slots={view.cpuSlots} form={layout.form as "full" | "compact"} rows={layout.rows} chip={layout.chip} />
               </div>
             ) : null}
+            {view.making && ring && makingInRing ? (
+              <div className="potato-centre potato-making" data-testid="potato-making" style={{ left: ring.geometry.centre.x, top: ring.geometry.centre.y }}>
+                <b>{view.making.title}</b>
+                <span>{view.making.line}</span>
+              </div>
+            ) : null}
             {shown !== null && ring ? <Readout tile={ring.tiles.find((t) => t.player === shown) ?? null} centre={ring.geometry.centre} stage={stage} /> : null}
             {ring?.ball ? (
               <div
@@ -310,6 +317,12 @@ export function Potato({ coordUrl, directUrl }: { coordUrl: string; directUrl: s
               />
             ) : null}
           </div>
+          {view.making && !makingInRing ? (
+            <div className="card potato-making" data-testid="potato-making">
+              <b>{view.making.title}</b>
+              <span>{view.making.line}</span>
+            </div>
+          ) : null}
           {!slotsInRing && view.cpuSlots ? (
             <div className="card potato-cpus-card">
               <CpuSlots slots={view.cpuSlots} />
