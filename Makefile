@@ -649,7 +649,7 @@ build: cargo-target-link dep-provenance
 		exit 1; \
 	fi; \
 	test -x target/release/fcvm; \
-	./target/release/fcvm setup --generate-config --build-config --force 2>/dev/null || true
+	./target/release/fcvm setup --generate-config --build-config --force > /dev/null
 
 # Host-native tools used by the kernel-builder AMI/workflow. Unlike `build`,
 # this does not require a musl Rust target for the guest agent.
