@@ -183,6 +183,47 @@ fn set_interface_mtu(interface: &str, mtu: u32) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The connections the guest's netfilter tracks at once, at least.
+const TRACKED_CONNECTIONS: u32 = 65536;
+
+/// The hash buckets that go with it: 8 bytes each, for chains of 8 entries in a full table (each
+/// connection is in the hash twice).
+const TRACKED_CONNECTION_BUCKETS: u32 = 16384;
+
+/// Raise the size of netfilter's connection table to [`TRACKED_CONNECTIONS`].
+///
+/// The kernel sizes the table by memory, 2,048 connections for a 256 MiB guest, and a closed
+/// connection stays in it for 120 s. The guest's NAT rules put every connection in the table, so
+/// 18 short connections a second filled it. The kernel then drops the first packet of each new
+/// one, and the client waits a second or more for its retransmission.
+///
+/// An entry takes memory (about 256 bytes) only while its connection is tracked.
+pub fn widen_connection_table() {
+    widen_connection_table_in(std::path::Path::new("/proc/sys/net/netfilter"));
+}
+
+fn widen_connection_table_in(dir: &std::path::Path) {
+    // The buckets first: the kernel sets the maximum with them only at boot, and drops a new
+    // connection whose hash chain is too long.
+    for (file, wanted) in [
+        ("nf_conntrack_buckets", TRACKED_CONNECTION_BUCKETS),
+        ("nf_conntrack_max", TRACKED_CONNECTIONS),
+    ] {
+        let path = dir.join(file);
+        let raised =
+            std::fs::read_to_string(&path).and_then(|now| match now.trim().parse::<u32>() {
+                Ok(now) if now >= wanted => Ok(()),
+                _ => std::fs::write(&path, wanted.to_string()),
+            });
+        if let Err(error) = raised {
+            eprintln!(
+                "[fc-agent] WARNING: {} stays as the kernel set it: {error}",
+                path.display()
+            );
+        }
+    }
+}
+
 /// Set eth0's MTU to the one the host's links run at (`Plan::guest_mtu` at boot,
 /// `LatestMetadata::guest_mtu` on a restore). The host's links are at that MTU whether
 /// or not this succeeds, so a failure leaves the guest working at its old MTU and is
@@ -4098,6 +4139,29 @@ mod runtime_worker_tests {
         assert_stall_leaves_the_worker_free(|channel| {
             pin_namespace_neighbour_over(move || Ok((channel, 2)))
         });
+    }
+}
+
+#[cfg(test)]
+mod connection_table_tests {
+    use super::*;
+
+    /// A 256 MiB guest's table grows, and a larger guest's stays as the kernel sized it.
+    #[test]
+    fn the_connection_table_is_raised_and_never_lowered() {
+        let dir = tempfile::tempdir().unwrap();
+        let buckets = dir.path().join("nf_conntrack_buckets");
+        let max = dir.path().join("nf_conntrack_max");
+        for (before, after) in [
+            ("2048\n", ("16384", "65536")),
+            ("262144\n", ("262144\n", "262144\n")),
+        ] {
+            std::fs::write(&buckets, before).unwrap();
+            std::fs::write(&max, before).unwrap();
+            widen_connection_table_in(dir.path());
+            assert_eq!(std::fs::read_to_string(&buckets).unwrap(), after.0);
+            assert_eq!(std::fs::read_to_string(&max).unwrap(), after.1);
+        }
     }
 }
 
