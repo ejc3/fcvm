@@ -419,18 +419,80 @@ export function ingestStreamFrame(state: StartsEngineState, frame: StreamFrame):
           : rec.flags,
     });
   }
-  // Keep pending animation work bounded if a tab was backgrounded, without dropping receipt counts.
+  // Keep pending animation work bounded if a tab was backgrounded or paused, compacting evicted
+  // receipts into per-tile state so Paint/Show/Remember changes are never lost on resume.
   if (state.pending.length > 6000) {
     const evicted = state.pending.splice(0, state.pending.length - 6000);
+    if (evicted.length > 1) {
+      evicted.sort((a, b) => a.revealAtMs - b.revealAtMs || a.receipt.vmSeq - b.receipt.vmSeq);
+    }
     for (let i = 0; i < evicted.length; i++) {
-      const r = evicted[i]!.receipt;
-      if (r.failed || !r.verifiedMac) {
-        state.totalFailed += 1;
-      } else {
-        state.totalVerified += 1;
-      }
+      applyPendingEvent(state, evicted[i]!, false);
     }
   }
+}
+
+function applyPendingEvent(state: StartsEngineState, ev: PendingEvent, animate: boolean): boolean {
+  const r = ev.receipt;
+  if (r.failed || !r.verifiedMac) {
+    state.totalFailed += 1;
+    return false;
+  }
+  state.totalVerified += 1;
+  // Superseded scene/mode completions stay in totalVerified and FNV-64 audit digest,
+  // without painting stale colors over the newer scene's board.
+  if ((ev.rawFlags & REC_FLAG_STALE_BOARD) !== 0) {
+    return false;
+  }
+  const tile = state.tiles[r.tile]!;
+  if (
+    ev.revealAtMs < tile.watermarkMs ||
+    (ev.revealAtMs === tile.watermarkMs && r.vmSeq < tile.watermarkSeq)
+  ) {
+    return false;
+  }
+  const glyph = r.glyph.charCodeAt(0) || 32;
+  if (animate) {
+    tile.prevR = tile.r;
+    tile.prevG = tile.g;
+    tile.prevB = tile.b;
+    tile.prevGlyph = tile.glyph;
+    tile.flipAtMs = ev.revealAtMs;
+  } else {
+    tile.prevR = r.r;
+    tile.prevG = r.g;
+    tile.prevB = r.b;
+    tile.prevGlyph = glyph;
+    tile.flipAtMs = -1e9;
+  }
+  tile.r = r.r;
+  tile.g = r.g;
+  tile.b = r.b;
+  tile.glyph = glyph;
+  tile.watermarkMs = ev.revealAtMs;
+  tile.watermarkSeq = r.vmSeq;
+  tile.goneAtMs = ev.revealAtMs + r.teardownUs / 1000;
+  tile.hasReceipt = true;
+  if (state.mode === "remember") {
+    if (!r.rememberGetOk) {
+      tile.outlineOnly = true;
+      tile.outlineGen = r.gen;
+    } else if (tile.outlineGen === null || r.gen > tile.outlineGen) {
+      tile.outlineOnly = false;
+      tile.outlineGen = null;
+    }
+  } else {
+    tile.outlineOnly = false;
+    tile.outlineGen = null;
+  }
+  tile.lastReceipt = r;
+  if (animate) {
+    state.waterfall.push(r);
+    if (state.waterfall.length > WATERFALL_CAP) {
+      state.waterfall.shift();
+    }
+  }
+  return true;
 }
 
 /**
@@ -458,57 +520,9 @@ export function advancePlayout(state: StartsEngineState, playoutCoordMs: number)
   }
 
   for (let i = 0; i < due.length; i++) {
-    const ev = due[i]!;
-    const r = ev.receipt;
-    if (r.failed || !r.verifiedMac) {
-      state.totalFailed += 1;
-      continue;
+    if (applyPendingEvent(state, due[i]!, true)) {
+      flips += 1;
     }
-    state.totalVerified += 1;
-    // Superseded scene/mode completions stay in totalVerified and FNV-64 audit digest,
-    // without painting stale colors over the newer scene's board.
-    if ((ev.rawFlags & REC_FLAG_STALE_BOARD) !== 0) {
-      continue;
-    }
-    const tile = state.tiles[r.tile]!;
-    if (
-      ev.revealAtMs < tile.watermarkMs ||
-      (ev.revealAtMs === tile.watermarkMs && r.vmSeq < tile.watermarkSeq)
-    ) {
-      continue;
-    }
-    tile.prevR = tile.r;
-    tile.prevG = tile.g;
-    tile.prevB = tile.b;
-    tile.prevGlyph = tile.glyph;
-    tile.r = r.r;
-    tile.g = r.g;
-    tile.b = r.b;
-    tile.glyph = r.glyph.charCodeAt(0) || 32;
-    tile.flipAtMs = ev.revealAtMs;
-    tile.watermarkMs = ev.revealAtMs;
-    tile.watermarkSeq = r.vmSeq;
-    tile.goneAtMs = ev.revealAtMs + r.teardownUs / 1000;
-    tile.hasReceipt = true;
-    if (state.mode === "remember") {
-      if (!r.rememberGetOk) {
-        tile.outlineOnly = true;
-        tile.outlineGen = r.gen;
-      } else if (tile.outlineGen === null || r.gen > tile.outlineGen) {
-        tile.outlineOnly = false;
-        tile.outlineGen = null;
-      }
-    } else {
-      tile.outlineOnly = false;
-      tile.outlineGen = null;
-    }
-    tile.lastReceipt = r;
-
-    state.waterfall.push(r);
-    if (state.waterfall.length > WATERFALL_CAP) {
-      state.waterfall.shift();
-    }
-    flips += 1;
   }
   state.flipsInLastStep = flips;
   return flips;

@@ -1471,4 +1471,62 @@ describe("starts binary protocol", () => {
     const paintText = extractText(renderSceneFrame(4, 0)).trim();
     expect(paintText).toBe("");
   });
+
+  it("preserves tile state when pending playout eviction compacts buffered receipts", () => {
+    const state = createStartsState();
+    const baseUs = 30_000_000;
+    // Hydrate clean Show/Paint board.
+    ingestStreamFrame(state, {
+      kind: "keyframe",
+      mode: "show",
+      flags: 0,
+      seq: 1,
+      baseUs,
+      cols: BOARD_COLS,
+      rows: BOARD_ROWS,
+      sceneId: 4,
+      board: renderSceneFrame(4, 0),
+      lineages: [],
+    });
+    // Buffer one Paint update for tile 7 (red), then 6,005 updates for tile 8 (green) while paused/hidden.
+    ingestStreamFrame(state, {
+      kind: "tick",
+      mode: "show",
+      flags: 0,
+      seq: 2,
+      baseUs,
+      records: [sampleRec({ tile: 7, r: 235, g: 75, b: 65, vmSeq: 1, tStartDu: -36_210 })],
+    });
+    for (let batch = 0; batch < 121; batch++) {
+      const recs: VmRecord[] = [];
+      for (let j = 0; j < 50; j++) {
+        const vmSeq = 2 + batch * 50 + j;
+        recs.push(
+          sampleRec({
+            tile: 8,
+            r: 46,
+            g: 196,
+            b: 134,
+            vmSeq,
+            tStartDu: -36_210 + j * 10,
+          }),
+        );
+      }
+      ingestStreamFrame(state, {
+        kind: "tick",
+        mode: "show",
+        flags: 0,
+        seq: 3 + batch,
+        baseUs: baseUs + (batch + 1) * 50_000,
+        records: recs,
+      });
+    }
+    // Resume playout well past all buffered receipts.
+    advancePlayout(state, 50_000);
+    expect(state.totalVerified).toBe(1 + 121 * 50);
+    // Evicted tile 7 update must still have painted tile 7 red.
+    expect([state.tiles[7]!.r, state.tiles[7]!.g, state.tiles[7]!.b]).toEqual([235, 75, 65]);
+    expect(state.tiles[7]!.lastReceipt?.vmSeq).toBe(1);
+    expect([state.tiles[8]!.r, state.tiles[8]!.g, state.tiles[8]!.b]).toEqual([46, 196, 134]);
+  });
 });

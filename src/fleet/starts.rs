@@ -580,27 +580,6 @@ impl SharedEngine {
         z ^ (z >> 31)
     }
 
-    fn encode_keyframe_with_seq(&self, seq: u64, base_us: u64) -> Arc<Vec<u8>> {
-        let (mode, scene_id, board, lineages) = {
-            let st = self.board_state.lock().unwrap();
-            (st.mode, st.scene_id, st.board.clone(), st.lineages.clone())
-        };
-        let frame = StreamFrame {
-            mode,
-            flags: self.stream_flags(),
-            seq,
-            base_us,
-            payload: StreamPayload::Keyframe {
-                cols: BOARD_COLS,
-                rows: BOARD_ROWS,
-                scene_id,
-                board,
-                lineages,
-            },
-        };
-        Arc::new(frame.encode())
-    }
-
     /// Atomically subscribe to the broadcast channel and snapshot the current board under
     /// `board_state`, serialized with `run_aggregator`'s broadcast sends so a new socket never
     /// receives an older keyframe after its initial hydration snapshot.
@@ -2369,9 +2348,10 @@ async fn serve_ws(socket: WebSocket, engine: Arc<SharedEngine>) {
                             if sink.send(Message::Binary(gap.encode().into())).await.is_err() {
                                 break;
                             }
-                            // Follow Gap with an authoritative resync keyframe so missed Remember
-                            // completion ticks do not leave stale phase-1 outlines on screen.
-                            let resync = writer_engine.encode_keyframe_with_seq(0, now_us);
+                            // Atomically rebase the broadcast receiver and snapshot current board
+                            // state so lagged viewers jump cleanly past historical backlog frames.
+                            let (new_rx, resync) = writer_engine.subscribe_with_keyframe(now_us);
+                            rx = new_rx;
                             if sink.send(Message::Binary((*resync).clone().into())).await.is_err() {
                                 break;
                             }
@@ -3803,5 +3783,104 @@ mod tests {
         assert!(sim.set_mode(StartsMode::Remember));
         let board = sim.board_copy();
         assert_eq!(&board[5 * 4..5 * 4 + 4], &[22, 24, 28, b' ']);
+    }
+
+    #[tokio::test]
+    async fn lag_resync_rebases_broadcast_receiver_so_historical_frames_are_not_replayed() {
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+        let engine = SharedEngine::new(1);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            async move {
+                let _ = axum::serve(listener, build_router(engine)).await;
+            }
+        });
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/starts/v1"))
+            .await
+            .unwrap();
+
+        // Drain the initial hydration keyframe.
+        let init_msg = ws.next().await.unwrap().unwrap();
+        let WsMsg::Binary(init_bytes) = init_msg else {
+            panic!("expected initial binary keyframe");
+        };
+        let init_frame = StreamFrame::decode(&init_bytes).unwrap();
+        assert!(matches!(init_frame.payload, StreamPayload::Keyframe { .. }));
+
+        // Hold `board_state` out of the writer's way? No: send >512 historical frames synchronously
+        // while `ws` is not reading fast enough, overflowing the 512-slot broadcast ring buffer so
+        // the server writer hits `RecvError::Lagged`.
+        for seq in 1..=700u64 {
+            let f = StreamFrame {
+                mode: StartsMode::Ping,
+                flags: 0,
+                seq,
+                base_us: 1_000_000 + seq * 1000,
+                payload: StreamPayload::Tick(Vec::new()),
+            };
+            let _ = engine.tx.send(Arc::new(f.encode()));
+        }
+
+        // Read frames until we see Gap followed by the authoritative resync Keyframe.
+        let mut saw_gap = false;
+        let mut saw_resync_kf = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !saw_resync_kf {
+            let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let WsMsg::Binary(bytes) = msg else {
+                continue;
+            };
+            let frame = StreamFrame::decode(&bytes).unwrap();
+            match frame.payload {
+                StreamPayload::Gap { .. } => saw_gap = true,
+                StreamPayload::Keyframe { .. } if saw_gap => saw_resync_kf = true,
+                _ => {}
+            }
+        }
+        assert!(
+            saw_gap,
+            "expected Gap frame after overflowing broadcast channel"
+        );
+        assert!(
+            saw_resync_kf,
+            "expected authoritative resync Keyframe after Gap"
+        );
+
+        // Now broadcast a single new post-resync frame (seq = 9001).
+        let fresh = StreamFrame {
+            mode: StartsMode::Ping,
+            flags: 0,
+            seq: 9001,
+            base_us: 5_000_000,
+            payload: StreamPayload::Tick(Vec::new()),
+        };
+        let _ = engine.tx.send(Arc::new(fresh.encode()));
+
+        // The very next frame received after the resync Keyframe MUST be seq 9001, NOT a
+        // historical frame (seq <= 700) drained from an un-rebased broadcast receiver.
+        let next_msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let WsMsg::Binary(next_bytes) = next_msg else {
+            panic!("expected binary frame after resync keyframe");
+        };
+        let next_frame = StreamFrame::decode(&next_bytes).unwrap();
+        assert_eq!(
+            next_frame.seq, 9001,
+            "lag resync must rebase broadcast receiver instead of replaying historical seq {}",
+            next_frame.seq
+        );
+
+        server.abort();
     }
 }
