@@ -1414,37 +1414,18 @@ impl PastaNetwork {
             .build(&self.shape())
             .await
             .context("building the namespace's links")?;
-        let gate = self.restore_udp_gate_script();
-        if !gate.is_empty() {
-            let prefix = self.build_nsenter_prefix(holder_pid);
-            let output = Command::new(&prefix[0])
-                .args(&prefix[1..])
-                .args(["sh", "-c", &gate])
-                .output()
-                .await
-                .context("running tc to close the clone's UDP gate")?;
-            if !output.status.success() {
-                anyhow::bail!(
-                    "closing the clone's UDP gate on {} failed: {}",
-                    self.tap_device,
-                    String::from_utf8_lossy(&output.stderr).trim()
-                );
-            }
-        }
-        Ok(())
+        let prefix = self.build_nsenter_prefix(holder_pid);
+        let enter: Vec<&str> = prefix.iter().map(String::as_str).collect();
+        super::udp_gate::close(&enter, &self.tap_device, &self.gated_udp_ports()).await
     }
 
-    /// In restore mode, the shell lines that drop datagrams to the published UDP guest
-    /// ports on the clone's TAP until the restore is acknowledged
-    /// ([`super::udp_gate`]). Empty outside restore mode or without a UDP mapping.
-    fn restore_udp_gate_script(&self) -> String {
+    /// In restore mode, the published UDP guest ports that stay closed on the clone's TAP
+    /// until the restore is acknowledged ([`super::udp_gate`]). None outside restore mode.
+    fn gated_udp_ports(&self) -> Vec<u16> {
         if !self.restore_mode {
-            return String::new();
+            return Vec::new();
         }
-        super::udp_gate::close_script(
-            &self.tap_device,
-            &super::udp_gate::published_udp_guest_ports(&self.port_mappings),
-        )
+        super::udp_gate::published_udp_guest_ports(&self.port_mappings)
     }
 
     /// Build the nsenter prefix command for running processes in the namespace
@@ -2777,7 +2758,7 @@ impl NetworkManager for PastaNetwork {
     }
 
     async fn open_restore_udp_gate(&mut self) -> Result<()> {
-        if self.restore_udp_gate_script().is_empty() {
+        if self.gated_udp_ports().is_empty() {
             return Ok(());
         }
         let holder_pid = self
