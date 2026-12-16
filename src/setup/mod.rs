@@ -1,4 +1,5 @@
 pub mod container_runtime;
+pub mod guest_files;
 pub mod kernel;
 pub mod libseccomp;
 pub mod nvidia;

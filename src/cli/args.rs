@@ -1834,7 +1834,8 @@ pub struct RunArgs {
     #[arg(long, value_enum)]
     pub image_mode: Option<ImageMode>,
 
-    /// Container image (e.g., nginx:alpine or localhost/myimage)
+    /// Container image (e.g., nginx:alpine or localhost/myimage), or docker-archive:FILE for
+    /// one saved to a file, which needs no podman on the host
     pub image: String,
 
     /// Command and arguments to run in container (alternative to --cmd)
