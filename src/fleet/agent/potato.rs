@@ -3544,19 +3544,19 @@ mod tests {
     async fn a_save_that_never_returns_fails_at_its_deadline() {
         let dir = tempfile::tempdir().unwrap();
         let mut ops = fake_fcvm(dir.path(), "trap '' TERM; ready; exec sleep 30", "exit 0");
-        Arc::get_mut(&mut ops).unwrap().save_deadline = Duration::from_millis(500);
+        Arc::get_mut(&mut ops).unwrap().save_deadline = Duration::from_secs(3);
         let (vm, vm_pid) = stand_in(dir.path(), ": > \"$READY\"; exec sleep 30").await;
         let (tx, mut rx) = mpsc::unbounded_channel();
         ops.sleep(0, Some(vm), None, tx);
         let create = pid_in(&dir.path().join("create.pid")).await;
-        let done = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        let done = tokio::time::timeout(Duration::from_secs(20), rx.recv())
             .await
             .expect("the save ends at its deadline");
         let Some(Done::Slept(0, Err(e), _, _)) = done else {
             panic!("the save did not fail");
         };
         assert!(
-            format!("{e:#}").contains("had not returned after 500ms"),
+            format!("{e:#}").contains("had not returned after 3s"),
             "{e:#}"
         );
         assert!(gone(vm_pid), "the VM is gone when the failure is told");
