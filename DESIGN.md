@@ -1985,6 +1985,31 @@ copied and not moved. A pmem image is, because its store names images by content
 import copies and hashes it. A `memory.bin` on btrfs is, unless it is nodatacow (`chattr +C` on
 the directory it is unpacked into), because btrfs may have compressed it.
 
+**A disk can arrive after the import.** The process that unpacks the archive into DIR may still
+be filling the root disk (`snapshot/disk/disk.raw`) and the image disk when the import runs. It
+says so with a table beside the file, at its path with `.arriving` added: 32-bit words in the
+host's byte order, the piece size and then one state per piece (0 missing, 1 present, 2 failed,
+3 missing and waited for). The process checks a piece, writes it, stores 1, and never writes it
+again. Firecracker's block device holds each request of the VM until the pieces it touches are
+present, so nothing overwrites what the VM wrote, and the VM reads no byte that was not checked.
+A piece that failed, or does not come within 60 s, is an I/O error in the VM: whoever fills the
+disk then has to stop the VM and start over. The process never removes a table, because by then
+its path can belong to another file. A table in which every piece is present means nothing, and
+the disk is whole. Until that moment:
+
+- the first clone takes the disk itself, with its table, because a copy would lack what comes
+  later. The snapshot has no disk for a second clone.
+- a restore is refused unless Firecracker's `--version` says `disk-arrival`. Another build would
+  read zeros.
+- `snapshot create` of the VM is refused.
+- nothing reads or syncs the file as a whole, so the installed snapshot does not survive a
+  crash of the host. The image disk's build is the one its archive names
+  (`<disk>.arriving.sha256`), and a snapshot that recorded another build does not take it.
+- the image disk, which lies in the host's image cache, counts as one that this host does not
+  have, because whoever fills it may be gone. The next import, or a launch that needs the disk,
+  replaces it. It does so under the lock of the image. A restore holds that lock until
+  Firecracker has the disk open, and a VM that has it open keeps the one it has.
+
 **An archive is trusted as a snapshot made on this host is.** The import checks that the
 archive is whole and that it describes itself consistently. It does not make an archive
 from an untrusted source safe to restore. The archived config names host paths a restored

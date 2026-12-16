@@ -1929,6 +1929,12 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
     if !vm_disk_path.exists() {
         anyhow::bail!("VM disk not found at {}", vm_disk_path.display());
     }
+    anyhow::ensure!(
+        !crate::storage::arrival::is_incomplete(&vm_disk_path)?,
+        "the VM's disk {} is still arriving from the archive its snapshot came in, so a snapshot \
+         of it would lack what has not arrived; create it once the disk is whole",
+        vm_disk_path.display()
+    );
 
     // Control clients are created where they are used, on the same socket path: a
     // Firecracker VM's for a disk-only capture's balloon read and for the memory
@@ -3955,10 +3961,12 @@ async fn cmd_snapshot_run_inner(
     // specific build (see SnapshotMetadata::image_disk_identity). The error is
     // classified as a snapshot-load failure, so the podman hit path
     // invalidates this snapshot and falls back to a fresh boot.
+    let mut image_disk_lock = None;
     if let (Some(disk), Some(expected)) = (
         snapshot_config.metadata.image_disk_path.as_deref(),
         snapshot_config.metadata.image_disk_identity.as_deref(),
     ) {
+        image_disk_lock = super::podman::lock_incomplete_image_disk(disk)?;
         crate::utils::verify_image_disk_identity(disk, expected)?;
     }
     // Firecracker reopens each pmem store entry at its recorded path on load, and the
@@ -5157,6 +5165,8 @@ async fn cmd_snapshot_run_inner(
     // release the shared per-snapshot lock so creators are not blocked for the lifetime
     // of this clone.
     drop(snapshot_shared_lock);
+    // The VMM has the image disk and its table open.
+    drop(image_disk_lock);
     failpoint::hit_async("restore.unlocked").await;
 
     // A memory server that killed this clone's VMM during the load (a refusal at its

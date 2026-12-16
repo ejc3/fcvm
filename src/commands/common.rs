@@ -1964,6 +1964,7 @@ pub(crate) fn parse_firecracker_version(output: &str) -> Result<FirecrackerVersi
         write_set: build.first() == Some(&"fcvm") && build.contains(&"write-set"),
         tap_fd: build.first() == Some(&"fcvm") && build.contains(&"tap-fd"),
         block_queues: build.first() == Some(&"fcvm") && build.contains(&"block-queues"),
+        disk_arrival: build.first() == Some(&"fcvm") && build.contains(&"disk-arrival"),
     })
 }
 
@@ -1988,6 +1989,10 @@ pub(crate) struct FirecrackerVersion {
     /// Whether a drive takes a queue count (`block-queues` after `+fcvm.`), which puts the
     /// drive's queue on a worker thread of its own. A build without it refuses the field.
     pub block_queues: bool,
+    /// Whether a drive's requests wait for the pieces of a file that is still arriving
+    /// (`disk-arrival` after `+fcvm.`, `crate::storage::arrival`). Another build reads zeros
+    /// where a piece is missing.
+    pub disk_arrival: bool,
 }
 
 /// The context of a snapshot load that failed. A restore that died under its memory server
@@ -2064,6 +2069,24 @@ pub(crate) fn tap_queue_needs_its_capability(
             "this clone was lent a pooled namespace, whose TAP is a queue the VMM inherits, and \
              the Firecracker that restores it does not take one (no `tap-fd` in its version): \
              the binary the claim was made for is not the one the restore runs"
+        );
+    }
+    Ok(())
+}
+
+/// A VM whose disk is still arriving (`crate::storage::arrival`) runs only on a VMM that holds
+/// a request back until its pieces are there. Any other would read zeros for them.
+fn arriving_disk_needs_a_vmm_that_waits(
+    disk: &Path,
+    image_disk: Option<&Path>,
+    waits: bool,
+) -> Result<()> {
+    for disk in std::iter::once(disk).chain(image_disk) {
+        anyhow::ensure!(
+            waits || !crate::storage::arrival::is_incomplete(disk)?,
+            "the disk {} is still arriving, and only a Firecracker whose --version says \
+             disk-arrival waits for what has not arrived",
+            disk.display()
         );
     }
     Ok(())
@@ -4632,6 +4655,11 @@ pub async fn restore_from_snapshot(
     let (firecracker_bin, firecracker_version) =
         restore_firecracker_bin(runtime_config, &firecracker_choice, vm_state)?;
     tap_queue_needs_its_capability(network_config.tap_fd, firecracker_version)?;
+    arriving_disk_needs_a_vmm_that_waits(
+        &restore_config.source_disk_path,
+        vm_state.config.image_disk_path.as_deref(),
+        firecracker_version.disk_arrival,
+    )?;
     let clone_vsock_socket_path = vm_state
         .config
         .vsock_socket_path
@@ -5348,6 +5376,11 @@ pub async fn restore_from_snapshot_ch(
     if !gpus.is_empty() {
         bail!("a Cloud Hypervisor restore cannot attach passthrough devices ({gpus:?})");
     }
+    arriving_disk_needs_a_vmm_that_waits(
+        &restore_config.source_disk_path,
+        vm_state.config.image_disk_path.as_deref(),
+        false,
+    )?;
     let vm_dir = disk_dir.join("disks");
 
     // CH's own snapshot files live in the `ch/` subdir (written by create_snapshot_ch).
@@ -15330,6 +15363,36 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
         }
     }
 
+    /// A Firecracker that does not wait for a disk's missing pieces would read zeros for them,
+    /// so a restore on one is refused before it takes the disk.
+    #[test]
+    fn a_restore_on_an_arriving_disk_needs_a_vmm_that_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, image) = (dir.path().join("disk.raw"), dir.path().join("image"));
+        for arriving in [&root, &image] {
+            arriving_disk_needs_a_vmm_that_waits(&root, Some(&image), false).unwrap();
+            let table = crate::storage::arrival::table_of(arriving);
+            std::fs::write(&table, "table").unwrap();
+            arriving_disk_needs_a_vmm_that_waits(&root, Some(&image), true).unwrap();
+            let error = arriving_disk_needs_a_vmm_that_waits(&root, Some(&image), false)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("disk-arrival"), "{error}");
+            assert!(error.contains(arriving.to_str().unwrap()), "{error}");
+            std::fs::remove_file(&table).unwrap();
+        }
+        let source = include_str!("common.rs");
+        for restore in [
+            "pub async fn restore_from_snapshot(",
+            "pub async fn restore_from_snapshot_ch(",
+        ] {
+            let body = body_of(source, restore);
+            let asked = body.find("arriving_disk_needs_a_vmm_that_waits(");
+            let taken = body.find("prepare_clone_substrate(");
+            assert!(asked.is_some() && asked < taken, "{restore}");
+        }
+    }
+
     #[test]
     fn the_version_says_whether_a_drive_takes_a_queue_count() {
         for takes in [
@@ -15534,6 +15597,7 @@ ffffb0000000-ffffb0021000 rw-p 00000000 00:00 0 [heap]\n";
             write_set: false,
             tap_fd: false,
             block_queues: false,
+            disk_arrival: false,
         };
         let source = PathBuf::from("/data/vm-disks/vm-source");
         let sources = vec![source.clone()];

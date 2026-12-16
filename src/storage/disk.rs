@@ -895,6 +895,23 @@ impl DiskManager {
             return Ok(disk_path);
         }
 
+        // A copy of a disk that is still arriving would lack what arrives later, so the first
+        // clone takes the disk itself, and the snapshot has none for a second one.
+        if super::arrival::is_incomplete(&self.base_rootfs)? {
+            crate::paths::ensure_dir(&self.vm_dir).context("creating VM directory")?;
+            super::arrival::take(&self.base_rootfs, &disk_path, |from, to| {
+                std::fs::rename(from, to)
+            })
+            .with_context(|| {
+                format!(
+                    "taking the arriving disk {} (another clone may have taken it)",
+                    self.base_rootfs.display()
+                )
+            })?;
+            info!(disk = %disk_path.display(), "took the snapshot's disk, which is still arriving");
+            return Ok(disk_path);
+        }
+
         // A base in a snapshot's disk directory (a btrfs subvolume holding the
         // snapshot's disks and nothing else) is cloned with one subvolume
         // snapshot of that directory, which becomes this VM's disk directory with
@@ -1641,6 +1658,28 @@ pub fn parse_size(s: &str) -> Result<u64> {
 #[cfg(test)]
 mod snapshot_dir_tests {
     use super::*;
+
+    /// A copy of a disk that is still arriving would lack what arrives after it, so a clone
+    /// takes the disk itself, table and all.
+    #[tokio::test]
+    async fn a_clone_takes_a_disk_that_is_still_arriving() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("disk.raw");
+        std::fs::write(&base, "disk").unwrap();
+        std::fs::write(crate::storage::arrival::table_of(&base), "table").unwrap();
+        let inode = std::fs::metadata(&base).unwrap().ino();
+        let vm_dir = dir.path().join("vm");
+
+        let disk = DiskManager::new("vm".to_string(), base.clone(), vm_dir)
+            .create_cow_disk()
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::metadata(&disk).unwrap().ino(), inode);
+        assert!(crate::storage::arrival::table_of(&disk).exists());
+        assert!(!base.exists() && !crate::storage::arrival::table_of(&base).exists());
+    }
 
     /// The clone's disk is reflinked in this process: on a filesystem that clones it is made,
     /// on one that does not the refusal is reported and nothing is left, and create_cow_disk

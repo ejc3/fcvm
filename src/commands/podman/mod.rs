@@ -1445,6 +1445,21 @@ pub(crate) fn lock_image_cache_entries(
     lock_image_cache_entries_for(image_cache_dir, digest, crate::setup::sudo_invoker())
 }
 
+/// The lock of the image whose disk `disk` is, when the disk lacks pieces, for a restore to hold
+/// until its VMM has the disk open: an import or a launch replaces such a disk, with its table,
+/// under this lock.
+pub(crate) fn lock_incomplete_image_disk(disk: &Path) -> Result<Option<std::fs::File>> {
+    if !crate::storage::arrival::is_incomplete(disk)? {
+        return Ok(None);
+    }
+    let parts = disk
+        .parent()
+        .zip(disk.file_name().and_then(|name| name.to_str()));
+    let (dir, name) = parts.with_context(|| format!("{} names no disk", disk.display()))?;
+    let digest = name.split('.').next().unwrap_or(name);
+    lock_image_cache_entries(dir, digest).map(Some)
+}
+
 /// [`lock_image_cache_entries`] for the sudo invoker `invoker`.
 fn lock_image_cache_entries_for(
     image_cache_dir: &std::path::Path,
@@ -1598,6 +1613,8 @@ async fn export_localhost_image_disk(
             // Guest mounts this as additionalImageStore — no podman load needed.
             let storage_img_path =
                 expected_image_disk_path(&digest, crate::firecracker::ImageMode::Overlay);
+            // One that an import left incomplete is built anew.
+            crate::storage::arrival::discard_incomplete(&storage_img_path)?;
             if !storage_img_path.exists() {
                 info!(image = %args.image, digest = %digest, "Building overlay storage image");
                 build_storage_image(&archive_path, &storage_img_path).await?;
@@ -1936,7 +1953,10 @@ async fn prepare_vm_for_lifecycle(
     let image_disk_path: Option<PathBuf> = if exports_localhost_image(&args) {
         let resolved_mode = resolve_image_mode(&args);
         let expected = expected_image_disk_path(&image_identifier, resolved_mode);
-        if resolved_mode == crate::firecracker::ImageMode::Overlay && expected.exists() {
+        if resolved_mode == crate::firecracker::ImageMode::Overlay
+            && expected.exists()
+            && !crate::storage::arrival::is_incomplete(&expected)?
+        {
             // Warm-cache fast path: stat-only, preserves clone hot-path
             // latency. Non-overlay modes attach the archive itself and keep
             // the full path for its validation/re-export logic.
@@ -8078,6 +8098,43 @@ mod tests {
                 "{name} was taken as the disk of an image"
             );
         }
+    }
+
+    /// A disk that lacks pieces and its table are two files, which are replaced under the lock of
+    /// the image. A restore that opened the disk of one and the table of the other would read
+    /// zeros, so it holds the lock from its check until the VMM has both open.
+    #[test]
+    fn an_incomplete_image_disk_is_opened_and_replaced_under_its_lock() {
+        let cache = tempfile::tempdir().unwrap();
+        let disk = cache.path().join("0123456789abcdef.storage-v2.img");
+        std::fs::write(&disk, "pieces").unwrap();
+        assert!(lock_incomplete_image_disk(&disk).unwrap().is_none());
+        std::fs::write(crate::storage::arrival::table_of(&disk), "the table").unwrap();
+        let held = lock_incomplete_image_disk(&disk).unwrap();
+        let other = std::fs::File::open(cache.path().join("0123456789abcdef.lock")).unwrap();
+        assert!(other.try_lock().is_err(), "the lock is not held");
+        drop(held);
+        other.try_lock().unwrap();
+
+        let restore = include_str!("../snapshot.rs");
+        let at = |what: &str| {
+            let found: Vec<_> = restore.match_indices(what).map(|(at, _)| at).collect();
+            assert_eq!(found.len(), 1, "{what}");
+            found[0]
+        };
+        let order = [
+            at("image_disk_lock = super::podman::lock_incomplete_image_disk(disk)?;"),
+            at("crate::utils::verify_image_disk_identity(disk, expected)?;"),
+            at("super::common::restore_from_snapshot(\n                restore_params"),
+            at("    drop(image_disk_lock);"),
+        ];
+        assert!(order.is_sorted(), "{order:?}");
+        let launch = include_str!("mod.rs");
+        let locked = launch
+            .find("let lock_file = lock_image_cache_entries(")
+            .unwrap();
+        let discarded = launch.find("arrival::discard_incomplete(&storage_img_path)?;");
+        assert!(discarded.is_some_and(|at| at > locked));
     }
 
     /// The lock of an image is a flock, which needs no write access to the lock file. A
