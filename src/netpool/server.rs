@@ -1279,17 +1279,14 @@ mod tests {
                     leases.push(lease);
                 }
                 wait_until(&pool, "four leases", |s| s.leased == 4).await;
-                // This test process's children are the namespaces' holders.
-                let holders: Vec<u32> = std::fs::read_dir("/proc/self/task")
+                // This test process's children are the namespaces' holders. They are found
+                // by the parent PID in each process's `stat`: a kernel built without
+                // CONFIG_PROC_CHILDREN has no `/proc/<pid>/task/<tid>/children` (#2605).
+                let me = std::process::id();
+                let holders: Vec<u32> = std::fs::read_dir("/proc")
                     .unwrap()
-                    .flatten()
-                    .flat_map(|task| {
-                        std::fs::read_to_string(task.path().join("children"))
-                            .unwrap_or_default()
-                            .split_whitespace()
-                            .map(|pid| pid.parse::<u32>().unwrap())
-                            .collect::<Vec<_>>()
-                    })
+                    .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+                    .filter(|&pid| crate::uffd::failure::parent_pid(pid) == Some(me))
                     .collect();
                 assert!(holders.len() >= SLOTS, "holders: {holders:?}");
 
