@@ -14,6 +14,7 @@ pub mod pmem;
 pub mod pmem_store;
 pub mod snapshot;
 pub mod snapshot_archive;
+pub mod unpacked_archive;
 pub mod volume;
 pub mod write_set;
 

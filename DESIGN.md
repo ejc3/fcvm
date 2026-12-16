@@ -1949,14 +1949,14 @@ temporaries are left out.
 **Purpose**: Install the snapshot that an archive from `fcvm snapshot export` carries.
 
 ```bash
-fcvm snapshot import [--input <FILE> | --input-socket <SOCKET>]
+fcvm snapshot import [--input <FILE> | --input-socket <SOCKET> | --input-dir <DIR>]
 
 # Over a pipe
 ssh other-host 'fcvm snapshot export nginx-warm' | fcvm snapshot import
 ```
 
-The snapshot is installed under the tag it was exported from. Without `--input` or
-`--input-socket` the archive is read from stdin, and a terminal is refused.
+The snapshot is installed under the tag it was exported from. Without one of the
+three options the archive is read from stdin, and a terminal is refused.
 
 **A pipe is read by one thread, and other inputs by several.** Each file of an archive has a
 SHA-256 of its own in the trailer, and one core computes about 1.4 GiB of it a second, so an
@@ -1972,6 +1972,18 @@ import fails on any other answer, and on a connection that closes before that le
 closes the connection when it has the file, so a server has to expect a client that leaves
 early. It is for an archive that is stored in pieces, which the server fetches as they are
 asked for.
+
+`--input-dir` names a directory where the archive is unpacked already: `manifest.json`,
+`trailer.json`, and every other file under its name in the archive. The import moves the
+files into the snapshot, so DIR has to be on the snapshot store's filesystem and serves one
+import. A move is a rename, or on btrfs, where the snapshot is a subvolume that no rename
+enters, a reflink. It checks that each file of the trailer is there, a regular file of the recorded
+length, and it does not compute the digests: whoever unpacked the archive answers for the
+bytes. A caller that fetches an archive in pieces it has checked can write them with any
+number of threads, and a file then arrives faster than one thread hashes it. Two files can be
+copied and not moved. A pmem image is, because its store names images by content, so the
+import copies and hashes it. A `memory.bin` on btrfs is, unless it is nodatacow (`chattr +C` on
+the directory it is unpacked into), because btrfs may have compressed it.
 
 **An archive is trusted as a snapshot made on this host is.** The import checks that the
 archive is whole and that it describes itself consistently. It does not make an archive
