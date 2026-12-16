@@ -169,7 +169,12 @@ class Socket:
             f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n{extra}\r\n").encode())
         head = b""
         while not head.endswith(b"\r\n\r\n"):
-            chunk = self.s.recv(1)
+            # The socket's timeout is the connect's: a timeout here is a server that took the
+            # connection and did not answer, which must not read as a TCP connect timeout.
+            try:
+                chunk = self.s.recv(1)
+            except TimeoutError:
+                raise TimeoutError("the WebSocket upgrade got no answer in time") from None
             if not chunk or len(head) > 16384:
                 raise RuntimeError("invalid WebSocket upgrade")
             head += chunk

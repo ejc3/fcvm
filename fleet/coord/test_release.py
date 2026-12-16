@@ -77,6 +77,21 @@ class ProbeTests(unittest.TestCase):
             self.assertEqual(smoke.describe(caught.exception), "the TLS handshake did not finish in time")
             self.assertEqual(near.fileno(), -1, "the TCP socket is closed")
 
+    def test_an_upgrade_that_never_answers_is_not_a_tcp_timeout(self):
+        # Run 49657349178 (#2606): a relaunched EC2 tile's IPv4 frame socket failed with
+        # "timed out" 20 s after its names were published, which is what a TCP connect timeout
+        # prints. A server that took the connection and never answered the upgrade printed the
+        # same text, so the line could not say which.
+        near, far = socket.socketpair()
+        self.addCleanup(far.close)
+        self.addCleanup(near.close)
+        near.settimeout(0.2)  # As create_connection leaves it, shorter.
+        with self.assertRaises(TimeoutError) as caught:
+            smoke.Socket("wss://x-v4.tiles.fcvm.dev/frames", opener=lambda host, port: near)
+        self.assertEqual(smoke.fixed(caught.exception),
+                         ("TimeoutError", "the WebSocket upgrade got no answer in time"))
+        self.assertIn(b"Upgrade: websocket", far.recv(4096), "the request was sent")
+
     def test_a_running_tile_without_ipv4_never_passes(self):
         tile = self.tile()
         tile["frame_url_v4"] = None
