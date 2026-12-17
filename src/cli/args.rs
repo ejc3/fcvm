@@ -2097,6 +2097,16 @@ pub struct SnapshotImportArgs {
     /// are read at the same time, each on a connection of its own.
     #[arg(long, value_name = "SOCKET", conflicts_with = "input")]
     pub input_socket: Option<std::path::PathBuf>,
+
+    /// Install an archive that is already unpacked in DIR, by moving its files: DIR holds
+    /// manifest.json, trailer.json, snapshot/ and external/ as the archive names them, each
+    /// file whole. Nothing checks the files' bytes against the trailer's digests, so whoever
+    /// unpacked them has to have. DIR has to be on the snapshot store's filesystem. The import
+    /// takes the files out of it, also when it fails later, so DIR serves one import. A caller
+    /// that fetches an archive in checked pieces can write each piece to its place with as many
+    /// threads as it likes, where every other input is one stream per file.
+    #[arg(long, value_name = "DIR", conflicts_with_all = ["input", "input_socket"])]
+    pub input_dir: Option<std::path::PathBuf>,
 }
 
 #[derive(Args, Debug)]
