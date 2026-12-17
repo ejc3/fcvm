@@ -76,22 +76,32 @@ const BROWSER_ID_WAIT_MS = 1_000;
  * localStorage, two tabs opened together could each make their own. Null without storage:
  * nothing can be moved.
  */
-function browserId(): Promise<string | null> {
+function browserId(onLate?: (id: string) => void): Promise<string | null> {
   return new Promise((resolve) => {
-    setTimeout(() => resolve(null), BROWSER_ID_WAIT_MS);
+    let settled = false;
+    const finish = (id: string | null) => {
+      if (settled) {
+        if (id !== null) onLate?.(id);
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      resolve(id);
+    };
+    const timer = setTimeout(() => finish(null), BROWSER_ID_WAIT_MS);
     try {
       const open = window.indexedDB.open("fleet-wall", 1);
       open.onupgradeneeded = () => open.result.createObjectStore("browser").put(newId(), "id");
-      open.onerror = () => resolve(null);
+      open.onerror = () => finish(null);
       open.onsuccess = () => {
         const db = open.result;
         const get = db.transaction("browser").objectStore("browser").get("id");
-        get.onsuccess = () => resolve(typeof get.result === "string" ? get.result : null);
-        get.onerror = () => resolve(null);
+        get.onsuccess = () => finish(typeof get.result === "string" ? get.result : null);
+        get.onerror = () => finish(null);
         db.close();
       };
     } catch {
-      resolve(null);
+      finish(null);
     }
   });
 }
@@ -131,6 +141,10 @@ export class WallClient {
   private starts = 0;
   /** This browser's id, the same in every tab (browserId); set before the first connect. */
   browser: string | null = null;
+  /** Whether the current `/live` socket has received an `admission` message. */
+  private socketAdmitted = false;
+  /** Late browser id arrived on an open socket before its first admission; reconnect if unseated. */
+  private reconnectForBrowserId = false;
   private pingTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private noticeTimer: ReturnType<typeof setInterval> | null = null;
@@ -232,7 +246,16 @@ export class WallClient {
     const watches = cameraTargets(next);
     if (watches.length !== hadWatches.length || watches.some((w, i) => w.tEff !== hadWatches[i]?.tEff)) this.postWatch();
     for (const l of this.listeners) l();
-    if (next.admission !== before.admission && next.admission !== null) saveSeat(next.admission.seat);
+    if (next.admission !== before.admission && next.admission !== null) {
+      saveSeat(next.admission.seat);
+      this.socketAdmitted = true;
+      if (this.reconnectForBrowserId && this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.reconnectForBrowserId = false;
+        if (next.admission.seat === null && !next.admission.movable) {
+          this.reconnectNow();
+        }
+      }
+    }
     // A late viewer opens no direct stream, so it has no family to find.
     if (next.net.family === null && this.probe === null && next.accepted && next.admission?.locked !== true) this.probeFamily(next);
     // A claim came for a request the viewer dismissed: give the GPU back.
@@ -252,9 +275,25 @@ export class WallClient {
   start(): void {
     this.stopped = false;
     const start = ++this.starts;
-    void browserId().then((id) => {
-      if (this.stopped || start !== this.starts) return;
+    void browserId((id) => {
+      if (this.stopped || start !== this.starts || this.browser !== null) return;
       this.browser = id;
+      // The coordinator reads `browser` only on a connection's first `seat` message. Wait for
+      // this socket's admission before deciding so we never drop an in-flight seat before its
+      // ticket is saved; once admission confirms no seat, reconnect at once so the coordinator
+      // can offer "Watch here instead".
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        if (this.socketAdmitted) {
+          if (this.state.admission?.seat === null && !this.state.admission.movable) {
+            this.reconnectNow();
+          }
+        } else {
+          this.reconnectForBrowserId = true;
+        }
+      }
+    }).then((id) => {
+      if (this.stopped || start !== this.starts) return;
+      if (id !== null) this.browser = id;
       this.connect();
     });
     this.noticeTimer = setInterval(() => this.dispatch({ type: "notice-expired", before: now() - NOTICE_MS }), 1000);
@@ -355,6 +394,8 @@ export class WallClient {
 
   stop(): void {
     this.stopped = true;
+    this.socketAdmitted = false;
+    this.reconnectForBrowserId = false;
     if (this.probeRetry) clearTimeout(this.probeRetry);
     if (this.pingTimer) clearTimeout(this.pingTimer);
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
@@ -387,6 +428,8 @@ export class WallClient {
 
   private connect(): void {
     if (this.stopped) return;
+    this.socketAdmitted = false;
+    this.reconnectForBrowserId = false;
     this.dispatch({ type: "socket", status: "connecting", at: now() });
     const ws = new WebSocket(this.url);
     this.ws = ws;
@@ -444,6 +487,29 @@ export class WallClient {
     ws.onerror = () => {
       if (!opened) end();
     };
+  }
+
+  private reconnectNow(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.clearOpenDeadline();
+    if (this.pingTimer) {
+      clearTimeout(this.pingTimer);
+      this.pingTimer = null;
+    }
+    const prev = this.ws;
+    this.ws = null;
+    if (prev) {
+      prev.onopen = prev.onmessage = prev.onclose = prev.onerror = null;
+      try {
+        prev.close();
+      } catch {
+        // Already closed.
+      }
+    }
+    this.connect();
   }
 
   private clearOpenDeadline(): void {

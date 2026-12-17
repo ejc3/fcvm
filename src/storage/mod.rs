@@ -1,4 +1,5 @@
 pub mod archive_socket;
+pub mod arrival;
 pub mod cleaner;
 pub mod compact;
 pub mod creates_in_flight;
@@ -13,6 +14,7 @@ pub mod pmem;
 pub mod pmem_store;
 pub mod snapshot;
 pub mod snapshot_archive;
+pub mod unpacked_archive;
 pub mod vm_disks;
 pub mod volume;
 pub mod write_set;

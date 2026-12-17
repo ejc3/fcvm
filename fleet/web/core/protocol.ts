@@ -739,6 +739,120 @@ export interface StartsEndpoint {
   v4_url: string | null;
 }
 
+/**
+ * Pages mode (PROTOCOL.md, "Pages mode"; fleet/core/src/renders.rs, `RendersView`): one renders
+ * host renders a fixed set of replayed web pages on two sides, `fcvm` and `kitesurf`, and reports
+ * what it measured. Absent while no host runs the mode.
+ */
+export interface RendersPage {
+  id: string;
+  /** The live site the tile's name links to. */
+  url: string;
+}
+
+export interface RendersBackOff {
+  from: number;
+  /** `render_time`, `cpu_pressure` or `failed`. */
+  cause: string;
+  ratio: number | null;
+  pressure: number | null;
+  /** The host's clock (Unix ms). */
+  at: number;
+}
+
+export interface RendersCurvePoint {
+  in_flight: number;
+  renders_per_s: number;
+  render_ms: number;
+}
+
+export interface RendersSearch {
+  in_flight: number;
+  /** `starting`, `adding` or `holding`. */
+  phase: string;
+  backed_off: RendersBackOff | null;
+  limit: number | null;
+  curve: RendersCurvePoint[];
+}
+
+export interface RendersSide {
+  search: RendersSearch;
+  renders_per_s: number;
+  /** The mean over the pages of each page's median render time. */
+  render_ms: number | null;
+  cpus_busy: number;
+  cpu_ms_per_render: number | null;
+  done: number;
+  failed: number;
+  since: number;
+  engines: number | null;
+  recycles: number | null;
+  /** The live values of the side's `Setup` list, by name. */
+  setup: Record<string, string>;
+}
+
+export interface RendersTile {
+  page: string;
+  side: string;
+  /** `waiting`, `rendering`, `stopped` or `unsupported`. */
+  state: string;
+  /** The host's words, for a tile that is not rendering. */
+  reason: string | null;
+  renders_per_s: number;
+  last_ms: number | null;
+  /** The host's clock (Unix ms). */
+  last_at: number | null;
+  done: number;
+  failed: number;
+}
+
+/** The host's summary: in `/live` (`state.renders.report`) and in the frame socket's `stats`. */
+export interface RendersReport {
+  /** The host's clock (Unix ms). */
+  at: number;
+  frame_url: string | null;
+  frame_url_v4: string | null;
+  sides: Record<string, RendersSide>;
+  tiles: RendersTile[];
+  overlay_seq: number | null;
+  /** Why the host renders nothing, when it does not: the host's words. */
+  withheld: string | null;
+}
+
+export interface RendersOverlay {
+  text: string | null;
+  transform: string | null;
+  /** The transform is in the `fcvm` side's pages only: nothing is compared across the sides. */
+  chromium_only: boolean;
+  /** The coordinator's clock (Unix ms). */
+  until: number;
+  seq: number;
+}
+
+export interface Renders {
+  host: string;
+  pages: RendersPage[];
+  /** Pinned CPUs a side. */
+  cpus: number;
+  confined: boolean;
+  build: Record<string, string>;
+  report: RendersReport | null;
+  /** When the coordinator received `report`, by its clock. */
+  report_at: number | null;
+  /**
+   * The host's frame socket and its IPv4-only name, as the coordinator publishes them (the names
+   * under its subzone, else the report's): the page connects to these, never to the report's.
+   */
+  frame_url: string | null;
+  frame_url_v4: string | null;
+  /** The host reported a spot interruption notice. */
+  draining: boolean;
+  overlay: RendersOverlay | null;
+  transforms: { both: string[]; chromium_only: string[] };
+  max_overlay_chars: number;
+  change_interval_s: number;
+}
+
 export interface FleetState {
   layout: Layout;
   tiles: Tile[];
@@ -770,6 +884,8 @@ export interface FleetState {
   windows: Windows | null;
   /** Null when the fleet runs no Minecraft servers. */
   minecraft: Minecraft | null;
+  /** Null while no host runs pages mode. */
+  renders: Renders | null;
   /** Null when no fleet host serves Starts mode. */
   starts?: StartsEndpoint | null;
 }
@@ -892,7 +1008,7 @@ export type ServerMsg = SnapshotMsg | ReceiptMsg | ClockMsg | ErrorMsg | HelloMs
 export const DEFAULT_IMAGE_ASPECT = 16 / 9;
 
 /** The intents the page sends, by the coordinator's names (PROTOCOL.md, "Intents"). */
-export const INTENT_NAMES = ["relaunch", "restart_now", "nudge", "word", "light", "claim_gpu", "claim_camera", "claim_autopilot", "release_gpu", "resume_claim", "claim_phone", "release_phone", "phone_action", "phones_zoom", "wake", "potato_faster", "potato_restart", "windows_reset", "claim_windows", "release_windows", "windows_action", "minecraft_reset", "minecraft_fork", "claim_minecraft", "release_minecraft"] as const;
+export const INTENT_NAMES = ["relaunch", "restart_now", "nudge", "word", "light", "claim_gpu", "claim_camera", "claim_autopilot", "release_gpu", "resume_claim", "claim_phone", "release_phone", "phone_action", "phones_zoom", "wake", "potato_faster", "potato_restart", "windows_reset", "claim_windows", "release_windows", "windows_action", "minecraft_reset", "minecraft_fork", "claim_minecraft", "release_minecraft", "renders_overlay", "renders_transform", "renders_clear"] as const;
 export type IntentName = (typeof INTENT_NAMES)[number];
 
 export interface IntentMsg {
@@ -1571,6 +1687,142 @@ function parseRelaunchAll(ra: unknown): RelaunchAll | null {
   };
 }
 
+/**
+ * Pages mode's caps on what a host sends, applied where it is read so nothing the page keeps or
+ * draws grows with a host's lists. The wall has 14 pages; MAX_PAGES leaves four times that.
+ */
+export const MAX_PAGES = 64;
+/** A side's search measures one point a level, and its most renders in flight defaults to 64 (renders_search.rs). */
+export const MAX_CURVE_POINTS = 128;
+/** The build map has nine names (PROTOCOL.md, "`build` names"); a Setup list shows fewer. */
+export const MAX_SETUP_ENTRIES = 32;
+/** The sides a report has. */
+const RENDERS_SIDES = ["fcvm", "kitesurf"];
+
+function strMap(v: unknown, where: string): Record<string, string> {
+  if (v === null || v === undefined) return {};
+  if (!isObj(v)) throw new ProtocolError(`${where} is not an object`);
+  const out: Record<string, string> = {};
+  for (const [k, x] of Object.entries(v).slice(0, MAX_SETUP_ENTRIES)) {
+    if (typeof x !== "string") throw new ProtocolError(`${where}.${k} is not a string`);
+    out[k] = x;
+  }
+  return out;
+}
+
+function strList(o: Obj, k: string, where: string): string[] {
+  return arr(o, k, where).map((x, i) => {
+    if (typeof x !== "string") throw new ProtocolError(`${where}.${k}[${i}] is not a string`);
+    return x;
+  });
+}
+
+function parseRendersPage(v: unknown, where: string): RendersPage {
+  if (!isObj(v)) throw new ProtocolError(`${where} is not an object`);
+  return { id: str(v, "id", where), url: str(v, "url", where) };
+}
+
+function parseRendersSide(v: unknown, where: string): RendersSide {
+  if (!isObj(v)) throw new ProtocolError(`${where} is not an object`);
+  const sw = `${where}.search`;
+  const se = obj(v, "search", where);
+  const b = se["backed_off"];
+  let backed_off: RendersBackOff | null = null;
+  if (b !== null && b !== undefined) {
+    const bw = `${sw}.backed_off`;
+    if (!isObj(b)) throw new ProtocolError(`${bw} is not an object`);
+    backed_off = { from: num(b, "from", bw), cause: str(b, "cause", bw), ratio: numOrNull(b, "ratio", bw), pressure: numOrNull(b, "pressure", bw), at: num(b, "at", bw) };
+  }
+  return {
+    search: {
+      in_flight: num(se, "in_flight", sw),
+      phase: str(se, "phase", sw),
+      backed_off,
+      limit: numOrNull(se, "limit", sw),
+      // the last levels: the highest, where the limit is
+      curve: arr(se, "curve", sw).slice(-MAX_CURVE_POINTS).map((p, i) => {
+        const pw = `${sw}.curve[${i}]`;
+        if (!isObj(p)) throw new ProtocolError(`${pw} is not an object`);
+        return { in_flight: num(p, "in_flight", pw), renders_per_s: num(p, "renders_per_s", pw), render_ms: num(p, "render_ms", pw) };
+      }),
+    },
+    renders_per_s: num(v, "renders_per_s", where),
+    render_ms: numOrNull(v, "render_ms", where),
+    cpus_busy: num(v, "cpus_busy", where),
+    cpu_ms_per_render: numOrNull(v, "cpu_ms_per_render", where),
+    done: num(v, "done", where),
+    failed: num(v, "failed", where),
+    since: num(v, "since", where),
+    engines: numOrNull(v, "engines", where),
+    recycles: numOrNull(v, "recycles", where),
+    setup: strMap(v["setup"], `${where}.setup`),
+  };
+}
+
+/** The host's summary, from `/live` or from the frame socket's `stats` (PROTOCOL.md, "Pages mode"). */
+export function parseRendersReport(v: unknown, where: string): RendersReport {
+  if (!isObj(v)) throw new ProtocolError(`${where} is not an object`);
+  const sides: Record<string, RendersSide> = {};
+  const sv = v["sides"];
+  if (sv !== null && sv !== undefined) {
+    if (!isObj(sv)) throw new ProtocolError(`${where}.sides is not an object`);
+    for (const k of RENDERS_SIDES) if (sv[k] !== undefined && sv[k] !== null) sides[k] = parseRendersSide(sv[k], `${where}.sides.${k}`);
+  }
+  return {
+    at: num(v, "at", where),
+    frame_url: strOrNull(v, "frame_url", where),
+    frame_url_v4: strOrNull(v, "frame_url_v4", where),
+    sides,
+    tiles: arr(v, "tiles", where).slice(0, 2 * MAX_PAGES).map((t, i) => {
+      const tw = `${where}.tiles[${i}]`;
+      if (!isObj(t)) throw new ProtocolError(`${tw} is not an object`);
+      return {
+        page: str(t, "page", tw),
+        side: str(t, "side", tw),
+        state: str(t, "state", tw),
+        reason: strOrNull(t, "reason", tw),
+        renders_per_s: num(t, "renders_per_s", tw),
+        last_ms: numOrNull(t, "last_ms", tw),
+        last_at: numOrNull(t, "last_at", tw),
+        done: num(t, "done", tw),
+        failed: num(t, "failed", tw),
+      };
+    }),
+    overlay_seq: numOrNull(v, "overlay_seq", where),
+    withheld: strOrNull(v, "withheld", where),
+  };
+}
+
+export function parseRenders(v: unknown): Renders | null {
+  if (v === null || v === undefined) return null;
+  const w = "renders";
+  if (!isObj(v)) throw new ProtocolError(`${w} is not an object`);
+  const o = v["overlay"];
+  let overlay: RendersOverlay | null = null;
+  if (o !== null && o !== undefined) {
+    const ow = `${w}.overlay`;
+    if (!isObj(o)) throw new ProtocolError(`${ow} is not an object`);
+    overlay = { text: strOrNull(o, "text", ow), transform: strOrNull(o, "transform", ow), chromium_only: bool(o, "chromium_only", ow), until: num(o, "until", ow), seq: num(o, "seq", ow) };
+  }
+  const tr = obj(v, "transforms", w);
+  return {
+    host: str(v, "host", w),
+    pages: arr(v, "pages", w).slice(0, MAX_PAGES).map((p, i) => parseRendersPage(p, `${w}.pages[${i}]`)),
+    cpus: num(v, "cpus", w),
+    confined: bool(v, "confined", w),
+    build: strMap(v["build"], `${w}.build`),
+    report: v["report"] === null || v["report"] === undefined ? null : parseRendersReport(v["report"], `${w}.report`),
+    report_at: numOrNull(v, "report_at", w),
+    frame_url: strOrNull(v, "frame_url", w),
+    frame_url_v4: strOrNull(v, "frame_url_v4", w),
+    draining: v["draining"] === undefined || v["draining"] === null ? false : bool(v, "draining", w),
+    overlay,
+    transforms: { both: strList(tr, "both", `${w}.transforms`), chromium_only: strList(tr, "chromium_only", `${w}.transforms`) },
+    max_overlay_chars: num(v, "max_overlay_chars", w),
+    change_interval_s: num(v, "change_interval_s", w),
+  };
+}
+
 function parseState(o: Obj): FleetState {
   const tiles = arr(o, "tiles", "state").map(parseTile);
   const ids = new Set<string>();
@@ -1673,6 +1925,7 @@ function parseState(o: Obj): FleetState {
     potato: parsePotato(o["potato"]),
     windows: parseWindows(o["windows"]),
     minecraft: parseMinecraft(o["minecraft"]),
+    renders: parseRenders(o["renders"]),
     starts: isObj(o["starts"])
       ? {
           host: strOrNull(o["starts"], "host", "starts"),
