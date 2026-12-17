@@ -283,6 +283,10 @@ pub struct SnapshotMetadata {
     /// Whether VM uses 2MB hugepage-backed memory
     #[serde(default)]
     pub hugepages: bool,
+    /// Whether the source VM's memory was advised for the host's transparent huge pages. The
+    /// VMM's state records that setting too, and a restore asks for 4 KiB memory instead.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_thp: bool,
     /// Extra disk images from the baseline VM (for clone disk-dir support)
     #[serde(default)]
     pub extra_disks: Vec<SnapshotExtraDisk>,
@@ -1209,6 +1213,7 @@ mod tests {
                 guest_thp_restore: false,
                 dns_override: None,
                 hugepages: false,
+                host_thp: false,
                 extra_disks: vec![],
                 pmem_devices: vec![],
                 nfs_shares: vec![],
@@ -1431,6 +1436,7 @@ mod tests {
                 guest_thp_restore: false,
                 dns_override: None,
                 hugepages: false,
+                host_thp: false,
                 extra_disks: vec![],
                 pmem_devices: vec![],
                 nfs_shares: vec![],
@@ -1536,6 +1542,7 @@ mod tests {
                     guest_thp_restore: false,
                     dns_override: None,
                     hugepages: false,
+                    host_thp: false,
                     extra_disks: vec![],
                     pmem_devices: vec![],
                     nfs_shares: vec![],
@@ -1628,6 +1635,7 @@ mod tests {
                 guest_thp_restore: false,
                 dns_override: None,
                 hugepages: false,
+                host_thp: false,
                 extra_disks: vec![],
                 pmem_devices: vec![],
                 nfs_shares: vec![],
@@ -1845,6 +1853,7 @@ mod tests {
                 guest_thp_restore: false,
                 dns_override: None,
                 hugepages: false,
+                host_thp: false,
                 extra_disks: vec![],
                 pmem_devices: vec![],
                 nfs_shares: vec![],
@@ -2046,6 +2055,7 @@ mod tests {
             guest_thp_restore: false,
             dns_override: None,
             hugepages: false,
+            host_thp: false,
             extra_disks: vec![],
             pmem_devices: vec![],
             nfs_shares: vec![],

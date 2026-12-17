@@ -349,11 +349,14 @@ impl Default for BootSource {
     }
 }
 
+/// Firecracker's `huge_pages` value that advises guest memory with `madvise(MADV_HUGEPAGE)`.
+pub const TRANSPARENT_HUGE_PAGES: &str = "Transparent";
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct MachineConfig {
     pub vcpu_count: u8,
     pub mem_size_mib: u32,
-    /// 2MB hugepage backing ("2M" or None)
+    /// Guest memory backing: "2M" (hugetlbfs), [`TRANSPARENT_HUGE_PAGES`], or None (4 KiB)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub huge_pages: Option<String>,
 }
@@ -555,9 +558,9 @@ impl FirecrackerConfig {
     /// that don't affect cache but are needed for launch.
     ///
     /// `track_dirty_pages`: enable KVM dirty page tracking for diff snapshots.
-    /// Should be true when creating a snapshot cache (need accurate diffs),
-    /// false when snapshots are disabled (avoids splitting hugepage 2MB Stage 2
-    /// block mappings to 4K).
+    /// Should be true when a diff snapshot of this VM may follow, and false when
+    /// snapshots are disabled or the VM takes one full snapshot and ends (avoids
+    /// splitting 2MB Stage 2 block mappings to 4K).
     ///
     /// `pci_transport`: Firecracker was started with its PCI transport on.
     /// `drive_queue`: where the started binary serves a drive's queue.
@@ -587,7 +590,7 @@ impl FirecrackerConfig {
         // Set machine config
         // Dirty page tracking enables diff snapshots but has a cost with hugepages:
         // KVM splits 2MB Stage 2 block mappings to 4K for per-page tracking.
-        // Only enable when we'll actually create a snapshot (cache miss path).
+        // Only enable when a diff snapshot of this VM may follow.
         client
             .set_machine_config(super::api::MachineConfig {
                 vcpu_count: self.machine_config.vcpu_count,

@@ -2825,12 +2825,12 @@ async fn prepare_vm_for_lifecycle(
     // Broadcast channel for container output (used by VmHandle::subscribe_logs())
     let (log_tx, _) = tokio::sync::broadcast::channel::<LogLine>(1000);
 
+    let prepare = lifecycle.is_prepare();
     // `podman prepare` forwards none of the container's output, so keep it in the VM's directory;
     // teardown stops the writer, waits for it, and copies the file out (listeners::CONTAINER_LOG).
     // Subscribed before the output listener starts, so no line is sent before there is a receiver.
-    let container_log = lifecycle
-        .is_prepare()
-        .then(|| listeners::ContainerLogWriter::spawn(log_tx.subscribe(), &disk_dir));
+    let container_log =
+        prepare.then(|| listeners::ContainerLogWriter::spawn(log_tx.subscribe(), &disk_dir));
 
     // For non-TTY mode, use async output listener
     let output_reconnect = Arc::new(tokio::sync::Notify::new());
@@ -2850,7 +2850,7 @@ async fn prepare_vm_for_lifecycle(
                 log_tx_clone,
                 reconnect,
                 non_blocking_output,
-                !lifecycle.is_prepare(),
+                !prepare,
                 None,
                 drain,
             )
@@ -2898,6 +2898,7 @@ async fn prepare_vm_for_lifecycle(
             fc_config,
             runtime_config: &runtime_config,
             boot_inputs,
+            prepare,
         },
         network.as_mut(),
         &state_manager,
