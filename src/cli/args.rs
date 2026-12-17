@@ -2171,6 +2171,12 @@ pub struct SnapshotImportArgs {
     /// beside it (`<disk>.arriving`, see DESIGN.md) may still be filled while the VM runs.
     #[arg(long, value_name = "DIR", conflicts_with_all = ["input", "input_socket"])]
     pub input_dir: Option<std::path::PathBuf>,
+
+    /// The memory image is not in DIR: snapshot/memory.runs is, in its place, and says which
+    /// parts of the image are data (see DESIGN.md). Only `snapshot run --memory-from` restores
+    /// such a snapshot, and whoever unpacked the archive sends the memory while the VM starts.
+    #[arg(long, requires = "input_dir")]
+    pub memory_arrives: bool,
 }
 
 #[derive(Args, Debug)]
@@ -2524,6 +2530,14 @@ pub struct SnapshotRunArgs {
     /// the guest holds no host identity address. Also read from FCVM_HOST_IPV6.
     #[arg(long, value_name = "ADDR", env = "FCVM_HOST_IPV6")]
     pub host_ipv6: Option<std::net::Ipv6Addr>,
+
+    /// Take the memory of a snapshot that was imported with --memory-arrives from whoever
+    /// connects to the Unix socket SOCK. fcvm makes the socket once the VMM is there, and SOCK
+    /// must not exist before. The guest runs while its memory arrives: a processor that touches
+    /// a page before it is there waits for it. If the memory cannot arrive whole, the VM is
+    /// killed and this command fails. DESIGN.md has the protocol.
+    #[arg(long, value_name = "SOCK", requires = "snapshot")]
+    pub memory_from: Option<std::path::PathBuf>,
 
     // ========================================================================
     // Internal fields - not exposed via CLI, used for startup snapshot support
