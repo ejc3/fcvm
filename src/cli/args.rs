@@ -2104,7 +2104,8 @@ pub struct SnapshotImportArgs {
     /// unpacked them has to have. DIR has to be on the snapshot store's filesystem. The import
     /// takes the files out of it, also when it fails later, so DIR serves one import. A caller
     /// that fetches an archive in checked pieces can write each piece to its place with as many
-    /// threads as it likes, where every other input is one stream per file.
+    /// threads as it likes, where every other input is one stream per file. A disk with a table
+    /// beside it (`<disk>.arriving`, see DESIGN.md) may still be filled while the VM runs.
     #[arg(long, value_name = "DIR", conflicts_with_all = ["input", "input_socket"])]
     pub input_dir: Option<std::path::PathBuf>,
 }

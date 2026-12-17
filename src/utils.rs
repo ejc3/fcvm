@@ -3397,8 +3397,14 @@ pub fn verify_image_disk_identity(path: &std::path::Path, expected: &str) -> any
          {expected} (inode:size:mtime), which this fcvm cannot verify; recreate the snapshot",
         path.display()
     );
-    let current = image_disk_digest(path)
-        .with_context(|| format!("re-read image disk {}", path.display()))?;
+    // Pieces are still on their way into it, each checked by the process that fetches them
+    // against the archive the disk comes in. There is no whole file to hash, so the digest is
+    // the one that archive gives it.
+    let current = if crate::storage::arrival::is_incomplete(path)? {
+        crate::storage::arrival::declared(path)?
+    } else {
+        image_disk_digest(path).with_context(|| format!("re-read image disk {}", path.display()))?
+    };
     anyhow::ensure!(
         current == expected,
         "image disk build changed during launch: {} is now {current}, snapshot/key was \
@@ -3554,6 +3560,25 @@ mod image_disk_identity_tests {
         );
         assert!(text.contains("recreate"), "{text}");
         assert!(!text.contains("image disk build changed"), "{text}");
+    }
+
+    /// A disk that is still arriving is the build that its archive says, and no other.
+    #[test]
+    fn an_arriving_image_disk_is_the_build_its_archive_declares() {
+        use crate::storage::arrival;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("abc.storage-v2.img");
+        std::fs::write(&path, "pieces").unwrap();
+        std::fs::write(arrival::table_of(&path), "table").unwrap();
+        verify_image_disk_identity(&path, "sha256:one").unwrap_err();
+        arrival::declare(&path, "sha256:one").unwrap();
+        verify_image_disk_identity(&path, "sha256:one").unwrap();
+        let error = verify_image_disk_identity(&path, "sha256:other").unwrap_err();
+        assert!(error.to_string().contains("build changed"), "{error}");
+        // Once it is whole, its bytes say what it is.
+        let whole = [4096, arrival::PRESENT].map(u32::to_ne_bytes).concat();
+        std::fs::write(arrival::table_of(&path), whole).unwrap();
+        verify_image_disk_identity(&path, "sha256:one").unwrap_err();
     }
 
     #[test]
