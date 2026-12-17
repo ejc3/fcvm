@@ -478,6 +478,17 @@ pub fn populate_chunk_counted(
         Ok(_) => Ok(Progress::stepped_over(page_size.min(len))),
         Err(errno) => match errno {
             Some(libc::EEXIST) => Ok(Progress::stepped_over(page_size.min(len))),
+            // The range reaches into memory that was handed to the kernel (`super::handover`),
+            // where nothing may be installed. The kernel then installs none of it, so what
+            // comes before that memory goes page by page.
+            Some(libc::ENOENT) if len > page_size => {
+                let page = Segment {
+                    len: done.saturating_add(page_size),
+                    ..*segment
+                };
+                populate_chunk_counted(uffd, source, &page, done, page_size, vm_id)
+            }
+            Some(libc::ENOENT) => Ok(Progress::stepped_over(page_size)),
             Some(libc::ESRCH) => Err(Stop::VmGone),
             // Zero-progress EAGAIN: an event-generating operation is in flight
             // (`mmap_changing`). Nothing is waiting on a speculative page, so give up on
