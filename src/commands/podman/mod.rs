@@ -3614,7 +3614,7 @@ pub async fn run_vm_loop(ctx: &mut VmContext, cancel: CancellationToken) -> Resu
                             *ctx.cache_verdict.lock().unwrap() = CacheVerdict::Doomed;
                             return Ok(None);
                         }
-                        outcome @ (SnapshotOutcome::Created(_) | SnapshotOutcome::Existing) => {
+                        outcome @ (SnapshotOutcome::Created | SnapshotOutcome::Existing) => {
                             // NV2 (vEL2) guests: do NOT ack fc-agent and do NOT resume
                             // into this VM — tear it down and restore the snapshot we just
                             // produced (or that another process installed under this key
@@ -3650,20 +3650,7 @@ pub async fn run_vm_loop(ctx: &mut VmContext, cancel: CancellationToken) -> Resu
                                 ctx.restore_from_cache = Some(key.clone());
                                 return Ok(None);
                             }
-                            if let SnapshotOutcome::Created(generation) = outcome {
-                                info!(snapshot_key = %key, "Pre-start snapshot created successfully");
-                                ctx.vm_state.config.snapshot_name = Some(key.clone());
-                                ctx.vm_state.config.snapshot_generation = Some(generation);
-                                // Locked read-modify-write: only update snapshot_name so the
-                                // health monitor's concurrent writes are not clobbered.
-                                let _ = ctx
-                                    .state_manager
-                                    .update_state(&ctx.vm_state.vm_id, |state| {
-                                        state.config.snapshot_name = Some(key.clone());
-                                        state.config.snapshot_generation = Some(generation);
-                                    })
-                                    .await;
-                            } else {
+                            if matches!(outcome, SnapshotOutcome::Existing) {
                                 // Another process's snapshot holds another guest's memory.
                                 // This cold-booted VM records no parent, so its next
                                 // snapshot is a full one (#1231).
@@ -3672,6 +3659,17 @@ pub async fn run_vm_loop(ctx: &mut VmContext, cancel: CancellationToken) -> Resu
                                     "Pre-start snapshot installed by another process; not \
                                      recorded as this VM's diff parent"
                                 );
+                            } else {
+                                info!(snapshot_key = %key, "Pre-start snapshot created successfully");
+                                ctx.vm_state.config.snapshot_name = Some(key.clone());
+                                // Locked read-modify-write: only update snapshot_name so the
+                                // health monitor's concurrent writes are not clobbered.
+                                let _ = ctx
+                                    .state_manager
+                                    .update_state(&ctx.vm_state.vm_id, |state| {
+                                        state.config.snapshot_name = Some(key.clone());
+                                    })
+                                    .await;
                             }
                         }
                         SnapshotOutcome::Failed(e) if !ctx.args.gpu.is_empty() => {
@@ -3790,10 +3788,9 @@ pub async fn run_vm_loop(ctx: &mut VmContext, cancel: CancellationToken) -> Resu
                                              recorded as this VM's diff parent"
                                         );
                                     }
-                                    SnapshotOutcome::Created(generation) => {
+                                    SnapshotOutcome::Created => {
                                         info!(snapshot_key = %startup_key, "Startup snapshot created successfully");
                                         ctx.vm_state.config.snapshot_name = Some(startup_key.clone());
-                                        ctx.vm_state.config.snapshot_generation = Some(generation);
                                         // Locked read-modify-write: only update snapshot_name so the
                                         // health monitor's concurrent writes are not clobbered.
                                         let _ = ctx
@@ -3801,8 +3798,6 @@ pub async fn run_vm_loop(ctx: &mut VmContext, cancel: CancellationToken) -> Resu
                                             .update_state(&ctx.vm_state.vm_id, |state| {
                                                 state.config.snapshot_name =
                                                     Some(startup_key.clone());
-                                                state.config.snapshot_generation =
-                                                    Some(generation);
                                             })
                                             .await;
                                     }
@@ -4115,7 +4110,7 @@ pub(crate) async fn install_prepared_startup_snapshot(
     // Acquire a shared generation lease immediately after the creator releases its exclusive
     // install lock. Keep it through verified cleanup and JSON publication.
     let cache = match install {
-        SnapshotInstall::Created(_) => PreparedCache::Created,
+        SnapshotInstall::Created => PreparedCache::Created,
         SnapshotInstall::Existing => PreparedCache::Hit,
         SnapshotInstall::BalloonTargetChanged { started_at, now } => bail!(
             "the VM's balloon target was changed from {} to {} while it was being prepared, \

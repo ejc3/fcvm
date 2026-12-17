@@ -228,8 +228,7 @@ pub(crate) fn keeps_installed_generation(existing: ExistingGeneration, installed
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapshotInstall {
-    /// The new snapshot's `generation_id`.
-    Created(uuid::Uuid),
+    Created,
     Existing,
     /// Not taken, and the VM was not paused: a startup snapshot whose VM is no
     /// longer at the balloon target its run started with.
@@ -337,15 +336,10 @@ pub async fn create_podman_snapshot(
 
         let vsock_socket_path =
             crate::commands::common::recorded_vsock_socket_path(&fresh_state)?.to_path_buf();
-        let generation = fresh_state.config.snapshot_generation;
         break (
             generation_locks,
             vm_lock,
-            expected_parent_key.clone().filter(|_| {
-                expected_parent_dir.as_deref().is_some_and(|dir| {
-                    crate::commands::common::parent_generation_matches(dir, generation)
-                })
-            }),
+            expected_parent_key.clone(),
             vsock_socket_path,
         );
     };
@@ -409,7 +403,6 @@ pub async fn create_podman_snapshot(
     )?;
     // The only record of which content a caller-named generation holds.
     snapshot_config.content_key = Some(content_key.to_string());
-    let generation = snapshot_config.generation_id;
 
     // Every volume's inode table is written into the temp (.creating) directory by
     // create_snapshot_core BEFORE the atomic rename, so a finalized snapshot can never exist
@@ -497,7 +490,7 @@ pub async fn create_podman_snapshot(
         published_memory.log_data_runs().await;
     }
 
-    Ok(SnapshotInstall::Created(generation))
+    Ok(SnapshotInstall::Created)
 }
 
 /// Create a snapshot with signal interruption support.
@@ -529,7 +522,7 @@ pub async fn create_snapshot_interruptible(
                 SnapshotOutcome::Interrupted
             } else {
                 match install {
-                    SnapshotInstall::Created(generation) => SnapshotOutcome::Created(generation),
+                    SnapshotInstall::Created => SnapshotOutcome::Created,
                     SnapshotInstall::Existing => SnapshotOutcome::Existing,
                     SnapshotInstall::BalloonTargetChanged { .. } => SnapshotOutcome::NotTaken,
                 }
