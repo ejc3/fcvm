@@ -36,6 +36,7 @@ beforeAll(async () => {
     phones: { count: 3, cap: 2, claimSecs: 2, cooldownSecs: 1, restoreMs: 150, zoomGapMs: 300 },
     windows: { count: 3, cap: 2, claimSecs: 2, cooldownSecs: 1, restoreMs: 300 },
     minecraft: { count: 3, cap: 2, claimSecs: 2, cooldownSecs: 1, restoreMs: 300, forkSnapshotMs: 100, port: 0, publicHost: "localhost", joinZone: "example.test" },
+    renders: { port: 0, publicHost: "localhost", publicHostV4: "127.0.0.1", changeIntervalS: 30, globalIntervalS: 10, overlayMs: 120_000, stepMs: 1000, speed: 1 },
   });
   await coord.listen();
 });
@@ -1747,6 +1748,20 @@ describe("mock minecraft", () => {
   });
 });
 
+describe("pages mode in the mock coordinator", () => {
+  it("the renders host is no host of the wall's: never in fleet.hosts, draining or not; its notice is state.renders.draining", async () => {
+    const names = () => (coord.fleetState().fleet.hosts as { name: string }[]).map((h) => h.name).sort();
+    const before = names();
+    await admin("/mock/renders", { draining: true });
+    const st = coord.fleetState() as unknown as { renders?: { draining?: boolean; host: string }; fleet: { hosts: { name: string; draining: boolean }[] } };
+    expect(st.renders?.draining).toBe(true);
+    expect(names()).toEqual(before);
+    expect(st.fleet.hosts.some((h) => h.name === st.renders!.host)).toBe(false);
+    expect(st.fleet.hosts.some((h) => h.draining)).toBe(false);
+    await admin("/mock/renders", { reset: true });
+  });
+});
+
 describe("the mock speaks the coordinator's snapshot shapes", () => {
   // The coordinator's own states (#1146, core/test/fixtures/coordinator.json): every
   // field the mock sends must be one the coordinator sends, at the same path.
@@ -1758,6 +1773,7 @@ describe("the mock speaks the coordinator's snapshot shapes", () => {
   const DOCUMENTED: Record<string, string> = {
     "windows": 'PROTOCOL.md, "Windows mode": `state.windows`',
     "minecraft": 'PROTOCOL.md, "Minecraft mode": `state.minecraft` (the coordinator PR of the stack brings its vectors)',
+    "renders": 'PROTOCOL.md, "Pages mode": `state.renders` (vector 46 ends with the host gone; mock/test/renders.test.ts holds it to RendersView)',
     "actions[].args.slot": "windows_reset and claim_windows: the sandbox, in the activity log",
     "actions[].args.all": "windows_reset: every sandbox, in the activity log",
     "actions[].args.action": "windows_action: the fixed action, in the activity log",

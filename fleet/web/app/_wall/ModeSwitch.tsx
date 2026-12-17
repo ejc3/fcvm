@@ -1,13 +1,14 @@
 // The wall, the phones (`?mode=phones`), the potato game (`?mode=potato`), the Windows
-// sandboxes (`?mode=windows`) and the Minecraft servers (`?mode=minecraft`) are five views of one
-// page. Every page's top row starts with this: the site's name and a plain link to each view, in
-// the same place on all five, so moving between them moves nothing. Each page puts its own
-// controls at the row's other end.
+// sandboxes (`?mode=windows`), the Minecraft servers (`?mode=minecraft`), the pages
+// (`?mode=pages`) and Starts (`?mode=starts`) are seven views of one page. Every page's top row
+// starts with this: the site's name and a plain link to each view, in the same place on every
+// view, so moving between them moves nothing. Each page puts its own controls at the row's other
+// end.
 
 import { useSyncExternalStore } from "react";
 import { SITE } from "../../core/index.ts";
 
-export type Mode = "wall" | "phones" | "potato" | "windows" | "minecraft" | "starts";
+export type Mode = "wall" | "phones" | "potato" | "windows" | "minecraft" | "pages" | "starts";
 
 /** The address of `mode` with the rest of the current query kept (`?broadcast=1` and the like). */
 export function modeHref(mode: Mode, search: string): string {
@@ -29,7 +30,7 @@ export function ModeSwitch({ current, showStarts = true }: { current: Mode; show
     </a>
   );
   return (
-    <div className="views" data-hud-box="">
+    <div className="views" data-hud-box="" data-shared="">
       <span className="site">{SITE}</span>
       <nav className="mode-switch" aria-label="View">
         {item("wall", "Wall")}
@@ -37,6 +38,7 @@ export function ModeSwitch({ current, showStarts = true }: { current: Mode; show
         {item("potato", "Potato")}
         {item("windows", "Windows")}
         {item("minecraft", "Minecraft")}
+        {item("pages", "Pages")}
         {showStarts && item("starts", "Starts")}
       </nav>
     </div>
