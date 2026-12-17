@@ -4437,14 +4437,14 @@ async fn cmd_snapshot_run_inner(
     // the mode's resolver, and the restore document gives the guest all of them
     // (`RestoreIdentity::dns`): the snapshot's are the preparing host's, which
     // another host's network may not reach.
+    let boot_inputs = super::podman::GuestBootInputs::resolve(
+        snapshot_config.metadata.source_dns_override(),
+        &runtime_config,
+    );
     let resolvers = restore_resolvers(
         network_mode,
         snapshot_config.metadata.source_dns_override(),
-        super::podman::GuestBootInputs::resolve(
-            snapshot_config.metadata.source_dns_override(),
-            &runtime_config,
-        )
-        .for_launch(network_mode, &[]),
+        boot_inputs.answering().for_launch(network_mode, &[]),
     );
     // Handed-over listeners serve routed mode and the rootless TUN stack; bridged mode
     // and pasta close them.
@@ -6111,6 +6111,7 @@ async fn cmd_snapshot_run_inner(
                                 &clone_vsock_base,
                                 // The clone's own mode, which may be its run's override.
                                 vm_state.config.guest_thp.clone(),
+                                boot_inputs.clone(),
                             )
                             .await
                             {
@@ -6705,6 +6706,7 @@ async fn build_clone_reboot_plan(
     disk_path: &std::path::Path,
     vsock_socket_path: &std::path::Path,
     guest_thp: Option<String>,
+    boot_inputs: super::podman::GuestBootInputs,
 ) -> Result<(
     super::podman::RebootSpec,
     RunArgs,
@@ -6775,7 +6777,7 @@ async fn build_clone_reboot_plan(
         &initrd_path,
         &None,
         runtime_config,
-        super::podman::GuestBootInputs::resolve(synth_args.dns.as_deref(), runtime_config),
+        boot_inputs,
         &volume_mappings,
     );
     let mut boot_args = super::podman::build_runtime_boot_args(network_config, &launch_config);
