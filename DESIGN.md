@@ -2019,6 +2019,23 @@ the disk is whole. Until that moment:
   replaces it. It does so under the lock of the image. A restore holds that lock until
   Firecracker has the disk open, and a VM that has it open keeps the one it has.
 
+**Which pieces come first.** `snapshot run --record-disk-reads FILE` writes down what a clone uses
+of its disks, so that a sender can send that first. It uses the same tables: each disk of the clone
+is whole and gets a table that says every piece is missing, Firecracker asks for a piece at the first
+request that touches it, and fcvm answers and writes a line to FILE
+(`src/storage/disk_reads.rs`):
+
+    {"disk":"snapshot/disk/disk.raw","offset":8388608,"length":4194304,"at_ms":1700000000000}
+
+`disk` is the file's name in an archive of the snapshot (`external/0` is the image disk), and the
+lines are in the order of first use. A piece the guest has in its memory is not used from the disk
+and not listed. At most 8,192 pieces of a disk are listed. The image disk is shared by the VMs of
+its image, so the clone opens it through a symbolic link in its own directory, and the table lies
+beside the link. An image disk that is still arriving is refused, because the table beside the link
+would hide which of its pieces are missing. `snapshot create` refuses a clone with such a link, because
+Firecracker would write the link's path into the snapshot, and any other recorded clone until every
+piece of its root disk was used, as it refuses one whose disk is arriving.
+
 **Memory that arrives.** With `--memory-arrives`, DIR has `snapshot/memory.runs` in place of
 `snapshot/memory.bin`. Such a snapshot is restored by `fcvm snapshot run --snapshot TAG
 --memory-from SOCK`, and the process that has the memory, the sender, sends it to SOCK while the

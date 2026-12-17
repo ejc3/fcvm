@@ -591,6 +591,9 @@ pub struct VmManager {
     /// The read-ahead of the memory file this VMM maps (`firecracker::file_warmup`), ended with
     /// the mark by [`Self::release_memory`].
     memory_read_ahead: Option<crate::firecracker::file_warmup::Reader>,
+    /// The recorder of what the VM uses of its disks. A VMM that this manager starts again after
+    /// a guest reboot waits for the pieces of the same tables, so it lives as long as this.
+    disk_reads: Option<crate::storage::disk_reads::DiskReads>,
     /// Repeats the running VMM's ERROR lines from its log ([`FirecrackerLogFollower`]); stopped
     /// with the process, after one last read.
     log_follower: Option<(
@@ -631,6 +634,7 @@ impl VmManager {
             client: None,
             memory_in_use: None,
             memory_read_ahead: None,
+            disk_reads: None,
             log_follower: None,
         }
     }
@@ -681,6 +685,11 @@ impl VmManager {
     /// boot after a rejected load does not keep reading the deleted file.
     pub fn read_memory_ahead(&mut self, memory_path: &Path, lock_dir: &Path) {
         self.memory_read_ahead = crate::firecracker::file_warmup::start(memory_path, lock_dir);
+    }
+
+    /// Record what the VM uses of its disks for as long as this manager lives.
+    pub fn record_disk_reads(&mut self, reads: crate::storage::disk_reads::DiskReads) {
+        self.disk_reads = Some(reads);
     }
 
     /// End the in-use mark and the read-ahead of the memory file: the VMM process that maps
