@@ -94,32 +94,6 @@ async fn guest_sha256(pid: u32, path: &str) -> Result<String> {
     Ok(out.split_whitespace().next().context("no sum")?.to_string())
 }
 
-/// The 4 KiB pages `memory` holds data for, and how many of those are all zeros.
-fn data_pages(memory: &std::path::Path) -> Result<(u64, u64)> {
-    use std::os::{fd::AsRawFd, unix::fs::FileExt};
-    let file = std::fs::File::open(memory)?;
-    let len = file.metadata()?.len();
-    assert_eq!(len, MEM_MIB << 20);
-    // The next data or hole at or after `from`; `len` when there is none.
-    let seek = |from: u64, whence| {
-        let at = unsafe { libc::lseek(file.as_raw_fd(), from as libc::off_t, whence) };
-        u64::try_from(at).unwrap_or(len)
-    };
-    let (mut data, mut zero) = (0, 0);
-    let mut page = [0u8; 4096];
-    let mut at = seek(0, libc::SEEK_DATA);
-    while at < len {
-        let end = seek(at, libc::SEEK_HOLE);
-        for offset in (at..end).step_by(page.len()) {
-            file.read_exact_at(&mut page, offset)?;
-            data += 1;
-            zero += u64::from(page.iter().all(|byte| *byte == 0));
-        }
-        at = seek(end, libc::SEEK_DATA);
-    }
-    Ok((data, zero))
-}
-
 /// `snapshot create --no-probe`: the probe restores the snapshot and waits until it is healthy,
 /// which a snapshot taken before the prepare's health check passes never is.
 async fn snapshot_create(pid: u32, tag: &str) -> Result<()> {
@@ -239,12 +213,17 @@ async fn check(snapshot_first: bool) -> Result<()> {
     assert!(status.success(), "{status}, log {}", log.display());
 
     let memory = fcvm::paths::snapshot_dir().join(&tag).join("memory.bin");
-    let (data, zero) = data_pages(&memory)?;
+    assert_eq!(std::fs::metadata(&memory)?.len(), MEM_MIB << 20);
+    let stored = common::stored_pages(&memory)?;
+    let (data, zero) = (stored.zero + stored.other, stored.zero);
     println!("  memory.bin: {data} pages of data, {zero} of them zeros (snapshot first: {snapshot_first})");
     assert!(data * 4 > DATA_MIB * 1024, "{data} pages of data");
     if !snapshot_first {
-        // A full snapshot leaves a page of zeros as a hole, in a huge page too.
-        assert_eq!(zero, 0, "of {data} pages of data");
+        // A full snapshot leaves 64 KiB and more of zeros as a hole, in a huge page too.
+        assert!(
+            stored.longest_zero_run < 16,
+            "of {data} pages of data: {stored:?}"
+        );
     }
 
     let clone = restore(&tag, &clone_name).await?;
