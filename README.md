@@ -542,9 +542,9 @@ See [`Containerfile`](Containerfile) for the complete dependency list used in CI
 | `fcvm paths` | Print the state and data directories this binary uses (`--json`: one JSON object, `state_dir` and `data_dir`) |
 | `fcvm snapshot create` | Snapshot a running VM (a clone only once its restore is acknowledged; `--await-restore` waits for that) |
 | `fcvm snapshot serve` | Start UFFD memory server for cloning |
-| `fcvm snapshot run` | Clone from snapshot (`--publish` chooses where its ports listen) |
+| `fcvm snapshot run` | Clone from snapshot (`--publish` chooses where its ports listen, `--memory-from <SOCK>` takes the memory from a socket while the VM runs) |
 | `fcvm snapshot export` | Write a Firecracker snapshot as one archive, with the image disk and the pmem images it reads, to stdout or `--output <FILE>` |
-| `fcvm snapshot import` | Install the snapshot in an archive that `snapshot export` wrote, and the image disk and pmem images this host lacks, from stdin, `--input <FILE>`, `--input-socket <SOCKET>`, or an unpacked copy in `--input-dir <DIR>` |
+| `fcvm snapshot import` | Install the snapshot in an archive that `snapshot export` wrote, and the image disk and pmem images this host lacks, from stdin, `--input <FILE>`, `--input-socket <SOCKET>`, or an unpacked copy in `--input-dir <DIR>`, whose memory can follow later (`--memory-arrives`) |
 | `fcvm serve` | Start HTTP API server |
 | `fcvm netpool serve` | Keep `--slots` rootless network namespaces and lend them to restored clones, one after another |
 | `fcvm netpool stats` | Print the running pool's namespaces by state and its counters as one JSON line |

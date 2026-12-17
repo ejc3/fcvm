@@ -10,6 +10,7 @@ pub mod fs_handle;
 pub mod hugepage_spares;
 pub mod inherit;
 pub mod inode_flags;
+pub mod memory_runs;
 pub mod pmem;
 pub mod pmem_store;
 pub mod snapshot;

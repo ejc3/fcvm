@@ -79,7 +79,7 @@ const READ_BATCH: usize = 64;
 const HANDLER_COPY_MAX_READ: usize = 4;
 
 /// How long a connecting VMM has to complete the UFFD handshake.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long a stopping server waits for its working-set writer. A publication writes one
 /// bitmap of 32 KiB per GiB of guest memory (4 MiB for 128 GiB) and renames it into place;
@@ -126,7 +126,7 @@ const MAX_PARKED_WAIT: Duration = Duration::from_secs(2);
 
 /// `sockaddr_un.sun_path` is a fixed 108-byte array on Linux; bind(2) fails with a bare
 /// `EINVAL` when a path overflows it. Checked up front so the error names the real problem.
-const MAX_UNIX_SOCKET_PATH_LEN: usize = 107;
+pub(super) const MAX_UNIX_SOCKET_PATH_LEN: usize = 107;
 
 /// Resolve the per-server clone cap from an explicit [`MAX_CLONES_ENV`] value.
 ///
@@ -217,7 +217,7 @@ fn require_peer_pidfd_support() -> Result<()> {
 /// file-descriptor exhaustion. `SO_PEERCRED` needs no fd, so it still works there. This is
 /// the one place in the server that signals a bare PID; it is justified only because the
 /// alternative can abandon an in-flight clone whose future memory faults will remain frozen.
-fn kill_unpinned_peer(stream: &UnixStream, vm_id: &str) {
+pub(super) fn kill_unpinned_peer(stream: &UnixStream, vm_id: &str) {
     let Ok(cred) = stream.peer_cred() else {
         error!(
             target: "uffd",
@@ -271,11 +271,11 @@ fn kill_unpinned_peer(stream: &UnixStream, vm_id: &str) {
 /// accepted socket, and `pidfd_send_signal` delivers to that exact process even if the PID
 /// has since been recycled.
 #[derive(Debug)]
-struct PeerVmm {
+pub(super) struct PeerVmm {
     /// The peer's PID, read back from the pidfd itself — for LOGS ONLY. Every decision uses
     /// the pidfd, so a PID that has since been recycled cannot misdirect anything.
     pid: u32,
-    pidfd: OwnedFd,
+    pub(super) pidfd: OwnedFd,
 }
 
 /// A non-owning view that lets Tokio register [`PeerVmm::pidfd`] without duplicating it.
@@ -283,7 +283,7 @@ struct PeerVmm {
 /// `AsyncFd` only needs `AsRawFd`, but this toolchain does not implement that trait for
 /// `&OwnedFd`. The `PeerVmm` borrowed by the handler outlives this wrapper, so the raw fd
 /// remains valid until `AsyncFd` is dropped.
-struct PidfdRef<'a>(&'a OwnedFd);
+pub(super) struct PidfdRef<'a>(&'a OwnedFd);
 
 impl AsRawFd for PidfdRef<'_> {
     fn as_raw_fd(&self) -> RawFd {
@@ -299,7 +299,7 @@ fn register_uffd(uffd: Uffd) -> std::io::Result<AsyncFd<Uffd>> {
 }
 
 /// Register the peer VMM's pidfd with tokio's reactor without duplicating it.
-fn register_peer_pidfd(pidfd: &OwnedFd) -> std::io::Result<AsyncFd<PidfdRef<'_>>> {
+pub(super) fn register_peer_pidfd(pidfd: &OwnedFd) -> std::io::Result<AsyncFd<PidfdRef<'_>>> {
     // SAFETY: `PidfdRef` borrows `pidfd`, so the descriptor stays open and unchanged for the
     // lifetime of the returned `AsyncFd`.
     Ok(unsafe { AsyncFd::register(PidfdRef(pidfd)) }?)
@@ -315,7 +315,7 @@ impl PeerVmm {
     /// SIGKILL) lands on that stranger. There is no amount of re-checking that closes the
     /// window, because the check itself is a second observation of the same racy number. So
     /// the identity is taken from the socket in one atomic step and never re-derived.
-    fn from_stream(stream: &UnixStream) -> Result<Self> {
+    pub(super) fn from_stream(stream: &UnixStream) -> Result<Self> {
         let pidfd = peer_pidfd(stream.as_raw_fd())
             .context("SO_PEERPIDFD on the accepted UFFD connection")?;
         // Read the PID back OUT of the pinned handle rather than from SO_PEERCRED, so even
@@ -327,7 +327,7 @@ impl PeerVmm {
     /// Pin an already-known PID via `pidfd_open`. Test-only: production identity always comes
     /// from the socket ([`PeerVmm::from_stream`]), which has no PID-reuse window.
     #[cfg(test)]
-    fn from_pid(pid: u32) -> Result<Self> {
+    pub(super) fn from_pid(pid: u32) -> Result<Self> {
         // SAFETY: pidfd_open(2) with no flags; the returned fd is owned by us.
         let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
         if raw < 0 {
@@ -416,7 +416,7 @@ impl PeerVmm {
     /// SIGKILL, not SIGTERM: a VMM whose memory this server can no longer serve must not get
     /// to run *any* more guest instructions. A graceful shutdown can wedge as soon as it
     /// touches an unserved page and would no longer provide a bounded terminal outcome.
-    fn kill_now(&self, reason: &str) -> bool {
+    pub(super) fn kill_now(&self, reason: &str) -> bool {
         // SAFETY: pidfd_send_signal(2) on an owned pidfd; no siginfo override, no flags.
         let rc = unsafe {
             libc::syscall(
@@ -2191,8 +2191,12 @@ async fn serve_clone(
     mem_size: usize,
     peer: &PeerVmm,
 ) -> Result<()> {
+    let backing = match &*source {
+        PageSource::Minor { backing, .. } => Some(backing),
+        PageSource::Copy { .. } => None,
+    };
     let (uffd, mappings) =
-        tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(stream, &source, mem_size))
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(stream, backing, mem_size))
             .await
             .map_err(|_| anyhow!("UFFD handshake did not complete within {HANDSHAKE_TIMEOUT:?}"))?
             .context("UFFD handshake failed")?;
@@ -6866,18 +6870,18 @@ fn drain_events(uffd: &Uffd, ctx: &VmContext<'_>, state: &mut VmState) -> Result
 ///
 /// The `page_size` field is required — our Firecracker fork always sends it.
 #[derive(Debug, serde::Deserialize)]
-struct GuestRegionUffdMapping {
-    base_host_virt_addr: u64,
-    size: usize,
-    offset: u64,
+pub(super) struct GuestRegionUffdMapping {
+    pub(super) base_host_virt_addr: u64,
+    pub(super) size: usize,
+    pub(super) offset: u64,
     /// Page size for this region (from Firecracker handshake).
     /// Standard: 4096, hugepages: 2097152.
-    page_size: usize,
+    pub(super) page_size: usize,
 }
 
 impl GuestRegionUffdMapping {
     /// Check if address is within this mapping (overflow-safe)
-    fn contains(&self, addr: u64) -> bool {
+    pub(super) fn contains(&self, addr: u64) -> bool {
         if addr < self.base_host_virt_addr {
             return false;
         }
@@ -7024,11 +7028,11 @@ fn receive_handshake(
 /// 2. Firecracker maps it `MAP_PRIVATE`, registers a userfaultfd in
 ///    `UFFDIO_REGISTER_MODE_MINOR`, and replies with the mappings JSON + that uffd.
 ///
-/// COPY mode skips step 1 — Firecracker allocates anonymous memory itself and sends only
+/// `backing` is that memfd. COPY mode has none and skips step 1 — Firecracker allocates anonymous memory itself and sends only
 /// the mappings + uffd.
-async fn handshake(
+pub(super) async fn handshake(
     stream: tokio::net::UnixStream,
-    source: &PageSource,
+    backing: Option<&File>,
     mem_size: usize,
 ) -> Result<(Uffd, Vec<GuestRegionUffdMapping>)> {
     let std_stream = stream.into_std().context("converting to std stream")?;
@@ -7039,7 +7043,7 @@ async fn handshake(
         .map_err(std::io::Error::from)
         .context("creating AsyncFd for handshake socket")?;
 
-    if let PageSource::Minor { backing, .. } = source {
+    if let Some(backing) = backing {
         send_backing_fd(&async_stream, backing).await?;
     }
 
