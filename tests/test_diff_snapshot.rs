@@ -772,6 +772,82 @@ async fn served_clone_snapshot_is_whole(prefix: &str, save: Save) -> Result<()> 
     Ok(())
 }
 
+/// A VM whose parent snapshot another VM replaced is saved without that parent.
+///
+/// The first VM writes a file to its memory and is saved, and does not touch the file again. The
+/// second VM is saved under the same tag. The next snapshot of the first VM holds its file: a
+/// difference over the snapshot that now has the tag would hold the second VM's memory there.
+#[tokio::test]
+async fn test_snapshot_after_another_vm_replaced_its_parent_holds_its_own_memory() -> Result<()> {
+    const FILE: &str = "/dev/shm/fcvm-own-memory";
+    let (first_name, clone_name, shared_tag, own_tag) = common::unique_names("replaced-parent");
+    let second_name = format!("{first_name}-second");
+    let _remove_shared = RemoveSnapshotOnDrop(snapshot_dir().join(&shared_tag));
+    let _remove_own = RemoveSnapshotOnDrop(snapshot_dir().join(&own_tag));
+    let fcvm_path = common::find_fcvm_binary()?;
+    let run = |name: String| async move {
+        let (child, pid) = common::spawn_fcvm(&[
+            "podman",
+            "run",
+            "--name",
+            &name,
+            "--network",
+            "rootless",
+            "--no-snapshot",
+            TEST_IMAGE,
+        ])
+        .await?;
+        common::poll_health_by_pid(pid, 180).await?;
+        anyhow::Ok((child, pid))
+    };
+    let save = |pid: u32, tag: String| {
+        let fcvm_path = fcvm_path.clone();
+        async move {
+            let output = snapshot_create(&fcvm_path, pid, &tag, &[]).await?;
+            anyhow::ensure!(
+                output.status.success(),
+                "snapshot create --tag {tag} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            anyhow::Ok(())
+        }
+    };
+    let sum = |pid: u32| async move {
+        common::exec_in_vm(pid, &[&format!("/usr/bin/sha256sum {FILE}")]).await
+    };
+
+    let (mut first, first_pid) = run(first_name).await.context("the first VM")?;
+    common::exec_in_vm(
+        first_pid,
+        &[&format!("/usr/bin/head -c 64M /dev/urandom > {FILE}")],
+    )
+    .await?;
+    let written = sum(first_pid).await?;
+    save(first_pid, shared_tag.clone()).await?;
+    let (mut second, second_pid) = run(second_name).await.context("the second VM")?;
+    save(second_pid, shared_tag.clone()).await?;
+    stop(second_pid, &mut second).await;
+    save(first_pid, own_tag.clone()).await?;
+    stop(first_pid, &mut first).await;
+
+    let (mut clone, clone_pid) = common::spawn_fcvm(&[
+        "snapshot",
+        "run",
+        "--snapshot",
+        &own_tag,
+        "--name",
+        &clone_name,
+    ])
+    .await?;
+    common::poll_health_by_pid(clone_pid, 180)
+        .await
+        .context("a clone of the first VM's second snapshot")?;
+    let read = sum(clone_pid).await?;
+    stop(clone_pid, &mut clone).await;
+    assert_eq!(read, written, "the file the first VM did not touch again");
+    Ok(())
+}
+
 /// The free memory a clone uses reads zeros, on its first use and after the clone freed it again.
 ///
 /// The guest boots with `init_on_free=1`: its kernel clears a page when it is freed and hands it
