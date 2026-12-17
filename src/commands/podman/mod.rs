@@ -1041,17 +1041,45 @@ fn validate_free_page_reporting(args: &RunArgs) -> Result<()> {
 /// Firecracker refuses only once the VM is half configured, and more than one on Cloud
 /// Hypervisor. Checked before the snapshot cache is looked up, as the balloon is.
 fn validate_drive_queues(args: &RunArgs) -> Result<()> {
+    let Some(count) = args.several_drive_queues() else {
+        return Ok(());
+    };
     anyhow::ensure!(
-        args.drive_queues == 1 || args.drive_queues <= u16::from(args.cpu),
-        "--drive-queues {} is more than --cpu {}: a guest uses at most one queue per vCPU",
-        args.drive_queues,
+        count <= u16::from(args.cpu),
+        "--drive-queues {count} is more than --cpu {}: a guest uses at most one queue per vCPU",
         args.cpu
     );
     anyhow::ensure!(
-        args.drive_queues == 1 || args.hypervisor == crate::cli::args::Hypervisor::Firecracker,
+        args.hypervisor == crate::cli::args::Hypervisor::Firecracker,
         "--drive-queues is not supported with --hypervisor cloud-hypervisor"
     );
     Ok(())
+}
+
+/// The queues of each drive for a run without `--drive-queues`: one per vCPU, so that a vCPU's
+/// read does not wait for another vCPU's. One where the VMM has no more to give: Cloud
+/// Hypervisor, and a Firecracker whose version does not say `block-queues`. That run asked for
+/// nothing the VMM lacks, so it is not refused.
+fn default_drive_queues(
+    args: &RunArgs,
+    runtime_config: &crate::commands::common::RuntimeConfig,
+) -> Result<u16> {
+    use crate::firecracker::api::DriveQueue;
+    if args.cpu == 1 || args.hypervisor != crate::cli::args::Hypervisor::Firecracker {
+        return Ok(1);
+    }
+    let firecracker = crate::commands::common::find_firecracker(runtime_config)?;
+    match crate::commands::common::firecracker_drive_queue(&firecracker) {
+        DriveQueue::Workers(_) => Ok(args.cpu.into()),
+        DriveQueue::VmmThread => {
+            warn!(
+                firecracker = %firecracker.display(),
+                "this Firecracker's --version does not say block-queues: each drive has one \
+                 queue, so parallel reads of a drive wait for each other"
+            );
+            Ok(1)
+        }
+    }
 }
 
 /// Refuse `--nfs` without bridged networking. The share is exported to the guest's IP.
@@ -2106,6 +2134,10 @@ async fn prepare_vm_for_lifecycle(
     if let Some(limit) = &args.host_loopback_ports {
         let dns = guest_dns(args.dns.as_deref(), &boot_inputs.host_dns(), &[]);
         limit.check_resolvers(&dns.servers)?;
+    }
+    // Before the key is built: the number is in it, and in the state of the VM.
+    if args.drive_queues.is_none() {
+        args.drive_queues = Some(default_drive_queues(&args, &runtime_config)?);
     }
 
     // What VMs of processes killed without teardown left on the host goes first.
@@ -4930,7 +4962,7 @@ mod tests {
             publish_limit_per_source: None,
             balloon: None,
             free_page_reporting: false,
-            drive_queues: 1,
+            drive_queues: None,
             network: NetworkMode::Rootless,
             rootless_stack: crate::cli::RootlessStack::Pasta,
             hypervisor: crate::cli::args::Hypervisor::Firecracker,
@@ -6099,20 +6131,30 @@ mod tests {
             queues_checked < looked_up,
             "prepare_vm_for_lifecycle looks the snapshot cache up before it checks --drive-queues"
         );
+        let queues_decided = prepare
+            .find("default_drive_queues(&args, &runtime_config)?")
+            .expect("a run without --drive-queues never gets its number");
+        let keyed = prepare
+            .find("build_firecracker_config(")
+            .expect("prepare_vm_for_lifecycle builds no snapshot key");
+        assert!(
+            queues_decided < keyed,
+            "the snapshot key is built before the number of drive queues is decided"
+        );
     }
 
     /// `--drive-queues` is refused by name where the VM could not have the queues: more than
-    /// its vCPUs, and more than one on Cloud Hypervisor. One queue is every VM's default.
+    /// its vCPUs, and more than one on Cloud Hypervisor.
     #[test]
     fn more_drive_queues_than_vcpus_are_refused() {
         let with = |drive_queues, cpu| {
             let mut args = test_args();
-            args.drive_queues = drive_queues;
+            args.drive_queues = Some(drive_queues);
             args.cpu = cpu;
             args
         };
         validate_drive_queues(&with(8, 8)).expect("a queue for each vCPU");
-        validate_drive_queues(&with(1, 1)).expect("the default");
+        validate_drive_queues(&with(1, 1)).expect("one queue on one vCPU");
         let error = validate_drive_queues(&with(8, 4)).unwrap_err().to_string();
         assert!(
             error.contains("--drive-queues 8") && error.contains("--cpu 4"),
@@ -6122,8 +6164,44 @@ mod tests {
         args.hypervisor = crate::cli::args::Hypervisor::CloudHypervisor;
         let error = validate_drive_queues(&args).unwrap_err().to_string();
         assert!(error.contains("cloud-hypervisor"), "{error}");
-        args.drive_queues = 1;
-        validate_drive_queues(&args).expect("one queue on Cloud Hypervisor");
+        for one in [Some(1), None] {
+            args.drive_queues = one;
+            validate_drive_queues(&args).expect("one queue on Cloud Hypervisor");
+        }
+    }
+
+    /// Without `--drive-queues` a drive has a queue per vCPU, and one where the
+    /// VMM has no more to give, which is not an error: a Firecracker that takes no queue count
+    /// would refuse the VM at its first drive, and Cloud Hypervisor is given none.
+    #[test]
+    fn a_drive_has_a_queue_per_vcpu_by_default() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let build = |name: &str, version: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\necho 'Firecracker v{version}'\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::commands::common::RuntimeConfig {
+                firecracker_bin: Some(path),
+                ..Default::default()
+            }
+        };
+        let takes_a_count = build("queues", "1.19.0-dev+fcvm.drive-overrides.block-queues");
+        let takes_none = build("upstream", "1.17.0");
+        let queues = |cpu, config: &crate::commands::common::RuntimeConfig| {
+            let mut args = test_args();
+            args.cpu = cpu;
+            default_drive_queues(&args, config).unwrap()
+        };
+        for cpu in [1, 2, 4, 32] {
+            assert_eq!(queues(cpu, &takes_a_count), u16::from(cpu), "{cpu} vCPUs");
+            assert_eq!(queues(cpu, &takes_none), 1, "{cpu} vCPUs, no queue count");
+        }
+
+        let mut args = test_args();
+        args.cpu = 8;
+        args.hypervisor = crate::cli::args::Hypervisor::CloudHypervisor;
+        assert_eq!(default_drive_queues(&args, &takes_a_count).unwrap(), 1);
     }
 
     /// A rootless or routed `--nfs` run is refused before it boots, by name (#1009: they

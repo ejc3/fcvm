@@ -161,10 +161,10 @@ pub struct FirecrackerConfig {
     /// --balloon are unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub balloon: Option<BalloonDevice>,
-    /// Queues of each drive, from --drive-queues, when the run asks for more than one. The guest
-    /// sizes its block layer by them at boot and the saved device state holds them, so a restore
-    /// cannot change the number. None (one queue, the default) is skip-serialized so existing
-    /// keys are unchanged.
+    /// Queues of each drive when there are more than one: --drive-queues, or one per vCPU
+    /// (`podman::default_drive_queues`). The guest sizes its block layer by them at boot and the
+    /// saved device state holds them, so a restore cannot change the number. None (one queue)
+    /// is skip-serialized.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drive_queues: Option<u16>,
     /// Whether fc-agent straces the container (fc_agent_strace=1 on the kernel

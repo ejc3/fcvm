@@ -6860,8 +6860,9 @@ fn run_args_from_snapshot_metadata(
         publish_limit_per_source: None,
         balloon: balloon.map(|device| device.target_mib),
         free_page_reporting: balloon.is_some_and(|device| device.free_page_reporting),
-        // The source's count, or fewer when this boot has fewer vCPUs.
-        drive_queues: meta.drive_queues.unwrap_or(1).min(u16::from(cpu)).max(1),
+        // The source's count, or fewer when this boot has fewer vCPUs. A source that records
+        // none had one queue, and the clone does not take the default instead.
+        drive_queues: Some(meta.drive_queues.unwrap_or(1).min(u16::from(cpu)).max(1)),
         network,
         rootless_stack: crate::cli::RootlessStack::Pasta,
         // Cold-boot the clone/reboot under the SAME backend that created the snapshot —
@@ -9208,9 +9209,9 @@ mod tests {
             )
             .drive_queues
         };
-        assert_eq!(queues(Some(8), 8), 8);
-        assert_eq!(queues(Some(8), 2), 2);
-        assert_eq!(queues(None, 8), 1);
+        assert_eq!(queues(Some(8), 8), Some(8));
+        assert_eq!(queues(Some(8), 2), Some(2));
+        assert_eq!(queues(None, 8), Some(1));
 
         // Without a recorded user there must be no USER env.
         let mut meta2 = meta.clone();

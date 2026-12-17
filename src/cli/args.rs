@@ -1752,15 +1752,17 @@ pub struct RunArgs {
     #[arg(long)]
     pub free_page_reporting: bool,
 
-    /// Queues of each drive (default: 1). Firecracker serves a queue on a thread of its own,
-    /// one request at a time, so with one queue every read of a drive waits for the read
-    /// before it. More queues let that many vCPUs read at once, which helps a guest that reads
-    /// data its host has not cached. No more than --cpu, and Firecracker only.
+    /// Queues of each drive (default: one per vCPU). Firecracker serves a queue on a thread of
+    /// its own, one request at a time, so with one queue every read of a drive waits for the
+    /// read before it. More queues let that many vCPUs read at once, which helps a guest that
+    /// reads data its host has not cached. No more than --cpu.
     /// Each drive costs one host thread per queue.
+    /// Firecracker only: a Cloud Hypervisor VM, and one on a Firecracker whose --version does
+    /// not say block-queues, has one queue and is refused more.
     /// Part of the snapshot key: the guest finds its queues at boot, so a restored VM keeps
     /// the number it was booted with.
-    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=32))]
-    pub drive_queues: u16,
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=32))]
+    pub drive_queues: Option<u16>,
 
     /// Network mode: bridged (requires sudo) or rootless (no sudo)
     #[arg(long, value_enum, default_value_t = NetworkMode::Rootless)]
@@ -1995,9 +1997,11 @@ pub struct RunArgs {
 }
 
 impl RunArgs {
-    /// `--drive-queues` when it asks for more than the one queue every VM has.
+    /// The queues of each drive when there are more than one. The podman launch sets
+    /// `drive_queues` from `--drive-queues` or the default before anything reads it
+    /// (`podman::default_drive_queues`).
     pub fn several_drive_queues(&self) -> Option<u16> {
-        (self.drive_queues > 1).then_some(self.drive_queues)
+        self.drive_queues.filter(|count| *count > 1)
     }
 
     /// The guest's memory in MiB. The podman launch sets `mem` from `--mem` or the kernel
