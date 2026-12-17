@@ -1,0 +1,27 @@
+{
+  "restore-epoch": "epoch-1",
+  "transparent-hugepage": "madvise",
+  "clone-ipv6": "2001:db8::2",
+  "guest-mtu": 65520,
+  "gateway-through-egress-proxy": true,
+  "restore-hook": "true",
+  "gpus": [
+    "0000:01:00.0"
+  ],
+  "gpus-host-scrubbed": true,
+  "host-ipv6": "2001:db8:b::1",
+  "dns": {
+    "servers": [
+      "192.0.2.53"
+    ],
+    "search": [
+      "example.com"
+    ]
+  },
+  "proxy": {
+    "http_proxy": "http://192.0.2.1:3128",
+    "https_proxy": "http://192.0.2.1:3129",
+    "no_proxy": "localhost"
+  },
+  "agent-log": true
+}

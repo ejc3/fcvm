@@ -501,7 +501,10 @@ impl FirecrackerConfig {
         // schema in the cache key so an old cache directory cannot become a
         // permanent parse miss that also blocks creation at the same tag.
         const SNAPSHOT_SCHEMA_VERSION: u32 = 2;
-        let json = serde_json::to_string(&(SNAPSHOT_SCHEMA_VERSION, self))
+        // The protocols of the fc-agent that a boot captures, so a snapshot this fcvm would
+        // refuse to restore is a cache miss and is made again.
+        let protocols = crate::guest_protocols::ours();
+        let json = serde_json::to_string(&(SNAPSHOT_SCHEMA_VERSION, protocols, self))
             .expect("FirecrackerConfig serialization failed");
         compute_sha256(json.as_bytes())[..12].to_string()
     }
@@ -886,7 +889,7 @@ mod tests {
     /// hash deliberately and document the cache invalidation.
     #[test]
     fn test_snapshot_key_golden() {
-        assert_eq!(test_config().snapshot_key(), "4278f265ad63");
+        assert_eq!(test_config().snapshot_key(), "a15413373ed0");
     }
 
     /// A memory snapshot is in its VMM's own format, so a Cloud Hypervisor run and a
@@ -1365,8 +1368,8 @@ mod tests {
         );
         // Without a URL the startup snapshot's base is the pre-start key, as it was.
         assert_eq!(plain.startup_snapshot_base_key(), plain.snapshot_key());
-        // With one it is the key the whole config hashed to before this change.
-        assert_eq!(status.startup_snapshot_base_key(), "d2f3072bd94a");
+        // With one it is the hash of the whole config.
+        assert_eq!(status.startup_snapshot_base_key(), "02c31a5186d2");
     }
 
     #[test]

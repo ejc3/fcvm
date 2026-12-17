@@ -129,13 +129,42 @@ impl ProxyState {
     /// Blocks when the channel is full, providing backpressure.
     /// Returns false if the channel is closed (vsock writer died).
     async fn send_frame(&self, stream_id: u32, frame_type: u8, payload: &[u8]) -> bool {
-        let mut frame = Vec::with_capacity(FRAME_HEADER_SIZE + payload.len());
-        frame.extend_from_slice(&stream_id.to_le_bytes());
-        frame.push(frame_type);
-        frame.push(0); // flags
-        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        frame.extend_from_slice(payload);
-        self.writer_tx.send(frame).await.is_ok()
+        self.writer_tx
+            .send(encode_frame(stream_id, frame_type, payload))
+            .await
+            .is_ok()
+    }
+}
+
+fn encode_frame(stream_id: u32, frame_type: u8, payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(FRAME_HEADER_SIZE + payload.len());
+    frame.extend_from_slice(&stream_id.to_le_bytes());
+    frame.push(frame_type);
+    frame.push(0); // flags
+    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    frame.extend_from_slice(payload);
+    frame
+}
+
+/// The payload of an OPEN frame: the destination the host dials for a stream.
+fn open_payload(address: IpAddr, port: u16) -> Vec<u8> {
+    match address {
+        IpAddr::V4(ip) => {
+            // [family(1)][ip(4)][port(2)] = 7 bytes
+            let mut buf = [0u8; 7];
+            buf[0] = AF_INET;
+            buf[1..5].copy_from_slice(&ip.octets());
+            buf[5..7].copy_from_slice(&port.to_be_bytes());
+            buf.to_vec()
+        }
+        IpAddr::V6(ip) => {
+            // [family(1)][ip(16)][port(2)] = 19 bytes
+            let mut buf = [0u8; 19];
+            buf[0] = AF_INET6;
+            buf[1..17].copy_from_slice(&ip.octets());
+            buf[17..19].copy_from_slice(&port.to_be_bytes());
+            buf.to_vec()
+        }
     }
 }
 
@@ -634,25 +663,8 @@ async fn relay_connection(
     state.streams.insert(stream_id, stream_tx);
 
     // Send OPEN frame with address family
-    let open_payload = match dest_addr {
-        IpAddr::V4(ip) => {
-            // [family(1)][ip(4)][port(2)] = 7 bytes
-            let mut buf = [0u8; 7];
-            buf[0] = AF_INET;
-            buf[1..5].copy_from_slice(&ip.octets());
-            buf[5..7].copy_from_slice(&dest_port.to_be_bytes());
-            buf.to_vec()
-        }
-        IpAddr::V6(ip) => {
-            // [family(1)][ip(16)][port(2)] = 19 bytes
-            let mut buf = [0u8; 19];
-            buf[0] = AF_INET6;
-            buf[1..17].copy_from_slice(&ip.octets());
-            buf[17..19].copy_from_slice(&dest_port.to_be_bytes());
-            buf.to_vec()
-        }
-    };
-    state.send_frame(stream_id, FRAME_OPEN, &open_payload).await;
+    let payload = open_payload(dest_addr, dest_port);
+    state.send_frame(stream_id, FRAME_OPEN, &payload).await;
 
     // Wait for OPEN_OK or OPEN_FAIL
     let answer = tokio::time::timeout(std::time::Duration::from_secs(30), stream_rx.recv());
@@ -1403,6 +1415,35 @@ fn get_original_dst_v6(fd: std::os::fd::RawFd) -> anyhow::Result<(Ipv6Addr, u16)
 
 #[cfg(test)]
 mod tests {
+
+    /// The frames fcvm's egress proxy reads and writes; its test reads the same fixture
+    /// (`EGRESS_PROXY_VERSION`).
+    #[test]
+    fn the_frames_of_this_version_keep_their_bytes() {
+        use super::*;
+        let open = |stream_id, address: &str, port| {
+            let payload = open_payload(address.parse().unwrap(), port);
+            encode_frame(stream_id, FRAME_OPEN, &payload)
+        };
+        let ours = [
+            open(7, "192.0.2.1", 443),
+            open(8, "2001:db8::1", 8080),
+            encode_frame(7, FRAME_DATA, b"data"),
+            encode_frame(7, FRAME_CLOSE, &[]),
+            encode_frame(7, FRAME_RST, &[]),
+            encode_frame(7, FRAME_OPEN_OK, &[]),
+            encode_frame(8, FRAME_OPEN_FAIL, &[]),
+        ]
+        .map(|frame| {
+            frame
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        })
+        .join("\n");
+        let fixture = include_str!("../fixtures/egress-proxy.v1.hex");
+        assert_eq!(ours, fixture.trim_end());
+    }
 
     /// A boot fills the gateway chain from its plan. A takeover keeps the chain the kernel
     /// holds, which a restore under the other stack rewrote, and fills it from the plan

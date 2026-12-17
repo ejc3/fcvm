@@ -242,6 +242,42 @@ pub struct RestoreDns {
 mod tests {
     use super::*;
 
+    /// A restore document with every field, as fcvm writes it (its test compares against the
+    /// same fixture; `RESTORE_DOCUMENT_VERSION`). fcvm's listener adds the clock.
+    #[test]
+    fn every_field_of_the_restore_document_is_read() {
+        let mut document: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/restore-document.v1.json")).unwrap();
+        document["host-time-ns"] = "1".into();
+        let read: LatestMetadata = serde_json::from_value(document).unwrap();
+        assert_eq!(read.restore_epoch.as_deref(), Some("epoch-1"));
+        assert_eq!(read.transparent_hugepage.as_deref(), Some("madvise"));
+        assert_eq!(read.clone_ipv6.as_deref(), Some("2001:db8::2"));
+        assert_eq!(read.guest_mtu, Some(65520));
+        assert_eq!(read.gateway_through_egress_proxy, Some(true));
+        assert_eq!(read.restore_hook.as_deref(), Some("true"));
+        assert_eq!(read.gpus, ["0000:01:00.0"]);
+        assert!(read.gpus_host_scrubbed && read.agent_log);
+        let identity = read.identity;
+        assert_eq!(identity.host_ipv6.as_deref(), Some("2001:db8:b::1"));
+        let dns = identity.dns.unwrap();
+        assert_eq!(
+            (dns.servers, dns.search),
+            (
+                vec!["192.0.2.53".to_string()],
+                vec!["example.com".to_string()]
+            )
+        );
+        assert_eq!(
+            identity.proxy,
+            RestoreProxy {
+                http_proxy: Some("http://192.0.2.1:3128".to_string()),
+                https_proxy: Some("http://192.0.2.1:3129".to_string()),
+                no_proxy: Some("localhost".to_string()),
+            }
+        );
+    }
+
     /// The guest MTU in both documents fcvm writes: the boot plan's `guest_mtu`
     /// (fcvm `MmdsRuntime::guest_mtu`, a null when unset) and the restore document's
     /// `guest-mtu` (absent when unset).

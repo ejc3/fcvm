@@ -3659,6 +3659,68 @@ impl RestoreIdentity {
     }
 }
 
+/// The version of what a boot-plan document says to a restored fc-agent ([`RestoreDocument`];
+/// fc-agent's `LatestMetadata`). See [`crate::guest_protocols`] for when to raise it.
+pub const RESTORE_DOCUMENT_VERSION: u32 = 1;
+
+/// What the host tells a restored guest over the boot-plan port. The listener adds the host's
+/// clock when the guest connects.
+pub struct RestoreDocument<'a> {
+    /// New for every restore: the guest does its restore work once per epoch.
+    pub epoch: &'a str,
+    /// Routed clones: the IPv6 that replaces the snapshot's shared guest IPv6.
+    pub clone_ipv6: Option<&'a str>,
+    /// The MTU the guest sets on eth0 before egress opens: this namespace's. Sent on every
+    /// restore, so a clone takes its own namespace's value whatever eth0 had in the snapshot.
+    pub guest_mtu: Option<u32>,
+    /// Whether guest TCP to the gateway goes through the egress proxy: this namespace's
+    /// stack's answer, so a snapshot made under one rootless stack restores under the other
+    /// (fc-agent `proxy::route_gateway`).
+    pub gateway_through_egress_proxy: Option<bool>,
+    /// The command the guest runs in the container before this clone is published
+    /// (`--on-restore`, recorded in the snapshot's metadata). Carried here, per restore, so
+    /// it is no part of the snapshot's cache key.
+    pub restore_hook: Option<&'a str>,
+    /// The GPUs the snapshot load attaches. The guest kernel is not told of them, so fc-agent
+    /// rescans PCI, loads the driver and writes the CDI spec before it acknowledges this
+    /// restore (fc-agent `gpu::attach`).
+    pub gpus: &'a [String],
+    pub gpus_host_scrubbed: bool,
+    /// Always sent: the snapshot's guest runs in whatever mode its source had, and a clone
+    /// that asked for none gets the kernel's own back.
+    pub transparent_hugepage: &'a str,
+    pub identity: &'a RestoreIdentity,
+}
+
+impl RestoreDocument<'_> {
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut document = serde_json::json!({
+            "restore-epoch": self.epoch,
+            "transparent-hugepage": self.transparent_hugepage,
+        });
+        if let Some(address) = self.clone_ipv6 {
+            document["clone-ipv6"] = serde_json::json!(address);
+        }
+        if let Some(mtu) = self.guest_mtu {
+            document["guest-mtu"] = serde_json::json!(mtu);
+        }
+        if let Some(through_proxy) = self.gateway_through_egress_proxy {
+            document["gateway-through-egress-proxy"] = serde_json::json!(through_proxy);
+        }
+        if let Some(hook) = self.restore_hook {
+            document["restore-hook"] = serde_json::json!(hook);
+        }
+        if !self.gpus.is_empty() {
+            document["gpus"] = serde_json::json!(self.gpus);
+            if self.gpus_host_scrubbed {
+                document["gpus-host-scrubbed"] = serde_json::json!(true);
+            }
+        }
+        self.identity.write_into(&mut document);
+        document
+    }
+}
+
 /// Diagnostic helper (#608): the `vm-disks/<id>` directory ids whose **rootfs** path is
 /// embedded in a Firecracker `vmstate.bin`.
 ///
@@ -5967,13 +6029,14 @@ pub fn build_snapshot_config(
         )
     })?;
 
+    let firecracker_bin = snapshot_firecracker_bin(vm_state, firecracker_pid);
     Ok(crate::storage::SnapshotConfig {
         name: snapshot_key.to_string(),
         vm_id: vm_state.vm_id.clone(),
         generation_id: uuid::Uuid::new_v4(),
         network_boundary_version: crate::storage::snapshot::SNAPSHOT_NETWORK_BOUNDARY_VERSION,
         container_start_version,
-        volume_messages_version: vm_state.config.volume_messages_version,
+        guest_protocols: vm_state.config.guest_protocols.clone(),
         original_vsock_vm_id: Some(original_vsock_vm_id),
         source_vsock_socket_path,
         parent_snapshot: None, // Set by create_snapshot_core after determining diff base
@@ -6029,7 +6092,10 @@ pub fn build_snapshot_config(
             image_disk_path: vm_state.config.image_disk_path.clone(),
             image_disk_identity: vm_state.config.image_disk_identity.clone(),
             hypervisor: vm_state.config.hypervisor,
-            firecracker_bin: snapshot_firecracker_bin(vm_state, firecracker_pid),
+            firecracker_version: firecracker_bin
+                .as_deref()
+                .and_then(firecracker_version_line),
+            firecracker_bin,
             cloud_hypervisor_version: snapshot_cloud_hypervisor_version(vm_state, firecracker_pid)?,
             balloon_mib: vm_state.config.balloon_mib,
             balloon_free_page_reporting: vm_state.config.balloon_free_page_reporting,
@@ -6061,6 +6127,15 @@ fn snapshot_firecracker_bin(vm_state: &VmState, firecracker_pid: Option<u32>) ->
         Some(RunningExecutable::Replaced) => None,
         Some(RunningExecutable::Unreadable) | None => vm_state.config.firecracker_bin.clone(),
     }
+}
+
+/// The first line `bin` prints for `--version`. It is recorded for `fcvm snapshot check`, and
+/// no restore reads it, so a build that does not answer leaves it out.
+fn firecracker_version_line(bin: &Path) -> Option<String> {
+    let output = crate::version_cache::version_output(bin)
+        .inspect_err(|error| warn!(bin = %bin.display(), error = %format!("{error:#}"), "the snapshot does not record its Firecracker's version"))
+        .ok()?;
+    output.lines().next().map(|line| line.trim().to_string())
 }
 
 /// The Cloud Hypervisor build a snapshot of `vm_state` records: what the executable of the
@@ -10129,6 +10204,45 @@ mod tests {
         crate::network::netns_agent::forget(holder_pid);
     }
 
+    /// Every field of a restore document, against the fixture that fc-agent's test reads
+    /// (`every_field_of_the_restore_document_is_read`).
+    #[test]
+    fn the_restore_document_of_this_version_keeps_its_fields() {
+        assert_eq!(
+            super::RESTORE_DOCUMENT_VERSION,
+            1,
+            "the fixture is version 1's"
+        );
+        let identity = super::RestoreIdentity {
+            host_ipv6: Some("2001:db8:b::1".parse().unwrap()),
+            dns: Some(crate::commands::podman::GuestDns {
+                servers: vec!["192.0.2.53".to_string()],
+                search: vec!["example.com".to_string()],
+            }),
+            proxy: super::GuestProxy {
+                http_proxy: Some("http://192.0.2.1:3128".to_string()),
+                https_proxy: Some("http://192.0.2.1:3129".to_string()),
+                no_proxy: Some("localhost".to_string()),
+            },
+        };
+        let document = super::RestoreDocument {
+            epoch: "epoch-1",
+            clone_ipv6: Some("2001:db8::2"),
+            guest_mtu: Some(65520),
+            gateway_through_egress_proxy: Some(true),
+            restore_hook: Some("true"),
+            gpus: &["0000:01:00.0".to_string()],
+            gpus_host_scrubbed: true,
+            transparent_hugepage: "madvise",
+            identity: &identity,
+        };
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../fc-agent/fixtures/restore-document.v1.json"
+        ))
+        .unwrap();
+        assert_eq!(document.to_json(), fixture);
+    }
+
     /// The restore document carries the restoring host's identity in the shape
     /// fc-agent's `RestoreIdentity` reads. "host-ipv6" is written even when there is
     /// none, because the guest sets its address to exactly what it reads.
@@ -12024,11 +12138,10 @@ mod tests {
         );
     }
 
-    /// The snapshot records the version its VM's fc-agent speaks, not that of the fcvm that takes
-    /// the snapshot: `snapshot create` can be a newer binary than the VM's own.
+    /// The snapshot records what its VM's fc-agent speaks, not what the fcvm that takes the
+    /// snapshot does: `snapshot create` can be a newer binary than the VM's own.
     #[test]
-    fn a_snapshot_records_the_volume_messages_of_the_vm_it_was_taken_from() {
-        const OURS: u32 = fuse_pipe::protocol::VOLUME_MESSAGES_VERSION;
+    fn a_snapshot_records_the_protocols_of_the_vm_it_was_taken_from() {
         let recorded = |state: &VmState| {
             build_snapshot_config(
                 state,
@@ -12040,13 +12153,15 @@ mod tests {
                 None,
             )
             .unwrap()
-            .volume_messages_version
+            .guest_protocols
         };
         let mut state = make_vm_state("vm-1", None);
-        assert_eq!(recorded(&state), Some(OURS));
-        for older in [Some(OURS - 1), None] {
-            state.config.volume_messages_version = older;
-            assert_eq!(recorded(&state), older);
+        assert_eq!(recorded(&state), Some(crate::guest_protocols::ours()));
+        let mut other = crate::guest_protocols::ours();
+        other.insert("volumes".to_string(), 2);
+        for theirs in [Some(other), None] {
+            state.config.guest_protocols = theirs.clone();
+            assert_eq!(recorded(&state), theirs);
         }
     }
 

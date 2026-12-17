@@ -778,6 +778,7 @@ pub fn scope_request(cmd: &crate::cli::Commands) -> Option<bool> {
             | SnapshotCommands::Ls
             | SnapshotCommands::Export(_)
             | SnapshotCommands::Import(_)
+            | SnapshotCommands::Check(_)
             | SnapshotCommands::SourceGuard(_) => None,
         },
         Commands::Vm(args) => match &args.cmd {

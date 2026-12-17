@@ -120,11 +120,14 @@ async fn run(cli: cli::Cli) -> Result<()> {
         Commands::Completions(_)
         | Commands::Fleet(_)
         | Commands::Gpu(_)
+        | Commands::Snapshot(cli::SnapshotArgs {
+            cmd: cli::SnapshotCommands::Check(_),
+        })
         | Commands::Vm(cli::VmArgs {
             cmd: cli::VmCommands::NsHelper(_),
         }) => {
-            // Shell completions, the fleet control plane, the GPU pool commands and the
-            // raw VM's namespace helper don't need config
+            // Shell completions, the fleet control plane, the GPU pool commands, the check of a
+            // snapshot's config and the raw VM's namespace helper don't need config
             paths::init_with_defaults();
         }
         _ => {

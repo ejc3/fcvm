@@ -42,9 +42,9 @@ pub use wire::{
 /// [`VolumeResponse`] or what they hold that changes a message's bytes or its meaning;
 /// `the_messages_of_this_version_keep_their_bytes` fails when the bytes change.
 ///
-/// 1: before versions were recorded. 2: READDIR carries the directory's handle, and each entry
-/// the offset after it (#2547).
-pub const VOLUME_MESSAGES_VERSION: u32 = 2;
+/// This line keeps the messages of the release it is pinned to, version 1. From version 2 on,
+/// READDIR carries the directory's handle, and each entry the offset after it (#2547).
+pub const VOLUME_MESSAGES_VERSION: u32 = 1;
 
 /// Encode `value` as a frame's payload: bincode with its legacy configuration (little
 /// endian, fixed-width integers, no size limit), which is the encoding bincode 1 used.
@@ -134,7 +134,6 @@ mod tests {
             },
             Readdir {
                 ino: 4,
-                fh: 5,
                 offset: 6,
                 uid,
                 gid,
@@ -419,12 +418,11 @@ mod tests {
             Opened { fh: 6, flags: 7 },
             Openeddir { fh: 7 },
             DirEntries {
-                entries: vec![DirEntry::new(8, 9, "entry", file_type::REG)],
+                entries: vec![DirEntry::new(8, "entry", file_type::REG)],
             },
             DirEntriesPlus {
                 entries: vec![DirEntryPlus {
                     ino: 9,
-                    offset: 10,
                     name: b"entry".to_vec(),
                     attr,
                     generation: 11,
@@ -497,8 +495,8 @@ mod tests {
                 hex::encode(digest.finalize()).as_str()
             ),
             (
-                2,
-                "493d5ac46f7cc5dc77e8a68474ee6bdbb1846a1dd90d3deb890e95ed569b6aa2"
+                1,
+                "9ad47c586c0feb23c8542750fe068b45cada4b6355107a498be254a14491e931"
             ),
             "the bytes of the messages changed: raise VOLUME_MESSAGES_VERSION"
         );
