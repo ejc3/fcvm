@@ -729,6 +729,102 @@ async fn test_tracked_diff_of_a_served_clone_keeps_its_writes_and_the_parents_pa
     Ok(())
 }
 
+/// The free memory a clone uses reads zeros, on its first use and after the clone freed it again.
+///
+/// The guest boots with `init_on_free=1`: its kernel clears a page when it is freed and hands it
+/// out again without clearing it, so the program that gets the page sees what the host put there.
+/// The program writes one byte of each page, which is a write fault on the host, and looks at the
+/// rest. The parent has used and freed the memory before its snapshot, so it is holes there.
+#[tokio::test]
+async fn test_free_memory_an_untracked_clone_uses_reads_zeros() -> Result<()> {
+    let (parent_vm, clone_name, tag, _) = common::unique_names("free-zeros");
+    let snapshot = RemoveSnapshotOnDrop(snapshot_dir().join(&tag));
+    let fcvm_path = common::find_fcvm_binary()?;
+    // Use MIB of memory `rounds` times. Prints the pages of each round that were not zeros.
+    let use_memory = |rounds: u32| {
+        format!(
+            r#"/usr/bin/python3 - <<'PROGRAM'
+import mmap
+PAGE, SIZE, bad = 4096, {USED_MIB} << 20, []
+for _ in range({rounds}):
+    memory = mmap.mmap(-1, SIZE, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    for page in range(0, SIZE, PAGE):
+        memory[page] = 1
+    rest = bytes(PAGE - 1)
+    bad.append(sum(memory[page + 1:page + PAGE] != rest for page in range(0, SIZE, PAGE)))
+    for at in range(0, SIZE, 1 << 20):
+        memory[at:at + (1 << 20)] = bytes([0xBB]) * (1 << 20)
+    memory.close()
+print("bad pages", *bad)
+PROGRAM"#
+        )
+    };
+    const USED_MIB: u32 = 384;
+
+    let (mut parent, parent_pid, _) = common::spawn_fcvm_with_env_and_log_path(
+        &[
+            "podman",
+            "run",
+            "--name",
+            &parent_vm,
+            "--network",
+            "rootless",
+            "--no-snapshot",
+            TEST_IMAGE,
+        ],
+        &[("FCVM_BOOT_ARGS", "init_on_free=1")],
+    )
+    .await
+    .context("spawning the parent VM")?;
+    common::poll_health_by_pid(parent_pid, 120).await?;
+    let cmdline = common::exec_in_vm(parent_pid, &["/usr/bin/cat /proc/cmdline"]).await?;
+    assert!(cmdline.contains("init_on_free=1"), "{cmdline}");
+    let used = common::exec_in_vm(parent_pid, &[&use_memory(1)]).await?;
+    assert_eq!(used.trim(), "bad pages 0", "a VM that booted cold");
+    let output = snapshot_create(&fcvm_path, parent_pid, &tag, &[]).await?;
+    anyhow::ensure!(
+        output.status.success(),
+        "the parent's snapshot failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    stop(parent_pid, &mut parent).await;
+
+    let (mut serve, serve_pid, serve_log) = common::spawn_fcvm_with_log_path(
+        &["snapshot", "serve", &tag, "--uffd-mode", "copy"],
+        &format!("{tag}-serve"),
+    )
+    .await
+    .context("spawning the memory server")?;
+    common::poll_serve_ready(&tag, serve_pid, 30).await?;
+    let serve_pid_arg = serve_pid.to_string();
+    let (mut clone, clone_pid) = common::spawn_fcvm_with_logs(
+        &[
+            "snapshot",
+            "run",
+            "--pid",
+            &serve_pid_arg,
+            "--name",
+            &clone_name,
+            "--no-dirty-tracking",
+        ],
+        &clone_name,
+    )
+    .await
+    .context("spawning the clone")?;
+    common::poll_health_by_pid(clone_pid, 120).await?;
+    let used = common::exec_in_vm(clone_pid, &[&use_memory(2)]).await?;
+    stop(clone_pid, &mut clone).await;
+    stop(serve_pid, &mut serve).await;
+    drop(snapshot);
+    assert_eq!(used.trim(), "bad pages 0 0", "first use, second use");
+    let log = tokio::fs::read_to_string(&serve_log).await?;
+    assert!(
+        log.contains("handed the clone's free memory to the kernel"),
+        "the server kept the free memory, so this run did not test the hand-over"
+    );
+    Ok(())
+}
+
 /// The bytes of one `/proc/meminfo` field, which the kernel prints in KiB.
 fn meminfo_bytes(meminfo: &str, field: &str) -> Result<u64> {
     let line = meminfo

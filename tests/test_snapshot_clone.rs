@@ -5566,12 +5566,12 @@ async fn fpr_mount(pid: u32, fill_mib: u64) -> Result<()> {
     Ok(())
 }
 
-/// Take `fill_mib` MiB of the guest's free memory.
-async fn fpr_fill(pid: u32, fill_mib: u64) -> Result<()> {
+/// Take `fill_mib` MiB of the guest's free memory, with the bytes of `source`.
+async fn fpr_fill(pid: u32, fill_mib: u64, source: &str) -> Result<()> {
     common::exec_in_vm(
         pid,
         &[&format!(
-            "/usr/bin/dd if=/dev/zero of={FPR_TMPFS}/fill bs=1M count={fill_mib} status=none"
+            "/usr/bin/dd if={source} of={FPR_TMPFS}/fill bs=1M count={fill_mib} status=none"
         )],
     )
     .await
@@ -5632,13 +5632,14 @@ fn rss_anon_mib(pid: u32) -> Result<u64> {
 /// reported memory itself: its resident memory falls, the VM keeps answering, and
 /// memory the guest still holds is intact.
 ///
-/// The sizes come from the guest. Each clone drops its file cache, reads MemFree,
-/// and fills a tmpfs with 70 percent of it. Deleting the file frees that memory,
-/// and the guest reports it over the next seconds. The copy-mode clone then waits
-/// until the memory server has heard of half the fill given back, counted from the
-/// delete, and fills the same amount again. The memory the clone has not given back
-/// is then at most MemFree less half the fill, which is less than the fill, so part
-/// of the second fill has to land on memory the clone gave back.
+/// The sizes come from the guest. The source drops its file cache, reads MemFree, and
+/// fills a tmpfs with 70 percent of it before the snapshot. The copy-mode clone deletes
+/// that file, which frees the memory, and the guest reports it over the next seconds. The
+/// clone waits until the memory server has heard of half the fill given back, counted from
+/// the delete, and fills the same amount again. The free memory the clone has not given
+/// back is then at most the source's MemFree less half the fill, which is less than the
+/// fill, so part of the second fill has to land on memory the clone gave back. The
+/// File-backed clone deletes the source's fill and does the same with a fill of its own.
 ///
 /// The source boots with `--no-snapshot`: the snapshot key does not cover the fcvm
 /// binary, so a cached source would hide a boot request that stopped carrying the
@@ -5704,6 +5705,19 @@ async fn test_snapshot_clone_free_page_reporting_reaches_the_page_server() -> Re
                  its balloon are {features}, and bit 5 is not set"
             ));
         }
+
+        // The fill is data in the snapshot, so its memory stays with the memory server. Free
+        // memory goes to the kernel at the restore, and the server hears nothing of it.
+        let free_mib = guest_free_mib_after_dropping_caches(source_pid).await?;
+        anyhow::ensure!(
+            free_mib >= LEAST_FREE_MIB,
+            "control: the source has {free_mib} MiB free of {MEM_MIB}"
+        );
+        let source_fill_mib = free_mib * 7 / 10;
+        fpr_mount(source_pid, source_fill_mib).await?;
+        fpr_fill(source_pid, source_fill_mib, "/dev/urandom")
+            .await
+            .context("the source's fill")?;
 
         // A failed create may still have installed a partial generation, so cleanup
         // owns this tag from before the create.
@@ -5772,19 +5786,9 @@ async fn test_snapshot_clone_free_page_reporting_reaches_the_page_server() -> Re
             .await
             .context("the copy-mode clone never became healthy")?;
 
-        let free_mib = guest_free_mib_after_dropping_caches(clone_pid).await?;
-        anyhow::ensure!(
-            free_mib >= LEAST_FREE_MIB,
-            "control: the copy-mode clone has {free_mib} MiB free of {MEM_MIB}"
-        );
-        let fill_mib = free_mib * 7 / 10;
+        guest_free_mib_after_dropping_caches(clone_pid).await?;
+        let fill_mib = source_fill_mib;
         let half_fill_mib = fill_mib / 2;
-        fpr_mount(clone_pid, fill_mib).await?;
-        fpr_fill(clone_pid, fill_mib)
-            .await
-            .context("the first fill")?;
-        // Counted from here. A block the guest reported before the fill and the
-        // fill then took is in use again, and is not free memory given back.
         let before_free = remembered_bytes(
             &tokio::fs::read_to_string(&serve_log)
                 .await
@@ -5811,7 +5815,7 @@ async fn test_snapshot_clone_free_page_reporting_reaches_the_page_server() -> Re
                  {fill_mib} MiB, not the {half_fill_mib} MiB that is half of it: {error:#}"
             ));
         }
-        fpr_fill(clone_pid, fill_mib)
+        fpr_fill(clone_pid, fill_mib, "/dev/zero")
             .await
             .context("the second fill")?;
 
@@ -5883,6 +5887,9 @@ async fn test_snapshot_clone_free_page_reporting_reaches_the_page_server() -> Re
         let (vmm_pid, _) = find_firecracker_descendant(file_pid)
             .context("control: no firecracker process under the File-backed clone")?;
 
+        // The source's fill goes first: this part fills memory of its own.
+        fpr_free(file_pid).await?;
+
         // Memory the guest keeps across the discards, to be read back afterwards.
         let keep_md5 = || async {
             common::exec_in_vm(file_pid, &["/usr/bin/md5sum /dev/shm/fcvm-fpr-keep"])
@@ -5911,7 +5918,7 @@ async fn test_snapshot_clone_free_page_reporting_reaches_the_page_server() -> Re
         let fill_mib = free_mib * 7 / 10;
         let half_fill_mib = fill_mib / 2;
         fpr_mount(file_pid, fill_mib).await?;
-        fpr_fill(file_pid, fill_mib)
+        fpr_fill(file_pid, fill_mib, "/dev/zero")
             .await
             .context("the File-backed clone's fill")?;
         let filled = rss_anon_mib(vmm_pid)?;
