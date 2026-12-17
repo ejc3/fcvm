@@ -3994,9 +3994,18 @@ async fn test_snapshot_export_delete_import_restores() -> Result<()> {
         // create from a VM with no parent snapshot (cold-booted, as in the SnapshotDisabled
         // lane) has already recorded one through its probe. A create from a restored VM may
         // inherit its parent's write set and run no probe. So the pages are added to whatever
-        // the create left, and the sidecar must then hold exactly the union of the two.
+        // the create left, and the sidecar must then hold exactly the union of the two. They
+        // are pages of data: the kernel answers a clone's accesses to a long hole, and a
+        // memory server replays nothing into one.
         let created = snapshots.load_snapshot(&snapshot_name).await?;
-        let added = vec![(0, 16 * 4096), (1 << 20, 4096)];
+        let added: Vec<(u64, u64)> = data_pages(&snapshot_dir.join("memory.bin"), 32)?
+            .into_iter()
+            .map(|page| (page, 4096))
+            .collect();
+        anyhow::ensure!(
+            !added.is_empty(),
+            "the memory file of {snapshot_name} holds no data"
+        );
         let before = {
             let (store, before) = snapshot_working_set(&snapshot_name)?;
             anyhow::ensure!(
@@ -6023,25 +6032,27 @@ async fn guest_sha256s(pid: u32, paths: &[&str]) -> Result<Vec<String>> {
     Ok(sums)
 }
 
+/// The next hole or data of `file` from `from` on, or `end` when there is none.
+fn next_extent(file: &std::fs::File, from: i64, whence: libc::c_int, end: i64) -> Result<i64> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: lseek on an open file has no memory preconditions.
+    match unsafe { libc::lseek(file.as_raw_fd(), from, whence) } {
+        at if at >= 0 => Ok(at),
+        // No data after `from`: the rest is one hole.
+        _ if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO) => Ok(end),
+        _ => Err(std::io::Error::last_os_error()).context("seeking in the memory file"),
+    }
+}
+
 /// The bytes of `path` in holes of at least `long` bytes, and in shorter ones.
 fn hole_bytes(path: &std::path::Path, long: u64) -> Result<(u64, u64)> {
-    use std::os::fd::AsRawFd;
     let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let end = i64::try_from(file.metadata()?.len())?;
-    let seek = |from: i64, whence| -> Result<i64> {
-        // SAFETY: lseek on an open file has no memory preconditions.
-        match unsafe { libc::lseek(file.as_raw_fd(), from, whence) } {
-            at if at >= 0 => Ok(at),
-            // No data after `from`: the rest is one hole.
-            _ if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO) => Ok(end),
-            _ => Err(std::io::Error::last_os_error()).context("seeking in the memory file"),
-        }
-    };
     let (mut at, mut long_bytes, mut short_bytes) = (0, 0, 0);
     while at < end {
-        let hole = seek(at, libc::SEEK_HOLE)?;
+        let hole = next_extent(&file, at, libc::SEEK_HOLE, end)?;
         at = if hole < end {
-            seek(hole, libc::SEEK_DATA)?
+            next_extent(&file, hole, libc::SEEK_DATA, end)?
         } else {
             end
         };
@@ -6053,6 +6064,22 @@ fn hole_bytes(path: &std::path::Path, long: u64) -> Result<(u64, u64)> {
         }) += len;
     }
     Ok((long_bytes, short_bytes))
+}
+
+/// The offsets of the first page of each of the first `count` runs of data in `path`.
+fn data_pages(path: &std::path::Path, count: usize) -> Result<Vec<u64>> {
+    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let end = i64::try_from(file.metadata()?.len())?;
+    let (mut at, mut pages) = (0, Vec::new());
+    while pages.len() < count {
+        let data = next_extent(&file, at, libc::SEEK_DATA, end)?;
+        if data >= end {
+            break;
+        }
+        pages.push(u64::try_from(data)?);
+        at = next_extent(&file, data, libc::SEEK_HOLE, end)?;
+    }
+    Ok(pages)
 }
 
 /// HOLES IN THE MEMORY FILE, END TO END. A Full snapshot stores the guest's all-zero pages
