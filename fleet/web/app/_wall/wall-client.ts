@@ -76,22 +76,32 @@ const BROWSER_ID_WAIT_MS = 1_000;
  * localStorage, two tabs opened together could each make their own. Null without storage:
  * nothing can be moved.
  */
-function browserId(): Promise<string | null> {
+function browserId(onLate?: (id: string) => void): Promise<string | null> {
   return new Promise((resolve) => {
-    setTimeout(() => resolve(null), BROWSER_ID_WAIT_MS);
+    let settled = false;
+    const finish = (id: string | null) => {
+      if (settled) {
+        if (id !== null) onLate?.(id);
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      resolve(id);
+    };
+    const timer = setTimeout(() => finish(null), BROWSER_ID_WAIT_MS);
     try {
       const open = window.indexedDB.open("fleet-wall", 1);
       open.onupgradeneeded = () => open.result.createObjectStore("browser").put(newId(), "id");
-      open.onerror = () => resolve(null);
+      open.onerror = () => finish(null);
       open.onsuccess = () => {
         const db = open.result;
         const get = db.transaction("browser").objectStore("browser").get("id");
-        get.onsuccess = () => resolve(typeof get.result === "string" ? get.result : null);
-        get.onerror = () => resolve(null);
+        get.onsuccess = () => finish(typeof get.result === "string" ? get.result : null);
+        get.onerror = () => finish(null);
         db.close();
       };
     } catch {
-      resolve(null);
+      finish(null);
     }
   });
 }
@@ -252,9 +262,18 @@ export class WallClient {
   start(): void {
     this.stopped = false;
     const start = ++this.starts;
-    void browserId().then((id) => {
-      if (this.stopped || start !== this.starts) return;
+    void browserId((id) => {
+      if (this.stopped || start !== this.starts || this.browser !== null) return;
       this.browser = id;
+      // The coordinator reads `browser` only on a connection's first `seat` message. If this tab
+      // already sent `browser: null` and holds no seat, reconnect at once so the coordinator can
+      // offer "Watch here instead".
+      if (this.ws && this.ws.readyState === WebSocket.OPEN && !this.state.admission?.seat) {
+        this.reconnectNow();
+      }
+    }).then((id) => {
+      if (this.stopped || start !== this.starts) return;
+      if (id !== null) this.browser = id;
       this.connect();
     });
     this.noticeTimer = setInterval(() => this.dispatch({ type: "notice-expired", before: now() - NOTICE_MS }), 1000);
@@ -444,6 +463,29 @@ export class WallClient {
     ws.onerror = () => {
       if (!opened) end();
     };
+  }
+
+  private reconnectNow(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.clearOpenDeadline();
+    if (this.pingTimer) {
+      clearTimeout(this.pingTimer);
+      this.pingTimer = null;
+    }
+    const prev = this.ws;
+    this.ws = null;
+    if (prev) {
+      prev.onopen = prev.onmessage = prev.onclose = prev.onerror = null;
+      try {
+        prev.close();
+      } catch {
+        // Already closed.
+      }
+    }
+    this.connect();
   }
 
   private clearOpenDeadline(): void {
