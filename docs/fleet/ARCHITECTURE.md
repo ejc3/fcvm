@@ -2509,7 +2509,8 @@ head and kept-alive idle, any write, a viewer's message), and the frames cgroup'
 again). Over IPv4 the front names each viewer in a PROXY protocol v2 header on a listener that
 takes nothing else, so the per-source limits apply to the viewer's address on both paths. The
 front's relays to the socket have fixed socket buffers, a 20 s deadline on write progress each way
-and a cap of 2048, and the agent's own cgroup a `memory.max` of 3072 MiB that covers them.
+and a cap of 2048, and the agent's own cgroup is confined to the harness's CPUs (`cpuset.cpus`)
+and a `memory.max` of 3072 MiB that covers them.
 The numbers and their arithmetic are fleet/PROTOCOL.md's, "The frame socket". The process runs
 under `SCHED_IDLE` on the harness's CPUs, so it runs only when the replays and the drivers leave a
 CPU idle. It is not given a `cpu.max`: that needs the `cpu` controller enabled in the unit and the

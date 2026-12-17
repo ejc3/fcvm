@@ -1622,6 +1622,12 @@ fn split_harness(cpus: &[u32], each: usize) -> Result<[Vec<u32>; 3]> {
     ])
 }
 
+/// The harness CPUs of `--cpus-harness`, validated alongside the two sides' CPU sets.
+pub fn harness_cpus(args: &FleetRendersBenchArgs) -> Result<Vec<u32>> {
+    let [_, _, harness] = cpu_sets(args)?;
+    Ok(harness)
+}
+
 /// The three CPU sets of `--cpus-fcvm`, `--cpus-engines` and `--cpus-harness`. The sides'
 /// are equal in size.
 fn cpu_sets(args: &FleetRendersBenchArgs) -> Result<[Vec<u32>; 3]> {

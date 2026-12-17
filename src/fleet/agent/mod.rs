@@ -691,9 +691,11 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
         None
     };
     let mut renders_ipv6 = None;
+    let mut renders_harness_cpus: Vec<u32> = Vec::new();
     let mut frames_probe: Vec<std::net::SocketAddr> = Vec::new();
     let renders = if args.renders {
         let mut module = crate::fleet::renders::agent_args(&args.renders_args)?;
+        renders_harness_cpus = crate::fleet::renders::harness_cpus(&module)?;
         // Only a host that reads its instance id from the metadata service is on EC2.
         let instance_type = if args.host_from_imds {
             match crate::fleet::coord::aws::imds("instance-type").await {
@@ -752,8 +754,8 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
     } else {
         None
     };
-    // A renders host that serves viewers limits the agent's own cgroup, which holds the IPv4
-    // front's connections (`renders::AGENT_MEMORY_MAX`).
+    // A renders host that serves viewers confines the agent's own cgroup, which holds the IPv4
+    // front's connections, to the harness's CPUs (`--cpus-harness`) and [`renders::AGENT_MEMORY_MAX`].
     if args.renders && tls_on {
         renders::relays_only_the_frame_socket(
             gpus.len(),
@@ -764,9 +766,15 @@ pub async fn run(args: FleetAgentArgs) -> Result<()> {
         )?;
         let unit = crate::fleet::cpuset::Unit::for_this_process()
             .map_err(anyhow::Error::msg)
-            .context("the renders agent's memory limit needs its delegated unit")?;
+            .context("the renders agent's limits need its delegated unit")?;
+        let cpus = renders::confine_agent_cpus(&unit, &renders_harness_cpus)?;
         let cgroup = renders::limit_agent_memory(&unit)?;
-        tracing::info!(cgroup = %cgroup.display(), memory_max = renders::AGENT_MEMORY_MAX, "the agent's own cgroup has its memory limit");
+        tracing::info!(
+            cgroup = %cgroup.display(),
+            cpus = ?cpus.cpus(),
+            memory_max = renders::AGENT_MEMORY_MAX,
+            "the agent's own cgroup is confined to the harness CPUs and its memory limit"
+        );
     }
     let starts = if !args.renders {
         if let Some(image) = args.starts_image.as_ref() {

@@ -65,6 +65,24 @@ pub const AGENT_BOUNDS: Bounds = Bounds {
 /// GPU places (`fleet/ami/host`) set no limit.
 pub const AGENT_MEMORY_MAX: u64 = 3072 << 20;
 
+/// Confine the agent's own cgroup (the unit's `DelegateSubgroup`) to the harness's CPUs
+/// (`--cpus-harness`), so the IPv4 front's relay tasks never schedule on either measured
+/// rendering side's CPUs. The measured sides live in sibling cgroups under `unit`, so confining
+/// `unit.own()` leaves their CPU sets untouched.
+pub fn confine_agent_cpus(
+    unit: &crate::fleet::cpuset::Unit,
+    harness_cpus: &[u32],
+) -> anyhow::Result<crate::fleet::cpuset::CpuCgroup> {
+    let dir = unit.dir().join(unit.own());
+    let uid = nix::unistd::geteuid();
+    crate::fleet::cpuset::CpuCgroup::create(unit, unit.own(), harness_cpus).map_err(|e| {
+        anyhow::anyhow!(
+            "confining the agent's CPUs in {} as uid {uid}: {e}",
+            dir.display()
+        )
+    })
+}
+
 /// Turn the memory controller on for the unit's children and give the agent's own cgroup
 /// [`AGENT_MEMORY_MAX`]. Returns that cgroup. An error names the cgroup, this process's uid and
 /// the OS error.
@@ -373,6 +391,80 @@ mod tests {
             .find("renders::relays_only_the_frame_socket(")
             .unwrap();
         assert!(guard.rfind("if args.renders && tls_on {").unwrap() < checked && checked < at);
+    }
+
+    /// On a renders host that serves viewers, the agent's own cgroup (which runs the IPv4
+    /// front's relay tasks) is confined to the harness CPUs (`--cpus-harness`), never the
+    /// measured rendering sides' CPUs, while the sibling side cgroups keep their own CPUs.
+    #[test]
+    fn the_agents_own_cgroup_is_confined_to_the_harness_cpus_on_a_renders_host() {
+        use crate::fleet::cpuset::{
+            cpu_list, parse_cpu_list, tests::tree, tests::OWN, CpuCgroup, Unit,
+        };
+        let harness = parse_cpu_list("80-95").unwrap();
+        let fcvm = parse_cpu_list("0-39").unwrap();
+        let engines = parse_cpu_list("40-79").unwrap();
+        let root = tree(
+            "cpuset cpu memory\n",
+            "0-95\n",
+            &[("renders-fcvm", "0-39\n"), ("renders-engines", "40-79\n")],
+        );
+        let leaf = root.path().join(OWN);
+        std::fs::write(leaf.join("cpuset.cpus.effective"), "80-95\n").unwrap();
+        let unit = Unit::open(root.path(), std::path::Path::new(OWN), &|_| true).unwrap();
+        let confined = confine_agent_cpus(&unit, &harness).unwrap();
+        assert_eq!(confined.dir(), leaf);
+        assert_eq!(confined.cpus(), &harness[..]);
+        assert_eq!(
+            std::fs::read_to_string(leaf.join("cpuset.cpus")).unwrap(),
+            cpu_list(&harness)
+        );
+        // Sibling cgroups for the measured rendering sides still take their own CPUs.
+        assert_eq!(
+            CpuCgroup::create(&unit, "renders-fcvm", &fcvm)
+                .unwrap()
+                .cpus(),
+            &fcvm[..]
+        );
+        assert_eq!(
+            CpuCgroup::create(&unit, "renders-engines", &engines)
+                .unwrap()
+                .cpus(),
+            &engines[..]
+        );
+
+        // Refused when the kernel leaves the agent subgroup on other CPUs, naming cgroup and uid.
+        let root = tree("cpuset\n", "0-95\n", &[]);
+        std::fs::write(
+            root.path().join(OWN).join("cpuset.cpus.effective"),
+            "0-95\n",
+        )
+        .unwrap();
+        let unit = Unit::open(root.path(), std::path::Path::new(OWN), &|_| true).unwrap();
+        let e = format!("{:#}", confine_agent_cpus(&unit, &harness).unwrap_err());
+        assert!(
+            e.contains(&root.path().join(OWN).display().to_string()),
+            "{e}"
+        );
+        assert!(
+            e.contains(&format!("uid {}", nix::unistd::geteuid())),
+            "{e}"
+        );
+        assert!(e.contains("asked for"), "{e}");
+
+        // Wired in agent::run under `if args.renders && tls_on`, after verifying the host
+        // relays only the frame socket.
+        let agent = include_str!("mod.rs");
+        let at = agent
+            .find("renders::confine_agent_cpus(&unit")
+            .expect("agent::run must confine the renders agent's own cgroup to the harness CPUs");
+        let guard = &agent[..at];
+        assert!(guard[guard.rfind("if ").unwrap()..].starts_with("if args.renders && tls_on {"));
+        let checked = agent
+            .find("renders::relays_only_the_frame_socket(")
+            .unwrap();
+        assert!(guard.rfind("if args.renders && tls_on {").unwrap() < checked && checked < at);
+        assert_eq!(agent.matches("confine_agent_cpus").count(), 1);
     }
 
     /// A renders agent with a certificate refuses to run anything else its front would relay.

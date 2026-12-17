@@ -55,10 +55,10 @@ impl ShotStore {
     pub fn create(run_dir: &Path, pages: &[RendersPage]) -> std::io::Result<Self> {
         let dir = run_dir.join(STORE);
         let staging = run_dir.join(STAGING);
-        std::fs::create_dir_all(&staging)?;
+        crate::paths::ensure_dir(&staging)?;
         for side in SIDES {
             for page in pages {
-                std::fs::create_dir_all(dir.join(side).join(&page.id))?;
+                crate::paths::ensure_dir(dir.join(side).join(&page.id))?;
             }
         }
         Ok(ShotStore {

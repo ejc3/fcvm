@@ -20,7 +20,7 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -404,7 +404,8 @@ impl Reads {
 }
 
 /// A connection's stream with a deadline on its writes: a write (or flush) that makes no
-/// progress for `deadline` fails with `TimedOut`. It counts the bytes read.
+/// progress for `deadline` fails with `TimedOut` and resets the underlying socket when a reset
+/// hook is installed. It counts the bytes read.
 pub struct Wire<T> {
     io: T,
     /// Bytes read before the stream was wrapped (looking for a PROXY header), read first.
@@ -412,6 +413,8 @@ pub struct Wire<T> {
     deadline: Duration,
     stalled: Option<Pin<Box<Sleep>>>,
     reads: Reads,
+    on_reset: Option<fn(&T)>,
+    reset_on_drop: Arc<AtomicBool>,
 }
 
 impl<T> Wire<T> {
@@ -422,11 +425,29 @@ impl<T> Wire<T> {
             deadline,
             stalled: None,
             reads: Reads::default(),
+            on_reset: None,
+            reset_on_drop: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn with_reset(io: T, deadline: Duration, on_reset: fn(&T)) -> Self {
+        let mut wire = Self::new(io, deadline);
+        wire.on_reset = Some(on_reset);
+        wire
     }
 
     pub fn reads(&self) -> Reads {
         self.reads.clone()
+    }
+
+    fn reset_flag(&self) -> Arc<AtomicBool> {
+        self.reset_on_drop.clone()
+    }
+
+    fn reset_now(&self) {
+        if let Some(reset) = self.on_reset {
+            reset(&self.io);
+        }
     }
 
     fn deadline<R>(&mut self, cx: &mut Context<'_>, r: Poll<io::Result<R>>) -> Poll<io::Result<R>> {
@@ -442,6 +463,8 @@ impl<T> Wire<T> {
                     .get_or_insert_with(|| Box::pin(tokio::time::sleep(deadline)));
                 if stalled.as_mut().poll(cx).is_ready() {
                     self.stalled = None;
+                    self.reset_on_drop.store(true, Ordering::Release);
+                    self.reset_now();
                     Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "a write made no progress within its deadline",
@@ -450,6 +473,14 @@ impl<T> Wire<T> {
                     Poll::Pending
                 }
             }
+        }
+    }
+}
+
+impl<T> Drop for Wire<T> {
+    fn drop(&mut self) {
+        if self.stalled.is_some() || self.reset_on_drop.load(Ordering::Acquire) {
+            self.reset_now();
         }
     }
 }
@@ -603,30 +634,51 @@ async fn connection(
     deadlines: Deadlines,
     handshake_by: tokio::time::Instant,
 ) {
-    let mut wire = Wire::new(tcp, deadlines.write);
+    let mut wire = Wire::with_reset(tcp, deadlines.write, |tcp| {
+        // Reset on error or write stall: a socket closed with data queued for a peer that
+        // stopped reading would otherwise keep its send buffer in an orphaned FIN_WAIT1 socket
+        // charged to this cgroup after admission is released.
+        let _ = tcp.set_zero_linger();
+    });
     wire.prefix = read;
     let reads = wire.reads();
+    let reset = wire.reset_flag();
+    // Held until after the socket has been reset and closed (an upgraded WebSocket holds its
+    // own clone for its life).
+    let _places = places.clone();
     let app = app
         .layer(Extension(places))
         .layer(Extension(reads))
         .layer(Extension(ConnectInfo(Peer(peer))));
     match tls {
-        None => http(wire, app, deadlines.header).await,
+        None => http(wire, app, deadlines.header, reset).await,
         Some(certs) => {
             let acceptor = tokio_rustls::TlsAcceptor::from(certs.config());
-            match tokio::time::timeout_at(handshake_by, acceptor.accept(wire)).await {
-                Ok(Ok(stream)) => http(stream, app, deadlines.header).await,
-                Ok(Err(e)) => {
-                    tracing::debug!(target: "renders", %peer, error = %e, "TLS handshake failed")
+            let accepted = {
+                let mut accept = std::pin::pin!(acceptor.accept(wire));
+                match tokio::time::timeout_at(handshake_by, &mut accept).await {
+                    Ok(Ok(stream)) => Some(stream),
+                    Ok(Err(e)) => {
+                        reset.store(true, Ordering::Release);
+                        tracing::debug!(target: "renders", %peer, error = %e, "TLS handshake failed");
+                        None
+                    }
+                    Err(_) => {
+                        reset.store(true, Ordering::Release);
+                        tracing::debug!(target: "renders", %peer, "TLS handshake timed out");
+                        None
+                    }
                 }
-                Err(_) => tracing::debug!(target: "renders", %peer, "TLS handshake timed out"),
+            };
+            if let Some(stream) = accepted {
+                http(stream, app, deadlines.header, reset).await;
             }
         }
     }
 }
 
 /// HTTP/1.1 on `io`, with hyper's own timer for the head of every request.
-async fn http<I>(io: I, app: Router, header: Duration)
+async fn http<I>(io: I, app: Router, header: Duration, reset: Arc<AtomicBool>)
 where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -637,12 +689,14 @@ where
         .header_read_timeout(header)
         .max_buf_size(MAX_HEAD_BUFFER)
         .keep_alive(true);
-    let conn = builder
+    let mut conn = builder
         .serve_connection(hyper_util::rt::TokioIo::new(io), service)
         .with_upgrades();
-    if let Err(e) = conn.await {
+    if let Err(e) = (&mut conn).await {
+        reset.store(true, Ordering::Release);
         tracing::debug!(target: "renders", error = %e, "frame socket connection ended");
     }
+    drop(conn);
 }
 
 #[cfg(test)]
@@ -810,14 +864,15 @@ mod tests {
     /// place back.
     #[tokio::test]
     async fn an_image_response_that_is_never_read_is_closed_at_the_write_deadline() {
-        let (frames, store) = frames(Limits {
+        let limits = Limits {
             open_per_source: 1,
             deadlines: Deadlines {
                 header: Duration::from_secs(10),
                 ..SHORT
             },
             ..LIMITS
-        });
+        };
+        let (frames, store) = frames(limits);
         let id = &pages(1)[0].id;
         let sha = "ab".repeat(32);
         let path = crate::fleet::renders::shots::image_path(store.path(), "fcvm", id, &sha);
@@ -841,6 +896,131 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_secs(5));
         drop(c);
+    }
+
+    /// A stalled direct image response (plain or TLS) resets its TCP socket before releasing
+    /// admission, so queued response bytes are dropped rather than left in an orphaned
+    /// FIN_WAIT1 socket charged to the frame process's memory cgroup.
+    #[tokio::test]
+    async fn a_stalled_image_response_resets_its_socket_before_releasing_admission() {
+        let limits = Limits {
+            open_per_source: 1,
+            deadlines: Deadlines {
+                header: Duration::from_secs(10),
+                ..SHORT
+            },
+            ..LIMITS
+        };
+        let (frames, store) = frames(limits);
+        let id = &pages(1)[0].id;
+        let sha = "cd".repeat(32);
+        let path = crate::fleet::renders::shots::image_path(store.path(), "fcvm", id, &sha);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, vec![0x5a; 32 << 20]).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let ck = rcgen::generate_simple_self_signed(vec!["frames.example.test".into()]).unwrap();
+        let tls_file = dir.path().join("tls.json");
+        std::fs::write(
+            &tls_file,
+            serde_json::json!({
+                "cert": ck.cert.pem(),
+                "key": ck.signing_key.serialize_pem(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let certs = CertFile::load(&tls_file).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ck.cert.der().clone()).unwrap();
+        let client_tls = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(crate::tls_provider::provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+
+        let request = format!("GET /shot/fcvm/{id}/{sha}.jpg HTTP/1.1\r\nHost: x\r\n\r\n");
+        for use_tls in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let admission = Admission::new(limits.open, limits.open_per_source);
+            let app = frames.router();
+            let deadlines = limits.deadlines;
+            let server_tls = use_tls.then(|| certs.clone());
+            tokio::spawn(super::serve(
+                listener, server_tls, false, admission, app, deadlines,
+            ));
+
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.set_recv_buffer_size(4096).unwrap();
+            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let mut tcp = socket.connect(addr).await.unwrap();
+
+            let ended = if use_tls {
+                let mut stream = tokio_rustls::TlsConnector::from(client_tls.clone())
+                    .connect("frames.example.test".try_into().unwrap(), tcp)
+                    .await
+                    .unwrap();
+                stream.write_all(request.as_bytes()).await.unwrap();
+                stream.flush().await.unwrap();
+                // Wait until admission is released so a second connection from the same source
+                // succeeds with a TLS handshake.
+                let until = tokio::time::Instant::now() + Duration::from_secs(5);
+                loop {
+                    let next_tcp = tcp_from(addr, "127.0.0.1").await;
+                    let ok = tokio_rustls::TlsConnector::from(client_tls.clone())
+                        .connect("frames.example.test".try_into().unwrap(), next_tcp)
+                        .await
+                        .is_ok();
+                    if ok {
+                        break;
+                    }
+                    assert!(
+                        tokio::time::Instant::now() < until,
+                        "stalled TLS response never released admission"
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                let (mut raw, _) = stream.into_inner();
+                let mut buf = vec![0u8; 65536];
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        match raw.read(&mut buf).await {
+                            Ok(0) => break Ok(()),
+                            Err(e) => break Err(e.kind()),
+                            Ok(_) => {}
+                        }
+                    }
+                })
+                .await
+                .expect("stalled TLS socket did not end")
+            } else {
+                tcp.write_all(request.as_bytes()).await.unwrap();
+                assert!(
+                    served_again(addr, "127.0.0.1").await,
+                    "stalled plain response never released admission"
+                );
+                let mut buf = vec![0u8; 65536];
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        match tcp.read(&mut buf).await {
+                            Ok(0) => break Ok(()),
+                            Err(e) => break Err(e.kind()),
+                            Ok(_) => {}
+                        }
+                    }
+                })
+                .await
+                .expect("stalled plain socket did not end")
+            };
+            assert_eq!(
+                ended,
+                Err(std::io::ErrorKind::ConnectionReset),
+                "use_tls={use_tls}: stalled direct connection closed cleanly (FIN) instead of RST"
+            );
+        }
     }
 
     /// The WebSocket upgrade with a raw socket: the request, then the 101's head.

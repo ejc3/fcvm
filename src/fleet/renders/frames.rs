@@ -1043,7 +1043,7 @@ pub(crate) mod tests {
         assert_eq!(next(&mut ws).await["type"], "hello");
         let sha = "ab".repeat(32);
         let path = super::super::shots::image_path(store.path(), "fcvm", &p[0].id, &sha);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        crate::paths::ensure_dir(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"\xff\xd8\xff jpeg").unwrap();
         let (code, head, _) = get(
             addr,
@@ -1065,7 +1065,7 @@ pub(crate) mod tests {
         let id = &p[0].id;
         let sha = "0123456789abcdef".repeat(4);
         let path = super::super::shots::image_path(store.path(), "kitesurf", id, &sha);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        crate::paths::ensure_dir(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"\xff\xd8\xff jpeg").unwrap();
         // a file beside the store that a traversal would reach
         std::fs::write(store.path().join(format!("{sha}.jpg")), b"secret").unwrap();
