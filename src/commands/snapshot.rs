@@ -2217,7 +2217,8 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
                         snapshot_config.clone(),
                         &vm_disk_path,
                         vsock_socket_path,
-                        diff_base(parent_dir.as_deref(), &args),
+                        parent_memory(parent_dir.as_deref(), &args),
+                        vm_state.confinement.is_some(),
                         inode_tables,
                         if args.stop {
                             super::common::SnapshotSourceDisposition::LeavePaused
@@ -2524,10 +2525,18 @@ fn fc_agent_vsock(vsock_socket_path: &Option<PathBuf>) -> Result<&Path> {
         .context("a raw VM runs no fc-agent")
 }
 
-/// The parent snapshot a create writes its difference over, or `None` for a full snapshot:
-/// `--full` asks for one, and a memory file in `--memory-dir` has no parent file to share.
-fn diff_base<'a>(parent: Option<&'a Path>, args: &SnapshotCreateArgs) -> Option<&'a Path> {
-    parent.filter(|_| !args.full && args.memory_dir.is_none())
+/// What a create does with the memory file of the VM's parent snapshot: a memory file in
+/// `--memory-dir` has no parent file to share, and `--full` asks for a file of its own.
+fn parent_memory<'a>(
+    parent: Option<&'a Path>,
+    args: &SnapshotCreateArgs,
+) -> super::common::ParentMemory<'a> {
+    use super::common::ParentMemory;
+    match parent {
+        Some(parent) if args.memory_dir.is_none() && args.full => ParentMemory::Source(parent),
+        Some(parent) if args.memory_dir.is_none() => ParentMemory::DiffBase(parent),
+        _ => ParentMemory::Unused,
+    }
 }
 
 /// What `snapshot create` can do with a raw VM (no fc-agent): a Cloud Hypervisor memory
@@ -10884,7 +10893,9 @@ mod tests {
     /// asks for the whole memory.
     #[test]
     fn full_and_memory_dir_take_no_diff_base() {
+        use super::super::common::ParentMemory;
         use clap::Parser;
+        let parent = Path::new("/s/parent");
         let base = |options: &[&str]| {
             let argv = ["fcvm", "snapshot", "create", "vm"].iter().chain(options);
             let crate::cli::Commands::Snapshot(args) =
@@ -10895,13 +10906,15 @@ mod tests {
             let crate::cli::SnapshotCommands::Create(args) = args.cmd else {
                 panic!("not a create");
             };
-            diff_base(Some(Path::new("/s/parent")), &args).map(Path::to_path_buf)
+            assert_eq!(parent_memory(None, &args), ParentMemory::Unused);
+            parent_memory(Some(parent), &args)
         };
-        assert_eq!(base(&[]), Some(PathBuf::from("/s/parent")));
+        let full = ParentMemory::Source(parent);
+        assert_eq!(base(&[]), ParentMemory::DiffBase(parent));
         assert_eq!(base(&["--inherit-working-set"]), base(&[]));
-        assert_eq!(base(&["--full"]), None);
-        assert_eq!(base(&["--full", "--inherit-working-set"]), None);
-        assert_eq!(base(&["--memory-dir", "/dev/shm"]), None);
+        assert_eq!(base(&["--full"]), full);
+        assert_eq!(base(&["--full", "--inherit-working-set"]), full);
+        assert_eq!(base(&["--memory-dir", "/dev/shm"]), ParentMemory::Unused);
     }
 
     /// `snapshot create` of a raw VM is a Cloud Hypervisor memory snapshot only: the

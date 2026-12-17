@@ -571,7 +571,8 @@ async fn test_tracked_diff_of_a_served_clone_keeps_its_writes_and_the_parents_pa
 
 /// The same for a clone restored with `--no-dirty-tracking`. Nothing records what it wrote, so
 /// its Diff is every page it has in memory. Its free memory left the memory server at the
-/// restore, and a page written there must be in the Diff too.
+/// restore, and a page written there must be in the Diff too. A Firecracker that takes the
+/// parent's memory file writes a whole file instead, with the same bytes.
 #[tokio::test]
 async fn test_untracked_diff_of_a_served_clone_keeps_its_writes_and_the_parents_pages() -> Result<()>
 {
@@ -585,7 +586,20 @@ async fn test_full_snapshot_of_a_served_clone_holds_pages_the_clone_never_read()
     served_clone_snapshot_is_whole("served-full", Save::Full).await
 }
 
-/// How a served clone is restored and saved.
+/// A VM restored straight from the file is saved with `--full` as before: its memory maps the
+/// file, and Firecracker refuses to complete such a VM's memory from its parent's file.
+#[tokio::test]
+async fn test_full_snapshot_of_a_restore_from_the_file_is_whole() -> Result<()> {
+    served_clone_snapshot_is_whole("file-full", Save::FullOfFileRestore).await
+}
+
+/// The same for a clone of a memory server in minor mode, whose memory maps the server's memfd.
+#[tokio::test]
+async fn test_full_snapshot_of_a_minor_mode_clone_is_whole() -> Result<()> {
+    served_clone_snapshot_is_whole("minor-full", Save::FullOfMinorClone).await
+}
+
+/// How a clone is restored and saved.
 #[derive(Clone, Copy, PartialEq)]
 enum Save {
     /// Dirty tracking on, the default: a Diff of the pages written.
@@ -594,6 +608,16 @@ enum Save {
     UntrackedDiff,
     /// `--no-dirty-tracking`, and `snapshot create --full`.
     Full,
+    /// `Full`, of a VM restored from the file (`snapshot run --snapshot`).
+    FullOfFileRestore,
+    /// `Full`, of a clone of a memory server in minor mode.
+    FullOfMinorClone,
+}
+
+impl Save {
+    fn full(self) -> bool {
+        !matches!(self, Save::TrackedDiff | Save::UntrackedDiff)
+    }
 }
 
 /// Snapshot a clone of a served parent as `save` says, and read in a clone of the result what the
@@ -651,10 +675,14 @@ async fn served_clone_snapshot_is_whole(prefix: &str, save: Save) -> Result<()> 
     );
     stop(parent_pid, &mut parent).await;
 
-    // --uffd-mode copy: the path under test is anonymous memory filled by UFFDIO_COPY, and
-    // FCVM_UFFD_MODE in the environment would otherwise choose the server's mode.
+    // --uffd-mode: a clone of a server in copy mode has anonymous memory filled by UFFDIO_COPY,
+    // and FCVM_UFFD_MODE in the environment would otherwise choose the server's mode.
+    let mode = match save {
+        Save::FullOfMinorClone => "minor",
+        _ => "copy",
+    };
     let (mut serve, serve_pid) = common::spawn_fcvm_with_logs(
-        &["snapshot", "serve", &parent_tag, "--uffd-mode", "copy"],
+        &["snapshot", "serve", &parent_tag, "--uffd-mode", mode],
         &format!("{parent_tag}-serve"),
     )
     .await
@@ -662,14 +690,11 @@ async fn served_clone_snapshot_is_whole(prefix: &str, save: Save) -> Result<()> 
     common::poll_serve_ready(&parent_tag, serve_pid, 30).await?;
     // A served clone tracks dirty pages unless told not to.
     let serve_pid_arg = serve_pid.to_string();
-    let mut run = vec![
-        "snapshot",
-        "run",
-        "--pid",
-        &serve_pid_arg,
-        "--name",
-        &clone_name,
-    ];
+    let (from, from_arg) = match save {
+        Save::FullOfFileRestore => ("--snapshot", &parent_tag),
+        _ => ("--pid", &serve_pid_arg),
+    };
+    let mut run = vec!["snapshot", "run", from, from_arg, "--name", &clone_name];
     if save != Save::TrackedDiff {
         run.push("--no-dirty-tracking");
     }
@@ -680,7 +705,7 @@ async fn served_clone_snapshot_is_whole(prefix: &str, save: Save) -> Result<()> 
     let parent_read = sum("parent");
     // A Full save must hold pages the clone never asked its server for, so that clone does not
     // read them.
-    if save != Save::Full {
+    if !save.full() {
         assert_eq!(
             common::exec_in_container(clone_pid, &[parent_read.as_str()])
                 .await?
@@ -699,20 +724,41 @@ async fn served_clone_snapshot_is_whole(prefix: &str, save: Save) -> Result<()> 
         64,
         "expected a sha256 of the clone's 8 MiB, got {clone_sum:?}"
     );
-    let (create, kind): (&[&str], &str) = match save {
-        Save::Full => (&["--full"], "creating full snapshot"),
-        _ => (&[], "creating diff snapshot"),
-    };
+    let create: &[&str] = if save.full() { &["--full"] } else { &[] };
     let output = snapshot_create(&fcvm_path, clone_pid, &child_tag, create).await?;
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
     anyhow::ensure!(
         output.status.success(),
         "the served clone's snapshot failed: {stderr}"
     );
+    // A Firecracker that does not say how the memory is backed is asked to complete it from the
+    // parent's file, and refuses before it writes anything.
+    let refused = stderr.contains("saving the VM's memory without its parent's file");
+    let as_before = stderr.contains("not completing the VM's memory file from its parent's");
+    let whole = stderr.contains("writing a whole memory file");
+    // The one reason why a VM of these tests that could be saved the new way is not.
+    let old_build = stderr.contains("its Firecracker cannot do it");
+    let kind = if save.full() || whole {
+        "creating full snapshot"
+    } else {
+        "creating diff snapshot"
+    };
     assert!(
         stderr.contains(kind),
-        "the snapshot of a served clone did not log {kind:?}: {stderr}"
+        "the snapshot of the clone did not log {kind:?}: {stderr}"
     );
+    match save {
+        Save::TrackedDiff => assert!(!whole && !as_before, "{stderr}"),
+        Save::UntrackedDiff | Save::Full => {
+            assert!(
+                whole != as_before && whole != old_build && !refused,
+                "{stderr}"
+            )
+        }
+        Save::FullOfFileRestore | Save::FullOfMinorClone => {
+            assert!(whole != as_before && whole == refused, "{stderr}")
+        }
+    }
     assert!(
         !stderr.contains("diff snapshot too small"),
         "the diff was retried as a Full snapshot: {stderr}"
