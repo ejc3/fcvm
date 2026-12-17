@@ -34,8 +34,9 @@
 //!
 //! # What the reader refuses
 //!
-//! The writer hashes every entry while it streams: SHA-256 over the file's length and, for
-//! each data run, its offset, its length and its bytes, so the same bytes at another offset
+//! Every entry has a digest. Its data is cut into pieces of at most [`PIECE`] bytes
+//! ([`piece_lengths`]), and the digest is SHA-256 over the file's length, the offset and the
+//! length of each data run, and the SHA-256 of each piece, so the same bytes at another offset
 //! give another digest. `trailer.json` lists each entry's name, length, stored bytes and
 //! digest. [`ArchiveReader::next_entry`] returns `Ok(None)` only once it has read the
 //! trailer, found exactly the entries it read in it, with the same lengths and digests, and
@@ -49,9 +50,9 @@
 //!
 //! # Memory and buffering
 //!
-//! The writer reads a file's data with up to [`READERS`] threads, each of which has
-//! [`PIECES_READY`] pieces of [`CHUNK`] bytes ready for the thread that writes them in order.
-//! Another thread computes the digest. Format 1.0 puts a file's whole map
+//! The writer reads and hashes the pieces of a file with up to [`READERS`] threads, each of
+//! which has [`PIECES_READY`] of them ready for the thread that writes them in order. A reader
+//! hashes with up to [`HASHERS`] threads. Format 1.0 puts a file's whole map
 //! before its data, so both sides hold the map: 16 bytes per data run, capped at
 //! [`MAX_RUNS`]. An archive carries at most [`MAX_ENTRIES`] files.
 //!
@@ -77,7 +78,7 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -88,11 +89,12 @@ use tar::{EntryType, Header};
 use tracing::info;
 
 use super::pmem_store::is_zero;
+use super::snapshot::SNAPSHOT_MEMORY_FILE;
 use super::SnapshotKind;
 use crate::hypervisor::Backend;
 
 /// The version of the archive format, in `manifest.json`. A reader refuses any other.
-pub const ARCHIVE_VERSION: u32 = 1;
+pub const ARCHIVE_VERSION: u32 = 2;
 
 /// The most data runs one file may have. Both sides hold a file's map, 16 bytes a run, so
 /// 1 GiB at the limit. The layout with the most runs alternates 4 KiB of data and 4 KiB of
@@ -111,12 +113,18 @@ pub const MAX_ENTRIES: usize = 1024;
 /// The copy buffer: the most bytes [`ArchiveReader::next_run`] hands over at once.
 pub const CHUNK: usize = 1 << 20;
 
-/// How many pieces of data may wait for the digest thread, and for the thread that writes a
-/// file. A reader holds at most twice this many buffers of [`CHUNK`] bytes and the few the
-/// three threads have in hand.
-const PIECES_AHEAD: usize = 8;
+/// The most bytes of an entry's data under one digest.
+pub const PIECE: usize = 4 << 20;
 
-/// How many threads of an [`ArchiveWriter`] read a file's data.
+/// How many pieces may wait for the threads that hash, and for the thread that writes a file.
+/// A reader holds at most twice this many buffers of [`PIECE`] bytes and the few its threads
+/// have in hand.
+const PIECES_AHEAD: usize = 4;
+
+/// How many threads of an [`ArchiveReader`] hash the pieces.
+const HASHERS: usize = 8;
+
+/// How many threads of an [`ArchiveWriter`] read a file's data and hash it.
 const READERS: usize = 8;
 
 /// How many pieces each of them has ready before it waits for the writer.
@@ -254,7 +262,7 @@ pub struct EntryRecord {
     pub len: u64,
     /// The bytes of its data runs, which is what the archive stores of it.
     pub data_len: u64,
-    /// SHA-256 over the length and every data run's offset, length and bytes, in hex.
+    /// The entry's digest (see the module docs), in hex.
     pub sha256: String,
 }
 
@@ -297,40 +305,85 @@ impl Run {
     }
 }
 
-/// The digest of one entry: its length, then each run's offset, length and bytes.
-struct EntryDigest {
-    hasher: Sha256,
-    data_len: u64,
+/// The lengths of the pieces that the data of the entry `name` is cut into, in order.
+///
+/// The bakery of the www previews names its parts of an archive by their SHA-256 and sends
+/// only new ones, and it cuts the data at the same places. So two images that share data
+/// share pieces, wherever that data lies in the archive:
+/// - a piece ends where the file's own offset passes a multiple of [`PIECE`]. When less than a
+///   sixteenth of that is data, it goes into one piece with the next, if both fit;
+/// - the memory image is cut every [`PIECE`] bytes of its data. Little of it is the same in
+///   two snapshots, and a restore waits for it, so fewer pieces are better.
+fn piece_lengths(name: &str, runs: &[Run]) -> Vec<usize> {
+    const FULL: u64 = PIECE as u64;
+    let mut lengths = Vec::new();
+    // At most PIECE.
+    let mut end_piece = |len: u64| lengths.push(len as usize);
+    let mut open = 0;
+    if name.strip_prefix(SNAPSHOT_PREFIX) == Some(SNAPSHOT_MEMORY_FILE) {
+        for run in runs {
+            open += run.len;
+            while open >= FULL {
+                end_piece(FULL);
+                open -= FULL;
+            }
+        }
+    } else {
+        let mut index = 0;
+        // The data before `open` that is in no piece yet.
+        let mut before = 0;
+        for run in runs {
+            let mut at = run.offset;
+            while at < run.end() {
+                if at / FULL != index {
+                    before += open;
+                    open = 0;
+                    if before >= FULL / 16 {
+                        end_piece(before);
+                        before = 0;
+                    }
+                    index = at / FULL;
+                }
+                let next = run.end().min((index + 1) * FULL);
+                if before > 0 && before + open + (next - at) > FULL {
+                    end_piece(before);
+                    before = 0;
+                }
+                open += next - at;
+                at = next;
+            }
+        }
+        open += before;
+    }
+    if open > 0 {
+        end_piece(open);
+    }
+    lengths
 }
 
+type PieceDigest = [u8; 32];
+
+/// The digest of one entry: its length and its runs, then the digest of each piece.
+struct EntryDigest(Sha256);
+
 impl EntryDigest {
-    fn new(len: u64) -> Self {
+    fn new(len: u64, runs: &[Run]) -> Self {
         let mut hasher = Sha256::new();
-        hasher.update(b"fcvm snapshot archive entry v1\0");
+        hasher.update(b"fcvm snapshot archive entry v2\0");
         hasher.update(len.to_le_bytes());
-        Self {
-            hasher,
-            data_len: 0,
+        hasher.update((runs.len() as u64).to_le_bytes());
+        for run in runs {
+            hasher.update(run.offset.to_le_bytes());
+            hasher.update(run.len.to_le_bytes());
         }
+        Self(hasher)
     }
 
-    fn run(&mut self, run: Run) {
-        self.hasher.update(run.offset.to_le_bytes());
-        self.hasher.update(run.len.to_le_bytes());
-    }
-
-    fn data(&mut self, bytes: &[u8]) {
-        self.hasher.update(bytes);
-        self.data_len += bytes.len() as u64;
-    }
-
-    fn record(self, name: String, len: u64) -> EntryRecord {
-        EntryRecord {
-            name,
-            len,
-            data_len: self.data_len,
-            sha256: hex::encode(self.hasher.finalize()),
+    fn finish<'a>(mut self, pieces: impl IntoIterator<Item = &'a PieceDigest>) -> String {
+        for piece in pieces {
+            self.0.update(piece);
         }
+        hex::encode(self.0.finalize())
     }
 }
 
@@ -342,7 +395,7 @@ impl Buffers {
     fn take(&self) -> Piece {
         let free = self.lock().pop();
         Piece {
-            bytes: free.unwrap_or_else(|| vec![0; CHUNK]),
+            bytes: free.unwrap_or_else(|| vec![0; PIECE]),
             home: self.clone(),
         }
     }
@@ -353,8 +406,8 @@ impl Buffers {
     }
 }
 
-/// A buffer of [`CHUNK`] bytes with a piece of an entry's data at its start, shared by the
-/// reader, the digest thread and the thread that writes the file.
+/// A buffer of [`PIECE`] bytes with a piece of an entry's data at its start, shared by the
+/// threads that read, hash and write it.
 struct Piece {
     bytes: Vec<u8>,
     home: Buffers,
@@ -367,115 +420,114 @@ impl Drop for Piece {
 }
 
 /// A stretch of one data run, in a [`Loaded`] piece.
+#[derive(Clone, Copy)]
 struct Stretch {
     /// Where it lies in the file.
     offset: u64,
     len: usize,
-    /// The run, when this is its start.
-    starts: Option<Run>,
 }
 
-/// The next bytes of an entry's data, as many as [`CHUNK`] unless they are its last. They
-/// are of one run or of several, back to back as the archive stores them.
+/// A piece of an entry's data. Its bytes are of one run or of several, back to back as the
+/// archive stores them.
 struct Loaded {
-    piece: Piece,
+    buffer: Piece,
     len: usize,
     stretches: Vec<Stretch>,
 }
 
 impl Loaded {
-    /// Every stretch with its bytes, in file order.
-    fn stretches(&self) -> impl Iterator<Item = (&Stretch, &[u8])> {
+    fn bytes(&self) -> &[u8] {
+        &self.buffer.bytes[..self.len]
+    }
+
+    /// The bytes with their offsets in the file, in file order and at most [`CHUNK`] at once.
+    fn stretches(&self) -> impl Iterator<Item = (u64, &[u8])> {
         let mut at = 0;
-        self.stretches.iter().map(move |stretch| {
-            let bytes = &self.piece.bytes[at..at + stretch.len];
+        self.stretches.iter().flat_map(move |stretch| {
+            let bytes = &self.buffer.bytes[at..at + stretch.len];
             at += stretch.len;
-            (stretch, bytes)
+            (stretch.offset..).step_by(CHUNK).zip(bytes.chunks(CHUNK))
         })
+    }
+
+    fn digest(&self) -> PieceDigest {
+        Sha256::digest(self.bytes()).into()
     }
 }
 
 /// A place in the data of a file's runs, laid end to end.
-struct DataCursor<'a> {
-    /// The runs from the one the place is in.
-    runs: &'a [Run],
-    /// How far into that run it is.
-    into: u64,
+struct DataCursor<I: Iterator<Item = Run>> {
+    runs: I,
+    /// What is left of the run that the place is in.
+    left: Option<Run>,
 }
 
-impl DataCursor<'_> {
-    /// Go on by `bytes`, or to the end, and tell `each` what was passed: the offset in the
-    /// file, the length, and the run when its start was passed.
-    fn pass(&mut self, mut bytes: u64, mut each: impl FnMut(u64, u64, Option<Run>)) {
+impl<I: Iterator<Item = Run>> DataCursor<I> {
+    fn new(runs: I) -> Self {
+        Self { runs, left: None }
+    }
+
+    /// Go on by `bytes`, or to the end, and give the stretches that were passed.
+    fn pass(&mut self, mut bytes: usize) -> Vec<Stretch> {
+        let mut passed = Vec::new();
         while bytes > 0 {
-            let Some(&run) = self.runs.first() else {
-                return;
+            let Some(run) = self.left.take().or_else(|| self.runs.next()) else {
+                break;
             };
-            let count = bytes.min(run.len - self.into);
-            each(
-                run.offset + self.into,
-                count,
-                (self.into == 0).then_some(run),
-            );
-            bytes -= count;
-            self.into += count;
-            if self.into == run.len {
-                self.runs = &self.runs[1..];
-                self.into = 0;
+            let len = usize::try_from(run.len).map_or(bytes, |len| len.min(bytes));
+            passed.push(Stretch {
+                offset: run.offset,
+                len,
+            });
+            bytes -= len;
+            if run.len > len as u64 {
+                self.left = Some(Run {
+                    offset: run.offset + len as u64,
+                    len: run.len - len as u64,
+                });
             }
         }
+        passed
     }
 }
 
-/// Read every `readers`th piece of the data of `runs`, from the one numbered `first`, and
-/// send each to `ready`. Ends early once the receiver is gone, or with the first error.
+/// Read every `readers`th of the pieces with these `lengths` of the data of `runs`, from the
+/// one numbered `first`, and send each with its digest to `ready`. Ends early once the
+/// receiver is gone, or with the first error.
 fn read_pieces(
     name: &str,
     file: &File,
-    runs: &[Run],
+    (runs, lengths): (&[Run], &[usize]),
     (first, readers): (usize, usize),
     buffers: &Buffers,
     read: &AtomicU64,
-    ready: &SyncSender<Result<Loaded>>,
+    ready: &SyncSender<Result<(Loaded, PieceDigest)>>,
 ) {
-    let mut cursor = DataCursor { runs, into: 0 };
-    let mut others = first;
-    loop {
-        cursor.pass((others * CHUNK) as u64, |_, _, _| ());
-        others = readers - 1;
-        let mut stretches = Vec::new();
-        cursor.pass(CHUNK as u64, |offset, count, starts| {
-            stretches.push(Stretch {
-                offset,
-                // At most CHUNK.
-                len: count as usize,
-                starts,
-            });
-        });
-        if stretches.is_empty() {
-            return;
+    let mut cursor = DataCursor::new(runs.iter().copied());
+    for (index, &len) in lengths.iter().enumerate() {
+        let stretches = cursor.pass(len);
+        if index % readers != first {
+            continue;
         }
-        let mut piece = buffers.take();
-        let mut len = 0;
+        let mut buffer = buffers.take();
+        let mut at = 0;
         let loaded = stretches
             .iter()
-            .try_for_each(
-                |&Stretch {
-                     offset, len: count, ..
-                 }| {
-                    file.read_exact_at(&mut piece.bytes[len..len + count], offset)
-                        .with_context(|| {
-                            format!("reading {count} bytes of {name} at offset {offset}")
-                        })?;
-                    read.fetch_add(count as u64, Ordering::Relaxed);
-                    len += count;
-                    Ok(())
-                },
-            )
-            .map(|()| Loaded {
-                piece,
-                len,
-                stretches,
+            .try_for_each(|&Stretch { offset, len }| {
+                file.read_exact_at(&mut buffer.bytes[at..at + len], offset)
+                    .with_context(|| format!("reading {len} bytes of {name} at offset {offset}"))?;
+                read.fetch_add(len as u64, Ordering::Relaxed);
+                at += len;
+                Ok(())
+            })
+            .map(|()| {
+                let loaded = Loaded {
+                    buffer,
+                    len,
+                    stretches,
+                };
+                let digest = loaded.digest();
+                (loaded, digest)
             });
         let failed = loaded.is_err();
         if ready.send(loaded).is_err() || failed {
@@ -487,93 +539,122 @@ fn read_pieces(
 /// What a caller of [`ArchiveWriter::append_external_with`] is shown.
 type ShowPiece<'a> = &'a mut (dyn FnMut(u64, &[u8]) -> Result<()> + Send);
 
-/// What the digest thread is given, in archive order.
-enum DigestStep {
-    /// An entry of this length starts.
-    Entry(u64),
-    Run(Run),
-    /// The first `usize` bytes of the piece are the entry's next data.
-    Data(Arc<Piece>, usize),
-    /// The entry with this name and length has ended.
-    End(String, u64),
-    /// The entry with this name is hashed by its own reader ([`ArchiveReader::split_entry`]),
-    /// which sends its record.
+/// Where a thread puts the digest of a piece.
+type Slot = Arc<OnceLock<PieceDigest>>;
+
+/// An entry that was read, for the check against the trailer.
+enum ReadEntry {
+    Here {
+        name: String,
+        len: u64,
+        data_len: u64,
+        digest: EntryDigest,
+        pieces: Vec<Slot>,
+    },
+    /// Its own reader ([`ArchiveReader::split_entry`]) reads it and sends its record.
     Elsewhere(String, Receiver<EntryRecord>),
 }
 
-/// Computes the entries' digests on a thread of its own, since hashing takes more of an
-/// import's time than reading the archive or writing the files.
-struct DigestThread {
-    steps: SyncSender<DigestStep>,
-    records: JoinHandle<Result<Vec<EntryRecord>>>,
+/// The threads of a reader that hash the pieces, since hashing takes more of an import's time
+/// than reading the archive or writing the files.
+struct Hashers {
+    pieces: SyncSender<(Arc<Loaded>, Slot)>,
+    threads: Vec<JoinHandle<()>>,
 }
 
-impl DigestThread {
-    /// `records` are those of the entries read before the thread starts.
-    fn spawn(records: Vec<EntryRecord>) -> Result<Self> {
-        let (steps, given) = sync_channel(PIECES_AHEAD);
-        let thread = std::thread::Builder::new()
-            .name("archive-digest".into())
-            .spawn(move || {
-                let mut digest = EntryDigest::new(0);
-                // A record, or where one will come from. Nothing waits for the second kind
-                // before every step was taken, so an entry read elsewhere holds up none here.
-                let mut records: Vec<Result<EntryRecord, (String, Receiver<EntryRecord>)>> =
-                    records.into_iter().map(Ok).collect();
-                for step in given {
-                    match step {
-                        DigestStep::Entry(len) => digest = EntryDigest::new(len),
-                        DigestStep::Run(run) => digest.run(run),
-                        DigestStep::Data(piece, count) => digest.data(&piece.bytes[..count]),
-                        DigestStep::End(name, len) => {
-                            let ended = std::mem::replace(&mut digest, EntryDigest::new(0));
-                            records.push(Ok(ended.record(name, len)));
-                        }
-                        DigestStep::Elsewhere(name, record) => records.push(Err((name, record))),
-                    }
-                }
-                records
-                    .into_iter()
-                    .map(|record| {
-                        record.or_else(|(name, record)| {
-                            record
-                                .recv()
-                                .map_err(|_| anyhow!("{name} was not read to its end"))
-                        })
+impl Hashers {
+    fn spawn() -> Result<Self> {
+        let (pieces, given) = sync_channel::<(Arc<Loaded>, Slot)>(PIECES_AHEAD);
+        let given = Arc::new(Mutex::new(given));
+        let count = std::thread::available_parallelism().map_or(1, |n| n.get().min(HASHERS));
+        let threads = (0..count)
+            .map(|_| {
+                let given = given.clone();
+                std::thread::Builder::new()
+                    .name("archive-digest".into())
+                    .spawn(move || loop {
+                        // A thread that panicked held the lock only to take a piece.
+                        let next = given.lock().unwrap_or_else(PoisonError::into_inner).recv();
+                        let Ok((loaded, slot)) = next else {
+                            return;
+                        };
+                        slot.get_or_init(|| loaded.digest());
                     })
-                    .collect()
+                    .context("starting a thread that computes the archive's digests")
             })
-            .context("starting the thread that computes the archive's digests")?;
-        Ok(Self {
-            steps,
-            records: thread,
-        })
+            .collect::<Result<_>>()?;
+        Ok(Self { pieces, threads })
     }
 
-    fn step(&self, step: DigestStep) -> Result<()> {
-        self.steps
-            .send(step)
-            .map_err(|_| anyhow!("the thread that computes the archive's digests has ended"))
+    /// Have the digest of `loaded` put into the slot that this gives.
+    fn hash(&self, loaded: Arc<Loaded>) -> Result<Slot> {
+        let slot = Slot::default();
+        self.pieces
+            .send((loaded, slot.clone()))
+            .map_err(|_| anyhow!("the threads that compute the archive's digests have ended"))?;
+        Ok(slot)
     }
 
-    /// The record of every entry, once all of them are hashed.
-    fn finish(self) -> Result<Vec<EntryRecord>> {
-        drop(self.steps);
-        self.records
-            .join()
-            .map_err(|_| anyhow!("the thread that computes the archive's digests panicked"))?
+    /// The record of every one of `entries`, once all pieces are hashed.
+    fn finish(self, entries: Vec<ReadEntry>) -> Result<Vec<EntryRecord>> {
+        drop(self.pieces);
+        for thread in self.threads {
+            thread
+                .join()
+                .map_err(|_| anyhow!("a thread that computes the archive's digests panicked"))?;
+        }
+        entries
+            .into_iter()
+            .map(|entry| match entry {
+                ReadEntry::Here {
+                    name,
+                    len,
+                    data_len,
+                    digest,
+                    pieces,
+                } => {
+                    let pieces = pieces
+                        .iter()
+                        .map(|slot| slot.get().context("a piece was not hashed"))
+                        .collect::<Result<Vec<_>>>()?;
+                    Ok(EntryRecord {
+                        name,
+                        len,
+                        data_len,
+                        sha256: digest.finish(pieces),
+                    })
+                }
+                ReadEntry::Elsewhere(name, record) => record
+                    .recv()
+                    .map_err(|_| anyhow!("{name} was not read to its end")),
+            })
+            .collect()
     }
 }
 
 /// The record of an entry whose bytes are all in memory: one run over all of it.
 fn plain_record(name: &str, bytes: &[u8]) -> EntryRecord {
     let len = bytes.len() as u64;
-    let mut digest = EntryDigest::new(len);
-    if len > 0 {
-        digest.run(Run { offset: 0, len });
-        digest.data(bytes);
+    let runs = if len > 0 {
+        vec![Run { offset: 0, len }]
+    } else {
+        Vec::new()
+    };
+    let mut rest = bytes;
+    let pieces: Vec<PieceDigest> = piece_lengths(name, &runs)
+        .into_iter()
+        .map(|len| {
+            let (piece, behind) = rest.split_at(len);
+            rest = behind;
+            Sha256::digest(piece).into()
+        })
+        .collect();
+    EntryRecord {
+        name: name.to_string(),
+        len,
+        data_len: len,
+        sha256: EntryDigest::new(len, &runs).finish(&pieces),
     }
-    digest.record(name.to_string(), len)
 }
 
 /// The SHA-256 of a file's bytes, holes read as zeros, computed from its data runs as an
@@ -1353,9 +1434,9 @@ impl<W: Write> ArchiveWriter<W> {
         self.put(&ZERO_BLOCK[..padding(map_len)])?;
 
         let read = AtomicU64::new(0);
-        let digest = self.copy_runs(&name, file, len, &runs, &read, piece);
+        let pieces = self.copy_runs(&name, file, &runs, &read, piece);
         self.data_read += read.into_inner();
-        let digest = digest?;
+        let pieces = pieces?;
         self.put(&ZERO_BLOCK[..padding(stored)])?;
 
         // The length was read once, the runs found after it and the data copied after that.
@@ -1376,58 +1457,45 @@ impl<W: Write> ArchiveWriter<W> {
             after.mtime_nsec()
         );
 
-        let record = digest.record(name, len);
+        let record = EntryRecord {
+            name,
+            len,
+            data_len,
+            sha256: EntryDigest::new(len, &runs).finish(&pieces),
+        };
         self.entries.push(record.clone());
         Ok(record)
     }
 
-    /// Write the data of `runs` of `file`, which is `len` bytes long, and give its digest.
-    /// `read` counts the bytes read, also when this fails.
+    /// Write the data of `runs` of `file`, and give the digests of its pieces. `read` counts
+    /// the bytes read, also when this fails.
     ///
-    /// Reading, hashing and writing each take a large part of the time that all three take
-    /// one after the other, so each has threads of its own.
+    /// Hashing takes longer than reading or writing, so the threads that read a piece hash it.
     fn copy_runs(
         &mut self,
         name: &str,
         file: &File,
-        len: u64,
         runs: &[Run],
         read: &AtomicU64,
         piece: Option<ShowPiece<'_>>,
-    ) -> Result<EntryDigest> {
-        let data_len: u64 = runs.iter().map(|run| run.len).sum();
-        let readers = usize::try_from(data_len.div_ceil(CHUNK as u64))
-            .map_or(READERS, |pieces| pieces.min(READERS));
+    ) -> Result<Vec<PieceDigest>> {
+        let lengths = piece_lengths(name, runs);
+        let readers = lengths.len().min(READERS);
         let buffers = Buffers::default();
         std::thread::scope(|scope| {
             let mut pieces = Vec::with_capacity(readers);
             for first in 0..readers {
                 let (ready, loaded) = sync_channel(PIECES_READY);
-                let buffers = &buffers;
+                let (buffers, lengths) = (&buffers, &lengths);
                 std::thread::Builder::new()
                     .name("archive-read".into())
                     .spawn_scoped(scope, move || {
-                        read_pieces(name, file, runs, (first, readers), buffers, read, &ready);
+                        let (data, turn) = ((runs, lengths.as_slice()), (first, readers));
+                        read_pieces(name, file, data, turn, buffers, read, &ready);
                     })
                     .context("starting a thread that reads the file")?;
                 pieces.push(loaded);
             }
-            let (to_hash, given) = sync_channel::<Arc<Loaded>>(PIECES_AHEAD);
-            let hashing = std::thread::Builder::new()
-                .name("archive-digest".into())
-                .spawn_scoped(scope, move || {
-                    let mut digest = EntryDigest::new(len);
-                    for loaded in given {
-                        for (stretch, bytes) in loaded.stretches() {
-                            if let Some(run) = stretch.starts {
-                                digest.run(run);
-                            }
-                            digest.data(bytes);
-                        }
-                    }
-                    digest
-                })
-                .context("starting the thread that computes the digest")?;
             let showing = piece
                 .map(|piece| {
                     let (to_show, given) = sync_channel::<Arc<Loaded>>(PIECES_AHEAD);
@@ -1437,7 +1505,7 @@ impl<W: Write> ArchiveWriter<W> {
                             given.into_iter().try_for_each(|loaded| {
                                 loaded
                                     .stretches()
-                                    .try_for_each(|(stretch, bytes)| piece(stretch.offset, bytes))
+                                    .try_for_each(|(offset, bytes)| piece(offset, bytes))
                             })
                         })
                         .map(|thread| (to_show, thread))
@@ -1445,41 +1513,39 @@ impl<W: Write> ArchiveWriter<W> {
                 .transpose()
                 .context("starting the thread that shows the data to the caller")?;
 
-            let mut written = 0;
+            let mut digests = Vec::with_capacity(lengths.len());
             for reader in (0..readers).cycle() {
                 // A reader is done when no piece is left for it, and then none is for the
                 // readers after it.
                 let Ok(loaded) = pieces[reader].recv() else {
                     break;
                 };
-                let loaded = Arc::new(loaded?);
-                // A thread that is gone says why when it is joined.
-                if to_hash.send(loaded.clone()).is_err() {
-                    break;
-                }
+                let (loaded, digest) = loaded?;
+                let loaded = Arc::new(loaded);
                 if let Some((to_show, _)) = &showing {
+                    // A thread that is gone says why when it is joined.
                     if to_show.send(loaded.clone()).is_err() {
                         break;
                     }
                 }
-                self.put(&loaded.piece.bytes[..loaded.len])?;
-                written += loaded.len as u64;
+                for bytes in loaded.bytes().chunks(CHUNK) {
+                    self.put(bytes)?;
+                }
+                digests.push(digest);
             }
-            drop(to_hash);
             if let Some((to_show, thread)) = showing {
                 drop(to_show);
                 thread
                     .join()
                     .map_err(|_| anyhow!("the thread that shows the data panicked"))??;
             }
-            let digest = hashing
-                .join()
-                .map_err(|_| anyhow!("the thread that computes the digest panicked"))?;
             ensure!(
-                written == data_len,
-                "{written} of the {data_len} bytes of {name} were written before a thread ended"
+                digests.len() == lengths.len(),
+                "{} of the {} pieces of {name} were written before a thread ended",
+                digests.len(),
+                lengths.len()
             );
-            Ok(digest)
+            Ok(digests)
         })
     }
 }
@@ -1499,11 +1565,16 @@ struct OpenEntry {
     len: u64,
     /// The bytes the entry stores, for its padding.
     stored: u64,
-    runs: std::vec::IntoIter<Run>,
-    /// Where the next byte to hand over goes in the file.
-    offset: u64,
-    /// Bytes left of the run being handed over.
-    run_left: u64,
+    data_len: u64,
+    /// The data that is not read yet.
+    data: DataCursor<std::vec::IntoIter<Run>>,
+    /// The lengths of the pieces that are not read yet.
+    lengths: std::vec::IntoIter<usize>,
+    /// What is left to hand over of the piece read last: where it starts in the piece and its
+    /// stretches, the next one last.
+    in_hand: (usize, Vec<Stretch>),
+    digest: EntryDigest,
+    pieces: Vec<Slot>,
     /// Whether any of the entry's data has been asked for.
     read_from: bool,
 }
@@ -1557,19 +1628,20 @@ pub struct ArchiveReader<R: Read> {
     /// Set once a reader of this archive has failed, so the others stop too.
     stop: Arc<AtomicBool>,
     manifest: ArchiveManifest,
-    /// Makes one record per entry read, in order, to check against the trailer, which takes
-    /// it away.
-    digests: Option<DigestThread>,
-    /// How many entries were read, the manifest among them.
-    seen: usize,
+    /// The check of the trailer takes them away.
+    hashers: Option<Hashers>,
+    /// The record of the manifest, unless this reads a [`SplitEntry`].
+    manifest_record: Option<EntryRecord>,
+    /// The entries read behind the manifest, in order.
+    read: Vec<ReadEntry>,
     names: HashSet<String>,
     current: Option<OpenEntry>,
     externals_seen: usize,
     verified: bool,
     failed: bool,
     buffers: Buffers,
-    /// The piece handed over last.
-    piece: Arc<Piece>,
+    /// The piece read last.
+    piece: Option<Arc<Loaded>>,
 }
 
 impl<R: Read> ArchiveReader<R> {
@@ -1599,32 +1671,22 @@ impl<R: Read> ArchiveReader<R> {
         );
         let json = read_json(&mut input, &entry)?;
         let manifest = parse_manifest(&json)?;
-        let buffers = Buffers::default();
         Ok(Self {
             input,
             open_at,
             stop: Arc::default(),
             manifest,
-            digests: Some(DigestThread::spawn(vec![plain_record(
-                MANIFEST_NAME,
-                &json,
-            )])?),
-            seen: 1,
+            hashers: Some(Hashers::spawn()?),
+            manifest_record: Some(plain_record(MANIFEST_NAME, &json)),
+            read: Vec::new(),
             names: HashSet::from([MANIFEST_NAME.to_string()]),
             current: None,
             externals_seen: 0,
             verified: false,
             failed: false,
-            piece: Arc::new(buffers.take()),
-            buffers,
+            piece: None,
+            buffers: Buffers::default(),
         })
-    }
-
-    fn digest_step(&self, step: DigestStep) -> Result<()> {
-        self.digests
-            .as_ref()
-            .context("the archive's digests were already checked")?
-            .step(step)
     }
 
     /// The archive's manifest. Like everything read, it is unverified until
@@ -1685,33 +1747,31 @@ impl<R: Read> ArchiveReader<R> {
             "part of {} was already read, so another reader would lack that part",
             entry.name
         );
-        let data_len: u64 = entry.runs.as_slice().iter().map(|run| run.len).sum();
-        let end = self.input.at + data_len + padding(entry.stored) as u64;
+        let end = self.input.at + entry.data_len + padding(entry.stored) as u64;
         let behind = Positioned {
             inner: open_at(end)?,
             at: end,
         };
-        let digests = DigestThread::spawn(Vec::new())?;
-        digests.step(DigestStep::Entry(entry.len))?;
+        let hashers = Hashers::spawn()?;
         let (record, given) = sync_channel(1);
-        self.digest_step(DigestStep::Elsewhere(entry.name.clone(), given))?;
-        self.seen += 1;
-        let buffers = Buffers::default();
+        self.read
+            .push(ReadEntry::Elsewhere(entry.name.clone(), given));
         Ok(Some(SplitEntry {
             reader: ArchiveReader {
                 input: std::mem::replace(&mut self.input, behind),
                 open_at: None,
                 stop: self.stop.clone(),
                 manifest: self.manifest.clone(),
-                digests: Some(digests),
-                seen: 0,
+                hashers: Some(hashers),
+                manifest_record: None,
+                read: Vec::new(),
                 names: HashSet::new(),
                 current: Some(entry),
                 externals_seen: 0,
                 verified: false,
                 failed: false,
-                piece: Arc::new(buffers.take()),
-                buffers,
+                piece: None,
+                buffers: Buffers::default(),
             },
             record,
             finished: false,
@@ -1732,7 +1792,10 @@ impl<R: Read> ArchiveReader<R> {
             "an earlier read of this archive failed, so nothing in it can be trusted"
         );
         match self.fill() {
-            Ok(Some((offset, count))) => Ok(Some((offset, &self.piece.bytes[..count]))),
+            Ok(Some((offset, range))) => {
+                let piece = self.piece.as_ref().expect("fill has read it");
+                Ok(Some((offset, &piece.bytes()[range])))
+            }
             Ok(None) => Ok(None),
             Err(e) => {
                 let result = Err(e);
@@ -1799,27 +1862,32 @@ impl<R: Read> ArchiveReader<R> {
             .with_context(|| format!("setting the length of {name} to {len}"))?;
         // The file is written on a thread of its own while the next pieces are read.
         std::thread::scope(|scope| {
-            let (pieces, given) = sync_channel::<(u64, Arc<Piece>, usize)>(PIECES_AHEAD);
+            let (pieces, given) = sync_channel::<Arc<Loaded>>(PIECES_AHEAD);
             let name = &name;
             let writer = std::thread::Builder::new()
                 .name("archive-write".into())
                 .spawn_scoped(scope, move || -> Result<()> {
-                    for (offset, piece, count) in given {
-                        file.write_all_at(&piece.bytes[..count], offset)
-                            .with_context(|| format!("writing {name} at offset {offset}"))?;
+                    for loaded in given {
+                        for (offset, bytes) in loaded.stretches() {
+                            file.write_all_at(bytes, offset)
+                                .with_context(|| format!("writing {name} at offset {offset}"))?;
+                        }
                     }
                     Ok(())
                 })
                 .context("starting the thread that writes the file")?;
             let mut read = Ok(());
             loop {
-                match self.fill() {
-                    Ok(Some((offset, count))) => {
-                        if pieces.send((offset, self.piece.clone(), count)).is_err() {
+                match self.next_piece() {
+                    Ok(Some(loaded)) => {
+                        if pieces.send(loaded.clone()).is_err() {
                             // The writer has ended, which it does early only on an error.
                             break;
                         }
-                        if let Err(error) = piece(offset, &self.piece.bytes[..count]) {
+                        let shown = loaded
+                            .stretches()
+                            .try_for_each(|(offset, bytes)| piece(offset, bytes));
+                        if let Err(error) = shown {
                             read = Err(error);
                             break;
                         }
@@ -1844,8 +1912,7 @@ impl<R: Read> ArchiveReader<R> {
         if self.verified {
             return Ok(None);
         }
-        // What the caller left unread still has to be hashed.
-        while self.fill()?.is_some() {}
+        self.read_past()?;
 
         let Some(entry) = read_entry_headers(&mut self.input)? else {
             bail!(
@@ -1869,9 +1936,8 @@ impl<R: Read> ArchiveReader<R> {
             return Ok(None);
         };
 
-        // `seen` holds the manifest's row as well.
         ensure!(
-            self.seen <= MAX_ENTRIES,
+            self.read.len() < MAX_ENTRIES,
             "the archive holds more than {MAX_ENTRIES} files"
         );
         let name = parse_entry_name(&entry.name)?;
@@ -1895,14 +1961,16 @@ impl<R: Read> ArchiveReader<R> {
         }
         let runs = read_sparse_map(&mut self.input, &entry.name, len, entry.stored)?;
         let data_len = runs.iter().map(|run| run.len).sum();
-        self.digest_step(DigestStep::Entry(len))?;
         self.current = Some(OpenEntry {
-            name: entry.name,
             len,
             stored: entry.stored,
-            runs: runs.into_iter(),
-            offset: 0,
-            run_left: 0,
+            data_len,
+            lengths: piece_lengths(&entry.name, &runs).into_iter(),
+            digest: EntryDigest::new(len, &runs),
+            name: entry.name,
+            data: DataCursor::new(runs.into_iter()),
+            in_hand: (0, Vec::new()),
+            pieces: Vec::new(),
             read_from: false,
         });
         Ok(Some(ArchiveEntry {
@@ -1912,9 +1980,9 @@ impl<R: Read> ArchiveReader<R> {
         }))
     }
 
-    /// Read the next piece of the current entry into the buffer: where it goes and how many
-    /// bytes. `None` when the entry is finished, or there is none.
-    fn fill(&mut self) -> Result<Option<(u64, usize)>> {
+    /// Read the next piece of the current entry and have it hashed. `None` when the entry is
+    /// finished, or there is none.
+    fn next_piece(&mut self) -> Result<Option<Arc<Loaded>>> {
         let Some(entry) = self.current.as_mut() else {
             return Ok(None);
         };
@@ -1922,52 +1990,95 @@ impl<R: Read> ArchiveReader<R> {
             return Err(StoppedByAnother.into());
         }
         entry.read_from = true;
-        if entry.run_left == 0 {
-            match entry.runs.next() {
-                Some(run) => {
-                    entry.offset = run.offset;
-                    entry.run_left = run.len;
-                    self.digest_step(DigestStep::Run(run))?;
-                }
-                None => {
-                    read_padding(
-                        &mut self.input,
-                        padding(entry.stored),
-                        &format!("the padding after {}", entry.name),
-                    )?;
-                    let entry = self.current.take().expect("checked above");
-                    self.digest_step(DigestStep::End(entry.name, entry.len))?;
-                    self.seen += 1;
-                    return Ok(None);
-                }
-            }
-        }
-        let entry = self.current.as_mut().expect("checked above");
-        let count = usize::try_from(entry.run_left).map_or(CHUNK, |left| left.min(CHUNK));
-        let mut piece = self.buffers.take();
+        let Some(len) = entry.lengths.next() else {
+            read_padding(
+                &mut self.input,
+                padding(entry.stored),
+                &format!("the padding after {}", entry.name),
+            )?;
+            let entry = self.current.take().expect("checked above");
+            self.read.push(ReadEntry::Here {
+                name: entry.name,
+                len: entry.len,
+                data_len: entry.data_len,
+                digest: entry.digest,
+                pieces: entry.pieces,
+            });
+            return Ok(None);
+        };
+        let mut buffer = self.buffers.take();
         read_full(
             &mut self.input,
-            &mut piece.bytes[..count],
+            &mut buffer.bytes[..len],
             &format!("the data of {}", entry.name),
         )?;
-        let offset = entry.offset;
-        entry.offset += count as u64;
-        entry.run_left -= count as u64;
-        self.piece = Arc::new(piece);
-        self.digest_step(DigestStep::Data(self.piece.clone(), count))?;
-        Ok(Some((offset, count)))
+        let loaded = Arc::new(Loaded {
+            buffer,
+            len,
+            stretches: entry.data.pass(len),
+        });
+        let slot = self
+            .hashers
+            .as_ref()
+            .context("the archive's digests were already checked")?
+            .hash(loaded.clone())?;
+        entry.pieces.push(slot);
+        Ok(Some(loaded))
+    }
+
+    /// The next bytes to hand over, at most [`CHUNK`]: where they go in the file and where
+    /// they are in `self.piece`. `None` when the entry is finished, or there is none.
+    fn fill(&mut self) -> Result<Option<(u64, std::ops::Range<usize>)>> {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|entry| entry.in_hand.1.is_empty())
+        {
+            // Given back before the next one is read.
+            self.piece = None;
+            self.piece = self.next_piece()?;
+            if let (Some(entry), Some(loaded)) = (&mut self.current, &self.piece) {
+                entry.in_hand = (0, loaded.stretches.iter().rev().copied().collect());
+            }
+        }
+        let Some(entry) = self.current.as_mut() else {
+            return Ok(None);
+        };
+        let (at, stretches) = &mut entry.in_hand;
+        let stretch = stretches.last_mut().context("a piece without data")?;
+        let count = stretch.len.min(CHUNK);
+        let handed = (stretch.offset, *at..*at + count);
+        *at += count;
+        stretch.offset += count as u64;
+        stretch.len -= count;
+        if stretch.len == 0 {
+            stretches.pop();
+        }
+        Ok(Some(handed))
+    }
+
+    /// Read past whatever is left of the current entry, which is hashed all the same.
+    fn read_past(&mut self) -> Result<()> {
+        while self.next_piece()?.is_some() {}
+        Ok(())
+    }
+
+    /// The records of everything read, once it is hashed.
+    fn records(&mut self) -> Result<Vec<EntryRecord>> {
+        let hashers = self
+            .hashers
+            .take()
+            .context("the archive's digests were already checked")?;
+        let mut records: Vec<_> = self.manifest_record.take().into_iter().collect();
+        records.extend(hashers.finish(std::mem::take(&mut self.read))?);
+        Ok(records)
     }
 
     /// The record of the one entry a [`SplitEntry`] reads, once the rest of it is read.
     fn finish_entry(&mut self) -> Result<EntryRecord> {
         ensure!(!self.failed, "an earlier read of this file failed");
-        while self.fill()?.is_some() {}
-        self.digests
-            .take()
-            .context("the file's digest was already taken")?
-            .finish()?
-            .pop()
-            .context("the file has no digest")
+        self.read_past()?;
+        self.records()?.pop().context("the file has no digest")
     }
 
     /// Read `trailer.json` and the end of the archive, and check every entry read against it.
@@ -1979,11 +2090,7 @@ impl<R: Read> ArchiveReader<R> {
             "trailer.json says archive version {}, not {ARCHIVE_VERSION}",
             trailer.archive_version
         );
-        let digests = self
-            .digests
-            .take()
-            .context("the archive's digests were already checked")?;
-        check_trailer(&digests.finish()?, &trailer.entries)?;
+        check_trailer(&self.records()?, &trailer.entries)?;
         ensure!(
             self.externals_seen == self.manifest.externals.len(),
             "the manifest lists {} external files and the archive holds {}",
@@ -2486,6 +2593,44 @@ mod tests {
 
     /// One entry as a reader gave it: its header and its `(offset, bytes)` pieces.
     type ReadEntry = (ArchiveEntry, Vec<(u64, Vec<u8>)>);
+
+    /// Where a file's data is cut. The bakery's `archiveCuts.test.ts` has the same cases: both
+    /// have to cut alike, or the digests of the pieces are not the names of its parts.
+    #[test]
+    fn a_piece_ends_where_the_bakerys_part_ends() {
+        const FULL: u64 = PIECE as u64;
+        const SMALL: u64 = FULL / 16 - 1;
+        let of = |name: &str, runs: &[(u64, u64)]| {
+            let runs: Vec<Run> = runs
+                .iter()
+                .map(|&(offset, len)| Run { offset, len })
+                .collect();
+            piece_lengths(name, &runs)
+                .into_iter()
+                .map(|len| len as u64)
+                .collect::<Vec<_>>()
+        };
+        let disk = |runs: &[(u64, u64)]| of("snapshot/disk/disk.raw", runs);
+        // The disk's own offsets count, so a block more at the start moves no later cut.
+        assert_eq!(disk(&[(2 * FULL, 2 * FULL)]), [FULL, FULL]);
+        assert_eq!(
+            disk(&[(0, FULL / 16), (2 * FULL, 2 * FULL)]),
+            [FULL / 16, FULL, FULL]
+        );
+        assert_eq!(disk(&[(FULL / 2, FULL)]), [FULL / 2, FULL / 2]);
+        // A piece with little data goes with the next one, if both fit.
+        assert_eq!(
+            disk(&[(0, SMALL), (FULL + 100, 1000), (2 * FULL, FULL)]),
+            [SMALL + 1000, FULL]
+        );
+        assert_eq!(disk(&[(0, SMALL), (FULL, FULL)]), [SMALL, FULL]);
+        assert_eq!(disk(&[(0, 1), (FULL, 1), (5 * FULL, 1)]), [3]);
+        assert!(disk(&[]).is_empty());
+        // The memory image's data counts, wherever it lies.
+        let memory = [(4096, FULL / 2), (3 * FULL, FULL), (9 * FULL, 5)];
+        assert_eq!(of("snapshot/memory.bin", &memory), [FULL, FULL / 2 + 5]);
+        assert_eq!(of("external/0", &memory), [FULL / 2, FULL, 5]);
+    }
 
     /// Several threads read a file's data and one writes it. The archive holds it in file
     /// order all the same, whether a piece is part of one run or of hundreds, and with the
@@ -3111,18 +3256,18 @@ mod tests {
     #[test]
     fn an_unknown_archive_version_is_rejected() {
         // Refused by its version, whatever else the manifest of that version holds.
-        let error = parse_manifest(br#"{"archive_version": 2, "a_later_field": true}"#)
+        let error = parse_manifest(br#"{"archive_version": 3, "a_later_field": true}"#)
             .unwrap_err()
             .to_string();
         assert!(
-            error.contains("the archive is version 2 and this fcvm reads version 1"),
+            error.contains("the archive is version 3 and this fcvm reads version 2"),
             "{error}"
         );
 
         // The same from a stream: this version's manifest with the number changed in place.
         let dir = test_dir();
         let (archive, _) = small_archive(dir.path());
-        let field = br#""archive_version": 1"#;
+        let field = br#""archive_version": 2"#;
         let at = archive
             .windows(field.len())
             .position(|window| window == field)
@@ -3136,14 +3281,14 @@ mod tests {
             Err(e) => format!("{e:#}"),
         };
         assert!(
-            error.contains("the archive is version 7 and this fcvm reads version 1"),
+            error.contains("the archive is version 7 and this fcvm reads version 2"),
             "{error}"
         );
         println!("{error}");
 
         // The writer does not write one either.
         let mut later = manifest(0);
-        later.archive_version = 2;
+        later.archive_version = ARCHIVE_VERSION + 1;
         assert!(ArchiveWriter::new(Vec::new(), &later).is_err());
     }
 

@@ -2736,17 +2736,17 @@ mod tests {
     async fn an_archive_of_another_version_is_refused() {
         let (fake, mut archive) = exported().await;
         // The manifest's version, which is the first thing in the archive's first entry.
-        let version = b"\"archive_version\": 1,";
+        let version = b"\"archive_version\": 2,";
         let at = archive
             .windows(version.len())
             .position(|window| window == version)
             .unwrap();
-        archive[at + version.len() - 2] = b'2';
+        archive[at + version.len() - 2] = b'1';
 
         let message = refusal(&fake, &host_of(&fake), archive).await;
 
         assert!(
-            message.contains("the archive is version 2 and this fcvm reads version 1"),
+            message.contains("the archive is version 1 and this fcvm reads version 2"),
             "{message}"
         );
     }
