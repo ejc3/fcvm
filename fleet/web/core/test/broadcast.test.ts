@@ -37,6 +37,7 @@ function admission(over: Partial<Admission> = {}): Admission {
     direct: { value: "v1.9999999999.v-1.mac", expires_at: 9_999_999_999_000 },
     broadcast: { value: PLAYBACK, expires_at: 9_999_999_999_000 },
     seat_free: false,
+    movable: false,
     capacity: 500,
     verify: false,
     ...over,
@@ -46,7 +47,7 @@ function admission(over: Partial<Admission> = {}): Admission {
 const LATE: Partial<Admission> = {
   seat: null,
   locked: true,
-  reason: "Direct streams are full.",
+  reason: "All 500 places for live video are taken.",
   direct: null,
 };
 
@@ -148,7 +149,7 @@ describe("who watches the broadcast", () => {
     const t = broadcastToggle(withSnapshots(admission(LATE), [fleet()]))!;
     expect(t).toMatchObject({ on: true, disabled: true });
     // The coordinator's reason names no broadcast (modes without one share it): the wall says what it shows.
-    expect(t.note).toBe("Direct streams are full. You are watching the broadcast.");
+    expect(t.note).toBe("All 500 places for live video are taken. You are watching the broadcast.");
     const free = broadcastToggle(withSnapshots(admission({ ...LATE, seat_free: true }), [fleet()]))!;
     expect(free.note).toContain("reload the page");
     const seated = broadcastToggle(withSnapshots(admission(), [fleet()]))!;
@@ -245,14 +246,23 @@ describe("frame URLs and the direct token", () => {
     expect(open.indexOf("ws.send(admitMessage(this.admit))")).toBeLessThan(open.indexOf("this.syncHeight()"));
     const client = readFileSync(new URL("../../app/_wall/wall-client.ts", import.meta.url), "utf8");
     const live = client.slice(client.indexOf("const ws = new WebSocket(this.url);"));
-    expect(live.indexOf("ws.send(seatMessage(savedSeat(), this.opened))")).toBeGreaterThan(0);
-    expect(live.indexOf("ws.send(seatMessage(savedSeat(), this.opened))")).toBeLessThan(live.indexOf("ws.send(", live.indexOf("seatMessage") + 1));
+    expect(live.indexOf("ws.send(seatMessage(savedSeat(), this.opened, this.browser, this.waits))")).toBeGreaterThan(0);
+    expect(live.indexOf("ws.send(seatMessage(savedSeat(), this.opened, this.browser, this.waits))")).toBeLessThan(live.indexOf("ws.send(", live.indexOf("seatMessage") + 1));
     expect(client).not.toContain("seat=");
   });
 
+  it("makes the browser's id in the one step IndexedDB runs once for all tabs", () => {
+    // Two tabs opened together: a read and then a write (localStorage) gave each its own id.
+    const client = readFileSync(new URL("../../app/_wall/wall-client.ts", import.meta.url), "utf8");
+    const body = client.slice(client.indexOf("function browserId("), client.indexOf("\n}\n", client.indexOf("function browserId(")));
+    expect(body.match(/newId\(\)/g)).toHaveLength(1);
+    expect(body).toMatch(/onupgradeneeded = \(\) => [^;]*newId\(\)/);
+    expect(body).not.toContain("localStorage");
+  });
+
   it("sends the seat ticket as the first /live message, and whether the page connected before", () => {
-    expect(JSON.parse(seatMessage("t-1", false))).toEqual({ type: "seat", ticket: "t-1", returning: false });
-    expect(JSON.parse(seatMessage(null, true))).toEqual({ type: "seat", ticket: null, returning: true });
+    expect(JSON.parse(seatMessage("t-1", false, "b-1", true))).toEqual({ type: "seat", ticket: "t-1", returning: false, browser: "b-1", waits: true });
+    expect(JSON.parse(seatMessage(null, true, null, false))).toEqual({ type: "seat", ticket: null, returning: true, browser: null, waits: false });
   });
 });
 

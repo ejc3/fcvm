@@ -400,6 +400,21 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
                 }
                 return None;
             }
+            // A host's Starts split-flap demo names, for the addresses it reports now.
+            if let Some(h) = f
+                .hosts
+                .values_mut()
+                .find(|h| crate::state::starts_id(&h.name).as_deref() == Some(slot.as_str()))
+            {
+                if names.names(
+                    h.starts_ipv6.as_deref(),
+                    h.starts_ipv4.as_deref(),
+                    h.starts_v4_port,
+                ) {
+                    h.starts_published = Some(names.clone());
+                }
+                return None;
+            }
             if let Some(s) = f
                 .slots
                 .values_mut()
@@ -647,6 +662,28 @@ fn apply_inner(state: &mut State, event: &Event) -> Option<Receipt> {
                         h.aggregate_ipv6 = ipv6.clone();
                         h.aggregate_ipv4 = ipv4.clone();
                         h.aggregate_v4_port = *v4_port;
+                    }
+                }
+                AgentMsg::Starts {
+                    stream_url,
+                    ipv6,
+                    ipv4,
+                    v4_port,
+                } => {
+                    if let Some(h) = state.fleet.hosts.get_mut(host) {
+                        h.starts_url = Some(stream_url.clone());
+                        h.starts_ipv6 = ipv6.clone();
+                        h.starts_ipv4 = ipv4.clone();
+                        h.starts_v4_port = *v4_port;
+                    }
+                }
+                AgentMsg::StartsStopped => {
+                    if let Some(h) = state.fleet.hosts.get_mut(host) {
+                        h.starts_url = None;
+                        h.starts_ipv6 = None;
+                        h.starts_ipv4 = None;
+                        h.starts_v4_port = None;
+                        h.starts_published = None;
                     }
                 }
                 AgentMsg::Scrub { ok, .. } => {
@@ -2033,6 +2070,11 @@ fn hello(f: &mut Fleet, host: &str, arch: &str, gpus: &[Gpu], capacity: usize, a
             aggregate_ipv4: None,
             aggregate_v4_port: None,
             aggregate_published: None,
+            starts_url: None,
+            starts_ipv6: None,
+            starts_ipv4: None,
+            starts_v4_port: None,
+            starts_published: None,
             phone_actions: Vec::new(),
             windows_actions: Vec::new(),
             windows_image: None,

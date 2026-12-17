@@ -1404,7 +1404,7 @@ describe("asleep and waking", () => {
     const st = sleeping({ state: "asleep", asleep_since: EPOCH - 600_000, reason: "budget" });
     let s = stateWith(st);
     // Seats full: this viewer watches the broadcast while the fleet is awake.
-    const late = { type: "admission", seat: null, locked: true, reason: "Direct streams are full.", direct: null, broadcast: { value: "https://playback.example/c.m3u8", expires_at: EPOCH + 600_000 }, seat_free: false, capacity: 500, verify: false };
+    const late = { type: "admission", seat: null, locked: true, reason: "All 500 places for live video are taken.", direct: null, broadcast: { value: "https://playback.example/c.m3u8", expires_at: EPOCH + 600_000 }, seat_free: false, capacity: 500, verify: false };
     s = msg(s, late);
     const media = { base: "/media", meta: null };
     let v = view(s, EPOCH, { media });

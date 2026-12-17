@@ -14,11 +14,18 @@ import {
   REMEMBER_COUNT,
   REMEMBER_ROWS,
   rememberTileIndex,
+  serverNow,
   SHOW_SCENES,
+  sleepView,
+  verifyView,
+  type ClientState,
   type StartsHudSnapshot,
   type StartsSubMode,
 } from "../../core/index.ts";
 import { ModeSwitch } from "./ModeSwitch.tsx";
+import { WakeCard } from "./Overlays.tsx";
+import { VerifyCard } from "./Turnstile.tsx";
+import { WallClient } from "./wall-client.ts";
 import { useMedia } from "./hooks.ts";
 import { startsAuditUrl, StartsClient } from "./starts-client.ts";
 import { SplitFlapBoardRenderer } from "./starts-gl.ts";
@@ -91,18 +98,109 @@ function PauseIcon({ paused }: { paused: boolean }) {
   );
 }
 
+const noopSubscribe = () => () => {};
+const nullFleetState = (): ClientState | null => null;
+
 export function Starts({
   coordUrl,
   directUrl,
+  startsUrl = null,
+  startsDirectUrl = null,
   showStarts = true,
 }: {
   coordUrl: string;
   directUrl: string | null;
+  startsUrl?: string | null;
+  startsDirectUrl?: string | null;
   showStarts?: boolean;
 }) {
-  const client = useMemo(() => new StartsClient(coordUrl, directUrl), [coordUrl, directUrl]);
+  // When an explicit `startsUrl` is not supplied (production / staging fleet), connect to the
+  // coordinator's `/live` socket for Turnstile admission, fleet wake/sleep, and the host's
+  // published dual-stack `/starts/v1` endpoints.
+  const fleetClient = useMemo(
+    () => (startsUrl === null && coordUrl !== "" ? new WallClient(coordUrl, () => [], directUrl) : null),
+    [startsUrl, coordUrl, directUrl],
+  );
+  const fleetState = useSyncExternalStore(
+    fleetClient ? fleetClient.subscribe : noopSubscribe,
+    fleetClient ? fleetClient.getState : nullFleetState,
+    fleetClient ? fleetClient.getState : nullFleetState,
+  );
+  const [fleetNow, setFleetNow] = useState(0);
+
+  useEffect(() => {
+    if (!fleetClient) return;
+    fleetClient.start();
+    const sendVis = () => fleetClient.setVisible(document.visibilityState === "visible");
+    sendVis();
+    document.addEventListener("visibilitychange", sendVis);
+    const tick = setInterval(() => setFleetNow(Date.now()), 500);
+    return () => {
+      clearInterval(tick);
+      document.removeEventListener("visibilitychange", sendVis);
+      fleetClient.stop();
+    };
+  }, [fleetClient]);
+
+  const fleetStarts = fleetState?.accepted?.starts ?? null;
+  const fleetFamily = fleetState?.net.family ?? null;
+  const fleetAdmission = fleetState?.admission ?? null;
+  const directToken = fleetAdmission?.direct?.value ?? null;
+  const admissionBlocked =
+    startsUrl === null &&
+    fleetAdmission !== null &&
+    (fleetAdmission.locked || (fleetAdmission.verify && directToken === null));
+
+  const { primaryStreamUrl, fallbackStreamUrl } = useMemo(() => {
+    if (startsUrl !== null) {
+      return {
+        primaryStreamUrl: startsDirectUrl ?? startsUrl,
+        fallbackStreamUrl: startsDirectUrl && startsDirectUrl !== startsUrl ? startsUrl : null,
+      };
+    }
+    if (admissionBlocked || !fleetStarts) {
+      return { primaryStreamUrl: null, fallbackStreamUrl: null };
+    }
+    if (fleetFamily === "v4" && fleetStarts.v4_url) {
+      return { primaryStreamUrl: fleetStarts.v4_url, fallbackStreamUrl: fleetStarts.url };
+    }
+    if (fleetStarts.url) {
+      return { primaryStreamUrl: fleetStarts.url, fallbackStreamUrl: fleetStarts.v4_url };
+    }
+    return { primaryStreamUrl: fleetStarts.v4_url, fallbackStreamUrl: null };
+  }, [startsUrl, startsDirectUrl, admissionBlocked, fleetStarts?.url, fleetStarts?.v4_url, fleetFamily]);
+
+  const effectiveAdmitToken = startsUrl === null ? directToken : null;
+  const admitTokenRef = useRef<string | null>(effectiveAdmitToken);
+  admitTokenRef.current = effectiveAdmitToken;
+
+  const client = useMemo(
+    () =>
+      new StartsClient(
+        fallbackStreamUrl ?? primaryStreamUrl,
+        primaryStreamUrl,
+        undefined,
+        admitTokenRef.current,
+      ),
+    [fallbackStreamUrl, primaryStreamUrl],
+  );
+
+  useEffect(() => {
+    client.setAdmitToken(effectiveAdmitToken);
+  }, [client, effectiveAdmitToken]);
   const hud = useSyncExternalStore(client.subscribeHud, client.getHud, client.getHud);
   const reducedMotion = useMedia("(prefers-reduced-motion: reduce)");
+
+  const fleetVerify = fleetState ? verifyView(fleetState) : null;
+  const fleetSleep =
+    fleetState?.accepted
+      ? sleepView(
+          fleetState.accepted,
+          serverNow(fleetState.clock, fleetNow || Date.now()),
+          fleetState.connection === "open",
+          fleetState.pending.some((p) => p.intent.name === "wake"),
+        )
+      : null;
 
   const [soundOn, setSoundOn] = useState(false);
   const [paused, setPaused] = useState(false);
@@ -263,7 +361,7 @@ export function Starts({
     const wantMusic = soundOn && !paused && hud.mode === "show" && hud.audioSyncActive && scene.hasMusic;
     audio.btOffsetMs = btOffsetMs;
     void audio.setEnabled(soundOn && !paused, wantMusic);
-  }, [soundOn, paused, hud.mode, hud.sceneId, hud.audioSyncActive, btOffsetMs]);
+  }, [client, soundOn, paused, hud.mode, hud.sceneId, hud.audioSyncActive, btOffsetMs]);
 
   const activeColor = FLAP_PALETTE[selectedColorIdx] ?? FLAP_PALETTE[0]!;
   const isPaintMode = hud.mode === "show" && hud.sceneId === 4;
@@ -461,6 +559,11 @@ export function Starts({
       </header>
 
       <main className="starts-main">
+        {fleetClient !== null && fleetSleep !== null && primaryStreamUrl !== null ? (
+          <div className="starts-sleep-bar" data-testid="starts-sleep-bar">
+            <WakeCard sleep={fleetSleep} onWake={() => void fleetClient.act("wake")} />
+          </div>
+        ) : null}
         <section className="starts-hero" aria-label="MicroVM throughput overview">
           <div className="starts-hero-copy">
             <div className="starts-hero-title-row">
@@ -592,6 +695,46 @@ export function Starts({
                     }
                   }}
                 />
+                {fleetClient !== null && primaryStreamUrl === null ? (
+                  <div className="starts-fleet-overlay" data-testid="starts-fleet-overlay">
+                    {fleetSleep ? (
+                      <WakeCard sleep={fleetSleep} onWake={() => void fleetClient.act("wake")} />
+                    ) : (
+                      <div className="starts-wait-card" role="status">
+                        <span className="starts-wait-title">
+                          {fleetState?.connection !== "open"
+                            ? "Connecting to fleet coordinator…"
+                            : fleetAdmission?.locked
+                              ? fleetAdmission.seat_free
+                                ? "A live seat is now open"
+                                : "All live seats are full"
+                              : fleetAdmission?.verify && directToken === null
+                                ? "Verification required for live stream"
+                                : "Starting microVM board on fleet host…"}
+                        </span>
+                        <span className="starts-wait-sub">
+                          {fleetAdmission?.locked
+                            ? fleetAdmission.seat_free
+                              ? "A new connection is required to take the open seat on the live microVM board."
+                              : "All direct seats are currently held. A new connection is required when one frees up; a reload prompt will appear here."
+                            : fleetAdmission?.verify && directToken === null
+                              ? "Complete the check to connect to the live dual-stack microVM board."
+                              : "The host wakes on demand and publishes a live dual-stack TLS stream once its base snapshot is ready."}
+                        </span>
+                        {fleetAdmission?.locked && fleetAdmission.seat_free ? (
+                          <button
+                            type="button"
+                            className="starts-btn"
+                            onClick={() => window.location.reload()}
+                            data-testid="starts-seat-reload"
+                          >
+                            Reload for live seat
+                          </button>
+                        ) : null}
+                      </div>
+                    )}
+                  </div>
+                ) : null}
               </div>
             </section>
 
@@ -907,7 +1050,7 @@ export function Starts({
                         ? `gaps: ${hud.gapCount}, mismatch: ${hud.digestsMismatched}`
                         : "Awaiting 1 Hz audit digest"}
                   </span>
-                  {auditSec !== null ? (
+                  {auditSec !== null && client.auditBaseCoordUrl !== "" ? (
                     <a
                       className="starts-link"
                       href={startsAuditUrl(client.auditBaseCoordUrl, auditSec)}
@@ -923,6 +1066,11 @@ export function Starts({
           </aside>
         </div>
       </main>
+      {fleetClient && fleetVerify?.prompt ? (
+        <div className="verify-pop" role="dialog" aria-label={fleetVerify.title}>
+          <VerifyCard client={fleetClient} verify={fleetVerify} />
+        </div>
+      ) : null}
     </div>
   );
 }

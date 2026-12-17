@@ -302,52 +302,9 @@ fn poster_grid(first: &Header) -> (u32, u32) {
     )
 }
 
-/// Resample a part's inner rectangle onto the poster grid (nearest neighbour) and give it
-/// that grid's header. Hosts with different GPU counts reconstruct whole images of
-/// slightly different heights (270 and 404 line tiles give 1080 and 1077), and `blit`
-/// moves a part's position between grids without resizing its pixels.
-fn onto_grid(h: &Header, pic: &Picture, fw: u32, fh: u32) -> (Header, Picture) {
-    let (gw, gh) = (h.full_width.max(h.width), h.full_height.max(h.height));
-    if (gw, gh) == (fw, fh) {
-        return (h.clone(), pic.clone());
-    }
-    let sw = h.width.saturating_sub(h.crop.left + h.crop.right);
-    let sh = h.height.saturating_sub(h.crop.top + h.crop.bottom);
-    // Starts round down and ends round up, so neighbouring parts overlap by a line
-    // instead of leaving one between them.
-    let start = |v: u32, from: u32, to: u32| (v as u64 * to as u64 / from as u64) as u32;
-    let end = |v: u32, from: u32, to: u32| (v as u64 * to as u64).div_ceil(from as u64) as u32;
-    let (x0, y0) = (start(h.x0, gw, fw), start(h.y0, gh, fh));
-    let dw = end(h.x0 + sw, gw, fw).min(fw).saturating_sub(x0);
-    let dh = end(h.y0 + sh, gh, fh).min(fh).saturating_sub(y0);
-    let mut out = Picture::filled(dw, dh, BLACK);
-    if pic.width == h.width && pic.height == h.height && dw > 0 && dh > 0 && sw > 0 && sh > 0 {
-        let (pw, ph) = (pic.width as usize, pic.height as usize);
-        for p in 0..3 {
-            for y in 0..dh as usize {
-                let sy = h.crop.top as usize + y * sh as usize / dh as usize;
-                for x in 0..dw as usize {
-                    let sx = h.crop.left as usize + x * sw as usize / dw as usize;
-                    out.data[p * dw as usize * dh as usize + y * dw as usize + x] =
-                        pic.data[p * pw * ph + sy * pw + sx];
-                }
-            }
-        }
-    }
-    let header = Header {
-        width: dw,
-        height: dh,
-        full_width: fw,
-        full_height: fh,
-        x0,
-        y0,
-        crop: Default::default(),
-        ..h.clone()
-    };
-    (header, out)
-}
-
-/// Place the grabbed parts in one picture on the poster grid.
+/// Place the grabbed parts in one picture on the poster grid. Hosts with different GPU counts
+/// reconstruct whole images of slightly different heights (270 and 404 line tiles give 1080
+/// and 1077); `blit` resamples a part onto the grid.
 fn assemble(parts: &[(Header, Picture)]) -> Result<Picture> {
     let Some((h0, _)) = parts.first() else {
         bail!("no aggregator delivered a frame");
@@ -363,8 +320,7 @@ fn assemble(parts: &[(Header, Picture)]) -> Result<Picture> {
     };
     let mut canvas = Picture::filled(fw, fh, BLACK);
     for (h, pic) in parts {
-        let (h, pic) = onto_grid(h, pic, fw, fh);
-        blit(&mut canvas, &g, &h, &pic);
+        blit(&mut canvas, &g, h, pic);
     }
     Ok(canvas)
 }

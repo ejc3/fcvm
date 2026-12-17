@@ -686,6 +686,7 @@ async fn pipeline(
                 layout.admit_keys.clone(),
                 codec.clone(),
                 opts.fps,
+                g.full_height,
                 ev_tx.clone(),
                 cancel.clone(),
             ));

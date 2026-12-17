@@ -247,9 +247,26 @@ pub struct FleetStartsDemoArgs {
     pub rate: u32,
 
     /// Base snapshot tag containing `starts-guest` listening on vsock port 5000.
-    /// Omit with `--sim-unix-sock` to run against a host `starts-guest` Unix socket in tests.
+    /// Omit with `--image` (builds `starts-base` on first start) or `--sim-unix-sock` (tests).
     #[arg(long)]
     pub snapshot: Option<String>,
+
+    /// OCI image containing `starts-guest` (`make starts-image`); when `--snapshot` is omitted,
+    /// starts-demo boots one VM on startup to create the `starts-base` snapshot in the store
+    #[arg(long)]
+    pub image: Option<String>,
+
+    /// Pause microVM launches while zero WebSocket viewers are connected to `/starts/v1`
+    #[arg(long, default_value_t = false)]
+    pub idle_pause: bool,
+
+    /// Fleet wildcard TLS certificate JSON (`tls.json`: `{"cert","key"}`), reloaded every 2 s
+    #[arg(long)]
+    pub tls_file: Option<std::path::PathBuf>,
+
+    /// Public TLS listen address(es) serving `/starts/v1`, `/starts/audit`, and `/healthz`
+    #[arg(long = "tls-listen")]
+    pub tls_listen: Vec<String>,
 
     /// Comma-separated FCVM_DATA_DIR btrfs stores to shard clones across
     #[arg(long, value_delimiter = ',')]
@@ -1135,6 +1152,28 @@ pub struct FleetAgentArgs {
     /// the agent the coordinator's orders say when to render and what overlay to serve.
     #[arg(long = "renders-arg", allow_hyphen_values = true, requires = "renders")]
     pub renders_args: Vec<String>,
+
+    /// Starts mode: OCI image containing `starts-guest` (`make starts-image`). When set, the
+    /// agent supervises `fcvm fleet starts-demo` behind the host's IPv4 SNI front and IPv6
+    /// address, pausing VM launches whenever zero viewers are connected.
+    #[arg(long)]
+    pub starts_image: Option<String>,
+
+    /// Starts mode: target verified starts/s on this shared host when a viewer is connected
+    #[arg(long, default_value_t = 200)]
+    pub starts_rate: u32,
+
+    /// Starts mode: host-local HTTP health port (`starts-demo --listen`)
+    #[arg(long, default_value_t = 20310)]
+    pub starts_port: u16,
+
+    /// Starts mode: tmpfs directory for Remember mode snapshot memory (`--remember-memory-dir`)
+    #[arg(
+        long,
+        default_value = "/dev/shm/fcvm-starts",
+        value_parser = path_or_empty()
+    )]
+    pub starts_memory_dir: std::path::PathBuf,
 }
 
 /// `fcvm fleet phone-web-proxy`: the phones' web proxy on its own (a warm phone's bake and

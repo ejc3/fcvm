@@ -521,21 +521,29 @@ browser: IVS web player; the overlay drawn from the state in effect at the shown
 - **A seat** is taken by a `/live` connection admitted while fewer than N are held. The
   admission message gives it a direct token (below) and a seat ticket. The seat is held while
   the connection is open and for 60 s after it closes, so a page that reconnects with its
-  ticket (its first `/live` message) keeps it. A hidden tab keeps its seat while its socket is
-  open.
+  ticket (its first `/live` message) keeps it. A hidden tab gives its seat back the same way
+  and takes one again when it is shown.
+- **One client** (an IPv4 address or an IPv6 /64) holds at most a tenth of the seats, 50 of
+  500. Two, the limit until 2026-12-16, locked out the third tab of one person and the third
+  person of an office. A seat streams once from every tile, so 50 are 50 of the 500 viewers a
+  tile was measured to serve, and it takes ten addresses to fill the fleet.
+- **"Watch here instead"** moves a seat between two tabs of one browser. The tabs are known to
+  be one person's by a random id in the browser's storage, never by the address.
 - **Every viewer has a broadcast toggle.** A seated viewer may switch to the broadcast and
   back; switching does not give up the seat.
 - **A late viewer**, one that connects while all N seats are held, is admitted to the
-  broadcast only. Its toggle is shown on and disabled, with the coordinator's reason ("Direct
-  streams are full.") and the page's "You are watching the broadcast." The reason names no
+  broadcast only. Its toggle is shown on and disabled, with the coordinator's reason ("All
+  500 places for live video are taken.") and the page's "You are watching the broadcast." The reason names no
   broadcast because Phones, Windows and Minecraft have none; those pages say their streams stay
   dark until a seat is free. It never receives a direct token, and
   `claim_gpu` (a private GPU, also a direct stream) is refused to it.
-- **No promotion mid-session.** A late viewer stays on the broadcast for as long as its
+- **No promotion mid-session on the wall.** A late viewer of the wall stays on the broadcast for as long as its
   connection lasts. When a seat is free the coordinator says so in the admission message and
   the page offers a reload; the new connection is admitted afresh. Promoting a viewer in the
   middle of a session would swap its picture for the direct tiles while it watched, and two
   late viewers would race for one seat; a reload makes the order the order of connections.
+  Phones, Windows and Minecraft show such a viewer nothing, so there the coordinator seats a
+  visible page as soon as there is room (`waits` in its first message).
 
 **Enforcement is server side.** A renderer's or aggregator's `GET /frames` needs a direct
 token as the socket's first message once it holds an admission key (never in the URL, which
@@ -2610,7 +2618,7 @@ search run under that label gives no file. No figure is typed;
 `test_renders_reference.py` fails when the file is not what the summary gives. A `WITHDRAWN`
 marker in the campaign's directory, or in the directory of a run the summary cites, withdraws the
 file: the generator and its check stop there, holding the directories' shared locks as
-`campaign_summary.py` does. Nothing in `fleet/web` reads the file yet.
+`campaign_summary.py` does. The page reads it for its one recorded table ("The page" below).
 
 The campaign in the tree, `renders-20261212-2`, has these regimes:
 
@@ -2694,6 +2702,67 @@ The image publishes only after `make test-fleet-renders-agent` has passed every 
 boot, and the check's running case has passed on the agent unit's own words (its settings,
 `ExecStart` and `renders.env`, with `--stdio` standing in for the coordinator's address). It is a track of its own: it shares no renderer with the GPU host and tile pair, so neither
 track's failure holds or publishes the other.
+
+### The page
+
+`fleet/web` draws the mode at `?mode=pages` (`app/_wall/Pages.tsx`, the view model in
+`core/pages.ts`). The roster, the frame socket's two names (`state.renders.frame_url` and
+`frame_url_v4`, as the coordinator publishes them; never the report's), `draining` and the host's
+last report come from `/live` `state.renders`; per-render events and the report once a second come from the host's frame
+socket (`core/pages-frames.ts`: `hello`, `render`, `stats` from the host; `want` from the page).
+
+- **The socket.** The IPv6 name first, the IPv4 name (`frame_url_v4`) at once when it fails or has
+  not opened in 5 s, then a wait (0.5 s doubling to 10 s) and both again. The family that opened is
+  tried first after a close. A connection closed before the upgrade with no response (the host's
+  IPv4 front does that to a ninth connection from one source) is a failure like any other. So is
+  an open socket that closes, or that the page closes after 5 s with no fresh message, before its
+  fresh messages (a report at a time other than the kept one's, a render that is not a repeat) have spanned
+  5 s: a host that accepts and says nothing new is tried like one that refuses. Only a socket that
+  delivered news for 5 s starts the round over. The page shows a socket as open only once it has
+  delivered news; after a failed round every tile says it cannot reach the host, through every
+  following attempt, until news arrives. A fetch starts only over an open socket that has said
+  hello, and a given-up image's download is cancelled. The whole table is a comment in
+  `core/pages-frames.ts` ("The socket's attempts") and `core/test/pages-lifecycles.test.ts` runs
+  each row with the production constants. A report at the kept one's time (the host sends its
+  latest to every new connection) does not renew it, so a stalled host's report is not shown as
+  live: after 5 s the figures fall back to `/live`'s report with its age.
+- **What the host sends is bounded where it is read.** A render for a side or a page outside the
+  coordinator's roster is dropped before it is kept or fetched; `skipped` is clamped to the marks a
+  tile keeps; a render is a repeat only with the tile's last `seq` and `at` (a replaced host's
+  count starts over); curves, tiles, sides, setup entries and the hello's pages are capped in the parser
+  (`MAX_PAGES`, `MAX_CURVE_POINTS`, `MAX_SETUP_ENTRIES` in `core/protocol.ts`).
+- **The images.** A tile's image is fetched only when its `render` carries a new `sha256`, at most
+  once a second a tile (every 3 s on a screen 600 px wide or less, which also sends
+  `want` with 2000 ms a tile instead of 500), one fetch a tile at a time, each with a token and an
+  8 s deadline ("A tile's image fetch" in `core/pages-frames.ts`, tested row by row). It is loaded
+  off screen and drawn once it has loaded, so a tile never shows an empty frame. A failed fetch keeps the image the tile has and
+  is tried again at the next turn under the cap.
+- **States.** Every tile has a state and a reason in the owner's words (`core/pages-text.ts`): no
+  image yet ("Waiting for the first render" with a clock); the host's socket unreachable on both
+  names, the host draining (`state.renders.draining`) while its socket is not open, the host gone
+  from `/live`, the fleet asleep, or an image that failed with none shown or
+  three times in a row ("Cannot reach this tile. Trying again."); a tile the host reports stopped
+  ("No screenshot for N s. Trying again."); a page Kitesurf does not support. Without the socket
+  the figures are the `/live` report's, with its age.
+- **Figures.** Every number is the host's: the tiles' and the sides' from `stats` while the socket
+  is open, else from `/live`. "Sooner on" counts the pages where a side's last render time is more
+  than 10% under the other's. The hold line adds the search's five-minute hold
+  (`renders_search.rs`) to `backed_off.at`, because the report does not carry when a hold ends.
+  While a Chromium-only transform is set the page compares nothing across the sides.
+- **Setup lists.** TEXT.md's items, each from the host's `build` name for it (PROTOCOL.md, "`build`
+  names"): `vcpus`, `page_size`, `kernel`, `fcvm_commit`, `kitesurf_commit`, `recycle_mib`,
+  `instance_type`, with the engines and renders in flight from the report and the pinned CPUs
+  from `state.renders.cpus`. An item the host sends no name for is left out.
+- **Words.** Every string is in `core/pages-text.ts`; `core/test/pages-text.test.ts` pins each
+  one, and the e2e suite checks every word on the page against them.
+- **Under the wall**, "Recorded runs": `RENDERS_REFERENCE.regimes.held` (`core/renders-reference.gen.ts`)
+  as one table, or "No recorded run of this setup yet." when the reference has no held regime.
+- **What is this?** A button beside the title opens TEXT.md's lines, with the pinned CPUs from
+  `state.renders` and the hold from `SEARCH_HOLD_MS`, which a test reads against
+  `renders_search.rs`.
+
+`mock/renders.ts` stands in for the host (`FLEET_MOCK_RENDERS=1`); `e2e/pages.spec.ts` runs against
+it on a desktop screen and a Pixel 7 (`playwright.pages.config.ts`).
 
 ## Windows mode
 

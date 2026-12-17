@@ -11,6 +11,7 @@ import * as fmt from "./format.ts";
 import { serverNow } from "./clock.ts";
 import { ProtocolError, sameViewer, type Minecraft, type MinecraftTile } from "./protocol.ts";
 import type { ClientState, Notice } from "./store.ts";
+import { NO_VIDEO_TILE, noVideo, type NoVideo } from "./novideo.ts";
 import { streamUrl } from "./net.ts";
 import { openedArea, tenths } from "./phones.ts";
 import { noneListedText, sleepView, verifyView, type SleepView } from "./view.ts";
@@ -1060,6 +1061,8 @@ export interface MinecraftView {
   online: boolean;
   empty: string | null;
   banner: string | null;
+  /** Over the stage while this page has no live video, with servers running. */
+  noVideo: NoVideo | null;
   header: MinecraftHeader | null;
   resetAll: { label: string; disabled: boolean };
   cards: MinecraftCard[];
@@ -1187,13 +1190,6 @@ function headerOf(m: Minecraft, listed: readonly MinecraftTile[], you: string | 
   };
 }
 
-function seatsFull(reason: string | null, seatFree: boolean): string {
-  const why = reason ?? "Direct streams are full.";
-  return seatFree
-    ? `${why} A direct seat is free now: reload the page to take it and see the servers.`
-    : `${why} The servers' worlds go only to viewers with a direct seat, so the tiles stay dark on this page until one is free.`;
-}
-
 export function minecraftView(inp: MinecraftInput): MinecraftView {
   const s = inp.state;
   let m = s.accepted?.minecraft ?? null;
@@ -1211,16 +1207,15 @@ export function minecraftView(inp: MinecraftInput): MinecraftView {
     sleep: s.accepted === null ? null : sleepView(s.accepted, srvNow, online, s.pending.some((p) => p.intent.name === "wake")),
   };
   const banner =
-    s.admission?.locked === true
-      ? seatsFull(s.admission.reason ?? null, s.admission.seat_free)
-      : s.accepted !== null && !online
-        ? "Reconnecting to the coordinator. The worlds still come straight from the servers; the controls are paused until it is back."
-        : null;
+    s.accepted !== null && !online
+      ? "Reconnecting to the coordinator. The worlds still come straight from the servers; the controls are paused until it is back."
+      : null;
   if (m === null || s.accepted === null) {
     return {
       ...common,
       empty: s.accepted === null ? (s.connection === "closed" ? "Cannot reach the fleet yet. Trying again." : "Connecting to the fleet.") : noneListedText(s.accepted, NO_MINECRAFT, "Minecraft servers"),
       banner,
+      noVideo: null,
       header: null,
       resetAll: { label: "Reset all", disabled: true },
       cards: [],
@@ -1306,7 +1301,7 @@ export function minecraftView(inp: MinecraftInput): MinecraftView {
     if (live?.open === true) return { text: live.hasMap ? null : `Loading ${slot}'s world.`, failed: false };
     // No socket to open: nothing to retry, so never a failure with a Retry.
     if (!wanted) {
-      if (first === null) return { text: s.admission?.locked === true ? "No direct seat for this page: the worlds stay dark until one is free." : `Waiting for the fleet to admit this page.`, failed: false };
+      if (first === null) return { text: s.admission?.locked === true ? NO_VIDEO_TILE : `Waiting for the fleet to admit this page.`, failed: false };
       if (s.net.family === null) return { text: "Finding the way to the servers.", failed: false };
       return { text: `${slot} has no ${s.net.family === "v6" ? "IPv6" : "IPv4"} address yet.`, failed: false };
     }
@@ -1338,7 +1333,8 @@ export function minecraftView(inp: MinecraftInput): MinecraftView {
     // a viewer with no IPv6 reaches the tile over its IPv4 name.
     const url = running ? streamUrl(t, s.net.family) : null;
     // Of a field's servers only the ones on the stage open a view socket.
-    const socket = url !== null && first !== null && (cells === null || p !== undefined) ? { url, first, key: `${url}#${t.generation ?? 0}` } : null;
+    // A tab hidden for HIDDEN_PAUSE_MS holds none.
+    const socket = url !== null && first !== null && !s.ui.suspended && (cells === null || p !== undefined) ? { url, first, key: `${url}#${t.generation ?? 0}` } : null;
     const stream = streamOf(t, socket !== null);
     const state = running ? "running" : t.phase === "failed" ? "failed" : t.phase === "forking" ? "forking" : t.phase === MC_NOT_REPORTED ? "not reported" : t.phase === MC_WAITING ? "waiting to be restored" : "restoring";
     // The world this one is a copy of, while that server still runs the launch it was copied from.
@@ -1430,6 +1426,7 @@ export function minecraftView(inp: MinecraftInput): MinecraftView {
     ...common,
     empty: null,
     banner,
+    noVideo: common.sleep === null && m.tiles.some((t) => t.phase === "running") ? noVideo(s) : null,
     header: headerOf(m, all, s.you, srvNow, inp.renderer === "flat" ? (inp.lost === true ? MC_LOST_NOTE : MC_FLAT_NOTE) : null, cells, cells === null || m.field === null ? null : unreported(m.field, cells, inp.statuses ?? {}, inp.now)),
     resetAll: { label: "Reset all", disabled: !online || m.tiles.length === 0 },
     cards,
