@@ -35,6 +35,7 @@ impl VolumeMount {
         &self,
         drive_id: String,
         queue: crate::firecracker::api::DriveQueue,
+        takes_discard: bool,
     ) -> crate::firecracker::api::Drive {
         crate::firecracker::api::Drive::new(
             drive_id,
@@ -42,6 +43,7 @@ impl VolumeMount {
             false,
             self.read_only,
             queue,
+            takes_discard,
         )
     }
 }
