@@ -1222,6 +1222,8 @@ pub(super) struct VmSetupParams<'a> {
     pub boot_inputs: GuestBootInputs,
     /// Whether this is a `podman prepare`'s VM: it takes one full snapshot and ends.
     pub prepare: bool,
+    /// Whether the VMM allocates and maps all guest memory before the guest starts.
+    pub prefault_memory: bool,
 }
 
 /// How the VMM backs a cold-booted VM's memory.
@@ -1625,6 +1627,7 @@ pub(crate) fn build_launch_config(
             } else {
                 None
             },
+            prefault_memory: false,
         },
         drives: vec![Drive {
             drive_id: "rootfs".to_string(),
@@ -1986,6 +1989,7 @@ async fn run_vm_setup_inner(
         runtime_config,
         boot_inputs,
         prepare,
+        prefault_memory,
     } = params;
     // Setup storage - just need CoW copy (fc-agent is injected via initrd at boot)
     let disk = crate::commands::common::disk_store_of(disk_dir, vm_id)?
@@ -2144,8 +2148,10 @@ async fn run_vm_setup_inner(
             Some(crate::firecracker::TRANSPARENT_HUGE_PAGES.to_string());
         vm_state.config.host_thp = true;
     }
+    launch_config.machine_config.prefault_memory = prefault_memory;
     info!(
         track_dirty_pages = memory.track_dirty_pages,
+        prefault = prefault_memory,
         host_thp = memory.host_thp,
         host_thp_mode = host_thp_mode.as_deref().map_or("absent", str::trim),
         "guest memory"

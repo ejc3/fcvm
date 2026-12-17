@@ -301,6 +301,10 @@ impl PodmanLifecycle {
     fn is_prepare(&self) -> bool {
         matches!(self, PodmanLifecycle::Prepare(_))
     }
+
+    fn prefault_memory(&self) -> bool {
+        matches!(self, PodmanLifecycle::Prepare(options) if options.prefault_memory)
+    }
 }
 
 /// The `podman prepare` arguments that decide where the startup snapshot is
@@ -312,6 +316,7 @@ struct PrepareOptions {
     tag: Option<String>,
     force: bool,
     ready_timeout: std::time::Duration,
+    prefault_memory: bool,
 }
 
 impl Default for PrepareOptions {
@@ -320,6 +325,7 @@ impl Default for PrepareOptions {
             tag: None,
             force: false,
             ready_timeout: PREPARE_HEALTH_BUDGET,
+            prefault_memory: false,
         }
     }
 }
@@ -2804,6 +2810,7 @@ async fn prepare_vm_for_lifecycle(
     let (log_tx, _) = tokio::sync::broadcast::channel::<LogLine>(1000);
 
     let prepare = lifecycle.is_prepare();
+    let prefault_memory = lifecycle.prefault_memory();
     // `podman prepare` forwards none of the container's output, so keep it in the VM's directory;
     // teardown stops the writer, waits for it, and copies the file out (listeners::CONTAINER_LOG).
     // Subscribed before the output listener starts, so no line is sent before there is a receiver.
@@ -2877,6 +2884,7 @@ async fn prepare_vm_for_lifecycle(
             runtime_config: &runtime_config,
             boot_inputs,
             prepare,
+            prefault_memory,
         },
         network.as_mut(),
         &state_manager,
@@ -4289,6 +4297,7 @@ pub async fn cmd_podman_prepare(args: crate::cli::PrepareArgs) -> Result<()> {
         tag: args.tag,
         force: args.force,
         ready_timeout,
+        prefault_memory: args.prefault_memory,
     });
     match prepare_vm_for_lifecycle(args.run, lifecycle.clone()).await? {
         VmPreparation::Prepared(prepared) => {

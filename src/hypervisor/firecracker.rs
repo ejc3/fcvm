@@ -31,7 +31,16 @@ pub struct FirecrackerBackend {
     pci_transport: bool,
     /// Where the spawned binary serves a drive's queue, read from its version at spawn.
     drive_queue: api::DriveQueue,
+    /// The spawned binary.
+    binary: PathBuf,
+    /// The launch config has Firecracker prefault guest memory, which it does before it
+    /// answers `InstanceStart`.
+    prefault_memory: bool,
 }
+
+/// How long a boot that prefaults guest memory may take. On a host that has to write back and
+/// drop its page cache first, a large guest needs minutes.
+const PREFAULT_BOOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
 
 impl FirecrackerBackend {
     /// Create a backend that will manage a fresh Firecracker process.
@@ -46,6 +55,8 @@ impl FirecrackerBackend {
             vsock_path: None,
             pci_transport: false,
             drive_queue: api::DriveQueue::VmmThread,
+            binary: PathBuf::new(),
+            prefault_memory: false,
         }
     }
 
@@ -58,6 +69,8 @@ impl FirecrackerBackend {
             vsock_path: None,
             pci_transport: false,
             drive_queue: api::DriveQueue::VmmThread,
+            binary: PathBuf::new(),
+            prefault_memory: false,
         }
     }
 
@@ -120,6 +133,7 @@ impl Hypervisor for FirecrackerBackend {
         }
         self.pci_transport = crate::gpu::pci_transport_enabled(spec.extra_args.as_deref());
         self.drive_queue = crate::commands::common::firecracker_drive_queue(&spec.binary);
+        self.binary = spec.binary.clone();
         self.vm
             .start(&spec.binary, None, spec.extra_args.as_deref())
             .await
@@ -163,6 +177,10 @@ impl Hypervisor for FirecrackerBackend {
         self.drive_queue = self
             .drive_queue
             .with_count(config.drive_queues.unwrap_or(1))?;
+        self.prefault_memory = config.machine_config.prefault_memory;
+        if self.prefault_memory {
+            crate::commands::common::firecracker_must_prefault(&self.binary)?;
+        }
         let client = self.vm.client()?;
         config
             .apply(
@@ -267,8 +285,11 @@ impl Hypervisor for FirecrackerBackend {
     }
 
     async fn boot(&mut self) -> Result<()> {
-        self.vm
-            .client()?
+        let mut client = self.vm.client()?.clone();
+        if self.prefault_memory {
+            client = client.with_timeout(PREFAULT_BOOT_TIMEOUT);
+        }
+        client
             .put_action(api::InstanceAction::InstanceStart)
             .await?;
         // Firecracker installs the seccomp filters as the VM starts: a confined VMM is
