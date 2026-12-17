@@ -223,6 +223,10 @@ fn resample(canvas: &mut Picture, g: &Geometry, h: &Header, pic: &Picture) {
         g.y,
         canvas.height,
     );
+    // A tile beside the canvas has no pixel in it, and its start lies past the canvas's end.
+    if xs.taps.is_empty() || ys.taps.is_empty() {
+        return;
+    }
     let (cw, pw) = (canvas.width as usize, pic.width as usize);
     let cplane = cw * canvas.height as usize;
     let pplane = pw * pic.height as usize;
@@ -427,6 +431,35 @@ mod tests {
     /// Twelve tiles of a 3 x 4 grid, streamed at the sizes a re-tile from eleven tiles left
     /// them at: six 0.92 of their cell, five 1.10 and the last one 0.38. Every pixel is the
     /// image's pixel for that place, with none left black and none from another place.
+    #[test]
+    fn a_tile_of_another_size_beside_the_canvas_draws_nothing() {
+        let g = Geometry {
+            full_width: 1920,
+            full_height: 1080,
+            x: 480,
+            y: 270,
+            width: 960,
+            height: 540,
+        };
+        // left of the canvas, right of it, above it, below it
+        for (x, y) in [(0.0, 0.6), (0.8, 0.6), (0.4, 0.0), (0.4, 0.8)] {
+            let rect = Rect {
+                x,
+                y,
+                w: 0.2,
+                h: 0.2,
+            };
+            let (header, pic) = rendered(rect, 200);
+            let mut canvas = Picture::filled(g.width, g.height, BLACK);
+            blit(&mut canvas, &g, &header, &pic);
+            assert_eq!(
+                canvas.data,
+                Picture::filled(g.width, g.height, BLACK).data,
+                "a tile at ({x},{y})"
+            );
+        }
+    }
+
     #[test]
     fn tiles_streamed_at_other_sizes_cover_their_cells() {
         let g = Geometry {
