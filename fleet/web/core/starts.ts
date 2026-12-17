@@ -714,7 +714,7 @@ export interface StartsWaitText {
 }
 
 export function startsWaitText(i: StartsWaitInput): StartsWaitText {
-  if (!i.connected) {
+  if (!i.connected || !i.hasState) {
     return {
       title: "Connecting to fleet coordinator…",
       sub: "The host wakes on demand and publishes a live dual-stack TLS stream once its base snapshot is ready.",
@@ -741,9 +741,11 @@ export function startsWaitText(i: StartsWaitInput): StartsWaitText {
       reload: false,
     };
   }
+  // The fleet is awake (asleep and waking draw the wake card) and no host has published Starts.
+  // Nothing says one will: a host on an image without the Starts service never does.
   return {
-    title: "Starting microVM board on fleet host…",
-    sub: "The host wakes on demand and publishes a live dual-stack TLS stream once its base snapshot is ready.",
+    title: "No host runs the Starts board now.",
+    sub: "The board appears here when a fleet host starts serving it.",
     reload: false,
   };
 }

@@ -512,11 +512,15 @@ export function Starts({
   const hasRate = hud.lastSummarySec !== null;
   const rateDisplay = !hasRate ? "—" : `${hud.verifiedPerSec.toLocaleString()}/s`;
 
-  const provenanceText = !hud.connected
-    ? "Connecting"
-    : hud.simulated
-      ? "Simulated feed"
-      : "Live fleet";
+  // A page of the fleet with no stream URL has nothing to connect to: its overlay says why.
+  const noStream = fleetClient !== null && primaryStreamUrl === null;
+  const provenanceText = noStream
+    ? "Not live"
+    : !hud.connected
+      ? "Connecting"
+      : hud.simulated
+        ? "Simulated feed"
+        : "Live fleet";
   const provenanceClass = !hud.connected ? "connecting" : hud.simulated ? "sim" : "live";
 
   const rec = hud.selectedReceipt;
