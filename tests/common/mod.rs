@@ -2541,10 +2541,22 @@ pub struct CurlResult {
     pub error: String,
 }
 
+/// A `curl` for a request that must reach its target directly: a guest, a published port, or
+/// a listener of the test. curl sends every request to `http_proxy` when the environment sets
+/// it, and on a host that exports one the proxy's own answer (an HTTP error page, exit status
+/// 0) reads as an answer from the target. Every curl a test runs on the host is made here
+/// (`host_curls_are_made_by_the_direct_helper`). For a tokio command, use
+/// `tokio::process::Command::from`.
+pub fn direct_curl() -> std::process::Command {
+    let mut curl = std::process::Command::new("curl");
+    curl.args(["--noproxy", "*"]);
+    curl
+}
+
 /// Make a single HTTP request via curl and return the result.
 pub async fn curl_check(ip: &str, port: u16, timeout_secs: u32) -> CurlResult {
     let url = format!("http://{}:{}", ip, port);
-    match tokio::process::Command::new("curl")
+    match tokio::process::Command::from(direct_curl())
         .args(["-sS", "--max-time", &timeout_secs.to_string(), &url])
         .output()
         .await
@@ -2591,7 +2603,7 @@ pub async fn curl_check_with_diag(
 
     // Verbose curl to see exactly what happens at TCP level
     let url = format!("http://{}:{}", ip, port);
-    if let Ok(verbose) = tokio::process::Command::new("curl")
+    if let Ok(verbose) = tokio::process::Command::from(direct_curl())
         .args(["-v", "--max-time", "2", &url])
         .output()
         .await
