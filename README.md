@@ -507,6 +507,7 @@ brackets, quoted for the shell. `config.port_mappings[].host_ip` records the add
 - For bridged: sudo, iptables, iproute2
 - For routed: sudo, iproute2, host with global IPv6 /64 (ip6tables also needed unless `--ipv6-prefix` is set), and `net.ipv6.conf.all.forwarding=1` (fcvm refuses routed mode without it)
 - For rootfs build: qemu-utils, e2fsprogs
+- For a `podman-store:FILE` in squashfs: squashfs-tools
 - `fcvm setup` builds the static libseccomp pinned in `[libseccomp]` for the Firecracker build to link, into the assets directory; nothing is installed on the host
 
 **Storage:** btrfs at `/mnt/fcvm-btrfs` (auto-created as loopback on non-btrfs hosts)
@@ -518,7 +519,7 @@ brackets, quoted for the shell. `config.port_mappings[].host_ip` records the add
 # Install dependencies
 sudo apt-get update && sudo apt-get install -y \
     fuse3 libfuse3-dev libclang-dev clang musl-tools \
-    iproute2 iptables passt qemu-utils e2fsprogs uidmap jq
+    iproute2 iptables passt qemu-utils e2fsprogs squashfs-tools uidmap jq
 
 # Install Rust
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
@@ -771,6 +772,12 @@ or on a host without cgroup2.
 | **Overlay** (default) | `--image-mode overlay` | Pre-built ext4 image, mounted as `additionalImageStore` |
 | **Btrfs** | `--image-mode btrfs` | Native btrfs subvolumes, reflink-copied per VM |
 | **Archive** | `--image-mode archive` | Docker tar archive, `podman load` at boot (slowest) |
+
+An image can also be given as a file, and then the host needs no podman. `docker-archive:FILE`
+is what `podman save` writes; the guest loads it at boot. `podman-store:FILE` is an ext4 or
+squashfs image of a podman store (`overlay/`, `overlay-images/`, `overlay-layers/`) that holds one
+image; the guest mounts it, as in overlay mode, and loads nothing. A squashfs image is compressed:
+www's 30 GB store is 10 GB as squashfs with zstd.
 
 Btrfs mode requires a btrfs kernel profile: `./fcvm setup --kernel-profile btrfs --build-kernels`
 

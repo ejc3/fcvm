@@ -119,16 +119,43 @@ pub(crate) fn cached_image_archive(
     given: &std::path::Path,
     image_cache_dir: &std::path::Path,
 ) -> Result<PathBuf> {
-    let suffix = image_disk_suffix(crate::firecracker::ImageMode::Archive);
+    cached_image_file(
+        given,
+        image_cache_dir,
+        crate::firecracker::ImageMode::Archive,
+    )
+}
+
+/// The copy of `given`, an image disk of `mode`, in the image cache.
+fn cached_image_file(
+    given: &std::path::Path,
+    image_cache_dir: &std::path::Path,
+    mode: crate::firecracker::ImageMode,
+) -> Result<PathBuf> {
+    let suffix = image_disk_suffix(mode);
     let name = |digest: &str| format!("{digest}{suffix}");
     crate::setup::guest_files::copy_under_digest(given, image_cache_dir, name)
         .with_context(|| format!("image {}", given.display()))
 }
 
-/// Take an image given as a file (`docker-archive:<path>`). Its copy in the image cache is
-/// attached and loaded in the guest, so the host needs no podman. From here on the image goes by the name its
-/// archive gives it.
+/// Take an image given as a file: a Docker archive (`docker-archive:<path>`), which the guest
+/// loads, or a podman store (`podman-store:<path>`), which it mounts. The file's copy in the
+/// image cache is attached, so the host needs no podman. From here on the image goes by the
+/// name the file gives it.
 fn resolve_image_archive(args: &mut RunArgs, image_cache_dir: &std::path::Path) -> Result<()> {
+    if let Some(given) = crate::image_archive::store_path_of(&args.image) {
+        anyhow::ensure!(
+            matches!(args.image_mode, None | Some(crate::cli::ImageMode::Overlay)),
+            "{} is a podman store, which only --image-mode overlay attaches",
+            args.image
+        );
+        let mode = crate::firecracker::ImageMode::Overlay;
+        let disk = cached_image_file(&given, image_cache_dir, mode)?;
+        args.image = crate::image_archive::name_in_store(&disk)?;
+        args.image_mode = Some(crate::cli::ImageMode::Overlay);
+        args.image_disk_override = Some(disk);
+        return Ok(());
+    }
     let Some(given) = crate::image_archive::path_of(&args.image) else {
         return Ok(());
     };
@@ -4859,6 +4886,42 @@ mod tests {
         let refused = resolve_image_archive(&mut args, &cache).unwrap_err();
         let refused = format!("{refused:#}");
         assert!(refused.contains("--image-mode overlay"), "{refused}");
+    }
+
+    /// A podman store given as a file is attached as the overlay storage image it is, whatever
+    /// image mode the kernel profile stands for, and refused with a mode that cannot attach it.
+    #[test]
+    fn a_podman_store_is_attached_as_the_overlay_image_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, cache) = (dir.path().join("store.ext4"), dir.path().join("cache"));
+        let images = r#"[{"names":["localhost/www-container:latest"]}]"#;
+        crate::image_archive::tests::write_store(&path, Some(images));
+        let given = || {
+            let mut args = test_args();
+            args.image = format!("podman-store:{}", path.display());
+            args.kernel_profile = Some("btrfs".to_string());
+            args
+        };
+        let mut args = given();
+        resolve_image_archive(&mut args, &cache).unwrap();
+        assert_eq!(args.image, "localhost/www-container:latest");
+        assert_eq!(
+            resolve_image_mode(&args),
+            crate::firecracker::ImageMode::Overlay
+        );
+        assert!(attaches_image_disk(&args) && !exports_localhost_image(&args));
+        let disk = args.image_disk_override.unwrap();
+        assert!(crate::utils::is_overlay_storage_image(&disk));
+        crate::commands::snapshot_export::image_of_disk(&cache, &disk, true).unwrap();
+        assert_eq!(std::fs::read(&disk).unwrap(), std::fs::read(&path).unwrap());
+
+        for mode in [crate::cli::ImageMode::Archive, crate::cli::ImageMode::Btrfs] {
+            let mut args = given();
+            args.image_mode = Some(mode);
+            let refused = resolve_image_archive(&mut args, &cache).unwrap_err();
+            let refused = format!("{refused:#}");
+            assert!(refused.contains("only --image-mode overlay"), "{refused}");
+        }
     }
 
     /// The launch takes the image from the archive before it asks podman for a cache key.
