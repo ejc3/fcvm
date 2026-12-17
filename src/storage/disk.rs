@@ -526,6 +526,11 @@ pub fn ensure_memory_file_present(memory_path: &Path, name: &str) -> Result<()> 
             target.display()
         );
     }
+    anyhow::ensure!(
+        super::memory_runs::beside(memory_path).is_none(),
+        "snapshot {name} was imported with --memory-arrives, so its memory is not on this host: \
+         only `snapshot run --snapshot {name} --memory-from` restores it"
+    );
     Ok(())
 }
 

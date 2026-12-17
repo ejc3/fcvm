@@ -757,7 +757,11 @@ pub(crate) async fn check_generation_files(
     let full = config.kind == SnapshotKind::Full;
     let mut artifacts = Vec::new();
     if full {
-        artifacts.push(("memory", dir.join(SNAPSHOT_MEMORY_FILE)));
+        let memory = dir.join(SNAPSHOT_MEMORY_FILE);
+        artifacts.push((
+            "memory",
+            super::memory_runs::beside(&memory).unwrap_or(memory),
+        ));
         artifacts.push(("VM state", dir.join(SNAPSHOT_VMSTATE_FILE)));
     }
     artifacts.push(("disk", snapshot_disk_dir(dir).join(SNAPSHOT_DISK_FILE)));

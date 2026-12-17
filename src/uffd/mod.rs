@@ -1,3 +1,4 @@
+mod arriving;
 pub mod failure;
 mod handler;
 mod holes;
@@ -8,6 +9,7 @@ mod server;
 pub(crate) mod warmup;
 pub(crate) mod working_set;
 
+pub use arriving::ArrivingMemory;
 pub use handler::UffdHandler;
 pub(crate) use holes::flush_for_hole_walk;
 pub use holes::{for_each_data_run, try_for_each_data_run};

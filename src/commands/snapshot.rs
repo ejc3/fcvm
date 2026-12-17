@@ -1262,6 +1262,30 @@ async fn record_write_set_by_probe(
     }
 }
 
+/// The list of the data in the memory of a snapshot that `--memory-from` restores.
+fn arriving_memory_runs(
+    config: &crate::storage::SnapshotConfig,
+    name: &str,
+) -> Result<crate::storage::memory_runs::MemoryRuns> {
+    use crate::storage::memory_runs::{beside, MemoryRuns};
+    let list = beside(&config.memory_path).with_context(|| {
+        format!("--memory-from is for a snapshot imported with --memory-arrives, and {name} is not")
+    })?;
+    anyhow::ensure!(
+        config.metadata.guest.runs_fc_agent(),
+        "--memory-from does not restore {name}, whose guest runs no fc-agent"
+    );
+    let runs = MemoryRuns::read(&list)?;
+    let memory = u64::from(config.metadata.memory_mib) << 20;
+    anyhow::ensure!(
+        runs.image_len() == memory,
+        "{} is of an image of {} bytes, and the snapshot's memory has {memory}",
+        list.display(),
+        runs.image_len()
+    );
+    Ok(runs)
+}
+
 /// Choose the memory transport for a restore with no serve process.
 ///
 /// `nv2` says whether this restore launches Firecracker with `--enable-nv2`
@@ -1296,6 +1320,25 @@ fn direct_restore_memory(
     } else {
         DirectRestoreMemory::File
     }
+}
+
+/// Memory that arrives (`uffd::ArrivingMemory`) goes into 4 KiB pages of a Firecracker that a
+/// userfaultfd serves.
+fn refuse_arriving_memory(
+    cloud_hypervisor: bool,
+    hugepages: bool,
+    nv2: bool,
+    gpus: bool,
+) -> Result<()> {
+    for (has, what) in [
+        (cloud_hypervisor, "a Cloud Hypervisor snapshot"),
+        (hugepages, "a VM on huge pages"),
+        (nv2, "a VM with nested virtualization"),
+        (gpus, "a VM with GPUs"),
+    ] {
+        anyhow::ensure!(!has, "--memory-from does not restore {what}");
+    }
+    Ok(())
 }
 
 /// How the wait for the restored guest's output channel ended without an error.
@@ -1429,7 +1472,7 @@ enum RestoreAck {
 /// after the guest acknowledges the exact restore generation. Same contract
 /// rules as the serve record: add fields, never rename or remove them.
 ///
-/// `backend` is the memory transport (`uffd` | `uffd-file` | `hugepage-prefilled` | `file`), the
+/// `backend` is the memory transport (`uffd` | `uffd-file` | `uffd-arriving` | `hugepage-prefilled` | `file`), the
 /// vocabulary benchmark arms use; `hypervisor` names the VMM, so a
 /// cloud-hypervisor file restore is distinguishable from a firecracker one.
 /// `ack_ms` is the host-observed clock from the start of the restore call to
@@ -1935,6 +1978,14 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
          of it would lack what has not arrived; create it once the disk is whole",
         vm_disk_path.display()
     );
+    if let Some(parent) = &vm_state.config.snapshot_name {
+        let memory = paths::snapshot_dir().join(parent).join("memory.bin");
+        anyhow::ensure!(
+            crate::storage::memory_runs::beside(&memory).is_none(),
+            "the VM's memory arrived over --memory-from from the snapshot {parent}, and a \
+             snapshot of such a VM is not supported"
+        );
+    }
 
     // Control clients are created where they are used, on the same socket path: a
     // Firecracker VM's for a disk-only capture's balloon read and for the memory
@@ -3776,6 +3827,19 @@ async fn cmd_snapshot_run_inner(
         snapshot_config.metadata.guest.runs_fc_agent(),
         &snapshot_name,
     )?;
+    let arriving_memory = match &args.memory_from {
+        Some(from) => Some((
+            from.clone(),
+            arriving_memory_runs(&snapshot_config, &snapshot_name)?,
+        )),
+        None => {
+            crate::storage::disk::ensure_memory_file_present(
+                &snapshot_config.memory_path,
+                &snapshot_name,
+            )?;
+            None
+        }
+    };
     // The --pid (UFFD) and --snapshot (direct memory restore) paths both resume
     // from a memory image; a disk-only tag has none — it cold-boots a fresh VM
     // from the captured disk instead. Dispatch to that path before any
@@ -3806,7 +3870,6 @@ async fn cmd_snapshot_run_inner(
         .await;
     }
 
-    crate::storage::disk::ensure_memory_file_present(&snapshot_config.memory_path, &snapshot_name)?;
     info!(
         snapshot = %snapshot_name,
         image = %snapshot_config.metadata.image,
@@ -3862,6 +3925,7 @@ async fn cmd_snapshot_run_inner(
     let mut early_prefill: Option<EarlyPrefill> = None;
     let early_gpus = crate::gpu::canonical_sbdfs(&args.gpu).unwrap_or_default();
     if uffd_socket.is_none()
+        && arriving_memory.is_none()
         && snapshot_config.metadata.hypervisor == crate::hypervisor::Backend::Firecracker
     {
         if let Ok(map_count) = restore_map_count_shortfall(
@@ -4621,7 +4685,23 @@ async fn cmd_snapshot_run_inner(
     // `snapshot create`'s probe: the writes its implicit server tracks, which it publishes as
     // the write set.
     let mut write_tracker: Option<Arc<crate::uffd::WriteTracker>> = None;
-    let memory_backend = if is_ch {
+    let memory_backend = if let Some((from, runs)) = arriving_memory {
+        let nv2 = runtime_config
+            .effective_firecracker_args()
+            .as_deref()
+            .is_some_and(crate::setup::firecracker_args_enable_nv2);
+        setup_try!(refuse_arriving_memory(
+            is_ch,
+            hugepages,
+            nv2,
+            !args.gpu.is_empty()
+        ));
+        let server = setup_try!(crate::uffd::ArrivingMemory::bind(&data_dir, &from, runs));
+        let socket_path = server.socket_path();
+        let cancel = setup.implicit_uffd_cancel.clone();
+        setup.implicit_uffd_handle = Some(tokio::spawn(server.run(cancel)));
+        MemoryBackend::Uffd { socket_path }
+    } else if is_ch {
         // Unused by the CH restore path (it reads ch/memory-ranges via --restore); a
         // placeholder so the shared RestoreParams shape is satisfied.
         MemoryBackend::File {
@@ -5296,7 +5376,9 @@ async fn cmd_snapshot_run_inner(
                 "✓ VM '{}' cloned from snapshot '{}' (UFFD mode)",
                 vm_name, snapshot_name
             );
-            if use_uffd {
+            if args.memory_from.is_some() {
+                println!("  Memory pages arrive while the VM runs");
+            } else if use_uffd {
                 println!("  Memory pages served on-demand by UFFD serve process");
             } else {
                 println!("  Memory pages served on-demand from snapshot file");
@@ -5310,7 +5392,9 @@ async fn cmd_snapshot_run_inner(
             println!("  Memory loaded from file");
         }
         println!("  Disk uses CoW overlay");
-        let backend = if use_uffd {
+        let backend = if args.memory_from.is_some() {
+            "uffd-arriving"
+        } else if use_uffd {
             "uffd"
         } else if is_uffd {
             "uffd-file"
@@ -9854,6 +9938,7 @@ mod tests {
             on_restore: None,
             inherit_recorded_hook: true,
             write_set_probe: false,
+            memory_from: None,
             guest_thp: None,
             health_check: None,
             prepare: None,
@@ -10586,6 +10671,7 @@ mod tests {
             on_restore: None,
             inherit_recorded_hook: true,
             write_set_probe: false,
+            memory_from: None,
             guest_thp: None,
             health_check: None,
             prepare: None,

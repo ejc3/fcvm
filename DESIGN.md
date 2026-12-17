@@ -1949,7 +1949,7 @@ temporaries are left out.
 **Purpose**: Install the snapshot that an archive from `fcvm snapshot export` carries.
 
 ```bash
-fcvm snapshot import [--input <FILE> | --input-socket <SOCKET> | --input-dir <DIR>]
+fcvm snapshot import [--input <FILE> | --input-socket <SOCKET> | --input-dir <DIR> [--memory-arrives]]
 
 # Over a pipe
 ssh other-host 'fcvm snapshot export nginx-warm' | fcvm snapshot import
@@ -2009,6 +2009,44 @@ the disk is whole. Until that moment:
   have, because whoever fills it may be gone. The next import, or a launch that needs the disk,
   replaces it. It does so under the lock of the image. A restore holds that lock until
   Firecracker has the disk open, and a VM that has it open keeps the one it has.
+
+**Memory that arrives.** With `--memory-arrives`, DIR has `snapshot/memory.runs` in place of
+`snapshot/memory.bin`. Such a snapshot is restored by `fcvm snapshot run --snapshot TAG
+--memory-from SOCK`, and the process that has the memory, the sender, sends it to SOCK while the
+VM runs. It goes straight into the guest, so the image is never a file on this host. The server is
+`src/uffd/arriving.rs`.
+
+`memory.runs` is little-endian: the bytes `FCVMRUN1`, the image's length as a 64-bit number, then
+the offset and the length of each run of data. Runs are whole pages of 4,096 bytes, in order, and
+do not touch. The rest of the image is zeros.
+
+fcvm makes SOCK, for its own user only, once Firecracker is there. A connection says with its
+first byte what it is for: `C` for the one control connection, `D` for one of up to 64 data
+connections.
+
+- On the control connection each side writes lines of JSON. The sender begins with
+  `{"hello":1}`. fcvm says `{"want":[OFFSET,...]}` for pages that the VM waits for, each once,
+  and `{"done":true}` when every page of every run is in the guest. The sender says
+  `{"failed":"REASON"}` when it cannot get a part.
+- On a data connection the sender writes frames: the number of runs (1 to 65,536) and the number
+  of bytes (up to 64 MiB) as 32-bit numbers, the offset and the length of each run as 64-bit
+  numbers, then the bytes of the runs in that order. A run lies inside one run of `memory.runs`
+  and may begin and end inside a page. Every byte is sent once, in any order, on any connection.
+
+A page of a run is answered only with the bytes that came for it. A vCPU that touches it earlier
+sleeps until then. A page outside the runs, or one the balloon gave back, is zeros. The sender
+answers for the bytes: it checks each part before it sends any of it. fcvm checks that a frame
+stays inside the runs, that no byte comes twice, and that every page came before it says `done`.
+
+The memory cannot arrive whole when the sender says `failed`, when the control connection closes
+before `done`, when a data connection closes inside a frame, when a frame or a line breaks a rule
+above, when nothing comes for 60 s, or when the VM waits 60 s for one page. fcvm then kills the VM
+and `snapshot run` fails with `the VM's memory did not arrive: ` and the reason. After `done` the
+sender may close everything.
+
+`snapshot serve`, `snapshot export` and a `snapshot run` without `--memory-from` refuse such a
+snapshot, and `snapshot create` refuses its VM. `--memory-from` restores a Firecracker VM on 4 KiB
+pages, without nested virtualization and without GPUs.
 
 **An archive is trusted as a snapshot made on this host is.** The import checks that the
 archive is whole and that it describes itself consistently. It does not make an archive

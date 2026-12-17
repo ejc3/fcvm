@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
 
+use super::memory_runs::{MemoryRuns, MEMORY_RUNS_FILE};
+use super::snapshot::SNAPSHOT_MEMORY_FILE;
 use super::snapshot_archive::{
     parse_entry_name, parse_manifest, ArchiveEntry, ArchiveManifest, EntryData, EntryName, Trailer,
     ARCHIVE_VERSION, CHUNK, MANIFEST_NAME, TRAILER_NAME,
@@ -27,7 +29,9 @@ pub struct UnpackedArchive {
 }
 
 impl UnpackedArchive {
-    pub fn open(dir: &Path) -> Result<Self> {
+    /// With `memory_arrives` the memory image is not there: `memory.runs` is, in its place, and
+    /// is the archive's file from here on.
+    pub fn open(dir: &Path, memory_arrives: bool) -> Result<Self> {
         let read = |name: &str| {
             let path = dir.join(name);
             std::fs::read(&path).with_context(|| format!("reading {}", path.display()))
@@ -42,11 +46,27 @@ impl UnpackedArchive {
         );
         let mut entries = Vec::new();
         let mut externals = 0;
-        for record in trailer.entries {
+        for mut record in trailer.entries {
             if record.name == MANIFEST_NAME {
                 continue;
             }
-            let name = parse_entry_name(&record.name)?;
+            let mut name = parse_entry_name(&record.name)?;
+            if memory_arrives && name == EntryName::Snapshot(SNAPSHOT_MEMORY_FILE.into()) {
+                let relative = PathBuf::from(MEMORY_RUNS_FILE);
+                record.name = format!("snapshot/{MEMORY_RUNS_FILE}");
+                let path = dir.join(&record.name);
+                let runs = MemoryRuns::read(&path)?;
+                ensure!(
+                    runs.image_len() == record.len,
+                    "{} is of a memory image of {} bytes, and the archive's has {}",
+                    path.display(),
+                    runs.image_len(),
+                    record.len
+                );
+                record.len = std::fs::metadata(&path)?.len();
+                record.data_len = record.len;
+                name = EntryName::Snapshot(relative);
+            }
             if let EntryName::External(index) = name {
                 ensure!(
                     index == externals,
