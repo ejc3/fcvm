@@ -1,0 +1,156 @@
+/* Pages mode. A page of its own over the wall's ground, scrolling inside itself (the body does
+   not), with the wall's rules: text 14 px or more at 4.5:1, controls 44 px. fcvm keeps the wall's
+   blue; Kitesurf is a green of its own (no other company's colours). Wide screens put the halves
+   either side of the centre; narrow ones put the centre first and each page's two tiles side by
+   side in one row. */
+
+.pages-page {
+  --fcvm: #7cc4ff;
+  --kitesurf: #7fdc8f;
+  --p-bg: #0b0d10;
+  --p-tile: #13161b;
+  --p-track: #262c35;
+  position: fixed;
+  inset: 0;
+  z-index: 1;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--p-bg);
+  color: var(--text);
+  padding: 0 24px 40px;
+}
+
+.pages-page .top-bar { padding: 0; }
+.pages-title { font-size: 22px; font-weight: 600; line-height: 1.2; letter-spacing: -0.01em; margin: 2px 0 6px; }
+.pg-what-is { max-width: 80ch; margin: 0 0 14px; padding: 12px 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); display: flex; flex-direction: column; gap: 8px; font-size: 15px; }
+.pages-landing { max-width: 110ch; font-size: 15px; color: var(--muted); margin-bottom: 12px; }
+.pages-landing .narrow { display: none; }
+.pages-sleep { margin-bottom: 12px; }
+.pages-empty { margin: 16px 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); max-width: 72ch; }
+
+/* ---- the overlay and the transforms ----------------------------------------------------- */
+
+.pg-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-bottom: 10px; }
+.pg-write { display: flex; gap: 8px; flex: 1 1 300px; max-width: 460px; }
+.pg-write input { flex: 1; min-width: 0; min-height: 44px; padding: 0 12px; border-radius: 8px; border: 1px solid var(--control); background: var(--bg); font-size: 16px; }
+.pg-write input::placeholder { color: var(--dim); }
+.pg-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.pg-group-head { font-size: 14px; color: var(--muted); margin-right: 2px; }
+.pg-transform { padding: 0 12px; }
+.pg-note, .pg-refused { flex-basis: 100%; font-size: 14px; color: var(--muted); }
+.pg-refused { color: var(--refused); }
+.pg-band { margin: 0 0 12px; padding: 8px 14px; border-radius: 8px; border: 1px solid #5a4d16; background: #1d1a0c; color: #ffe9a6; font: 500 15px var(--sans); overflow-wrap: anywhere; }
+
+/* ---- the wall ------------------------------------------------------------------------------- */
+
+.pages-wall { display: grid; grid-template-columns: minmax(0, 1fr) minmax(250px, 290px) minmax(0, 1fr); gap: 20px; align-items: start; }
+.pg-half { min-width: 0; }
+.pg-half-head { margin-bottom: 10px; border-bottom: 2px solid var(--c, var(--line)); padding-bottom: 8px; position: relative; }
+.pg-half[data-side="fcvm"] { --c: var(--fcvm); }
+.pg-half[data-side="kitesurf"] { --c: var(--kitesurf); }
+.pg-half-head h2 { font: 600 17px var(--mono); color: var(--c); }
+.pg-half-line { font-size: 15px; color: var(--text); }
+.pg-not-applied { font-size: 14px; color: var(--muted); margin-top: 2px; }
+.pg-setup-link { margin-top: 2px; min-height: 32px; padding: 0; border: 0; background: none; color: var(--text); font-size: 15px; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+.pg-setup { margin: 6px 0 0; padding: 8px 12px 8px 26px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); font-size: 14px; display: flex; flex-direction: column; gap: 2px; }
+.pg-setup li { overflow-wrap: anywhere; }
+
+.pg-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px 10px; }
+.pg-cell { min-width: 0; }
+.pg-tile { min-width: 0; }
+/* A page's name may take two lines: the TodoMVC pages differ only at their ends. */
+.pg-tile-head { display: flex; align-items: flex-start; min-height: 40px; }
+.pg-name { min-width: 0; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: break-word; font-size: 14px; line-height: 20px; color: var(--text); text-decoration: none; }
+.pg-name:hover { text-decoration: underline; }
+/* The meter sits on its own plate in the screenshot's corner, so the name has the tile's width. */
+.pg-meter { position: absolute; top: 4px; right: 4px; z-index: 1; font: 600 14px var(--mono); color: var(--c); padding: 0 5px; border-radius: 4px; background: rgba(11, 13, 16, 0.86); }
+.pg-meter.filled { background: var(--c); color: #0b0d10; }
+.pg-shot { position: relative; aspect-ratio: 16 / 9; border-radius: 4px; overflow: hidden; background: var(--p-tile); border: 1px solid var(--line); }
+.pg-shot img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: top; }
+.pg-shot.dim img { opacity: 0.35; }
+.pg-status { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; padding: 28px 6px 6px; text-align: center; font-size: 14px; line-height: 1.25; color: var(--text); background: rgba(11, 13, 16, 0.72); }
+.pg-status .clock { font: 600 15px var(--mono); }
+.pg-status .age { color: var(--muted); }
+.pg-tile[data-status^="No screenshot"] .pg-shot { border-color: var(--refused); }
+.pg-strip { display: block; width: 100%; height: 14px; margin-top: 3px; background: var(--p-track); border-radius: 2px; }
+.pg-strip .ok rect { fill: var(--c); }
+.pg-strip .ok .peg { fill: #ffffff; }
+.pg-strip .skipped { fill: none; stroke: var(--dim); stroke-width: 0.3; }
+.pg-strip .failed line { stroke: var(--refused); stroke-width: 0.6; }
+.pg-count { display: flex; justify-content: space-between; gap: 6px; font: 400 14px var(--mono); color: var(--muted); margin-top: 2px; }
+.pg-count .failed { color: var(--refused); }
+.pg-key { margin: 0; padding: 8px 10px; border: 1px dashed var(--line); border-radius: 6px; font-size: 14px; color: var(--muted); align-self: start; }
+
+/* ---- the centre ------------------------------------------------------------------------------ */
+
+.pg-centre { display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); position: sticky; top: 8px; }
+.pg-live { font-size: 15px; }
+.pg-centre-status { font-size: 15px; color: var(--text); }
+.pg-centre-status .age { color: var(--muted); }
+.pg-withheld { font-size: 15px; color: var(--refused); }
+/* Two columns, fcvm then Kitesurf; a figure's label is a row of its own above its two values. */
+.pg-heads, .pg-fig { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 2px 10px; align-items: baseline; }
+.pg-fig .label { grid-column: 1 / -1; }
+.pg-heads span { font: 600 14px var(--mono); }
+.pg-heads .fcvm, .pg-fig .fcvm, .pg-around .fcvm { color: var(--fcvm); }
+.pg-heads .kitesurf, .pg-fig .kitesurf, .pg-around .kitesurf { color: var(--kitesurf); }
+.pg-fig .label { font-size: 14px; color: var(--muted); }
+.pg-fig .v { font: 600 17px var(--mono); }
+.pg-fig.small span { font-size: 14px; display: flex; flex-direction: column; overflow-wrap: anywhere; }
+.pg-fig.small .backoff { color: var(--muted); }
+.pg-fig.big .v { font-size: 26px; }
+.pg-fig.big .of { grid-column: 1 / -1; font-size: 14px; color: var(--muted); }
+.pg-around p { font-size: 14px; }
+.pg-failed { font: 400 14px var(--mono); color: var(--muted); }
+.pg-curves { margin: 0; }
+.pg-curves .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.pg-curve { width: 100%; height: 48px; background: var(--p-track); border-radius: 4px; }
+.pg-curve polyline { fill: none; stroke-width: 1.4; vector-effect: non-scaling-stroke; }
+.pg-curve[data-side="fcvm"] polyline.rate { stroke: var(--fcvm); }
+.pg-curve[data-side="kitesurf"] polyline.rate { stroke: var(--kitesurf); }
+.pg-curve polyline.time { stroke: var(--text); stroke-dasharray: 3 2; }
+.pg-curve.waiting { margin: 0; display: flex; align-items: center; padding: 4px 6px; font-size: 14px; color: var(--muted); }
+.pg-curves figcaption { font-size: 14px; color: var(--muted); margin-top: 4px; }
+.pg-legend { margin: 0; padding-left: 18px; font-size: 14px; color: var(--muted); display: flex; flex-direction: column; gap: 4px; }
+
+/* ---- under the wall --------------------------------------------------------------------------- */
+
+.pg-reference { margin-top: 28px; padding-top: 16px; border-top: 1px solid var(--line); max-width: 720px; }
+.pg-reference h2 { font-size: 17px; font-weight: 600; margin-bottom: 4px; }
+.pg-not-live { font-size: 15px; color: var(--muted); margin-bottom: 12px; }
+.pg-no-run { font-size: 15px; }
+.pg-reference a { color: var(--fcvm-soft, var(--text)); text-underline-offset: 3px; }
+.pg-reference table { width: 100%; border-collapse: collapse; font-size: 15px; }
+.pg-reference caption { caption-side: top; text-align: left; padding-bottom: 8px; }
+.pg-reference caption .cap { display: block; font-weight: 600; }
+.pg-reference caption .sub { display: block; font-size: 14px; color: var(--muted); overflow-wrap: anywhere; }
+.pg-reference th, .pg-reference td { text-align: right; padding: 6px 8px; border-top: 1px solid var(--line); font-family: var(--mono); }
+.pg-reference td { white-space: nowrap; }
+.pg-reference thead th, .pg-reference thead td { border-top: 0; }
+.pg-reference tbody th { text-align: left; font-family: var(--sans); font-weight: 400; color: var(--muted); }
+.pg-reference th.fcvm { color: var(--fcvm); }
+.pg-reference th.kitesurf { color: var(--kitesurf); }
+.pg-hosted { margin-top: 10px; font-size: 14px; color: var(--muted); }
+
+/* ---- narrow: the centre first, each page's two tiles in one row ------------------------------- */
+
+@media (max-width: 1000px) {
+  .pages-wall { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; }
+  .pg-centre { grid-column: 1 / -1; grid-row: 1; position: static; }
+  .pg-half, .pg-tiles { display: contents; }
+  .pg-half-head { grid-row: 2; grid-column: var(--col); margin-bottom: 0; }
+  .pg-cell { grid-row: var(--r); grid-column: var(--col); }
+}
+@media (max-width: 700px) {
+  .pages-page { padding: 0 12px 28px; }
+  .pages-page .top-bar { padding: 4px 0 0; margin: 0 -4px; }
+}
+@media (max-width: 600px) {
+  .pages-title { font-size: 19px; }
+  .pages-landing .wide { display: none; }
+  .pages-landing .narrow { display: inline; }
+  .pg-write { flex-basis: 100%; max-width: none; }
+  .pg-half-head h2 { font-size: 15px; }
+  .pg-half-line { font-size: 14px; }
+}

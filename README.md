@@ -196,6 +196,21 @@ set once through a memory server and tears the clone down, which records the pag
 restore touches. The first restore that follows replays them instead of faulting each one
 in. `--no-record-working-set` skips that restore.
 
+The VM a `prepare` boots runs without dirty page tracking and asks for the host's
+transparent huge pages, so a guest that writes much of its memory gets it faster. Restores
+of the snapshot use 4 KiB pages, as any other restore does. The host's
+`/sys/kernel/mm/transparent_hugepage/enabled` has to be `madvise` or `always`. The VM can
+take more host memory while it runs, because a 2 MiB page is taken whole.
+
+The gain depends on the host's free memory being in 2 MiB blocks, and a host that has just
+copied and unpacked images has few: its page cache is full. On a host that runs nothing
+else, empty the cache and let a huge page fault gather free memory before the `prepare`:
+
+```bash
+sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
+echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/defrag
+```
+
 A `prepare` whose image import is already in the cache, from a `podman run` of the same
 image and VM shape, restores that pre-start snapshot instead of booting cold, then waits
 for healthy as a cold `prepare` does. `--health-check` is not part of that snapshot's
@@ -399,6 +414,28 @@ Host services are reachable from VMs via pasta gateways: `10.0.2.2` (IPv4) and `
 - The guest's echo requests go out through unprivileged ping sockets, which the host's `net.ipv4.ping_group_range` must allow for the user running fcvm (it covers IPv6 too). A host whose range excludes that user drops them, and fcvm logs one warning naming the sysctl; `sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"` allows every group.
 - `--publish` works as under pasta, with fcvm forwarding the ports instead of pasta. fcvm listens on the mapping's host address (the VM's loopback address when it names none) and reaches the guest through sockets the namespace holder makes in the namespace: a connection per TCP client connection, and for UDP a socket per client address, which closes after 180 s with no datagram either way (at most 4,096 a port). The guest sees each client come from the bridge, `10.0.2.1`, or `fd00::1` for a mapping on an IPv6 address. `--publish-limit-per-source` applies to the TCP mappings, as in routed mode.
 - The namespace pool (below) lends TUN namespaces when it is started with `--rootless-stack tun` (or `FCVM_ROOTLESS_STACK=tun`). A clone in a pooled namespace runs its own forwarder, as one that built its namespace does.
+
+#### Limiting which host ports a guest reaches (`--host-loopback-ports`)
+
+A rootless guest reaches every service the host runs, on the gateways and on the host's own addresses. `--host-loopback-ports` limits it to the ports you name, for a guest that runs code you do not trust:
+
+```bash
+fcvm podman run --name ci --rootless-stack tun --host-loopback-ports 8080,9000 <image>
+```
+
+- The guest reaches the listed ports of the host's loopback at `10.0.2.2` and `fd00::2`, over TCP and UDP. An empty list (`--host-loopback-ports ""`) allows none. Without the option nothing is limited.
+- Everything else that is this host is refused, on listed ports too: other ports at the gateways, `127.0.0.1`, `::1`, `0.0.0.0` and their IPv4-mapped forms, and every address the host's routing tables call local. Broadcast, multicast and anycast addresses, and ICMP echo to the host, are refused as well, and so is an address whose route lookup fails. Every address outside the host stays reachable, and some of those lead back to the same machine (below).
+- fcvm decides once for each TCP connection and each UDP or echo flow, when it opens the host socket. An address the host gains later is refused to new ones; a connection or flow that is already open to it keeps going until it ends. Root in the guest gains nothing by removing the guest's redirect rules or by writing its own frames to the egress proxy.
+- It needs `--network rootless --rootless-stack tun`. pasta opens the guest's host sockets itself, and in bridged and routed mode the host's kernel forwards the guest's packets, so fcvm refuses to start a limited VM there.
+- A VM's limit goes into its snapshots. `fcvm snapshot run` applies the recorded limit, or in its place a list you give it, wider or narrower. It cannot lift the limit, and it refuses to restore a limited snapshot on the default pasta stack. `podman run` always applies its own limit, also when it starts from a cached snapshot. An older fcvm refuses to restore a limited snapshot and to snapshot a limited VM, if it is from 2026-10-23 or later; one from before that restores the snapshot without the limit.
+- Name every host service the guest needs, such as a proxy on the host's loopback. `podman run` and `snapshot run` refuse to start with a list that leaves out a `--forward-localhost` port. A snapshot's guest keeps the ports its source forwarded, so to leave one out, restore a snapshot of a VM run without it. They also refuse a list that keeps the guest from every DNS server it would use, which are the first three it gets. A clone that reboots gets its host's servers of that moment, and stops with a warning when the list refuses those. A guest whose host names no resolver asks `10.0.2.2`; for that, or for `--dns 10.0.2.2`, list 53.
+
+"This host" means the addresses of the network namespace fcvm runs in, and fcvm judges the address the guest names. The guest can still reach these, on any port, unless the host's own firewall stops it:
+
+- the parent machine, at its own address, when fcvm runs in a container or a VM;
+- other containers and VMs on this machine, at their addresses on its bridge, which the host has an ordinary route to;
+- this host itself, at a public address that a NAT outside it maps back to it;
+- wherever a NAT rule or a BPF `connect` program on the host sends a connection, because that runs after the check.
 
 #### Recycled namespaces (`fcvm netpool serve`)
 

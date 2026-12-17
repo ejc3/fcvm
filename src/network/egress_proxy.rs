@@ -37,6 +37,8 @@ use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+use super::HostLoopbackPorts;
+
 /// Vsock port for egress proxy (must match fc-agent/src/vsock.rs EGRESS_PROXY_PORT).
 pub const VSOCK_EGRESS_PROXY_PORT: u32 = 52000;
 
@@ -246,8 +248,13 @@ type StreamSender = mpsc::Sender<(u8, Vec<u8>)>;
 ///
 /// Listens on the Firecracker vsock Unix socket path for the guest's
 /// single multiplexed connection. Each accepted connection runs a
-/// multiplexed session handling many TCP streams.
-pub async fn run_egress_proxy(vsock_socket_path: &Path) -> Result<()> {
+/// multiplexed session handling many TCP streams. `limit` is the VM's
+/// `--host-loopback-ports`, asked before each connection is opened.
+pub async fn run_egress_proxy(
+    vsock_socket_path: &Path,
+    limit: Option<HostLoopbackPorts>,
+) -> Result<()> {
+    let limit = limit.map(Arc::new);
     let socket_path = format!("{}_{VSOCK_EGRESS_PROXY_PORT}", vsock_socket_path.display());
 
     // Remove stale socket if it exists
@@ -262,8 +269,9 @@ pub async fn run_egress_proxy(vsock_socket_path: &Path) -> Result<()> {
         match listener.accept().await {
             Ok((stream, _)) => {
                 info!("egress proxy: new multiplexed session");
+                let limit = limit.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = handle_mux_session(stream).await {
+                    if let Err(e) = handle_mux_session(stream, limit).await {
                         debug!(error = %e, "egress proxy session ended");
                     }
                 });
@@ -309,7 +317,10 @@ fn parse_open_payload(payload: &[u8]) -> Option<(IpAddr, u16)> {
 
 /// Handle a single multiplexed vsock session.
 /// Reads frames, dispatches to per-stream handlers, relays to real TCP destinations.
-async fn handle_mux_session(vsock_stream: UnixStream) -> Result<()> {
+async fn handle_mux_session(
+    vsock_stream: UnixStream,
+    limit: Option<Arc<HostLoopbackPorts>>,
+) -> Result<()> {
     let registry = ActivityRegistry::default();
     let scan_registry = registry.clone();
     let stall_scan = tokio::spawn(async move {
@@ -325,14 +336,18 @@ async fn handle_mux_session(vsock_stream: UnixStream) -> Result<()> {
             }
         }
     });
-    let result = relay_mux_session(vsock_stream, registry).await;
+    let result = relay_mux_session(vsock_stream, registry, limit).await;
     stall_scan.abort();
     result
 }
 
 /// Read frames from one vsock session, dispatch them to per-stream handlers, and relay to
 /// the real TCP destinations, recording each stream in `registry`.
-async fn relay_mux_session(vsock_stream: UnixStream, registry: ActivityRegistry) -> Result<()> {
+async fn relay_mux_session(
+    vsock_stream: UnixStream,
+    registry: ActivityRegistry,
+    limit: Option<Arc<HostLoopbackPorts>>,
+) -> Result<()> {
     let (writer_tx, mut writer_rx) = mpsc::channel::<Vec<u8>>(WRITER_CHANNEL_CAPACITY);
 
     let (vsock_read, vsock_write) = vsock_stream.into_split();
@@ -409,8 +424,11 @@ async fn relay_mux_session(vsock_stream: UnixStream, registry: ActivityRegistry)
                 ));
                 registry.lock().unwrap().insert(stream_id, activity.clone());
                 let registry = registry.clone();
+                let limit = limit.clone();
                 tokio::spawn(async move {
-                    handle_stream(stream_id, dest_ip, dest_port, stream_rx, wtx, &activity).await;
+                    let dest = SocketAddr::new(dest_ip, dest_port);
+                    let limit = limit.as_deref();
+                    handle_stream(stream_id, dest, limit, stream_rx, wtx, &activity).await;
                     let mut open = registry.lock().unwrap();
                     // A stream id the guest has reused since names another stream.
                     if open
@@ -464,7 +482,18 @@ pub fn host_destination(dest: IpAddr) -> IpAddr {
 /// a guest connection through this proxy is accepted before the host side dials, so the
 /// guest cannot see a refusal and retry the IPv6 gateway itself, as fc-agent's
 /// `--forward-localhost` relay does under pasta. The IPv6 gateway is ::1 alone.
-async fn connect_destination(dest_ip: IpAddr, dest_port: u16) -> Result<TcpStream> {
+///
+/// A destination `limit` refuses is not dialed.
+async fn connect_destination(
+    dest: SocketAddr,
+    limit: Option<&HostLoopbackPorts>,
+) -> Result<TcpStream> {
+    let (dest_ip, dest_port) = (dest.ip(), dest.port());
+    if let Some(limit) = limit {
+        if let Err(why) = limit.check(dest_ip, Some(dest_port)) {
+            anyhow::bail!("refused by --host-loopback-ports: {why}");
+        }
+    }
     if dest_ip == IpAddr::V4(super::pasta::GUEST_GATEWAY_V4) {
         return super::tcp_proxy::connect_host_loopback(dest_port).await;
     }
@@ -474,8 +503,8 @@ async fn connect_destination(dest_ip: IpAddr, dest_port: u16) -> Result<TcpStrea
 /// Handle a single TCP stream: connect to destination, relay DATA frames.
 async fn handle_stream(
     stream_id: u32,
-    dest_ip: IpAddr,
-    dest_port: u16,
+    dest: SocketAddr,
+    limit: Option<&HostLoopbackPorts>,
     mut stream_rx: mpsc::Receiver<(u8, Vec<u8>)>,
     writer_tx: mpsc::Sender<Vec<u8>>,
     activity: &Arc<StreamActivity>,
@@ -487,7 +516,7 @@ async fn handle_stream(
     // has closed the connection. Dropping the connect closes the socket, which would
     // otherwise send SYNs until the kernel gave up. The end of the session does the same.
     let connected = tokio::select! {
-        connected = connect_destination(dest_ip, dest_port) => connected,
+        connected = connect_destination(dest, limit) => connected,
         _ = stream_rx.recv() => {
             debug!(stream_id, "egress proxy: the guest ended the stream during the connect");
             return;
@@ -498,7 +527,7 @@ async fn handle_stream(
         Err(e) => {
             warn!(
                 stream_id,
-                dest = %format!("{}:{}", dest_ip, dest_port),
+                %dest,
                 error = %e,
                 "egress proxy: TCP connect failed"
             );
@@ -629,6 +658,67 @@ mod tests {
         (header[4], payload)
     }
 
+    /// An OPEN payload for `dest`.
+    fn open_payload(dest: SocketAddr) -> Vec<u8> {
+        let mut open = match dest.ip() {
+            IpAddr::V4(ip) => [&[AF_INET][..], &ip.octets()].concat(),
+            IpAddr::V6(ip) => [&[AF_INET6][..], &ip.octets()].concat(),
+        };
+        open.extend(dest.port().to_be_bytes());
+        open
+    }
+
+    /// With --host-loopback-ports, a guest that writes its own frames to the proxy reaches a
+    /// listed port through the gateway and nothing else of this host's: not another port, and
+    /// not a listed one by a loopback address or an address of the host. The service listens on
+    /// every address, so each refusal is the limit's; without the limit all of them connect.
+    #[tokio::test]
+    async fn a_limited_guest_opens_only_a_listed_port_through_the_gateway() {
+        let listener = tokio::net::TcpListener::bind("[::]:0").await.unwrap();
+        let listed = listener.local_addr().unwrap().port();
+        let other = tokio::net::TcpListener::bind("[::]:0").await.unwrap();
+        let unlisted = other.local_addr().unwrap().port();
+        let own = nix::ifaddrs::getifaddrs()
+            .unwrap()
+            .filter_map(|interface| interface.address)
+            .filter_map(|address| match address.as_sockaddr_in6() {
+                Some(v6) => Some(IpAddr::V6(v6.ip())),
+                None => address.as_sockaddr_in().map(|v4| IpAddr::V4(v4.ip())),
+            })
+            // Link-local needs a scope, which an OPEN frame does not carry.
+            .filter(|ip| !matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local()))
+            .map(|ip| SocketAddr::new(ip, listed));
+        let mut refused: Vec<SocketAddr> = own.collect();
+        for text in ["127.0.0.1", "::1", "::ffff:127.0.0.1", "0.0.0.0", "::"] {
+            refused.push(SocketAddr::new(text.parse().unwrap(), listed));
+        }
+        refused.push(SocketAddr::new("10.0.2.2".parse().unwrap(), unlisted));
+        let gateway = SocketAddr::new("10.0.2.2".parse().unwrap(), listed);
+
+        for limit in [None, Some(listed.to_string().parse().unwrap())] {
+            let limited = limit.is_some();
+            let (mut guest, host) = UnixStream::pair().unwrap();
+            let registry = ActivityRegistry::default();
+            let session = tokio::spawn(relay_mux_session(host, registry, limit.map(Arc::new)));
+            for (id, dest) in refused.iter().chain([&gateway]).enumerate() {
+                let open = frame(id as u32, FRAME_OPEN, &open_payload(*dest));
+                guest.write_all(&open).await.unwrap();
+                let expected = if limited && *dest != gateway {
+                    FRAME_OPEN_FAIL
+                } else {
+                    FRAME_OPEN_OK
+                };
+                assert_eq!(
+                    read_frame(&mut guest).await.0,
+                    expected,
+                    "{dest}, limited: {limited}"
+                );
+            }
+            drop(guest);
+            let _ = session.await;
+        }
+    }
+
     /// A request the guest sends in two DATA frames reaches the destination without waiting
     /// for the destination to acknowledge the first: each frame is written to the
     /// destination's socket as it arrives.
@@ -638,7 +728,7 @@ mod tests {
         let destination = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = destination.local_addr().unwrap().port();
         let (mut guest, host) = UnixStream::pair().unwrap();
-        let session = tokio::spawn(relay_mux_session(host, ActivityRegistry::default()));
+        let session = tokio::spawn(relay_mux_session(host, ActivityRegistry::default(), None));
         let mut open = vec![AF_INET, 127, 0, 0, 1];
         open.extend(port.to_be_bytes());
         guest.write_all(&frame(9, FRAME_OPEN, &open)).await.unwrap();
@@ -689,7 +779,7 @@ mod tests {
         }
         let (mut guest, host) = UnixStream::pair().unwrap();
         let registry = ActivityRegistry::default();
-        let session = tokio::spawn(relay_mux_session(host, registry.clone()));
+        let session = tokio::spawn(relay_mux_session(host, registry.clone(), None));
         let mut open = vec![AF_INET, 127, 0, 0, 1];
         open.extend(addr.port().to_be_bytes());
         guest.write_all(&frame(5, FRAME_OPEN, &open)).await.unwrap();
@@ -721,7 +811,7 @@ mod tests {
         let port = destination.local_addr().unwrap().port();
         let (mut guest, host) = UnixStream::pair().unwrap();
         let registry = ActivityRegistry::default();
-        let session = tokio::spawn(relay_mux_session(host, registry.clone()));
+        let session = tokio::spawn(relay_mux_session(host, registry.clone(), None));
 
         let mut open = vec![AF_INET, 127, 0, 0, 1];
         open.extend(port.to_be_bytes());
@@ -817,7 +907,7 @@ mod tests {
         let port = destination.local_addr().unwrap().port();
         let (mut guest, host) = UnixStream::pair().unwrap();
         let registry = ActivityRegistry::default();
-        let session = tokio::spawn(relay_mux_session(host, registry.clone()));
+        let session = tokio::spawn(relay_mux_session(host, registry.clone(), None));
 
         let mut open = vec![AF_INET, 127, 0, 0, 1];
         open.extend(port.to_be_bytes());

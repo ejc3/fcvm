@@ -65,6 +65,11 @@ pub const SNAPSHOT_NETWORK_BOUNDARY_VERSION: u32 = 1;
 /// is refused when it is loaded.
 pub const SNAPSHOT_CONTAINER_START_VERSION: u32 = 1;
 
+/// The same notification, in a snapshot whose VM had `--host-loopback-ports`. An fcvm from
+/// before that option would restore it without the limit, and refuses every version but
+/// [`SNAPSHOT_CONTAINER_START_VERSION`] (one from before #1161 reads no version).
+pub const SNAPSHOT_LIMITED_CONTAINER_START_VERSION: u32 = 2;
+
 /// Type of snapshot - distinguishes user-created from system-generated
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum SnapshotType {
@@ -145,8 +150,9 @@ pub struct SnapshotConfig {
     /// it must be rejected by the host before the VMM is started.
     pub network_boundary_version: u32,
     /// The container start notification version of the VM this snapshot was taken
-    /// from ([`SNAPSHOT_CONTAINER_START_VERSION`]). Required: a snapshot without it is
-    /// refused, see that constant.
+    /// from ([`SNAPSHOT_CONTAINER_START_VERSION`], or
+    /// [`SNAPSHOT_LIMITED_CONTAINER_START_VERSION`] with `metadata.host_loopback_ports`).
+    /// Required: a snapshot without it is refused, see the first constant.
     pub container_start_version: u32,
     /// Original VM lineage retained for disk redirects and diagnostics.
     /// When a VM is restored from cache/snapshot, its vmstate still references
@@ -283,6 +289,10 @@ pub struct SnapshotMetadata {
     /// Whether VM uses 2MB hugepage-backed memory
     #[serde(default)]
     pub hugepages: bool,
+    /// Whether the source VM's memory was advised for the host's transparent huge pages. The
+    /// VMM's state records that setting too, and a restore asks for 4 KiB memory instead.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_thp: bool,
     /// Extra disk images from the baseline VM (for clone disk-dir support)
     #[serde(default)]
     pub extra_disks: Vec<SnapshotExtraDisk>,
@@ -317,6 +327,11 @@ pub struct SnapshotMetadata {
     /// inherited by clones so routed mode re-establishes the host-side relay on restore
     #[serde(default)]
     pub forward_localhost: Vec<u16>,
+    /// The source's `--host-loopback-ports`, which `snapshot run` applies unless it is given
+    /// its own list. None, and absent from the file: the source reached every port and
+    /// address of its host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_loopback_ports: Option<crate::network::HostLoopbackPorts>,
     /// Network mode (bridged, rootless, routed) inherited by clones
     #[serde(default)]
     pub network_mode: crate::firecracker::FcNetworkMode,
@@ -859,10 +874,22 @@ pub(crate) fn parse_snapshot_config(name: &str, metadata_json: &[u8]) -> Result<
             missing_or_null.join(", ")
         );
     }
+    let limited = value
+        .pointer("/metadata/host_loopback_ports")
+        .is_some_and(|limit| !limit.is_null());
     match object
         .get("container_start_version")
         .filter(|version| !version.is_null())
     {
+        Some(version)
+            if version.as_u64() == Some(u64::from(SNAPSHOT_LIMITED_CONTAINER_START_VERSION)) =>
+        {
+            anyhow::ensure!(
+                limited,
+                "snapshot '{name}' is of a VM limited by --host-loopback-ports and does not \
+                 say to which ports; delete and recreate the snapshot"
+            );
+        }
         Some(version) if version.as_u64() == Some(u64::from(SNAPSHOT_CONTAINER_START_VERSION)) => {}
         Some(version) => anyhow::bail!(
             "snapshot '{name}' uses container start notification version {version} \
@@ -1128,7 +1155,7 @@ mod tests {
                 Some(serde_json::Value::Null),
                 "container_start_version missing",
             ),
-            ("future-version", Some(serde_json::json!(2)), "version 2"),
+            ("future-version", Some(serde_json::json!(3)), "version 3"),
         ] {
             let snapshot_dir = snapshots.join(name);
             tokio::fs::create_dir_all(&snapshot_dir).await.unwrap();
@@ -1213,6 +1240,7 @@ mod tests {
                 guest_thp_restore: false,
                 dns_override: None,
                 hugepages: false,
+                host_thp: false,
                 extra_disks: vec![],
                 pmem_devices: vec![],
                 nfs_shares: vec![],
@@ -1221,6 +1249,7 @@ mod tests {
                 port_mappings: vec![],
                 published_guest_ports: None,
                 forward_localhost: vec![],
+                host_loopback_ports: None,
                 network_mode: Default::default(),
                 ipv6_prefix: None,
                 tty: false,
@@ -1435,6 +1464,7 @@ mod tests {
                 guest_thp_restore: false,
                 dns_override: None,
                 hugepages: false,
+                host_thp: false,
                 extra_disks: vec![],
                 pmem_devices: vec![],
                 nfs_shares: vec![],
@@ -1443,6 +1473,7 @@ mod tests {
                 port_mappings: vec![],
                 published_guest_ports: None,
                 forward_localhost: vec![],
+                host_loopback_ports: None,
                 network_mode: Default::default(),
                 ipv6_prefix: None,
                 tty: false,
@@ -1540,6 +1571,7 @@ mod tests {
                     guest_thp_restore: false,
                     dns_override: None,
                     hugepages: false,
+                    host_thp: false,
                     extra_disks: vec![],
                     pmem_devices: vec![],
                     nfs_shares: vec![],
@@ -1548,6 +1580,7 @@ mod tests {
                     port_mappings: vec![],
                     published_guest_ports: None,
                     forward_localhost: vec![],
+                    host_loopback_ports: None,
                     network_mode: Default::default(),
                     ipv6_prefix: None,
                     tty: false,
@@ -1632,6 +1665,7 @@ mod tests {
                 guest_thp_restore: false,
                 dns_override: None,
                 hugepages: false,
+                host_thp: false,
                 extra_disks: vec![],
                 pmem_devices: vec![],
                 nfs_shares: vec![],
@@ -1640,6 +1674,7 @@ mod tests {
                 port_mappings: vec![],
                 published_guest_ports: None,
                 forward_localhost: vec![],
+                host_loopback_ports: None,
                 network_mode: Default::default(),
                 ipv6_prefix: None,
                 tty: false,
@@ -1849,6 +1884,7 @@ mod tests {
                 guest_thp_restore: false,
                 dns_override: None,
                 hugepages: false,
+                host_thp: false,
                 extra_disks: vec![],
                 pmem_devices: vec![],
                 nfs_shares: vec![],
@@ -1857,6 +1893,7 @@ mod tests {
                 port_mappings: vec![],
                 published_guest_ports: None,
                 forward_localhost: vec![],
+                host_loopback_ports: None,
                 network_mode: Default::default(),
                 ipv6_prefix: None,
                 tty: false,
@@ -2050,6 +2087,7 @@ mod tests {
             guest_thp_restore: false,
             dns_override: None,
             hugepages: false,
+            host_thp: false,
             extra_disks: vec![],
             pmem_devices: vec![],
             nfs_shares: vec![],
@@ -2058,6 +2096,7 @@ mod tests {
             port_mappings: vec![],
             published_guest_ports: None,
             forward_localhost: vec![],
+            host_loopback_ports: None,
             network_mode: Default::default(),
             ipv6_prefix: Some("2600:1f1c:494:201".to_string()),
             tty: false,

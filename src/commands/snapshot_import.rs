@@ -2893,12 +2893,12 @@ mod tests {
     async fn a_snapshot_of_another_version_is_refused() {
         let (fake, archive) = exported().await;
         let mut unpacked = Unpacked::of(&archive);
-        unpacked.edit_config(|config| config.container_start_version = 2);
+        unpacked.edit_config(|config| config.container_start_version = 3);
 
         let message = refusal(&fake, &host_of(&fake), unpacked.pack()).await;
 
         assert!(
-            message.contains("uses container start notification version 2"),
+            message.contains("uses container start notification version 3"),
             "{message}"
         );
     }
