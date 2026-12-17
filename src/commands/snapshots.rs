@@ -688,23 +688,16 @@ mod tests {
     /// A snapshot whose fc-agent this fcvm cannot serve is refused for a restore only: its
     /// error tells the user to delete it, so `snapshots delete` and `prune` have to accept it.
     #[tokio::test]
-    async fn a_snapshot_with_other_volume_messages_can_be_removed_but_not_restored() {
+    async fn a_snapshot_with_other_protocols_can_be_removed_but_not_restored() {
         let root = tempfile::tempdir().unwrap();
         let manager = SnapshotManager::new(root.path().to_path_buf());
         let mut old = cache_snapshot("old", "vm-old");
-        old.volume_messages_version = None;
-        old.metadata.volumes = vec![crate::storage::snapshot::SnapshotVolumeConfig {
-            host_path: "/host/data".into(),
-            guest_path: "/guest/data".to_string(),
-            read_only: true,
-            vsock_port: 5000,
-            portable: false,
-        }];
+        old.guest_protocols = None;
         manager.save_snapshot(old).await.unwrap();
 
         let refusal = manager.load_snapshot_for_restore("old").await.unwrap_err();
         assert!(
-            format!("{refusal:#}").contains("/guest/data"),
+            format!("{refusal:#}").contains("guest_protocols missing"),
             "{refusal:#}"
         );
         manager.load_snapshot("old").await.unwrap();
@@ -714,18 +707,18 @@ mod tests {
         assert!(!root.path().join("old").exists());
     }
 
-    /// A snapshot taken of a clone copies the version from the clone's state, so the state must
-    /// hold that of the agent in the clone, not this fcvm's.
+    /// A snapshot taken of a clone copies the versions from the clone's state, so the state must
+    /// hold those of the agent in the clone, not this fcvm's.
     #[test]
-    fn a_clone_keeps_the_volume_messages_of_the_agent_it_runs() {
-        const OURS: u32 = fuse_pipe::protocol::VOLUME_MESSAGES_VERSION;
+    fn a_clone_keeps_the_protocols_of_the_agent_it_runs() {
+        let ours = crate::guest_protocols::ours();
         let mut config = cache_snapshot("source", "vm-source");
-        for version in [None, Some(OURS - 1), Some(OURS)] {
-            config.volume_messages_version = version;
+        for theirs in [None, Some(Default::default()), Some(ours.clone())] {
+            config.guest_protocols = theirs.clone();
             config.kind = crate::storage::SnapshotKind::Full;
-            assert_eq!(config.clone_volume_messages_version(), version);
+            assert_eq!(config.clone_guest_protocols(), theirs);
             config.kind = crate::storage::SnapshotKind::DiskOnly;
-            assert_eq!(config.clone_volume_messages_version(), Some(OURS));
+            assert_eq!(config.clone_guest_protocols(), Some(ours.clone()));
         }
     }
 
