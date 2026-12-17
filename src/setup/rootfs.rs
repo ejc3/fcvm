@@ -3419,7 +3419,6 @@ async fn boot_vm_for_setup(
                 true,
                 false,
                 crate::commands::common::firecracker_drive_queue(&firecracker_bin),
-                crate::commands::common::firecracker_takes_discard(&firecracker_bin),
             ),
         )
         .await?;

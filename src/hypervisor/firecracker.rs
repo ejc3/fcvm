@@ -31,8 +31,6 @@ pub struct FirecrackerBackend {
     pci_transport: bool,
     /// Where the spawned binary serves a drive's queue, read from its version at spawn.
     drive_queue: api::DriveQueue,
-    /// The spawned binary takes a drive's `discard`, read from its version at spawn.
-    drive_discard: bool,
 }
 
 impl FirecrackerBackend {
@@ -48,7 +46,6 @@ impl FirecrackerBackend {
             vsock_path: None,
             pci_transport: false,
             drive_queue: api::DriveQueue::VmmThread,
-            drive_discard: false,
         }
     }
 
@@ -61,7 +58,6 @@ impl FirecrackerBackend {
             vsock_path: None,
             pci_transport: false,
             drive_queue: api::DriveQueue::VmmThread,
-            drive_discard: false,
         }
     }
 
@@ -124,7 +120,6 @@ impl Hypervisor for FirecrackerBackend {
         }
         self.pci_transport = crate::gpu::pci_transport_enabled(spec.extra_args.as_deref());
         self.drive_queue = crate::commands::common::firecracker_drive_queue(&spec.binary);
-        self.drive_discard = crate::commands::common::firecracker_takes_discard(&spec.binary);
         self.vm
             .start(&spec.binary, None, spec.extra_args.as_deref())
             .await
@@ -176,7 +171,6 @@ impl Hypervisor for FirecrackerBackend {
                 track_dirty,
                 self.pci_transport,
                 self.drive_queue,
-                self.drive_discard,
             )
             .await
     }
@@ -192,7 +186,6 @@ impl Hypervisor for FirecrackerBackend {
                     drive.is_root_device,
                     drive.is_read_only,
                     self.drive_queue,
-                    self.drive_discard,
                 ),
             )
             .await
