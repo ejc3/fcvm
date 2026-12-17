@@ -49,7 +49,9 @@
 //!
 //! # Memory and buffering
 //!
-//! Data is copied through one buffer of [`CHUNK`] bytes. Format 1.0 puts a file's whole map
+//! The writer reads a file's data with up to [`READERS`] threads, each of which has
+//! [`PIECES_READY`] pieces of [`CHUNK`] bytes ready for the thread that writes them in order.
+//! Another thread computes the digest. Format 1.0 puts a file's whole map
 //! before its data, so both sides hold the map: 16 bytes per data run, capped at
 //! [`MAX_RUNS`]. An archive carries at most [`MAX_ENTRIES`] files.
 //!
@@ -73,7 +75,7 @@ use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -113,6 +115,12 @@ pub const CHUNK: usize = 1 << 20;
 /// file. A reader holds at most twice this many buffers of [`CHUNK`] bytes and the few the
 /// three threads have in hand.
 const PIECES_AHEAD: usize = 8;
+
+/// How many threads of an [`ArchiveWriter`] read a file's data.
+const READERS: usize = 8;
+
+/// How many pieces each of them has ready before it waits for the writer.
+const PIECES_READY: usize = 2;
 
 const BLOCK: usize = 512;
 const BLOCK_U64: u64 = BLOCK as u64;
@@ -357,6 +365,127 @@ impl Drop for Piece {
         self.home.lock().push(std::mem::take(&mut self.bytes));
     }
 }
+
+/// A stretch of one data run, in a [`Loaded`] piece.
+struct Stretch {
+    /// Where it lies in the file.
+    offset: u64,
+    len: usize,
+    /// The run, when this is its start.
+    starts: Option<Run>,
+}
+
+/// The next bytes of an entry's data, as many as [`CHUNK`] unless they are its last. They
+/// are of one run or of several, back to back as the archive stores them.
+struct Loaded {
+    piece: Piece,
+    len: usize,
+    stretches: Vec<Stretch>,
+}
+
+impl Loaded {
+    /// Every stretch with its bytes, in file order.
+    fn stretches(&self) -> impl Iterator<Item = (&Stretch, &[u8])> {
+        let mut at = 0;
+        self.stretches.iter().map(move |stretch| {
+            let bytes = &self.piece.bytes[at..at + stretch.len];
+            at += stretch.len;
+            (stretch, bytes)
+        })
+    }
+}
+
+/// A place in the data of a file's runs, laid end to end.
+struct DataCursor<'a> {
+    /// The runs from the one the place is in.
+    runs: &'a [Run],
+    /// How far into that run it is.
+    into: u64,
+}
+
+impl DataCursor<'_> {
+    /// Go on by `bytes`, or to the end, and tell `each` what was passed: the offset in the
+    /// file, the length, and the run when its start was passed.
+    fn pass(&mut self, mut bytes: u64, mut each: impl FnMut(u64, u64, Option<Run>)) {
+        while bytes > 0 {
+            let Some(&run) = self.runs.first() else {
+                return;
+            };
+            let count = bytes.min(run.len - self.into);
+            each(
+                run.offset + self.into,
+                count,
+                (self.into == 0).then_some(run),
+            );
+            bytes -= count;
+            self.into += count;
+            if self.into == run.len {
+                self.runs = &self.runs[1..];
+                self.into = 0;
+            }
+        }
+    }
+}
+
+/// Read every `readers`th piece of the data of `runs`, from the one numbered `first`, and
+/// send each to `ready`. Ends early once the receiver is gone, or with the first error.
+fn read_pieces(
+    name: &str,
+    file: &File,
+    runs: &[Run],
+    (first, readers): (usize, usize),
+    buffers: &Buffers,
+    read: &AtomicU64,
+    ready: &SyncSender<Result<Loaded>>,
+) {
+    let mut cursor = DataCursor { runs, into: 0 };
+    let mut others = first;
+    loop {
+        cursor.pass((others * CHUNK) as u64, |_, _, _| ());
+        others = readers - 1;
+        let mut stretches = Vec::new();
+        cursor.pass(CHUNK as u64, |offset, count, starts| {
+            stretches.push(Stretch {
+                offset,
+                // At most CHUNK.
+                len: count as usize,
+                starts,
+            });
+        });
+        if stretches.is_empty() {
+            return;
+        }
+        let mut piece = buffers.take();
+        let mut len = 0;
+        let loaded = stretches
+            .iter()
+            .try_for_each(
+                |&Stretch {
+                     offset, len: count, ..
+                 }| {
+                    file.read_exact_at(&mut piece.bytes[len..len + count], offset)
+                        .with_context(|| {
+                            format!("reading {count} bytes of {name} at offset {offset}")
+                        })?;
+                    read.fetch_add(count as u64, Ordering::Relaxed);
+                    len += count;
+                    Ok(())
+                },
+            )
+            .map(|()| Loaded {
+                piece,
+                len,
+                stretches,
+            });
+        let failed = loaded.is_err();
+        if ready.send(loaded).is_err() || failed {
+            return;
+        }
+    }
+}
+
+/// What a caller of [`ArchiveWriter::append_external_with`] is shown.
+type ShowPiece<'a> = &'a mut (dyn FnMut(u64, &[u8]) -> Result<()> + Send);
 
 /// What the digest thread is given, in archive order.
 enum DigestStep {
@@ -904,7 +1033,6 @@ pub struct ArchiveWriter<W: Write> {
     /// The largest size written into a header's size field; a larger one is written as 0
     /// and read from the pax `size` record. Lower only in tests.
     header_size_limit: u64,
-    buf: Vec<u8>,
     /// The bytes of file data read so far, over every file appended.
     data_read: u64,
     failed: bool,
@@ -938,7 +1066,6 @@ impl<W: Write> ArchiveWriter<W> {
             externals_written: 0,
             created,
             header_size_limit,
-            buf: vec![0; CHUNK],
             data_read: 0,
             failed: false,
         };
@@ -986,25 +1113,33 @@ impl<W: Write> ArchiveWriter<W> {
                 parse_entry_name(&name)? == EntryName::Snapshot(relative.to_path_buf()),
                 "the snapshot file name {relative:?} is not a plain relative path"
             );
-            writer.append_sparse(name, file, zero_pages, &mut |_, _| Ok(()))
+            writer.append_sparse(name, file, zero_pages, None)
         })
     }
 
     /// Append the next external file, reading only its data runs. The first call writes
     /// `external/0`, the file `manifest.externals[0]` describes, and so on.
     pub fn append_external(&mut self, file: &File) -> Result<EntryRecord> {
-        self.append_external_with(file, |_, _| Ok(()))
+        self.append_external_showing(file, None)
     }
 
     /// [`ArchiveWriter::append_external`], showing `piece` every piece of the file's data
-    /// with its offset, in file order, after the piece is written: the pieces a reader's
-    /// [`ArchiveReader::next_run`] hands over. A caller that has to know something about the
-    /// bytes it sent (their SHA-256, with [`ContentSha256`]) learns it from this one read of
-    /// the file. An error from `piece` fails the append and tears the stream.
+    /// with its offset, in file order, on a thread of its own. A caller that has to know
+    /// something about the bytes it sent (their SHA-256, with [`ContentSha256`]) learns it
+    /// from this one read of the file. An error from `piece` fails the append and tears the
+    /// stream.
     pub fn append_external_with(
         &mut self,
         file: &File,
-        mut piece: impl FnMut(u64, &[u8]) -> Result<()>,
+        mut piece: impl FnMut(u64, &[u8]) -> Result<()> + Send,
+    ) -> Result<EntryRecord> {
+        self.append_external_showing(file, Some(&mut piece))
+    }
+
+    fn append_external_showing(
+        &mut self,
+        file: &File,
+        piece: Option<ShowPiece<'_>>,
     ) -> Result<EntryRecord> {
         self.guard(|writer| {
             writer.room_for_a_file()?;
@@ -1014,7 +1149,7 @@ impl<W: Write> ArchiveWriter<W> {
                 writer.externals_expected
             );
             let name = format!("{EXTERNAL_PREFIX}{}", writer.externals_written);
-            let record = writer.append_sparse(name, file, ZeroPages::Data, &mut piece)?;
+            let record = writer.append_sparse(name, file, ZeroPages::Data, piece)?;
             writer.externals_written += 1;
             Ok(record)
         })
@@ -1123,7 +1258,7 @@ impl<W: Write> ArchiveWriter<W> {
         name: String,
         file: &File,
         zero_pages: ZeroPages,
-        piece: &mut dyn FnMut(u64, &[u8]) -> Result<()>,
+        piece: Option<ShowPiece<'_>>,
     ) -> Result<EntryRecord> {
         ensure!(
             !self.names.contains(&name),
@@ -1214,25 +1349,10 @@ impl<W: Write> ArchiveWriter<W> {
         );
         self.put(&ZERO_BLOCK[..padding(map_len)])?;
 
-        let mut digest = EntryDigest::new(len);
-        for &run in &runs {
-            digest.run(run);
-            let mut offset = run.offset;
-            while offset < run.end() {
-                let count = usize::try_from(run.end() - offset).map_or(CHUNK, |n| n.min(CHUNK));
-                file.read_exact_at(&mut self.buf[..count], offset)
-                    .with_context(|| {
-                        format!("reading {count} bytes of {name} at offset {offset}")
-                    })?;
-                self.data_read += count as u64;
-                self.out
-                    .write_all(&self.buf[..count])
-                    .context("writing the archive")?;
-                digest.data(&self.buf[..count]);
-                piece(offset, &self.buf[..count])?;
-                offset += count as u64;
-            }
-        }
+        let read = AtomicU64::new(0);
+        let digest = self.copy_runs(&name, file, len, &runs, &read, piece);
+        self.data_read += read.into_inner();
+        let digest = digest?;
         self.put(&ZERO_BLOCK[..padding(stored)])?;
 
         // The length was read once, the runs found after it and the data copied after that.
@@ -1256,6 +1376,108 @@ impl<W: Write> ArchiveWriter<W> {
         let record = digest.record(name, len);
         self.entries.push(record.clone());
         Ok(record)
+    }
+
+    /// Write the data of `runs` of `file`, which is `len` bytes long, and give its digest.
+    /// `read` counts the bytes read, also when this fails.
+    ///
+    /// Reading, hashing and writing each take a large part of the time that all three take
+    /// one after the other, so each has threads of its own.
+    fn copy_runs(
+        &mut self,
+        name: &str,
+        file: &File,
+        len: u64,
+        runs: &[Run],
+        read: &AtomicU64,
+        piece: Option<ShowPiece<'_>>,
+    ) -> Result<EntryDigest> {
+        let data_len: u64 = runs.iter().map(|run| run.len).sum();
+        let readers = usize::try_from(data_len.div_ceil(CHUNK as u64))
+            .map_or(READERS, |pieces| pieces.min(READERS));
+        let buffers = Buffers::default();
+        std::thread::scope(|scope| {
+            let mut pieces = Vec::with_capacity(readers);
+            for first in 0..readers {
+                let (ready, loaded) = sync_channel(PIECES_READY);
+                let buffers = &buffers;
+                std::thread::Builder::new()
+                    .name("archive-read".into())
+                    .spawn_scoped(scope, move || {
+                        read_pieces(name, file, runs, (first, readers), buffers, read, &ready);
+                    })
+                    .context("starting a thread that reads the file")?;
+                pieces.push(loaded);
+            }
+            let (to_hash, given) = sync_channel::<Arc<Loaded>>(PIECES_AHEAD);
+            let hashing = std::thread::Builder::new()
+                .name("archive-digest".into())
+                .spawn_scoped(scope, move || {
+                    let mut digest = EntryDigest::new(len);
+                    for loaded in given {
+                        for (stretch, bytes) in loaded.stretches() {
+                            if let Some(run) = stretch.starts {
+                                digest.run(run);
+                            }
+                            digest.data(bytes);
+                        }
+                    }
+                    digest
+                })
+                .context("starting the thread that computes the digest")?;
+            let showing = piece
+                .map(|piece| {
+                    let (to_show, given) = sync_channel::<Arc<Loaded>>(PIECES_AHEAD);
+                    std::thread::Builder::new()
+                        .name("archive-show".into())
+                        .spawn_scoped(scope, move || {
+                            given.into_iter().try_for_each(|loaded| {
+                                loaded
+                                    .stretches()
+                                    .try_for_each(|(stretch, bytes)| piece(stretch.offset, bytes))
+                            })
+                        })
+                        .map(|thread| (to_show, thread))
+                })
+                .transpose()
+                .context("starting the thread that shows the data to the caller")?;
+
+            let mut written = 0;
+            for reader in (0..readers).cycle() {
+                // A reader is done when no piece is left for it, and then none is for the
+                // readers after it.
+                let Ok(loaded) = pieces[reader].recv() else {
+                    break;
+                };
+                let loaded = Arc::new(loaded?);
+                // A thread that is gone says why when it is joined.
+                if to_hash.send(loaded.clone()).is_err() {
+                    break;
+                }
+                if let Some((to_show, _)) = &showing {
+                    if to_show.send(loaded.clone()).is_err() {
+                        break;
+                    }
+                }
+                self.put(&loaded.piece.bytes[..loaded.len])?;
+                written += loaded.len as u64;
+            }
+            drop(to_hash);
+            if let Some((to_show, thread)) = showing {
+                drop(to_show);
+                thread
+                    .join()
+                    .map_err(|_| anyhow!("the thread that shows the data panicked"))??;
+            }
+            let digest = hashing
+                .join()
+                .map_err(|_| anyhow!("the thread that computes the digest panicked"))?;
+            ensure!(
+                written == data_len,
+                "{written} of the {data_len} bytes of {name} were written before a thread ended"
+            );
+            Ok(digest)
+        })
     }
 }
 
@@ -2262,6 +2484,52 @@ mod tests {
     /// One entry as a reader gave it: its header and its `(offset, bytes)` pieces.
     type ReadEntry = (ArchiveEntry, Vec<(u64, Vec<u8>)>);
 
+    /// Several threads read a file's data and one writes it. The archive holds it in file
+    /// order all the same, whether a piece is part of one run or of hundreds, and with the
+    /// digest that a reader computes.
+    #[test]
+    fn data_read_by_several_threads_is_archived_in_order() {
+        let dir = test_dir();
+        let long = 3 * READERS * CHUNK + 5 * BLOCK;
+        let mut runs = vec![(0, pattern(1, long))];
+        let mut at = long as u64 + PAGE;
+        for n in 0..700 {
+            let len = PAGE * (1 + n % 3);
+            runs.push((at, pattern(2 + n, len as usize)));
+            at += len + PAGE;
+        }
+        runs.push((at, pattern(9, CHUNK + 700)));
+        let len = at + 3 * PAGE + CHUNK as u64;
+        let file = sparse_file(dir.path(), "file", len, &runs);
+        let mut expected = vec![0u8; len as usize];
+        file.read_exact_at(&mut expected, 0).unwrap();
+
+        let mut shown = Vec::new();
+        let mut writer = ArchiveWriter::new(Vec::new(), &manifest(1)).unwrap();
+        let record = writer
+            .append_external_with(&file, |offset, bytes| {
+                shown.push((offset, bytes.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(writer.data_bytes_read(), record.data_len);
+        let (_, mut entries) = read_all(&writer.finish().unwrap()).unwrap();
+        let (_, read) = entries.pop().unwrap();
+        for (what, pieces) in [("shown", shown), ("read", read)] {
+            let mut found = vec![0u8; len as usize];
+            let mut end = 0;
+            let mut data = 0;
+            for (offset, bytes) in pieces {
+                assert!(offset >= end, "{what}: {offset} comes after {end}");
+                end = offset + bytes.len() as u64;
+                data += bytes.len() as u64;
+                found[offset as usize..end as usize].copy_from_slice(&bytes);
+            }
+            assert_eq!(data, record.data_len, "{what}");
+            assert!(found == expected, "{what}: other bytes than the file's");
+        }
+    }
+
     /// The all-zero pages of a memory image are not in the archive, wherever they lie in a
     /// run, and every other byte is, at its place. Zeros that fill no whole page stay.
     #[test]
@@ -2719,7 +2987,7 @@ mod tests {
     fn archive_with_entry_named(file: &File, name: &str) -> Vec<u8> {
         let mut writer = ArchiveWriter::new(Vec::new(), &manifest(0)).unwrap();
         writer
-            .append_sparse(name.to_string(), file, ZeroPages::Data, &mut |_, _| Ok(()))
+            .append_sparse(name.to_string(), file, ZeroPages::Data, None)
             .unwrap();
         writer.finish().unwrap()
     }
@@ -3315,12 +3583,7 @@ mod tests {
         let mut writer = ArchiveWriter::new(Vec::new(), &manifest(0)).unwrap();
         for n in 0..files {
             writer
-                .append_sparse(
-                    format!("snapshot/file-{n}"),
-                    empty,
-                    ZeroPages::Data,
-                    &mut |_, _| Ok(()),
-                )
+                .append_sparse(format!("snapshot/file-{n}"), empty, ZeroPages::Data, None)
                 .unwrap();
         }
         writer.finish().unwrap()
