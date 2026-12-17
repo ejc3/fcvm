@@ -2043,6 +2043,7 @@ async fn prepare_vm_for_lifecycle(
     // network's guest DNS below, so the hashed value and the guest-visible
     // value cannot diverge on a mid-launch resolv.conf change (#863).
     let boot_inputs = GuestBootInputs::resolve(args.dns.as_deref(), &runtime_config);
+    let given_inputs = boot_inputs.answering();
 
     // What VMs of processes killed without teardown left on the host goes first.
     crate::reclaim::reclaim_abandoned_if_due().await;
@@ -2485,12 +2486,12 @@ async fn prepare_vm_for_lifecycle(
     let network: Result<Box<dyn NetworkManager>> = async {
         let network: Box<dyn NetworkManager> = match args.network {
             NetworkMode::Bridged => {
-                // The guest's resolver is the first hashed host_dns entry,
+                // The guest's resolver is the first host_dns entry that answered,
                 // threaded from the same resolution the snapshot key saw instead
                 // of re-read inside setup() (#863). Fail closed like the old
                 // in-setup read did: a bridged guest NATs straight out and needs
                 // a real resolver, and --dns is the override.
-                if args.dns.is_none() && boot_inputs.host_dns().is_empty() {
+                if args.dns.is_none() && given_inputs.host_dns().is_empty() {
                     bail!(
                         "no usable host DNS server for bridged mode: neither {} named a \
                      nameserver this guest can reach (the warning above says what each \
@@ -2500,7 +2501,7 @@ async fn prepare_vm_for_lifecycle(
                 }
                 Box::new(
                     BridgedNetwork::new(vm_id.clone(), tap_device.clone(), port_mappings.clone())
-                        .with_dns_server(boot_inputs.host_dns().first().cloned()),
+                        .with_dns_server(given_inputs.host_dns().first().cloned()),
                 )
             }
             NetworkMode::Routed => {
@@ -2518,7 +2519,7 @@ async fn prepare_vm_for_lifecycle(
                 // domains are derived from. Letting routed read the host again
                 // would give the guest one resolver while its search list and its
                 // key describe another.
-                net = net.with_ipv6_dns(crate::network::first_ipv6_nameserver(&boot_inputs.dns));
+                net = net.with_ipv6_dns(crate::network::first_ipv6_nameserver(&given_inputs.dns));
                 if !args.forward_localhost.is_empty() {
                     net = net.with_forward_localhost(args.forward_localhost.clone());
                 }
@@ -6325,6 +6326,43 @@ mod tests {
                 search_domains: search.iter().map(|s| s.to_string()).collect(),
             }],
             ..Default::default()
+        }
+    }
+
+    /// A name server that did not answer is not given to the guest, and is still in the
+    /// key: whether a server answers in time must not decide which snapshot a run finds.
+    #[test]
+    fn a_silent_name_server_is_kept_from_the_guest_and_stays_in_the_key() {
+        let all = || {
+            resolvers(
+                &["169.254.1.1", "2001:db8::a", "2001:db8::b"],
+                &["a.example"],
+            )
+        };
+        let one_silent = || GuestBootInputs {
+            silent_dns: vec!["169.254.1.1".to_string()],
+            ..all()
+        };
+        assert_eq!(boot_inputs_key(all()), boot_inputs_key(one_silent()));
+        let given = "fcvm_dns=2001:db8::a|2001:db8::b fcvm_dns_search=a.example";
+        let boot_args = boot_args_for(&test_args(), one_silent());
+        assert!(boot_args.contains(given), "{boot_args}");
+        assert!(boot_args_for(&test_args(), all()).contains("fcvm_dns=169.254.1.1|2001:db8::a|"));
+
+        // A mode that gives one server gives the first that answers.
+        for network in [NetworkMode::Bridged, NetworkMode::Routed] {
+            let args = RunArgs {
+                network,
+                ..test_args()
+            };
+            assert_eq!(key_for(&args, all()), key_for(&args, one_silent()));
+            assert_eq!(
+                one_silent()
+                    .answering()
+                    .for_launch(args.network.into(), &[])
+                    .host_dns()[0],
+                "2001:db8::a"
+            );
         }
     }
 

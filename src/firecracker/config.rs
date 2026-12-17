@@ -207,6 +207,11 @@ pub struct FirecrackerConfig {
     /// default) is skip-serialized so existing keys are unchanged.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dns_search: Vec<String>,
+    /// The resolvers and search domains the guest is given when a server of
+    /// `host_dns` did not answer this launch. Not in the key: a restore gives its
+    /// guest the servers that answer then (`GuestBootInputs::answering`).
+    #[serde(skip)]
+    pub given_dns: Option<crate::network::ResolverGroup>,
     /// FUSE reader thread count (RuntimeConfig.fuse_readers or
     /// FCVM_FUSE_READERS), forwarded as `fuse_readers=`. Changes fc-agent's
     /// FUSE thread and memory shape captured in the snapshot, so part of the
@@ -297,6 +302,7 @@ impl Default for FirecrackerConfig {
             image_disk_identity: None,
             host_dns: Vec::new(),
             dns_search: Vec::new(),
+            given_dns: None,
             fuse_readers: None,
             fuse_trace_rate: None,
             fuse_max_write: None,
