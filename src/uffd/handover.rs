@@ -139,28 +139,6 @@ impl HandOver {
     }
 }
 
-#[cfg(test)]
-impl HandOver {
-    /// A hand-over that lasts until the sender is dropped.
-    pub fn held() -> (Self, std::sync::mpsc::Sender<()>) {
-        let (release, held) = std::sync::mpsc::channel::<()>();
-        let thread = std::thread::spawn(move || {
-            let _ = held.recv();
-        });
-        let hand_over = Self {
-            stop: Arc::new(AtomicBool::new(false)),
-            thread: Some(thread),
-        };
-        (hand_over, release)
-    }
-
-    /// Wait until every hole is handed over.
-    pub fn join(mut self) {
-        let thread = self.thread.take().expect("a thread");
-        thread.join().expect("the thread that hands memory over");
-    }
-}
-
 impl Drop for HandOver {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -230,6 +208,27 @@ pub(super) fn unregister(uffd: &Uffd, address: usize, len: usize) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl HandOver {
+        /// A hand-over that lasts until the sender is dropped.
+        pub fn held() -> (Self, std::sync::mpsc::Sender<()>) {
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let thread = std::thread::spawn(move || {
+                let _ = held.recv();
+            });
+            let hand_over = Self {
+                stop: Arc::new(AtomicBool::new(false)),
+                thread: Some(thread),
+            };
+            (hand_over, release)
+        }
+
+        /// Wait until every hole is handed over.
+        pub fn join(mut self) {
+            let thread = self.thread.take().expect("a thread");
+            thread.join().expect("the thread that hands memory over");
+        }
+    }
 
     const P: usize = 4096;
 
