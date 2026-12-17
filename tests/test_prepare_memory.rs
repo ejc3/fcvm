@@ -16,7 +16,7 @@ const DATA_MIB: u64 = 256;
 /// `GET /machine-config` of a running VMM: what it was told about its memory.
 fn machine_config(vmm: u32) -> Result<serde_json::Value> {
     let socket = common::vmm_api_socket(vmm).context("the VMM has no --api-sock")?;
-    let out = std::process::Command::new("curl")
+    let out = common::direct_curl()
         .args(["-sS", "--max-time", "10", "--unix-socket"])
         .arg(&socket)
         .arg("http://localhost/machine-config")
