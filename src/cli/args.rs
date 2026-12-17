@@ -2071,6 +2071,21 @@ pub struct SnapshotCreateArgs {
     #[arg(long, conflicts_with = "disk_only")]
     pub inherit_working_set: bool,
 
+    /// Write the whole guest memory into a new memory file, even when the VM has a parent
+    /// snapshot that a difference could be written over.
+    ///
+    /// Without it a VM that was restored from a snapshot, or snapshotted before, is saved as
+    /// the pages it changed, written into a copy of the parent's memory file that shares the
+    /// parent's extents. That is less to write when few pages changed, but each changed page
+    /// goes to its own place in a shared extent, so a VM that changed many scattered pages can
+    /// take longer to save that way than whole. A VM restored with `--no-dirty-tracking` has
+    /// no record of what it changed, and its difference is every page it has in memory.
+    /// The new snapshot shares no memory extents with the parent. Pages the VM never asked its
+    /// memory server for are read from the server during the save, with the VM paused.
+    /// Cloud Hypervisor snapshots are always whole.
+    #[arg(long, conflicts_with = "disk_only")]
+    pub full: bool,
+
     /// Snapshot a VM that has GPUs attached, with its CUDA processes' GPU memory in the
     /// snapshot (a "warm GPU snapshot").
     ///
