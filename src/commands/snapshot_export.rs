@@ -86,7 +86,7 @@ use crate::cli::SnapshotExportArgs;
 use crate::hypervisor::Backend;
 use crate::paths;
 use crate::reclaim::{Owner, Resource};
-use crate::storage::snapshot::SNAPSHOT_MEMORY_FILE;
+use crate::storage::snapshot::{snapshot_disk_dir, SNAPSHOT_MEMORY_FILE};
 use crate::storage::snapshot_archive::{
     ArchiveManifest, ArchiveWriter, ContentSha256, EntryRecord, ExternalRole, ManifestExternal,
     ManifestFirecracker, ManifestMemory, ARCHIVE_VERSION,
@@ -498,6 +498,10 @@ fn write_archive<W: Write>(
     let pmem_devices = &config.metadata.pmem_devices;
     crate::storage::pmem::check_snapshot_pmem_images(data_dir, pmem_devices)
         .with_context(|| format!("checking the pmem images of snapshot '{tag}'"))?;
+    crate::storage::arrival::ensure_all_whole(&snapshot_disk_dir(dir), "export the snapshot")?;
+    if let Some(disk) = &config.metadata.image_disk_path {
+        crate::storage::arrival::ensure_whole(disk, "export the snapshot")?;
+    }
     let externals = open_externals(tag, &host.image_cache_dir, config)?;
     let manifest = build_manifest(
         data_dir,
@@ -923,6 +927,7 @@ fn mincore_answers_for(file: &File) -> bool {
 /// on this host.
 fn snapshot_files(dir: &Path, memory_by_config: bool) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
+    let disks = snapshot_disk_dir(Path::new(""));
     let mut pending = vec![PathBuf::new()];
     while let Some(relative_dir) = pending.pop() {
         let absolute = dir.join(&relative_dir);
@@ -934,7 +939,11 @@ fn snapshot_files(dir: &Path, memory_by_config: bool) -> Result<Vec<PathBuf>> {
             if memory_by_config && relative == Path::new(SNAPSHOT_MEMORY_FILE) {
                 continue;
             }
-            if is_lock_or_temporary(&entry.file_name()) || is_write_set(&entry.file_name()) {
+            if is_lock_or_temporary(&entry.file_name())
+                || is_write_set(&entry.file_name())
+                // The disks are whole ([`write_archive`]), and then a table says nothing.
+                || (relative_dir == disks && crate::storage::arrival::is_table(&relative))
+            {
                 continue;
             }
             let kind = entry
@@ -2428,6 +2437,31 @@ pub(crate) mod tests {
         assert_eq!(manifest.externals[0].path, disk);
         assert_eq!(manifest.externals[0].sha256, None);
         assert_reads_back(read_back(&files, "external/0"), &disk);
+    }
+
+    /// The archive of a disk that is still arriving would hold zeros for what is missing, and its
+    /// digests would say that it is right. A table left beside a disk that is whole stays here.
+    #[tokio::test]
+    async fn a_disk_that_is_still_arriving_is_not_exported() {
+        let (fake, externals) = fake_snapshot_with_externals();
+        let root = fake.dir().join("disk/disk.raw");
+        let small = fake.dir().join("disk/disk-dir-0.raw");
+        std::fs::write(&small, "a small disk").unwrap();
+        for disk in [&root, &small, &externals.image_disk] {
+            let table = crate::storage::arrival::table_of(disk);
+            let states = |last: u32| [4096, 1, last].map(u32::to_ne_bytes).concat();
+            std::fs::write(&table, states(0)).unwrap();
+            let out = SharedBuf::default();
+            let message = export_failure(&fake, out.clone()).await;
+            assert!(message.contains("is still arriving"), "{message}");
+            assert!(out.bytes().is_empty());
+
+            std::fs::write(&table, states(1)).unwrap();
+            let (archive, _) = export_snapshot(&fake.host, TAG, Vec::new()).await.unwrap();
+            let (_, files) = read_archive(&archive).unwrap();
+            let mut names = files.iter().map(|file| file.name.to_string_lossy());
+            assert!(!names.any(|name| name.contains("arriving")));
+        }
     }
 
     /// The disk at the recorded path is another build than the snapshot recorded: the

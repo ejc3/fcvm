@@ -210,15 +210,10 @@ enum ArchiveFiles<R: Read> {
 impl<R: Read> ArchiveFiles<R> {
     /// Whether another process is still filling one of the files.
     fn has_arriving(&self) -> Result<bool> {
-        let Self::Unpacked(unpacked) = self else {
-            return Ok(false);
-        };
-        for (_, path) in unpacked.files() {
-            if arrival::is_incomplete(&path)? {
-                return Ok(true);
-            }
+        match self {
+            Self::Unpacked(unpacked) => unpacked.has_arriving(),
+            Self::Packed(_) => Ok(false),
         }
-        Ok(false)
     }
 }
 
@@ -1730,8 +1725,8 @@ fn stage_files<R: Read + Send>(
     // the sidecar with the rest of the directory.
     let working_set = install_working_set(staging, archive, archived_set);
 
-    // One whose disk is still arriving cannot survive a crash whole, synced or not.
-    if !arrival::is_incomplete(&snapshot_disk_dir(staging).join(SNAPSHOT_DISK_FILE))? {
+    // One with a disk that is still arriving cannot survive a crash whole, synced or not.
+    if arrival::incomplete_in(&snapshot_disk_dir(staging))?.is_empty() {
         super::podman::sync_generation(staging).context("syncing the staged snapshot")?;
     }
     let externals = archive
@@ -3840,6 +3835,42 @@ mod tests {
         assert!(!fake.dir().exists() && !staging_of(&fake).exists());
     }
 
+    /// Launches read a Docker archive in the image cache without asking whether it is whole, so an
+    /// import takes none that is still arriving, and no other file that nobody asks about.
+    #[tokio::test]
+    async fn only_the_snapshots_disks_and_a_storage_image_may_arrive() {
+        let (fake, externals) = fake_snapshot_with_externals();
+        let archived = fake.image_cache().join("0123456789abcdef.docker.tar");
+        std::fs::rename(&externals.image_disk, &archived).unwrap();
+        fake.edit_config(|config| {
+            config.metadata.image_disk_path = Some(archived.clone());
+            config.metadata.image_disk_identity = None;
+        });
+        let archive = export_of(&fake).await;
+        std::fs::remove_dir_all(fake.dir()).unwrap();
+        std::fs::remove_file(&archived).unwrap();
+        let unpacked = fake.root.path().join("unpacked");
+        crate::storage::unpacked_archive::unpack(&archive, &unpacked);
+        for name in ["external/0", "snapshot/vmstate.bin", "snapshot/memory.bin"] {
+            let table = arrival::table_of(&unpacked.join(name));
+            std::fs::write(&table, [0; 8]).unwrap();
+            let input = ArchiveInput::<std::io::Empty>::Unpacked {
+                dir: unpacked.clone(),
+                memory_arrives: false,
+            };
+            let error = super::import_snapshot(&host_of(&fake), input)
+                .await
+                .unwrap_err();
+            let error = format!("{error:#}");
+            assert!(
+                error.contains(name) && error.contains("still arriving"),
+                "{error}"
+            );
+            assert!(!archived.exists() && !fake.dir().exists() && !staging_of(&fake).exists());
+            std::fs::remove_file(&table).unwrap();
+        }
+    }
+
     /// An image disk that lacks pieces is one this host does not have: whoever filled it may be
     /// gone, and its missing pieces with it. An import puts its own in its place, whole or
     /// arriving, also when the incomplete one comes while the import waits for the lock.
@@ -5029,6 +5060,7 @@ mod tests {
 
     async fn install_unpacked(arriving: bool) {
         let (fake, externals) = fake_snapshot_with_externals();
+        std::fs::write(fake.dir().join("disk/disk-dir-0.raw"), "a small disk").unwrap();
         let before = image_of(&fake.dir());
         let archive = export_of(&fake).await;
         std::fs::remove_dir_all(fake.dir()).unwrap();
@@ -5037,9 +5069,14 @@ mod tests {
         crate::storage::unpacked_archive::unpack(&archive, &unpacked);
         let inode = |path: &Path| std::fs::metadata(path).unwrap().ino();
         let image = inode(&unpacked.join("external/0"));
-        let disk = inode(&unpacked.join("snapshot/disk/disk.raw"));
+        let disks = ["disk/disk.raw", "disk/disk-dir-0.raw"];
+        let moved = disks.map(|name| inode(&unpacked.join("snapshot").join(name)));
         if arriving {
-            for name in ["snapshot/disk/disk.raw", "external/0"] {
+            for name in [
+                "snapshot/disk/disk.raw",
+                "snapshot/disk/disk-dir-0.raw",
+                "external/0",
+            ] {
                 std::fs::write(arrival::table_of(&unpacked.join(name)), [0; 8]).unwrap();
             }
         }
@@ -5051,7 +5088,7 @@ mod tests {
 
         assert_eq!(imported.tag, TAG);
         assert!(imported.externals.iter().all(|external| external.installed));
-        let installed_disk = fake.dir().join("disk/disk.raw");
+        let installed = disks.map(|name| fake.dir().join(name));
         let installed_image = &imported.externals[0].path;
         assert_eq!(
             inode(installed_image),
@@ -5059,10 +5096,10 @@ mod tests {
             "the image disk is the unpacked file, not a copy"
         );
         assert!(
-            !arriving || inode(&installed_disk) == disk,
-            "the root disk was copied while it was arriving"
+            !arriving || installed.each_ref().map(|disk| inode(disk)) == moved,
+            "a disk was copied while it was arriving"
         );
-        for path in [&installed_disk, installed_image] {
+        for path in installed.iter().chain([installed_image]) {
             let table = arrival::table_of(path);
             assert_eq!(table.exists(), arriving, "{}", table.display());
             // The tables are not among the files compared below.

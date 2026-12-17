@@ -1975,12 +1975,7 @@ async fn cmd_snapshot_create(args: SnapshotCreateArgs) -> Result<()> {
     if !vm_disk_path.exists() {
         anyhow::bail!("VM disk not found at {}", vm_disk_path.display());
     }
-    anyhow::ensure!(
-        !crate::storage::arrival::is_incomplete(&vm_disk_path)?,
-        "the VM's disk {} is still arriving from the archive its snapshot came in, so a snapshot \
-         of it would lack what has not arrived; create it once the disk is whole",
-        vm_disk_path.display()
-    );
+    super::common::ensure_the_vms_disks_are_whole(&vm_disk_path)?;
     if let Some(parent) = &vm_state.config.snapshot_name {
         let memory = paths::snapshot_dir().join(parent).join("memory.bin");
         anyhow::ensure!(
