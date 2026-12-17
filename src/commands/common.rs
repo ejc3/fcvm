@@ -4542,7 +4542,7 @@ async fn prepare_clone_substrate(
         let (disk_result, network_result) = tokio::join!(disk_task, network_task);
         if let Err(e) = &disk_result {
             let _ = child.kill().await;
-            return Err(anyhow::anyhow!("disk creation failed: {}", e));
+            return Err(anyhow::anyhow!("disk creation failed: {:#}", e));
         }
         if let Err(e) = &network_result {
             let _ = child.kill().await;
