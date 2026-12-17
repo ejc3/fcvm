@@ -948,6 +948,8 @@ struct Module {
     frames_restarts: Arc<AtomicU64>,
     /// Whether the frame process serves now: the reports name its URL only then.
     frames_serving: Arc<std::sync::atomic::AtomicBool>,
+    /// What the last report sent to the agent said of the frame socket.
+    frames_reported: FramesReported,
     /// The frame socket's plain listener as a URL, for the reports.
     frame_url: Option<String>,
     /// Set when a worker reported a clone that outlived its teardown: no render starts
@@ -1497,15 +1499,30 @@ impl Module {
 
     /// The wall's report with the harness's health: what the agent sends the coordinator.
     fn wall_report(&self) -> RendersReport {
+        self.wall_report_at(self.frames_restarts.load(Ordering::Relaxed))
+    }
+
+    /// The report, with the frame process's restarts read as `restarts` (before its serving
+    /// flag): a restart since the last report sent makes it say not serving.
+    fn wall_report_at(&self, restarts: u64) -> RendersReport {
         let mut report = self.wall.report(now_ms(), None, None);
         report.harness = Some(self.harness_health());
+        let serving = self.frames_serving.load(Ordering::Relaxed);
         frame_socket(
             &mut report,
             self.frame_url.as_deref(),
             self.frames.is_some(),
-            self.frames_serving.load(Ordering::Relaxed),
+            self.frames_reported.serving(serving, restarts),
         );
         report
+    }
+
+    /// Whether a report is owed to the agent now, between the five-second ones: the frame
+    /// process restarted, or its serving changed, since the last one sent.
+    fn frames_report_due(&self) -> bool {
+        let restarts = self.frames_restarts.load(Ordering::Relaxed);
+        let serving = self.frames_serving.load(Ordering::Relaxed);
+        self.frames.is_some() && self.frames_reported.due(serving, restarts)
     }
 
     fn report(&self) -> Value {
@@ -1536,10 +1553,14 @@ impl Module {
         doc
     }
 
-    fn write_report(&self, name: &str) {
+    fn write_report(&mut self, name: &str) {
         if name == "report.json" {
+            let restarts = self.frames_restarts.load(Ordering::Relaxed);
+            let report = self.wall_report_at(restarts);
+            self.frames_reported
+                .sent(restarts, report.serving == Some(true));
             if let Some(reports) = &self.reports {
-                let _ = reports.send(self.wall_report());
+                let _ = reports.send(report);
             }
         }
         let doc = self.report();
@@ -2116,8 +2137,10 @@ async fn run(
             _ = every.tick() => {
                 module.tick().await;
                 ticks += 1;
-                if ticks.is_multiple_of(5) {
+                if ticks.is_multiple_of(5) || module.frames_report_due() {
                     module.write_report("report.json");
+                }
+                if ticks.is_multiple_of(5) {
                     module.prune_clone_logs(&logs.join("clones"));
                 }
                 if args.seconds > 0 && started.elapsed() >= Duration::from_secs(args.seconds) {
@@ -2657,6 +2680,7 @@ async fn start(
         shots: store,
         frames_restarts: Arc::new(AtomicU64::new(0)),
         frames_serving: Default::default(),
+        frames_reported: FramesReported::default(),
         frame_url: frame_url(args),
         survivor: None,
     };
@@ -2709,6 +2733,34 @@ fn frames_args(args: &FleetRendersBenchArgs, store: &Path) -> Vec<String> {
         out.push(file.display().to_string());
     }
     out
+}
+
+/// What the last report sent to the agent said of the frame socket. A frame process that
+/// exits and is started again between two five-second reports was down for about a second
+/// and would be reported serving on both sides of it; so a restart since the last report sent
+/// makes the next one say not serving, and is reported at the next one-second tick, as is a
+/// change of serving (#2193).
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct FramesReported {
+    restarts: u64,
+    serving: bool,
+}
+
+impl FramesReported {
+    /// Whether the frame socket serves, for a report: the process says it serves and has not
+    /// restarted since the last report sent.
+    fn serving(&self, serving: bool, restarts: u64) -> bool {
+        serving && restarts == self.restarts
+    }
+
+    /// Whether a report is owed: what the next one would say differs from the last one sent.
+    fn due(&self, serving: bool, restarts: u64) -> bool {
+        restarts != self.restarts || self.serving(serving, restarts) != self.serving
+    }
+
+    fn sent(&mut self, restarts: u64, serving: bool) {
+        *self = FramesReported { restarts, serving };
+    }
 }
 
 /// What a report says of the frame socket, when the module runs one (`runs`): whether its
@@ -3147,12 +3199,58 @@ mod tests {
     fn the_reports_name_the_frame_socket_only_while_it_serves() {
         let source = include_str!("mod.rs");
         let source = &source[..source.find("#[cfg(test)]").unwrap()];
-        let report = &source[source.find("fn wall_report(&self)").unwrap()..];
+        let report = &source[source.find("fn wall_report_at(&self").unwrap()..];
         let report = &report[..report.find("\n    }\n").unwrap()];
         assert!(report.contains("self.frames.is_some(),"), "{report}");
         assert!(
-            report.contains("self.frames_serving.load(Ordering::Relaxed),"),
+            report.contains("let serving = self.frames_serving.load(Ordering::Relaxed);"),
             "{report}"
+        );
+        assert!(
+            report.contains("self.frames_reported.serving(serving, restarts),"),
+            "{report}"
+        );
+    }
+
+    /// A frame process that exits and is started again between two five-second reports is
+    /// reported: not serving at the next one-second tick, then serving at the tick after it
+    /// (#2193). The run loop writes a report on every tick one is due, and a report sent
+    /// records what it said.
+    #[test]
+    fn a_frame_process_restarted_between_two_reports_is_reported_down_then_up() {
+        // (serving, restarts) at each one-second tick: serving from the first; the process
+        // exits and serves again between the sixth tick and the seventh
+        let at = |t: u64| match t {
+            0 => (false, 0),
+            1..=6 => (true, 0),
+            _ => (true, 1),
+        };
+        let mut reported = FramesReported::default();
+        let mut sent = Vec::new();
+        for t in 1..=10 {
+            let (serving, restarts) = at(t);
+            if t % 5 == 0 || reported.due(serving, restarts) {
+                let serving = reported.serving(serving, restarts);
+                reported.sent(restarts, serving);
+                sent.push((t, serving));
+            }
+        }
+        assert_eq!(
+            sent,
+            [(1, true), (5, true), (7, false), (8, true), (10, true)]
+        );
+        let source = include_str!("mod.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap()];
+        assert!(source
+            .contains("if ticks.is_multiple_of(5) || module.frames_report_due() {\n                    module.write_report(\"report.json\");"));
+        let write = &source[source.find("fn write_report(&mut self").unwrap()..];
+        let write = &write[..write.find("\n    }\n").unwrap()];
+        assert!(
+            write
+                .find(".sent(restarts, report.serving == Some(true));")
+                .unwrap()
+                < write.find("reports.send(report)").unwrap(),
+            "{write}"
         );
     }
 
