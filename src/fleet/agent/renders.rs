@@ -238,7 +238,14 @@ impl RendersCfg {
             now,
         );
         wall.withhold(withheld.map(str::to_string));
-        wall.report(now, None, None)
+        let mut report = wall.report(now, None, None);
+        // No module runs, so no frame process: a host whose hello names its frame socket says
+        // it is not serving, and the coordinator publishes none of its frame names until a
+        // module's report says it serves (#2193). One whose hello names none says nothing.
+        if self.host.ipv6.is_some() || self.host.ipv4.is_some() {
+            report.serving = Some(false);
+        }
+        report
     }
 }
 
@@ -698,6 +705,29 @@ mod tests {
         drop(tx);
         task.await.unwrap();
         assert_eq!(f.running.load(Ordering::SeqCst), 0);
+    }
+
+    /// While no module runs there is no frame process, and every report the agent makes then
+    /// says the frame socket is not serving: before the first module, after an order to stop
+    /// and after a module that failed (#2193). The module's own reports are passed on as
+    /// they are. An agent whose hello names no frame socket says nothing of one.
+    #[tokio::test(start_paused = true)]
+    async fn the_agents_own_reports_say_the_frame_socket_is_not_serving() {
+        let (_f, cfg) = fake(0);
+        assert_eq!(cfg.idle_report(None).serving, None);
+        let (_f, mut cfg) = fake(1);
+        cfg.host.ipv6 = Some("2001:db8::1".into());
+        let (tx, rx) = watch::channel(order(false, None));
+        let (out, mut msgs) = mpsc::unbounded_channel();
+        let task = tokio::spawn(run(cfg, rx, out));
+        assert_eq!(next(&mut msgs).await.serving, Some(false), "stopped");
+        tx.send_replace(order(true, None));
+        let failed = until(&mut msgs, |r| r.withheld.is_some()).await;
+        assert_eq!(failed.serving, Some(false), "failed");
+        let module = until(&mut msgs, |r| r.at == 1001).await;
+        assert_eq!(module.serving, None, "the module's report");
+        drop(tx);
+        task.await.unwrap();
     }
 
     /// A module that has ended its renders sends nothing while its reaper sweeps (it drops its

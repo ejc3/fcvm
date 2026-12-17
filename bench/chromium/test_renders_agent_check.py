@@ -508,6 +508,53 @@ class FramesCase(unittest.TestCase):
         self.assertIsNone(check.jpeg_size(b"not a jpeg"))
 
 
+class FramesServing(unittest.TestCase):
+    """The frames-serving case's verdict (#2193): the reports say the frame socket is down once
+    its process is killed, name no URL then, and say it serves again from a new process."""
+
+    def test_a_report_down_then_up_from_a_new_process_passes(self):
+        down = ({"type": "renders", "serving": False}, 2.0, [])
+        up = ({"type": "renders", "serving": True, "frame_url": "ws://192.0.2.1:1/frames"}, 3.0, ["12"])
+        self.assertEqual(check.serving_problems(["11"], down, up), [])
+
+    def test_an_agent_that_never_says_down_fails(self):
+        problems = check.serving_problems(["11"], None, None)
+        self.assertTrue(any("serving: false" in p for p in problems), problems)
+
+    def test_each_failure_is_named(self):
+        down = ({"serving": False, "frame_url": "ws://192.0.2.1:1/frames"}, check.SERVING_DOWN_S + 1, [])
+        up = ({"serving": True}, check.SERVING_UP_S + 1, ["11"])
+        problems = check.serving_problems(["11"], down, up)
+        self.assertEqual(len(problems), 4, problems)
+        self.assertEqual(len(check.serving_problems([], None, None)), 3)
+
+    def test_the_case_kills_the_frame_process_and_reads_the_reports(self):
+        """Against a stand-in agent whose reports go false then true, and a cgroup directory
+        holding a process this test started."""
+        with tempfile.TemporaryDirectory() as cg:
+            victim = subprocess.Popen(["sleep", "60"])
+            self.addCleanup(victim.kill)
+            with open(os.path.join(cg, "cgroup.procs"), "w") as handle:
+                handle.write(f"{victim.pid}\n")
+            script = textwrap.dedent(f'''
+                import json, os, time
+                print(json.dumps({{"type": "renders", "serving": True}}), flush=True)
+                time.sleep(0.5)
+                print(json.dumps({{"type": "renders", "serving": False}}), flush=True)
+                with open(os.path.join({cg!r}, "cgroup.procs"), "w") as handle:
+                    handle.write("99999999\\n")
+                time.sleep(0.5)
+                print(json.dumps({{"type": "renders", "serving": True}}), flush=True)
+                time.sleep(5)
+            ''')
+            agent = check.Agent([sys.executable, "-c", script], subprocess.DEVNULL)
+            self.addCleanup(agent.proc.kill)
+            time.sleep(0.2)
+            row = check.frames_serving_case(agent, cg)
+            self.assertTrue(row["ok"], row)
+            self.assertEqual(victim.wait(timeout=5), -9)
+
+
 class StandInAgent(unittest.TestCase):
     def agent(self, early=False):
         command = [sys.executable, "-c", STAND_IN, json.dumps(HELLO), json.dumps(REPORT),

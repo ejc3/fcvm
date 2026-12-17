@@ -1499,10 +1499,12 @@ impl Module {
     fn wall_report(&self) -> RendersReport {
         let mut report = self.wall.report(now_ms(), None, None);
         report.harness = Some(self.harness_health());
-        report.frame_url = self
-            .frame_url
-            .clone()
-            .filter(|_| self.frames_serving.load(Ordering::Relaxed));
+        frame_socket(
+            &mut report,
+            self.frame_url.as_deref(),
+            self.frames.is_some(),
+            self.frames_serving.load(Ordering::Relaxed),
+        );
         report
     }
 
@@ -2709,6 +2711,17 @@ fn frames_args(args: &FleetRendersBenchArgs, store: &Path) -> Vec<String> {
     out
 }
 
+/// What a report says of the frame socket, when the module runs one (`runs`): whether its
+/// frame process serves, and the plain listener's URL only while it does. The coordinator
+/// publishes none of the host's frame names while `serving` is false
+/// (`fleet_core::renders::Renders::report`). A module without a frame socket says nothing of
+/// it, as fleet/PROTOCOL.md, "Pages mode", has it.
+fn frame_socket(report: &mut RendersReport, url: Option<&str>, runs: bool, serving: bool) {
+    let serving = runs && serving;
+    report.serving = runs.then_some(serving);
+    report.frame_url = url.filter(|_| serving).map(str::to_string);
+}
+
 /// The plain listener's WebSocket URL, for the reports, when its address names a host.
 fn frame_url(args: &FleetRendersBenchArgs) -> Option<String> {
     let addr: SocketAddr = args.frames_listen.first()?.parse().ok()?;
@@ -3128,14 +3141,61 @@ mod tests {
         assert!(watch.is_finished());
     }
 
-    /// The reports name the plain listener's URL only while the frame process serves.
+    /// The reports say whether the frame socket serves, and name the plain listener's URL
+    /// only while it does (#2193).
     #[test]
     fn the_reports_name_the_frame_socket_only_while_it_serves() {
         let source = include_str!("mod.rs");
         let source = &source[..source.find("#[cfg(test)]").unwrap()];
         let report = &source[source.find("fn wall_report(&self)").unwrap()..];
         let report = &report[..report.find("\n    }\n").unwrap()];
-        assert!(report.contains(".filter(|_| self.frames_serving.load(Ordering::Relaxed))"));
+        assert!(report.contains("self.frames.is_some(),"), "{report}");
+        assert!(
+            report.contains("self.frames_serving.load(Ordering::Relaxed),"),
+            "{report}"
+        );
+    }
+
+    /// A report made while the frame process is not serving takes the host's frame names
+    /// out of the coordinator's state, and one made once it serves has them named again
+    /// (#2193). The report goes through its JSON, as it does on the agent's connection.
+    #[test]
+    fn a_report_while_the_frame_process_is_down_unpublishes_the_hosts_frame_names() {
+        use fleet_core::renders::{Renders, RendersHost};
+        let url = Some("ws://192.0.2.1:22225/frames");
+        let mut renders = Renders::default();
+        let hello = RendersHost {
+            ipv6: Some("2001:db8::1".into()),
+            ..Default::default()
+        };
+        renders.agent_hello("h1", Some(&hello));
+        let published = || {
+            crate::fleet::coord::dns::names(
+                "example.test",
+                "renders-h1-ab12",
+                0,
+                Some("2001:db8::1"),
+                None,
+                None,
+            )
+        };
+        let wire = |runs, serving| {
+            let mut r = RendersReport::default();
+            frame_socket(&mut r, url, runs, serving);
+            serde_json::from_str::<RendersReport>(&serde_json::to_string(&r).unwrap()).unwrap()
+        };
+        for (serving, named) in [(false, false), (true, true), (false, false)] {
+            renders.hosts.get_mut("h1").unwrap().published = Some(published());
+            let r = wire(true, serving);
+            assert_eq!(r.frame_url.is_some(), named, "serving {serving}");
+            renders.report("h1", &r, 1);
+            let h = &renders.hosts["h1"];
+            assert_eq!(h.serving(), named, "serving {serving}");
+            assert_eq!(h.published.is_some(), named, "serving {serving}");
+        }
+        // a module without a frame socket says nothing of one
+        let r = wire(false, false);
+        assert_eq!((r.serving, r.frame_url), (None, None));
     }
 
     /// The run directory is claimed after the start's sweep (which ends an earlier run's
