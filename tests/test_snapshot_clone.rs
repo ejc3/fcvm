@@ -10137,6 +10137,101 @@ async fn a_create_with_no_probe_leaves_the_recording_to_the_first_clone() -> Res
     outcome
 }
 
+/// `snapshot create --inherit-working-set --no-probe` of a clone gives the new snapshot the
+/// working set of the clone's snapshot, page for page, and restores nothing. The clone's
+/// snapshot has no write set here, as an imported one has none, so without `--no-probe` the
+/// create would restore the new snapshot and add that clone's pages to the set.
+#[tokio::test]
+async fn a_create_with_no_probe_keeps_the_inherited_working_set() -> Result<()> {
+    let (baseline_name, clone_name, parent, child) = common::unique_names("wsinherit");
+    let (mut baseline, baseline_pid) = common::spawn_fcvm_with_logs(
+        &[
+            "podman",
+            "run",
+            "--name",
+            &baseline_name,
+            "--network",
+            "rootless",
+            "--no-snapshot",
+            common::TEST_IMAGE,
+        ],
+        &baseline_name,
+    )
+    .await?;
+    // The default create of a cold-booted source: its probe records the parent's working set.
+    let created = async {
+        common::poll_health_by_pid(baseline_pid, 120).await?;
+        snapshot_create_said(baseline_pid, &parent, &[]).await
+    }
+    .await;
+    common::kill_process(baseline_pid).await;
+    let _ = baseline.wait().await;
+
+    let mut clones = Vec::new();
+    let outcome = async {
+        let (status, said) = created?;
+        anyhow::ensure!(status.success(), "the parent's create failed: {said}");
+        let (sidecar, provisional) = write_set_paths(&parent)?;
+        anyhow::ensure!(
+            provisional.is_file(),
+            "the parent's create ran no probe: {said}"
+        );
+        std::fs::remove_file(&provisional)?;
+        let (_, recorded) = snapshot_working_set(&parent)?;
+        anyhow::ensure!(!recorded.is_empty(), "the parent has no working set");
+
+        // A memory server's clone, which claims no write set for the parent.
+        let (vm, pid) = common::spawn_fcvm_with_env(
+            &[
+                "snapshot",
+                "run",
+                "--snapshot",
+                &parent,
+                "--name",
+                &clone_name,
+            ],
+            &[("FCVM_FORCE_UFFD", "1")],
+        )
+        .await?;
+        clones.push((vm, pid));
+        common::poll_health_by_pid(pid, 120).await?;
+        anyhow::ensure!(!sidecar.exists(), "the clone recorded a write set");
+        let (status, said) = snapshot_create_said(
+            pid,
+            &child,
+            &[
+                "--inherit-working-set",
+                "--no-probe",
+                "--await-restore",
+                "60",
+            ],
+        )
+        .await?;
+        anyhow::ensure!(status.success(), "snapshot create failed: {said}");
+        let (_, provisional) = write_set_paths(&child)?;
+        anyhow::ensure!(
+            !said.contains("recorded a provisional write set") && !provisional.exists(),
+            "the create restored the snapshot to record its sets: {said}"
+        );
+        let (_, inherited) = snapshot_working_set(&child)?;
+        anyhow::ensure!(
+            working_set_pages(&inherited) == working_set_pages(&recorded),
+            "the new snapshot's working set has {} pages, its parent's {}",
+            working_set_pages(&inherited).len(),
+            working_set_pages(&recorded).len()
+        );
+        Ok(())
+    }
+    .await;
+    for (mut vm, pid) in clones {
+        common::kill_process(pid).await;
+        let _ = vm.wait().await;
+    }
+    let _ = common::delete_snapshot(&child).await;
+    let _ = common::delete_snapshot(&parent).await;
+    outcome
+}
+
 /// `snapshot create` of a cold-booted source, which has no parent set to inherit, returns with
 /// a provisional write set and a UFFD working set, both recorded by one probe clone of its own,
 /// with no flag asked. The probe restores through a memory server that records the working set
