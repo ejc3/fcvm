@@ -1327,7 +1327,9 @@ def main():
         })
         sampler = ListenSampler((plain, tls), listen_log)
         sampler.start()
-    print(f"replaying on http://127.0.0.1:{args.port} and https://127.0.0.1:{args.tls_port}", flush=True)
+    # The ports the listeners have: --port 0 and --tls-port 0 take free ones.
+    print(f"replaying on http://127.0.0.1:{plain.server_port} and "
+          f"https://127.0.0.1:{tls.server_port}", flush=True)
     return serve_http(plain, tls, sampler=sampler,
                       logs=[log for log in (Handler.access_log, dns_log) if log is not None],
                       dns=(dns_sock, dns_thread))
