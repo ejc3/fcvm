@@ -560,15 +560,7 @@ fn restore_map_count_shortfall(
     metadata: &crate::storage::SnapshotMetadata,
     memory_mib: u32,
 ) -> Result<Option<MapCountShortfall>> {
-    restore_map_count_shortfall_with(metadata, memory_mib, read_max_map_count)
-}
-
-fn read_max_map_count() -> Result<u64> {
-    const PATH: &str = "/proc/sys/vm/max_map_count";
-    let text = std::fs::read_to_string(PATH).with_context(|| format!("reading {PATH}"))?;
-    text.trim()
-        .parse()
-        .with_context(|| format!("parsing {PATH}: {:?}", text.trim()))
+    restore_map_count_shortfall_with(metadata, memory_mib, crate::utils::read_max_map_count)
 }
 
 /// The UFFD mode an implicit server runs for a restore that cannot take a minor-mode split

@@ -163,6 +163,23 @@ impl HoleMap {
         (inside, run.saturating_mul(page_size).min(max_len))
     }
 
+    /// Call `each` with the offset and the length of every whole run of holes inside
+    /// `[start, start + len)`, in ascending order. `start` is granule aligned.
+    pub fn for_each_run(&self, start: usize, len: usize, mut each: impl FnMut(usize, usize)) {
+        if self.marked == 0 {
+            return;
+        }
+        let mut granule = start / GRANULE_BYTES;
+        let end = (start.saturating_add(len) / GRANULE_BYTES).min(self.granules);
+        while granule < end {
+            let (hole, run) = self.granule_run(granule, end - granule);
+            if hole {
+                each(granule * GRANULE_BYTES, run * GRANULE_BYTES);
+            }
+            granule += run.max(1);
+        }
+    }
+
     /// Whether granule `first` is marked, and how many granules from it, up to `max`, are
     /// marked the same way. A granule past the end of the image is unmarked, which is what
     /// [`HoleMap::covers`] says about it.
