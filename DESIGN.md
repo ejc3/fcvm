@@ -2027,8 +2027,10 @@ request that touches it, and fcvm answers and writes a line to FILE
 lines are in the order of first use. A piece the guest has in its memory is not used from the disk
 and not listed. At most 8,192 pieces of a disk are listed. The image disk is shared by the VMs of
 its image, so the clone opens it through a symbolic link in its own directory, and the table lies
-beside the link. `snapshot create` refuses such a VM until it used every piece, as it refuses one
-whose disks are arriving.
+beside the link. An image disk that is still arriving is refused, because the table beside the link
+would hide which of its pieces are missing. `snapshot create` refuses a clone with such a link, because
+Firecracker would write the link's path into the snapshot, and any other recorded clone until every
+piece of its disks was used, as it refuses one whose disks are arriving.
 
 **Memory that arrives.** With `--memory-arrives`, DIR has `snapshot/memory.runs` in place of
 `snapshot/memory.bin`. Such a snapshot is restored by `fcvm snapshot run --snapshot TAG

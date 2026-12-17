@@ -30,6 +30,21 @@ const EVERY: Duration = Duration::from_micros(500);
 /// first, and a guest that reads its whole disk has no order worth keeping.
 const MOST: usize = 8192;
 
+/// The link in a recorded clone's disk directory through which it has its image disk.
+pub const IMAGE_LINK: &str = "image.raw";
+
+/// Refuse the snapshot of a VM with its disks in `disks` when their reads are recorded.
+/// Firecracker writes the path of [`IMAGE_LINK`] into the snapshot, and a restore finds nothing
+/// there: the link is this VM's own.
+pub fn ensure_not_recorded(disks: &Path) -> Result<()> {
+    anyhow::ensure!(
+        !disks.join(IMAGE_LINK).is_symlink(),
+        "the disk reads of this VM are recorded (--record-disk-reads), so a restore of its \
+         snapshot would not find its image disk; snapshot a VM that is not recorded"
+    );
+    Ok(())
+}
+
 /// A disk whose reads are recorded: the name an archive has for it, and where it is.
 pub struct RecordedDisk {
     pub name: String,

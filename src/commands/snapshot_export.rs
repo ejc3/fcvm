@@ -88,7 +88,7 @@ use crate::cli::SnapshotExportArgs;
 use crate::hypervisor::Backend;
 use crate::paths;
 use crate::reclaim::{Owner, Resource};
-use crate::storage::snapshot::{snapshot_disk_dir, SNAPSHOT_MEMORY_FILE};
+use crate::storage::snapshot::{snapshot_disk_dir, SNAPSHOT_DISK_FILE, SNAPSHOT_MEMORY_FILE};
 use crate::storage::snapshot_archive::{
     ArchiveManifest, ArchiveWriter, ContentSha256, EntryRecord, ExternalRole, ManifestExternal,
     ManifestFirecracker, ManifestMemory, ARCHIVE_VERSION,
@@ -500,9 +500,15 @@ fn write_archive<W: Write>(
     let pmem_devices = &config.metadata.pmem_devices;
     crate::storage::pmem::check_snapshot_pmem_images(data_dir, pmem_devices)
         .with_context(|| format!("checking the pmem images of snapshot '{tag}'"))?;
-    crate::storage::arrival::ensure_all_whole(&snapshot_disk_dir(dir), "export the snapshot")?;
-    if let Some(disk) = &config.metadata.image_disk_path {
-        crate::storage::arrival::ensure_whole(disk, "export the snapshot")?;
+    // By name, because a disk that a clone took while it was arriving left nothing in the
+    // directory.
+    let disks = snapshot_disk_dir(dir);
+    let small = &config.metadata.extra_disks;
+    let named = std::iter::once(disks.join(SNAPSHOT_DISK_FILE))
+        .chain(small.iter().map(|disk| disks.join(&disk.filename)))
+        .chain(config.metadata.image_disk_path.clone());
+    for disk in named {
+        crate::storage::arrival::ensure_whole(&disk, "export the snapshot")?;
     }
     let externals = open_externals(tag, &host.image_cache_dir, config)?;
     let manifest = build_manifest(
@@ -2477,6 +2483,13 @@ pub(crate) mod tests {
         assert_reads_back(read_back(&files, "external/0"), &disk);
     }
 
+    fn small_disk() -> crate::storage::snapshot::SnapshotExtraDisk {
+        serde_json::from_value(serde_json::json!({
+            "filename": "disk-dir-0.raw", "mount_path": "/small", "read_only": true, "drive_id": "disk0",
+        }))
+        .unwrap()
+    }
+
     /// The archive of a disk that is still arriving would hold zeros for what is missing, and its
     /// digests would say that it is right. A table left beside a disk that is whole stays here.
     #[tokio::test]
@@ -2485,6 +2498,7 @@ pub(crate) mod tests {
         let root = fake.dir().join("disk/disk.raw");
         let small = fake.dir().join("disk/disk-dir-0.raw");
         std::fs::write(&small, "a small disk").unwrap();
+        fake.edit_config(|config| config.metadata.extra_disks = vec![small_disk()]);
         for disk in [&root, &small, &externals.image_disk] {
             let table = crate::storage::arrival::table_of(disk);
             let states = |last: u32| [4096, 1, last].map(u32::to_ne_bytes).concat();
@@ -2499,6 +2513,22 @@ pub(crate) mod tests {
             let (_, files) = read_archive(&archive).unwrap();
             let mut names = files.iter().map(|file| file.name.to_string_lossy());
             assert!(!names.any(|name| name.contains("arriving")));
+        }
+    }
+
+    /// A clone takes a disk that is still arriving out of the snapshot, table and all.
+    #[tokio::test]
+    async fn a_snapshot_whose_disk_a_clone_took_is_not_exported() {
+        for name in ["disk.raw", "disk-dir-0.raw"] {
+            let (fake, _externals) = fake_snapshot_with_externals();
+            std::fs::write(fake.dir().join("disk/disk-dir-0.raw"), "a small disk").unwrap();
+            fake.edit_config(|config| config.metadata.extra_disks = vec![small_disk()]);
+            std::fs::remove_file(fake.dir().join("disk").join(name)).unwrap();
+            let out = SharedBuf::default();
+            let message = export_failure(&fake, out.clone()).await;
+            assert!(message.contains("looking for the disk"), "{message}");
+            assert!(message.contains(name), "{message}");
+            assert!(out.bytes().is_empty());
         }
     }
 
