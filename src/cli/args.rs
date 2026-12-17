@@ -2231,6 +2231,9 @@ pub struct SnapshotCreateArgs {
     /// from the new memory file. Each first-touch tier freezes after four covering recordings,
     /// so a new snapshot whose workload differs from its parent's keeps the parent's frozen
     /// tiers until its sidecar is deleted; unfrozen tiers take recordings on top.
+    /// The parent's set does not name what its clones wrote into long stretches of free memory,
+    /// because the kernel answers those touches and the memory server never hears of them. The
+    /// new snapshot holds that data, and its first clone faults it in and records it.
     /// Firecracker memory snapshots only; a failure to inherit is logged and leaves the
     /// snapshot without a set.
     #[arg(long, conflicts_with = "disk_only")]

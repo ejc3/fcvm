@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use std::fs::File;
 use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
@@ -14,6 +14,7 @@ use memmap2::MmapOptions;
 use userfaultfd::{Event, FaultKind, ReadWrite, Uffd};
 use vmm_sys_util::sock_ctrl_msg::ScmSocket;
 
+use crate::uffd::handover::{self, HandOver, Holes};
 use crate::uffd::holes::{HoleMap, MemfdHoles, MemfdRun, ResidentWindow};
 use crate::uffd::prefetch;
 use crate::uffd::warmup::{host_page_size, Warmer};
@@ -2292,6 +2293,10 @@ enum FaultOutcome {
     /// outcome of its own because fault-around must not populate a range that another
     /// populator owns.
     AlreadyPresent,
+    /// `ENOENT`: the page is not in the userfaultfd. It was handed to the kernel
+    /// ([`super::handover`]), if this clone's memory was. The faulter has been woken, and the
+    /// kernel answers its retried fault.
+    Unregistered,
     /// `EAGAIN` with no progress: `mmap_changing` is set. The fault is still pending and
     /// MUST be retried after the event queue has been drained.
     Retry,
@@ -2556,6 +2561,8 @@ fn missing_fill_refused(
             wake_eexist_waiters(uffd, page, page_size)?;
             Ok(Some(FaultOutcome::AlreadyPresent))
         }
+        // [`ReplayGate::checked`] wakes the thread behind it.
+        Some(libc::ENOENT) => Ok(Some(FaultOutcome::Unregistered)),
         Some(libc::ESRCH) => {
             info!(
                 target: "uffd",
@@ -2706,6 +2713,14 @@ impl<'a> VmContext<'a> {
             } if *fault_around > self.page_size => Some((*fault_around, &mmap[..])),
             _ => None,
         }
+    }
+
+    /// The clone's regions as the populate plans take them.
+    fn regions(&self) -> Vec<prefetch::Region> {
+        self.mappings
+            .iter()
+            .map(GuestRegionUffdMapping::region)
+            .collect()
     }
 
     /// The probe's write tracker ([`WriteTracker`]), or None for every other clone.
@@ -3506,18 +3521,23 @@ fn answer_fault(lane: &FaultLane, mmap: &[u8], job: FaultJob) -> Option<WorkerRe
         if lane.gate.generation() != job.generation {
             None
         } else {
-            Some(fill_on_worker(
-                &lane.uffd,
-                &lane.vm_id,
-                mmap,
-                &job,
-                lane.page_size,
-            ))
+            let filled = fill_on_worker(&lane.uffd, &lane.vm_id, mmap, &job, lane.page_size);
+            Some(filled.and_then(|(outcome, refused)| {
+                let gate = &lane.gate;
+                let outcome =
+                    gate.checked(outcome, job.offset, &lane.uffd, job.page, lane.page_size)?;
+                Ok((outcome, refused))
+            }))
         }
     };
     match filled {
         None => Some(WorkerReturn::Stale(job)),
-        Some(Ok((outcome @ (FaultOutcome::Resolved | FaultOutcome::AlreadyPresent), refused))) => {
+        Some(Ok((
+            outcome @ (FaultOutcome::Resolved
+            | FaultOutcome::AlreadyPresent
+            | FaultOutcome::Unregistered),
+            refused,
+        ))) => {
             lane.answered.fetch_add(1, Ordering::Relaxed);
             // Counted as the handler counts its own: only a fill that installed the page. One
             // another populator got to first installed nothing.
@@ -3641,7 +3661,9 @@ fn handle_worker_returns(
                     fill,
                     &mut state.zero_page_refused,
                 )? {
-                    outcome @ (FaultOutcome::Resolved | FaultOutcome::AlreadyPresent) => {
+                    outcome @ (FaultOutcome::Resolved
+                    | FaultOutcome::AlreadyPresent
+                    | FaultOutcome::Unregistered) => {
                         if let Some(t) = state.trace.as_mut() {
                             let t1 = t.now_ns();
                             t.record(job.offset as u64, job.trace_t0, t1);
@@ -3793,6 +3815,8 @@ struct VmState {
     /// recorded set is the better prediction, and the two compete for the one task that
     /// serves faults (#978).
     replaying: bool,
+    /// The clone's long holes, which the kernel answers once they are handed over.
+    hand_over: HandOverState,
     /// Copy mode: the threads that answer demand faults beside the handler (#1050).
     fault_workers: Option<FaultWorkers>,
     /// Events one read of the userfaultfd returns at most: [`READ_BATCH`]. A test that
@@ -3816,6 +3840,79 @@ struct VmState {
     started: std::time::Instant,
     /// `Some` only under `FCVM_UFFD_FAULT_TRACE`; see [`FaultTrace`].
     trace: Option<FaultTrace>,
+}
+
+/// Whether a clone's long holes were handed to the kernel ([`super::handover`]).
+#[derive(Default)]
+enum HandOverState {
+    /// Not yet: the hole map may still be under way.
+    #[default]
+    Waiting,
+    Started(HandOver),
+    /// There is nothing to hand over, or this clone's memory may not be.
+    Not,
+}
+
+impl HandOverState {
+    /// Whether the hand-over is under way.
+    fn running(&self) -> bool {
+        matches!(self, Self::Started(hand_over) if !hand_over.is_finished())
+    }
+}
+
+impl VmState {
+    /// Start handing the clone's long holes to the kernel, once the hole map is there.
+    ///
+    /// Not those of an NV2 clone: the kernel answers a read there with the shared zero page, and
+    /// on arm64 the copy-on-write of the write after it drops every nested stage-2 mapping
+    /// ([`VmContext::zero_fill`]). Not hugetlb memory, whose pages come from a pool that this
+    /// server counts. Not a clone whose writes are tracked, because the server would not see
+    /// them.
+    fn hand_over_free_memory(&mut self, ctx: &VmContext<'_>, uffd: &Uffd) {
+        if !matches!(self.hand_over, HandOverState::Waiting) {
+            return;
+        }
+        let map = match ctx.source {
+            PageSource::Copy {
+                holes,
+                nv2: false,
+                track: None,
+                ..
+            } if ctx.page_size as u64 == host_page_size() => match holes.0.get() {
+                Some(Some(map)) => map,
+                // Still being built: the next pass looks again.
+                None => return,
+                Some(None) => {
+                    self.hand_over = HandOverState::Not;
+                    return;
+                }
+            },
+            _ => {
+                self.hand_over = HandOverState::Not;
+                return;
+            }
+        };
+        let (min, max) = handover::limits();
+        let holes = Holes::of(map, &ctx.regions(), min, max);
+        if holes.bytes() == 0 {
+            self.hand_over = HandOverState::Not;
+            return;
+        }
+        // Before the first call: a fault worker can meet the first page at once.
+        let holes = Arc::clone(ctx.gate.handed_over.get_or_init(|| Arc::new(holes)));
+        self.hand_over = match HandOver::start(uffd, holes, ctx.vm_id) {
+            Ok(started) => HandOverState::Started(started),
+            Err(error) => {
+                warn!(
+                    target: "uffd",
+                    vm_id = %ctx.vm_id,
+                    error = %format!("{error:#}"),
+                    "the clone's free memory stays with this server"
+                );
+                HandOverState::Not
+            }
+        };
+    }
 }
 
 /// The store a recording clone reports to, and the writer that publishes it when there is one.
@@ -3851,6 +3948,7 @@ impl VmState {
             zero_page_refused: false,
             replaying: false,
             read_batch: READ_BATCH,
+            hand_over: HandOverState::default(),
             fault_workers: None,
             replay_progress: progress,
             replay_limit,
@@ -4139,6 +4237,9 @@ async fn handle_vm_page_faults(
         );
     }
 
+    // Before the first fault is answered, when the hole map is there already.
+    state.hand_over_free_memory(&ctx, async_uffd.get_ref());
+
     let result = replay_then_serve(
         &ctx,
         &async_uffd,
@@ -4228,6 +4329,9 @@ pub(crate) struct ReplayGate {
     ///   waiting for `READING` to clear.
     /// - bits 0..29 (`COPIER_MASK`): count of active copiers.
     state: std::sync::atomic::AtomicU32,
+    /// The holes that are handed to the kernel, set before the first of them is
+    /// ([`super::handover`]). A page of these can turn out not to be in the userfaultfd.
+    handed_over: std::sync::OnceLock<Arc<Holes>>,
 }
 
 impl ReplayGate {
@@ -4237,6 +4341,41 @@ impl ReplayGate {
     const COPIER_MASK: u32 = (1 << 29) - 1;
     const BIT_READER: u32 = 1 << 0;
     const BIT_COPIER: u32 = 1 << 1;
+
+    /// Whether the kernel answers the hole at `offset`, and how many bytes from there, up to
+    /// `len`, get the same answer.
+    fn handed_over_run(&self, offset: usize, len: usize) -> (bool, usize) {
+        match self.handed_over.get() {
+            Some(holes) => holes.run_at(offset, len),
+            None => (false, len),
+        }
+    }
+
+    /// `outcome` of the fault on `page`, which is at `offset` of the memory file.
+    ///
+    /// An event for a page outside the userfaultfd is consumed, and the thread behind it can be
+    /// one that the unregister call left asleep (`handover::unregister`): nothing else wakes it.
+    /// It is woken only when the page was handed over. The kernel would answer any other page
+    /// with zeros, and the guest would lose what it held, so that is an error and the thread
+    /// stays asleep.
+    fn checked(
+        &self,
+        outcome: FaultOutcome,
+        offset: usize,
+        uffd: &Uffd,
+        page: usize,
+        page_size: usize,
+    ) -> Result<FaultOutcome> {
+        if matches!(outcome, FaultOutcome::Unregistered) {
+            ensure!(
+                self.handed_over_run(offset, 1).0,
+                "the page at file offset {offset} is not in the clone's userfaultfd"
+            );
+            uffd.wake(page as *mut std::ffi::c_void, page_size)
+                .with_context(|| format!("waking the thread at 0x{page:x}, outside the uffd"))?;
+        }
+        Ok(outcome)
+    }
 
     fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
@@ -5483,15 +5622,7 @@ async fn replay_segments(
     state: &mut VmState,
     workers: &mut Option<ReplayWorkers>,
 ) -> Result<ReplayedSegments> {
-    let regions: Vec<prefetch::Region> = ctx
-        .mappings
-        .iter()
-        .map(|mapping| prefetch::Region {
-            base_host_virt_addr: mapping.base_host_virt_addr,
-            file_offset: mapping.offset,
-            size: mapping.size,
-        })
-        .collect();
+    let regions = ctx.regions();
     let source = match ctx.source {
         PageSource::Copy { mmap, .. } => prefetch::Source::Copy(&mmap[..]),
         PageSource::Minor { .. } => prefetch::Source::Minor,
@@ -5547,6 +5678,7 @@ async fn replay_segments(
         passed += segment.len as u64;
         let mut done = 0usize;
         'chunk: while done < segment.len {
+            state.hand_over_free_memory(ctx, async_uffd.get_ref());
             for step in
                 replay_steps_after_drain(drain_if_readable(async_uffd.get_ref(), ctx, state)?)
             {
@@ -5600,6 +5732,19 @@ async fn replay_segments(
                 state.parked_faults.retry_pause().wait().await;
                 continue 'chunk;
             }
+            // Faults are answered during the hand-over, and nothing is replayed
+            // ([`HandOver::is_finished`]).
+            if state.hand_over.running() {
+                // A fault ends the wait at once. Every pass drains the queue, so the readiness
+                // is only the wake-up.
+                let fault = tokio::time::timeout(Duration::from_millis(1), async_uffd.readable());
+                if let Ok(ready) = fault.await {
+                    ready
+                        .context("waiting for the userfaultfd during the hand-over")?
+                        .clear_ready();
+                }
+                continue 'chunk;
+            }
 
             // A recorded page the balloon has given back since is the guest's free memory.
             // Replay steps over it, and the guest's own touch is answered with zeros. A COPY
@@ -5611,7 +5756,12 @@ async fn replay_segments(
             else {
                 continue 'segments;
             };
-            let (zero, run) = skip_run_at(ctx, &state.removed, at, segment.len - done);
+            let (zero, mut run) = skip_run_at(ctx, &state.removed, at, segment.len - done);
+            // The kernel answers this hole, and nothing may be installed there.
+            let mut handed_over = false;
+            if zero == Some(ZeroReason::Hole) {
+                (handed_over, run) = ctx.gate.handed_over_run(at, run);
+            }
             // A recorded page that is a hole in a MINOR clone's backing memfd has no page for
             // `UFFDIO_CONTINUE` to map. The kernel refuses it, which would give up the rest of
             // the segment, and the guest's own touch fills the hole. Replay steps over it. A
@@ -5650,7 +5800,7 @@ async fn replay_segments(
                 }
                 _ => None,
             };
-            if (zero.is_some() && zeros.is_none()) || hole {
+            if (zero.is_some() && zeros.is_none()) || hole || handed_over {
                 done += run;
                 if hole {
                     hole_skipped += run as u64;
@@ -5924,6 +6074,7 @@ async fn serve_faults(
             }
         }
 
+        state.hand_over_free_memory(ctx, async_uffd.get_ref());
         state.finish_recording(ctx.vm_id, std::time::Instant::now(), false);
         if !retry_parked_faults(ctx, async_uffd.get_ref(), state)? {
             log_clone_finished(ctx, state, "clone exited during a parked-fault retry");
@@ -6052,6 +6203,9 @@ fn resolve_fault(
         zero,
         zero_page_refused,
     )?;
+    let outcome = ctx
+        .gate
+        .checked(outcome, offset_in_file, uffd, page, ctx.page_size)?;
     if let (Some(tracker), true, FaultOutcome::Resolved) = (tracker, write, &outcome) {
         tracker.mark(offset_in_file, ctx.page_size);
     }
@@ -6356,7 +6510,9 @@ fn retry_parked_faults(ctx: &VmContext<'_>, uffd: &Uffd, state: &mut VmState) ->
             fill,
             &mut state.zero_page_refused,
         )? {
-            outcome @ (FaultOutcome::Resolved | FaultOutcome::AlreadyPresent) => {
+            outcome @ (FaultOutcome::Resolved
+            | FaultOutcome::AlreadyPresent
+            | FaultOutcome::Unregistered) => {
                 resolved.push((page, zero, matches!(outcome, FaultOutcome::Resolved)))
             }
             FaultOutcome::VmGone => return Ok(false),
@@ -6682,8 +6838,10 @@ fn drain_events(uffd: &Uffd, ctx: &VmContext<'_>, state: &mut VmState) -> Result
                     // Recording stops at the clone's window deadline; serving does not.
                     // A fault on a given-back granule when it is first read is not recorded:
                     // a later clone has no use for the snapshot's bytes there. A fault on a
-                    // hole is recorded like any other, and replay fills it with zeros. A
-                    // fault parked before its REMOVE was read has been recorded already.
+                    // hole that stays registered is recorded like any other, and replay fills
+                    // it with zeros. A touch of one the kernel answers raises no event, so
+                    // nothing records it. A fault parked before its REMOVE was read has been
+                    // recorded already.
                     if zero != Some(ZeroReason::GivenBack) {
                         if let Some((recorder, stamp)) =
                             state.fault_recorder(std::time::Instant::now())
@@ -6783,7 +6941,9 @@ fn drain_events(uffd: &Uffd, ctx: &VmContext<'_>, state: &mut VmState) -> Result
                         fill,
                         &mut state.zero_page_refused,
                     )? {
-                        outcome @ (FaultOutcome::Resolved | FaultOutcome::AlreadyPresent) => {
+                        outcome @ (FaultOutcome::Resolved
+                        | FaultOutcome::AlreadyPresent
+                        | FaultOutcome::Unregistered) => {
                             if let Some(t) = state.trace.as_mut() {
                                 let t1 = t.now_ns();
                                 t.record(offset_in_file as u64, trace_t0, t1);
@@ -6880,6 +7040,15 @@ pub(super) struct GuestRegionUffdMapping {
 }
 
 impl GuestRegionUffdMapping {
+    /// The region as the populate plans take it.
+    pub(super) fn region(&self) -> prefetch::Region {
+        prefetch::Region {
+            base_host_virt_addr: self.base_host_virt_addr,
+            file_offset: self.offset,
+            size: self.size,
+        }
+    }
+
     /// Check if address is within this mapping (overflow-safe)
     pub(super) fn contains(&self, addr: u64) -> bool {
         if addr < self.base_host_virt_addr {
@@ -7478,6 +7647,7 @@ mod tests {
         let path = dir.path().join("parked.faults");
         let origin = std::time::Instant::now();
         let mut state = VmState {
+            hand_over: HandOverState::Not,
             fault_count: 0,
             routing: FaultRouting::default(),
             fault_around: FaultAroundStats::default(),
@@ -7688,6 +7858,7 @@ mod tests {
         let started = std::time::Instant::now();
 
         let mut past_window = VmState {
+            hand_over: HandOverState::Not,
             fault_count: 0,
             routing: FaultRouting::default(),
             fault_around: FaultAroundStats::default(),
@@ -7720,6 +7891,7 @@ mod tests {
         // Positive control: the same fault inside the window IS recorded, so the gate
         // above cannot pass by never recording anything.
         let mut in_window = VmState {
+            hand_over: HandOverState::Not,
             fault_count: 0,
             routing: FaultRouting::default(),
             fault_around: FaultAroundStats::default(),
@@ -7777,6 +7949,7 @@ mod tests {
         let started = std::time::Instant::now();
         let fault_time = started + Duration::from_secs(1);
         let clone_state = |window: Duration| VmState {
+            hand_over: HandOverState::Not,
             fault_count: 0,
             routing: FaultRouting::default(),
             fault_around: FaultAroundStats::default(),
@@ -7854,6 +8027,7 @@ mod tests {
         let started = std::time::Instant::now();
         let window = Duration::from_secs(1);
         let mut clone = VmState {
+            hand_over: HandOverState::Not,
             fault_count: 0,
             routing: FaultRouting::default(),
             fault_around: FaultAroundStats::default(),
@@ -7931,6 +8105,7 @@ mod tests {
         let started = std::time::Instant::now();
         let window = Duration::from_secs(1);
         let mut clone = VmState {
+            hand_over: HandOverState::Not,
             fault_count: 0,
             routing: FaultRouting::default(),
             fault_around: FaultAroundStats::default(),
@@ -9486,6 +9661,7 @@ mod tests {
 
         fn state(&self) -> VmState {
             VmState {
+                hand_over: HandOverState::Not,
                 fault_count: 0,
                 routing: FaultRouting::default(),
                 fault_around: FaultAroundStats::default(),
@@ -11045,6 +11221,7 @@ mod tests {
 
         fn state() -> VmState {
             VmState {
+                hand_over: HandOverState::Not,
                 fault_count: 0,
                 routing: FaultRouting::default(),
                 fault_around: FaultAroundStats::default(),
@@ -12539,6 +12716,7 @@ mod tests {
 
         fn state(&self) -> VmState {
             VmState {
+                hand_over: HandOverState::Not,
                 fault_count: 0,
                 routing: FaultRouting::default(),
                 fault_around: FaultAroundStats::default(),
@@ -12885,6 +13063,7 @@ mod tests {
 
         fn state(&self) -> VmState {
             VmState {
+                hand_over: HandOverState::Not,
                 fault_count: 0,
                 routing: FaultRouting::default(),
                 fault_around: FaultAroundStats::default(),
@@ -16478,6 +16657,373 @@ mod tests {
     fn resident_bytes(addr: usize) -> Vec<u8> {
         // SAFETY: a resident page of a live mapping this test owns.
         unsafe { std::slice::from_raw_parts(addr as *const u8, 4096) }.to_vec()
+    }
+
+    /// Holes that were handed to the kernel ([`crate::uffd::handover`]).
+    mod handed_over {
+        use super::*;
+
+        const PAGE: usize = BalloonedCopyClone::PAGE;
+        /// The clone's pages. The hole is `HOLE`, and everything else is data.
+        const PAGES: usize = 520;
+        const HOLE: std::ops::Range<usize> = 4..516;
+
+        fn clone_with_a_long_hole() -> (BalloonedCopyClone, Uffd) {
+            let (mut clone, uffd) = BalloonedCopyClone::new(PAGES);
+            mark_holes(&mut clone.source, &HOLE.collect::<Vec<_>>());
+            (clone, uffd)
+        }
+
+        fn waiting() -> VmState {
+            VmState {
+                hand_over: HandOverState::Waiting,
+                ..BalloonedCopyClone::state()
+            }
+        }
+
+        /// Hand the clone's hole over, and return when it is.
+        fn hand_over(ctx: &VmContext<'_>, uffd: &Uffd) -> VmState {
+            let mut state = waiting();
+            state.hand_over_free_memory(ctx, uffd);
+            match std::mem::replace(&mut state.hand_over, HandOverState::Not) {
+                HandOverState::Started(thread) => thread.join(),
+                _ => panic!("the hole was not handed over"),
+            }
+            state
+        }
+
+        fn unread_event(uffd: &Uffd) -> Option<Event> {
+            uffd.read_event().expect("reading the userfaultfd")
+        }
+
+        #[test]
+        fn a_touch_of_free_memory_never_reaches_the_server_and_its_neighbours_do() {
+            let (clone, uffd) = clone_with_a_long_hole();
+            let gate = Arc::new(ReplayGate::default());
+            let ctx = VmContext {
+                gate: &gate,
+                ..clone.ctx()
+            };
+            let mut state = hand_over(&ctx, &uffd);
+
+            for page in [HOLE.start, HOLE.end - 1] {
+                FaultingWriter::spawn(clone.page(page), 7).finish("a write waits for the server");
+            }
+            let read = FaultingReader::spawn(clone.page(HOLE.start + 1));
+            assert_eq!(read.finish("a read waits for the server").0, 0);
+            assert!(unread_event(&uffd).is_none());
+
+            for page in [HOLE.start - 1, HOLE.end] {
+                let vcpu = FaultingReader::spawn(clone.page(page));
+                wait_for_uffd_event(&uffd, "a fault on data");
+                drain_events(&uffd, &ctx, &mut state).expect("serving");
+                let (got, _) = vcpu.finish("a fault on data was not answered");
+                assert_eq!(
+                    got,
+                    (page + 1) as u8,
+                    "page {page} has the snapshot's bytes"
+                );
+            }
+            assert_eq!(state.fault_count, 2);
+            clone.unmap();
+        }
+
+        /// The state that `UFFDIO_UNREGISTER` can leave behind when a fault is under way during
+        /// the call: a thread asleep on a page that is not registered any more, with its event
+        /// queued. The window for it is microseconds, and the call wakes a thread that sleeps
+        /// already, so the test makes the same state by mapping fresh memory over the page.
+        fn left_asleep<T: Send + 'static>(
+            address: usize,
+            vcpu: FaultingThread<T>,
+        ) -> FaultingThread<T> {
+            vcpu.wait_until_asleep();
+            let at = address as *mut libc::c_void;
+            // SAFETY: MAP_FIXED over one page of this test's own mapping.
+            let mapped = unsafe {
+                libc::mmap(
+                    at,
+                    PAGE,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                    -1,
+                    0,
+                )
+            };
+            assert_eq!(mapped, at, "{}", std::io::Error::last_os_error());
+            match vcpu.finish_within(Duration::from_millis(50)) {
+                Ok(_) => panic!("the thread woke by itself, so this test would show nothing"),
+                Err(vcpu) => vcpu,
+            }
+        }
+
+        /// Whoever reads the event of a thread that was left asleep wakes it: nothing else can.
+        /// A read is answered with `UFFDIO_ZEROPAGE` and a write with `UFFDIO_COPY`, on the
+        /// handler or on a fault worker.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_thread_that_was_left_asleep_is_woken() {
+            for on_worker in [false, true] {
+                let (clone, uffd) = clone_with_a_long_hole();
+                let (base, mem_size, mappings) = (clone.base, clone.mem_size, clone.mappings);
+                let source = Arc::new(clone.source);
+                let gate = Arc::new(ReplayGate::default());
+                let ctx = VmContext {
+                    vm_id: "left-asleep",
+                    mappings: &mappings,
+                    source: &source,
+                    page_size: PAGE,
+                    page_mask: !(PAGE - 1),
+                    mem_size,
+                    gate: &gate,
+                };
+                let mut state = hand_over(&ctx, &uffd);
+                if on_worker {
+                    state.fault_workers = FaultWorkers::start(&uffd, &source, &ctx, None);
+                    assert!(state.fault_workers.is_some());
+                }
+
+                // The hole is registered again for these two, so that they fall asleep.
+                let read = base + HOLE.start * PAGE;
+                uffd.register(read as *mut libc::c_void, 2 * PAGE)
+                    .expect("registering");
+                let reader = left_asleep(read, FaultingReader::spawn(read));
+                let writer = left_asleep(read + PAGE, FaultingWriter::spawn(read + PAGE, 7));
+                drain_events(&uffd, &ctx, &mut state).expect("serving");
+                let reader = reader.finish_within(Duration::from_secs(5));
+                let writer = writer.finish_within(Duration::from_secs(5));
+                let woken = (reader.is_ok(), writer.is_ok());
+                // Before a failure: a thread that sleeps in the kernel would outlive the test.
+                uffd.wake(read as *mut libc::c_void, 2 * PAGE)
+                    .expect("waking");
+                assert_eq!(
+                    woken,
+                    (true, true),
+                    "reader, writer; on a worker: {on_worker}"
+                );
+                assert_eq!(reader.ok().map(|(byte, _)| byte), Some(0));
+                drop(state);
+                // SAFETY: this test's own mapping, with no thread left that uses it.
+                unsafe { libc::munmap(base as *mut libc::c_void, mem_size) };
+            }
+        }
+
+        /// A page outside the userfaultfd that nobody took out of it has lost what the guest
+        /// kept there: the kernel would answer it with zeros.
+        #[test]
+        fn a_page_that_left_the_userfaultfd_without_being_handed_over_fails_the_clone() {
+            let (clone, uffd) = clone_with_a_long_hole();
+            let gate = Arc::new(ReplayGate::default());
+            let ctx = VmContext {
+                gate: &gate,
+                ..clone.ctx()
+            };
+            let mut state = hand_over(&ctx, &uffd);
+            let data = clone.page(HOLE.end);
+            let vcpu = left_asleep(data, FaultingReader::spawn(data));
+
+            let served = drain_events(&uffd, &ctx, &mut state);
+            uffd.wake(data as *mut libc::c_void, PAGE).expect("waking");
+            vcpu.finish("the thread is asleep");
+            assert!(served.is_err());
+            clone.unmap();
+        }
+
+        /// A balloon gives back a range that reaches from data into the hole and out of it. The
+        /// server hears about the data only, and all of it reads zeros afterwards.
+        #[test]
+        fn a_range_given_back_across_the_hole_reads_zeros() {
+            let (clone, uffd) = clone_with_a_long_hole();
+            let gate = Arc::new(ReplayGate::default());
+            let ctx = VmContext {
+                gate: &gate,
+                ..clone.ctx()
+            };
+            let mut state = hand_over(&ctx, &uffd);
+            for page in [HOLE.start, HOLE.end - 1] {
+                FaultingWriter::spawn(clone.page(page), 7).finish("a write waits for the server");
+            }
+
+            let (from, len) = (clone.page(HOLE.start - 1), (HOLE.len() + 2) * PAGE);
+            let balloon = std::thread::spawn(move || {
+                // SAFETY: advising this test's own live mapping.
+                unsafe { libc::madvise(from as *mut libc::c_void, len, libc::MADV_DONTNEED) }
+            });
+            while !balloon.is_finished() {
+                drain_events(&uffd, &ctx, &mut state).expect("serving");
+            }
+            assert_eq!(balloon.join().expect("the balloon"), 0);
+            assert_eq!(
+                state.given_back.bytes,
+                2 * PAGE as u64,
+                "the pages beside the hole"
+            );
+
+            for page in [HOLE.start - 1, HOLE.start, HOLE.end - 1, HOLE.end] {
+                let vcpu = FaultingReader::spawn(clone.page(page));
+                while !vcpu.thread.is_finished() {
+                    drain_events(&uffd, &ctx, &mut state).expect("serving");
+                }
+                assert_eq!(vcpu.finish("the fault was served").0, 0, "page {page}");
+            }
+            clone.unmap();
+        }
+
+        /// Two clones of one snapshot, with a page of data and a page of the hole each: what one
+        /// writes the other does not see, and the snapshot keeps its bytes.
+        #[test]
+        fn two_clones_of_one_snapshot_stay_apart() {
+            let (a, a_uffd) = clone_with_a_long_hole();
+            let (b, b_uffd) = clone_with_a_long_hole();
+            let gates = [
+                Arc::new(ReplayGate::default()),
+                Arc::new(ReplayGate::default()),
+            ];
+            let pages = [HOLE.start - 1, HOLE.start];
+            let mut clones: Vec<_> = [(&a, &a_uffd), (&b, &b_uffd)]
+                .into_iter()
+                .zip(&gates)
+                .map(|((clone, uffd), gate)| {
+                    let ctx = VmContext {
+                        gate,
+                        source: &a.source,
+                        ..clone.ctx()
+                    };
+                    let state = hand_over(&ctx, uffd);
+                    (clone, uffd, ctx, state)
+                })
+                .collect();
+            for (value, (clone, uffd, ctx, state)) in (0xA1..).zip(&mut clones) {
+                for page in pages {
+                    let vcpu = FaultingWriter::spawn(clone.page(page), value);
+                    while !vcpu.thread.is_finished() {
+                        drain_events(uffd, ctx, state).expect("serving");
+                    }
+                    vcpu.finish("the fault was served");
+                }
+            }
+            for page in pages {
+                let first = |clone: &BalloonedCopyClone| resident_bytes(clone.page(page))[0];
+                assert_eq!((first(&a), first(&b)), (0xA1, 0xA2), "page {page}");
+            }
+            let PageSource::Copy { mmap, .. } = &a.source else {
+                unreachable!()
+            };
+            assert_eq!(
+                mmap[pages[0] * PAGE],
+                pages[0] as u8 + 1,
+                "the snapshot's byte"
+            );
+            assert_eq!(resident_bytes(b.page(pages[1]))[1..], [0; PAGE - 1]);
+            drop(clones);
+            a.unmap();
+            b.unmap();
+        }
+
+        /// Replay copies nothing while the hand-over is under way, and a fault is answered.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn replay_waits_for_the_hand_over_and_answers_faults_meanwhile() {
+            let (clone, uffd) = clone_with_a_long_hole();
+            let gate = Arc::new(ReplayGate::default());
+            let ctx = VmContext {
+                gate: &gate,
+                ..clone.ctx()
+            };
+            let mut state = waiting();
+            let (hand_over, release) = HandOver::held();
+            state.hand_over = HandOverState::Started(hand_over);
+            let async_uffd = register_uffd(uffd).expect("registering the userfaultfd");
+            let mut recorded = PageSet::empty(clone.mem_size as u64);
+            recorded.insert_range(0, PAGE as u64);
+            let recorded = Arc::new(recorded.by_first_touch());
+            let vcpu = FaultingReader::spawn(clone.page(1));
+
+            let mut replay = Box::pin(replay_working_set(&ctx, &async_uffd, recorded, &mut state));
+            while !vcpu.thread.is_finished() {
+                let ended = tokio::time::timeout(Duration::from_millis(5), replay.as_mut()).await;
+                assert!(ended.is_err(), "replay ended during the hand-over");
+            }
+            vcpu.finish("the fault was served");
+            assert_eq!(
+                resident_pages(clone.base, PAGES),
+                [1],
+                "only the fault's page"
+            );
+            drop(release);
+            replay.await.expect("replaying");
+            assert_eq!(resident_pages(clone.base, PAGES), [0, 1]);
+            drop(async_uffd);
+            clone.unmap();
+        }
+
+        /// Replay installs the recorded pages on both sides of the hole and nothing in it, also
+        /// when the run was planned before the hole was known.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn replay_installs_what_is_recorded_around_the_hole_and_nothing_in_it() {
+            for hole_is_known in [true, false] {
+                let (clone, uffd) = clone_with_a_long_hole();
+                let gate = Arc::new(ReplayGate::default());
+                let ctx = VmContext {
+                    gate: &gate,
+                    ..clone.ctx()
+                };
+                let mut state = hand_over(&ctx, &uffd);
+                let unknown;
+                let ctx = if hole_is_known {
+                    ctx
+                } else {
+                    unknown = BalloonedCopyClone::new(PAGES);
+                    VmContext {
+                        source: &unknown.0.source,
+                        ..ctx
+                    }
+                };
+                let async_uffd = register_uffd(uffd).expect("registering the userfaultfd");
+                let mut recorded = PageSet::empty(clone.mem_size as u64);
+                recorded.insert_range(2 * PAGE as u64, (PAGES - 3) as u64 * PAGE as u64);
+                let recorded = std::sync::Arc::new(recorded.by_first_touch());
+
+                let outcome = replay_working_set(&ctx, &async_uffd, recorded, &mut state).await;
+                assert_eq!(
+                    outcome.expect("replay"),
+                    Replay::Finished {
+                        refused_segments: 0,
+                        filled_holes_mapped: 0
+                    }
+                );
+                assert_eq!(
+                    resident_pages(clone.base, PAGES),
+                    [2, 3, 516, 517, 518],
+                    "the hole is known: {hole_is_known}"
+                );
+                drop(async_uffd);
+                clone.unmap();
+            }
+        }
+
+        /// Clones whose holes stay: on arm64 a nested one pays for each copy-on-write of the
+        /// kernel's zero page with all of its stage-2 mappings, and a probe's writes are counted
+        /// by the server.
+        #[test]
+        fn a_nested_clone_and_a_tracked_clone_keep_their_holes() {
+            for tracked in [false, true] {
+                let (mut clone, uffd) = clone_with_a_long_hole();
+                match &mut clone.source {
+                    PageSource::Copy { track, .. } if tracked => {
+                        *track = Some(WriteTracker::new(clone.mem_size as u64));
+                    }
+                    source => serve_as_nv2(source),
+                }
+                let gate = Arc::new(ReplayGate::default());
+                let ctx = VmContext {
+                    gate: &gate,
+                    ..clone.ctx()
+                };
+                let mut state = waiting();
+                state.hand_over_free_memory(&ctx, &uffd);
+                assert!(matches!(state.hand_over, HandOverState::Not));
+                assert!(gate.handed_over.get().is_none());
+                clone.unmap();
+            }
+        }
     }
 
     /// A hole in the memory file reads as zeros, so a fault on one is answered with zeros and

@@ -339,9 +339,9 @@ pub struct VmConfig {
     /// Whether VM uses 2MB hugepage-backed memory
     #[serde(default)]
     pub hugepages: bool,
-    /// Whether this VM was cold-booted with its memory advised for the host's transparent
-    /// huge pages (a `podman prepare`). Its snapshots record it, and their restores ask for
-    /// 4 KiB memory instead of the huge page setting the snapshot holds.
+    /// Whether this VM's memory is advised for the host's transparent huge pages: a
+    /// `podman prepare`, or a clone whose load asked for them. Its snapshots record it, and
+    /// their restores ask for the pages they need instead of the setting the snapshot holds.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub host_thp: bool,
     /// Whether FUSE volumes use portable inode numbering (RemapFs)
