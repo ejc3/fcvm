@@ -1513,29 +1513,34 @@ impl DiskManager {
             // whose lock is free and whose disk is still here is a dead taker's, not a taker.
             let mut marker = lock_taken_marker(&taken_marker, &self.base_rootfs)?;
             if !super::arrival::is_incomplete(&self.base_rootfs)? {
-                // The clone that held the lock took the disk between our look and our lock.
-                anyhow::bail!(taken_disk_message(&self.base_rootfs, &taken_marker));
-            }
-            {
-                use std::io::Write;
-                marker.set_len(0).ok();
-                let _ = write!(marker, "{}", disk_path.display());
-            }
-            let taken = super::arrival::take(&self.base_rootfs, &disk_path, |from, to| {
-                std::fs::rename(from, to)
-            });
-            if let Err(error) = taken {
-                // A failed first rename took nothing, so the snapshot has no taker.
-                if self.base_rootfs.exists() {
-                    let _ = std::fs::remove_file(&taken_marker);
+                // Between our look and our lock the disk was taken (it is gone) or finished
+                // arriving (it is whole, and nobody took it).
+                if !self.base_rootfs.exists() {
+                    anyhow::bail!(taken_disk_message(&self.base_rootfs, &taken_marker));
                 }
-                drop(marker);
-                return Err(error).with_context(|| {
-                    format!("taking the arriving disk {}", self.base_rootfs.display())
+                let _ = std::fs::remove_file(&taken_marker);
+            } else {
+                {
+                    use std::io::Write;
+                    marker.set_len(0).ok();
+                    let _ = write!(marker, "{}", disk_path.display());
+                }
+                let taken = super::arrival::take(&self.base_rootfs, &disk_path, |from, to| {
+                    std::fs::rename(from, to)
                 });
+                if let Err(error) = taken {
+                    // A failed first rename took nothing, so the snapshot has no taker.
+                    if self.base_rootfs.exists() {
+                        let _ = std::fs::remove_file(&taken_marker);
+                    }
+                    drop(marker);
+                    return Err(error).with_context(|| {
+                        format!("taking the arriving disk {}", self.base_rootfs.display())
+                    });
+                }
+                info!(disk = %disk_path.display(), "took the snapshot's disk, which is still arriving");
+                return Ok((disk_path, Made::Reflink));
             }
-            info!(disk = %disk_path.display(), "took the snapshot's disk, which is still arriving");
-            return Ok((disk_path, Made::Reflink));
         }
 
         if !self.base_rootfs.exists() && taken_marker.exists() {
@@ -2462,6 +2467,21 @@ mod snapshot_dir_tests {
             "{error:#}"
         );
         assert!(base.exists());
+    }
+
+    /// The look after the marker's lock cannot tell a disk that finished arriving from one that
+    /// was taken, except by its being there: only a missing disk is reported as taken.
+    #[test]
+    fn a_disk_that_finished_arriving_meanwhile_is_not_reported_taken() {
+        let source = include_str!("disk.rs");
+        let create = &source[source.find("async fn create_cow_disk(").unwrap()..];
+        let recheck = &create[create.find("Between our look and our lock").unwrap()..];
+        let recheck = &recheck[..recheck.find("} else {").unwrap()];
+        assert!(
+            recheck.contains("if !self.base_rootfs.exists()"),
+            "{recheck}"
+        );
+        assert!(recheck.contains("remove_file(&taken_marker)"), "{recheck}");
     }
 
     /// The clone's disk is reflinked in this process: on a filesystem that clones it is made,
