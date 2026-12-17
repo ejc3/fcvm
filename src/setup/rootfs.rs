@@ -2122,30 +2122,15 @@ pub async fn ensure_fc_agent_initrd(allow_create: bool) -> Result<PathBuf> {
 
 /// Find busybox binary (prefer static version)
 fn find_busybox() -> Result<PathBuf> {
-    // Check for busybox-static first
-    for path in &[
-        "/bin/busybox-static",
-        "/usr/bin/busybox-static",
-        "/bin/busybox",
-        "/usr/bin/busybox",
-    ] {
-        let p = PathBuf::from(path);
-        if p.exists() {
-            return Ok(p);
-        }
-    }
+    find_busybox_on(std::env::var_os("PATH").as_deref())
+}
 
-    // Try which
-    if let Ok(output) = std::process::Command::new("which").arg("busybox").output() {
-        if output.status.success() {
-            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !path.is_empty() {
-                return Ok(PathBuf::from(path));
-            }
-        }
-    }
-
-    bail!("busybox not found. Install with: apt-get install busybox-static")
+/// The busybox in the folders of `path`, the static one first.
+fn find_busybox_on(path: Option<&std::ffi::OsStr>) -> Result<PathBuf> {
+    ["busybox-static", "busybox"]
+        .iter()
+        .find_map(|name| which::which_in_global(name, path).ok()?.next())
+        .context("busybox not found. Install with: apt-get install busybox-static")
 }
 
 // ============================================================================
@@ -3390,6 +3375,21 @@ fn layer2_setup_confinement_request() -> crate::confine::Request<'static> {
 
 #[cfg(test)]
 mod tests {
+    /// A container can have busybox on PATH and no `which` program to look it up with.
+    #[test]
+    fn busybox_is_found_on_path_with_nothing_else_there() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = Some(dir.path().as_os_str());
+        assert!(super::find_busybox_on(path).is_err());
+        for name in ["busybox", "busybox-static"] {
+            let program = dir.path().join(name);
+            std::fs::write(&program, "").unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(super::find_busybox_on(path).unwrap(), program);
+        }
+    }
+
 
     /// Regenerating the config (`make build` runs `fcvm setup --generate-config --force`)
     /// keeps a host's required confinement and otherwise writes the embedded config.
