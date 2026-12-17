@@ -297,8 +297,8 @@ pub fn shared_cache_verdict(initial: CacheVerdict) -> SharedCacheVerdict {
 
 /// Result of a snapshot creation attempt that can be interrupted by signals.
 pub enum SnapshotOutcome {
-    /// Snapshot created successfully
-    Created,
+    /// Snapshot created successfully, with this `generation_id`
+    Created(uuid::Uuid),
     /// Another process installed this content-addressed snapshot first. This VM was not
     /// paused and its memory is not the snapshot's, so the snapshot must not become its
     /// diff parent: a later diff snapshot of this VM would merge its dirty pages onto
