@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
@@ -34,6 +34,7 @@ use super::server::{
     handshake, kill_unpinned_peer, register_peer_pidfd, GuestRegionUffdMapping, PeerVmm,
     HANDSHAKE_TIMEOUT, MAX_UNIX_SOCKET_PATH_LEN, PRIVATE_SOCKET_NAME,
 };
+use crate::reclaim::{Owner, Resource};
 use crate::storage::memory_runs::{MemoryRuns, PAGE};
 
 /// A sender has one control connection and at most this many for data.
@@ -119,7 +120,6 @@ impl Parts {
 struct Control {
     stream: Option<UnixStream>,
     queued: Vec<u64>,
-    said_done: bool,
 }
 
 struct Memory {
@@ -143,6 +143,8 @@ struct Memory {
     /// Pages still to come.
     left: AtomicU64,
     complete: AtomicBool,
+    /// The sender was told so. Until then its control connection is accepted.
+    said_done: AtomicBool,
     stopped: AtomicBool,
     started: Instant,
     /// When the last byte came, in milliseconds after `started`.
@@ -180,6 +182,7 @@ impl Memory {
             control: Mutex::default(),
             left: AtomicU64::new(left),
             complete: AtomicBool::new(left == 0),
+            said_done: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             started: Instant::now(),
             heard: AtomicU64::new(0),
@@ -278,23 +281,27 @@ impl Memory {
     /// Say `done`, once. Before the control connection is there, its thread says it.
     fn say_done(&self) -> Result<()> {
         let mut control = lock(&self.control);
-        if control.said_done {
+        if self.said_done.load(SeqCst) {
             return Ok(());
         }
         let Some(stream) = &mut control.stream else {
             return Ok(());
         };
         say(stream, "{\"done\":true}\n")?;
-        control.said_done = true;
+        self.said_done.store(true, SeqCst);
         Ok(())
     }
 
     /// Ask for the pages at `offsets`, now or when the control connection comes.
     fn want(&self, offsets: &[u64]) -> Result<()> {
-        if offsets.is_empty() || self.complete.load(SeqCst) {
+        if offsets.is_empty() {
             return Ok(());
         }
         let mut control = lock(&self.control);
+        // Looked at under the lock, because the sender may be gone after `done`.
+        if self.complete.load(SeqCst) {
+            return Ok(());
+        }
         let Some(stream) = &mut control.stream else {
             control.queued.extend(offsets);
             return Ok(());
@@ -329,8 +336,17 @@ impl Memory {
         let (first, rest) = bytes.split_at(head);
         let (whole, last) = rest.split_at(rest.len() - rest.len() % PAGE as usize);
         let start = offset + head as u64;
-        for page in start / PAGE..(start + whole.len() as u64) / PAGE {
+        let pages = start / PAGE..(start + whole.len() as u64) / PAGE;
+        for page in pages.clone() {
             self.claim(page)?;
+        }
+        // After the claim: a part that comes from now on finds the page claimed.
+        let twice = {
+            let parts = lock(&self.parts);
+            pages.into_iter().find(|page| parts.contains_key(page))
+        };
+        if let Some(page) = twice {
+            bail!("a frame brings bytes of the page at {} again", page * PAGE);
         }
         self.put(start, whole)?;
         for (at, part) in [(offset, first), (start + whole.len() as u64, last)] {
@@ -590,11 +606,14 @@ impl Memory {
     }
 }
 
-/// Write a line to the sender.
+/// Write a line to the sender. One that is gone is not an error here: the thread that reads
+/// the connection says how it ended.
 fn say(stream: &mut UnixStream, line: &str) -> Result<()> {
-    stream
-        .write_all(line.as_bytes())
-        .context("the sender does not read what the VM asks for")
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
+    match stream.write_all(line.as_bytes()) {
+        Err(error) if matches!(error.kind(), BrokenPipe | ConnectionReset) => Ok(()),
+        written => written.context("the sender does not read what the VM asks for"),
+    }
 }
 
 enum Answer {
@@ -629,44 +648,66 @@ fn next_line(lines: &mut BufReader<UnixStream>) -> Result<Option<serde_json::Val
     Ok(Some(line))
 }
 
-/// The socket the sender connects to, removed when this is dropped.
+/// The socket the sender connects to, removed when this is dropped, or by the next launch when
+/// this process is killed.
 struct SenderSocket {
     listener: UnixListener,
     path: PathBuf,
+    owner: Option<Owner>,
 }
 
 impl SenderSocket {
     /// Listen at `path`, which appears once a connection to it is accepted, and only for this
-    /// user.
-    fn listen(path: &Path) -> Result<Self> {
-        ensure!(
-            std::fs::symlink_metadata(path).is_err(),
-            "{} exists already",
-            path.display()
-        );
+    /// user. What this makes is recorded in `owners` before it has its name.
+    fn listen(path: &Path, owners: &Path) -> Result<Self> {
+        let path =
+            std::path::absolute(path).with_context(|| format!("resolving {}", path.display()))?;
+        let id = uuid::Uuid::new_v4().simple().to_string();
         let mut early = path.as_os_str().to_owned();
-        early.push(".new");
+        early.push(format!(".{}", &id[..8]));
         let early = PathBuf::from(early);
         ensure!(
             early.as_os_str().len() <= MAX_UNIX_SOCKET_PATH_LEN,
             "the path {} is too long for a socket",
             path.display()
         );
+        let owner = Owner::begin_in(owners, &format!("sender-{id}"))?;
+        owner.record(Resource::Temp {
+            path: early.clone(),
+        })?;
         let listener = UnixListener::bind(&early)
             .with_context(|| format!("listening on {}", early.display()))?;
-        std::fs::set_permissions(&early, std::fs::Permissions::from_mode(0o600))
-            .and_then(|()| std::fs::rename(&early, path))
-            .with_context(|| format!("moving {} to {}", early.display(), path.display()))?;
+        let named = std::fs::set_permissions(&early, std::fs::Permissions::from_mode(0o600))
+            .and_then(|()| std::fs::symlink_metadata(&early))
+            .map_err(anyhow::Error::from)
+            .and_then(|made| {
+                owner.record(Resource::Socket {
+                    path: path.clone(),
+                    inode: made.ino(),
+                })?;
+                // Unlike a rename, a link replaces nothing.
+                std::fs::hard_link(&early, &path).map_err(Into::into)
+            })
+            .with_context(|| format!("making the socket {}", path.display()));
+        let _ = std::fs::remove_file(&early);
+        if let Err(error) = named {
+            let _ = owner.discard();
+            return Err(error);
+        }
         Ok(Self {
             listener,
-            path: path.to_path_buf(),
+            path,
+            owner: Some(owner),
         })
     }
 }
 
 impl Drop for SenderSocket {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let removed = std::fs::remove_file(&self.path);
+        if let Some(owner) = self.owner.take().filter(|_| removed.is_ok()) {
+            let _ = owner.discard();
+        }
     }
 }
 
@@ -683,9 +724,9 @@ struct Serving {
 }
 
 impl Serving {
-    fn start(memory: Memory, from: &Path) -> Result<Self> {
+    fn start(memory: Memory, from: &Path, owners: &Path) -> Result<Self> {
         let memory = Arc::new(memory);
-        let socket = SenderSocket::listen(from)?;
+        let socket = SenderSocket::listen(from, owners)?;
         let (failed, failures) = mpsc::unbounded_channel();
         let (stop_faults, stop) = UnixStream::pair().context("making a socket pair")?;
         let (serving, report) = (Arc::clone(&memory), failed.clone());
@@ -718,7 +759,7 @@ impl Serving {
                 () = &mut gone => return Ok(()),
                 Some(error) = self.failures.recv() => return Err(error),
                 connection = self.socket.listener.accept(),
-                    if !self.memory.complete.load(SeqCst) =>
+                    if !self.memory.said_done.load(SeqCst) =>
                 {
                     let (stream, _) = connection.context("accepting the sender's connection")?;
                     self.connect(stream)?;
@@ -792,13 +833,15 @@ pub struct ArrivingMemory {
     /// The clone's runtime directory, with the socket of the VMM and the reason of a failure.
     data_dir: PathBuf,
     from: PathBuf,
+    /// Where the sender's socket is recorded (`crate::reclaim`).
+    owners: PathBuf,
     runs: MemoryRuns,
 }
 
 impl ArrivingMemory {
     /// Bind the VMM's socket in `data_dir`. The sender's, `from`, appears when the VMM is
-    /// there.
-    pub fn bind(data_dir: &Path, from: &Path, runs: MemoryRuns) -> Result<Self> {
+    /// there, and is recorded in `owners`.
+    pub fn bind(data_dir: &Path, from: &Path, owners: &Path, runs: MemoryRuns) -> Result<Self> {
         let path = data_dir.join(PRIVATE_SOCKET_NAME);
         let vmm = UnixListener::bind(&path)
             .with_context(|| format!("listening on {}", path.display()))?;
@@ -806,6 +849,7 @@ impl ArrivingMemory {
             vmm,
             data_dir: data_dir.to_path_buf(),
             from: from.to_path_buf(),
+            owners: owners.to_path_buf(),
             runs,
         })
     }
@@ -870,7 +914,7 @@ impl ArrivingMemory {
             "waiting for the VM's memory"
         );
         let memory = Memory::new(uffd, regions, self.runs.clone(), LIMITS);
-        Serving::start(memory, &self.from)
+        Serving::start(memory, &self.from, &self.owners)
     }
 
     /// Kill the VMM, and leave the reason where `snapshot run` reads it. Not when that
@@ -969,7 +1013,7 @@ mod tests {
             let memory = Memory::new(uffd, regions, runs, limits);
             Self {
                 base,
-                serving: Serving::start(memory, &from).unwrap(),
+                serving: Serving::start(memory, &from, dir.path()).unwrap(),
                 from,
                 _dir: dir,
                 done: Arc::default(),
@@ -1240,6 +1284,9 @@ mod tests {
             ("the page at 8192 again", QUICK, |s| {
                 send(s, &frame(&[(2 * P, P), (2 * P + 5, 1)]))
             }),
+            ("the page at 8192 again", QUICK, |s| {
+                send(s, &frame(&[(2 * P + 5, 1), (2 * P, P)]))
+            }),
             ("bytes that came before", QUICK, |s| {
                 send(s, &frame(&[(2 * P + 5, 10), (2 * P + 14, 1)]))
             }),
@@ -1268,6 +1315,94 @@ mod tests {
                 thread.join().unwrap();
             }
         }
+    }
+
+    /// A control connection that the server accepts after the last page still hears `done`.
+    #[tokio::test]
+    async fn a_control_connection_after_the_last_page_is_told_done() {
+        let mut vm = Vm::start(QUICK);
+        let mut data = UnixStream::connect(&vm.from).unwrap();
+        data.write_all(b"D").unwrap();
+        data.write_all(&whole().concat()).unwrap();
+        let last = vm.touch(P);
+        let memory = Arc::clone(&vm.serving.memory);
+        beside(&mut vm, move || {
+            last.join().unwrap();
+            while !memory.complete.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        })
+        .await
+        .unwrap();
+        let mut sender = vm.sender();
+        beside(&mut vm, move || {
+            assert_eq!(sender.line(), serde_json::json!({ "done": true }));
+        })
+        .await
+        .unwrap();
+        vm.serving.stop().await;
+    }
+
+    /// A sender may close once it heard `done`, so a page that is asked for at that moment is
+    /// not asked for afterwards.
+    #[tokio::test]
+    async fn nothing_is_asked_for_after_done() {
+        let vm = Vm::start(QUICK);
+        let memory = Arc::clone(&vm.serving.memory);
+        let (ours, mut sender) = UnixStream::pair().unwrap();
+        let asking = {
+            let mut control = lock(&memory.control);
+            control.stream = Some(ours);
+            let (asks, thread) = std::sync::mpsc::channel();
+            let asking = {
+                let memory = Arc::clone(&memory);
+                std::thread::spawn(move || {
+                    // SAFETY: a call without arguments.
+                    asks.send(unsafe { libc::gettid() }).unwrap();
+                    memory.want(&[P as u64])
+                })
+            };
+            // It sleeps only for the lock.
+            let stat = format!("/proc/self/task/{}/stat", thread.recv().unwrap());
+            while !std::fs::read_to_string(&stat).unwrap().contains(") S ") {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            memory.complete.store(true, SeqCst);
+            asking
+        };
+        memory.say_done().unwrap();
+        asking.join().unwrap().unwrap();
+        lock(&memory.control).stream = None;
+        let mut said = String::new();
+        sender.read_to_string(&mut said).unwrap();
+        assert_eq!(said, "{\"done\":true}\n");
+        vm.serving.stop().await;
+    }
+
+    /// A page that is asked for when the sender has left does not take the place of the reason.
+    #[tokio::test]
+    async fn a_sender_that_left_is_named_as_the_reason() {
+        let mut vm = Vm::start(QUICK);
+        let mut sender = vm.sender();
+        let memory = Arc::clone(&vm.serving.memory);
+        let waiting = vm.touch(P);
+        let (over, wait) = std::sync::mpsc::channel::<()>();
+        let (asks, asked) = std::sync::mpsc::channel();
+        let ended = beside(&mut vm, move || {
+            assert_eq!(sender.line(), serde_json::json!({ "want": [P] }));
+            // A connection whose other end is closed, before its reader sees that.
+            let ours = UnixStream::pair().unwrap().0;
+            let theirs = lock(&memory.control).stream.replace(ours);
+            asks.send(memory.want(&[2 * P as u64])).unwrap();
+            drop((sender, theirs));
+            let _ = wait.recv_timeout(Duration::from_secs(20));
+        });
+        let error = format!("{:#}", ended.await.unwrap_err());
+        drop(over);
+        asked.recv().unwrap().unwrap();
+        assert!(error.contains("closed the connection with"), "{error}");
+        vm.serving.stop().await;
+        waiting.join().unwrap();
     }
 
     /// A page that the balloon gives back while a vCPU waits for it is zeros, and the bytes that
@@ -1306,7 +1441,13 @@ mod tests {
             let list = dir.path().join("memory.runs");
             std::fs::write(&list, list_of((PAGES * P) as u64, RUNS)).unwrap();
             let runs = MemoryRuns::read(&list).unwrap();
-            let server = ArrivingMemory::bind(dir.path(), &dir.path().join("s"), runs).unwrap();
+            let server = ArrivingMemory::bind(
+                dir.path(),
+                &dir.path().join("s"),
+                &dir.path().join("owners"),
+                runs,
+            )
+            .unwrap();
             let mut vmm = std::process::Command::new("sleep")
                 .arg("60")
                 .spawn()
@@ -1322,6 +1463,36 @@ mod tests {
             let reason = super::super::failure::read_failure(dir.path());
             let expected = "the VM's memory did not arrive: part 7 is wrong";
             assert_eq!(reason.as_deref(), (!cancelled).then_some(expected));
+        }
+    }
+
+    /// The socket of a run that was killed goes with its record, one that another run made at the
+    /// same path stays, and a second run does not take the first one's path.
+    #[tokio::test]
+    async fn a_killed_runs_socket_is_reclaimed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, owners) = (dir.path().join("s"), dir.path().join("owners"));
+        std::fs::create_dir(&owners).unwrap();
+        for replaced in [false, true] {
+            let mut killed = SenderSocket::listen(&path, &owners).unwrap();
+            assert!(SenderSocket::listen(&path, &owners).is_err());
+            let names = std::fs::read_dir(dir.path()).unwrap().count();
+            assert_eq!(names, 2, "a temporary name was left behind");
+            drop(killed.owner.take());
+            std::mem::forget(killed);
+            if replaced {
+                std::fs::rename(&path, dir.path().join("moved")).unwrap();
+                std::fs::write(&path, "another's").unwrap();
+            }
+            crate::reclaim::reclaim_abandoned_in(&owners).await;
+            assert_eq!(path.exists(), replaced);
+            let left = std::fs::read_dir(&owners).unwrap();
+            let left = left.map(|entry| entry.unwrap().file_name());
+            let records = left.filter(|name| name.to_string_lossy().contains("sender-"));
+            assert_eq!(
+                records.collect::<Vec<_>>(),
+                Vec::<std::ffi::OsString>::new()
+            );
         }
     }
 }

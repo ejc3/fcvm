@@ -3874,7 +3874,10 @@ mod tests {
             other.lock().unwrap();
             let host = host_of(&fake);
             let import = tokio::spawn(async move {
-                let input = ArchiveInput::<std::io::Empty>::Unpacked(unpacked);
+                let input = ArchiveInput::<std::io::Empty>::Unpacked {
+                    dir: unpacked,
+                    memory_arrives: false,
+                };
                 super::import_snapshot(&host, input).await
             });
             let deadline = Instant::now() + Duration::from_secs(60);

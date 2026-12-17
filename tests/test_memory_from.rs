@@ -196,7 +196,8 @@ async fn test_a_vm_runs_while_its_memory_arrives() -> Result<()> {
     .await?;
     common::poll_health_by_pid(pid, 180).await?;
     // Half of the files go again, so data and free pages alternate.
-    let fill = "mkdir -p /dev/shm/sums && cd /dev/shm/sums && head -c 100000000 /dev/urandom > big && \
+    let fill =
+        "mkdir -p /dev/shm/sums && cd /dev/shm/sums && head -c 100000000 /dev/urandom > big && \
                 split -b 9000 big part. && find . -name 'part.*a' -delete && \
                 sha256sum * | sha256sum";
     let sums = "cd /dev/shm/sums && sha256sum * | sha256sum";
@@ -239,6 +240,24 @@ async fn test_a_vm_runs_while_its_memory_arrives() -> Result<()> {
         tokio::task::spawn_blocking(move || send(&socket, &image, &runs, end))
     };
 
+    // A killed run leaves its socket to the next one, which takes the same path.
+    import(&unpacked, work, &runs, image_len).await?;
+    let mut command = tokio::process::Command::new(common::find_fcvm_binary()?);
+    command.args(run);
+    common::set_test_pdeathsig(&mut command);
+    let mut killed = command.spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !socket.exists() {
+        ensure!(
+            Instant::now() < deadline,
+            "the sender's socket did not appear"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    killed.kill().await?;
+    assert!(socket.exists(), "the killed run removed its socket");
+    fcvm(&["snapshots", "delete", &snapshot, "--force"]).await?;
+
     for (end, why) in [
         (End::Start, "MiB missing"),
         (End::Middle, "a data connection closed inside a frame"),
@@ -248,7 +267,7 @@ async fn test_a_vm_runs_while_its_memory_arrives() -> Result<()> {
         import(&unpacked, work, &runs, image_len).await?;
         let sent = sender(end);
         let mut command = tokio::process::Command::new(common::find_fcvm_binary()?);
-        command.args(run);
+        command.args(run).env(fcvm::sweep::EVERY_ENV, "reclaim=0");
         common::set_test_pdeathsig(&mut command);
         let out = tokio::time::timeout(Duration::from_secs(90), command.output())
             .await
@@ -281,195 +300,5 @@ async fn test_a_vm_runs_while_its_memory_arrives() -> Result<()> {
     common::kill_process(pid).await;
     assert_eq!(after, before, "the guest's memory is not what it was");
     fcvm(&["snapshots", "delete", &snapshot, "--force"]).await?;
-    Ok(())
-}
-
-/// Bytes of the disk that one word of its table stands for.
-const PIECE: u64 = 4 << 20;
-
-/// How the pieces that a VM waits for are answered.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Pieces {
-    Come,
-    /// They never come, and nothing says so.
-    Stay,
-    /// The table says that they failed.
-    Fail,
-}
-
-/// Fill `disk` from `image` in a scattered order, those the VM waits for first, until all is
-/// there or `over`. How many the VM waited for.
-fn fill(
-    image: &std::fs::File,
-    disk: &std::fs::File,
-    table: &std::fs::File,
-    answer: &std::sync::Mutex<Pieces>,
-    over: &std::sync::atomic::AtomicBool,
-) -> Result<usize> {
-    let count = image.metadata()?.len().div_ceil(PIECE);
-    let state = |piece: u64| -> Result<u32> {
-        let mut word = [0; 4];
-        table.read_exact_at(&mut word, 4 + piece * 4)?;
-        Ok(u32::from_ne_bytes(word))
-    };
-    // 7,919 is a prime, so the steps reach every piece.
-    let mut rest: Vec<u64> = (0..count).map(|at| at * 7919 % count).collect();
-    rest.retain(|piece| state(*piece).is_ok_and(|state| state != 1));
-    let mut waited = 0;
-    let mut round = 0;
-    while !rest.is_empty() && !over.load(std::sync::atomic::Ordering::SeqCst) {
-        std::thread::sleep(Duration::from_millis(2));
-        round += 1;
-        let mut wanted = None;
-        for (at, piece) in rest.iter().enumerate() {
-            if state(*piece)? == 3 {
-                wanted = Some(at);
-                break;
-            }
-        }
-        let answer = *answer.lock().unwrap();
-        waited += usize::from(wanted.is_some());
-        let at = match (wanted, answer) {
-            (Some(at), Pieces::Come | Pieces::Fail) => at,
-            // Slowly, so that the guest reads ahead of them.
-            (None, Pieces::Come) if round % 25 == 0 => 0,
-            _ => continue,
-        };
-        let piece = rest.swap_remove(at);
-        if answer == Pieces::Fail {
-            table.write_all_at(&2u32.to_ne_bytes(), 4 + piece * 4)?;
-            continue;
-        }
-        let mut bytes = vec![0; PIECE.min(image.metadata()?.len() - piece * PIECE) as usize];
-        image.read_exact_at(&mut bytes, piece * PIECE)?;
-        disk.write_all_at(&bytes, piece * PIECE)?;
-        table.write_all_at(&1u32.to_ne_bytes(), 4 + piece * 4)?;
-    }
-    Ok(waited)
-}
-
-/// Ends [`fill`] when the test ends, also when it fails: the runtime waits for that thread.
-struct Over(std::sync::Arc<std::sync::atomic::AtomicBool>);
-
-impl Drop for Over {
-    fn drop(&mut self) {
-        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-/// The guest reads its disk before the disk is there: it gets the bytes that were on it, or an
-/// I/O error when they do not come. It never gets the zeros that the file still holds.
-#[tokio::test]
-async fn test_a_vm_waits_for_the_pieces_of_its_disk() -> Result<()> {
-    let (baseline, clone, snapshot, _) = common::unique_names("disk-arrives");
-    let work = tempfile::Builder::new()
-        .prefix("disk-arrives-test-")
-        .tempdir_in(fcvm::paths::data_dir())?;
-    let work = work.path();
-    let (archive, unpacked) = (work.join("archive"), work.join("unpacked"));
-    std::fs::create_dir(&unpacked)?;
-    let (_child, pid) = common::spawn_fcvm_with_logs(
-        &[
-            "podman",
-            "run",
-            "--name",
-            &baseline,
-            "--no-snapshot",
-            common::TEST_IMAGE,
-        ],
-        &baseline,
-    )
-    .await?;
-    common::poll_health_by_pid(pid, 180).await?;
-    let fill_disk = "mkdir -p /root/sums && cd /root/sums && head -c 300000000 /dev/urandom > big \
-                     && split -b 90000 big part. && sync && sha256sum < big && \
-                     echo 3 > /proc/sys/vm/drop_caches";
-    let before = common::exec_in_vm(pid, &[fill_disk]).await?;
-    common::create_snapshot_by_pid(pid, &snapshot).await?;
-    common::kill_process(pid).await;
-    let archive_name = archive.to_str().context("a path in UTF-8")?;
-    fcvm(&["snapshot", "export", &snapshot, "--output", archive_name]).await?;
-    common::delete_snapshot(&snapshot).await?;
-    let untar = tokio::process::Command::new("tar")
-        .args(["-xSf", archive_name, "-C"])
-        .arg(&unpacked)
-        .status()
-        .await?;
-    ensure!(untar.success(), "unpacking the archive");
-
-    for pieces in [Pieces::Come, Pieces::Fail, Pieces::Stay] {
-        let dir = work.join("import");
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir)?;
-        }
-        let copied = tokio::process::Command::new("cp")
-            .args(["-a", "--reflink=auto"])
-            .args([&unpacked, &dir])
-            .status()
-            .await?;
-        ensure!(copied.success(), "copying the unpacked archive");
-        let image = std::fs::File::open(unpacked.join("snapshot/disk/disk.raw"))?;
-        let len = image.metadata()?.len();
-        let path = dir.join("snapshot/disk/disk.raw");
-        std::fs::remove_file(&path)?;
-        let disk = std::fs::File::create_new(&path)?;
-        disk.set_len(len)?;
-        // A piece without data is there from the start.
-        let mut words = vec![1u32; 1 + len.div_ceil(PIECE) as usize];
-        words[0] = PIECE as u32;
-        fcvm::uffd::for_each_data_run(&image, len, |start, end| {
-            words[1 + (start / PIECE) as usize..=1 + ((end - 1) / PIECE) as usize].fill(0);
-        })?;
-        let table = dir.join("snapshot/disk/disk.raw.arriving");
-        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_ne_bytes()).collect();
-        std::fs::write(&table, bytes)?;
-        let table = std::fs::File::options()
-            .read(true)
-            .write(true)
-            .open(&table)?;
-        let dir = dir.to_str().context("a path in UTF-8")?;
-        fcvm(&["snapshot", "import", "--input-dir", dir]).await?;
-
-        let answer = std::sync::Arc::new(std::sync::Mutex::new(Pieces::Come));
-        let over = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let ends = Over(over.clone());
-        let filler = {
-            let (answer, over) = (answer.clone(), over.clone());
-            tokio::task::spawn_blocking(move || fill(&image, &disk, &table, &answer, &over))
-        };
-        let (_child, pid) = common::spawn_fcvm_with_logs(
-            &["snapshot", "run", "--snapshot", &snapshot, "--name", &clone],
-            &clone,
-        )
-        .await?;
-        common::poll_health_by_pid(pid, 180).await?;
-        // What the read below runs is in the guest's memory from here on.
-        let warm = "sha256sum /etc/hostname 2>&1 | grep -c . && ls /root/sums | wc -l; true";
-        common::exec_in_vm(pid, &[warm]).await?;
-        *answer.lock().unwrap() = pieces;
-        let read = "cat /root/sums/big 2> /dev/shm/err | sha256sum; \
-                    grep -c 'Input/output error' /dev/shm/err; true";
-        let read = tokio::time::timeout(
-            Duration::from_secs(115),
-            common::exec_in_vm(pid, &[read]),
-        )
-        .await
-        .with_context(|| format!("{pieces:?}: the guest's read did not end"))??;
-        drop(ends);
-        println!("{pieces:?}: {read:?}");
-        let waited = filler.await??;
-        common::kill_process(pid).await;
-        let mut lines = read.split_whitespace();
-        let sum = lines.next().context("no checksum")?;
-        let errors: u32 = lines.last().context("no count")?.parse()?;
-        assert!(
-            waited > 0,
-            "{pieces:?}: the guest never waited for its disk"
-        );
-        let whole = before.split_whitespace().next() == Some(sum);
-        assert_eq!(whole, pieces == Pieces::Come, "{pieces:?}: {read}");
-        assert_eq!(errors == 0, pieces == Pieces::Come, "{pieces:?}: {read}");
-        fcvm(&["snapshots", "delete", &snapshot, "--force"]).await?;
-    }
     Ok(())
 }

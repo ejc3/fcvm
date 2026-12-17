@@ -4696,7 +4696,10 @@ async fn cmd_snapshot_run_inner(
             nv2,
             !args.gpu.is_empty()
         ));
-        let server = setup_try!(crate::uffd::ArrivingMemory::bind(&data_dir, &from, runs));
+        let owners = setup_try!(crate::reclaim::owner_dir());
+        let server = setup_try!(crate::uffd::ArrivingMemory::bind(
+            &data_dir, &from, &owners, runs
+        ));
         let socket_path = server.socket_path();
         let cancel = setup.implicit_uffd_cancel.clone();
         setup.implicit_uffd_handle = Some(tokio::spawn(server.run(cancel)));
@@ -5253,13 +5256,14 @@ async fn cmd_snapshot_run_inner(
     // A memory server that killed this clone's VMM during the load (a refusal at its
     // concurrent-clone cap, a failed handshake) wrote why before the kill; the load itself
     // reports only a closed connection. Read before the cleanup removes the directory.
-    let setup_result = setup_result.map_err(|error| {
+    let with_the_servers_reason = |error| {
         restore_failure_with_its_memory_server(
             error,
             crate::uffd::failure::read_failure(&data_dir),
             serve_pid,
         )
-    });
+    };
+    let setup_result = setup_result.map_err(with_the_servers_reason);
     let (mut vm_manager, mut holder_child) = setup_try!(setup_result);
 
     // The VMM is now owned by the normal lifecycle. Move every companion out of
@@ -5508,6 +5512,7 @@ async fn cmd_snapshot_run_inner(
                 }
             },
         };
+        let exec_result = exec_result.map_err(with_the_servers_reason);
         let exec_interrupted = cancel.is_cancelled();
 
         // Cleanup resources (exec path has no health monitor)
@@ -5553,7 +5558,9 @@ async fn cmd_snapshot_run_inner(
         if let Some(handle) = implicit_uffd_handle.take() {
             match handle.await {
                 Ok(Ok(())) => {}
-                Ok(Err(error)) => warn!(error = %error, "implicit UFFD server failed"),
+                Ok(Err(error)) => {
+                    warn!(error = format!("{error:#}"), "implicit UFFD server failed")
+                }
                 Err(error) => {
                     warn!(error = %error, "implicit UFFD server task did not join cleanly")
                 }
@@ -5818,6 +5825,8 @@ async fn cmd_snapshot_run_inner(
             }
         },
     };
+    // The server can kill the VMM after the load as well, while the guest has yet to answer.
+    let verify_result = verify_result.map_err(with_the_servers_reason);
 
     if verify_result.is_err() {
         super::common::record_restore_failed(&state_manager, &vm_id).await;
@@ -6468,7 +6477,7 @@ async fn cmd_snapshot_run_inner(
     if let Some(handle) = implicit_uffd_handle.take() {
         match handle.await {
             Ok(Ok(())) => {}
-            Ok(Err(error)) => warn!(error = %error, "implicit UFFD server failed"),
+            Ok(Err(error)) => warn!(error = format!("{error:#}"), "implicit UFFD server failed"),
             Err(error) => {
                 warn!(error = %error, "implicit UFFD server task did not join cleanly")
             }
@@ -11794,6 +11803,16 @@ mod watchdog_exit_classification_tests {
                 unrecorded.contains(expected),
                 "no {expected:?} in: {unrecorded}"
             );
+        }
+
+        // Every result that can end the clone's start with an error takes the reason.
+        let source: String = include_str!("snapshot.rs").split_whitespace().collect();
+        for result in ["setup_result", "exec_result", "verify_result"] {
+            let taken = format!(
+                "let{result}={result}.map_err({});",
+                "with_the_servers_reason"
+            );
+            assert!(source.contains(&taken), "{result} loses the reason");
         }
 
         // No memory server of its own to look at: a File restore.
