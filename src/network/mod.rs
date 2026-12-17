@@ -11,6 +11,7 @@ pub mod portmap;
 pub mod relay_socket;
 pub mod routed;
 pub mod rtnl;
+mod silent_nameservers;
 pub mod sock_destroy;
 pub mod source_limit;
 pub mod tcp_proxy;
@@ -24,6 +25,7 @@ pub use bridged::BridgedNetwork;
 pub use host_access::HostLoopbackPorts;
 pub use pasta::PastaNetwork;
 pub use routed::{require_routed_for_address, RoutedNetwork};
+pub use silent_nameservers::silent_nameservers;
 pub use types::*;
 
 use anyhow::{Context, Result};
