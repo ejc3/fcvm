@@ -987,14 +987,9 @@ async fn start_egress_proxy(
 
         // Wait for initial vsock connection — ensures egress path is operational
         // before the container starts and health check reports "healthy".
-        proxy::wait_for_egress_gen(
-            &gen_rx,
-            0,
-            std::time::Duration::from_secs(10),
-            "vsock connected",
-        )
-        .await
-        .context("waiting for initial egress proxy readiness")?;
+        proxy::wait_for_egress_gen(&gen_rx, 0, proxy::FIRST_CONNECT_LIMIT, "vsock connected")
+            .await
+            .context("waiting for initial egress proxy readiness")?;
         Some(gen_rx)
     } else {
         None

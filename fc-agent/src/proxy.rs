@@ -27,6 +27,13 @@ use tokio::sync::{mpsc, watch};
 
 use crate::vsock::{VsockReadHalf, VsockStream, VsockWriteHalf, EGRESS_PROXY_PORT, HOST_CID};
 
+/// How long the start of the agent waits for the proxy's first connection before it gives the
+/// launch up. A proxy that cannot start ends the wait at once, so this bounds only a program or
+/// a connect that hangs. What the wait takes is the guest's share of the host's CPUs: in 60
+/// guests of two vCPUs that boot at once on 16 host CPUs it was 1.4 to 2.0 s at the median and
+/// 6.4 s in the slowest of 2,400 boots. This is about five times that.
+pub const FIRST_CONNECT_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Wait for egress proxy generation to exceed `threshold`, with timeout.
 ///
 /// Used after snapshot restore to confirm the proxy has reconnected its vsock.
@@ -355,14 +362,8 @@ pub async fn run_egress_proxy(gen_tx: watch::Sender<u64>, gateway: GatewayAtStar
         }
     };
 
-    if let Err(error) = start_gateway_family(Family::V4, gateway) {
+    if let Err(error) = start_family(Family::V4, gateway, &crate::retired_address::run) {
         eprintln!("[fc-agent] WARNING: {error:#}, egress proxy disabled");
-        return;
-    }
-    if !setup_iptables_redirect_v4() {
-        eprintln!(
-            "[fc-agent] WARNING: failed to set up iptables REDIRECT rules, egress proxy disabled"
-        );
         return;
     }
 
@@ -380,8 +381,11 @@ pub async fn run_egress_proxy(gen_tx: watch::Sender<u64>, gateway: GatewayAtStar
                 "[fc-agent] egress proxy listening on [::1]:{} (backlog=8192)",
                 PROXY_LISTEN_PORT
             );
-            // Only redirect IPv6 once its listener exists; failure leaves IPv6 unproxied.
-            setup_ip6tables_redirect(gateway);
+            // Only redirect IPv6 once its listener exists; failure leaves IPv6 unproxied
+            // rather than redirected to a port nothing listens on.
+            if let Err(error) = start_family(Family::V6, gateway, &crate::retired_address::run) {
+                eprintln!("[fc-agent] WARNING: {error:#} (IPv6 proxy disabled)");
+            }
             Some(l)
         }
         Err(e) => {
@@ -395,6 +399,7 @@ pub async fn run_egress_proxy(gen_tx: watch::Sender<u64>, gateway: GatewayAtStar
 
     let mut count: u64 = 0;
 
+    failpoint::hit_async("launch.egress_pre_connect").await;
     loop {
         // Connect vsock and run multiplexed proxy until connection dies
         let vsock = match VsockStream::connect(HOST_CID, EGRESS_PROXY_PORT) {
@@ -978,20 +983,7 @@ async fn bind_with_backlog(
 /// through the proxy, the connection left the guest and reached the host instead of the
 /// guest's own listener. `addrtype` is matched per packet, so an address added later, or
 /// swapped in by a restore, is covered too.
-const LOCAL_DESTINATION_RETURN: &[&str] = &[
-    "-t",
-    "nat",
-    "-A",
-    "OUTPUT",
-    "-p",
-    "tcp",
-    "-m",
-    "addrtype",
-    "--dst-type",
-    "LOCAL",
-    "-j",
-    "RETURN",
-];
+const LOCAL_DESTINATION_RETURN: &str = "-A OUTPUT -p tcp -m addrtype --dst-type LOCAL -j RETURN";
 
 /// The nat chain that decides whether guest TCP to the gateway is redirected. Under pasta
 /// it accepts the whole guest subnet, so the connection leaves through the TAP and pasta
@@ -1003,16 +995,7 @@ const LOCAL_DESTINATION_RETURN: &[&str] = &[
 /// connection is not redirected.
 const GATEWAY_CHAIN: &str = "FCVM-GATEWAY";
 
-const GATEWAY_JUMP: &[&str] = &[
-    "-t",
-    "nat",
-    "-A",
-    "OUTPUT",
-    "-p",
-    "tcp",
-    "-j",
-    GATEWAY_CHAIN,
-];
+const GATEWAY_JUMP: &str = "-A OUTPUT -p tcp -j FCVM-GATEWAY";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Family {
@@ -1020,22 +1003,81 @@ enum Family {
     V6,
 }
 
-/// The `iptables-restore --noflush` input that makes [`GATEWAY_CHAIN`] route the gateway:
-/// one transaction declares the chain (made if missing), empties it, and for pasta accepts
-/// the guest subnet, so no connection is ever routed by a half-written chain.
-fn gateway_restore_input(family: Family, through_proxy: bool) -> String {
+impl Family {
+    fn iptables(self) -> &'static str {
+        match self {
+            Family::V4 => "iptables",
+            Family::V6 => "ip6tables",
+        }
+    }
+
+    fn iptables_restore(self) -> &'static str {
+        match self {
+            Family::V4 => "iptables-restore",
+            Family::V6 => "ip6tables-restore",
+        }
+    }
+}
+
+/// The `iptables-restore` lines that make [`GATEWAY_CHAIN`] route the gateway: they declare
+/// the chain (made if missing), empty it, and for pasta accept the guest subnet.
+fn gateway_rules(family: Family, through_proxy: bool) -> String {
     let subnet = match family {
         Family::V4 => "10.0.2.0/24",
         Family::V6 => "fd00::/64",
     };
-    let mut input = format!("*nat\n:{GATEWAY_CHAIN} - [0:0]\n-F {GATEWAY_CHAIN}\n");
+    let mut rules = format!(":{GATEWAY_CHAIN} - [0:0]\n-F {GATEWAY_CHAIN}\n");
     if !through_proxy {
-        input.push_str(&format!(
+        rules.push_str(&format!(
             "-A {GATEWAY_CHAIN} -p tcp -d {subnet} -j ACCEPT\n"
         ));
     }
-    input.push_str("COMMIT\n");
-    input
+    rules
+}
+
+/// The nat OUTPUT rules that send the guest's TCP to the proxy, in order: what stays out of
+/// it, then the REDIRECT.
+fn redirect_rules(family: Family) -> String {
+    // The proxy's own listener, the namespace's own address on the bridge, which is in the
+    // namespace and nowhere on the host, and link-local addresses, which hold the MMDS.
+    let (loopback, bridge, link_local) = match family {
+        Family::V4 => ("127.0.0.0/8", "10.0.2.1/32", "169.254.0.0/16"),
+        Family::V6 => ("::1/128", "fd00::1/128", "fe80::/10"),
+    };
+    format!(
+        "-A OUTPUT -p tcp -d {loopback} -j RETURN\n\
+         -A OUTPUT -p tcp -d {bridge} -j RETURN\n\
+         {GATEWAY_JUMP}\n\
+         -A OUTPUT -p tcp -d {link_local} -j RETURN\n\
+         {LOCAL_DESTINATION_RETURN}\n\
+         -A OUTPUT -p tcp -j REDIRECT --to-port {PROXY_LISTEN_PORT}\n"
+    )
+}
+
+/// `rules` as one transaction on the nat table: no connection is ever routed by part of them,
+/// and a rule that is refused leaves none of them.
+fn nat_transaction(rules: &str) -> String {
+    format!("*nat\n{rules}COMMIT\n")
+}
+
+/// Runs a program with arguments and input, and gives its output.
+type RunProgram<'a> =
+    &'a dyn Fn(&str, &[&str], Option<&str>) -> anyhow::Result<std::process::Output>;
+
+/// `program`'s standard output, or an error that says what it printed when it failed.
+fn output_of(
+    run: RunProgram,
+    program: &str,
+    args: &[&str],
+    input: Option<&str>,
+) -> anyhow::Result<String> {
+    let output = run(program, args, input)?;
+    anyhow::ensure!(
+        output.status.success(),
+        "{program} failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// The route this agent last wrote into [`GATEWAY_CHAIN`], per family (`[IPv4, IPv6]`):
@@ -1071,32 +1113,13 @@ fn write_gateway_family(
 
 fn route_gateway_family(family: Family, through_proxy: bool) -> anyhow::Result<()> {
     use anyhow::Context;
-    use std::io::Write;
-    let binary = match family {
-        Family::V4 => "iptables-restore",
-        Family::V6 => "ip6tables-restore",
-    };
-    let mut child = std::process::Command::new(binary)
-        .arg("--noflush")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .with_context(|| format!("running {binary}"))?;
-    child
-        .stdin
-        .take()
-        .expect("stdin is piped")
-        .write_all(gateway_restore_input(family, through_proxy).as_bytes())
-        .with_context(|| format!("writing to {binary}"))?;
-    let output = child
-        .wait_with_output()
-        .with_context(|| format!("waiting for {binary}"))?;
-    anyhow::ensure!(
-        output.status.success(),
-        "{binary} could not route the gateway: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
+    output_of(
+        &crate::retired_address::run,
+        family.iptables_restore(),
+        &["--noflush"],
+        Some(&nat_transaction(&gateway_rules(family, through_proxy))),
+    )
+    .context("routing the gateway")?;
     Ok(())
 }
 
@@ -1121,35 +1144,60 @@ fn gateway_at_start(gateway: GatewayAtStart, chain_exists: bool) -> Option<bool>
     }
 }
 
-fn start_gateway_family(family: Family, gateway: GatewayAtStart) -> anyhow::Result<()> {
-    let binary = match family {
-        Family::V4 => "iptables",
-        Family::V6 => "ip6tables",
-    };
-    let exists = std::process::Command::new(binary)
-        .args(["-w", "-t", "nat", "-S", GATEWAY_CHAIN])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success());
-    match gateway_at_start(gateway, exists) {
-        Some(through_proxy) => write_gateway_family(
-            &mut GATEWAY_WRITTEN.lock().unwrap(),
-            family,
-            through_proxy,
-            route_gateway_family,
-        ),
-        None => {
-            eprintln!("[fc-agent] {binary}: keeping the gateway route the kernel holds");
-            Ok(())
+/// Install one family's rules: [`GATEWAY_CHAIN`] as `gateway` says, and [`redirect_rules`]
+/// unless the kernel holds them. An agent restarted in the same boot (#2158) starts the proxy
+/// again with the rules of the agent before it still in place. The jump to the chain says
+/// whether they are: they are written in one transaction, so all of them are there or none.
+///
+/// Two programs run per family, one that reads and one that writes. The container waits for
+/// them ([`FIRST_CONNECT_LIMIT`]), and starting a program is slow in a guest that shares its
+/// CPUs with many others.
+fn start_family(family: Family, gateway: GatewayAtStart, run: RunProgram) -> anyhow::Result<()> {
+    let binary = family.iptables();
+    let held = output_of(run, binary, &["-w", "-t", "nat", "-S"], None)?;
+    let chain_exists = held
+        .lines()
+        .any(|line| line == format!("-N {GATEWAY_CHAIN}"));
+    let redirected = held.lines().any(|line| {
+        line.starts_with("-A OUTPUT ") && line.ends_with(&format!("-j {GATEWAY_CHAIN}"))
+    });
+    let route = gateway_at_start(gateway, chain_exists);
+    let mut rules = String::new();
+    match route {
+        Some(through_proxy) => rules.push_str(&gateway_rules(family, through_proxy)),
+        None => eprintln!("[fc-agent] {binary}: keeping the gateway route the kernel holds"),
+    }
+    if !redirected {
+        rules.push_str(&redirect_rules(family));
+    }
+    if !rules.is_empty() {
+        let write = |_, _| {
+            output_of(
+                run,
+                family.iptables_restore(),
+                &["--noflush"],
+                Some(&nat_transaction(&rules)),
+            )
+            .map(|_| ())
+        };
+        match route {
+            Some(through_proxy) => write_gateway_family(
+                &mut GATEWAY_WRITTEN.lock().unwrap(),
+                family,
+                through_proxy,
+                write,
+            )?,
+            None => write(family, false)?,
         }
     }
+    eprintln!("[fc-agent] {binary} REDIRECT rules configured for egress proxy");
+    Ok(())
 }
 
 /// Route guest TCP to the gateway through the egress proxy or through pasta, in both
 /// families ([`GATEWAY_CHAIN`]). Run on every restore before egress opens, with the
 /// restoring namespace's stack's answer, so a snapshot made under one rootless stack
-/// restores under the other (the boot fills the chain in [`start_gateway_family`]).
+/// restores under the other (the boot fills the chain in [`start_family`]).
 ///
 /// IPv6 is best-effort only where the IPv6 REDIRECT is absent: a guest with no ip6tables
 /// proxies no IPv6, so it has no IPv6 gateway route to set. Where the boot installed the
@@ -1170,14 +1218,11 @@ pub fn route_gateway(through_proxy: bool) -> anyhow::Result<bool> {
 /// Whether IPv6 guest TCP may pass through [`GATEWAY_CHAIN`]: the boot may have installed
 /// the IPv6 jump ([`GATEWAY_JUMP`]).
 fn v6_jumps_to_gateway() -> bool {
-    let check: Vec<&str> = GATEWAY_JUMP
-        .iter()
-        .map(|arg| if *arg == "-A" { "-C" } else { arg })
-        .collect();
+    let check = GATEWAY_JUMP.replacen("-A", "-C", 1);
     jump_may_be_installed(
         std::process::Command::new("ip6tables")
-            .arg("-w")
-            .args(&check)
+            .args(["-w", "-t", "nat"])
+            .args(check.split(' '))
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status(),
@@ -1230,192 +1275,6 @@ fn route_gateway_with(
     }
     eprintln!("[fc-agent] guest TCP to the gateway goes through {via}");
     Ok(true)
-}
-
-/// Set up iptables (IPv4) NAT OUTPUT REDIRECT rules.
-fn setup_iptables_redirect_v4() -> bool {
-    let port_str = PROXY_LISTEN_PORT.to_string();
-
-    // IPv4 rules
-    let v4_rules: &[&[&str]] = &[
-        // Don't redirect localhost traffic (proxy listens on 127.0.0.1)
-        &[
-            "-t",
-            "nat",
-            "-A",
-            "OUTPUT",
-            "-p",
-            "tcp",
-            "-d",
-            "127.0.0.0/8",
-            "-j",
-            "RETURN",
-        ],
-        // Don't redirect the namespace's own address on the bridge, which is in the
-        // namespace and nowhere on the host.
-        &[
-            "-t",
-            "nat",
-            "-A",
-            "OUTPUT",
-            "-p",
-            "tcp",
-            "-d",
-            "10.0.2.1/32",
-            "-j",
-            "RETURN",
-        ],
-        // The gateway (10.0.2.2) is redirected or not as `route_gateway` filled this chain.
-        GATEWAY_JUMP,
-        // Don't redirect link-local traffic (169.254.0.0/16) — includes MMDS at 169.254.169.254
-        &[
-            "-t",
-            "nat",
-            "-A",
-            "OUTPUT",
-            "-p",
-            "tcp",
-            "-d",
-            "169.254.0.0/16",
-            "-j",
-            "RETURN",
-        ],
-        LOCAL_DESTINATION_RETURN,
-        // Redirect all other outbound TCP to proxy
-        &[
-            "-t",
-            "nat",
-            "-A",
-            "OUTPUT",
-            "-p",
-            "tcp",
-            "-j",
-            "REDIRECT",
-            "--to-port",
-            &port_str,
-        ],
-    ];
-
-    for rule in v4_rules {
-        let output = append_rule("iptables", rule);
-        match output {
-            Ok(o) if o.status.success() => {}
-            Ok(o) => {
-                let stderr = String::from_utf8_lossy(&o.stderr);
-                eprintln!(
-                    "[fc-agent] WARNING: iptables rule {:?} failed: {}",
-                    rule, stderr
-                );
-                return false;
-            }
-            Err(e) => {
-                eprintln!("[fc-agent] WARNING: failed to run iptables: {}", e);
-                return false;
-            }
-        }
-    }
-    eprintln!("[fc-agent] iptables REDIRECT rules configured for egress proxy");
-    true
-}
-
-/// Set up ip6tables NAT OUTPUT REDIRECT rules — best-effort (ip6tables may not be available).
-/// Only called once the IPv6 proxy listener is bound, so a failure here leaves IPv6
-/// egress unproxied rather than redirected to a dead port.
-fn setup_ip6tables_redirect(gateway: GatewayAtStart) -> bool {
-    let port_str = PROXY_LISTEN_PORT.to_string();
-    if let Err(error) = start_gateway_family(Family::V6, gateway) {
-        eprintln!("[fc-agent] WARNING: {error:#} (IPv6 proxy disabled)");
-        return false;
-    }
-
-    let v6_rules: &[&[&str]] = &[
-        // Don't redirect localhost traffic (proxy listens on [::1])
-        &[
-            "-t", "nat", "-A", "OUTPUT", "-p", "tcp", "-d", "::1/128", "-j", "RETURN",
-        ],
-        // Don't redirect link-local (fe80::/10)
-        &[
-            "-t",
-            "nat",
-            "-A",
-            "OUTPUT",
-            "-p",
-            "tcp",
-            "-d",
-            "fe80::/10",
-            "-j",
-            "RETURN",
-        ],
-        // Don't redirect the namespace's own address on the bridge.
-        &[
-            "-t",
-            "nat",
-            "-A",
-            "OUTPUT",
-            "-p",
-            "tcp",
-            "-d",
-            "fd00::1/128",
-            "-j",
-            "RETURN",
-        ],
-        // The gateway (fd00::2), as `route_gateway` filled this chain.
-        GATEWAY_JUMP,
-        LOCAL_DESTINATION_RETURN,
-        // Redirect all other outbound IPv6 TCP to proxy
-        &[
-            "-t",
-            "nat",
-            "-A",
-            "OUTPUT",
-            "-p",
-            "tcp",
-            "-j",
-            "REDIRECT",
-            "--to-port",
-            &port_str,
-        ],
-    ];
-
-    for rule in v6_rules {
-        let output = append_rule("ip6tables", rule);
-        match output {
-            Ok(o) if o.status.success() => {}
-            Ok(o) => {
-                let stderr = String::from_utf8_lossy(&o.stderr);
-                eprintln!(
-                    "[fc-agent] WARNING: ip6tables rule {:?} failed: {} (IPv6 proxy disabled)",
-                    rule, stderr
-                );
-                return false;
-            }
-            Err(e) => {
-                eprintln!(
-                    "[fc-agent] WARNING: ip6tables not available: {} (IPv6 proxy disabled)",
-                    e
-                );
-                return false;
-            }
-        }
-    }
-    eprintln!("[fc-agent] ip6tables REDIRECT rules configured for egress proxy");
-
-    true
-}
-
-/// Append `rule` (an `-A` rule) with `binary` unless the chain already holds it. An agent
-/// restarted in the same boot (#2158) starts the proxy again, and the rules the agent before
-/// it appended are still in the kernel.
-fn append_rule(binary: &str, rule: &[&str]) -> std::io::Result<std::process::Output> {
-    let check: Vec<&str> = rule
-        .iter()
-        .map(|arg| if *arg == "-A" { "-C" } else { *arg })
-        .collect();
-    let checked = std::process::Command::new(binary).args(&check).output()?;
-    if checked.status.success() {
-        return Ok(checked);
-    }
-    std::process::Command::new(binary).args(rule).output()
 }
 
 /// Get the original IPv4 destination address from a REDIRECT'd socket via SO_ORIGINAL_DST.
@@ -1526,18 +1385,18 @@ mod tests {
     #[test]
     fn the_gateway_chain_accepts_the_guest_subnet_only_under_pasta() {
         assert_eq!(
-            gateway_restore_input(Family::V4, false),
+            nat_transaction(&gateway_rules(Family::V4, false)),
             "*nat\n:FCVM-GATEWAY - [0:0]\n-F FCVM-GATEWAY\n\
              -A FCVM-GATEWAY -p tcp -d 10.0.2.0/24 -j ACCEPT\nCOMMIT\n"
         );
         assert_eq!(
-            gateway_restore_input(Family::V6, false),
+            nat_transaction(&gateway_rules(Family::V6, false)),
             "*nat\n:FCVM-GATEWAY - [0:0]\n-F FCVM-GATEWAY\n\
              -A FCVM-GATEWAY -p tcp -d fd00::/64 -j ACCEPT\nCOMMIT\n"
         );
         for family in [Family::V4, Family::V6] {
             assert_eq!(
-                gateway_restore_input(family, true),
+                nat_transaction(&gateway_rules(family, true)),
                 "*nat\n:FCVM-GATEWAY - [0:0]\n-F FCVM-GATEWAY\nCOMMIT\n"
             );
         }
@@ -1868,27 +1727,102 @@ mod tests {
     /// REDIRECT, so the guest's own listeners stay reachable at every address it holds.
     #[test]
     fn local_destinations_return_before_the_redirect_in_both_families() {
-        let source = include_str!("proxy.rs");
-        let code = source.split("#[cfg(test)]").next().unwrap();
-        for setup in [
-            "fn setup_iptables_redirect_v4(",
-            "fn setup_ip6tables_redirect(",
-        ] {
-            let body = &code[code.find(setup).unwrap()..];
-            let body = &body[..body.find("\n}\n").unwrap()];
-            let local = body
-                .find("LOCAL_DESTINATION_RETURN")
-                .unwrap_or_else(|| panic!("{setup} has no local-destination rule"));
-            let redirect = body.find("\"REDIRECT\"").expect("a REDIRECT rule");
-            assert!(
-                local < redirect,
-                "{setup}: the local-destination rule comes after REDIRECT"
+        for family in [Family::V4, Family::V6] {
+            let rules = redirect_rules(family);
+            let rules: Vec<&str> = rules.lines().collect();
+            let local = rules
+                .iter()
+                .position(|rule| rule.contains("--dst-type LOCAL") && rule.ends_with("-j RETURN"))
+                .expect("a local-destination rule");
+            let redirect = rules
+                .iter()
+                .position(|rule| rule.contains("-j REDIRECT"))
+                .expect("a REDIRECT rule");
+            assert!(local < redirect, "{rules:#?}");
+            assert_eq!(
+                redirect,
+                rules.len() - 1,
+                "a rule after the REDIRECT: {rules:#?}"
             );
         }
-        assert!(LOCAL_DESTINATION_RETURN
-            .windows(2)
-            .any(|w| w == ["--dst-type", "LOCAL"]));
-        assert_eq!(LOCAL_DESTINATION_RETURN.last(), Some(&"RETURN"));
+    }
+
+    /// The programs `start_family` runs in a guest whose nat table holds `held`, each with its
+    /// input.
+    fn programs_run(family: Family, gateway: GatewayAtStart, held: &str) -> Vec<(String, String)> {
+        use std::os::unix::process::ExitStatusExt;
+        let ran = std::cell::RefCell::new(Vec::new());
+        let run = |program: &str, args: &[&str], input: Option<&str>| {
+            ran.borrow_mut().push((
+                format!("{program} {}", args.join(" ")),
+                input.unwrap_or_default().to_string(),
+            ));
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: held.as_bytes().to_vec(),
+                stderr: Vec::new(),
+            })
+        };
+        start_family(family, gateway, &run).unwrap();
+        ran.into_inner()
+    }
+
+    /// The container waits while these programs run one after another, so a boot runs two per
+    /// family whatever the number of rules: one reads the table, one writes everything in one
+    /// transaction. A program per rule took more than the 10 s the proxy is given in guests
+    /// that shared their CPUs with many others.
+    #[test]
+    fn a_boot_runs_two_programs_per_family_for_the_redirect() {
+        let empty =
+            "-P PREROUTING ACCEPT\n-P INPUT ACCEPT\n-P OUTPUT ACCEPT\n-P POSTROUTING ACCEPT\n";
+        let boot = GatewayAtStart::Route {
+            through_proxy: false,
+        };
+        for (family, read, write) in [
+            (
+                Family::V4,
+                "iptables -w -t nat -S",
+                "iptables-restore --noflush",
+            ),
+            (
+                Family::V6,
+                "ip6tables -w -t nat -S",
+                "ip6tables-restore --noflush",
+            ),
+        ] {
+            let ran = programs_run(family, boot, empty);
+            let programs: Vec<&str> = ran.iter().map(|(program, _)| program.as_str()).collect();
+            assert_eq!(programs, [read, write]);
+            let expected = nat_transaction(&format!(
+                "{}{}",
+                gateway_rules(family, false),
+                redirect_rules(family)
+            ));
+            assert_eq!(ran[1].1, expected);
+        }
+    }
+
+    /// An agent that takes over in the same boot finds the rules of the agent before it, as
+    /// `iptables -S` prints them, and writes nothing. Where the gateway chain is there and the
+    /// rules are not, it adds the rules and leaves the chain as it is.
+    #[test]
+    fn a_takeover_adds_only_the_rules_the_kernel_does_not_hold() {
+        let keep = GatewayAtStart::Keep {
+            plan_through_proxy: false,
+        };
+        let chain = "-P OUTPUT ACCEPT\n-N FCVM-GATEWAY\n";
+        let rules = "-A OUTPUT -d 127.0.0.0/8 -p tcp -j RETURN\n\
+                     -A OUTPUT -p tcp -j FCVM-GATEWAY\n\
+                     -A OUTPUT -p tcp -j REDIRECT --to-ports 12345\n\
+                     -A FCVM-GATEWAY -d 10.0.2.0/24 -p tcp -j ACCEPT\n";
+        assert_eq!(
+            programs_run(Family::V4, keep, &format!("{chain}{rules}")).len(),
+            1,
+            "the takeover wrote to a table that holds every rule"
+        );
+        let ran = programs_run(Family::V4, keep, chain);
+        assert_eq!(ran.len(), 2);
+        assert_eq!(ran[1].1, nat_transaction(&redirect_rules(Family::V4)));
     }
 
     use super::*;
