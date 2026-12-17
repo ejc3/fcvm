@@ -566,7 +566,40 @@ async fn user_snapshot_from_clone_uses_parent(prefix: &str) -> Result<()> {
 #[tokio::test]
 async fn test_tracked_diff_of_a_served_clone_keeps_its_writes_and_the_parents_pages() -> Result<()>
 {
-    let (parent_vm, clone_name, parent_tag, _) = common::unique_names("served-diff");
+    served_clone_snapshot_is_whole("served-diff", Save::TrackedDiff).await
+}
+
+/// The same for a clone restored with `--no-dirty-tracking`. Nothing records what it wrote, so
+/// its Diff is every page it has in memory. Its free memory left the memory server at the
+/// restore, and a page written there must be in the Diff too.
+#[tokio::test]
+async fn test_untracked_diff_of_a_served_clone_keeps_its_writes_and_the_parents_pages() -> Result<()>
+{
+    served_clone_snapshot_is_whole("served-nodirty", Save::UntrackedDiff).await
+}
+
+/// `snapshot create --full` of a clone writes a Full snapshot although the clone has a parent. It
+/// holds the parent's pages the clone never asked for, which the save reads from the memory server.
+#[tokio::test]
+async fn test_full_snapshot_of_a_served_clone_holds_pages_the_clone_never_read() -> Result<()> {
+    served_clone_snapshot_is_whole("served-full", Save::Full).await
+}
+
+/// How a served clone is restored and saved.
+#[derive(Clone, Copy, PartialEq)]
+enum Save {
+    /// Dirty tracking on, the default: a Diff of the pages written.
+    TrackedDiff,
+    /// `--no-dirty-tracking`: a Diff of the pages in memory.
+    UntrackedDiff,
+    /// `--no-dirty-tracking`, and `snapshot create --full`.
+    Full,
+}
+
+/// Snapshot a clone of a served parent as `save` says, and read in a clone of the result what the
+/// first clone wrote and what the parent held.
+async fn served_clone_snapshot_is_whole(prefix: &str, save: Save) -> Result<()> {
+    let (parent_vm, clone_name, parent_tag, _) = common::unique_names(prefix);
     let child_tag = format!("{parent_tag}-child");
     // Both snapshots go when the test ends, whether it passes or not.
     let parent_guard = RemoveSnapshotOnDrop(snapshot_dir().join(&parent_tag));
@@ -606,7 +639,7 @@ async fn test_tracked_diff_of_a_served_clone_keeps_its_writes_and_the_parents_pa
         64,
         "expected a sha256 of the parent's 8 MiB, got {parent_sum:?}"
     );
-    let output = snapshot_create(&fcvm_path, parent_pid, &parent_tag).await?;
+    let output = snapshot_create(&fcvm_path, parent_pid, &parent_tag, &[]).await?;
     let parent_stderr = String::from_utf8_lossy(&output.stderr).to_string();
     anyhow::ensure!(
         output.status.success(),
@@ -627,29 +660,35 @@ async fn test_tracked_diff_of_a_served_clone_keeps_its_writes_and_the_parents_pa
     .await
     .context("spawning the parent's memory server")?;
     common::poll_serve_ready(&parent_tag, serve_pid, 30).await?;
-    // No --no-dirty-tracking: a served clone tracks dirty pages unless told not to.
-    let (mut clone, clone_pid) = common::spawn_fcvm_with_logs(
-        &[
-            "snapshot",
-            "run",
-            "--pid",
-            &serve_pid.to_string(),
-            "--name",
-            &clone_name,
-        ],
+    // A served clone tracks dirty pages unless told not to.
+    let serve_pid_arg = serve_pid.to_string();
+    let mut run = vec![
+        "snapshot",
+        "run",
+        "--pid",
+        &serve_pid_arg,
+        "--name",
         &clone_name,
-    )
-    .await
-    .context("spawning the served clone")?;
+    ];
+    if save != Save::TrackedDiff {
+        run.push("--no-dirty-tracking");
+    }
+    let (mut clone, clone_pid) = common::spawn_fcvm_with_logs(&run, &clone_name)
+        .await
+        .context("spawning the served clone")?;
     common::poll_health_by_pid(clone_pid, 120).await?;
     let parent_read = sum("parent");
-    assert_eq!(
-        common::exec_in_container(clone_pid, &[parent_read.as_str()])
-            .await?
-            .trim(),
-        parent_sum,
-        "the served clone does not read the parent's 8 MiB"
-    );
+    // A Full save must hold pages the clone never asked its server for, so that clone does not
+    // read them.
+    if save != Save::Full {
+        assert_eq!(
+            common::exec_in_container(clone_pid, &[parent_read.as_str()])
+                .await?
+                .trim(),
+            parent_sum,
+            "the served clone does not read the parent's 8 MiB"
+        );
+    }
     let clone_fill = fill("clone");
     let clone_sum = common::exec_in_container(clone_pid, &[clone_fill.as_str()])
         .await?
@@ -660,19 +699,23 @@ async fn test_tracked_diff_of_a_served_clone_keeps_its_writes_and_the_parents_pa
         64,
         "expected a sha256 of the clone's 8 MiB, got {clone_sum:?}"
     );
-    let output = snapshot_create(&fcvm_path, clone_pid, &child_tag).await?;
+    let (create, kind): (&[&str], &str) = match save {
+        Save::Full => (&["--full"], "creating full snapshot"),
+        _ => (&[], "creating diff snapshot"),
+    };
+    let output = snapshot_create(&fcvm_path, clone_pid, &child_tag, create).await?;
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
     anyhow::ensure!(
         output.status.success(),
         "the served clone's snapshot failed: {stderr}"
     );
     assert!(
-        stderr.contains("creating diff snapshot") || stderr.contains("snapshot_type=\"Diff\""),
-        "the snapshot of a served clone is not a Diff: {stderr}"
+        stderr.contains(kind),
+        "the snapshot of a served clone did not log {kind:?}: {stderr}"
     );
     assert!(
         !stderr.contains("diff snapshot too small"),
-        "the tracked diff was retried as a Full snapshot: {stderr}"
+        "the diff was retried as a Full snapshot: {stderr}"
     );
     if let Some(line) = stderr
         .lines()
@@ -719,7 +762,7 @@ async fn test_tracked_diff_of_a_served_clone_keeps_its_writes_and_the_parents_pa
     assert_eq!(
         parent_back.trim(),
         parent_sum,
-        "a clone of the child does not hold the parent's 8 MiB, which the served clone only read"
+        "a clone of the child does not hold the parent's 8 MiB, which the served clone never wrote"
     );
     drop((parent_guard, child_guard));
     assert!(
@@ -764,7 +807,7 @@ async fn test_snapshot_after_another_vm_replaced_its_parent_holds_its_own_memory
     let save = |pid: u32, tag: String| {
         let fcvm_path = fcvm_path.clone();
         async move {
-            let output = snapshot_create(&fcvm_path, pid, &tag).await?;
+            let output = snapshot_create(&fcvm_path, pid, &tag, &[]).await?;
             let stderr = String::from_utf8_lossy(&output.stderr).to_string();
             anyhow::ensure!(
                 output.status.success(),
@@ -874,7 +917,7 @@ PROGRAM"#
     assert!(cmdline.contains("init_on_free=1"), "{cmdline}");
     let used = common::exec_in_vm(parent_pid, &[&use_memory(1)]).await?;
     assert_eq!(used.trim(), "bad pages 0", "a VM that booted cold");
-    let output = snapshot_create(&fcvm_path, parent_pid, &tag).await?;
+    let output = snapshot_create(&fcvm_path, parent_pid, &tag, &[]).await?;
     anyhow::ensure!(
         output.status.success(),
         "the parent's snapshot failed: {}",
@@ -1183,6 +1226,7 @@ async fn snapshot_create(
     fcvm_path: &std::path::Path,
     pid: u32,
     tag: &str,
+    options: &[&str],
 ) -> Result<std::process::Output> {
     let mut command = tokio::process::Command::new(fcvm_path);
     command
@@ -1194,6 +1238,7 @@ async fn snapshot_create(
             "--tag",
             tag,
         ])
+        .args(options)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
@@ -1326,7 +1371,7 @@ async fn test_snapshot_of_a_clone_stores_the_memory_its_guest_gave_back_as_holes
             .run(
                 "snapshot create of the source",
                 secs(120),
-                snapshot_create(&fcvm_path, source_pid, &tag),
+                snapshot_create(&fcvm_path, source_pid, &tag, &[]),
             )
             .await?;
         anyhow::Ok((fill_mib << 20, keep_sum, output))
@@ -1448,7 +1493,7 @@ async fn test_snapshot_of_a_clone_stores_the_memory_its_guest_gave_back_as_holes
             .run(
                 "snapshot create of the clone",
                 secs(120),
-                snapshot_create(&fcvm_path, clone_pid, &child_tag),
+                snapshot_create(&fcvm_path, clone_pid, &child_tag, &[]),
             )
             .await?;
         anyhow::Ok((settled, output))
@@ -1872,7 +1917,7 @@ async fn test_snapshot_records_the_guest_page_reporting_order() -> Result<()> {
             async move {
                 let output = tokio::time::timeout(
                     Duration::from_secs(180),
-                    snapshot_create(&fcvm_path, pid, &tag),
+                    snapshot_create(&fcvm_path, pid, &tag, &[]),
                 )
                 .await
                 .context("snapshot create did not return within 180s")??;
