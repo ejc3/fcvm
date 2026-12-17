@@ -1508,25 +1508,18 @@ impl DiskManager {
         let taken_marker = taken_marker_of(&self.base_rootfs);
         if super::arrival::is_incomplete(&self.base_rootfs)? {
             crate::paths::ensure_dir(&self.vm_dir).context("creating VM directory")?;
-            // The marker is made before the disk moves, and only one clone can make it, so
-            // a later clone finds the disk gone with the marker there, and one that comes
-            // while the first is taking finds the marker and not the disk.
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&taken_marker)
+            // The marker is locked from before the disk moves until it has: only one clone
+            // can hold the lock, and the kernel drops it if that clone is killed, so a marker
+            // whose lock is free and whose disk is still here is a dead taker's, not a taker.
+            let mut marker = lock_taken_marker(&taken_marker, &self.base_rootfs)?;
+            if !super::arrival::is_incomplete(&self.base_rootfs)? {
+                // The clone that held the lock took the disk between our look and our lock.
+                anyhow::bail!(taken_disk_message(&self.base_rootfs, &taken_marker));
+            }
             {
-                Ok(mut marker) => {
-                    use std::io::Write;
-                    let _ = write!(marker, "{}", disk_path.display());
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    anyhow::bail!(taken_disk_message(&self.base_rootfs, &taken_marker));
-                }
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("writing {}", taken_marker.display()));
-                }
+                use std::io::Write;
+                marker.set_len(0).ok();
+                let _ = write!(marker, "{}", disk_path.display());
             }
             let taken = super::arrival::take(&self.base_rootfs, &disk_path, |from, to| {
                 std::fs::rename(from, to)
@@ -1536,6 +1529,7 @@ impl DiskManager {
                 if self.base_rootfs.exists() {
                     let _ = std::fs::remove_file(&taken_marker);
                 }
+                drop(marker);
                 return Err(error).with_context(|| {
                     format!("taking the arriving disk {}", self.base_rootfs.display())
                 });
@@ -2327,6 +2321,42 @@ pub fn parse_size(s: &str) -> Result<u64> {
         .with_context(|| format!("size overflow: {} * {}", num, multiplier))
 }
 
+/// Open `marker` and take its exclusive lock without waiting. A lock held means another clone
+/// is taking the disk now. The file's identity is checked after the lock, since a taker that
+/// failed removes it.
+fn lock_taken_marker(marker: &Path, base: &Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::AsRawFd;
+    loop {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(marker)
+            .with_context(|| format!("opening {}", marker.display()))?;
+        // SAFETY: flock on a descriptor this function owns.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                anyhow::bail!(
+                    "the disk {} of this snapshot is arriving and another clone is taking it \
+                     right now, so the snapshot has no disk for this one",
+                    base.display()
+                );
+            }
+            return Err(error).with_context(|| format!("locking {}", marker.display()));
+        }
+        let same = match (file.metadata(), std::fs::metadata(marker)) {
+            (Ok(held), Ok(found)) => held.ino() == found.ino() && held.dev() == found.dev(),
+            _ => false,
+        };
+        if same {
+            return Ok(file);
+        }
+    }
+}
+
 /// Left beside a snapshot's disk by the clone that took it while it was still arriving.
 fn taken_marker_of(base: &Path) -> PathBuf {
     let mut name = base.as_os_str().to_owned();
@@ -2394,6 +2424,44 @@ mod snapshot_dir_tests {
         let text = format!("{error:#}");
         assert!(text.contains("an earlier clone took it"), "{text}");
         assert!(text.contains(&base.display().to_string()), "{text}");
+    }
+
+    /// A clone killed after it made the marker and before it moved the disk leaves a marker
+    /// nobody holds: the next clone takes the disk.
+    #[tokio::test]
+    async fn a_dead_takers_marker_does_not_keep_the_disk_from_the_next_clone() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("disk.raw");
+        std::fs::write(&base, "disk").unwrap();
+        std::fs::write(crate::storage::arrival::table_of(&base), "table").unwrap();
+        std::fs::write(taken_marker_of(&base), "dead").unwrap();
+        let disk = DiskManager::new("next".to_string(), base.clone(), dir.path().join("next"))
+            .create_cow_disk()
+            .await
+            .unwrap()
+            .0;
+        assert!(disk.exists() && !base.exists());
+    }
+
+    /// A clone that finds the marker locked is told another clone is taking the disk.
+    #[tokio::test]
+    async fn a_clone_that_finds_the_disk_being_taken_is_told_so() {
+        use std::os::unix::io::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("disk.raw");
+        std::fs::write(&base, "disk").unwrap();
+        std::fs::write(crate::storage::arrival::table_of(&base), "table").unwrap();
+        let held = std::fs::File::create(taken_marker_of(&base)).unwrap();
+        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+        let error = DiskManager::new("next".to_string(), base.clone(), dir.path().join("next"))
+            .create_cow_disk()
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("taking it right now"),
+            "{error:#}"
+        );
+        assert!(base.exists());
     }
 
     /// The clone's disk is reflinked in this process: on a filesystem that clones it is made,
