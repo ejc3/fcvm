@@ -179,7 +179,7 @@ function Curve({ c, side }: { c: CurveSideView; side: string }) {
   );
 }
 
-function Centre({ v }: { v: PagesView }) {
+export function Centre({ v }: { v: PagesView }) {
   const c = v.centre;
   return (
     <section className="pg-centre" data-testid="pg-centre">
@@ -188,9 +188,15 @@ function Centre({ v }: { v: PagesView }) {
           {c.live}
         </p>
       ) : null}
-      {c.status ? (
+      {c.status || c.age ? (
         <p className="pg-centre-status" data-testid="pg-centre-status" role="status">
-          <span data-pt="">{c.status}</span> {c.age ? <span className="age" data-pt="">{c.age}</span> : null}
+          {c.status ? <span data-pt="">{c.status}</span> : null}
+          {c.status && c.age ? " " : null}
+          {c.age ? (
+            <span className="age" data-pt="">
+              {c.age}
+            </span>
+          ) : null}
         </p>
       ) : null}
       {c.withheld ? (
