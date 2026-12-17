@@ -205,6 +205,21 @@ set once through a memory server and tears the clone down, which records the pag
 restore touches. The first restore that follows replays them instead of faulting each one
 in. `--no-record-working-set` skips that restore.
 
+The VM a `prepare` boots runs without dirty page tracking and asks for the host's
+transparent huge pages, so a guest that writes much of its memory gets it faster. Restores
+of the snapshot use 4 KiB pages, as any other restore does. The host's
+`/sys/kernel/mm/transparent_hugepage/enabled` has to be `madvise` or `always`. The VM can
+take more host memory while it runs, because a 2 MiB page is taken whole.
+
+The gain depends on the host's free memory being in 2 MiB blocks, and a host that has just
+copied and unpacked images has few: its page cache is full. On a host that runs nothing
+else, empty the cache and let a huge page fault gather free memory before the `prepare`:
+
+```bash
+sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
+echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/defrag
+```
+
 A `prepare` whose image import is already in the cache, from a `podman run` of the same
 image and VM shape, restores that pre-start snapshot instead of booting cold, then waits
 for healthy as a cold `prepare` does. `--health-check` is not part of that snapshot's
